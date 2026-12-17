@@ -37,6 +37,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountGameplayDele
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationResponseRecoveryOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationSigner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistry;
+import net.firedevops.firemud.accountservice.service.session.AccountInstalledFixtureScope;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksConfigMapClient;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksTrustedSource;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
@@ -44,6 +45,8 @@ import net.firedevops.firemud.accountservice.service.session.AccountResponseEnve
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -79,6 +82,22 @@ class AccountGameplayLoginSourceConfigurationTest {
         .run(context -> {
           assertThat(context).hasNotFailed();
           assertThat(context).doesNotHaveBean(AccountGameplayAuthenticateReceiver.class);
+        });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"dev", "installed-play-kind,prod", "installed-play-kind,production"})
+  void fixtureScopeIsAbsentOutsideItsIsolatedProfile(String profiles) {
+    new ApplicationContextRunner()
+        .withUserConfiguration(AccountInstalledFixtureReadinessConfiguration.class)
+        .withInitializer(context -> context.getEnvironment().setActiveProfiles(profiles.split(",")))
+        .withPropertyValues(
+            "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED=true",
+            "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true",
+            "firemud.account.jwt-signer.materialization.enabled=true")
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(context).doesNotHaveBean(AccountInstalledFixtureScope.class);
         });
   }
 

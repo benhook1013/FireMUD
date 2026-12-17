@@ -297,6 +297,7 @@ public class AccountJwtSignerMaterializationService
                         trustFence(binding),
                         current.promotion().generationOperationId(),
                         liveInventory)
+                    .filter(proof -> proof.receiverAuthenticated())
                     .isPresent();
             if (!completeProof) {
               throw new AccountJwtSignerDesiredStateRepository

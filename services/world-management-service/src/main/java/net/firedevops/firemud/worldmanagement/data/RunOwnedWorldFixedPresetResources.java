@@ -460,6 +460,20 @@ public final class RunOwnedWorldFixedPresetResources {
     requirePositive(worldInstanceId, "worldInstanceId");
     requirePositive(privateGameInstanceKey, "privateGameInstanceKey");
     requireOriginalPreparingRow(dsl, plan, worldInstanceId, privateGameInstanceKey);
+    MaterializedFixedPreset result =
+        readRetained(dsl, plan, worldInstanceId, privateGameInstanceKey);
+    requireOriginalPreparingRow(dsl, plan, worldInstanceId, privateGameInstanceKey);
+    return result;
+  }
+
+  /** Physical readback for a fixture already verified ACTIVE under the owner transaction. */
+  private static MaterializedFixedPreset readActiveReplay(
+      DSLContext dsl, FixedPresetPlan plan, long worldInstanceId, long privateGameInstanceKey) {
+    return readRetained(dsl, plan, worldInstanceId, privateGameInstanceKey);
+  }
+
+  private static MaterializedFixedPreset readRetained(
+      DSLContext dsl, FixedPresetPlan plan, long worldInstanceId, long privateGameInstanceKey) {
     Record row =
         dsl.fetchOne(
             "SELECT * FROM world_read_run_owned_fixed_preset(?, ?, ?, ?)",
@@ -467,10 +481,7 @@ public final class RunOwnedWorldFixedPresetResources {
             plan.expectedContentDigest(),
             worldInstanceId,
             privateGameInstanceKey);
-    MaterializedFixedPreset result =
-        requireResult(row, plan, worldInstanceId, privateGameInstanceKey);
-    requireOriginalPreparingRow(dsl, plan, worldInstanceId, privateGameInstanceKey);
-    return result;
+    return requireResult(row, plan, worldInstanceId, privateGameInstanceKey);
   }
 
   /**
@@ -528,6 +539,7 @@ public final class RunOwnedWorldFixedPresetResources {
       throw new IllegalStateException(
           "RUN_OWNED_WORLD_FIXED_PRESET_ACTIVE_REPLAY_MISMATCH: retained preparation and activation evidence differs");
     }
+    readActiveReplay(dsl, plan, worldInstanceId, privateGameInstanceKey);
     return true;
   }
 

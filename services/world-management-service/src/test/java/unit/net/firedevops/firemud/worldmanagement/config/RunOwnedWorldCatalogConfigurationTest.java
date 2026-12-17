@@ -1,0 +1,74 @@
+package net.firedevops.firemud.worldmanagement.config;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+
+import io.grpc.BindableService;
+import net.firedevops.firemud.common.runtimecatalog.RunOwnedRuntimeCatalogTransport;
+import net.firedevops.firemud.common.security.GrpcAuthProperties;
+import net.firedevops.firemud.common.security.JwtUtil;
+import net.firedevops.firemud.worldmanagement.v1.WorldRuntimeFamilyCatalogReadServiceGrpc;
+import org.jooq.DSLContext;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.transaction.PlatformTransactionManager;
+
+class RunOwnedWorldCatalogConfigurationTest {
+  private static final String PROFILE = "run-owned-kind-runtime-catalog";
+  private static final String FIXTURE = "firemud.smoke.kind-runtime-catalog.enabled=true";
+  private static final String NAMESPACE = "firemud.grpc.workload-namespace=";
+
+  private final ApplicationContextRunner contextRunner =
+      new ApplicationContextRunner()
+          .withUserConfiguration(RunOwnedWorldCatalogConfiguration.class)
+          .withBean(DSLContext.class, () -> mock(DSLContext.class))
+          .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
+          .withBean("jwtUtil", JwtUtil.class, () -> mock(JwtUtil.class))
+          .withBean(GrpcAuthProperties.class);
+
+  @Test
+  void catalogRegistersOnlyWithTheExplicitFixtureProfileAndEnabledAuthentication() {
+    contextRunner
+        .withPropertyValues(FIXTURE)
+        .run(context -> absent(context.getBeansOfType(BindableService.class)));
+    contextRunner
+        .withPropertyValues("spring.profiles.active=" + PROFILE)
+        .run(context -> absent(context.getBeansOfType(BindableService.class)));
+    contextRunner
+        .withPropertyValues(FIXTURE, "spring.profiles.active=prod," + PROFILE, NAMESPACE + "dev")
+        .run(context -> absent(context.getBeansOfType(BindableService.class)));
+    contextRunner
+        .withPropertyValues(
+            FIXTURE,
+            "spring.profiles.active=" + PROFILE,
+            NAMESPACE + "dev",
+            "firemud.auth.grpc.interceptor-enabled=false")
+        .run(context -> absent(context.getBeansOfType(BindableService.class)));
+  }
+
+  @Test
+  void fixtureRegistersExactlyTheCatalogReceiverAndItsAuthentication() {
+    contextRunner
+        .withPropertyValues(FIXTURE, "spring.profiles.active=" + PROFILE, NAMESPACE + "dev")
+        .run(context -> {
+          assertThat(context).hasSingleBean(BindableService.class);
+          assertThat(context).hasSingleBean(RunOwnedRuntimeCatalogTransport.class);
+          var endpoint = context.getBean(BindableService.class).bindService();
+          assertThat(endpoint.getServiceDescriptor().getName())
+              .isEqualTo(WorldRuntimeFamilyCatalogReadServiceGrpc.SERVICE_NAME);
+        });
+  }
+
+  @Test
+  void misboundFixtureRefusesToStart() {
+    contextRunner
+        .withPropertyValues(FIXTURE, "spring.profiles.active=" + PROFILE, NAMESPACE + "other")
+        .run(context ->
+            assertThat(context.getStartupFailure())
+                .hasRootCauseMessage("Run-owned catalog transport requires the dev namespace"));
+  }
+
+  private static void absent(java.util.Map<String, BindableService> endpoints) {
+    assertThat(endpoints).isEmpty();
+  }
+}

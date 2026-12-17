@@ -16,6 +16,8 @@ import net.firedevops.firemud.automationscripting.service.ScriptDefinitionServic
 import net.firedevops.firemud.automationscripting.service.ScriptEventIngressService;
 import net.firedevops.firemud.automationscripting.service.ScriptScheduleInstanceService;
 import net.firedevops.firemud.automationscripting.service.ScriptVersionService;
+import net.firedevops.firemud.automationscripting.sourceintake.AutomationSelectedEmptyPublicationDigestGrpcReceiver;
+import net.firedevops.firemud.automationscripting.sourceintake.AutomationSelectedEmptyPublicationDigestService;
 import net.firedevops.firemud.automationscripting.v1.AddFormationMemberRequest;
 import net.firedevops.firemud.automationscripting.v1.AddFormationMemberResponse;
 import net.firedevops.firemud.automationscripting.v1.AutomationScriptingServiceGrpc;
@@ -68,6 +70,7 @@ public class AutomationScriptingGrpcService
   private final NpcFormationService formationService;
   private final MeterRegistry meterRegistry;
   private final PublicationReadGuard publicationReadGuard;
+  private AutomationSelectedEmptyPublicationDigestGrpcReceiver fixturePublicationDigest;
 
   @SuppressFBWarnings(
       value = "CT_CONSTRUCTOR_THROW",
@@ -368,11 +371,23 @@ public class AutomationScriptingGrpcService
     }
   }
 
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  void useInstalledSelectedDigest(AutomationSelectedEmptyPublicationDigestService service) {
+    fixturePublicationDigest =
+        new AutomationSelectedEmptyPublicationDigestGrpcReceiver(
+            service, publicationReadGuard.trustedNamespace(), meterRegistry);
+  }
+
   @Override
   @Timed(value = "automationGrpc.getDraftDesignDigest")
   public void getDraftDesignDigest(
       GetDraftDesignDigestRequest request,
       StreamObserver<GetDraftDesignDigestResponse> responseObserver) {
+    if (fixturePublicationDigest != null
+        && request.getScopeCase() == GetDraftDesignDigestRequest.ScopeCase.VERSION_ID) {
+      fixturePublicationDigest.getDraftDesignDigest(request, responseObserver);
+      return;
+    }
     try {
       requirePublicationRead();
       PublicationDigestRequestBinding binding = publicationBinding(request);

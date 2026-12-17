@@ -42,9 +42,9 @@ if arguments and arguments[0] == 'compose':
         if project == 'firemud-smoke-doc-chain':
             assert arguments[1:3] == ['--project-name', project], arguments
             assert arguments[-3:] == ['down', '-v', '--remove-orphans'], arguments
-            assert 'docker/docker-compose.pre-v1-login.override.yml' in arguments
-            assert os.environ['FIREMUD_PRE_V1_NAMESPACE_UID'] == 'config-only'
-            assert os.environ['FIREMUD_PRE_V1_SIGNER_FIXTURES'] == '/tmp/firemud-pre-v1-config-only'
+            assert 'docker/docker-compose.grpc-mtls.override.yml' in arguments
+            assert 'docker/docker-compose.pre-v1-login.override.yml' not in arguments
+            assert os.environ['FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT'] == '/tmp/firemud-compose-grpc-mtls-config-only'
         all_state.pop(project, None)
     elif 'up' in arguments or 'restart' in arguments: all_state[project] = ['running']
     else: raise SystemExit('unexpected mock Compose command')

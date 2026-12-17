@@ -11,6 +11,7 @@ import org.jooq.Record;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -234,6 +235,7 @@ public final class WorldRuntimeInstallationRegistry {
     try {
       return operation.get();
     } catch (CannotCreateTransactionException
+        | TransactionSystemException
         | org.jooq.exception.DataAccessException
         | org.springframework.dao.DataAccessException failure) {
       if (isStorageConnectionUnavailable(failure)) {

@@ -25,6 +25,7 @@ assert str(guard.get("continue-on-error", "false")).lower() == "false"
 assert guard["env"] == {
     "RUNTIME_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.runtime_smoke_required }}",
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
+    "RUNTIME_HELD_PLAY_PHASE": "${{ steps.runtime-smoke.outputs.held_play_phase }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
     "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
     "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",
@@ -48,6 +49,11 @@ assert gate["env"] == {
 Path(sys.argv[2], "gate.sh").write_text(gate["run"])
 
 metadata = workflow["jobs"]["image-meta"]
+assert metadata["concurrency"] == {
+    "group": "runtime-smoke-admission-${{ github.event_name == 'pull_request' && format('pr-{0}-merge-{1}', github.event.pull_request.number, github.sha) || format('run-{0}', github.run_id) }}",
+    "cancel-in-progress": "false",
+    "queue": "max",
+}
 election, = (step for step in metadata["steps"] if step.get("id") == "smoke_admission")
 assert metadata["outputs"]["smoke_owner"] == "${{ steps.smoke_admission.outputs.owner }}"
 assert election["if"] == "${{ github.event_name == 'pull_request' && steps.meta.outputs.head_current == 'true' }}"
@@ -157,7 +163,16 @@ async function decide(options = {}) {
   assert.equal((await decide(second)).owner, "90");
   assert.equal((await decide({runs: [later, earlier, current, earliest],
     jobs: {...second.jobs, [earliest.id]: [attested(earliest, identity)]}})).owner, "91");
-  assert.equal((await decide({runs: [later, current], jobs: {[later.id]: [attested(later, identity)]}})).owner, undefined);
+  // A newer run can acquire the metadata queue first. The waiting run
+  // cannot own proof until it has a completed admission of its own.
+  const reversed = {runs: [later, current], jobs: {[later.id]: [attested(later, identity)]}};
+  assert.equal((await decide({...reversed, context: {...context, runId: later.id}})).owner, undefined);
+  assert.equal((await decide(reversed)).owner, "101");
+  for (const jobs of [[], [{...attested(earlier, identity), status: "queued"}],
+    [attested(earlier, "different")], [{...attested(earlier, identity), steps: []}]]) {
+    assert.equal((await decide({runs: [earlier, current, later],
+      jobs: {...reversed.jobs, [earlier.id]: jobs}})).owner, "101");
+  }
   assert.equal((await decide({...second, total: 101})).owner, undefined);
   assert.equal((await decide({...second, failLookup: true})).owner, undefined);
   assert.equal((await decide({...second, jobs: {[earlier.id]: [{...attested(earlier, identity), status: "in_progress"}]}})).owner, undefined);
@@ -221,6 +236,12 @@ const label = [{name: "canonical-play-transition"}];
   assert.deepEqual(r.failures, [], "out-of-scope smoke passes");
   r = await run({RUNTIME_SMOKE_REQUIRED: ""}, []);
   assert.equal(r.failures.length, 1, "unknown scope fails");
+  for (const phase of ["before-first-open", "login"]) {
+    r = await run({RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: phase}, label);
+    assert.equal(r.failures.length, 1, `partial ${phase} phase cannot qualify full Smoke`);
+    assert.deepEqual(r.reads, [], "a partial phase does not consult waiver labels");
+  }
+
 
   r = await run(waiver, label);
   assert.deepEqual([r.failures, r.reads, r.warnings.length], [[], [42], 1], "labelled exact PLAY failure is waived");

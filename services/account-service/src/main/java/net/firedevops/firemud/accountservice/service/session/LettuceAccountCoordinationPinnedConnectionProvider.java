@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.session;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.util.Objects;
@@ -22,6 +23,11 @@ public final class LettuceAccountCoordinationPinnedConnectionProvider
   private final AtomicBoolean closed = new AtomicBoolean();
 
   public LettuceAccountCoordinationPinnedConnectionProvider(RedisURI coordinationRedisUri) {
+    this(coordinationRedisUri, SslOptions.builder().build());
+  }
+
+  public LettuceAccountCoordinationPinnedConnectionProvider(
+      RedisURI coordinationRedisUri, SslOptions sslOptions) {
     this.client =
         Objects.requireNonNull(
             RedisClient.create(
@@ -29,7 +35,8 @@ public final class LettuceAccountCoordinationPinnedConnectionProvider
             "Lettuce RedisClient creation returned no client");
     try {
       // Configure the dedicated standalone client before any physical connection is opened.
-      this.client.setOptions(ClientOptions.builder().autoReconnect(false).build());
+      this.client.setOptions(
+          ClientOptions.builder().autoReconnect(false).sslOptions(sslOptions).build());
     } catch (RuntimeException configurationFailure) {
       try {
         this.client.shutdown();

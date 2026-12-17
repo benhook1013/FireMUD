@@ -6,7 +6,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import java.math.BigInteger;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -32,9 +36,17 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.account.v1.AccountSourceIdentity;
+import net.firedevops.firemud.account.v1.ReadinessReceiverLocalIdentity;
+import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
+import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding.PeerIdentity;
+import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtValidatorInventoryBinding.ProfileExpectation;
 import net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository;
@@ -64,6 +76,8 @@ import net.firedevops.firemud.accountservice.service.session.AccountJwtValidator
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.PodObservation;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.ValidatorObservation;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
+import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import org.awaitility.Awaitility;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
@@ -84,11 +98,10 @@ import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Physical PostgreSQL proof for Account-owned V2 readiness inventory, signing-state, per-Pod
- * receipt storage, and dispatched promotion recovery after plan expiry. The inventory,
- * authenticated-acceptance, and resource readback inputs are synthetic owner values, as in the
- * retained donor proof; this does not establish live Kubernetes currentness, receiver
- * authentication, readiness activation, or signer activation. The local ephemeral canary key is
- * only a real signing precondition for the storage transition.
+ * receipt storage, and dispatched promotion recovery after plan expiry. The owner canary invokes
+ * the actual receiver with loopback mutual TLS and an ephemeral signing key. Kubernetes inventory
+ * and resource readback inputs are controlled fixtures, so installed workload currentness and
+ * signer activation remain outside this suite.
  */
 class AccountJwtReadinessStoragePostgresIntegrationTest {
   private static final String SCHEMA_PREFIX = "jwt_readiness_owner_storage";
@@ -221,6 +234,80 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     assertThat(count(context, "account_jwt_readiness_probe_plans")).isEqualTo(1L);
     assertThat(count(context, "account_jwt_readiness_probe_entries")).isEqualTo(8L);
     assertThat(count(context, "account_jwt_readiness_validator_pods")).isEqualTo(12L);
+  }
+
+  @Test
+  void oneFixtureReceiptKeepsAnOtherwiseCompletePlanIneligibleForPromotion() throws Exception {
+    TestContext context = newTestContext(null);
+    OwnerState owner = createOwnerState(context);
+    ObservationContext observationContext =
+        inTransaction(
+            context,
+            () -> owner.readiness().readCurrentInventoryObservationContext(BINDING, owner.trust()));
+    Instant plannedAt =
+        Instant.ofEpochSecond(
+            databaseNow(context)
+                - AccountJwtReadinessProbeRepository.MAX_VALIDATOR_CACHE_AGE_SECONDS);
+    InventorySnapshot planningInventory = completeInventorySnapshot(plannedAt, observationContext);
+    ReadinessProbePlan plan =
+        inTransaction(
+            context,
+            () ->
+                owner
+                    .readiness()
+                    .planCurrent(BINDING, owner.trust(), plannedAt, planningInventory));
+    InventorySnapshot freshInventory =
+        completeInventorySnapshot(
+            Instant.ofEpochSecond(databaseClockNow(context)), observationContext);
+    Path privateMount = Files.createDirectory(tempDirectory.resolve("mixed-private"));
+    Path publicMount = Files.createDirectory(tempDirectory.resolve("mixed-public"));
+    Files.writeString(
+        privateMount.resolve("pending.key"),
+        privateBundleJson(owner.request(), owner.result(), owner.keyPair()));
+    Files.writeString(publicMount.resolve("jwks.json"), owner.desiredJwks());
+    var expectedIdentity =
+        new AccountMountedJwtSignerBundle.ExpectedIdentity(
+            BINDING.environmentId(),
+            BINDING.clusterId(),
+            BINDING.namespace(),
+            owner.result().operationId().toString(),
+            owner.result().targetGeneration(),
+            owner.result().targetKid(),
+            owner.result().publicKeyFingerprint());
+    assertThat(
+            completeRemainingProbes(
+                context,
+                owner,
+                plan,
+                freshInventory,
+                privateMount,
+                publicMount,
+                expectedIdentity,
+                true))
+        .isEqualTo(12L);
+    ReadinessProbePlan retained =
+        inTransaction(
+            context,
+            () ->
+                owner
+                    .readiness()
+                    .readCurrentPlan(BINDING, owner.trust(), owner.result().operationId()));
+    assertThat(retained.entries())
+        .allSatisfy(entry -> {
+          assertThat(entry.state()).isEqualTo(ProbeState.VERIFIED);
+          assertThat(entry.verificationReceipt().orElseThrow().receiptVersion()).isEqualTo(2);
+        });
+    assertThat(
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .readCurrentPromotionPrerequisites(
+                            BINDING, owner.trust(), owner.result().operationId(), freshInventory)))
+        .isEmpty();
+    assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(12L);
+    assertThat(count(context, "account_jwt_signer_promotion_operations")).isZero();
   }
 
   @Test
@@ -475,6 +562,291 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
         .contains(activeJwksPromotionReceipt.receiptDigest());
     assertThat(committed.privateReceipt()).isEqualTo(privatePromotionReceipt);
     assertThat(committed.publicReceipt()).isEqualTo(activeJwksPromotionReceipt);
+  }
+
+  @Test
+  void accountFixtureCanaryUsesMutualTlsAndTheActualStoredOwner() throws Exception {
+    TestContext context = newTestContext(null);
+    OwnerState owner = createOwnerState(context);
+    long now = databaseNow(context);
+    Clock clock = Clock.fixed(Instant.ofEpochSecond(now), java.time.ZoneOffset.UTC);
+    String uri = "spiffe://firemud/ns/" + BINDING.namespace() + "/sa/account-service";
+    String authority = AccountFixtureOwnPodReadinessClient.authority(BINDING.namespace());
+    Path store = tempDirectory.resolve("readiness-loopback.p12");
+    var keytool =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
+                "-genkeypair",
+                "-alias",
+                "account",
+                "-keyalg",
+                "RSA",
+                "-storetype",
+                "PKCS12",
+                "-keystore",
+                store.toString(),
+                "-storepass",
+                "fixture-only",
+                "-dname",
+                "CN=" + authority,
+                "-ext",
+                "SAN=dns:" + authority + ",uri:" + uri,
+                "-ext",
+                "EKU=serverAuth,clientAuth",
+                "-validity",
+                "1")
+            .redirectErrorStream(true)
+            .start();
+    assertThat(
+            new String(
+                keytool.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8))
+        .describedAs("keytool diagnostic")
+        .isNotNull();
+    assertThat(keytool.waitFor()).isZero();
+    var keys = java.security.KeyStore.getInstance("PKCS12");
+    try (var input = Files.newInputStream(store)) {
+      keys.load(input, "fixture-only".toCharArray());
+    }
+    var leaf = keys.getCertificate("account");
+    String pin = sha256(leaf.getPublicKey().getEncoded());
+    var keyManager = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    keyManager.init(keys, "fixture-only".toCharArray());
+    var trustStore = java.security.KeyStore.getInstance("PKCS12");
+    trustStore.load(null, null);
+    trustStore.setCertificateEntry("account", leaf);
+    var trustManager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trustManager.init(trustStore);
+
+    var materializer = org.mockito.Mockito.mock(AccountJwtSignerMaterializerTrustBinding.class);
+    var binding = org.mockito.Mockito.mock(AccountJwtSignerMaterializerTrustBinding.Binding.class);
+    org.mockito.Mockito.when(materializer.current()).thenReturn(java.util.Optional.of(binding));
+    org.mockito.Mockito.when(binding.accountBinding()).thenReturn(BINDING);
+    org.mockito.Mockito.when(binding.namespace()).thenReturn(BINDING.namespace());
+    org.mockito.Mockito.when(binding.environmentId()).thenReturn(BINDING.environmentId());
+    org.mockito.Mockito.when(binding.clusterId()).thenReturn(BINDING.clusterId());
+    org.mockito.Mockito.when(binding.expectedClusterIncarnationUid()).thenReturn(CLUSTER_UID);
+    org.mockito.Mockito.when(binding.expectedNamespaceUid()).thenReturn(NAMESPACE_UID);
+    org.mockito.Mockito.when(binding.bindingDigest()).thenReturn(TRUST_DIGEST);
+    org.mockito.Mockito.when(binding.configRevision()).thenReturn(TRUST_REVISION);
+    var api = org.mockito.Mockito.mock(AccountJwtJwksApiBinding.class);
+    var apiValue = org.mockito.Mockito.mock(AccountJwtJwksApiBinding.ParsedBinding.class);
+    org.mockito.Mockito.when(api.current()).thenReturn(apiValue);
+    org.mockito.Mockito.when(apiValue.namespace()).thenReturn(BINDING.namespace());
+    org.mockito.Mockito.when(apiValue.environmentId()).thenReturn(BINDING.environmentId());
+    org.mockito.Mockito.when(apiValue.clusterId()).thenReturn(BINDING.clusterId());
+    org.mockito.Mockito.when(apiValue.expectedClusterIncarnationUid()).thenReturn(CLUSTER_UID);
+    org.mockito.Mockito.when(apiValue.expectedNamespaceUid()).thenReturn(NAMESPACE_UID);
+    var guard =
+        new AccountJwtReadinessProbeOwnerWorkloadGuard(materializer, api, BINDING.namespace());
+    var inventory = org.mockito.Mockito.mock(AccountJwtValidatorInventorySource.class);
+    AtomicReference<InventorySnapshot> observed = new AtomicReference<>();
+    org.mockito.Mockito.when(
+            inventory.observe(org.mockito.ArgumentMatchers.any(ObservationContext.class)))
+        .thenAnswer(ignored -> observed.get());
+    var reader =
+        new AccountJwtReadinessProbeService(
+            owner.readiness(), context.transaction(), clock, inventory);
+    var jwks = owner.desiredJwks().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var source =
+        new AccountPublicJwksCache.SourceIdentity(
+            BINDING.environmentId(),
+            BINDING.clusterId(),
+            CLUSTER_UID,
+            BINDING.namespace(),
+            NAMESPACE_UID,
+            "99999999-9999-4999-8999-999999999999",
+            "fixture-r1",
+            "https://kubernetes.default.svc:443",
+            "a".repeat(64));
+    var cache =
+        new AccountPublicJwksCache(
+            () -> new AccountPublicJwksCache.PublicJwksSnapshot(source, jwks),
+            source,
+            clock,
+            Duration.ofSeconds(60));
+    AtomicReference<AccountFixtureJwtReadinessProbeEngine.ProtectedObservation> local =
+        new AtomicReference<>();
+    var engine =
+        new AccountFixtureJwtReadinessProbeEngine(
+            reader,
+            materializer,
+            local::get,
+            new AccountFixtureJwtReadinessProbeCrypto(
+                new AccountAsymmetricJwtVerifier(cache, clock), 1),
+            clock);
+    var server =
+        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+            .sslContext(
+                GrpcSslContexts.configure(
+                        io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder.forServer(
+                            keyManager))
+                    .trustManager(trustManager)
+                    .clientAuth(ClientAuth.REQUIRE)
+                    .build())
+            .addService(
+                AccountFixtureJwtReadinessReceiverGrpcService.bindFixture(
+                    guard, new AccountJwtReadinessProbeOwnerProtoMapper(), engine))
+            .build()
+            .start();
+    try {
+      var inventoryContext =
+          inTransaction(
+              context,
+              () ->
+                  owner.readiness().readCurrentInventoryObservationContext(BINDING, owner.trust()));
+      Instant planAt =
+          Instant.ofEpochSecond(
+              now
+                  - AccountJwtReadinessProbeRepository.MAX_VALIDATOR_CACHE_AGE_SECONDS
+                  - AccountJwtReadinessProbeRepository.PROBE_LIFETIME_SECONDS
+                  + BULK_READINESS_PLAN_HEADROOM_SECONDS);
+      var planning =
+          completeInventorySnapshot(
+              planAt, "127.0.0.1", inventoryContext, server.getPort(), uri, pin);
+      observed.set(
+          completeInventorySnapshot(
+              clock.instant(), "127.0.0.1", inventoryContext, server.getPort(), uri, pin));
+      var plan =
+          inTransaction(
+              context,
+              () -> owner.readiness().planCurrent(BINDING, owner.trust(), planAt, planning));
+      var harness = deliveryHarnessBinding(plan.expiresAtEpochSecond() + 600);
+      inTransaction(
+          context,
+          () ->
+              owner
+                  .readiness()
+                  .claimSingleDelivery(
+                      BINDING,
+                      owner.trust(),
+                      plan,
+                      harness,
+                      new PeerIdentity(harness.expectedPeerUri(), "f".repeat(64)),
+                      clock.instant()));
+      var canary =
+          plan.entries().stream()
+              .filter(entry ->
+                  entry.validatorId().equals("account-service")
+                      && entry.probeKind() == AccountMountedJwtSignerBundle.ProbeKind.CANARY)
+              .findFirst()
+              .orElseThrow();
+      Path privateMount = Files.createDirectory(tempDirectory.resolve("mtls-private"));
+      Path publicMount = Files.createDirectory(tempDirectory.resolve("mtls-public"));
+      Files.writeString(
+          privateMount.resolve("pending.key"),
+          privateBundleJson(owner.request(), owner.result(), owner.keyPair()));
+      Files.writeString(publicMount.resolve("jwks.json"), owner.desiredJwks());
+      var client =
+          new AccountFixtureOwnPodReadinessClient(
+              GrpcSslContexts.forClient().keyManager(keyManager).trustManager(trustManager).build(),
+              clock);
+      AccountMountedJwtSignerBundle.signReadinessProbeDigest(
+          privateMount,
+          Path.of("pending.key"),
+          publicMount,
+          Path.of("jwks.json"),
+          new AccountMountedJwtSignerBundle.ExpectedIdentity(
+              BINDING.environmentId(),
+              BINDING.clusterId(),
+              BINDING.namespace(),
+              plan.operationId().toString(),
+              canary.targetGeneration(),
+              canary.targetKid(),
+              owner.result().publicKeyFingerprint()),
+          new AccountMountedJwtSignerBundle.ReadinessProbeSigningSpec(
+              canary.validatorId(),
+              canary.probeKind(),
+              canary.tokenProfile(),
+              canary.audience(),
+              canary.jti(),
+              canary.targetGeneration(),
+              canary.targetKid(),
+              canary.plannedIssuedAtEpochSecond(),
+              canary.expiresAtEpochSecond()),
+          (digest, jwt) -> {
+            Instant issuedAt = Instant.ofEpochSecond(digest.issuedAtEpochSecond());
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .recordSigningAttempt(BINDING, owner.trust(), digest, issuedAt));
+            var issued =
+                inTransaction(
+                    context,
+                    () -> owner.readiness().recordIssued(BINDING, owner.trust(), digest, issuedAt));
+            var pod =
+                reader.readCurrentExpectedPods(BINDING, owner.trust(), issued).stream()
+                    .filter(value -> value.target().podIp().equals("127.0.0.1"))
+                    .findFirst()
+                    .orElseThrow();
+            var identity = ownerSelector(plan, issued, pod).localIdentity();
+            local.set(
+                new AccountFixtureJwtReadinessProbeEngine.ProtectedObservation(
+                    identity, source, sha256(jwks)));
+            var identityWire =
+                ReadinessReceiverLocalIdentity.newBuilder()
+                    .setValidatorId(identity.validatorId())
+                    .setDeploymentUid(identity.deploymentUid())
+                    .setPodUid(identity.podUid())
+                    .setPodIp(identity.podIp())
+                    .setDirectPodEndpoint(identity.directPodEndpoint())
+                    .setCanonicalServiceUri(identity.canonicalServiceUri())
+                    .setImage(identity.image())
+                    .setVerifierConfigSha256(identity.verifierConfigSha256())
+                    .setApplicabilityMatrixDigest(identity.applicabilityMatrixDigest())
+                    .setSourceInventoryRevision(identity.sourceInventoryRevision())
+                    .setSourceInventoryDigest(identity.sourceInventoryDigest())
+                    .setServerLeafSpkiSha256(identity.serverLeafSpkiSha256())
+                    .setAccountJwksSourceIdentity(
+                        AccountSourceIdentity.newBuilder()
+                            .setEnvironmentId(source.environmentId())
+                            .setClusterId(source.clusterId())
+                            .setClusterIncarnationUid(source.clusterIncarnationUid())
+                            .setNamespace(source.namespace())
+                            .setNamespaceUid(source.namespaceUid())
+                            .setConfigMapUid(source.configMapUid())
+                            .setBindingRevision(source.bindingRevision())
+                            .setApiServerOrigin(source.apiServerOrigin())
+                            .setServingCaSha256(source.servingCaSha256()))
+                    .setAccountJwksTrustBindingRevision(source.bindingRevision())
+                    .setAccountPublicJwksSha256(sha256(jwks))
+                    .build();
+            var invocation =
+                new AccountJwtReadinessReceiverInvocationPort.Invocation(
+                    plan.operationId(),
+                    plan.operationDigest(),
+                    plan.planDigest(),
+                    plan.planVersion(),
+                    plan.expiresAtEpochSecond(),
+                    issued.validatorId(),
+                    issued.tokenProfile(),
+                    issued.audience(),
+                    issued.probeKind(),
+                    pod.target().expectation(),
+                    issued.registryVersion(),
+                    issued.entryVersion(),
+                    issued.jti(),
+                    new String(jwt, java.nio.charset.StandardCharsets.US_ASCII),
+                    digest.compactTokenSha256(),
+                    issued.targetGeneration(),
+                    issued.targetKid(),
+                    java.util.Optional.empty(),
+                    java.util.Optional.empty(),
+                    issued.plannedIssuedAtEpochSecond(),
+                    issued.expiresAtEpochSecond(),
+                    pod.target());
+            var result =
+                new AccountFixtureOwnPodInvocationPort(client, () -> {}, ignored -> identityWire)
+                    .invoke(invocation);
+            assertThat(result.verifiedKid()).isEqualTo(issued.targetKid());
+            assertThat(result.podUid()).isEqualTo(pod.target().podUid());
+            reader.recordPodAcceptance(BINDING, owner.trust(), issued, pod, result);
+            assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(1L);
+          });
+    } finally {
+      server.shutdownNow().awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
+    }
   }
 
   @Test
@@ -1721,6 +2093,21 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       Path publicMount,
       AccountMountedJwtSignerBundle.ExpectedIdentity expectedIdentity)
       throws Exception {
+    return completeRemainingProbes(
+        context, owner, plan, inventory, privateMount, publicMount, expectedIdentity, false);
+  }
+
+  private static long completeRemainingProbes(
+      TestContext context,
+      OwnerState owner,
+      ReadinessProbePlan plan,
+      InventorySnapshot inventory,
+      Path privateMount,
+      Path publicMount,
+      AccountMountedJwtSignerBundle.ExpectedIdentity expectedIdentity,
+      boolean firstFixtureReceipt)
+      throws Exception {
+    boolean fixturePending = firstFixtureReceipt;
     long expectedPodReceiptCount = 0;
     for (ProbeEntry planned : plan.entries()) {
       ProbeEntry current =
@@ -1792,7 +2179,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       expectedPodReceiptCount += pods.size();
       for (ExpectedPod pod : pods) {
         ProbeEntry currentEvidence = issued;
-        var acceptance = testAcceptance(currentEvidence, pod, databaseNow(context));
+        var acceptance =
+            fixturePending
+                ? fixtureAcceptance(currentEvidence, pod, databaseNow(context))
+                : testAcceptance(currentEvidence, pod, databaseNow(context));
+        fixturePending = false;
         issued =
             inTransaction(
                 context,
@@ -2548,7 +2939,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       ExpectedPod expectedPod,
       AuthenticatedAcceptance acceptance) {
     Map<String, Object> digestFields = new LinkedHashMap<>();
-    digestFields.put("domain", "account-jwt-readiness-per-pod-receipt/v1");
+    digestFields.put(
+        "domain",
+        acceptance.receiverAuthenticated()
+            ? "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2"
+            : "account-jwt-readiness-per-pod-receipt/v1");
     digestFields.put("rotationOperationId", entry.rotationOperationId().toString());
     digestFields.put("planDigest", entry.planDigest());
     digestFields.put("validatorId", entry.validatorId());
@@ -2736,6 +3131,23 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
         "Database clock query returned no row.");
   }
 
+  private static AuthenticatedAcceptance fixtureAcceptance(
+      ProbeEntry entry, ExpectedPod pod, long observedAtEpochSecond) {
+    var target = pod.target();
+    return AccountJwtReadinessReceiverInvocationPort.fixtureAcceptance(
+        target.podUid(),
+        target.exactPodEndpoint().orElseThrow().toString(),
+        target.image(),
+        target.verifierConfigSha256(),
+        target.canonicalServiceUri().orElseThrow(),
+        target.podLeafSpkiSha256().orElseThrow(),
+        entry.jti(),
+        entry.compactTokenSha256().orElseThrow(),
+        entry.targetKid(),
+        target.expectation(),
+        observedAtEpochSecond);
+  }
+
   private static AuthenticatedAcceptance testAcceptance(
       ProbeEntry entry, ExpectedPod expectedPod, long observedAtEpochSecond) {
     return testAcceptance(entry, expectedPod, observedAtEpochSecond, entry.targetKid());
@@ -2844,11 +3256,26 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
 
   private static InventorySnapshot completeInventorySnapshot(
       Instant observedAt, String firstAccountPodIp, ObservationContext observationContext) {
+    return completeInventorySnapshot(
+        observedAt,
+        firstAccountPodIp,
+        observationContext,
+        9443,
+        "spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator",
+        "5".repeat(64));
+  }
+
+  private static InventorySnapshot completeInventorySnapshot(
+      Instant observedAt,
+      String firstAccountPodIp,
+      ObservationContext observationContext,
+      int port,
+      String fixtureUri,
+      String fixturePin) {
     String accountImage = "registry.example/account-validator@sha256:" + "1".repeat(64);
     String gameSessionImage = "registry.example/game-session-validator@sha256:" + "3".repeat(64);
     String accountConfigDigest = "2".repeat(64);
     String gameSessionConfigDigest = "4".repeat(64);
-    String accountServiceUri = "spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator";
     String gameSessionServiceUri = "spiffe://firemud/ns/firemud-prod/sa/game-session-jwt-validator";
     List<ProfileExpectation> accountProfiles =
         List.of(
@@ -2866,11 +3293,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
                 "acct1",
                 firstAccountPodIp,
-                9443,
+                port,
                 accountImage,
                 accountConfigDigest,
-                accountServiceUri,
-                "5".repeat(64)),
+                fixtureUri,
+                fixturePin),
             inventoryPod(
                 "account-b",
                 "88888888-8888-4888-8888-888888888888",
@@ -2878,10 +3305,10 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
                 "acct1",
                 "10.11.0.12",
-                9443,
+                port,
                 accountImage,
                 accountConfigDigest,
-                accountServiceUri,
+                fixtureUri,
                 "6".repeat(64)));
     List<PodObservation> gameSessionPods =
         List.of(
@@ -2927,7 +3354,7 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 List.of()));
     List<Map<String, Object>> validatorMaps =
         List.of(
-            inventoryValidatorMap(validators.get(0), accountServiceUri, 9443),
+            inventoryValidatorMap(validators.get(0), fixtureUri, port),
             inventoryValidatorMap(validators.get(1), gameSessionServiceUri, 9444));
     Map<String, Object> preimage = new LinkedHashMap<>();
     preimage.put("domain", "firemud-account-validator-inventory/v2");

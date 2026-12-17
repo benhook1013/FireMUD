@@ -3,26 +3,30 @@ package net.firedevops.firemud.socialgroups.runtimecatalog;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
+import java.util.function.Function;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.runtimecatalog.RuntimeFamilyCatalogReadGuard;
+import net.firedevops.firemud.common.social.SocialRuntimeFamilyCatalog.Evidence;
 import net.firedevops.firemud.common.social.SocialRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.common.social.SocialRuntimeFamilyCatalogCodec;
 import net.firedevops.firemud.socialgroups.v1.ReadSocialRuntimeFamilyCatalogRequest;
 import net.firedevops.firemud.socialgroups.v1.ReadSocialRuntimeFamilyCatalogResponse;
 import net.firedevops.firemud.socialgroups.v1.SocialRuntimeFamilyCatalogReadServiceGrpc;
 
-/**
- * Manual, unregistered, exact Game Session workload read. Authentication precedes decode and SQL.
- */
+/** Exact Game Session workload catalog read. Authentication precedes decode and SQL. */
 public final class SocialRuntimeFamilyCatalogReadGrpcService
     extends SocialRuntimeFamilyCatalogReadServiceGrpc
         .SocialRuntimeFamilyCatalogReadServiceImplBase {
-  private final SocialRuntimeFamilyCatalogRepository repository;
+  private final Function<Request, Evidence> read;
   private final String namespace;
 
   public SocialRuntimeFamilyCatalogReadGrpcService(
       SocialRuntimeFamilyCatalogRepository repository, String namespace) {
-    this.repository = Objects.requireNonNull(repository, "repository");
+    this(Objects.requireNonNull(repository, "repository")::read, namespace);
+  }
+
+  SocialRuntimeFamilyCatalogReadGrpcService(Function<Request, Evidence> read, String namespace) {
+    this.read = Objects.requireNonNull(read, "read");
     if (!GrpcPeerIdentity.isValidNamespace(namespace)) {
       throw new IllegalArgumentException("Fixed Social workload namespace required");
     }
@@ -63,7 +67,7 @@ public final class SocialRuntimeFamilyCatalogReadGrpcService
     }
     ReadSocialRuntimeFamilyCatalogResponse response;
     try {
-      response = SocialRuntimeFamilyCatalogCodec.toResponse(request, repository.read(request));
+      response = SocialRuntimeFamilyCatalogCodec.toResponse(request, read.apply(request));
     } catch (SocialRuntimeFamilyCatalogRepository.CatalogConflictException
         | IllegalArgumentException invalid) {
       refuse(observer, Status.FAILED_PRECONDITION, "Social catalog is changed or inconsistent");

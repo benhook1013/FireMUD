@@ -1,6 +1,7 @@
 package unit.net.firedevops.firemud.common.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.Empty;
 import io.grpc.Metadata;
@@ -11,9 +12,11 @@ import io.grpc.Status;
 import io.grpc.stub.AbstractStub;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
+import io.jsonwebtoken.security.SignatureException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.config.CommonSecurityServletAutoConfiguration;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
@@ -22,8 +25,11 @@ import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.security.GrpcAuthProperties;
 import net.firedevops.firemud.common.security.HttpAuthProperties;
 import net.firedevops.firemud.common.security.HttpJwtAuthInterceptor;
+import net.firedevops.firemud.common.security.JwtAuthProperties;
 import net.firedevops.firemud.common.security.JwtUtil;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -168,6 +174,73 @@ class CommonSecurityAutoConfigurationTest {
           Jws<Claims> claims = jwtUtil.parseToken(token);
           assertThat(claims.getPayload().getSubject()).isEqualTo("user");
         });
+  }
+
+  @Test
+  void kindReceiversUseDistinctInMemoryLegacyKeys() {
+    kindReceiverContext()
+        .withPropertyValues("spring.profiles.active=installed-play-kind,local-fixture")
+        .run(account -> {
+          assertThat(account).hasSingleBean(JwtUtil.class);
+          assertThat(account.getBean(JwtAuthProperties.class).getJwtSecret()).isNull();
+          JwtUtil accountJwt = account.getBean(JwtUtil.class);
+          String token = accountJwt.generateToken("demo", Map.of());
+          assertThat(accountJwt.parseToken(token).getPayload().getSubject()).isEqualTo("demo");
+
+          kindReceiverContext()
+              .withPropertyValues(
+                  "spring.application.name=game-session-service",
+                  "spring.profiles.active=installed-play-kind,run-owned-kind-runtime-catalog,installed-play-first-open-only")
+              .run(gameSession -> {
+                assertThat(gameSession).hasSingleBean(JwtUtil.class);
+                assertThatThrownBy(() -> gameSession.getBean(JwtUtil.class).parseToken(token))
+                    .isInstanceOf(SignatureException.class);
+              });
+        });
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED=false",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=false",
+        "FIREMUD_GRPC_WORKLOAD_NAMESPACE=production",
+        "FIREMUD_JWT_VERIFIER_CONFIG=",
+        "spring.application.name=world-management-service",
+        "spring.profiles.active=installed-play-kind,prod",
+        "spring.profiles.active=installed-play-kind,installed-play-first-open-only",
+        "spring.profiles.active=dev"
+      })
+  void kindReceiverLegacyKeyRequiresEveryFixtureCondition(String overridingProperty) {
+    kindReceiverContext()
+        .withPropertyValues(overridingProperty)
+        .run(ctx -> {
+          assertThat(ctx).hasFailed();
+          assertThat(ctx.getStartupFailure())
+              .hasRootCauseMessage(
+                  "firemud.auth.jwt-secret or firemud.auth.jwt-secret-path must be set");
+        });
+  }
+
+  @Test
+  void installedSignerFixtureRejectsAnInjectedSharedJwtSecret() {
+    kindReceiverContext()
+        .withPropertyValues("firemud.auth.jwt-secret=must-not-be-used-by-installed-signer-fixture")
+        .run(ctx -> {
+          assertThat(ctx).hasFailed();
+          assertThat(ctx.getStartupFailure())
+              .hasRootCauseMessage("Installed signer fixture does not accept a shared JWT secret");
+        });
+  }
+
+  private ApplicationContextRunner kindReceiverContext() {
+    return contextRunner.withPropertyValues(
+        "spring.application.name=account-service",
+        "spring.profiles.active=installed-play-kind",
+        "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED=true",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true",
+        "FIREMUD_GRPC_WORKLOAD_NAMESPACE=dev",
+        "FIREMUD_JWT_VERIFIER_CONFIG={}");
   }
 
   @Test

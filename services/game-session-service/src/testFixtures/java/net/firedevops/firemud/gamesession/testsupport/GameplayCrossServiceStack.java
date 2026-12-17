@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.EnumMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -211,34 +212,24 @@ public final class GameplayCrossServiceStack implements AutoCloseable {
       clearDefaultDemoAdmissionBinding(jdbc, tenantId);
     }
     jdbc.execute("TRUNCATE TABLE runtime_region_status RESTART IDENTITY");
-    // This is a disposable Testcontainers baseline reset, not runtime/bootstrap behavior. Keep
-    // the FK descendants explicit and temporarily suspend only the launch-evidence, retained
-    // actor-core, Human and fixture runtime-completion TRUNCATE guards inside the same
-    // transaction; production SQL retains all four.
+    // Reset the explicit FK closure in the disposable test database. Keep each
+    // TRUNCATE guard's original state, including when PostgreSQL rolls back the reset.
     TransactionTemplate baselineReset =
         new TransactionTemplate(gameSession.bean(PlatformTransactionManager.class));
-    BaselineTruncateGuardStates originalGuardStates =
+    Map<BaselineTruncateGuard, String> originalGuardStates =
         baselineReset.execute(status -> {
-          BaselineTruncateGuardStates originalStates =
-              new BaselineTruncateGuardStates(
-                  requireOriginalTruncateGuardState(jdbc, BaselineTruncateGuard.CANONICAL_LAUNCH),
-                  requireOriginalTruncateGuardState(
-                      jdbc, BaselineTruncateGuard.AUTHORED_ACTOR_CORE),
-                  requireOriginalTruncateGuardState(
-                      jdbc, BaselineTruncateGuard.HUMAN_RUNTIME_COMPLETION),
-                  requireOriginalTruncateGuardState(
-                      jdbc, BaselineTruncateGuard.FIXTURE_RUNTIME_COMPLETION));
-          disableTruncateGuard(jdbc, BaselineTruncateGuard.CANONICAL_LAUNCH);
-          requireTruncateGuardState(jdbc, BaselineTruncateGuard.CANONICAL_LAUNCH, "D");
-          disableTruncateGuard(jdbc, BaselineTruncateGuard.AUTHORED_ACTOR_CORE);
-          requireTruncateGuardState(jdbc, BaselineTruncateGuard.AUTHORED_ACTOR_CORE, "D");
-          disableTruncateGuard(jdbc, BaselineTruncateGuard.HUMAN_RUNTIME_COMPLETION);
-          requireTruncateGuardState(jdbc, BaselineTruncateGuard.HUMAN_RUNTIME_COMPLETION, "D");
-          disableTruncateGuard(jdbc, BaselineTruncateGuard.FIXTURE_RUNTIME_COMPLETION);
-          requireTruncateGuardState(jdbc, BaselineTruncateGuard.FIXTURE_RUNTIME_COMPLETION, "D");
+          Map<BaselineTruncateGuard, String> originalStates =
+              new EnumMap<>(BaselineTruncateGuard.class);
+          for (BaselineTruncateGuard guard : BaselineTruncateGuard.values()) {
+            originalStates.put(guard, requireOriginalTruncateGuardState(jdbc, guard));
+            disableTruncateGuard(jdbc, guard);
+            requireTruncateGuardState(jdbc, guard, "D");
+          }
           jdbc.execute(
               """
               TRUNCATE TABLE
+                  game_session_run_owned_fixture_cleanup_ack,
+                  game_session_run_owned_fixture_drain,
                   game_session_run_owned_fixture_runtime_completion,
                   game_session_canonical_human_runtime_completion,
                   gs_original_start_session_authored_actor_core_retention,
@@ -252,48 +243,13 @@ public final class GameplayCrossServiceStack implements AutoCloseable {
                   game_instances
               RESTART IDENTITY
               """);
-          // PostgreSQL rolls back this transactional trigger change if TRUNCATE fails,
-          // preserving
-          // the real guard failure instead of masking it with a re-enable attempt on an aborted
-          // transaction.
-          restoreTruncateGuard(
-              jdbc, BaselineTruncateGuard.CANONICAL_LAUNCH, originalStates.canonicalLaunch());
-          requireTruncateGuardState(
-              jdbc, BaselineTruncateGuard.CANONICAL_LAUNCH, originalStates.canonicalLaunch());
-          restoreTruncateGuard(
-              jdbc, BaselineTruncateGuard.AUTHORED_ACTOR_CORE, originalStates.authoredActorCore());
-          requireTruncateGuardState(
-              jdbc, BaselineTruncateGuard.AUTHORED_ACTOR_CORE, originalStates.authoredActorCore());
-          restoreTruncateGuard(
-              jdbc,
-              BaselineTruncateGuard.HUMAN_RUNTIME_COMPLETION,
-              originalStates.humanRuntimeCompletion());
-          requireTruncateGuardState(
-              jdbc,
-              BaselineTruncateGuard.HUMAN_RUNTIME_COMPLETION,
-              originalStates.humanRuntimeCompletion());
-          restoreTruncateGuard(
-              jdbc,
-              BaselineTruncateGuard.FIXTURE_RUNTIME_COMPLETION,
-              originalStates.fixtureRuntimeCompletion());
-          requireTruncateGuardState(
-              jdbc,
-              BaselineTruncateGuard.FIXTURE_RUNTIME_COMPLETION,
-              originalStates.fixtureRuntimeCompletion());
+          originalStates.forEach((guard, state) -> {
+            restoreTruncateGuard(jdbc, guard, state);
+            requireTruncateGuardState(jdbc, guard, state);
+          });
           return originalStates;
         });
-    requireTruncateGuardState(
-        jdbc, BaselineTruncateGuard.CANONICAL_LAUNCH, originalGuardStates.canonicalLaunch());
-    requireTruncateGuardState(
-        jdbc, BaselineTruncateGuard.AUTHORED_ACTOR_CORE, originalGuardStates.authoredActorCore());
-    requireTruncateGuardState(
-        jdbc,
-        BaselineTruncateGuard.HUMAN_RUNTIME_COMPLETION,
-        originalGuardStates.humanRuntimeCompletion());
-    requireTruncateGuardState(
-        jdbc,
-        BaselineTruncateGuard.FIXTURE_RUNTIME_COMPLETION,
-        originalGuardStates.fixtureRuntimeCompletion());
+    originalGuardStates.forEach((guard, state) -> requireTruncateGuardState(jdbc, guard, state));
     if (characterIds.length > 0) {
       clearScreenBuffers(tenantId, gameplayInstanceId, characterIds);
     }
@@ -323,7 +279,19 @@ public final class GameplayCrossServiceStack implements AutoCloseable {
     FIXTURE_RUNTIME_COMPLETION(
         "run-owned fixture runtime completion",
         "game_session_run_owned_fixture_runtime_completion",
-        "gs_run_owned_fixture_runtime_completion_no_truncate");
+        "gs_run_owned_fixture_runtime_completion_no_truncate"),
+    FIXTURE_DRAIN(
+        "run-owned fixture drain",
+        "game_session_run_owned_fixture_drain",
+        "gs_fixture_drain_no_truncate"),
+    FIXTURE_CLEANUP_ACK(
+        "run-owned fixture cleanup acknowledgement",
+        "game_session_run_owned_fixture_cleanup_ack",
+        "gs_fixture_cleanup_ack_no_truncate"),
+    FIXTURE_CLOSED_POINTER(
+        "run-owned fixture closed admission pointer",
+        "gameplay_admission_pointer",
+        "gs_fixture_closed_pointer_no_truncate");
 
     private final String description;
     private final String tableName;
@@ -335,12 +303,6 @@ public final class GameplayCrossServiceStack implements AutoCloseable {
       this.triggerName = triggerName;
     }
   }
-
-  private record BaselineTruncateGuardStates(
-      String canonicalLaunch,
-      String authoredActorCore,
-      String humanRuntimeCompletion,
-      String fixtureRuntimeCompletion) {}
 
   private static String requireOriginalTruncateGuardState(
       JdbcTemplate jdbc, BaselineTruncateGuard guard) {

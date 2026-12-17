@@ -296,6 +296,10 @@ class AccountJwtValidatorInventorySourceTest {
   void returnsOnlyStableActualPodAndDeploymentIdentitiesAsNonAuthorizingEvidence()
       throws Exception {
     Fixture fixture = new Fixture();
+    JsonNode podList = JSON.readTree(podListJson());
+    ObjectNode pod = (ObjectNode) podList.path("items").get(0);
+    pod.remove(List.of("apiVersion", "kind"));
+    fixture.stubPods(new ApiResponse(200, JSON.writeValueAsBytes(podList)));
 
     InventorySnapshot snapshot = fixture.source.observe();
 
@@ -340,6 +344,10 @@ class AccountJwtValidatorInventorySourceTest {
     assertThat(later.observedAt()).isAfter(first.observedAt());
     assertThat(later.digest()).isEqualTo(first.digest());
     assertThat(later.canonicalBytes()).containsExactly(first.canonicalBytes());
+
+    ObservationContext context = initialObservationContext();
+    assertThat(fixture.source.observeReady(context).digest())
+        .isEqualTo(fixture.source.observe(context).digest());
   }
 
   @Test
@@ -376,6 +384,9 @@ class AccountJwtValidatorInventorySourceTest {
     fixture.stubNotReadyCandidates();
 
     assertUnavailable(fixture);
+    assertThatThrownBy(() -> fixture.source.observeReady(initialObservationContext()))
+        .isInstanceOf(InventoryUnavailableException.class)
+        .hasNoCause();
     assertThatThrownBy(() ->
             fixture.source.observe(
                 new ObservationContext(

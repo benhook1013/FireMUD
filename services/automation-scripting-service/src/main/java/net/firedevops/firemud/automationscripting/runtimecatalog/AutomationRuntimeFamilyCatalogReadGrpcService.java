@@ -3,9 +3,11 @@ package net.firedevops.firemud.automationscripting.runtimecatalog;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
+import java.util.function.Function;
 import net.firedevops.firemud.automationscripting.v1.AutomationRuntimeFamilyCatalogReadServiceGrpc;
 import net.firedevops.firemud.automationscripting.v1.ReadAutomationRuntimeFamilyCatalogRequest;
 import net.firedevops.firemud.automationscripting.v1.ReadAutomationRuntimeFamilyCatalogResponse;
+import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.Evidence;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalogCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -15,12 +17,17 @@ import net.firedevops.firemud.common.runtimecatalog.RuntimeFamilyCatalogReadGuar
 public final class AutomationRuntimeFamilyCatalogReadGrpcService
     extends AutomationRuntimeFamilyCatalogReadServiceGrpc
         .AutomationRuntimeFamilyCatalogReadServiceImplBase {
-  private final AutomationRuntimeFamilyCatalogRepository repository;
+  private final Function<Request, Evidence> readCatalog;
   private final String namespace;
 
   public AutomationRuntimeFamilyCatalogReadGrpcService(
       AutomationRuntimeFamilyCatalogRepository repository, String namespace) {
-    this.repository = Objects.requireNonNull(repository, "repository");
+    this(Objects.requireNonNull(repository, "repository")::read, namespace);
+  }
+
+  AutomationRuntimeFamilyCatalogReadGrpcService(
+      Function<Request, Evidence> readCatalog, String namespace) {
+    this.readCatalog = Objects.requireNonNull(readCatalog, "readCatalog");
     if (!GrpcPeerIdentity.isValidNamespace(namespace))
       throw new IllegalArgumentException("Fixed workload namespace required");
     this.namespace = namespace;
@@ -60,7 +67,8 @@ public final class AutomationRuntimeFamilyCatalogReadGrpcService
     }
     ReadAutomationRuntimeFamilyCatalogResponse response;
     try {
-      response = AutomationRuntimeFamilyCatalogCodec.toResponse(request, repository.read(request));
+      response =
+          AutomationRuntimeFamilyCatalogCodec.toResponse(request, readCatalog.apply(request));
     } catch (AutomationRuntimeFamilyCatalogRepository.CatalogConflictException
         | IllegalArgumentException invalid) {
       refuse(

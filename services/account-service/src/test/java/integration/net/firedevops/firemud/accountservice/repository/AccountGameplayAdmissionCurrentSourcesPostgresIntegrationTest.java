@@ -145,6 +145,7 @@ import net.firedevops.firemud.common.tenant.FreshTenantCreatorEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
+import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
@@ -4284,8 +4285,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
               .withAuthentication(ISSUER_OWNER, ISSUER_OWNER_PASSWORD)
               .build();
       issuerUri.setTimeout(Duration.ofSeconds(5));
-      issuerOwnerClient = RedisClient.create(issuerUri);
-      issuerOwnerClient.setOptions(ClientOptions.builder().autoReconnect(false).build());
+      issuerOwnerClient = PinnedRedisClient.create(issuerUri);
 
       RedisURI accountUri =
           RedisURI.Builder.redis("127.0.0.1", primaryPort)

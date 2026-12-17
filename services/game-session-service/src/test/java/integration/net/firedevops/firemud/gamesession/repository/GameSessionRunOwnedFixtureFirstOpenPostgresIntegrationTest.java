@@ -20,6 +20,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunch
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTestFixtures;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionIntentRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
+import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository.CanonicalInitialAdmissionReconciliationRequiredException;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissionPointerRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanceLaunchRepository;
@@ -217,7 +218,37 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
         .isEqualTo("STARTING");
 
-    var completion = f.transactions.execute(status -> f.completions.complete(request, worldProof));
+    var completion =
+        f.transactions.execute(status -> {
+          String schema = f.dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
+          String role = "runtime_writer_" + UUID.randomUUID().toString().replace("-", "");
+          f.dsl.execute("CREATE ROLE {0} NOLOGIN", DSL.name(role));
+          f.dsl.execute("GRANT USAGE ON SCHEMA {0} TO {1}", DSL.name(schema), DSL.name(role));
+          f.dsl.execute(
+              "GRANT SELECT ON ALL TABLES IN SCHEMA {0} TO {1}", DSL.name(schema), DSL.name(role));
+          f.dsl.execute(
+              "GRANT UPDATE ON game_session_run_owned_fixture_runtime_completion,"
+                  + " game_session_canonical_initial_admission_attempt,"
+                  + " game_session_canonical_instance_launch, game_session_tenant_scope_reservation TO {0}",
+              DSL.name(role));
+          f.dsl.execute(
+              "GRANT INSERT ON game_session_run_owned_fixture_runtime_completion TO {0}",
+              DSL.name(role));
+          f.dsl.execute(
+              "GRANT UPDATE (status, row_version) ON game_instances TO {0}", DSL.name(role));
+          f.dsl.execute("SET LOCAL ROLE {0}", DSL.name(role));
+          assertThat(
+                  f.dsl
+                      .fetchSingle(
+                          "SELECT has_any_column_privilege("
+                              + "'game_session_canonical_binding_transition', 'UPDATE'),"
+                              + " has_function_privilege("
+                              + "'reject_runtime_row_mutation_during_lease_bound_binding()',"
+                              + " 'EXECUTE')")
+                      .intoArray())
+              .containsExactly(false, false);
+          return f.completions.complete(request, worldProof);
+        });
     assertThat(completion.capturedStartingRowVersion()).isZero();
     assertThat(completion.completedRunningRowVersion()).isEqualTo(1L);
     assertThat(completion.fixtureProvenanceDigest()).isEqualTo(provenance);
@@ -288,9 +319,9 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
         f.admissions.readCurrentOpenSnapshotForRealm(
             NAMESPACE, catalog.tenantId(), catalog.realmId());
     assertThat(snapshot.ownerProof()).isEqualTo(proof);
-    var targets =
-        new CanonicalPlayerRouteReadService(NAMESPACE, f.catalogs, f.admissions, f.launches)
-            .readVisiblePublicProductionTargets();
+    var routes =
+        new CanonicalPlayerRouteReadService(NAMESPACE, f.catalogs, f.admissions, f.launches);
+    var targets = routes.readVisiblePublicProductionTargets();
     assertThat(targets).hasSize(1);
     assertThat(targets.get(0).realmId()).isEqualTo(catalog.realmId());
     assertThat(targets.get(0).initialAdmissionRequestId()).isEqualTo(requestId);
@@ -315,6 +346,183 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
         .isEqualTo("RUNNING");
     assertThat(replayCompletion(f, request, worldProof)).isEqualTo(completion);
+
+    String terminationRequestId = "fixture-termination";
+    long runningVersion = completion.completedRunningRowVersion() + 2;
+    long pointerVersion = targets.getFirst().pointerVersion();
+    String beginDrain = "SELECT gs_begin_run_owned_fixture_draining(?, ?, ?, ?, ?, ?, ?, ?)";
+    String readDrain = "SELECT gs_read_run_owned_fixture_draining(?, ?, ?, ?, ?, ?, ?, ?)";
+    assertThatThrownBy(() ->
+            f.dsl.fetchSingle(
+                beginDrain,
+                NAMESPACE,
+                catalog.tenantId(),
+                catalog.realmId(),
+                launch.gameInstanceUuid(),
+                ACTIVE_EPOCH,
+                runningVersion - 1,
+                pointerVersion,
+                terminationRequestId))
+        .hasStackTraceContaining("exact completed RUNNING and OPEN compare-and-set");
+    assertThatThrownBy(() ->
+            f.dsl.fetchSingle(
+                beginDrain,
+                NAMESPACE,
+                catalog.tenantId(),
+                catalog.realmId(),
+                uuid(1401),
+                ACTIVE_EPOCH,
+                runningVersion,
+                pointerVersion,
+                terminationRequestId))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertThatThrownBy(() ->
+            f.dsl.fetchSingle(
+                beginDrain,
+                "other-namespace",
+                catalog.tenantId(),
+                catalog.realmId(),
+                launch.gameInstanceUuid(),
+                ACTIVE_EPOCH,
+                runningVersion,
+                pointerVersion,
+                terminationRequestId))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertThatThrownBy(
+            () -> f.dsl.execute("UPDATE gameplay_admission_pointer SET representation_version = 4"))
+        .hasStackTraceContaining("Canonical OPEN pointer is immutable");
+
+    Object[] exactDrain = {
+      NAMESPACE,
+      catalog.tenantId(),
+      catalog.realmId(),
+      launch.gameInstanceUuid(),
+      ACTIVE_EPOCH,
+      runningVersion,
+      pointerVersion,
+      terminationRequestId
+    };
+    f.transactions.executeWithoutResult(status -> {
+      assertThat(f.dsl.fetchSingle(beginDrain, exactDrain).get(0, Boolean.class)).isTrue();
+      assertThat(f.dsl.fetchSingle(readDrain, exactDrain).get(0, byte[].class)).isNull();
+    });
+    assertThat(runtimeStatus(f, association.gameSessionTenantId(), launch.gameInstanceId()))
+        .isEqualTo("STOPPING");
+    assertThat(f.dsl.fetchSingle(beginDrain, exactDrain).get(0, Boolean.class)).isFalse();
+    byte[] receipt = f.dsl.fetchSingle(readDrain, exactDrain).get(0, byte[].class);
+    assertThat(receipt)
+        .isEqualTo(
+            f.dsl
+                .fetchSingle(
+                    """
+                    SELECT convert_to(jsonb_build_object(
+                        'schema','firemud.game-session-run-owned-fixture-draining/v1',
+                        'namespace',?::varchar,'canonicalTenantId',?::uuid,
+                        'canonicalGameInstanceId',?::uuid,'gameSessionTenantId',?::bigint,
+                        'gameSessionGameInstanceId',?::bigint,'terminationRequestId',?::varchar,
+                        'status','STOPPING','worldLifecycleEpoch',?::bigint,
+                        'fixtureProvenanceDigest',?::varchar)::text,'UTF8')
+                    """,
+                    NAMESPACE,
+                    catalog.tenantId(),
+                    launch.gameInstanceUuid(),
+                    association.gameSessionTenantId(),
+                    launch.gameInstanceId(),
+                    terminationRequestId,
+                    ACTIVE_EPOCH,
+                    provenance)
+                .get(0, byte[].class));
+    assertThat(f.dsl.fetchSingle(readDrain, exactDrain).get(0, byte[].class)).isEqualTo(receipt);
+    assertThatThrownBy(() ->
+            f.dsl.fetchSingle(
+                beginDrain,
+                NAMESPACE,
+                catalog.tenantId(),
+                catalog.realmId(),
+                launch.gameInstanceUuid(),
+                ACTIVE_EPOCH,
+                runningVersion,
+                pointerVersion,
+                "second-termination"))
+        .hasStackTraceContaining("conflicts with the retained operation");
+    assertThatThrownBy(() ->
+            f.dsl.execute(
+                "UPDATE game_instances SET status = 'RUNNING', row_version = row_version + 1 "
+                    + "WHERE tenant_id = ? AND id = ?",
+                association.gameSessionTenantId(),
+                launch.gameInstanceId()))
+        .hasStackTraceContaining("Frozen fixture drain cannot be changed or compensated");
+    assertThat(f.dsl.fetchSingle("SELECT * FROM gameplay_admission_pointer").intoMap())
+        .containsEntry("admission_state", "CLOSED")
+        .containsEntry("pointer_version", pointerVersion + 1)
+        .containsEntry("playable_state_namespace_id", catalog.playableStateNamespaceId())
+        .containsEntry("game_instance_id", null)
+        .containsEntry("canonical_game_instance_id", null);
+    assertThat(routes.matchesCurrentTarget(targets.getFirst())).isFalse();
+    assertThatThrownBy(() ->
+            f.transactions.execute(status -> f.admissions.lockExactCurrentOpenSnapshot(snapshot)))
+        .isInstanceOf(CanonicalInitialAdmissionReconciliationRequiredException.class);
+    assertThat(f.admissions.read(NAMESPACE, requestId).orElseThrow()).isEqualTo(proof);
+    byte[] worldSnapshot =
+        f.dsl
+            .fetchSingle(
+                """
+                WITH catalog AS (
+                    SELECT catalog_epoch,catalog_digest FROM game_session_runtime_family_catalog_epoch
+                    ORDER BY catalog_epoch DESC LIMIT 1
+                ), families AS (
+                    SELECT jsonb_agg(jsonb_build_object('familyId',id,'catalogSourceId','gs-sql',
+                        'replacementClass',CASE id WHEN 'game_instances' THEN 'S3' ELSE 'S1' END,
+                        'cleanupContract',jsonb_build_object(
+                            'operation','gs-cleanup-run-owned-first-open/v1',
+                            'requestIdentity','world-runtime-termination-snapshot/v1',
+                            'acknowledgement','gs-run-owned-first-open-cleanup-ack/v1',
+                            'retention','gs-run-owned-first-open-retain-namespace-and-history/v1'))) AS entries
+                    FROM unnest(ARRAY['game_instances','game_session_canonical_realm_catalog',
+                        'gameplay_admission_pointer','gameplay_tenant_shared_playable_state_namespace']) id
+                )
+                SELECT convert_to(jsonb_build_object(
+                    'schema','firemud.world-fixture-termination-owner-snapshot/v1',
+                    'namespace',?::text,'canonicalTenantId',?::uuid,'canonicalGameInstanceId',?::uuid,
+                    'playableStateNamespaceId',?::uuid,'playableStateScope','SHARED',
+                    'lifecycleEpoch',?::bigint,'terminationRequestId',?::text,'registryRevision',1,
+                    'artifactDigest',?::text,'requiredOwners',jsonb_build_array(jsonb_build_object(
+                        'ownerId','game-session-service','containerKind','APPLICATION',
+                        'workloadName','game-session-service','containerName','game-session-service',
+                        'catalogSources',jsonb_build_array(jsonb_build_object('sourceId','gs-sql',
+                            'contract','game-session-runtime-family-catalog/v1',
+                            'epoch',catalog_epoch::text,'digest',catalog_digest)),'families',entries)))::text,'UTF8')
+                FROM catalog CROSS JOIN families
+                """,
+                NAMESPACE,
+                catalog.tenantId(),
+                launch.gameInstanceUuid(),
+                catalog.playableStateNamespaceId(),
+                ACTIVE_EPOCH + 1,
+                terminationRequestId,
+                "sha256:" + "d".repeat(64))
+            .get(0, byte[].class);
+    String acknowledgeCleanup =
+        "SELECT gs_ack_run_owned_first_open_cleanup(?::varchar,?::uuid,?::bytea)";
+    String readCleanup =
+        "SELECT gs_read_run_owned_first_open_cleanup_ack(?::varchar,?::uuid,?::bytea)";
+    Object[] cleanup = {NAMESPACE, launch.gameInstanceUuid(), worldSnapshot};
+    assertThatThrownBy(() ->
+            f.dsl.fetchSingle(
+                acknowledgeCleanup,
+                NAMESPACE,
+                launch.gameInstanceUuid(),
+                "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+        .hasStackTraceContaining("World termination snapshot conflicts");
+    f.transactions.executeWithoutResult(status -> {
+      assertThat(f.dsl.fetchSingle(acknowledgeCleanup, cleanup).get(0, Boolean.class)).isTrue();
+      assertThat(f.dsl.fetchSingle(readCleanup, cleanup).get(0, byte[].class)).isNull();
+    });
+    byte[] cleanupReceipt = f.dsl.fetchSingle(readCleanup, cleanup).get(0, byte[].class);
+    assertThat(cleanupReceipt).isNotEmpty();
+    assertThat(f.dsl.fetchSingle(acknowledgeCleanup, cleanup).get(0, Boolean.class)).isFalse();
+    assertThat(f.dsl.fetchSingle(readCleanup, cleanup).get(0, byte[].class))
+        .isEqualTo(cleanupReceipt);
   }
 
   @Test

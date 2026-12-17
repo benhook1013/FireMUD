@@ -18,8 +18,8 @@ permissions:
 # GitHub rejects queue: max together with a cancelling run, so the workflow
 # group never cancels. Typed refresh tuples and protected commits queue every
 # pending request, so a main request cannot replace a pending develop
-# publication of the same commit. Each PR run has its own group here; the PR
-# build jobs below cancel the PR's older build at job level instead.
+# publication of the same commit. Each PR run has its own group here.
+# Only metadata admission queues across runs of the same PR merge.
 concurrency:
   group: runtime-images-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}-run-{1}', github.event.pull_request.number, github.run_id)) || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number != '' && github.event.client_payload.base_sha != '' && github.event.client_payload.head_sha != '' && github.event.client_payload.merge_sha != '' && format('pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.client_payload.pr_number, github.event.client_payload.base_sha, github.event.client_payload.head_sha, github.event.client_payload.merge_sha)) || (github.event_name == 'repository_dispatch' && format('repository-dispatch-run-{0}', github.run_id)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && format('ci-pr-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop') && format('protected-sha-{0}', github.event.workflow_run.head_sha)) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && format('protected-sha-{0}', github.sha)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && format('ci-push-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && format('metadata-{0}', github.run_id) || 'required' }}
   cancel-in-progress: false
@@ -121,6 +121,7 @@ jobs:
               ".env.sample",
               "dev-tools/certs/ensure-dev-certs.sh",
               "dev-tools/smoke/",
+              "dev-tools/hosted/account-bootstrap/installed-smoke/",
               "dev-tools/minio/",
             ];
             const fullRelevantFiles = new Set([
@@ -172,6 +173,12 @@ jobs:
 
   image-meta:
     name: Derive Runtime Image Metadata
+    # Finish writing the admission receipt before another run elects an owner.
+    # Keep every pending run so each can report its own result.
+    concurrency:
+      group: runtime-smoke-admission-${{ github.event_name == 'pull_request' && format('pr-{0}-merge-{1}', github.event.pull_request.number, github.sha) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
     needs: [changes]
     if: ${{ !cancelled() && ((github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.run_smoke_full == 'true') || (github.event_name == 'repository_dispatch' && github.event.action == 'pr-runtime-base-refresh') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop'))) }}
     runs-on: ubuntu-latest
@@ -532,6 +539,7 @@ jobs:
                     "docker/",
                     "dev-tools/minio/",
                     "dev-tools/smoke/",
+                    "dev-tools/hosted/account-bootstrap/installed-smoke/",
                     "gradle/",
                     "protos/",
                     ".github/actions/load-workflow-tool-versions/",
@@ -681,23 +689,24 @@ jobs:
                 Number.isSafeInteger(run.id) && run.id > 0 && validTime(run.created_at);
               if (!Number.isSafeInteger(current?.workflow_id) || !exact(current)) return;
 
-              // Consider in-flight proof only. A terminal owner cannot suppress a new run.
-              const earlier = runs.filter(run => exact(run) && run.status === "in_progress" && run.conclusion === null &&
-                (run.created_at < current.created_at || (run.created_at === current.created_at && run.id < current.id)))
+              // Job arrival can reverse workflow creation order. Only a completed
+              // admission can own proof, so two runs cannot follow each other.
+              const candidates = runs.filter(run => run.id !== current.id && exact(run) &&
+                run.status === "in_progress" && run.conclusion === null)
                 .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id);
-              if (earlier.length > 5) return;
-              for (const candidate of earlier) {
+              if (candidates.length > 5) return;
+              for (const candidate of candidates) {
                 const snapshot = (await github.rest.actions.listJobsForWorkflowRunAttempt({
                   ...lookup, run_id: candidate.id, attempt_number: 1, per_page: 100,
                 })).data;
-                if (!Array.isArray(snapshot.jobs) || snapshot.jobs.length !== snapshot.total_count) return;
+                if (!Array.isArray(snapshot.jobs) || snapshot.jobs.length !== snapshot.total_count) continue;
                 const metadata = snapshot.jobs.filter(job => job.name === "Derive Runtime Image Metadata");
-                if (metadata.length !== 1 || metadata[0].status !== "completed") return;
+                if (metadata.length !== 1 || metadata[0].status !== "completed") continue;
                 if (metadata[0].conclusion !== "success") continue;
                 if (metadata[0].run_id !== candidate.id || metadata[0].run_attempt !== 1 ||
-                    metadata[0].head_sha !== pr.head.sha || !Array.isArray(metadata[0].steps)) return;
+                    metadata[0].head_sha !== pr.head.sha || !Array.isArray(metadata[0].steps)) continue;
                 const receipt = metadata[0].steps.filter(step => step.name === `Admit native Smoke ${digest}`);
-                if (receipt.length !== 1 || receipt[0].status !== "completed" || receipt[0].conclusion !== "success") return;
+                if (receipt.length !== 1 || receipt[0].status !== "completed" || receipt[0].conclusion !== "success") continue;
                 if (snapshot.jobs.some(job => {
                   if (job.name === "Smoke Gate") return job.status === "completed" && job.conclusion !== "success";
                   if (!/^PR (Full-Stack Smoke|Hosted Identity Controller Smoke)/.test(job.name)) return false;
@@ -748,6 +757,7 @@ jobs:
               "docker/",
               "dev-tools/minio/",
               "dev-tools/smoke/",
+              "dev-tools/hosted/account-bootstrap/installed-smoke/",
               "gradle/",
               "protos/",
               ".github/actions/load-workflow-tool-versions/",
@@ -1150,8 +1160,17 @@ jobs:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Login to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -1248,6 +1267,11 @@ jobs:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: ⚙️ Set Up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -1272,6 +1296,10 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Login to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -1344,6 +1372,11 @@ jobs:
         with:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
+
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
 
       - name: Load workflow tool versions
         id: workflow-tool-versions
@@ -1485,6 +1518,11 @@ jobs:
         with:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
+
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
 
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -1671,6 +1709,11 @@ jobs:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Load workflow tool versions
         id: workflow-tool-versions
         uses: ./.github/actions/load-workflow-tool-versions
@@ -1753,20 +1796,52 @@ jobs:
           bash ./dev-tools/minio/build-and-smoke-images.sh \
             "$SMOKE_MINIO_SERVER_IMAGE" "$SMOKE_MINIO_CLIENT_IMAGE"
 
+      - name: Set up canonical kubectl for installed PR Smoke
+        if: ${{ github.event_name == 'pull_request' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        uses: ./.github/actions/setup-kubectl
+
+      - name: Install pinned Kind tooling for installed PR Smoke
+        if: ${{ github.event_name == 'pull_request' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        env:
+          KIND_VERSION: ${{ steps.workflow-tool-versions.outputs.kind-version }}
+          KIND_LINUX_AMD64_SHA256: ${{ steps.workflow-tool-versions.outputs.kind-linux-amd64-sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --require-hashes -r config/python/yaml-requirements.txt
+          python3 -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r config/python/installed-smoke-requirements.txt
+          python3 -c 'from cryptography import x509'
+          mkdir -m 0700 -- "${RUNNER_TEMP:?}/firemud-installed-smoke-tools"
+          kind_binary="$RUNNER_TEMP/firemud-installed-smoke-tools/kind"
+          curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 30 \
+            --connect-timeout 10 --max-time 90 --max-filesize 134217728 \
+            "https://kind.sigs.k8s.io/dl/v${KIND_VERSION:?}/kind-linux-amd64" -o "$kind_binary"
+          printf '%s  %s\n' "${KIND_LINUX_AMD64_SHA256:?}" "$kind_binary" | sha256sum --check --status
+          chmod 0755 "$kind_binary"
+
       - name: Run credential-free full-stack smoke
         id: runtime-smoke
         # The terminal guard admits only the classified, labeled transition failure.
         continue-on-error: true
         if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         env:
-          # Restore positive baseline with the Gateway gameplay admission qualification.
+          # Keep the existing held edge and direct backend proof.
           FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held
-          FIREMUD_SMOKE_HELD_PLAY_PHASE: ${{ github.event_name == 'pull_request' && 'login' || '' }}
           SMOKE_MINIO_SERVER_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.server_image_id }}
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.client_image_id }}
-        run: bash ./dev-tools/verify-smoke-images.sh --keep-running
+          KIND_NODE_IMAGE: ${{ steps.workflow-tool-versions.outputs.kind-node-image }}
+          MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+              --repo "$GITHUB_WORKSPACE" --run-directory "$RUNNER_TEMP/firemud-installed-smoke" \
+              --kind-binary "$RUNNER_TEMP/firemud-installed-smoke-tools/kind" \
+              --node-image "$KIND_NODE_IMAGE" --image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$MERGE_SHA"
+          else
+            bash ./dev-tools/verify-smoke-images.sh --keep-running
+          fi
 
       # A recomputed retarget merge differs from the run title's merge, so the
       # publisher could never select its archive; the typed refresh publishes it.
@@ -1874,6 +1949,7 @@ jobs:
       - name: Dump Docker Compose logs on failure
         if: >-
           ${{ always() && steps.runtime-smoke.outcome == 'failure' &&
+          github.event_name != 'pull_request' &&
           needs.image-meta.outputs.runtime_smoke_required == 'true' &&
           steps.minio-source.outputs.server_image_id != '' &&
           steps.minio-source.outputs.client_image_id != '' }}
@@ -1903,13 +1979,19 @@ jobs:
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.client_image_id }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            cleanup_root="$RUNNER_TEMP/firemud-installed-smoke"
+            if [[ -f "$cleanup_root/smoke-cleanup-intent.json" && ! -e "$cleanup_root/smoke-cleanup-receipt.json" ]]; then
+              python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+                --resume-cleanup "$cleanup_root" || exit $?
+            fi
+            python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+              --verify-cleanup "$RUNNER_TEMP/firemud-installed-smoke"
+            exit
+          fi
           source ./dev-tools/smoke/run-owned-compose.sh
-          # Teardown names every file the smoke started with, so the pre-v1 signer and gRPC mTLS
-          # services are removed too; bind sources do not matter for `down`.
-          export FIREMUD_PRE_V1_SIGNER_FIXTURES="${FIREMUD_PRE_V1_SIGNER_FIXTURES:-/tmp/firemud-pre-v1-config-only}"
-          export FIREMUD_PRE_V1_NAMESPACE_UID="${FIREMUD_PRE_V1_NAMESPACE_UID:-config-only}"
-          export FIREMUD_PRE_V1_CLUSTER_UID="${FIREMUD_PRE_V1_CLUSTER_UID:-config-only}"
-          export FIREMUD_PRE_V1_CONFIG_MAP_UID="${FIREMUD_PRE_V1_CONFIG_MAP_UID:-config-only}"
+
+          # Parse the claimed gRPC mTLS project without mounting bind sources.
           export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-/tmp/firemud-compose-grpc-mtls-config-only}"
           export FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH="${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-/tmp/firemud-compose-authored-world-source-config-only}"
           if ! stop_run_owned_compose_project \
@@ -1917,11 +1999,25 @@ jobs:
             -f docker/docker-compose.override.yml \
             -f docker/docker-compose.smoke-images.override.yml \
             -f docker/docker-compose.pr-local-minio.override.yml \
-            -f docker/docker-compose.grpc-mtls.override.yml \
-            -f docker/docker-compose.pre-v1-login.override.yml; then
+            -f docker/docker-compose.grpc-mtls.override.yml; then
             echo "Unable to prove or release the smoke Compose project; refusing unowned teardown." >&2
             exit 1
           fi
+
+      - name: Retain installed PR Smoke receipts
+        if: >-
+          ${{ always() && github.event_name == 'pull_request' &&
+          needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-pr-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/firemud-installed-smoke/first-open-terminal-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/held-player-smoke-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/first-open-termination-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/smoke-cleanup-receipt.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       # Canonical-transition diagnostic evidence, not runtime qualification. The
       # native smoke outcome remains failed; only the terminal guard, after a live
@@ -1945,6 +2041,7 @@ jobs:
         env:
           RUNTIME_SMOKE_REQUIRED: ${{ needs.image-meta.outputs.runtime_smoke_required }}
           RUNTIME_SMOKE_OUTCOME: ${{ steps.runtime-smoke.outcome }}
+          RUNTIME_HELD_PLAY_PHASE: ${{ steps.runtime-smoke.outputs.held_play_phase }}
           RUNTIME_CLEANUP_OUTCOME: ${{ steps.runtime-cleanup.outcome }}
           KNOWN_PLAY_EXCEPTION_OUTCOME: ${{ steps.canonical-play-transition.outcome }}
           PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
@@ -1959,6 +2056,10 @@ jobs:
             if (required === "false") return;
             if (env.RUNTIME_CLEANUP_OUTCOME !== "success") {
               core.setFailed("Required runtime smoke needs successful authenticated cleanup.");
+              return;
+            }
+            if (env.RUNTIME_HELD_PLAY_PHASE) {
+              core.setFailed("A staged held PLAY milestone does not qualify the required runtime Smoke Gate.");
               return;
             }
             if (env.RUNTIME_SMOKE_OUTCOME === "success") return;
@@ -2008,6 +2109,11 @@ jobs:
           ref: ${{ needs.image-meta.outputs.checkout_ref }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -2024,6 +2130,10 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
 
       - name: Build exact local runtime base image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
