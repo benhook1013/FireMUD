@@ -74,17 +74,14 @@ def serve_late_pinned_installation(
         hold = custody.seal(operation_id, artifact, verify_current, installation_digest=digest)
         pin_identity = publish_hold_digest(pin, digest)
 
-        def read_terminal():
-            result = verify_terminal()
-            if result is not None:
-                custody.require_current()
-            return result
-
+        # An independently authenticated terminal result may end quarantine.
+        # Offering another protected World operation still requires current custody.
         terminal = serve_bound_until_terminal(
-            listener, hold, operation_id=operation_id, digest=digest, verify_terminal=read_terminal,
+            listener, hold, operation_id=operation_id, digest=digest, verify_terminal=verify_terminal,
             total_seconds=total_seconds, idle_seconds=idle_seconds,
         )
         if after_terminal is not None:
+            custody.require_current()
             # First OPEN is not the end of the owner's protected World operations.
             finished = Event()
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-world-hold") as executor:

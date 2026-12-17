@@ -93,10 +93,9 @@ class KindInstallationHoldTest(unittest.TestCase):
             socket_context = MagicMock()
             listener = socket_context.__enter__.return_value
             listener.bind.side_effect = lambda _path: path.write_text("bound fixture")
-            with patch("kind_installation_hold.socket.socket", return_value=socket_context):
-                with private_hold_socket(path):
-                    path.rename(path.with_name("old"))
-                    path.write_text("replacement fixture")
+            with patch("kind_installation_hold.socket.socket", return_value=socket_context), private_hold_socket(path):
+                path.rename(path.with_name("old"))
+                path.write_text("replacement fixture")
             self.assertEqual(path.read_text(), "replacement fixture")
 
     def test_listener_is_owner_only_and_removed_at_end_of_local_scope(self):
