@@ -114,6 +114,10 @@ def _index_resources(namespace, resources):
                 })
                 if payload:
                     resource["data"] = payload
+            elif not data or not extra:
+                # Empty optional ConfigMap maps are omitted in API readback.
+                empty_maps = {key for key in ("data", "binaryData") if not resource.get(key)}
+                resource = {key: value for key, value in resource.items() if key not in empty_maps}
         elif kind == "PersistentVolumeClaim":
             if resource.keys() != {"apiVersion", "kind", "metadata", "spec"}:
                 raise ValueError("Storage claims require an explicit local spec")
