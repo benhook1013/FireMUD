@@ -1461,6 +1461,29 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
             self.assertEqual(kind_serial_hold.current_read_seconds(15), 15)
 
 
+    def test_exact_fence_object_uses_remaining_and_refuses_before_launch(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        kube = ["kubectl", "-n", "dev", "--request-timeout=8s"]
+        selector = ("validatingadmissionpolicy", "exact-fixture-fence")
+
+        def serve(_connection, *, idle_seconds):
+            return world._read_current_resource_list(kube, selector)
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(8, 10)),
+            patch.object(world.subprocess, "check_output", return_value=b'{"kind":"ValidatingAdmissionPolicy"}') as run,
+        ):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            run.assert_called_once_with([
+                "kubectl", "-n", "dev", "--request-timeout=2000ms", "get", *selector, "-o", "json",
+            ], timeout=2)
+
     def test_scoped_mounted_digest_preserves_input_and_uses_remaining(self):
         import kind_serial_hold
 

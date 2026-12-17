@@ -637,7 +637,13 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             time.sleep(0.25)
 
         def check_fence(*, current_scope=False):
-            observed = tuple(read(f["kind"].lower(), f["metadata"]["name"]) for f in fence)
+            def read_fence_object(item):
+                resources = item["kind"].lower(), item["metadata"]["name"]
+                if current_scope:
+                    return _read_current_resource_list(kube, resources)
+                return read(*resources)
+
+            observed = tuple(read_fence_object(item) for item in fence)
             verify_fence(fence, observed, *fence_identities, fence_probe(fence[0], current_scope=current_scope))
 
         check_fence()
