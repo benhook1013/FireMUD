@@ -288,8 +288,8 @@ class SerialHoldTest(unittest.TestCase):
         artifact = b"exact installed fixture"
         digest = "sha256:" + sha256(artifact).hexdigest()
         first_open = ("op", digest, "committed")
-        for case in ("before owner", "during owner", "missing terminal"):
-            with self.subTest(case=case), TemporaryDirectory() as directory:
+        def check_case(case):
+            with TemporaryDirectory() as directory:
                 path = Path(directory) / "installation.sock"
                 custody = FixtureInstallationCustody("run")
                 current = True
@@ -319,6 +319,10 @@ class SerialHoldTest(unittest.TestCase):
                     )
                 self.assertEqual(owner_started, case != "before owner")
                 self.assertFalse(path.exists())
+
+        for case in ("before owner", "during owner", "missing terminal"):
+            with self.subTest(case=case):
+                check_case(case)
 
 
 if __name__ == "__main__":
