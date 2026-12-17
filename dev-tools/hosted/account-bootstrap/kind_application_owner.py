@@ -7,6 +7,16 @@ class KindApplicationOwnerUnavailable(RuntimeError):
     """The requested transition lacks exact evidence or is unavailable."""
 
 
+def is_exact_terminal_evidence(terminal: object, operation_id: str, digest: str) -> bool:
+    return (
+        isinstance(terminal, tuple)
+        and len(terminal) == 3
+        and all(type(value) is str for value in terminal)
+        and terminal[:2] == (operation_id, digest)
+        and terminal[2] in ("committed", "aborted")
+    )
+
+
 class KindApplicationOwner:
     """Hold one generation for one operation until exact terminal evidence arrives."""
 
@@ -38,7 +48,9 @@ class KindApplicationOwner:
         with self._lock:
             self._require_operation(operation_id)
             self._require_installation(installation_digest)
-            if type(outcome) is not str or outcome not in ("committed", "aborted"):
+            if not is_exact_terminal_evidence(
+                (operation_id, installation_digest, outcome), self._operation_id, self._installation_digest
+            ):
                 raise KindApplicationOwnerUnavailable("positive terminal outcome is required")
             if self._outcome is not None and self._outcome != outcome:
                 raise KindApplicationOwnerUnavailable("terminal outcome conflicts with retained evidence")

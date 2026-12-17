@@ -8,6 +8,31 @@ trust_source="$fixtures/account-jwt-api"
 trust_root=/etc/firemud/account-jwt-api
 trust_files=(binding.json serving-ca.pem validator-inventory.json)
 
+# The Account environment comes from the immutable authored fixture inputs.
+# Validate that configured group against the node owner's read-only signer
+# backing, and keep the image's ordinary supplementary groups.
+signer_groups() {
+  local signer_root=$1 signer_reader_gid lookup_status ordinary_groups
+  signer_reader_gid="${FIREMUD_PRE_V1_SIGNER_READER_GID:?missing fixture signer reader group}"
+  [[ "$signer_reader_gid" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+  [[ -d "$signer_root" && ! -L "$signer_root" ]] || return 1
+  [[ "$(stat -c '%g:%a' -- "$signer_root")" == "$signer_reader_gid:750" ]] || return 1
+  if getent group "$signer_reader_gid" >/dev/null; then
+    return 1
+  else
+    lookup_status=$?
+    (( lookup_status == 2 )) || return 1
+  fi
+  ordinary_groups=$(id -G firemud) || return 1
+  [[ "$ordinary_groups" =~ ^[0-9]+(\ [0-9]+)*$ ]] || return 1
+  [[ " $ordinary_groups " != *" $signer_reader_gid "* ]] || return 1
+  printf '%s,%s\n' "${ordinary_groups// /,}" "$signer_reader_gid"
+}
+groups=$(signer_groups /var/run/secrets/firemud/jwt) || {
+  echo 'Account signer group does not match the isolated fixture backing.' >&2
+  exit 1
+}
+
 # Resolve one kubelet atomic-writer generation for all three files.
 deadline=$((SECONDS + 900))
 while :; do
@@ -55,7 +80,7 @@ protected=/var/run/secrets/firemud/account-jwt-api-token
 install -d -o root -g firemud -m 0750 "$protected"
 
 refresh_bearer() {
-  local generation current file temporary
+  local generation current file staging temporary published
   generation=$(readlink "$projected/..data") || return 1
   [[ "$generation" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
   current=$(readlink "$protected/token") || current=
@@ -63,16 +88,30 @@ refresh_bearer() {
   file="$projected/$generation/token"
   [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 1
   [[ "$(stat -c '%u' "$file")" == 0 ]] || return 1
-  install -d -o root -g firemud -m 0750 "$protected/$generation" || return 1
+  # Reserve same-filesystem staging before copying any bearer bytes.
+  staging=$(mktemp -d -- "$protected/.token-publish.XXXXXXXX") || return 1
+  temporary="$staging/token"
+  if ! install -d -o root -g firemud -m 0750 "$protected/$generation"; then
+    rmdir -- "$staging"
+    return 1
+  fi
   if ! install -o root -g firemud -m 0440 "$file" "$protected/$generation/token" ||
-      [[ "$(readlink "$projected/..data")" != "$generation" ]]; then
+      [[ "$(readlink "$projected/..data")" != "$generation" ]] ||
+      ! ln -s -- "$generation/token" "$temporary" ||
+      ! mv -Tf -- "$temporary" "$protected/token"; then
+    rm -f -- "$temporary"
+    rmdir -- "$staging"
+    # Never remove a published target, or guess when the current link is unreadable.
+    if published=$(readlink "$protected/token"); then
+      [[ "$published" != "$generation/token" ]] || return 1
+    elif [[ -e "$protected/token" || -L "$protected/token" ]]; then
+      return 1
+    fi
     rm -f -- "$protected/$generation/token"
     rmdir -- "$protected/$generation"
     return 1
   fi
-  temporary="$protected/.next-token"
-  ln -s -- "$generation/token" "$temporary" || return 1
-  mv -Tf -- "$temporary" "$protected/token" || return 1
+  rmdir -- "$staging"
   if [[ "$current" =~ ^(\.\.[a-zA-Z0-9._-]+)/token$ ]]; then
     local previous="${BASH_REMATCH[1]}"
     rm -f -- "$protected/$previous/token"
@@ -91,4 +130,4 @@ until refresh_bearer; do
 done
 (while sleep 10; do refresh_bearer || echo 'Account kubelet token refresh pending' >&2; done) &
 
-exec setpriv --reuid=firemud --regid=firemud --init-groups /usr/local/bin/start-service.sh
+exec setpriv --reuid=firemud --regid=firemud --groups="$groups" /usr/local/bin/start-service.sh

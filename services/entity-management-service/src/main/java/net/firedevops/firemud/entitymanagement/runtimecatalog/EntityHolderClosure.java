@@ -129,8 +129,11 @@ final class EntityHolderClosure {
           && source.scope().equals(player.scope())) {
         TemplateDisposition disposition = row.templateDisposition();
         if (row.backingItem() != null) {
-          disposition =
-              combine(disposition, required(rowsByKey, row.backingItem()).templateDisposition());
+          // The container and its backing item share the same item definition.
+          // Different receipts do not prove either side can survive the replacement.
+          if (disposition != required(rowsByKey, row.backingItem()).templateDisposition()) {
+            throw unqualified();
+          }
         } else if (row.holder() instanceof Inside inside) {
           Row container = required(rowsByKey, inside.container());
           disposition = combine(disposition, container.templateDisposition());

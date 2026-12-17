@@ -14,26 +14,45 @@ import java.nio.channels.Channels;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
 import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.extension.AnnotatedElementContext;
+import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.io.TempDirFactory;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /** Exercises transport framing and failures with a simulated owner. */
 @EnabledOnOs(OS.LINUX)
 class LocalKindProtectedInstallationSourceIntegrationTest {
-  private static final byte[] ARTIFACT = "{ \"example\": \"é\" }\n".getBytes(UTF_8);
+  private static final byte[] ARTIFACT = "{ \"example\": \"ÃƒÂ©\" }\n".getBytes(UTF_8);
   private static final String PIN = WorldRuntimeFamilyCatalog.sha256(ARTIFACT);
 
-  @TempDir Path runDir;
+  @TempDir(factory = ShortPrivateSocketDirectory.class)
+  Path runDir;
+
+  public static final class ShortPrivateSocketDirectory implements TempDirFactory {
+    @Override
+    public Path createTempDirectory(
+        AnnotatedElementContext elementContext, ExtensionContext extensionContext)
+        throws IOException {
+      return Files.createTempDirectory(
+          Path.of("/tmp").toRealPath(),
+          "fm-w-",
+          PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+    }
+  }
 
   @Test
   void returnsPinnedExactBytesAndUsesANewConnectionForEachHold() throws Exception {
@@ -81,7 +100,8 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
         path -> {
           var source = LocalKindProtectedInstallationSource.withLatePin(path);
           assertThatThrownBy(source::acquireCurrent)
-              .isInstanceOf(RegistryUnavailableException.class);
+              .isInstanceOf(RegistryUnavailableException.class)
+              .hasRootCauseInstanceOf(NoSuchFileException.class);
           Path pin = runDir.resolve("expected-digest");
           Files.writeString(pin, PIN + "\n");
           Files.setPosixFilePermissions(pin, PosixFilePermissions.fromString("rw-------"));
@@ -90,23 +110,37 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
           }
           Files.writeString(pin, "sha256:" + "f".repeat(64) + "\n");
           assertThatThrownBy(source::acquireCurrent)
-              .isInstanceOf(RegistryUnavailableException.class);
+              .isInstanceOf(RegistryUnavailableException.class)
+              .hasRootCauseMessage("Artifact pin changed after acquisition");
         });
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"OK\n", "OK 4194305\n", "OK 2\nx", "OK 1\nx"})
-  void rejectsInvalidLengthTruncationAndWrongDigest(String reply) throws Exception {
+  @MethodSource("invalidAcquisitionReplies")
+  void rejectsInvalidLengthTruncationAndWrongDigest(String reply, String reason) throws Exception {
     runWithOwner(
         server -> {
           try (var connection = server.accept()) {
             assertThat(input(connection).readLine()).isEqualTo("ACQUIRE");
             send(connection, reply);
           }
+          serveHealthyReplacement(server);
         },
-        path ->
-            assertThatThrownBy(new LocalKindProtectedInstallationSource(path, PIN)::acquireCurrent)
-                .isInstanceOf(RegistryUnavailableException.class));
+        path -> {
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          assertThatThrownBy(source::acquireCurrent)
+              .isInstanceOf(RegistryUnavailableException.class)
+              .hasRootCauseMessage(reason);
+          assertHealthyReplacement(source);
+        });
+  }
+
+  private static Stream<Arguments> invalidAcquisitionReplies() {
+    return Stream.of(
+        Arguments.of("OK\n", "Invalid acquisition acknowledgement"),
+        Arguments.of("OK 4194305\n", "Artifact exceeds the World parser byte limit"),
+        Arguments.of("OK 2\nx", "Owner closed the connection during an exchange"),
+        Arguments.of("OK 1\nx", "Artifact digest differs from the required pin"));
   }
 
   @Test
@@ -119,13 +153,16 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             sendArtifact(connection);
             assertThat(input.readLine()).isEqualTo("CURRENT");
           }
+          serveHealthyReplacement(server);
         },
         path -> {
-          try (var held = new LocalKindProtectedInstallationSource(path, PIN).acquireCurrent()) {
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          try (var held = source.acquireCurrent()) {
             assertThatThrownBy(held::requireCurrent)
                 .isInstanceOf(RegistryUnavailableException.class);
             assertThatThrownBy(held::exactArtifactBytes)
                 .isInstanceOf(RegistryUnavailableException.class);
+            assertHealthyReplacement(source);
           }
         });
   }
@@ -142,11 +179,36 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             send(connection, "ERROR\n");
             assertThat(input.readLine()).isNull();
           }
+          serveHealthyReplacement(server);
         },
         path -> {
-          var held = new LocalKindProtectedInstallationSource(path, PIN).acquireCurrent();
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          var held = source.acquireCurrent();
           assertThatThrownBy(held::close).isInstanceOf(RegistryUnavailableException.class);
+          assertThatThrownBy(held::exactArtifactBytes)
+              .isInstanceOf(RegistryUnavailableException.class);
+          assertHealthyReplacement(source);
         });
+  }
+
+  private static void serveHealthyReplacement(ServerSocketChannel server) throws IOException {
+    try (var connection = server.accept()) {
+      var input = input(connection);
+      assertThat(input.readLine()).isEqualTo("ACQUIRE");
+      sendArtifact(connection);
+      assertThat(input.readLine()).isEqualTo("CURRENT");
+      send(connection, "OK\n");
+      assertThat(input.readLine()).isEqualTo("CLOSE");
+      send(connection, "OK\n");
+      assertThat(input.readLine()).isNull();
+    }
+  }
+
+  private static void assertHealthyReplacement(LocalKindProtectedInstallationSource source) {
+    try (var held = source.acquireCurrent()) {
+      assertThat(held.exactArtifactBytes()).isEqualTo(ARTIFACT);
+      held.requireCurrent();
+    }
   }
 
   @Test
@@ -156,15 +218,20 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
       server.bind(UnixDomainSocketAddress.of(path));
       Path alias = Files.createSymbolicLink(runDir.resolve("alias.sock"), path);
       assertThatThrownBy(new LocalKindProtectedInstallationSource(alias, PIN)::acquireCurrent)
-          .isInstanceOf(RegistryUnavailableException.class);
+          .isInstanceOf(RegistryUnavailableException.class)
+          .hasRootCauseMessage(
+              "Owner socket requires a private same-user run directory and socket");
       Path dirAlias = Files.createSymbolicLink(runDir.resolve("dir-alias"), runDir);
       assertThatThrownBy(
               new LocalKindProtectedInstallationSource(dirAlias.resolve("owner.sock"), PIN)
                   ::acquireCurrent)
-          .isInstanceOf(RegistryUnavailableException.class);
+          .isInstanceOf(RegistryUnavailableException.class)
+          .hasRootCauseMessage("Owner socket requires a directory without symlink traversal");
       Files.setPosixFilePermissions(runDir, PosixFilePermissions.fromString("rwxr-x---"));
       assertThatThrownBy(new LocalKindProtectedInstallationSource(path, PIN)::acquireCurrent)
-          .isInstanceOf(RegistryUnavailableException.class);
+          .isInstanceOf(RegistryUnavailableException.class)
+          .hasRootCauseMessage(
+              "Owner socket requires a private same-user run directory and socket");
     }
   }
 

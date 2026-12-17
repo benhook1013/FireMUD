@@ -15,7 +15,9 @@ import org.jooq.DSLContext;
 /**
  * A single-snapshot census of Entity's three physical holder families for one exact canonical
  * player. It is neither a namespace-wide census nor proof of application, quiescence or authorized
- * cleanup. Terminating ground requires a separately supplied registered owner read, not a raw
+ * cleanup. Matching the stored actor binding does not establish the platform tenant mapping or
+ * source/target definition disposition; the registered replacement owner must prove those
+ * independently. Terminating ground requires a separately supplied registered owner read, not a raw
  * instance string. Legacy inventory and other families require their own owner adapters.
  */
 final class EntityPlayerHolderCensus {
@@ -60,12 +62,17 @@ final class EntityPlayerHolderCensus {
         SELECT 'CONTAINER', c.id, c.tenant_id, c.character_id,
           c.game_instance_id, c.room_instance_id, NULL, c.item_instance_id, c.item_id
         FROM containers c
+      ), bounded AS MATERIALIZED (
+        SELECT * FROM observed LIMIT 513
       )
-      SELECT observed.*, EXISTS (
-        SELECT 1 FROM container_instances nested WHERE nested.item_instance_id = observed.id
-          AND observed.family = 'ITEM' AND observed.container_instance_id IS NOT NULL
-      ) AS nested_container
-      FROM observed ORDER BY family, id LIMIT 513
+      SELECT bounded.*, EXISTS (
+        SELECT 1 FROM container_instances nested WHERE nested.item_instance_id = bounded.id
+          AND bounded.family = 'ITEM' AND bounded.container_instance_id IS NOT NULL
+      ) AS nested_container, EXISTS (
+        SELECT 1 FROM items definition WHERE definition.id = bounded.item_id
+          AND definition.tenant_id = bounded.tenant_id
+      ) AS tenant_owned_definition
+      FROM bounded
       """;
 
   record PhysicalRow(
@@ -123,6 +130,7 @@ final class EntityPlayerHolderCensus {
             scope.name());
     List<PhysicalRow> rows = new ArrayList<>(records.size());
     for (var row : records) {
+      if (!Boolean.TRUE.equals(row.get("tenant_owned_definition", Boolean.class))) throw hold();
       rows.add(
           new PhysicalRow(
               new Key(Family.valueOf(row.get("family", String.class)), row.get("id", Long.class)),
