@@ -41,7 +41,8 @@ class FixtureReceiverTest(unittest.TestCase):
             dep = object_("Deployment", "apps/v1", name, duid, "fixture")
             dep["metadata"]["generation"] = 1
             dep["status"] = {"observedGeneration": 1, "updatedReplicas": 1}
-            rs = object_("ReplicaSet", "apps/v1", "selected", ruid, "fixture")
+            replica_name = f"{name}-selected"
+            rs = object_("ReplicaSet", "apps/v1", replica_name, ruid, "fixture")
             rs["metadata"]["ownerReferences"] = [owner("Deployment", name, duid)]
             for resource, labels in ((dep, plain), (rs, hashed)):
                 resource["spec"] = {
@@ -50,7 +51,7 @@ class FixtureReceiverTest(unittest.TestCase):
                     "template": {"metadata": {"labels": labels}, "spec": deepcopy(spec)},
                 }
             pod = object_("Pod", "v1", name, puid, "fixture")
-            pod["metadata"].update(labels=hashed, ownerReferences=[owner("ReplicaSet", "selected", ruid)])
+            pod["metadata"].update(labels=hashed, ownerReferences=[owner("ReplicaSet", replica_name, ruid)])
             pod["spec"] = {**deepcopy(spec), "nodeName": "kind"}
             pod["status"] = {
                 "phase": "Running",
@@ -60,7 +61,7 @@ class FixtureReceiverTest(unittest.TestCase):
                 ],
             }
             self.pins[name] = ReceiverPin(
-                duid, 1, "selected", ruid, plain, "fixture", 1, image, env_digest, {puid: (ip, cid)}
+                duid, 1, replica_name, ruid, plain, "fixture", 1, image, env_digest, {puid: (ip, cid)}
             )
             self.observed[name] = dep, rs, [pod]
 
@@ -87,6 +88,21 @@ class FixtureReceiverTest(unittest.TestCase):
 
         self.assertEqual(self.verify(witness).pods, {name: pin.pods for name, pin in self.pins.items()})
         self.assertEqual(calls, [("ns", "node", frozenset(("deployment-1", "deployment-2")))] * 2)
+
+    def test_receiver_cannot_use_the_other_replicaset_name_with_its_own_uid(self):
+        other_rs = self.observed["account-service"][1]["metadata"]
+        _, rs, (pod,) = self.observed["game-session-service"]
+        for identity in (rs["metadata"], pod["metadata"]["ownerReferences"][0]):
+            with self.subTest(uid=identity["uid"]):
+                selected_name = identity["name"]
+                self.assertNotEqual(selected_name, other_rs["name"])
+                identity["name"] = other_rs["name"]
+                try:
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                finally:
+                    identity["name"] = selected_name
+        self.verify(lambda *_: True)
 
     def test_explicit_service_account_token_opt_out_is_required_at_each_level(self):
         dep, rs, (pod,) = self.observed["account-service"]
