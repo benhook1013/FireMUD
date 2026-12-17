@@ -60,7 +60,7 @@ class SerialHoldTest(unittest.TestCase):
     def test_uses_the_open_listener_after_the_owner_seals_its_inode(self):
         exact = ("op", "digest", "committed")
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "installation.sock"
+            path = Path(directory).resolve() / "installation.sock"
             with private_hold_socket(path) as listener:
                 sealed_inode = path.lstat().st_ino
 
