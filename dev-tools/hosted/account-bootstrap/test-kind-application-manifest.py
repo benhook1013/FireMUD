@@ -134,14 +134,17 @@ class KindApplicationManifestTest(unittest.TestCase):
         self.rendered, self.mapping, self.inputs = _profile()
 
     def build(self):
-        return build_kind_manifest(NAMESPACE, self.rendered, self.mapping, self.inputs)
+        return build_kind_manifest(NAMESPACE, self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
 
     def test_catalog_profile_only_changes_the_four_readers_in_the_disposable_run(self):
         for resource in self.inputs["resources"]:
             resource["metadata"]["namespace"] = "dev"
-        baseline = build_kind_manifest("dev", self.rendered, self.mapping, self.inputs)
+        baseline = build_kind_manifest(
+            "dev", self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run"
+        )
         enabled = build_kind_manifest(
-            "dev", self.rendered, self.mapping, self.inputs, enable_runtime_catalog_reads=True,
+            "dev", self.rendered, self.mapping, self.inputs,
+            repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
         )
         self.assertEqual(len(baseline), len(enabled))
         readers = {
@@ -167,7 +170,8 @@ class KindApplicationManifestTest(unittest.TestCase):
     def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
             build_kind_manifest(
-                NAMESPACE, self.rendered, self.mapping, self.inputs, enable_runtime_catalog_reads=True,
+                NAMESPACE, self.rendered, self.mapping, self.inputs,
+                repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
             )
         for resource in self.inputs["resources"]:
             resource["metadata"]["namespace"] = "dev"
@@ -179,7 +183,8 @@ class KindApplicationManifestTest(unittest.TestCase):
         self.rendered["services"]["world-management-service"]["environment"]["SPRING_PROFILES_INCLUDE"] = "other"
         with self.assertRaisesRegex(ValueError, "world-management-service runtime catalog settings collide"):
             build_kind_manifest(
-                "dev", self.rendered, self.mapping, self.inputs, enable_runtime_catalog_reads=True,
+                "dev", self.rendered, self.mapping, self.inputs,
+                repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
             )
 
     def test_resolved_file_projection_uses_explicit_item_path(self):
@@ -237,6 +242,25 @@ class KindApplicationManifestTest(unittest.TestCase):
             },
         )
 
+    def test_readiness_preserves_effective_shell_dollar_syntax(self):
+        self.rendered["services"]["postgres"]["healthcheck"]["test"] = ["CMD-SHELL", 'test "$$" -gt 1']
+        pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres")
+        self.assertEqual(
+            pod["spec"]["containers"][0]["readinessProbe"]["exec"]["command"],
+            ["/bin/sh", "-c", 'test "$$$$" -gt 1'],
+        )
+
+    def test_owner_supplied_roots_match_normalized_mounts(self):
+        for service in self.rendered["services"].values():
+            for mount in service.get("volumes", []):
+                if mount["type"] == "bind":
+                    mount["source"] = mount["source"].replace("/fixture/", "/owner-fixture/", 1)
+        manifest = build_kind_manifest(
+            NAMESPACE, self.rendered, self.mapping, self.inputs,
+            repo_root="/owner-fixture/repo", run_root="/owner-fixture/run",
+        )
+        self.assertTrue(manifest)
+
     def test_startup_marker_binds_the_observed_pod_and_signer_fixture(self):
         pod = {
             "metadata": {"name": "game-session-service", "namespace": NAMESPACE, "uid": "owned-pod"},
@@ -262,7 +286,7 @@ class KindApplicationManifestTest(unittest.TestCase):
         namespace = "1-fixture"
         for resource in self.inputs["resources"]:
             resource["metadata"]["namespace"] = namespace
-        manifest = build_kind_manifest(namespace, self.rendered, self.mapping, self.inputs)
+        manifest = build_kind_manifest(namespace, self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
         self.assertTrue(all(item["metadata"]["namespace"] == namespace for item in manifest))
         pod = {
             "metadata": {"name": "game-session-service", "namespace": namespace, "uid": "owned-pod"},
@@ -271,7 +295,7 @@ class KindApplicationManifestTest(unittest.TestCase):
         marker = receiver_address_marker(namespace, pod, "owned-pod", "10.244.0.20")
         self.assertEqual(marker["metadata"]["namespace"], namespace)
         with self.assertRaises(ValueError):
-            build_kind_manifest("Uppercase", self.rendered, self.mapping, self.inputs)
+            build_kind_manifest("Uppercase", self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
         for workloads in (
             self.rendered["services"],
             self.mapping["workloads"],
@@ -280,7 +304,7 @@ class KindApplicationManifestTest(unittest.TestCase):
         ):
             workloads["0-invalid"] = workloads.pop("minio-setup")
         with self.assertRaisesRegex(ValueError, "0-invalid has unsupported"):
-            build_kind_manifest(namespace, self.rendered, self.mapping, self.inputs)
+            build_kind_manifest(namespace, self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
 
     def test_interpolated_compose_argv_is_decoded_before_kubernetes_escaping(self):
         self.rendered["services"]["minio-setup"]["entrypoint"][-1] = "echo $$ASSET_STORE_BUCKET"

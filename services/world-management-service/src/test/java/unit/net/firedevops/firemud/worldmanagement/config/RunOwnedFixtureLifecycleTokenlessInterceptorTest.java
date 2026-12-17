@@ -29,6 +29,12 @@ class RunOwnedFixtureLifecycleTokenlessInterceptorTest {
   }
 
   @Test
+  void ordinaryTokenlessFixtureLookReachesTheWorkloadHandler() {
+    assertPassesWithoutCallerCredentials(
+        RunOwnedFixtureLookWorldServiceGrpc.getReadRunOwnedFixtureLookRoomMethod());
+  }
+
+  @Test
   void callerAuthorizationDeniesLifecycleReadBeforeTheWorkloadHandler() {
     assertRejectsCallerCredentials(
         WorldCanonicalInstanceLifecycleReadServiceGrpc

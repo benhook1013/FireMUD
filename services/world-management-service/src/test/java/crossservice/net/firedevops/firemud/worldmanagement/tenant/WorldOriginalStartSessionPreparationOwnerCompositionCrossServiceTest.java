@@ -1988,7 +1988,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           WorldCanonicalInstanceAssociationRepository associations,
           WorldOriginalStartSessionPreparationProofPki pki,
           GrpcChannelFactory factory,
-          ServiceEndpointsProperties gameSessionEndpoints)
+          ServiceEndpointsProperties gameSessionEndpoints,
+          WorldCanonicalInitialAdmissionHold.HoldIdentity humanHold)
           throws Exception {
     try (var client =
             new GrpcGameSessionCanonicalInitialAdmissionOwnerClient(
@@ -2003,12 +2004,17 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               world.dsl(), world.manager(), associations, lifecycle);
       var owner = new WorldCanonicalInitialAdmissionHoldOwner(holds, client);
       var settled = new AtomicReference<GameSessionCanonicalInitialAdmissionOwnerProof>();
+      var visited = new java.util.ArrayList<WorldCanonicalInitialAdmissionHold.HoldIdentity>();
       var reconciler =
           new RunOwnedFixturePendingHoldReconciler(
               after -> holds.readFixturePendingPage(NAMESPACE, after),
-              identity -> settled.set(owner.settleFromAuthenticatedOwnerRead(identity)));
+              identity -> {
+                visited.add(identity);
+                settled.set(owner.settleFromAuthenticatedOwnerRead(identity));
+              });
       context.registerBean(SmartInitializingSingleton.class, () -> reconciler::reconcile);
       context.refresh();
+      assertThat(visited).doesNotContain(humanHold);
       return java.util.Optional.ofNullable(settled.get());
     }
   }
@@ -2885,7 +2891,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           .isEqualTo("PENDING");
       assertThat(
               reconcileOnWorldFixtureStartup(
-                  world, associationRepository, pki, factory, gsEndpoints))
+                  world, associationRepository, pki, factory, gsEndpoints, identity))
           .isEmpty();
       assertThat(worldHoldClient.readState(identity, lifecycleRequest).holdStatus().name())
           .isEqualTo("PENDING");
