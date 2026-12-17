@@ -151,9 +151,9 @@ class FixtureInstallationCustody:
 
     def cleanup(self, verify_terminal: Callable[[], tuple[str, str, str]],
                 remove_installation: Callable[[], None]) -> None:
-        """Use an independently authenticated terminal result, never CLOSE alone."""
+        """Use exact terminal evidence; removals must tolerate partial completion."""
         with self._scope_lock, self._lock:
-            _require(self._phase in ("sealed", "quarantined") and self._owner is not None,
+            _require(self._phase in ("sealed", "quarantined", "removing") and self._owner is not None,
                      "installation cannot be cleaned")
             # World can be terminal before an Account dispatch under a Redis lease.
             # Its receipt cannot prove a disconnected caller finished that work.
@@ -162,12 +162,14 @@ class FixtureInstallationCustody:
             operation_id, digest, outcome = verify_terminal()
             try:
                 self._owner.record_terminal(operation_id, digest, outcome)
-                self._owner.cleanup(digest)
+                if self._phase != "removing":
+                    self._owner.cleanup(digest)
+                    self._phase = "removing"
             except KindApplicationOwnerUnavailable as exc:
                 raise FixtureCustodyUnavailable("exact terminal evidence is required") from exc
             # Even an uncertain deletion attempt must not reopen the old seal.
-            self._phase = "consumed"
             remove_installation()
+            self._phase = "consumed"
 
 
 @dataclass(frozen=True)
@@ -262,6 +264,9 @@ def verify_fixed_pod_incarnations(
                      and {entry["name"] for entry in declared} == set(status_by_name),
                      "Pod member and status inventory differ")
             for entry in declared:
+                _require(entry.get("restartPolicy", "Never") == "Never"
+                         and entry.get("restartPolicyRules", []) == [],
+                         "fixed Pod member must not enable container restarts")
                 name, image = entry["name"], entry["image"]
                 installed = status_by_name[name]
                 container_id = installed.get("containerID")

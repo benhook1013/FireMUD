@@ -30,6 +30,18 @@ _MAX_ARCHIVE = 16 * 1024**3
 _CHUNK_SIZE = 1024 * 1024
 
 
+class _OciTarInfo(tarfile.TarInfo):
+    """Use only fixed headers in the outer OCI archive, not in its layer blobs."""
+
+    def _proc_member(self, archive):
+        # tarfile invokes this hook after decoding one fixed-size header and
+        # before dispatching to readers that buffer extension payloads.
+        # Reject here rather than in _members(), which sees their results.
+        if self.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+            raise ValueError(f"unexpected or duplicate OCI archive member: {self.name!r} (unsupported header type)")
+        return super()._proc_member(archive)
+
+
 @dataclass(frozen=True)
 class LocalOciImage:
     image_reference: str
@@ -200,6 +212,31 @@ def _docker_manifest(
         raise ValueError("Docker manifest differs from the selected OCI image")
 
 
+class _OpenedArchive:
+    """Keep all reads within the size witnessed on the open descriptor."""
+
+    def __init__(self, source, size):
+        self.source = source
+        self.size = size
+
+    def tell(self):
+        return self.source.tell()
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        base = {os.SEEK_SET: 0, os.SEEK_CUR: self.tell(), os.SEEK_END: self.size}[whence]
+        if not 0 <= base + offset <= self.size:
+            raise ValueError("OCI archive read exceeds its opened size")
+        return self.source.seek(base + offset)
+
+    def read(self, count=-1):
+        remaining = self.size - self.tell()
+        expected = remaining if count < 0 else min(count, remaining)
+        chunk = self.source.read(expected)
+        if len(chunk) != expected:
+            raise ValueError("OCI archive shortened during verification")
+        return chunk
+
+
 def verify_local_oci_archive(
     archive: Path, source_reference: str, expected_platform_manifest_digest: str
 ) -> LocalOciImage:
@@ -207,21 +244,29 @@ def verify_local_oci_archive(
 
     The export must identify a single tagged image with a full source name on
     its index descriptor and the independently inspected platform manifest
-    digest. An optional Docker compatibility view must match that OCI image
-    exactly. Import and installed runtime readback are separate.
+    digest. Its outer tar must use fixed regular-file and directory headers;
+    extensions and sparse members are unsupported. An optional Docker view
+    must match exactly. Import and installed runtime readback are separate.
     """
     reference = _TAGGED_REFERENCE.fullmatch(source_reference)
     if reference is None:
         raise ValueError("an exact tagged source image reference is required")
+    registry, separator, repository_path = reference["repository"].partition("/")
+    if not separator or (registry != "localhost" and "." not in registry and ":" not in registry):
+        raise ValueError("a registry-qualified source image reference is required")
+    # Refuse Docker Hub aliases that CRI normalizes to another repository.
+    if registry == "index.docker.io" or (registry == "docker.io" and "/" not in repository_path):
+        raise ValueError("an exact canonical source image repository is required")
     if not _DIGEST.fullmatch(expected_platform_manifest_digest):
         raise ValueError("an exact source platform manifest digest is required")
 
     try:
-        with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
-            initial = os.fstat(source.fileno())
+        with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as opened:
+            initial = os.fstat(opened.fileno())
             if not stat.S_ISREG(initial.st_mode) or not 0 < initial.st_size <= _MAX_ARCHIVE:
                 raise ValueError("expected a bounded regular OCI archive")
-            with tarfile.open(fileobj=source, mode="r:") as tar:
+            source = _OpenedArchive(opened, initial.st_size)
+            with tarfile.open(fileobj=source, mode="r:", tarinfo=_OciTarInfo) as tar:
                 members = _members(tar)
                 end_offset = tar.offset
                 consumed = {"oci-layout", "index.json"}
@@ -277,7 +322,7 @@ def verify_local_oci_archive(
                     raise ValueError("unexpected data after the OCI tar members")
             source.seek(0)
             archive_digest = _stream_digest(source)
-            final = os.fstat(source.fileno())
+            final = os.fstat(opened.fileno())
             if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
                 final.st_size, final.st_mtime_ns, final.st_ctime_ns
             ):

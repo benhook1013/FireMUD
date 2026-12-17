@@ -544,6 +544,25 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         .isFalse();
   }
 
+  @Test
+  void pagedRetryRequiresExplicitUndispatchedObservationExpiry() {
+    String expiry = "Protected observation deadline expired";
+    assertThat(mayRetryUndispatchedObservationExpiry(true, expiry)).isTrue();
+    assertThat(mayRetryUndispatchedObservationExpiry(false, expiry)).isFalse();
+    assertThat(
+            mayRetryUndispatchedObservationExpiry(
+                true, "Protected observation source is unavailable"))
+        .isFalse();
+    assertThat(
+            mayRetryUndispatchedObservationExpiry(
+                true, "Protected observation time window is invalid"))
+        .isFalse();
+  }
+
+  private static boolean mayRetryUndispatchedObservationExpiry(boolean paged, String reason) {
+    return paged && "Protected observation deadline expired".equals(reason);
+  }
+
   private static boolean mayRetryObservationRejection(
       boolean paged, boolean expiryProven, String reason) {
     return paged && isProvenObservationExpiry(expiryProven, reason);
@@ -696,6 +715,15 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
             // This typed failure occurs before a signed observation request can be emitted.
             // Retry only the existing bounded multi-page advance; retain the same transfer.
             if (pages <= 1) throw exhausted;
+          } catch (
+              CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
+                  unavailable) {
+            // This exact refusal occurs before the attestor call. The receiver's
+            // conservative wall cutoff can elapse before the outer deadline does.
+            // Preserve the same persisted transfer and the existing bounded attempts.
+            if (!mayRetryUndispatchedObservationExpiry(pages > 1, unavailable.getMessage())) {
+              throw unavailable;
+            }
           } catch (
               CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
             // A bounded advance can reach the signed observation's whole-millisecond cutoff

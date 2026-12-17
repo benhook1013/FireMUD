@@ -131,9 +131,13 @@ class WorldLifecycleCommandServiceImplTest {
           new DataAccessException("synthetic storage detail", new SQLException("test", "08006"));
       var nonconnection =
           new DataAccessException("unclassified storage", new SQLException("test", "22000"));
+      var lockTimeout =
+          new DataAccessException("synthetic lock detail", new SQLException("test", "55P03"));
+      var integrity =
+          new DataAccessException("synthetic integrity detail", new SQLException("test", "23503"));
       if (sourceStage) {
         when(source.intakeRunOwnedFixture(evidence))
-            .thenThrow(upstream, disconnected, nonconnection);
+            .thenThrow(upstream, disconnected, lockTimeout, integrity, nonconnection);
       } else {
         when(source.intakeRunOwnedFixture(evidence)).thenReturn(receipt);
         when(version.associateRunOwnedFixture(evidence, receipt))
@@ -153,6 +157,19 @@ class WorldLifecycleCommandServiceImplTest {
               () -> fixtureService.prepareRunOwnedFixture(request, evidence));
       assertEquals("World fixture storage temporarily unavailable", storage.getMessage());
       assertNull(storage.getCause());
+      if (sourceStage) {
+        var unavailable =
+            assertThrows(
+                WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException.class,
+                () -> fixtureService.prepareRunOwnedFixture(request, evidence));
+        assertEquals("World fixture storage temporarily unavailable", unavailable.getMessage());
+        assertNull(unavailable.getCause());
+        assertEquals(
+            integrity,
+            assertThrows(
+                DataAccessException.class,
+                () -> fixtureService.prepareRunOwnedFixture(request, evidence)));
+      }
       assertEquals(
           nonconnection,
           assertThrows(

@@ -72,6 +72,7 @@ class LocalKindRuntimeInstallationConfigurationTest {
     try (var context =
         application.run(
             "--spring.config.location=optional:classpath:/empty-kind-world-test.yml",
+            "--spring.profiles.active=test",
             "--" + FIXTURE,
             "--firemud.grpc.workload-namespace=dev",
             """
