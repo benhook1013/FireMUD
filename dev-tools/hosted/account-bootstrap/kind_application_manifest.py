@@ -190,6 +190,8 @@ def build_kind_manifest(
             or (secret is not None and not _matches_environment(secret, environment))
         ):
             raise ValueError(f"{name} requires an immutable environment input")
+        if name in RUNTIME_CATALOG_READERS | {"game-session-service"}:
+            _reject_authored_catalog_activation(name, environment)
         volumes, mounts = _pod_mounts(
             name, service, plan, mapping["volumes"], inputs["podVolumes"][name], roots
         )
@@ -276,6 +278,30 @@ def build_kind_manifest(
             )
         pods.append({"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": pod_spec})
     return manifest + pods
+
+
+def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
+    def uses_catalog_settings(path, value):
+        normalized = re.sub(r"[_.\[\]-]", "", path).upper()
+        if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED":
+            return True
+        if normalized.startswith("SPRINGPROFILES") and isinstance(value, str):
+            return RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in value.split(",")}
+        if isinstance(value, dict):
+            return any(uses_catalog_settings(f"{path}.{key}", item) for key, item in value.items())
+        if isinstance(value, list):
+            return any(uses_catalog_settings(path, item) for item in value)
+        return False
+
+    for key, value in environment.items():
+        if re.sub(r"[_.-]", "", key).upper() == "SPRINGAPPLICATIONJSON":
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} requires a valid Spring application input") from None
+            key = ""
+        if uses_catalog_settings(key, value):
+            raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
 
 
 def incompatible_fixture_spring_profile(key: str, value: str) -> bool:

@@ -163,8 +163,10 @@ class KindApplicationManifestTest(unittest.TestCase):
             "automation-scripting-service", "entity-management-service",
             "social-groups-service", "world-management-service",
         }
+        observed = set()
         for before, after in zip(baseline, enabled, strict=True):
             if after["kind"] == "Pod" and after["metadata"]["name"] in readers:
+                observed.add(after["metadata"]["name"])
                 environment = after["spec"]["containers"][0].pop("env")
                 self.assertEqual([entry["name"] for entry in environment], ["SPRING_APPLICATION_JSON"])
                 self.assertEqual(
@@ -179,6 +181,30 @@ class KindApplicationManifestTest(unittest.TestCase):
                     },
                 )
             self.assertEqual(before, after)
+        self.assertEqual(observed, readers)
+
+    def test_catalog_activation_must_not_be_authored_in_any_reader_secret(self):
+        readers = {
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service", "game-session-service",
+        }
+        for name in sorted(readers):
+            with self.subTest(name=name):
+                settings = next(
+                    item["stringData"] for item in self.inputs["resources"]
+                    if item["metadata"]["name"] == self.inputs["environment"][name]
+                )
+                environment = self.rendered["services"][name]["environment"]
+                key = "FIREMUD_SMOKE_KIND_RUNTIME_CATALOG_ENABLED"
+                settings[key] = environment[key] = "false"
+                try:
+                    with self.assertRaisesRegex(ValueError, f"{name} runtime catalog activation.*explicit"):
+                        build_kind_manifest(
+                            NAMESPACE, self.rendered, self.mapping, self.inputs,
+                            repo_root="/fixture/repo", run_root="/fixture/run",
+                        )
+                finally:
+                    del settings[key], environment[key]
 
     def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
