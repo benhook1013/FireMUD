@@ -1980,6 +1980,11 @@ jobs:
             ${{ steps.minio-source.outputs.client_image_id }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            cleanup_root="$RUNNER_TEMP/firemud-installed-smoke"
+            if [[ -f "$cleanup_root/smoke-cleanup-intent.json" && ! -e "$cleanup_root/smoke-cleanup-receipt.json" ]]; then
+              python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+                --resume-cleanup "$cleanup_root" || exit $?
+            fi
             python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
               --verify-cleanup "$RUNNER_TEMP/firemud-installed-smoke"
             exit

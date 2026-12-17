@@ -17,6 +17,9 @@ _OWNER_PATHS = {
 }
 _PINNED_NODE_IMAGE = re.compile(r"kindest/node(?::v[0-9]+\.[0-9]+\.[0-9]+)?@sha256:[0-9a-f]{64}")
 _DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+_KIND_CLUSTER_LABEL = "io.x-k8s.kind.cluster"
+_VOLUME_PIN_FIELDS = ("Name", "Driver", "Scope", "Labels", "CreatedAt")
+_ANONYMOUS_VOLUME_NAME = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -110,7 +113,7 @@ def create_installed_smoke_scope(root, kind, node_image):
     if (
         observed["Name"] != "/" + node
         or observed["State"]["Running"] is not True
-        or label.get("io.x-k8s.kind.cluster") != run
+        or label.get(_KIND_CLUSTER_LABEL) != run
         or label.get("io.x-k8s.kind.role") != "control-plane"
     ):
         raise RuntimeError("Installed Smoke did not create the expected native node")
@@ -143,21 +146,116 @@ def create_installed_smoke_scope(root, kind, node_image):
     return scope
 
 
-def delete_completed_smoke_scope(scope):
-    """Dispose exactly the isolated run after the owning proof and diagnostics are retained."""
-    current = _container(scope.node)
+def _docker_names(*args):
+    return subprocess.check_output((*_DOCKER, *args), text=True, timeout=15).splitlines()
+
+
+def _cleanup_node(scope):
+    container_id = scope["containerId"]
+    node = scope["node"]
+    cluster = scope["cluster"]
+    filters = (f"id={container_id}", f"name=^/{re.escape(node)}$", f"label={_KIND_CLUSTER_LABEL}={cluster}")
+    matches = [
+        _docker_names("container", "ls", "--all", "--quiet", "--no-trunc", "--filter", selector) for selector in filters
+    ]
+    if not any(matches):
+        return None
+    if any(match != [container_id] for match in matches):
+        raise RuntimeError("Smoke cleanup found a conflicting native node")
+    current = _container(container_id)
+    labels = current["Config"]["Labels"]
     if (
-        current["Id"] != scope.container_id
-        or current["Name"] != "/" + scope.node
-        or current["Config"]["Labels"].get("io.x-k8s.kind.cluster") != scope.name
+        current["Id"] != container_id
+        or current["Name"] != "/" + node
+        or labels.get(_KIND_CLUSTER_LABEL) != cluster
+        or labels.get("io.x-k8s.kind.role") != "control-plane"
     ):
         raise RuntimeError("Smoke cleanup lost the exact native node claim")
-    subprocess.run(
-        (str(scope.kind), "delete", "cluster", "--name", scope.name, "--kubeconfig", str(scope.kubeconfig)),
-        check=True,
-        timeout=90,
-        env={**os.environ, "DOCKER_HOST": _DOCKER[2], "KIND_EXPERIMENTAL_PROVIDER": "docker"},
-    )
+    return current
+
+
+def _cleanup_volume_name(container):
+    mounts = [mount for mount in container["Mounts"] if mount["Type"] == "volume"]
+    if len(mounts) != 1 or mounts[0]["Destination"] != "/var":
+        raise RuntimeError("Smoke cleanup expected one native node volume at /var")
+    return mounts[0]["Name"]
+
+
+def _validate_volume_pin(volume):
+    if (
+        set(volume) != set(_VOLUME_PIN_FIELDS)
+        or not isinstance(volume["Name"], str)
+        or not _ANONYMOUS_VOLUME_NAME.fullmatch(volume["Name"])
+        or volume["Driver"] != "local"
+        or volume["Scope"] != "local"
+        or volume["Labels"] != {"com.docker.volume.anonymous": ""}
+        or not isinstance(volume["CreatedAt"], str)
+        or not volume["CreatedAt"].strip()
+    ):
+        raise RuntimeError("Smoke cleanup expected an exact anonymous local volume pin")
+
+
+def _read_cleanup_volume(name):
+    if not isinstance(name, str) or not _ANONYMOUS_VOLUME_NAME.fullmatch(name):
+        raise RuntimeError("Smoke cleanup expected an anonymous volume name")
+    matches = _docker_names("volume", "ls", "--quiet", "--filter", f"name=^{name}$")
+    if not matches:
+        return None
+    if matches != [name]:
+        raise RuntimeError("Smoke cleanup found an ambiguous volume")
+    (observed,) = _read_json((*_DOCKER, "volume", "inspect", name))
+    volume = {field: observed[field] for field in _VOLUME_PIN_FIELDS}
+    _validate_volume_pin(volume)
+    if volume["Name"] != name:
+        raise RuntimeError("Smoke cleanup found an unexpected volume name")
+    return volume
+
+
+def _read_pinned_volume(volume):
+    observed = _read_cleanup_volume(volume["Name"])
+    if observed is not None and observed != volume:
+        raise RuntimeError("Smoke cleanup lost the exact anonymous volume claim")
+    return observed
+
+
+def capture_cleanup_volume(scope: dict) -> dict:
+    """Pin the sole anonymous volume on the original run-owned node before deletion."""
+    node = _cleanup_node(scope)
+    if node is None:
+        raise RuntimeError("Smoke cleanup cannot pin a volume with the native node absent")
+    volume = _read_cleanup_volume(_cleanup_volume_name(node))
+    if volume is None:
+        raise RuntimeError("Smoke cleanup could not observe the native node volume")
+    return volume
+
+
+def delete_completed_smoke_scope(scope: dict, volume: dict) -> None:
+    """Dispose the original node and recover any residual pinned anonymous volume."""
+    _validate_volume_pin(volume)
+    node = _cleanup_node(scope)
+    if node is not None:
+        if _cleanup_volume_name(node) != volume["Name"] or _read_pinned_volume(volume) is None:
+            raise RuntimeError("Smoke cleanup could not confirm the node's pinned volume")
+        removal_error = None
+        try:
+            subprocess.run(
+                (*_DOCKER, "container", "rm", "--force", "--volumes", scope["containerId"]),
+                check=True,
+                timeout=90,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            removal_error = error
+        if _cleanup_node(scope) is not None:
+            raise RuntimeError("Smoke cleanup could not confirm removal of the exact native node") from removal_error
+    if _read_pinned_volume(volume) is not None:
+        subprocess.run((*_DOCKER, "volume", "rm", volume["Name"]), check=True, timeout=15)
+
+
+def verify_smoke_scope_disposed(scope: dict, volume: dict) -> None:
+    """Independently confirm the original node and pinned anonymous volume are absent."""
+    _validate_volume_pin(volume)
+    if _cleanup_node(scope) is not None or _read_pinned_volume(volume) is not None:
+        raise RuntimeError("Smoke cleanup could not verify disposal of the native scope")
 
 
 @dataclass(frozen=True)

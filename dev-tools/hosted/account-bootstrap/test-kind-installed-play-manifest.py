@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Exercise exact retained bytes and the actual staged PLAY workload shapes."""
 
+import importlib
 import json
 import runpy
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from base64 import b64decode, b64encode
@@ -12,7 +15,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 import yaml
@@ -734,6 +737,181 @@ def _coordination_transport():
             for name in ("account-service", "game-session-service")
         },
     )
+
+
+class InstalledSmokeCleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        python_path = patch.object(sys, "path", [str(installed_smoke), *sys.path])
+        python_path.start()
+        self.addCleanup(python_path.stop)
+        self.scope_module = importlib.import_module("kind_smoke_scope")
+        self.runner = runpy.run_path(str(installed_smoke / "run_installed_smoke.py"))
+        self.scope = self.scope_module.InstalledSmokeScope(
+            self.root,
+            Path("/fake/kind"),
+            "firemud-play-01234567",
+            "firemud-play-01234567-control-plane",
+            "f" * 64,
+            str(UUID(int=1)),
+            str(UUID(int=2)),
+            self.root / "kubeconfig",
+        )
+        self.scope_record = {
+            "cluster": self.scope.name,
+            "directory": str(self.root),
+            "node": self.scope.node,
+            "containerId": self.scope.container_id,
+            "nodeUid": self.scope.node_uid,
+            "namespaceUid": self.scope.namespace_uid,
+        }
+        self.opened = {
+            "fixture": self.scope.name,
+            "outcome": "committed",
+            "artifactDigest": "sha256:" + "d" * 64,
+            "operation": str(UUID(int=3)),
+        }
+        self.terminated = {**self.opened, "operation": str(UUID(int=4)), "outcome": "terminated"}
+        self.volume = {
+            "Name": "a" * 64,
+            "Driver": "local",
+            "Scope": "local",
+            "Labels": {"com.docker.volume.anonymous": ""},
+            "CreatedAt": "2026-12-17T00:00:00Z",
+        }
+        self.seal("scope.json", self.scope_record)
+        self.seal("first-open-terminal-receipt.json", self.opened)
+        self.seal("first-open-termination-receipt.json", self.terminated)
+
+    def seal(self, name, value):
+        path = self.root / name
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+
+    def test_cleanup_retry_reuses_durable_exact_intent_after_partial_failure(self):
+        intent = self.root / "smoke-cleanup-intent.json"
+        receipt = self.root / "smoke-cleanup-receipt.json"
+
+        def fail_after_observing_intent(scope, volume):
+            self.assertEqual(scope, self.scope_record)
+            self.assertEqual(volume, self.volume)
+            self.assertEqual(
+                json.loads(intent.read_text()),
+                {
+                    "scope": self.scope_record,
+                    "firstOpen": self.opened,
+                    "world": self.terminated,
+                    "volume": self.volume,
+                },
+            )
+            raise subprocess.CalledProcessError(1, ["docker", "container", "rm"])
+
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume", return_value=self.volume) as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope", side_effect=fail_after_observing_intent),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            self.runner["complete_cleanup"](self.root, live_scope=self.scope)
+        capture.assert_called_once_with(self.scope_record)
+        self.assertTrue(intent.is_file())
+        self.assertFalse(receipt.exists())
+        retained_intent = intent.read_bytes()
+
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume") as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            patch.object(self.scope_module, "verify_smoke_scope_disposed") as verify,
+        ):
+            self.runner["complete_cleanup"](self.root)
+            self.runner["verify_cleanup"](self.root)
+        capture.assert_not_called()
+        delete.assert_called_once_with(self.scope_record, self.volume)
+        self.assertEqual(verify.call_count, 2)
+        verify.assert_called_with(self.scope_record, self.volume)
+        self.assertEqual(intent.read_bytes(), retained_intent)
+        self.assertEqual(
+            json.loads(receipt.read_text()),
+            {
+                "world": self.terminated,
+                "node": self.scope.node,
+                "container": self.scope.container_id,
+                "disposed": True,
+            },
+        )
+
+    def test_recovery_cannot_recreate_the_original_cleanup_authority(self):
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume") as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            self.assertRaisesRegex(ValueError, "retained cleanup-only intent"),
+        ):
+            self.runner["complete_cleanup"](self.root)
+        capture.assert_not_called()
+        delete.assert_not_called()
+
+    def test_recovery_refuses_a_different_termination(self):
+        self.seal(
+            "smoke-cleanup-intent.json",
+            {
+                "scope": self.scope_record,
+                "firstOpen": self.opened,
+                "world": self.terminated,
+                "volume": self.volume,
+            },
+        )
+        self.seal("first-open-termination-receipt.json", {**self.terminated, "operation": str(UUID(int=5))})
+        with (
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            self.assertRaisesRegex(ValueError, "cleanup intent differs"),
+        ):
+            self.runner["complete_cleanup"](self.root)
+        delete.assert_not_called()
+
+    def test_physical_recovery_removes_a_residual_volume_after_partial_node_delete(self):
+        docker_scope = self.scope_module
+        node = {"Mounts": [{"Type": "volume", "Destination": "/var", "Name": self.volume["Name"]}]}
+        with (
+            patch.object(docker_scope, "_cleanup_node", side_effect=[node, None, None]),
+            patch.object(docker_scope, "_read_cleanup_volume", side_effect=[self.volume, self.volume, None]),
+            patch.object(
+                docker_scope.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CalledProcessError(1, ["docker", "container", "rm"]),
+                    None,
+                ],
+            ) as remove,
+        ):
+            docker_scope.delete_completed_smoke_scope(self.scope_record, self.volume)
+            docker_scope.verify_smoke_scope_disposed(self.scope_record, self.volume)
+        self.assertEqual(
+            [entry.args[0][-5:] for entry in remove.call_args_list[:1]],
+            [("container", "rm", "--force", "--volumes", self.scope.container_id)],
+        )
+        self.assertEqual(remove.call_args_list[1].args[0][-3:], ("volume", "rm", self.volume["Name"]))
+
+    def test_physical_recovery_refuses_a_replacement_node_or_volume(self):
+        docker_scope = self.scope_module
+        with (
+            patch.object(docker_scope, "_docker_names", side_effect=[[], ["b" * 64], ["b" * 64]]),
+            patch.object(docker_scope.subprocess, "run") as remove,
+            self.assertRaisesRegex(RuntimeError, "conflicting native node"),
+        ):
+            docker_scope.delete_completed_smoke_scope(self.scope_record, self.volume)
+        remove.assert_not_called()
+
+        wrong_volume = {**self.volume, "CreatedAt": "2026-12-17T01:00:00Z"}
+        with (
+            patch.object(docker_scope, "_cleanup_node", return_value=None),
+            patch.object(docker_scope, "_read_cleanup_volume", return_value=wrong_volume),
+            patch.object(docker_scope.subprocess, "run") as remove,
+            self.assertRaisesRegex(RuntimeError, "lost the exact anonymous volume"),
+        ):
+            docker_scope.delete_completed_smoke_scope(self.scope_record, self.volume)
+        remove.assert_not_called()
 
 
 if __name__ == "__main__":

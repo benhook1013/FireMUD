@@ -5,12 +5,15 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import UUID
 
 HERE = Path(__file__).resolve().parent
 WORKLOADS = (
@@ -423,7 +426,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
     from kind_smoke_ingress import selected_pod
-    from kind_smoke_scope import RetainedPod, delete_completed_smoke_scope, port_forward
+    from kind_smoke_scope import RetainedPod, port_forward
     from kind_smoke_world_hold import hold_installed_world
 
     root = scope.root
@@ -489,24 +492,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
             )
     finally:
         if terminal_receipt.is_file():
-            termination = read_json(terminal_receipt)
-            opened = read_json(root / "first-open-terminal-receipt.json")
-            if (
-                termination["outcome"] != "terminated"
-                or termination["fixture"] != scope.name
-                or termination["artifactDigest"] != opened["artifactDigest"]
-            ):
-                raise RuntimeError("Installed Smoke lost its exact authenticated termination")
-            delete_completed_smoke_scope(scope)
-            write_json(
-                root / "smoke-cleanup-receipt.json",
-                {
-                    "world": termination,
-                    "node": scope.node,
-                    "container": scope.container_id,
-                    "disposed": True,
-                },
-            )
+            complete_cleanup(root, live_scope=scope)
 
 
 def _staged(scope, workload, selected_pod):
@@ -516,46 +502,138 @@ def _staged(scope, workload, selected_pod):
         return None
 
 
-def verify_cleanup(root):
-    scope = read_json(root / "scope.json")
-    cleanup = read_json(root / "smoke-cleanup-receipt.json")
-    terminal = read_json(root / "first-open-termination-receipt.json")
+def read_cleanup_record(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_uid != os.geteuid()
+        ):
+            raise ValueError("Installed Smoke cleanup needs a private owner record")
+        data = source.read(16385)
+    if len(data) > 16384:
+        raise ValueError("Installed Smoke cleanup owner record exceeds its bound")
+    return json.loads(data)
+
+
+def publish_cleanup_record(path, record):
+    with NamedTemporaryFile(dir=path.parent) as pending:
+        pending.write((json.dumps(record, sort_keys=True) + "\n").encode())
+        pending.flush()
+        os.fsync(pending.fileno())
+        try:
+            os.link(pending.name, path, follow_symlinks=False)
+        except FileExistsError:
+            if read_cleanup_record(path) != record:
+                raise ValueError("Installed Smoke cleanup owner record changed") from None
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def cleanup_owner(root):
+    directory = root.lstat()
     if (
-        not re.fullmatch(r"firemud-play-[0-9a-f]{8}", scope["cluster"])
-        or not re.fullmatch(r"[0-9a-f]{64}", scope["containerId"])
-        or terminal["fixture"] != scope["cluster"]
-        or terminal["outcome"] != "terminated"
-        or cleanup
-        != {
-            "world": terminal,
-            "node": scope["node"],
-            "container": scope["containerId"],
-            "disposed": True,
-        }
+        root.resolve() != root
+        or not stat.S_ISDIR(directory.st_mode)
+        or stat.S_IMODE(directory.st_mode) != 0o700
+        or directory.st_uid != os.geteuid()
     ):
+        raise ValueError("Installed Smoke cleanup needs the private run directory")
+    scope = read_cleanup_record(root / "scope.json")
+    opened = read_cleanup_record(root / "first-open-terminal-receipt.json")
+    terminal = read_cleanup_record(root / "first-open-termination-receipt.json")
+    fields = {"operation", "artifactDigest", "fixture", "outcome"}
+    if (
+        set(scope) != {"cluster", "directory", "node", "containerId", "nodeUid", "namespaceUid"}
+        or not re.fullmatch(r"firemud-play-[0-9a-f]{8}", scope["cluster"])
+        or scope["directory"] != str(root)
+        or scope["node"] != scope["cluster"] + "-control-plane"
+        or not re.fullmatch(r"[0-9a-f]{64}", scope["containerId"])
+        or set(opened) != fields
+        or set(terminal) != fields
+        or opened["fixture"] != scope["cluster"]
+        or terminal["fixture"] != scope["cluster"]
+        or opened["outcome"] != "committed"
+        or terminal["outcome"] != "terminated"
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", opened["artifactDigest"])
+        or terminal["artifactDigest"] != opened["artifactDigest"]
+        or opened["operation"] == terminal["operation"]
+        or any(
+            str(UUID(value)) != value or not UUID(value).int
+            for value in (scope["nodeUid"], scope["namespaceUid"], opened["operation"], terminal["operation"])
+        )
+        or scope["nodeUid"] == scope["namespaceUid"]
+    ):
+        raise ValueError("Installed Smoke lost its exact authenticated termination or owner scope")
+    return {"scope": scope, "firstOpen": opened, "world": terminal}
+
+
+def cleanup_receipt(owner):
+    scope = owner["scope"]
+    return {
+        "world": owner["world"],
+        "node": scope["node"],
+        "container": scope["containerId"],
+        "disposed": True,
+    }
+
+
+def read_cleanup_volume(intent, owner):
+    if set(intent) != {*owner, "volume"} or any(intent[key] != value for key, value in owner.items()):
+        raise ValueError("Installed Smoke cleanup intent differs from its authenticated owner")
+    return intent["volume"]
+
+
+def complete_cleanup(root, *, live_scope=None):
+    from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
+
+    owner = cleanup_owner(root)
+    scope = owner["scope"]
+    path = root / "smoke-cleanup-intent.json"
+    if live_scope is not None and scope != {
+        "cluster": live_scope.name,
+        "directory": str(live_scope.root),
+        "node": live_scope.node,
+        "containerId": live_scope.container_id,
+        "nodeUid": live_scope.node_uid,
+        "namespaceUid": live_scope.namespace_uid,
+    }:
+        raise ValueError("Installed Smoke cleanup does not match the live owner scope")
+    try:
+        intent = read_cleanup_record(path)
+    except FileNotFoundError:
+        if live_scope is None:
+            raise ValueError("Installed Smoke recovery requires a retained cleanup-only intent") from None
+        intent = {**owner, "volume": capture_cleanup_volume(scope)}
+        publish_cleanup_record(path, intent)
+    volume = read_cleanup_volume(intent, owner)
+    delete_completed_smoke_scope(scope, volume)
+    verify_smoke_scope_disposed(scope, volume)
+    publish_cleanup_record(root / "smoke-cleanup-receipt.json", cleanup_receipt(owner))
+
+
+def verify_cleanup(root):
+    from kind_smoke_scope import verify_smoke_scope_disposed
+
+    owner = cleanup_owner(root)
+    intent = read_cleanup_record(root / "smoke-cleanup-intent.json")
+    receipt = read_cleanup_record(root / "smoke-cleanup-receipt.json")
+    if receipt != cleanup_receipt(owner):
         raise ValueError("Installed Smoke cleanup evidence differs from the exact owner scope")
-    actual = subprocess.check_output(
-        (
-            *_DOCKER,
-            "container",
-            "ls",
-            "-a",
-            "--no-trunc",
-            "--filter",
-            f"id={scope['containerId']}",
-            "--format",
-            "{{.ID}}",
-        ),
-        text=True,
-        timeout=10,
-    ).splitlines()
-    if actual:
-        raise RuntimeError("Installed Smoke node still exists after authenticated cleanup")
+    verify_smoke_scope_disposed(owner["scope"], read_cleanup_volume(intent, owner))
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--verify-cleanup":
-        verify_cleanup(Path(sys.argv[2]).resolve(strict=True))
+    if len(sys.argv) == 3 and sys.argv[1] in {"--verify-cleanup", "--resume-cleanup"}:
+        root = Path(sys.argv[2]).resolve(strict=True)
+        if sys.argv[1] == "--resume-cleanup":
+            complete_cleanup(root)
+        else:
+            verify_cleanup(root)
         return
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, required=True)

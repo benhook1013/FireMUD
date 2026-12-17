@@ -368,6 +368,8 @@ assert 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then' in installed_smoke_
 assert "installed-smoke/run_installed_smoke.py" in installed_smoke_run
 assert '--image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$MERGE_SHA"' in installed_smoke_run
 assert "bash ./dev-tools/verify-smoke-images.sh --keep-running" in installed_smoke_run
+assert '--resume-cleanup "$cleanup_root"' in stop_smoke_step["run"]
+assert '-f "$cleanup_root/smoke-cleanup-intent.json" && ! -e "$cleanup_root/smoke-cleanup-receipt.json"' in stop_smoke_step["run"]
 assert '--verify-cleanup "$RUNNER_TEMP/firemud-installed-smoke"' in stop_smoke_step["run"]
 assert 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then' in stop_smoke_step["run"]
 assert dump_logs_step["if"] == (
