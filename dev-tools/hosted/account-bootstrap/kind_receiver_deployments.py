@@ -89,6 +89,8 @@ def build_receiver_deployments(
             staged and (container.get("args") or not valid_receiver_startup_projection(spec, container))
         ):
             raise ValueError("Game Session startup marker requires the exact authored staged entrypoint and projection")
+        if staged and not _has_authored_readiness_probe(container):
+            raise ValueError("Staged Game Session requires its authored exec readiness probe")
         identity_env = RECEIVER_IDENTITY_ENV if staged else []
         expected_source = [] if pin.environment_source is None else [{"secretRef": {"name": pin.environment_source}}]
         if (
@@ -135,6 +137,20 @@ def build_receiver_deployments(
     return deployments
 
 
+def _has_authored_readiness_probe(container: dict) -> bool:
+    probe = container.get("readinessProbe")
+    if not isinstance(probe, dict) or any(key in probe for key in ("httpGet", "tcpSocket", "grpc")):
+        return False
+    probe_exec = probe.get("exec")
+    command = probe_exec.get("command") if isinstance(probe_exec, dict) else None
+    return (
+        isinstance(command, list)
+        and bool(command)
+        and all(isinstance(argument, str) for argument in command)
+        and bool(command[0])
+    )
+
+
 def valid_receiver_startup_projection(spec: dict, container: dict) -> bool:
     mount = {"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True}
     mounts = [
@@ -146,6 +162,9 @@ def valid_receiver_startup_projection(spec: dict, container: dict) -> bool:
         return False
     config = volumes[0]["configMap"]
     if not isinstance(config, dict) or config.get("name") != RECEIVER_MARKER or config.get("optional") is not True:
+        return False
+    mode = config.get("defaultMode", 0o644)
+    if type(mode) is not int or mode != 0o644:
         return False
     items = config.get("items", [])
     required = ("pod-ip", "pod-uid")
