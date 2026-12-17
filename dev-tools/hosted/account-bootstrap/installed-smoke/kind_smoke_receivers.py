@@ -563,6 +563,13 @@ def qualify_lineages():
                 "claimUid": claim["metadata"]["uid"],
                 "volumeUid": volume["metadata"]["uid"],
                 "mode": "0700",
+                "priorAbsenceObserved": True,
+                "fixture": name,
+                "runId": os.environ.get("GITHUB_RUN_ID"),
+                "runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+                "containerIdentityDigest": "sha256:" + hashlib.sha256(
+                    pins["game-session-service"].pods[gs.uid][1].encode("ascii")
+                ).hexdigest(),
                 "device": private.split(":")[0],
                 "inode": private.split(":")[1],
             }

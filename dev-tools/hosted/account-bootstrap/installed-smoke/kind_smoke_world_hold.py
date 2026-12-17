@@ -25,6 +25,7 @@ from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
 from kind_smoke_fence_http import read_fence_status
 from kind_world_socket_backing import (
@@ -772,6 +773,15 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 "fixture": scope["cluster"],
             }
             (root / "first-open-terminal-receipt.json").write_bytes(encoded(first_open))
+            if terminal[2] == "committed":
+                try:
+                    write_catalog_provenance(
+                        root, os.environ, head, operation, first_open, catalog_mount,
+                        ready_catalog, captured,
+                    )
+                except (OSError, ValueError, TypeError, KeyError):
+                    # Evidence retention must not change the already witnessed owner outcome.
+                    print("Installed catalog provenance receipt unavailable.", file=sys.stderr)
             print(f"Installed World first OPEN {terminal[2]}: {terminal[0]} ({terminal[1]})", file=sys.stderr)
             try:
                 if after_terminal is not None:
