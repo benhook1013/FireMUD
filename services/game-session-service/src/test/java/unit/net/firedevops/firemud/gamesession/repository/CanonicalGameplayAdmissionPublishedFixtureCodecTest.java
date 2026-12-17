@@ -420,6 +420,15 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
         new CanonicalPublishedPlayerRouteReadService(
             NAMESPACE, routes, catalogs, launches, gameDesign);
 
+    assertThatThrownBy(() -> service.readCurrent(request))
+        .isInstanceOf(CanonicalPublishedPlayerRouteReadService.InvalidAuthorityException.class)
+        .hasMessage("Run-owned fixture launch has no canonical publication evidence");
+    when(catalog.fixturePolicy()).thenReturn(null);
+    assertThatThrownBy(() -> service.readCurrentAdmissionSource(request))
+        .isInstanceOf(CanonicalPublishedPlayerRouteReadService.InvalidAuthorityException.class)
+        .hasMessage("Run-owned fixture route requires its catalog-retained fixture policy");
+    when(catalog.fixturePolicy()).thenReturn(policy);
+
     var result = service.readCurrentAdmissionSource(request);
     assertThat(result.isRunOwnedFixture()).isTrue();
     assertThat(
