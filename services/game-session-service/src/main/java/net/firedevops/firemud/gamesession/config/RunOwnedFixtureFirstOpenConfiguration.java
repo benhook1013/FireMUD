@@ -18,11 +18,13 @@ import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEve
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository;
 import net.firedevops.firemud.gamesession.service.impl.AuthenticatedCanonicalInitialAdmissionWorldVerifier;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Profile;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
@@ -67,10 +69,22 @@ public class RunOwnedFixtureFirstOpenConfiguration {
   }
 
   @Bean
+  @Profile("installed-play-kind & !prod & !production")
+  WorldManagementClient runOwnedFixtureWorldLifecycle(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tls,
+      GrpcChannelFactory channels,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+    return WorldManagementClient.forInstalledFixture(endpoints, tls, channels, namespace);
+  }
+
+  @Bean
   RunOwnedFixtureFirstOpenCoordinator runOwnedFixtureFirstOpenCoordinator(
       DSLContext dsl,
       RunOwnedCanonicalLaunchPreparationOwner launchOwner,
       WorldManagementClient world,
+      @Qualifier("runOwnedFixtureWorldLifecycle")
+          ObjectProvider<WorldManagementClient> installedWorld,
       CanonicalGameInstanceLaunchAssociationRepository launches,
       GameSessionCanonicalRealmCatalogRepository catalogRepository,
       WorldCanonicalInitialAdmissionHoldClient holds,
@@ -80,7 +94,7 @@ public class RunOwnedFixtureFirstOpenConfiguration {
     var intents = new CanonicalInitialAdmissionIntentRepository(dsl, catalogRepository, launches);
     return new RunOwnedFixtureFirstOpenCoordinator(
         launchOwner,
-        world,
+        installedWorld.getIfAvailable(() -> world),
         launches,
         intents,
         holds,

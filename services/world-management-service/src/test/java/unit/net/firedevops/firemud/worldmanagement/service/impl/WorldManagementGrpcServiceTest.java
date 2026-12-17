@@ -58,7 +58,6 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.http.HttpStatus;
-import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -776,7 +775,7 @@ class WorldManagementGrpcServiceTest {
     Mockito.when(activation.prepareWorldInstance(Mockito.any()))
         .thenThrow(new RegistryUnavailableException("unavailable fixture owner"));
     Mockito.when(activation.activatePreparedWorldInstance(1L, 55L, 1L))
-        .thenThrow(new CannotCreateTransactionException("unavailable fixture storage"));
+        .thenThrow(new WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException());
 
     var prepare = unavailableObserver(PrepareWorldInstanceResponse.class);
     service.prepareWorldInstance(

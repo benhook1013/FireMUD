@@ -157,3 +157,20 @@ message GetCurrentReadinessProbeOwnerResponse {
   AccountPodTargetBinding current_pod_target = 7;
   reserved 6;
 }
+
+// Explicit fixture-only registration. No application auto-registration.
+service AccountFixtureJwtReadinessReceiverService {
+  rpc ReceiveOwnPodReadinessProbe(ReceiveOwnPodReadinessProbeRequest)
+      returns (ReceiveOwnPodReadinessProbeResponse);
+}
+
+message ReceiveOwnPodReadinessProbeRequest {
+  GetCurrentReadinessProbeOwnerRequest exact_probe = 1;
+  string compact_jwt = 2;
+}
+
+message ReceiveOwnPodReadinessProbeResponse {
+  GetCurrentReadinessProbeOwnerResponse verified_owner = 1;
+  string verified_kid = 2;
+  int64 observed_at_epoch_seconds = 3;
+}

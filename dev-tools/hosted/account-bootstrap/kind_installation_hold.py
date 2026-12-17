@@ -1,0 +1,120 @@
+"""Private local transport for a run owner's already-sealed installation."""
+
+import hashlib
+import os
+import socket
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+
+MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+MAX_COMMAND_BYTES = 16
+
+
+@contextmanager
+def private_hold_socket(path: Path):
+    """Create an owner-only endpoint inside an existing private run directory."""
+    directory = path.parent
+    identity = directory.lstat()
+    if (
+        not path.is_absolute()
+        or directory.resolve() != directory
+        or not stat.S_ISDIR(identity.st_mode)
+        or identity.st_uid != os.getuid()
+        or stat.S_IMODE(identity.st_mode) != 0o700
+    ):
+        raise ValueError("installation hold requires a private run directory")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        bound = path.lstat()
+        try:
+            path.chmod(0o600)
+            listener.listen(1)
+            yield listener
+        finally:
+            try:
+                if os.path.samestat(identity, directory.lstat()) and os.path.samestat(bound, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def publish_hold_digest(path, digest):
+    # World must see the complete record at once, and an existing pin is never replaced.
+    with NamedTemporaryFile(dir=path.parent) as pending:
+        pending.write((digest + "\n").encode("ascii"))
+        pending.flush()
+        os.fchmod(pending.fileno(), 0o400)
+        os.fsync(pending.fileno())
+        os.link(pending.name, path, follow_symlinks=False)
+    return hold_digest_identity(path)
+
+
+def hold_digest_identity(path):
+    pin = path.lstat()
+    return pin.st_dev, pin.st_ino, pin.st_uid, pin.st_mode, pin.st_size, pin.st_mtime_ns
+
+
+class KindInstallationHold:
+    """Serve serial handles while the independent run owner retains the seal.
+
+    A normal CLOSE completes only the receiving scope. Physical teardown
+    remains a separate owner decision based on exact terminal evidence.
+    """
+
+    def __init__(self, artifact: bytes, expected_digest: str, require_sealed_current):
+        if not 0 < len(artifact) <= MAX_ARTIFACT_BYTES:
+            raise ValueError("installation artifact is outside the bounded size")
+        if f"sha256:{hashlib.sha256(artifact).hexdigest()}" != expected_digest:
+            raise ValueError("installation artifact differs from its owner pin")
+        self._artifact = bytes(artifact)
+        self._require_sealed_current = require_sealed_current
+        self._lock = Lock()
+        self._uncertain = False
+
+    @property
+    def uncertain(self) -> bool:
+        """Report an issued exchange that ended without confirmed release."""
+        with self._lock:
+            return self._uncertain
+
+    def serve(self, connection: socket.socket, *, idle_seconds: float = 120) -> None:
+        """Handle one exchange. Interrupted issued scopes quarantine this owner."""
+        connection.settimeout(idle_seconds)
+        with self._lock, connection, connection.makefile("rb") as requests:
+            if self._uncertain:
+                try:
+                    connection.sendall(b"UNAVAILABLE\n")
+                except OSError:
+                    pass
+                return
+            issued = False
+            closed = False
+            try:
+                if requests.readline(MAX_COMMAND_BYTES) != b"ACQUIRE\n":
+                    connection.sendall(b"UNAVAILABLE\n")
+                    return
+                self._require_sealed_current()
+                issued = True
+                connection.sendall(f"OK {len(self._artifact)}\n".encode("ascii") + self._artifact)
+                while True:
+                    command = requests.readline(MAX_COMMAND_BYTES)
+                    if command == b"CLOSE\n":
+                        self._require_sealed_current()
+                        connection.sendall(b"OK\n")
+                        closed = True
+                        return
+                    if command != b"CURRENT\n":
+                        return
+                    self._require_sealed_current()
+                    connection.sendall(b"OK\n")
+            except Exception:  # noqa: BLE001 -- verifier failure denies the handle without leaking its inputs
+                try:
+                    connection.sendall(b"UNAVAILABLE\n")
+                except OSError:
+                    pass
+            finally:
+                if issued and not closed:
+                    self._uncertain = True

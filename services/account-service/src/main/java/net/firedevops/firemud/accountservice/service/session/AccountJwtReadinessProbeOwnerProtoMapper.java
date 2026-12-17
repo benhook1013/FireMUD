@@ -203,40 +203,43 @@ public final class AccountJwtReadinessProbeOwnerProtoMapper {
             () ->
                 coordinates.setExpectedActiveState(
                     ReadinessProbeCoordinates.ExpectedActiveState.ABSENT));
-    AccountPodTargetBinding accountTarget =
-        AccountPodTargetBinding.newBuilder()
-            .setInventorySnapshotDigest(target.inventorySnapshotDigest())
-            .setEnvironmentId(target.environmentId())
-            .setClusterId(target.clusterId())
-            .setClusterIncarnationUid(target.clusterIncarnationUid())
-            .setNamespace(target.namespace())
-            .setNamespaceUid(target.namespaceUid())
-            .setApiBindingRevision(target.apiBindingRevision())
-            .setApiBindingDigest(target.apiBindingDigest())
-            .setInventoryBindingRevision(target.inventoryBindingRevision())
-            .setInventoryBindingDigest(target.inventoryBindingDigest())
-            .setValidatorId(target.validatorId())
-            .setDeploymentUid(target.deploymentUid())
-            .setPodUid(target.podUid())
-            .setPodIp(target.podIp())
-            .setImage(target.image())
-            .setVerifierConfigSha256(target.verifierConfigSha256())
-            .setApplicabilityMatrixDigest(target.applicabilityMatrixDigest())
-            .setExpectedOutcome(
-                target.expectation() == ProbeExpectation.ACCEPT
-                    ? ReadinessProbeCoordinates.ExpectedOutcome.ACCEPT
-                    : ReadinessProbeCoordinates.ExpectedOutcome.INAPPLICABLE_REJECT)
-            .setDirectPodEndpoint(target.exactPodEndpoint().orElseThrow().toString())
-            .setCanonicalServiceUri(target.canonicalServiceUri().orElseThrow())
-            .setServerLeafSpkiSha256(target.podLeafSpkiSha256().orElseThrow())
-            .build();
     return GetCurrentReadinessProbeOwnerResponse.newBuilder()
         .setSchemaVersion(SCHEMA_VERSION)
         .setOwnerRecordFound(true)
         .setCurrentCoordinates(coordinates)
         .setCompactTokenSha256(entry.compactTokenSha256().orElseThrow())
         .setCurrentState(GetCurrentReadinessProbeOwnerResponse.ProbeState.ISSUED)
-        .setCurrentPodTarget(accountTarget)
+        .setCurrentPodTarget(toPodBinding(target))
+        .build();
+  }
+
+  static AccountPodTargetBinding toPodBinding(
+      AccountJwtReadinessReceiverInvocationPort.PodTarget target) {
+    return AccountPodTargetBinding.newBuilder()
+        .setInventorySnapshotDigest(target.inventorySnapshotDigest())
+        .setEnvironmentId(target.environmentId())
+        .setClusterId(target.clusterId())
+        .setClusterIncarnationUid(target.clusterIncarnationUid())
+        .setNamespace(target.namespace())
+        .setNamespaceUid(target.namespaceUid())
+        .setApiBindingRevision(target.apiBindingRevision())
+        .setApiBindingDigest(target.apiBindingDigest())
+        .setInventoryBindingRevision(target.inventoryBindingRevision())
+        .setInventoryBindingDigest(target.inventoryBindingDigest())
+        .setValidatorId(target.validatorId())
+        .setDeploymentUid(target.deploymentUid())
+        .setPodUid(target.podUid())
+        .setPodIp(target.podIp())
+        .setImage(target.image())
+        .setVerifierConfigSha256(target.verifierConfigSha256())
+        .setApplicabilityMatrixDigest(target.applicabilityMatrixDigest())
+        .setExpectedOutcome(
+            target.expectation() == ProbeExpectation.ACCEPT
+                ? ReadinessProbeCoordinates.ExpectedOutcome.ACCEPT
+                : ReadinessProbeCoordinates.ExpectedOutcome.INAPPLICABLE_REJECT)
+        .setDirectPodEndpoint(target.exactPodEndpoint().orElseThrow().toString())
+        .setCanonicalServiceUri(target.canonicalServiceUri().orElseThrow())
+        .setServerLeafSpkiSha256(target.podLeafSpkiSha256().orElseThrow())
         .build();
   }
 

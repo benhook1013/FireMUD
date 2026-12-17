@@ -1,0 +1,313 @@
+"""Qualify held Gateway and TCP Proxy in a caller-owned, disposable Kind run.
+
+The invoking smoke gate supplies independently recorded Pod and container IDs,
+the disposable Kind kubeconfig/context, and the Telnet server CA and hostname.
+This helper owns the short-lived local kubectl forward within that invocation.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import selectors
+import socket
+import ssl
+import subprocess
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from held_admission_qualification import (
+    GATEWAY_CONTAINER_PROBE_SCRIPT,
+    MAX_HTTP_RESPONSE_BYTES,
+    QualificationFailure,
+    _http_request,
+    parse_gateway_container_probe_output,
+    validate_gateway_container_first_party_result,
+    validate_out_of_service_response,
+    validate_telnet_denial,
+)
+
+GATEWAY_CONTAINER = "spring-cloud-gateway"
+PROXY_CONTAINER = "tcp-proxy-service"
+LOOPBACK = "127.0.0.1"
+TELNET_PORT = 2323
+READINESS_URL = f"http://{LOOPBACK}:8080/actuator/health/readiness"
+
+
+@dataclass(frozen=True)
+class PodIdentity:
+    name: str
+    uid: str
+    container_id: str
+
+    def __post_init__(self) -> None:
+        if (
+            not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,251}[a-z0-9])?", self.name)
+            or not self.uid
+            or not self.container_id
+        ):
+            raise QualificationFailure("Expected an exact Pod name, UID and container ID")
+
+
+@dataclass(frozen=True)
+class HeldEdgeObservation:
+    gateway: PodIdentity
+    tcp_proxy: PodIdentity
+    gateway_readiness_status: int
+    tcp_proxy_readiness_status: int
+    gateway_trust: dict[str, str]
+    gateway_handshake: dict[str, str]
+    telnet_denial: bytes
+
+
+class _Kind:
+    def __init__(self, kubeconfig: Path, context: str, timeout: int):
+        if not re.fullmatch(r"kind-[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", context):
+            raise QualificationFailure("Expected an explicit Kind context")
+        path = kubeconfig.resolve(strict=True)
+        if not path.is_file():
+            raise QualificationFailure("Expected an explicit disposable Kind kubeconfig file")
+        self.timeout = timeout
+        self.command = [
+            "kubectl",
+            f"--kubeconfig={path}",
+            f"--context={context}",
+            "--namespace=dev",
+        ]
+        config = self.json("config", "view", "-o", "json")
+        contexts = config.get("contexts") or []
+        clusters = config.get("clusters") or []
+        if (
+            len(contexts) != 1
+            or len(clusters) != 1
+            or contexts[0].get("name") != context
+            or contexts[0].get("context", {}).get("cluster") != context
+            or clusters[0].get("name") != context
+        ):
+            raise QualificationFailure("Expected a dedicated kubeconfig for the supplied Kind context")
+        cluster = clusters[0].get("cluster", {})
+        server = urlsplit(cluster.get("server", ""))
+        if (
+            server.scheme != "https"
+            or server.hostname not in {LOOPBACK, "::1"}
+            or not server.port
+            or server.username
+            or server.password
+            or server.path
+            or server.query
+            or server.fragment
+            or cluster.get("proxy-url")
+            or cluster.get("insecure-skip-tls-verify")
+        ):
+            raise QualificationFailure("Expected a verified loopback Kind API endpoint")
+        if any({"exec", "auth-provider"} & user.get("user", {}).keys() for user in config.get("users") or []):
+            raise QualificationFailure("Kind kubeconfig must use direct credentials")
+
+    def run(self, *args: str) -> bytes:
+        try:
+            result = subprocess.run(
+                [*self.command, *args],
+                capture_output=True,
+                check=False,
+                timeout=self.timeout + 5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise QualificationFailure(f"kubectl {args[0]} failed to complete") from exc
+        if result.returncode:
+            raise QualificationFailure(f"kubectl {args[0]} exited with status {result.returncode}")
+        return result.stdout
+
+    def json(self, *args: str) -> dict:
+        try:
+            document = json.loads(self.run(*args))
+        except (ValueError, UnicodeError) as exc:
+            raise QualificationFailure(f"kubectl {args[0]} returned malformed JSON") from exc
+        if not isinstance(document, dict):
+            raise QualificationFailure(f"kubectl {args[0]} returned a non-object JSON result")
+        return document
+
+    def check_pod(self, pod: PodIdentity, container: str) -> None:
+        document = self.json("get", f"pod/{pod.name}", "-o", "json")
+        metadata = document.get("metadata", {})
+        status = document.get("status", {})
+        containers = [item for item in status.get("containerStatuses", []) if item.get("name") == container]
+        if (
+            metadata.get("namespace") != "dev"
+            or metadata.get("name") != pod.name
+            or metadata.get("uid") != pod.uid
+            or metadata.get("deletionTimestamp")
+            or status.get("phase") != "Running"
+            or len(containers) != 1
+            or containers[0].get("containerID") != pod.container_id
+            or "running" not in containers[0].get("state", {})
+        ):
+            raise QualificationFailure(f"Exact running {container} Pod identity changed")
+
+    def exec(self, pod: PodIdentity, container: str, *command: str) -> bytes:
+        self.check_pod(pod, container)
+        try:
+            return self.run("exec", f"pod/{pod.name}", "--container", container, "--", *command)
+        finally:
+            self.check_pod(pod, container)
+
+    @contextmanager
+    def proxy_forward(self, pod: PodIdentity, remote_port: int):
+        self.check_pod(pod, PROXY_CONTAINER)
+        try:
+            process = subprocess.Popen(
+                [*self.command, "port-forward", "--address", LOOPBACK, f"pod/{pod.name}", f":{remote_port}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+            )
+        except OSError as exc:
+            raise QualificationFailure("Could not start the owned TCP Proxy Pod forward") from exc
+        try:
+            port = _forward_port(process.stdout, remote_port, self.timeout)
+            self.check_pod(pod, PROXY_CONTAINER)
+            yield port
+            if process.poll() is not None:
+                raise QualificationFailure("Owned TCP Proxy Pod forward exited during the probe")
+        finally:
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            finally:
+                process.stdout.close()
+                self.check_pod(pod, PROXY_CONTAINER)
+
+
+def _forward_port(output, remote_port: int, timeout: int) -> int:
+    deadline = time.monotonic() + timeout
+    received = b""
+    announcement = re.compile(rf"(?m)^Forwarding from 127\.0\.0\.1:([0-9]{{1,5}}) -> {remote_port}\r?\n".encode())
+    with selectors.DefaultSelector() as selector:
+        selector.register(output, selectors.EVENT_READ)
+        while len(received) < 4096:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                break
+            chunk = os.read(output.fileno(), 4096)
+            if not chunk:
+                break
+            received += chunk
+            match = announcement.search(received)
+            if match:
+                port = int(match[1])
+                if 1 <= port <= 65535:
+                    return port
+    raise QualificationFailure("Owned TCP Proxy Pod forward failed to announce a loopback port")
+
+
+def _readiness(kind: _Kind, pod: PodIdentity, container: str, component: str) -> int:
+    output = kind.exec(
+        pod,
+        container,
+        "curl",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "*",
+        "--max-time",
+        str(kind.timeout),
+        "--max-filesize",
+        str(MAX_HTTP_RESPONSE_BYTES),
+        "--write-out",
+        r"\n%{http_code}",
+        READINESS_URL,
+    )
+    body, separator, status = output.rpartition(b"\n")
+    if not separator or not re.fullmatch(rb"[0-9]{3}", status) or len(body) > MAX_HTTP_RESPONSE_BYTES:
+        raise QualificationFailure(f"{container} readiness returned a malformed response")
+    code = int(status)
+    validate_out_of_service_response(code, body, container, component)
+    return code
+
+
+def _telnet_denial(port: int, tls: ssl.SSLContext, hostname: str, timeout: int) -> bytes:
+    deadline = time.monotonic() + timeout
+    response = bytearray()
+
+    def remaining() -> float:
+        value = deadline - time.monotonic()
+        if value <= 0:
+            raise TimeoutError("held Telnet deadline expired")
+        return value
+
+    try:
+        with socket.create_connection((LOOPBACK, port), timeout=remaining()) as raw:
+            raw.settimeout(remaining())
+            with tls.wrap_socket(raw, server_hostname=hostname, suppress_ragged_eofs=False) as conn:
+                while True:
+                    conn.settimeout(remaining())
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    response.extend(chunk)
+                    if len(response) > 1024:
+                        raise QualificationFailure("Telnet held-admission response was oversized")
+    except OSError as exc:
+        raise QualificationFailure(f"Verified Telnet TLS probe failed: {exc}") from exc
+    validate_telnet_denial(bytes(response), closed=True)
+    return bytes(response)
+
+
+def prove_held_edges(
+    *,
+    kubeconfig: Path,
+    context: str,
+    gateway: PodIdentity,
+    tcp_proxy: PodIdentity,
+    telnet_ca_file: Path,
+    telnet_hostname: str,
+    timeout_seconds: int = 10,
+) -> HeldEdgeObservation:
+    """Observe held admission before the installed run's first-OPEN transition."""
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 120:
+        raise QualificationFailure("Expected a held-edge timeout between one and 120 seconds")
+    if not telnet_hostname or gateway.name == tcp_proxy.name or gateway.uid == tcp_proxy.uid:
+        raise QualificationFailure("Expected distinct edge Pods and a Telnet TLS hostname")
+    try:
+        tls = ssl.create_default_context(cafile=os.fspath(telnet_ca_file))
+    except (OSError, ValueError) as exc:
+        raise QualificationFailure("Could not load the pinned Telnet TLS CA") from exc
+    kind = _Kind(kubeconfig, context, timeout_seconds)
+    gateway_status = _readiness(kind, gateway, GATEWAY_CONTAINER, "gameplayRouteReadiness")
+    with kind.proxy_forward(tcp_proxy, 8080) as port:
+        proxy_status, _, proxy_body = _http_request(
+            LOOPBACK,
+            port,
+            "GET",
+            "/actuator/health/readiness",
+            timeout_seconds,
+        )
+        validate_out_of_service_response(
+            proxy_status,
+            proxy_body,
+            PROXY_CONTAINER,
+            "trafficAdmissionReadiness",
+        )
+    output = kind.exec(
+        gateway,
+        GATEWAY_CONTAINER,
+        "sh",
+        "-c",
+        GATEWAY_CONTAINER_PROBE_SCRIPT,
+        "held-admission-gateway-probe",
+        str(timeout_seconds),
+    )
+    trust, handshake = parse_gateway_container_probe_output(output.decode("ascii", errors="replace"))
+    validate_gateway_container_first_party_result(trust, handshake)
+    with kind.proxy_forward(tcp_proxy, TELNET_PORT) as port:
+        denial = _telnet_denial(port, tls, telnet_hostname, timeout_seconds)
+    kind.check_pod(gateway, GATEWAY_CONTAINER)
+    return HeldEdgeObservation(gateway, tcp_proxy, gateway_status, proxy_status, trust, handshake, denial)

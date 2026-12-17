@@ -34,6 +34,27 @@ class WorldRuntimeInstallationRegistryTest {
   }
 
   @Test
+  void registryCommitConnectionFailureUsesOnlyTheExistingConnectionClassifier() {
+    for (String sqlState : new String[] {"08006", "22000"}) {
+      var failure =
+          new org.springframework.transaction.TransactionSystemException(
+              "test commit", new SQLException("test SQL result", sqlState));
+      var thrown =
+          assertThatThrownBy(() ->
+              WorldRuntimeInstallationRegistry.registryStorage(() -> {
+                throw failure;
+              }));
+      if ("08006".equals(sqlState)) {
+        thrown
+            .isInstanceOf(WorldRuntimeInstallationRegistry.RegistryUnavailableException.class)
+            .hasCause(failure);
+      } else {
+        thrown.isSameAs(failure);
+      }
+    }
+  }
+
+  @Test
   void registryTransactionStartAndExplicitShutdownStatesAreUnavailable() {
     var notConnected =
         new org.springframework.transaction.CannotCreateTransactionException("test unavailable");

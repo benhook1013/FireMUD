@@ -6,6 +6,7 @@ import static net.firedevops.firemud.common.persistence.jooq.JooqPersistenceSupp
 import static net.firedevops.firemud.common.persistence.jooq.JooqPersistenceSupport.toOffsetDateTime;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import net.firedevops.firemud.automationscripting.entity.ScriptScheduleInstance;
@@ -19,10 +20,96 @@ import org.springframework.stereotype.Repository;
     value = "EI_EXPOSE_REP2",
     justification = "Injected DSLContext is an internal Spring collaborator.")
 public class ScriptScheduleInstanceRepository {
+  private static final int MAX_REPLACEMENT_CENSUS_ROWS = 1024;
   private final DSLContext dsl;
 
   public ScriptScheduleInstanceRepository(DSLContext dsl) {
     this.dsl = dsl;
+  }
+
+  /**
+   * Reads the complete persisted origin-instance schedule scope at one database statement snapshot.
+   * The supplied pin labels matching rows. Namespace, continuity, and writer hold require separate
+   * owner evidence.
+   */
+  public List<ReplacementSourceSchedule> readReplacementSourceScheduleCensus(
+      String tenantId, String originInstanceId, DurableSchedulePin pin, int maxRows) {
+    if (tenantId == null
+        || tenantId.isBlank()
+        || originInstanceId == null
+        || originInstanceId.isBlank()
+        || pin == null) {
+      throw new IllegalArgumentException("Replacement census requires exact origin scope and pin");
+    }
+    if (maxRows < 1 || maxRows > MAX_REPLACEMENT_CENSUS_ROWS) {
+      throw new IllegalArgumentException("Replacement census row bound is out of range");
+    }
+    var rows =
+        dsl.selectFrom(SCRIPT_SCHEDULE_INSTANCES)
+            .where(SCRIPT_SCHEDULE_INSTANCES.TENANT_ID.eq(tenantId))
+            .and(SCRIPT_SCHEDULE_INSTANCES.GAME_INSTANCE_ID.eq(originInstanceId))
+            .orderBy(SCRIPT_SCHEDULE_INSTANCES.ID.asc())
+            .limit(maxRows + 1)
+            .fetch(this::toEntity);
+    if (rows.size() > maxRows) {
+      throw new IllegalStateException("Replacement source schedule census exceeds its row bound");
+    }
+
+    List<ReplacementSourceSchedule> census = new ArrayList<>(rows.size());
+    for (ScriptScheduleInstance row : rows) {
+      boolean samePatch = pin.scriptPatchVersion().equals(row.getScriptPatchVersion());
+      if (samePatch
+          && (row.getScriptPinEpoch() == 0
+              || (pin.scriptPinEpoch() == row.getScriptPinEpoch()
+                  && (row.getScriptPatchBaseVersionId() == null
+                      || row.getLastObservedControlPlaneRequestId().isBlank())))) {
+        throw new IllegalStateException(
+            "Unknown durable pin binding for schedule row " + row.getId());
+      }
+      boolean matchesPin =
+          samePatch
+              && pin.scriptPinEpoch() == row.getScriptPinEpoch()
+              && Long.valueOf(pin.scriptPatchBaseVersionId())
+                  .equals(row.getScriptPatchBaseVersionId())
+              && pin.pinnedControlPlaneRequestId()
+                  .equals(row.getLastObservedControlPlaneRequestId());
+      census.add(new ReplacementSourceSchedule(row, matchesPin));
+    }
+    return List.copyOf(census);
+  }
+
+  public record DurableSchedulePin(
+      String scriptPatchVersion,
+      long scriptPatchBaseVersionId,
+      long scriptPinEpoch,
+      String pinnedControlPlaneRequestId) {
+    public DurableSchedulePin {
+      if (scriptPatchVersion == null
+          || scriptPatchVersion.isBlank()
+          || scriptPatchBaseVersionId <= 0
+          || scriptPinEpoch <= 0
+          || pinnedControlPlaneRequestId == null
+          || pinnedControlPlaneRequestId.isBlank()) {
+        throw new IllegalArgumentException("Replacement census requires a complete durable pin");
+      }
+    }
+  }
+
+  public record ReplacementSourceSchedule(ScriptScheduleInstance row, boolean matchesPin) {
+    public ReplacementSourceSchedule {
+      row = copy(row);
+    }
+
+    @Override
+    public ScriptScheduleInstance row() {
+      return copy(row);
+    }
+
+    private static ScriptScheduleInstance copy(ScriptScheduleInstance source) {
+      var snapshot = new ScriptScheduleInstance();
+      org.springframework.beans.BeanUtils.copyProperties(source, snapshot);
+      return snapshot;
+    }
   }
 
   public List<ScriptScheduleInstance>

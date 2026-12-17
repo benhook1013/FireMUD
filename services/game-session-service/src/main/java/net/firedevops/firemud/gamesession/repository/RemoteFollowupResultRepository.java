@@ -333,51 +333,13 @@ public class RemoteFollowupResultRepository {
   }
 
   public RemoteFollowupResult save(RemoteFollowupResult entity) {
-    if (entity.getId() == null) {
-      RemoteFollowupResultRecord record = dsl.newRecord(REMOTE_FOLLOWUP_RESULT);
-      populate(record, entity);
-      record.store();
-      return findById(record.getId()).orElseThrow();
+    if (entity.getId() != null) {
+      throw new IllegalArgumentException("Remote follow-up result receipts cannot be updated");
     }
-    int updated =
-        dsl.update(REMOTE_FOLLOWUP_RESULT)
-            .set(REMOTE_FOLLOWUP_RESULT.RESULT_ID, entity.getResultId())
-            .set(REMOTE_FOLLOWUP_RESULT.TENANT_ID, entity.getTenantId())
-            .set(REMOTE_FOLLOWUP_RESULT.COORDINATOR_ID, entity.getCoordinatorId())
-            .set(REMOTE_FOLLOWUP_RESULT.FOLLOWUP_ID, entity.getFollowupId())
-            .set(REMOTE_FOLLOWUP_RESULT.ORIGIN_GAME_INSTANCE_ID, entity.getOriginGameInstanceId())
-            .set(REMOTE_FOLLOWUP_RESULT.ORIGIN_REGION_ID, entity.getOriginRegionId())
-            .set(REMOTE_FOLLOWUP_RESULT.ORIGIN_REGION_EPOCH, entity.getOriginRegionEpoch())
-            .set(REMOTE_FOLLOWUP_RESULT.TARGET_GAME_INSTANCE_ID, entity.getTargetGameInstanceId())
-            .set(REMOTE_FOLLOWUP_RESULT.TARGET_REGION_ID, entity.getTargetRegionId())
-            .set(REMOTE_FOLLOWUP_RESULT.TARGET_REGION_EPOCH, entity.getTargetRegionEpoch())
-            .set(REMOTE_FOLLOWUP_RESULT.OUTCOME, entity.getOutcome())
-            .set(REMOTE_FOLLOWUP_RESULT.RESULT_PAYLOAD_JSON, entity.getResultPayloadJson())
-            .set(REMOTE_FOLLOWUP_RESULT.RESULT_COMMAND_ID, entity.getResultCommandId())
-            .set(REMOTE_FOLLOWUP_RESULT.RESULT_ERROR_CODE, entity.getResultErrorCode())
-            .set(REMOTE_FOLLOWUP_RESULT.RESULT_MESSAGE, entity.getResultMessage())
-            .set(REMOTE_FOLLOWUP_RESULT.PLAYABLE_STATE_SCOPE, entity.getPlayableStateScope())
-            .set(REMOTE_FOLLOWUP_RESULT.WORLD_SLUG, entity.getWorldSlug())
-            .set(REMOTE_FOLLOWUP_RESULT.REALM_SLUG, entity.getRealmSlug())
-            .set(REMOTE_FOLLOWUP_RESULT.POINTER_VERSION, entity.getPointerVersion())
-            .set(REMOTE_FOLLOWUP_RESULT.SCRIPT_PATCH_VERSION, entity.getScriptPatchVersion())
-            .set(
-                REMOTE_FOLLOWUP_RESULT.SCRIPT_PATCH_BASE_VERSION_ID,
-                entity.getScriptPatchBaseVersionId())
-            .set(REMOTE_FOLLOWUP_RESULT.PLUGIN_ID, entity.getPluginId())
-            .set(REMOTE_FOLLOWUP_RESULT.PLUGIN_VERSION_ID, entity.getPluginVersionId())
-            .set(REMOTE_FOLLOWUP_RESULT.COMMAND_ID, entity.getCommandId())
-            .set(REMOTE_FOLLOWUP_RESULT.AUTOMATION_DISPATCH_ID, entity.getAutomationDispatchId())
-            .set(REMOTE_FOLLOWUP_RESULT.AUTOMATION_WORK_ITEM_ID, entity.getAutomationWorkItemId())
-            .set(REMOTE_FOLLOWUP_RESULT.SCRIPT_ID, entity.getScriptId())
-            .set(REMOTE_FOLLOWUP_RESULT.OBSERVED_AT, toOffsetDateTime(entity.getObservedAt()))
-            .where(REMOTE_FOLLOWUP_RESULT.ID.eq(entity.getId()))
-            .execute();
-    if (updated != 1) {
-      throw new IllegalStateException(
-          "Failed to update remote_followup_result id=" + entity.getId());
-    }
-    return findById(entity.getId()).orElseThrow();
+    RemoteFollowupResultRecord record = dsl.newRecord(REMOTE_FOLLOWUP_RESULT);
+    populate(record, entity);
+    record.insert();
+    return findById(record.getId()).orElseThrow();
   }
 
   private SelectJoinStep<Record> baseControlPlaneQuery(

@@ -363,7 +363,7 @@ public class CanonicalInitialAdmissionRepository {
     }
     CanonicalRealmCatalogSnapshot catalog = lockCatalog(request);
     if (request.originKind() == CanonicalInitialAdmissionRequest.OriginKind.NO_PRIOR_POINTER) {
-      lockAllAdmissionRepresentationsForNoPrior();
+      lockFixtureAdmissionRepresentationsForNoPrior();
     }
     // A pending replay may follow fixture runtime completion; a fresh reservation needs STARTING.
     CanonicalInitialAdmissionLaunchTarget launchTarget =
@@ -462,7 +462,7 @@ public class CanonicalInitialAdmissionRepository {
     }
     CanonicalRealmCatalogSnapshot catalog = lockCatalog(request);
     if (request.originKind() == CanonicalInitialAdmissionRequest.OriginKind.NO_PRIOR_POINTER) {
-      lockAllAdmissionRepresentationsForNoPrior();
+      lockFixtureAdmissionRepresentationsForNoPrior();
     }
     CanonicalInitialAdmissionLaunchTarget launchTarget = lockLaunchTarget(request, true);
     requireRequestMatchesCatalogAndLaunch(request, catalog, launchTarget);
@@ -1112,6 +1112,20 @@ public class CanonicalInitialAdmissionRepository {
             + "IN SHARE ROW EXCLUSIVE MODE");
   }
 
+  private void lockFixtureAdmissionRepresentationsForNoPrior() {
+    boolean firstOpenRole =
+        Boolean.TRUE.equals(
+            dsl.fetchSingle("SELECT current_user = 'game_session_first_open'")
+                .get(0, Boolean.class));
+    if (firstOpenRole) {
+      // The fixture role can acquire the owner locks without writing the legacy tables.
+      dsl.execute(
+          "SELECT game_session_first_open_fixture.lock_run_owned_first_open_admission_representations()");
+      return;
+    }
+    lockAllAdmissionRepresentationsForNoPrior();
+  }
+
   private Attempt findAttempt(String namespace, String requestId, boolean forUpdate) {
     Record row =
         dsl.fetchOne(
@@ -1432,6 +1446,23 @@ public class CanonicalInitialAdmissionRepository {
       Supplier<Optional<CanonicalClosedAdmissionPointerSnapshot>> originalClosedOrigin) {
     CanonicalInitialAdmissionRequest request = attempt.asRequest();
     requireRequestMatchesCatalog(request, catalog);
+    String pointerSource = "gameplay_admission_pointer";
+    if (!ownerLocked && attempt.fixtureProvenanceDigest() != null) {
+      pointerSource =
+          """
+          (SELECT live_pointer.* FROM gameplay_admission_pointer live_pointer
+           WHERE live_pointer.representation_version=3
+           UNION ALL
+           SELECT original.* FROM gameplay_admission_pointer closed
+           JOIN game_session_run_owned_fixture_drain drain ON drain.pointer_id=closed.id
+           CROSS JOIN LATERAL jsonb_populate_record(
+               NULL::gameplay_admission_pointer, drain.original_open_pointer) original
+           WHERE closed.representation_version=4 AND closed.admission_state='CLOSED'
+               AND original.id=closed.id AND original.target_namespace=closed.target_namespace
+               AND original.canonical_tenant_id=closed.canonical_tenant_id AND original.realm_id=closed.realm_id
+               AND original.pointer_version+1=closed.pointer_version)
+          """;
+    }
     Record evidence =
         dsl.fetchOne(
             "SELECT pointer.*, pointer.updated_at AS pointer_updated_at, "
@@ -1466,7 +1497,9 @@ public class CanonicalInitialAdmissionRepository {
                 + "event.catalog_revision AS audit_catalog_revision, "
                 + "event.control_plane_request_id AS audit_control_plane_request_id, "
                 + "event.admission_state AS audit_admission_state "
-                + "FROM gameplay_admission_pointer pointer JOIN gameplay_admission_pointer_event event "
+                + "FROM "
+                + pointerSource
+                + " pointer JOIN gameplay_admission_pointer_event event "
                 + "ON event.id = ? AND event.representation_version = 3 "
                 + "AND event.target_namespace = pointer.target_namespace "
                 + "AND event.canonical_tenant_id = pointer.canonical_tenant_id "

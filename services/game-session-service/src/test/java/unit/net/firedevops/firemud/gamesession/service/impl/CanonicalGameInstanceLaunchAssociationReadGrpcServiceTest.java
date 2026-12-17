@@ -17,6 +17,7 @@ import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -52,6 +53,8 @@ import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -289,6 +292,11 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
 
   private Status.Code pendingWorldLaunchVerificationFailure(
       GetCanonicalGameInstanceLaunchAssociationRequest request) {
+    return pendingWorldLaunchVerificationStatus(request).getCode();
+  }
+
+  private Status pendingWorldLaunchVerificationStatus(
+      GetCanonicalGameInstanceLaunchAssociationRequest request) {
     var peer =
         GrpcPeerIdentity.parseUri("spiffe://firemud/ns/" + NAMESPACE + "/sa/game-design-service")
             .orElseThrow();
@@ -315,7 +323,7 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
         .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
         .run(() -> service.verifyPendingWorldLaunchRead(request, observer));
     assertThat(failure.get()).isNotNull();
-    return Status.fromThrowable(failure.get()).getCode();
+    return Status.fromThrowable(failure.get());
   }
 
   @Test
@@ -477,13 +485,40 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
     verifyNoMoreInteractions(repository);
   }
 
+  @ParameterizedTest
+  @CsvSource({"08006, UNAVAILABLE", "42501, INTERNAL", "08P01, INTERNAL"})
+  void launchOwnerReadsClassifyDriverStateWithoutReturningStorageDetail(
+      String sqlState, Status.Code expected) {
+    Fixture fixture = fixture();
+    var pending = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
+    var driver = new SQLException("test-only storage detail", sqlState);
+    when(repository.readOriginalStartSessionAssociation(pending))
+        .thenThrow(new DataAccessResourceFailureException("test-only wrapped failure", driver));
+    when(repository.readOriginalStartSessionAssociation(fixture.request()))
+        .thenThrow(new DataAccessException("test-only wrapped failure", driver));
+
+    Status failure =
+        pendingWorldLaunchVerificationStatus(
+            CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(pending));
+    assertThat(failure.getCode()).isEqualTo(expected);
+    assertThat(failure.getDescription())
+        .isEqualTo(
+            expected == Status.Code.UNAVAILABLE
+                ? "Game Session launch owner storage unavailable"
+                : "Game Session launch owner storage read failed");
+    assertDenied(invokeWorld(fixture.wireRequest()), expected);
+    verify(repository).readOriginalStartSessionAssociation(pending);
+    verify(repository).readOriginalStartSessionAssociation(fixture.request());
+    verifyNoMoreInteractions(repository);
+  }
+
   @Test
-  void unavailableOwnerStorageDoesNotBecomeInferredAssociationEvidence() {
+  void unclassifiedJooqStorageFailureDoesNotBecomeRetryableAssociationEvidence() {
     Fixture fixture = fixture();
     when(repository.readOriginalStartSessionAssociation(fixture.request()))
-        .thenThrow(new DataAccessException("test-only unavailable storage"));
+        .thenThrow(new DataAccessException("test-only unclassified storage failure"));
 
-    assertDenied(invokeWorld(fixture.wireRequest()), Status.Code.UNAVAILABLE);
+    assertDenied(invokeWorld(fixture.wireRequest()), Status.Code.INTERNAL);
     verify(repository).readOriginalStartSessionAssociation(fixture.request());
     verifyNoMoreInteractions(repository);
   }
@@ -500,12 +535,12 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
   }
 
   @Test
-  void springStorageResourceFailureRemainsRetryableWithoutReturningEvidence() {
+  void unclassifiedSpringStorageResourceFailureIsInternalWithoutReturningEvidence() {
     Fixture fixture = fixture();
     when(repository.readOriginalStartSessionAssociation(fixture.request()))
         .thenThrow(new DataAccessResourceFailureException("test-only storage resource failure"));
 
-    assertDenied(invokeWorld(fixture.wireRequest()), Status.Code.UNAVAILABLE);
+    assertDenied(invokeWorld(fixture.wireRequest()), Status.Code.INTERNAL);
     verify(repository).readOriginalStartSessionAssociation(fixture.request());
     verifyNoMoreInteractions(repository);
   }

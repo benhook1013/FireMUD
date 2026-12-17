@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.util.Objects;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.gamesession.config.GameSessionJwtReadinessProbeOwnerWorkloadGuard;
 import net.firedevops.firemud.gamesession.service.GameSessionJwtReadinessReceiverEngine;
@@ -21,10 +22,17 @@ public final class GameSessionJwtReadinessReceiverGrpcService
   private static final String UNAVAILABLE = "Game Session readiness receiver is unavailable";
 
   private final GameSessionJwtReadinessReceiverEngine receiver;
+  private final Runnable requireCurrentFixture;
 
   public GameSessionJwtReadinessReceiverGrpcService(
       GameSessionJwtReadinessReceiverEngine receiver) {
-    this.receiver = receiver;
+    this(receiver, () -> {});
+  }
+
+  public GameSessionJwtReadinessReceiverGrpcService(
+      GameSessionJwtReadinessReceiverEngine receiver, Runnable requireCurrentFixture) {
+    this.receiver = Objects.requireNonNull(receiver);
+    this.requireCurrentFixture = Objects.requireNonNull(requireCurrentFixture);
   }
 
   @Override
@@ -32,7 +40,9 @@ public final class GameSessionJwtReadinessReceiverGrpcService
       ReceiveReadinessProbeRequest request,
       StreamObserver<ReceiveReadinessProbeResponse> responseObserver) {
     try {
-      responseObserver.onNext(receiver.receiveReadinessProbe(request));
+      ReceiveReadinessProbeResponse receipt = receiver.receiveReadinessProbe(request);
+      requireCurrentFixture.run();
+      responseObserver.onNext(receipt);
       responseObserver.onCompleted();
     } catch (GameSessionJwtReadinessProbeOwnerWorkloadGuard.ReceiverCallerDeniedException denied) {
       responseObserver.onError(

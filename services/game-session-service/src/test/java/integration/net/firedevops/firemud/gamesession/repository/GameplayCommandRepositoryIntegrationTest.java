@@ -51,10 +51,6 @@ class GameplayCommandRepositoryIntegrationTest {
       "game_session_canonical_human_runtime_completion";
   private static final String HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD =
       "game_session_canonical_human_runtime_completion_no_truncate";
-  private static final String FIXTURE_RUNTIME_COMPLETION_TABLE =
-      "game_session_run_owned_fixture_runtime_completion";
-  private static final String FIXTURE_RUNTIME_COMPLETION_TRUNCATE_GUARD =
-      "gs_run_owned_fixture_runtime_completion_no_truncate";
 
   @Container
   static PostgreSQLContainer<?> postgres =
@@ -93,44 +89,16 @@ class GameplayCommandRepositoryIntegrationTest {
 
   @BeforeEach
   void cleanTable() {
-    String originalGuardState = humanRuntimeCompletionTruncateGuardState();
-    assertThat(originalGuardState).isIn("O", "A");
-    String originalFixtureGuardState =
-        truncateGuardState(
-            FIXTURE_RUNTIME_COMPLETION_TABLE, FIXTURE_RUNTIME_COMPLETION_TRUNCATE_GUARD);
-    assertThat(originalFixtureGuardState).isIn("O", "A");
-
     transactionTemplate.executeWithoutResult(status -> {
-      dsl.execute(
-          "ALTER TABLE "
-              + HUMAN_RUNTIME_COMPLETION_TABLE
-              + " DISABLE TRIGGER "
-              + HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD);
-      assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo("D");
-      dsl.execute(
-          "ALTER TABLE "
-              + FIXTURE_RUNTIME_COMPLETION_TABLE
-              + " DISABLE TRIGGER "
-              + FIXTURE_RUNTIME_COMPLETION_TRUNCATE_GUARD);
-      dsl.execute(
-          "TRUNCATE TABLE gameplay_command, gameplay_admission_pointer, tick_batch, tick_effect, "
-              + HUMAN_RUNTIME_COMPLETION_TABLE
-              + ", "
-              + FIXTURE_RUNTIME_COMPLETION_TABLE
-              + " RESTART IDENTITY CASCADE");
-      restoreHumanRuntimeCompletionTruncateGuard(originalGuardState);
-      restoreTruncateGuard(
-          FIXTURE_RUNTIME_COMPLETION_TABLE,
-          FIXTURE_RUNTIME_COMPLETION_TRUNCATE_GUARD,
-          originalFixtureGuardState);
-      assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo(originalGuardState);
+      dsl.deleteFrom(TICK_EFFECT).execute();
+      dsl.deleteFrom(TICK_BATCH).execute();
+      dsl.deleteFrom(GAMEPLAY_COMMAND).execute();
+      // Remove only this class's legacy pointers; canonical pointers are retained evidence.
+      dsl.deleteFrom(GAMEPLAY_ADMISSION_POINTER)
+          .where(DSL.field(DSL.name("representation_version"), Integer.class).eq(1))
+          .and(GAMEPLAY_ADMISSION_POINTER.LAST_UPDATED_BY.eq("test"))
+          .execute();
     });
-
-    assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo(originalGuardState);
-    assertThat(
-            truncateGuardState(
-                FIXTURE_RUNTIME_COMPLETION_TABLE, FIXTURE_RUNTIME_COMPLETION_TRUNCATE_GUARD))
-        .isEqualTo(originalFixtureGuardState);
   }
 
   @Test
@@ -212,21 +180,6 @@ class GameplayCommandRepositoryIntegrationTest {
             .toList();
     assertThat(states).hasSize(1);
     return states.getFirst();
-  }
-
-  private void restoreHumanRuntimeCompletionTruncateGuard(String state) {
-    restoreTruncateGuard(
-        HUMAN_RUNTIME_COMPLETION_TABLE, HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD, state);
-  }
-
-  private void restoreTruncateGuard(String table, String trigger, String state) {
-    String enableMode =
-        switch (state) {
-          case "O" -> "ENABLE";
-          case "A" -> "ENABLE ALWAYS";
-          default -> throw new IllegalArgumentException("Unsupported enabled trigger state");
-        };
-    dsl.execute("ALTER TABLE " + table + " " + enableMode + " TRIGGER " + trigger);
   }
 
   @Test

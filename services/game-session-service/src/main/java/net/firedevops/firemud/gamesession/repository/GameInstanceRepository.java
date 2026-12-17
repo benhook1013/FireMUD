@@ -56,7 +56,9 @@ public class GameInstanceRepository {
     GAME_INSTANCES.RUN_OWNED_START_REQUEST_DIGEST,
     GAME_INSTANCES.RUN_OWNED_START_PUBLISHED_RELEASE_BUNDLE_REF,
     GAME_INSTANCES.RUN_OWNED_START_PREPARING_EPOCH,
-    GAME_INSTANCES.RUN_OWNED_START_ACTIVE_EPOCH
+    GAME_INSTANCES.RUN_OWNED_START_ACTIVE_EPOCH,
+    GAME_INSTANCES.STOP_REQUEST_ID,
+    GAME_INSTANCES.STOP_EXPECTED_ACTIVE_EPOCH
   };
 
   private final DSLContext dsl;
@@ -214,6 +216,8 @@ public class GameInstanceRepository {
                 GAME_INSTANCES.RUN_OWNED_START_PREPARING_EPOCH,
                 entity.getRunOwnedStartPreparingEpoch())
             .set(GAME_INSTANCES.RUN_OWNED_START_ACTIVE_EPOCH, entity.getRunOwnedStartActiveEpoch())
+            .set(GAME_INSTANCES.STOP_REQUEST_ID, entity.getStopRequestId())
+            .set(GAME_INSTANCES.STOP_EXPECTED_ACTIVE_EPOCH, entity.getStopExpectedActiveEpoch())
             .set(GAME_INSTANCES.ROW_VERSION, nextRowVersion)
             .where(
                 GAME_INSTANCES
@@ -986,6 +990,8 @@ public class GameInstanceRepository {
     entity.setRunOwnedStartPreparingEpoch(
         record.get(GAME_INSTANCES.RUN_OWNED_START_PREPARING_EPOCH));
     entity.setRunOwnedStartActiveEpoch(record.get(GAME_INSTANCES.RUN_OWNED_START_ACTIVE_EPOCH));
+    entity.setStopRequestId(record.get(GAME_INSTANCES.STOP_REQUEST_ID));
+    entity.setStopExpectedActiveEpoch(record.get(GAME_INSTANCES.STOP_EXPECTED_ACTIVE_EPOCH));
     return entity;
   }
 }

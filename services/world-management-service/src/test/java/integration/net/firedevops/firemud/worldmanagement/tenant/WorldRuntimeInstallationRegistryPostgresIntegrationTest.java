@@ -4,6 +4,7 @@ import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestS
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.List;
@@ -12,6 +13,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -19,9 +21,14 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -269,11 +276,8 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
             table.equals("world_runtime_installation_registration")
                 ? "artifact_digest"
                 : "required_owners";
-        String truncate = "TRUNCATE " + table;
-        if (table.equals("world_runtime_installation_registration")) {
-          // Registration is FK-referenced by the current pointer and frozen snapshots.
-          truncate += " CASCADE";
-        }
+        // Ask PostgreSQL to reach the immutability trigger on either FK-referenced table.
+        String truncate = "TRUNCATE " + table + " CASCADE";
         for (String statement :
             List.of(
                 "UPDATE " + table + " SET " + column + "=" + column,
@@ -340,20 +344,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
                       f.schema)
                   .get(0, Long.class))
           .isEqualTo(1);
-      // Separate schema avoids changing the genuine World catalog. This table exercises only
-      // the installed predicate; no canonical materialization guards are removed or bypassed.
-      String receiver = f.probeSchema() + ".launch_receiver";
-      f.dsl.execute("CREATE SCHEMA " + f.probeSchema());
-      f.dsl.execute(
-          "CREATE TABLE "
-              + receiver
-              + "(canonical_game_instance_id UUID PRIMARY KEY,canonical_target_namespace TEXT,status TEXT)");
-      f.dsl.execute(
-          "CREATE TRIGGER controlled_launch_predicate BEFORE INSERT OR UPDATE ON "
-              + receiver
-              + " FOR EACH ROW EXECUTE FUNCTION "
-              + f.schema
-              + ".world_require_registered_launch_owners()");
+      String receiver = f.createLaunchReceiver();
       var source = new ControlledInstallationSource(artifact());
       var registry = f.registry(source);
       registry.register();
@@ -379,6 +370,320 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       assertThat(f.count("world_instance")).isZero();
       assertThat(f.count("world_canonical_instance_preparation")).isZero();
       assertThat(f.count("character_location")).isZero();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void holderDisconnectRetainsInstallationUntilSynchronousLaunchTransactionEnds(boolean commit) {
+    try (Fixture f = fixture(null)) {
+      String receiver = f.createLaunchReceiver();
+      var source = new ControlledInstallationSource(artifact());
+      var registry = f.registry(source);
+      var initial = registry.register();
+      byte[] replacement = artifact();
+      UUID instanceId = UUID.randomUUID();
+      var abort = new IllegalStateException("Controlled launch abort");
+      var completion = new AtomicReference<Integer>();
+      // This data source opens a separate connection, even inside the launch transaction.
+      var observer = DSL.using(f.source, SQLDialect.POSTGRES);
+      String count = "SELECT count(*) FROM " + receiver;
+      source.beforeRelease =
+          () -> {
+            assertThat(completion.get())
+                .isEqualTo(
+                    commit
+                        ? TransactionSynchronization.STATUS_COMMITTED
+                        : TransactionSynchronization.STATUS_ROLLED_BACK);
+            assertThat(observer.fetchSingle(count).get(0, Long.class)).isEqualTo(commit ? 1L : 0L);
+            assertThat(source.tryReplace(replacement)).isFalse();
+          };
+
+      var transaction = new TransactionTemplate(f.manager);
+      Supplier<Integer> launchOwner =
+          () ->
+              transaction.execute(status -> {
+                TransactionSynchronizationManager.registerSynchronization(
+                    new TransactionSynchronization() {
+                      @Override
+                      public void afterCompletion(int status) {
+                        completion.set(status);
+                      }
+                    });
+                assertThat(
+                        f.dsl.execute(
+                            "INSERT INTO " + receiver + " VALUES (?,?,'PREPARING')",
+                            instanceId,
+                            NAMESPACE))
+                    .isEqualTo(1);
+                source.disconnectTransport();
+                assertThatThrownBy(source::acquireCurrent)
+                    .isInstanceOf(
+                        WorldRuntimeInstallationRegistry.RegistryUnavailableException.class)
+                    .hasMessageContaining("transport");
+                assertThat(completion.get()).isNull();
+                assertThat(observer.fetchSingle(count).get(0, Long.class)).isZero();
+                assertThat(source.tryReplace(replacement)).isFalse();
+                if (!commit) throw abort;
+                return 1;
+              });
+      if (commit) {
+        assertThat(registry.withLaunchOwners(instanceId, launchOwner)).isEqualTo(1);
+      } else {
+        assertThatThrownBy(() -> registry.withLaunchOwners(instanceId, launchOwner))
+            .isSameAs(abort)
+            .satisfies(failure -> assertThat(failure.getSuppressed()).isEmpty());
+      }
+      assertThat(source.closed.get()).isEqualTo(2);
+      assertThat(source.tryReplace(replacement)).isTrue();
+      source.reconnectTransport();
+      source.beforeRelease = () -> {};
+      var next = registry.register();
+      assertThat(next.revision()).isGreaterThan(initial.revision());
+      assertThat(next.artifact().exactBytes()).isEqualTo(replacement);
+    }
+  }
+
+  @Test
+  void terminationLedgerSealsItsTablesAndPreservesExistingWorldCatalogHistory() {
+    try (Fixture f = fixture("1070")) {
+      var catalog = new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NAMESPACE);
+      var historical = catalog.read(new Request(UUID.randomUUID(), NAMESPACE));
+      var retainedEpochs = f.retainedRows("world_runtime_family_catalog_epoch");
+      var retainedSnapshots = f.retainedRows("world_runtime_family_catalog_snapshot");
+      var retainedHistory = f.retainedRows(HISTORY);
+
+      assertThat(historical.catalog().catalogEpoch()).isEqualTo(6);
+      var ledgerMigration = migration(f.source, f.schema, "1070.1");
+      ledgerMigration.migrate();
+      assertThat(ledgerMigration.info().current().getVersion().getVersion()).isEqualTo("1070.1");
+      var ledger = catalog.read(new Request(UUID.randomUUID(), NAMESPACE)).catalog();
+      assertThat(ledger.catalogEpoch()).isEqualTo(historical.catalog().catalogEpoch() + 1);
+      assertThat(ledger.families())
+          .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
+          .contains(
+              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack");
+      assertThat(f.retainedRows("world_runtime_family_catalog_epoch")).containsAll(retainedEpochs);
+      var ledgerEpochs = f.retainedRows("world_runtime_family_catalog_epoch");
+
+      var replayMigration = migration(f.source, f.schema, "1070.2");
+      replayMigration.migrate();
+      assertThat(replayMigration.info().current().getVersion().getVersion()).isEqualTo("1070.2");
+      var current = catalog.read(new Request(UUID.randomUUID(), NAMESPACE)).catalog();
+      assertThat(current.catalogEpoch()).isEqualTo(ledger.catalogEpoch() + 1);
+      assertThat(current.catalogEpoch()).isEqualTo(8);
+      assertThat(f.retainedRows("world_runtime_family_catalog_epoch")).containsAll(ledgerEpochs);
+      assertThat(f.retainedRows("world_runtime_family_catalog_snapshot"))
+          .containsAll(retainedSnapshots);
+      assertThat(f.retainedRows(HISTORY)).containsAll(retainedHistory);
+      assertThatThrownBy(() -> catalog.readExact(historical.request()))
+          .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+      assertThat(current.families())
+          .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
+          .contains(
+              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack");
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      """
+                      SELECT count(*) FROM pg_trigger
+                      WHERE tgrelid='world_instance'::regclass
+                          AND tgname='world_runtime_capture_termination_owners'
+                          AND tgenabled='O'
+                      """)
+                  .get(0, Long.class))
+          .isEqualTo(1);
+    }
+  }
+
+  @Test
+  void terminationLedgerFreezesExactOwnersAndRetainsAcknowledgementAcrossPointerAdvance() {
+    try (Fixture f = fixture(null)) {
+      var source = new ControlledInstallationSource(artifact());
+      var registry = f.registry(source);
+      var original = registry.register();
+      UUID instance = UUID.randomUUID();
+      UUID tenant = UUID.randomUUID();
+      UUID playable = UUID.randomUUID();
+      String request = UUID.randomUUID().toString();
+      String probe = f.probeSchema();
+      var db = f.installTerminationProbe();
+      db.execute(
+          "INSERT INTO world_instance VALUES (?,?,?,?,'SHARED','ACTIVE',1,NULL)",
+          instance,
+          NAMESPACE,
+          tenant,
+          playable);
+      String terminate =
+          """
+          UPDATE world_instance SET status='TERMINATING', lifecycle_epoch=?, termination_request_id=?
+          WHERE canonical_game_instance_id=?
+          """;
+      db.execute(
+          "INSERT INTO world_instance VALUES (NULL,?,?,?,'SHARED','ACTIVE',1,NULL)",
+          NAMESPACE,
+          tenant,
+          playable);
+      assertThat(
+              db.execute(
+                  "UPDATE world_instance SET status='TERMINATING' WHERE canonical_game_instance_id IS NULL"))
+          .isEqualTo(1);
+      assertThat(retainedRows(db, "world_runtime_termination_owner_snapshot")).isEmpty();
+      assertThatThrownBy(() -> db.execute(terminate, 2L, request, instance))
+          .hasMessageContaining("Canonical termination requires frozen launch owners");
+      for (String invalidRequest : List.of("", " ")) {
+        assertThatThrownBy(() -> db.execute(terminate, 2L, invalidRequest, instance))
+            .hasMessageContaining("positive lifecycle epoch and stable request");
+      }
+      assertThatThrownBy(() -> db.execute(terminate, 2L, null, instance))
+          .hasMessageContaining("positive lifecycle epoch and stable request");
+      assertThatThrownBy(() -> db.execute(terminate, 0L, request, instance))
+          .hasMessageContaining("positive lifecycle epoch and stable request");
+      // The real protected registration owns this freeze. The probe copies it
+      // alongside a controlled lifecycle receiver because the existing adapters prohibit
+      // canonical termination. The new ledger's actual trigger/functions and FKs stay active.
+      registry.withLaunchOwners(instance, () -> "controlled launch");
+      db.execute(
+          "INSERT INTO world_runtime_required_owner_snapshot SELECT * FROM "
+              + f.schema
+              + ".world_runtime_required_owner_snapshot");
+
+      assertThatThrownBy(() ->
+              db.execute(
+                  """
+                  INSERT INTO world_runtime_termination_owner_snapshot
+                      (canonical_game_instance_id,target_namespace,canonical_tenant_id,
+                      playable_state_namespace_id,playable_state_scope,lifecycle_epoch,termination_request_id,
+                      registry_revision,artifact_digest,required_owners)
+                  SELECT canonical_game_instance_id,target_namespace,?,?,'SHARED',2,?,registry_revision,
+                      artifact_digest,required_owners
+                  FROM world_runtime_required_owner_snapshot
+                  """,
+                  tenant,
+                  playable,
+                  request))
+          .hasMessageContaining("exact lifecycle request and frozen launch owners");
+
+      // Change the current installation before termination, and remove one of the original
+      // required owners. The old launch's exact set remains authoritative for both receipts.
+      var changed = (ObjectNode) JSON.readTree(artifact());
+      ((ArrayNode) changed.get("members")).remove(0);
+      source.replace(JSON.writeValueAsBytes(changed));
+      assertThat(registry.register().revision()).isGreaterThan(original.revision());
+
+      assertThatThrownBy(() ->
+              db.transaction(tx -> {
+                var local = DSL.using(tx);
+                local.execute(terminate, 2L, request, instance);
+                assertThat(retainedRows(local, "world_runtime_termination_owner_snapshot"))
+                    .hasSize(1);
+                throw new IllegalStateException("controlled lifecycle rollback");
+              }))
+          .hasMessageContaining("controlled lifecycle rollback");
+      assertThat(retainedRows(db, "world_runtime_termination_owner_snapshot")).isEmpty();
+      db.execute(terminate, 2L, request, instance);
+      var snapshot = db.fetchSingle("SELECT * FROM world_runtime_termination_owner_snapshot");
+      assertThat(snapshot.get("playable_state_scope", String.class)).isEqualTo("SHARED");
+      assertThat(snapshot.get("registry_revision", Long.class)).isEqualTo(original.revision());
+      assertThat(snapshot.get("artifact_digest", String.class))
+          .isEqualTo(original.artifact().digest());
+      assertThat(
+              db.fetchSingle(
+                      """
+                      SELECT s.required_owners=f.required_owners AND jsonb_array_length(s.required_owners)=2
+                      FROM world_runtime_termination_owner_snapshot s
+                      JOIN world_runtime_required_owner_snapshot f USING (canonical_game_instance_id)
+                      """)
+                  .get(0, Boolean.class))
+          .isTrue();
+      assertThatThrownBy(() ->
+              db.execute(
+                  """
+                  INSERT INTO world_runtime_termination_owner_snapshot
+                      (canonical_game_instance_id,target_namespace,canonical_tenant_id,
+                      playable_state_namespace_id,playable_state_scope,lifecycle_epoch,termination_request_id,
+                      registry_revision,artifact_digest,required_owners)
+                  SELECT canonical_game_instance_id,target_namespace,canonical_tenant_id,
+                      playable_state_namespace_id,playable_state_scope,lifecycle_epoch,termination_request_id,
+                      registry_revision,artifact_digest,jsonb_build_array(required_owners->0)
+                  FROM world_runtime_termination_owner_snapshot
+                  """))
+          .hasMessageContaining("exact lifecycle request and frozen launch owners");
+
+      String recordAck =
+          "SELECT * FROM "
+              + probe
+              + ".world_runtime_record_termination_owner_ack(?,?,?,?,?,?,?,?,?,?,?,?)";
+      byte[] originalEvidence = " { \"original\" : true }\n".getBytes(StandardCharsets.UTF_8);
+      String evidenceDigest = WorldRuntimeFamilyCatalog.sha256(originalEvidence);
+      Object[] acknowledgement = {
+        instance,
+        NAMESPACE,
+        tenant,
+        playable,
+        "SHARED",
+        2L,
+        request,
+        original.revision(),
+        original.artifact().digest(),
+        "entity-management-service",
+        originalEvidence,
+        evidenceDigest
+      };
+      var receipt = db.fetchSingle(recordAck, acknowledgement);
+      assertThat(receipt.get("playable_state_scope", String.class)).isEqualTo("SHARED");
+      assertThat(receipt.get("evidence_bytes", byte[].class)).isEqualTo(originalEvidence);
+      var retained = retainedRows(db, "world_runtime_termination_owner_ack");
+      var retainedSnapshot = retainedRows(db, "world_runtime_termination_owner_snapshot");
+
+      source.replace(artifact());
+      assertThat(registry.register().revision()).isGreaterThan(original.revision() + 1);
+      assertThat(db.fetchSingle(recordAck, acknowledgement).get("evidence_digest", String.class))
+          .isEqualTo(evidenceDigest);
+      assertThat(retainedRows(db, "world_runtime_termination_owner_ack")).isEqualTo(retained);
+      Object[] conflictingValues = {
+        UUID.randomUUID(),
+        "foreign",
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        "ISOLATED",
+        3L,
+        UUID.randomUUID().toString(),
+        original.revision() + 1,
+        DIGEST,
+        "foreign-sidecar"
+      };
+      for (int i = 0; i < conflictingValues.length; i++) {
+        Object[] different = acknowledgement.clone();
+        different[i] = conflictingValues[i];
+        assertThatThrownBy(() -> db.fetchSingle(recordAck, different))
+            .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23514"));
+      }
+      Object[] different = acknowledgement.clone();
+      different[10] = "{\"original\":true}".getBytes(StandardCharsets.UTF_8);
+      different[11] = WorldRuntimeFamilyCatalog.sha256((byte[]) different[10]);
+      assertThatThrownBy(() -> db.fetchSingle(recordAck, different))
+          .hasMessageContaining("conflicts with retained exact identity or evidence");
+      Object[] badDigest = acknowledgement.clone();
+      badDigest[11] = DIGEST;
+      assertThatThrownBy(() -> db.fetchSingle(recordAck, badDigest))
+          .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23514"));
+
+      for (String table :
+          List.of(
+              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack")) {
+        for (String statement :
+            List.of(
+                "UPDATE " + table + " SET termination_request_id=" + "termination_request_id",
+                "DELETE FROM " + table,
+                "TRUNCATE " + table + " CASCADE")) {
+          assertThatThrownBy(() -> db.execute(statement))
+              .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("55000"));
+        }
+      }
+      assertThat(retainedRows(db, "world_runtime_termination_owner_ack")).isEqualTo(retained);
+      assertThat(retainedRows(db, "world_runtime_termination_owner_snapshot"))
+          .isEqualTo(retainedSnapshot);
     }
   }
 
@@ -502,6 +807,9 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       implements WorldRuntimeInstallationRegistry.ProtectedInstallationSource {
     private final AtomicReference<byte[]> current;
     private final AtomicInteger closed = new AtomicInteger();
+    private int activeHolds;
+    private boolean transportConnected = true;
+    private Runnable beforeRelease = () -> {};
     private int changeOnCheck = -1;
     private byte[] replacement;
 
@@ -510,12 +818,40 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     }
 
     private void replace(byte[] value) {
+      assertThat(tryReplace(value)).isTrue();
+    }
+
+    private synchronized boolean tryReplace(byte[] value) {
+      if (activeHolds != 0) return false;
       current.set(value.clone());
+      return true;
+    }
+
+    private synchronized void disconnectTransport() {
+      transportConnected = false;
+    }
+
+    private synchronized void reconnectTransport() {
+      transportConnected = true;
+    }
+
+    private synchronized void release() {
+      try {
+        beforeRelease.run();
+      } finally {
+        activeHolds--;
+        closed.incrementAndGet();
+      }
     }
 
     @Override
-    public WorldRuntimeInstallationRegistry.HeldInstallation acquireCurrent() {
+    public synchronized WorldRuntimeInstallationRegistry.HeldInstallation acquireCurrent() {
+      if (!transportConnected) {
+        throw new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
+            "Controlled holder transport disconnected");
+      }
       byte[] held = current.get().clone();
+      activeHolds++;
       return new WorldRuntimeInstallationRegistry.HeldInstallation() {
         private int checks;
 
@@ -526,7 +862,8 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
 
         @Override
         public void requireCurrent() {
-          if (++checks == changeOnCheck) replace(replacement);
+          // The existing fault injection models a source that violates its hold contract.
+          if (++checks == changeOnCheck) current.set(replacement.clone());
           if (!Arrays.equals(held, current.get())) {
             throw new WorldRuntimeInstallationRegistry.RegistryUnavailableException(
                 "Controlled held installation changed");
@@ -535,7 +872,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
 
         @Override
         public void close() {
-          closed.incrementAndGet();
+          release();
         }
       };
     }
@@ -564,6 +901,14 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     return null;
   }
 
+  private static List<String> retainedRows(DSLContext dsl, String table) {
+    return dsl.fetch(
+            "SELECT to_jsonb(t)::text||':'||xmin::text AS value FROM "
+                + table
+                + " t ORDER BY value")
+        .getValues(0, String.class);
+  }
+
   private record Fixture(
       String schema,
       DriverManagerDataSource source,
@@ -572,6 +917,24 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       implements AutoCloseable {
     WorldRuntimeInstallationRegistry registry(ControlledInstallationSource source) {
       return new WorldRuntimeInstallationRegistry(dsl, manager, schema, NAMESPACE, source);
+    }
+
+    String createLaunchReceiver() {
+      // Separate schema avoids changing the genuine World catalog. This table exercises only
+      // the installed predicate; no canonical materialization guards are removed or bypassed.
+      String receiver = probeSchema() + ".launch_receiver";
+      dsl.execute("CREATE SCHEMA " + probeSchema());
+      dsl.execute(
+          "CREATE TABLE "
+              + receiver
+              + "(canonical_game_instance_id UUID PRIMARY KEY,canonical_target_namespace TEXT,status TEXT)");
+      dsl.execute(
+          "CREATE TRIGGER controlled_launch_predicate BEFORE INSERT OR UPDATE ON "
+              + receiver
+              + " FOR EACH ROW EXECUTE FUNCTION "
+              + schema
+              + ".world_require_registered_launch_owners()");
+      return receiver;
     }
 
     String probeSchema() {
@@ -583,11 +946,84 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     }
 
     List<String> retainedRows(String table) {
-      return dsl.fetch(
-              "SELECT to_jsonb(t)::text||':'||xmin::text AS value FROM "
-                  + table
-                  + " t ORDER BY value")
-          .getValues(0, String.class);
+      return WorldRuntimeInstallationRegistryPostgresIntegrationTest.retainedRows(dsl, table);
+    }
+
+    DSLContext installTerminationProbe() {
+      String probe = probeSchema();
+      dsl.execute("CREATE SCHEMA " + probe);
+      var probeSource =
+          new DriverManagerDataSource(source.getUrl(), source.getUsername(), source.getPassword());
+      probeSource.setSchema(probe);
+      DSLContext receiver = DSL.using(probeSource, SQLDialect.POSTGRES);
+      receiver.execute(
+          """
+          CREATE TABLE world_instance (
+              canonical_game_instance_id UUID UNIQUE,
+              canonical_target_namespace VARCHAR(63) NOT NULL,
+              canonical_tenant_id UUID NOT NULL,
+              playable_state_namespace_id UUID NOT NULL,
+              playable_state_scope VARCHAR(16) NOT NULL,
+              status VARCHAR(32) NOT NULL,
+              lifecycle_epoch BIGINT NOT NULL,
+              termination_request_id VARCHAR(128))
+          """);
+      for (String table :
+          List.of(
+              "world_runtime_required_owner_snapshot",
+              "world_runtime_termination_owner_snapshot",
+              "world_runtime_termination_owner_ack")) {
+        receiver.execute(
+            "CREATE TABLE " + table + " (LIKE " + schema + "." + table + " INCLUDING ALL)");
+      }
+      receiver.execute(
+          "CREATE VIEW world_runtime_installation_current AS SELECT * FROM "
+              + schema
+              + ".world_runtime_installation_current");
+
+      // Install the deployed bodies and constraints in the probe against its controlled
+      // lifecycle relation. Keep the genuine service's schema and authorization guards intact.
+      for (String definition :
+          dsl.fetch(
+                  """
+                  SELECT 'ALTER TABLE ' || c.relname || ' ADD CONSTRAINT ' || quote_ident(k.conname)
+                      || ' ' || pg_get_constraintdef(k.oid)
+                  FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid
+                  WHERE k.connamespace=?::regnamespace AND k.contype='f'
+                      AND c.relname IN ('world_runtime_termination_owner_snapshot',
+                                        'world_runtime_termination_owner_ack')
+                  """,
+                  schema)
+              .getValues(0, String.class)) {
+        receiver.execute(definition.replace(schema, probe));
+      }
+      for (String definition :
+          dsl.fetch(
+                  """
+                  SELECT pg_get_functiondef(p.oid) FROM pg_proc p
+                  WHERE p.pronamespace=?::regnamespace
+                      AND (p.proname LIKE 'world_runtime_%termination%'
+                           OR p.proname='world_runtime_registry_immutable')
+                  """,
+                  schema)
+              .getValues(0, String.class)) {
+        receiver.execute(definition.replace(schema, probe));
+      }
+      for (String definition :
+          dsl.fetch(
+                  """
+                  SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
+                  JOIN pg_class c ON c.oid=t.tgrelid
+                  WHERE c.relnamespace=?::regnamespace AND NOT t.tgisinternal
+                      AND (t.tgname='world_runtime_capture_termination_owners'
+                           OR c.relname IN ('world_runtime_termination_owner_snapshot',
+                                            'world_runtime_termination_owner_ack'))
+                  """,
+                  schema)
+              .getValues(0, String.class)) {
+        receiver.execute(definition.replace(schema, probe));
+      }
+      return receiver;
     }
 
     @Override
