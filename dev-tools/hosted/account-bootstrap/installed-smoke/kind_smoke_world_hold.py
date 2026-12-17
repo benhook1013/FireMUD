@@ -589,8 +589,11 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                    f"{statement}\nCOMMIT;\n").encode()
         return subprocess.check_output(args + bindings, input=payload, timeout=timeout).decode().strip()
 
-    def fence_probe(policy):
-        return read_fence_status(root, encoded(denial_probe(policy)))
+    def fence_probe(policy, *, current_scope=False):
+        args = root, encoded(denial_probe(policy))
+        if current_scope:
+            return read_fence_status(*args, remaining=current_read_seconds)
+        return read_fence_status(*args)
 
     request = UUID((root / "catalog-request").read_text().strip())
     operation = UUID(json.loads((root / "capability.json").read_bytes())["operationId"])
@@ -628,9 +631,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 break
             time.sleep(0.25)
 
-        def check_fence():
+        def check_fence(*, current_scope=False):
             observed = tuple(read(f["kind"].lower(), f["metadata"]["name"]) for f in fence)
-            verify_fence(fence, observed, *fence_identities, fence_probe(fence[0]))
+            verify_fence(fence, observed, *fence_identities, fence_probe(fence[0], current_scope=current_scope))
 
         check_fence()
         observed = actual_objects()
@@ -737,7 +740,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
 
         def verify_installation(artifact, path):
             assert path == home / SOCKET_NAME
-            check_fence()
+            check_fence(current_scope=True)
             observed = actual_objects(current_scope=True)
             assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
             assert observe_application_endpoints(observed, lineage) == application_routes, (
