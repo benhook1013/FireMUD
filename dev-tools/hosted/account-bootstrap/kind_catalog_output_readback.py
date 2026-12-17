@@ -109,6 +109,14 @@ def _catalog_family_ids(owner, catalog):
         if not isinstance(identifier, str) or not identifier or identifier in seen:
             raise ValueError(f"Invalid or duplicate runtime catalog family ID for {owner}")
         seen.add(identifier)
+        # The authenticated owner catalog, not the installation's proposed
+        # replacement labels, decides whether a captured source can qualify.
+        if owner == "game-session-service" and (
+            family.get("stateClass") != "NOT_PAYLOAD" or family.get("freshDisposition") not in {
+                "SOURCE_ONLY", "CONTROL_ONLY", "AUDIT_ONLY", "PROVENANCE_ONLY", "CATALOG_ONLY",
+            }
+        ):
+            raise ValueError("Installed Game Session catalog contains a blocking or unknown FRESH family")
         if owner == "world-management-service":
             # The source digest still covers every record. Private FRESH only
             # consumes the S3 payload roster from this authenticated catalog.

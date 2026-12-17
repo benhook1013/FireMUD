@@ -285,14 +285,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         def field(value):
             return struct.pack(">I", len(value)) + value
 
-        sources = {}
-        for workload, tag in tags.items():
-            families = [{"familyId": identifier} for identifier in family_ids[workload]]
-            if workload == world:
-                families = [
-                    *[{**family, "stateClass": "S3"} for family in families],
-                    {"familyId": "termination_ledger", "stateClass": "NOT_PAYLOAD"},
-                ]
+        def encode_source(workload, tag, families):
             catalog = json.dumps({
                 "owner": workload,
                 "catalogEpoch": "2",
@@ -304,9 +297,22 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 tag + b"CE1" + field(request_frame) + UUID(int=1).bytes
                 + field(catalog_digest.encode()) + field(catalog)
             )
-            sources[workload] = {
-                "catalogEpoch": 2, "catalogDigest": catalog_digest, "exactFrame": b64encode(frame).decode(),
-            }
+            return {"catalogEpoch": 2, "catalogDigest": catalog_digest, "exactFrame": b64encode(frame).decode()}
+
+        sources = {}
+        for workload, tag in tags.items():
+            families = [{"familyId": identifier} for identifier in family_ids[workload]]
+            if workload == world:
+                families = [
+                    *[{**family, "stateClass": "S3"} for family in families],
+                    {"familyId": "termination_ledger", "stateClass": "NOT_PAYLOAD"},
+                ]
+            if workload == "game-session-service":
+                families = [
+                    {**family, "stateClass": "NOT_PAYLOAD", "freshDisposition": "SOURCE_ONLY"}
+                    for family in families
+                ]
+            sources[workload] = encode_source(workload, tag, families)
         raw = json.dumps({
             "schema": "firemud-run-owned-runtime-catalog-capture/v1",
             "targetNamespace": "dev",
