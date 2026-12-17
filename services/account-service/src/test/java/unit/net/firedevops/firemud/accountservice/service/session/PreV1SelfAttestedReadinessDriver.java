@@ -19,13 +19,10 @@ import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * Pre-v1 stand-in (ADR 0185) for the missing validator readiness orchestrator.
+ * Negative-evidence fixture for obsolete self-attested validator readiness.
  *
- * <p>Account's signer promotion needs a durable readiness receipt from every expected validator
- * Pod, but no Pod-bound receiver client or orchestrator exists yet. Under the pre-v1 gate waiver
- * this driver plans the current generation, issues each probe through the real probe service, and
- * records a self-attested acceptance for each expected Pod from the protected inventory. Genuine
- * per-Pod verification is owed before v1 and listed in the player access tracker.
+ * <p>This test-only driver can generate the old fixture receipt shape. It must not be used as
+ * deployed proof. Promotion, dispatch, and recovery require authenticated receiver receipts.
  */
 @SuppressFBWarnings(
     value = "EI_EXPOSE_REP2",
@@ -159,7 +156,7 @@ public final class PreV1SelfAttestedReadinessDriver {
       for (var pod : probes.readCurrentPendingPods(binding, trust, entry)) {
         var target = pod.target();
         var acceptance =
-            AccountJwtReadinessReceiverInvocationPort.authenticatedAcceptance(
+            AccountJwtReadinessReceiverInvocationPort.fixtureAcceptance(
                 target.podUid(),
                 target.exactPodEndpoint().orElseThrow().toString(),
                 target.image(),

@@ -105,12 +105,12 @@ docker() {
       fi
       if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${compose_options[0]:-}" == -f &&
         "${SMOKE_MINIO_LOCAL_ONLY:-false}" != true ]]; then
-        # Tag-only smoke adds the pre-v1 LOGIN fixtures after the mTLS profile.
+        # Tag-only smoke retains the original direct backend path over the mTLS profile.
         local -a tag_files=() option
         for option in "${compose_options[@]}"; do
           [[ "$option" == -f ]] || tag_files+=("${option##*/}")
         done
-        [[ ${#compose_options[@]} -eq 10 && "${tag_files[*]}" == "docker-compose.yml docker-compose.override.yml docker-compose.smoke-images.override.yml docker-compose.grpc-mtls.override.yml docker-compose.pre-v1-login.override.yml" ]] || {
+        [[ ${#compose_options[@]} -eq 8 && "${tag_files[*]}" == "docker-compose.yml docker-compose.override.yml docker-compose.smoke-images.override.yml docker-compose.grpc-mtls.override.yml" ]] || {
           printf '%q ' compose "${compose_options[@]}" "$@" >>"$TEST_OWNERSHIP_DIR/disallowed-compose-operations"
           return 98
         }
@@ -176,12 +176,8 @@ docker() {
         elif [[ "$operation" == down ]]; then
           if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" &&
             ( "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" == /tmp/firemud-compose-grpc-mtls-config-only || "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" == /tmp/firemud-compose-authored-world-source-config-only ) ]]; then
-            # Tag-only automatic teardown renders with inert values after fixture cleanup.
+            # Tag-only automatic teardown renders with inert values after cleanup.
             [[ "$explicit_project" == true &&
-              "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" == /tmp/firemud-pre-v1-config-only &&
-              "${FIREMUD_PRE_V1_NAMESPACE_UID:-}" == config-only &&
-              "${FIREMUD_PRE_V1_CLUSTER_UID:-}" == config-only &&
-              "${FIREMUD_PRE_V1_CONFIG_MAP_UID:-}" == config-only &&
               "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" == /tmp/firemud-compose-grpc-mtls-config-only &&
               "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" == /tmp/firemud-compose-authored-world-source-config-only ]] || return 96
           elif [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" ]]; then

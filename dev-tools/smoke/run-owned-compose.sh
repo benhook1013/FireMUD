@@ -833,6 +833,13 @@ _firemud_smoke_down_owned_project() {
   docker compose --project-name "$FIREMUD_SMOKE_EXPECTED_PROJECT" "$@" down -v --remove-orphans
 }
 
+# Only down parses these bind sources. Keep the authenticated claim guard.
+stop_run_owned_mtls_compose_project() {
+  FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT=/tmp/firemud-compose-grpc-mtls-config-only \
+  FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH=/tmp/firemud-compose-authored-world-source-config-only \
+    stop_run_owned_compose_project "$@"
+}
+
 stop_run_owned_compose_project() {
   _firemud_smoke_validate_down_arguments "$@" || return 1
   _firemud_smoke_prepare || return 1
