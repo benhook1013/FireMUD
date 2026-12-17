@@ -85,9 +85,31 @@ def install_verified_oci_image(
             rows = _run((*images, "list"), environment, 15)
             if not _image_digest(rows, image.image_reference, platform_manifest_digest):
                 raise ValueError("Fixture Kind node did not retain the verified image by manifest digest")
+        _require_node(docker, environment, node)
+        cri = (*docker, "exec", node.container_id, "crictl",
+               "--image-endpoint", "unix:///run/containerd/containerd.sock",
+               "inspecti", "--output", "json", image.image_reference)
+        _require_cri_image(_run(cri, environment, 15), image)
+        _require_node(docker, environment, node)
         return image
 
     return custody.mutate_installation(load_and_readback)
+
+
+def _require_cri_image(raw, image):
+    try:
+        observed = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Fixture CRI image identity is unavailable") from exc
+    status = observed.get("status") if isinstance(observed, dict) else None
+    digests = status.get("repoDigests") if isinstance(status, dict) else None
+    if (
+        not isinstance(digests, list)
+        or not all(isinstance(digest, str) for digest in digests)
+        or digests.count(image.image_reference) != 1
+        or status.get("id") != image.config_digest
+    ):
+        raise ValueError("Fixture CRI did not resolve the verified image by exact manifest reference")
 
 
 def _image_digest(rows, reference, expected):

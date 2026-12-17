@@ -37,6 +37,10 @@ class KindImageInstallationTest(unittest.TestCase):
             },
         }
 
+    def cri_status(self):
+        return json.dumps({"status": {"id": self.image.config_digest,
+                                      "repoDigests": [self.image.image_reference]}})
+
     def install(self):
         return install_verified_oci_image(
             self.custody,
@@ -52,7 +56,7 @@ class KindImageInstallationTest(unittest.TestCase):
         images = f"REF TYPE DIGEST\n{self.image.image_reference} image {self.digest}\n"
         with (
             patch("kind_image_installation.verify_local_oci_archive", return_value=self.image) as verify,
-            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images]) as run,
+            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images, inspect, self.cri_status(), inspect]) as run,
         ):
             self.assertEqual(self.install(), self.image)
         snapshot = verify.call_args.args[0]
@@ -67,6 +71,25 @@ class KindImageInstallationTest(unittest.TestCase):
              "--name", self.node.cluster_name, "--nodes", self.node.node_name),
         )
         self.assertIn(self.node.container_id, invocations[3])
+        self.assertEqual(invocations[5][-4:],
+                         ("inspecti", "--output", "json", self.image.image_reference))
+        self.assertEqual(invocations[4], invocations[6])
+
+    def test_ctr_row_cannot_substitute_for_exact_cri_manifest_lookup(self):
+        inspect = json.dumps([self.claim])
+        images = f"{self.image.image_reference} image {self.digest}\n"
+        for status in (None, {}, {"id": self.image.config_digest, "repoDigests": []},
+                       {"id": self.digest, "repoDigests": [self.image.image_reference]},
+                       {"id": self.image.config_digest, "repoDigests": [self.image.image_reference] * 2},
+                       {"id": self.image.config_digest, "repoDigests": ["other.test/world@" + self.digest]}):
+            with (
+                self.subTest(status=status),
+                patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                patch("kind_image_installation._run",
+                      side_effect=[inspect, "", inspect, images, inspect, json.dumps({"status": status})]),
+                self.assertRaisesRegex(ValueError, "did not resolve"),
+            ):
+                self.install()
 
     def test_replacement_node_is_refused_before_import(self):
         self.claim["Image"] = "sha256:" + "f" * 64
@@ -85,7 +108,7 @@ class KindImageInstallationTest(unittest.TestCase):
         installed = f"{imported}{self.image.image_reference} image {self.digest}\n"
         with (
             patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
-            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, imported, "", inspect, installed])
+            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, imported, "", inspect, installed, inspect, self.cri_status(), inspect])
             as run,
         ):
             self.assertEqual(self.install(), self.image)
@@ -117,7 +140,7 @@ class KindImageInstallationTest(unittest.TestCase):
             with (
                 self.subTest(images=images),
                 patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
-                patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images]) as run,
+                patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images, inspect, self.cri_status(), inspect]) as run,
                 self.assertRaisesRegex(ValueError, "verified source tag|conflicting image reference"),
             ):
                 self.install()
@@ -132,6 +155,8 @@ class KindImageInstallationTest(unittest.TestCase):
                 return ""
             if args[-1] == "list":
                 return f"{self.image.image_reference} image {self.digest}\n"
+            if "inspecti" in args:
+                return self.cri_status()
             return json.dumps([self.claim])
 
         def verify(snapshot, _reference, _digest):
