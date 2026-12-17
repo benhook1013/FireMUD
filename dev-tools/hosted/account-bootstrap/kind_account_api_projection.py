@@ -7,8 +7,12 @@ the pinned Pod. This module never reads or requests bearer credentials.
 
 import hashlib
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
+
+from kind_world_socket_backing import is_canonical_mount_path, mount_paths_overlap
 
 ACCOUNT = "account-service"
 TOKEN_ROOT = "/var/run/secrets/firemud/account-jwt-api-token"
@@ -43,7 +47,10 @@ class AccountApiProjectionStage:
 
 @dataclass(frozen=True)
 class AccountApiProjectionPlan(AccountApiProjectionStage):
-    trust_sha256: dict[str, str]
+    trust_sha256: Mapping[str, str]
+
+    def __post_init__(self):
+        object.__setattr__(self, "trust_sha256", MappingProxyType(dict(self.trust_sha256)))
 
 
 @dataclass(frozen=True)
@@ -74,7 +81,7 @@ def verify_staged_account_api_projection(
     trust_config_map,
     *,
     pin: AccountApiProjectionPin,
-    effective_trust_sha256: dict[str, str],
+    effective_trust_sha256: Mapping[str, str],
 ):
     """Verify immutable and effective trust against independent owner pins before seal.
 
@@ -219,11 +226,9 @@ def _verify_pods(pods, pin, *, pod_uid, staged):
                     )
                 mounts = []
                 for mount in container.get("volumeMounts", []):
-                    path = mount.get("mountPath", "")
-                    overlaps = any(
-                        path == target or path.startswith(target + "/") or target.startswith(path.rstrip("/") + "/")
-                        for target in _PROTECTED_PATHS
-                    )
+                    path = mount.get("mountPath")
+                    _require(is_canonical_mount_path(path), "noncanonical absolute mount path")
+                    overlaps = any(mount_paths_overlap(path, target) for target in _PROTECTED_PATHS)
                     if mount.get("name") in (pin.token_volume, pin.trust_volume) or overlaps:
                         mounts.append(mount)
                 expected = expected_mounts if group is containers and container.get("name") == ACCOUNT else []

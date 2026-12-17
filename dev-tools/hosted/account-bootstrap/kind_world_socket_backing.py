@@ -124,7 +124,8 @@ def _mount():
     return {"name": CLAIM_NAME, "mountPath": WORLD_SOCKET_DIR, "readOnly": True}
 
 
-def _canonical_mount_path(value):
+def is_canonical_mount_path(value):
+    """Accept exactly one lexical POSIX spelling before comparing fixture mounts."""
     return (
         isinstance(value, str)
         and value.startswith("/")
@@ -134,7 +135,7 @@ def _canonical_mount_path(value):
     )
 
 
-def _paths_overlap(left, right):
+def mount_paths_overlap(left, right):
     left, right = left.rstrip("/"), right.rstrip("/")
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
@@ -165,7 +166,7 @@ def _require_isolated_mount(spec, world, *, attached):
         (actual == [_volume()] and exposed == [_mount()] if attached else not actual and not exposed)
         and not any("hostPath" in entry for entry in volumes)
         and all(
-            _canonical_mount_path(item.get("mountPath")) and not _paths_overlap(item["mountPath"], WORLD_SOCKET_DIR)
+            is_canonical_mount_path(item.get("mountPath")) and not mount_paths_overlap(item["mountPath"], WORLD_SOCKET_DIR)
             for item in mounts if item.get("name") != CLAIM_NAME
         )
         and not any(

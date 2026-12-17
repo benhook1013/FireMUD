@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 from kind_account_api_projection import (
@@ -169,6 +170,30 @@ refresh_bearer
 
     def test_exact_projected_readback(self):
         self.assertEqual(self.check(), ("pod-uid", "api-token"))
+
+    def test_mount_paths_must_be_canonical_before_projection_checks(self):
+        mounts = self.pod["spec"]["containers"][0]["volumeMounts"]
+        unrelated = {"name": "cache", "mountPath": "/fixture/cache"}
+        mounts.append(unrelated)
+        self.assertEqual(self.check(), ("pod-uid", "api-token"))
+        for path in ("//fixture-cache", "/fixture//cache", "/fixture/cache/"):
+            with self.subTest(path=path):
+                unrelated["mountPath"] = path
+                with self.assertRaisesRegex(ValueError, "noncanonical absolute mount path"):
+                    self.check()
+
+    def test_plan_and_pin_keep_an_immutable_copy_of_the_trust_digests(self):
+        original = dict(self.pin.trust_sha256)
+        supplied = dict(original)
+        pin = replace(self.pin, trust_sha256=supplied)
+        plan_values = {key: value for key, value in vars(pin).items() if key not in {"pod_uid", "trust_uid"}}
+        plan = AccountApiProjectionPlan(**{**plan_values, "trust_sha256": supplied})
+        supplied.clear()
+        for snapshot in (pin, plan):
+            self.assertEqual(snapshot.trust_sha256, original)
+            with self.assertRaises(TypeError):
+                snapshot.trust_sha256["binding.json"] = "0" * 64
+        self.assertEqual(verify_account_api_projection([self.pod], self.trust, pin=pin), ("pod-uid", "api-token"))
 
     def test_render_identity_is_not_live_identity(self):
         plan_values = {key: value for key, value in vars(self.pin).items() if key not in {"pod_uid", "trust_uid"}}
