@@ -4,13 +4,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
 import io.grpc.BindableService;
+import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.runtimecatalog.RunOwnedRuntimeCatalogTransport;
+import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.security.GrpcAuthProperties;
 import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.worldmanagement.v1.WorldRuntimeFamilyCatalogReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
 
 class RunOwnedWorldCatalogConfigurationTest {
@@ -21,6 +25,7 @@ class RunOwnedWorldCatalogConfigurationTest {
   private final ApplicationContextRunner contextRunner =
       new ApplicationContextRunner()
           .withUserConfiguration(RunOwnedWorldCatalogConfiguration.class)
+          .withConfiguration(AutoConfigurations.of(CommonSecurityAutoConfiguration.class))
           .withBean(DSLContext.class, () -> mock(DSLContext.class))
           .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
           .withBean("jwtUtil", JwtUtil.class, () -> mock(JwtUtil.class))
@@ -52,11 +57,23 @@ class RunOwnedWorldCatalogConfigurationTest {
         .withPropertyValues(FIXTURE, "spring.profiles.active=" + PROFILE, NAMESPACE + "dev")
         .run(context -> {
           assertThat(context).hasSingleBean(BindableService.class);
-          assertThat(context).hasSingleBean(RunOwnedRuntimeCatalogTransport.class);
+          assertThat(context).hasSingleBean(AuthTokenInterceptor.class);
+          assertThat(context.getBeansWithAnnotation(GlobalServerInterceptor.class).values())
+              .containsExactly(context.getBean(RunOwnedRuntimeCatalogTransport.class));
           var endpoint = context.getBean(BindableService.class).bindService();
           assertThat(endpoint.getServiceDescriptor().getName())
               .isEqualTo(WorldRuntimeFamilyCatalogReadServiceGrpc.SERVICE_NAME);
         });
+  }
+
+  @Test
+  void ordinaryWorldUsesOnlyTheSharedAuthenticator() {
+    contextRunner.run(context -> {
+      assertThat(context).doesNotHaveBean(BindableService.class);
+      assertThat(context).hasSingleBean(AuthTokenInterceptor.class);
+      assertThat(context.getBeansWithAnnotation(GlobalServerInterceptor.class).values())
+          .containsExactly(context.getBean(AuthTokenInterceptor.class));
+    });
   }
 
   @Test

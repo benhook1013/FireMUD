@@ -8,6 +8,7 @@ from pathlib import Path
 from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
 from kind_application_manifest import (
     FILE_REFERENCES,
+    INITIAL_ADMISSION_CAPABILITY,
     RECEIVER_MARKER,
     build_kind_manifest,
     receiver_address_marker,
@@ -85,16 +86,21 @@ def _profile():
             identifier = volume_name(reference)
             if reference in FILE_REFERENCES:
                 basename = Path(source).name
-                projection = {"name": identifier, "items": [{"key": basename, "path": basename, "mode": 0o555}]}
-                volume = {"name": identifier, "configMap": projection}
+                capability = reference == INITIAL_ADMISSION_CAPABILITY
+                mode = 0o444 if capability else 0o555
+                projection = {"items": [{"key": basename, "path": basename, "mode": mode}]}
+                if capability:
+                    volume = {"name": identifier, "secret": {"secretName": identifier, **projection}}
+                else:
+                    volume = {"name": identifier, "configMap": {"name": identifier, **projection}}
                 if not any(resource["metadata"]["name"] == identifier for resource in inputs["resources"]):
                     inputs["resources"].append(
                         {
                             "apiVersion": "v1",
-                            "kind": "ConfigMap",
+                            "kind": "Secret" if capability else "ConfigMap",
                             "metadata": {"name": identifier, "namespace": NAMESPACE},
                             "immutable": True,
-                            "data": {basename: "inert"},
+                            ("stringData" if capability else "data"): {basename: "inert"},
                         }
                     )
             elif mapping["volumes"][reference]["kind"] == "IsolatedRunStorage":
@@ -123,6 +129,10 @@ def _profile():
             inputs["podVolumes"][name].append(volume)
     rendered["services"]["account-service"]["entrypoint"] = ["/bin/bash", "/pre-v1/pre-v1-account-entrypoint.sh"]
     rendered["services"]["minio-setup"]["entrypoint"] = ["sh", "-c", "echo $ASSET_STORE_BUCKET"]
+    rendered["services"]["postgres"]["entrypoint"] = ["/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh"]
+    rendered["services"]["postgres"]["command"] = ["postgres", "-c", "max_connections=200"]
+    rendered["services"]["pre-v1-jwt-materializer"]["entrypoint"] = ["/bin/sh", "-c"]
+    rendered["services"]["pre-v1-jwt-materializer"]["command"] = ["echo inert"]
     rendered["services"]["postgres"]["healthcheck"] = {"test": ["CMD", "pg_isready", "-U", "inert"]}
     rendered["services"]["game-session-service"]["networks"] = {"default": {"ipv4_address": "172.30.0.20"}}
     rendered["services"]["game-session-service"]["ports"].append({"target": 8444, "published": "18444"})
@@ -200,7 +210,7 @@ class KindApplicationManifestTest(unittest.TestCase):
         for resource in resources:
             if resource["kind"] == "PersistentVolumeClaim":
                 resource["spec"]["storageClassName"] = "disposable-local"
-        reference = "run:initial-admission-capability.json"
+        reference = INITIAL_ADMISSION_CAPABILITY
         bindings[reference] = {
             "projected": {
                 "sources": [
@@ -213,7 +223,7 @@ class KindApplicationManifestTest(unittest.TestCase):
                         }
                     }
                 ],
-                "defaultMode": 0o440,
+                "defaultMode": 0o444,
             }
         }
         resources.append(
@@ -241,6 +251,57 @@ class KindApplicationManifestTest(unittest.TestCase):
                 for name in ("game-design-service", "game-session-service", "world-management-service")
             },
         )
+
+    def test_capability_projection_checks_item_mode_before_volume_default(self):
+        identifier = volume_name(INITIAL_ADMISSION_CAPABILITY)
+        volume = next(item for item in self.inputs["podVolumes"]["game-design-service"] if item["name"] == identifier)
+        projection = volume["secret"]
+        item = projection["items"][0]
+        projection["defaultMode"] = 0o400
+        self.assertTrue(self.build())  # Explicit 0444 item overrides the volume default.
+        item.pop("mode")
+        with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+            self.build()
+        projection["defaultMode"] = 0o444
+        self.assertTrue(self.build())
+        for mode in (0o000, 0o440, 0o600):
+            with self.subTest(mode=mode):
+                item["mode"] = mode
+                with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+                    self.build()
+        item.pop("mode")
+        projection.pop("defaultMode")
+        with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+            self.build()
+        # The installed fixture also has an immutable ConfigMap projection;
+        # preserve it and perform the same mode check.
+        volume["configMap"] = {"name": projection["secretName"], "items": [item]}
+        del volume["secret"]
+        item["mode"] = 0o444
+        self.assertTrue(self.build())
+        item["mode"] = 0o644
+        with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+            self.build()
+
+    def test_required_startup_overrides_cannot_fall_back_to_image_defaults(self):
+        for name, field in (
+            ("postgres", "entrypoint"),
+            ("postgres", "command"),
+            ("account-service", "entrypoint"),
+            ("minio-setup", "entrypoint"),
+            ("pre-v1-jwt-materializer", "entrypoint"),
+            ("pre-v1-jwt-materializer", "command"),
+        ):
+            for missing_value in ("missing", None, [], [""]):
+                with self.subTest(name=name, field=field, missing_value=missing_value):
+                    self.setUp()
+                    service = self.rendered["services"][name]
+                    if missing_value == "missing":
+                        service.pop(field)
+                    else:
+                        service[field] = missing_value
+                    with self.assertRaisesRegex(ValueError, f"{name} requires normalized nonempty argv for {field}"):
+                        self.build()
 
     def test_readiness_preserves_effective_shell_dollar_syntax(self):
         self.rendered["services"]["postgres"]["healthcheck"]["test"] = ["CMD-SHELL", 'test "$$" -gt 1']
@@ -405,6 +466,13 @@ class KindApplicationManifestTest(unittest.TestCase):
             pods["minio-setup"]["spec"]["containers"][0]["command"], ["sh", "-c", "echo $$ASSET_STORE_BUCKET"]
         )
         postgres = pods["postgres"]["spec"]["containers"][0]
+        self.assertEqual(postgres["command"], ["/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh"])
+        self.assertEqual(postgres["args"], ["postgres", "-c", "max_connections=200"])
+        materializer = pods["pre-v1-jwt-materializer"]["spec"]["containers"][0]
+        self.assertEqual(materializer["command"], ["/bin/sh", "-c"])
+        self.assertEqual(materializer["args"], ["echo inert"])
+        self.assertNotIn("args", account)
+        self.assertNotIn("command", pods["game-design-service"]["spec"]["containers"][0])
         self.assertEqual(postgres["readinessProbe"]["exec"]["command"], ["pg_isready", "-U", "inert"])
         self.assertIn(
             {

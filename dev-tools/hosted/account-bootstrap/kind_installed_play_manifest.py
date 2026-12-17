@@ -18,7 +18,7 @@ from kind_account_api_projection import (
     verify_account_api_projection_stage,
 )
 from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_MARKER, build_kind_manifest
-from kind_catalog_output_readback import CatalogOutputReadback
+from kind_catalog_output_readback import CatalogOutputReadback, captured_catalog_bindings
 from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
 from kind_serial_hold import serve_late_pinned_installation
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
@@ -185,6 +185,8 @@ def build_installed_play_manifest(
     pods = {item["metadata"]["name"]: item for item in baseline if item["kind"] == "Pod"}
     for name in sorted(_DATA):
         old = retained["Pod", name]["spec"]
+        if _uses_catalog_output_claim(old):
+            raise ValueError(f"{name} must not reference the exclusive Game Session catalog output claim")
         expected = pods.pop(name)["spec"]["containers"][0]
         if (
             old["restartPolicy"] != "Never"
@@ -210,6 +212,7 @@ def build_installed_play_manifest(
     _stage_account(deployments["account-service"], account_stage)
     verify_account_api_projection_stage(
         [
+            *(retained["Pod", name] for name in sorted(_DATA)),
             *pods.values(),
             *[
                 {"metadata": {"name": name, "namespace": namespace}, "spec": obj["spec"]["template"]["spec"]}
@@ -246,6 +249,12 @@ def build_installed_play_manifest(
         spec = workload["spec"]
         if workload["kind"] == "Deployment":
             spec = spec["template"]["spec"]
+        expects_catalog_output = (
+            catalog_capture_request_id is not None
+            and (workload["kind"], workload["metadata"]["name"]) == ("Deployment", "game-session-service")
+        )
+        if _uses_catalog_output_claim(spec) != expects_catalog_output:
+            raise ValueError("Only the staged Game Session Deployment may reference the catalog output claim")
         used.update(_inputs_for(spec))
     if ("PersistentVolumeClaim", CLAIM_NAME) not in used or any(
         kind == "PersistentVolumeClaim" and name not in prebound_claims for kind, name in used
@@ -293,8 +302,7 @@ def _verify_catalog_bindings(installation, request_id, captured):
     }
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
-    sources = json.loads(captured.exact_bytes)["sources"]
-    for workload, source in sources.items():
+    for workload, (epoch, digest, captured_family_ids) in captured_catalog_bindings(captured).items():
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -308,14 +316,25 @@ def _verify_catalog_bindings(installation, request_id, captured):
         captured_source_ids = {
             entry["sourceId"]
             for entry in member["catalogSources"]
-            if entry["epoch"] == str(source["catalogEpoch"])
-            and entry["digest"] == source["catalogDigest"]
+            if entry["epoch"] == str(epoch)
+            and entry["digest"] == digest
             and (workload != WORLD_NAME or entry["contract"] == _WORLD_CATALOG_CONTRACT)
         }
         if not captured_source_ids:
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
         if any(family["catalogSourceId"] not in captured_source_ids for family in member["families"]):
             raise ValueError(f"Installation {workload} family refers to an uncaptured catalog source")
+        declared_ids = [family["familyId"] for family in member["families"]]
+        if len(declared_ids) != len(set(declared_ids)) or set(declared_ids) != captured_family_ids:
+            raise ValueError(f"Installation {workload} families differ from the exact captured family inventory")
+        if workload == WORLD_NAME and not any(
+            {
+                family["familyId"] for family in member["families"]
+                if family["catalogSourceId"] == source_id and family.get("replacementClass") == "S3"
+            } == captured_family_ids
+            for source_id in captured_source_ids
+        ):
+            raise ValueError("Installation World S3 roster must be covered by one exact captured catalog source")
 
 
 def _configure_world_late_pin(container, environment):
@@ -393,6 +412,7 @@ def _verify_claim_witnesses(objects, node, node_uid, witnesses):
     ):
         raise ValueError("Retained storage requires a complete, non-aliased prebound witness roster")
     identities = {node_uid}
+    declared_paths = set()
     for name, pin in witnesses.items():
         if (
             type(pin) is not PreboundClaim
@@ -407,6 +427,7 @@ def _verify_claim_witnesses(objects, node, node_uid, witnesses):
         identities.update((pin.volume_uid, pin.claim_uid))
         claim = objects["PersistentVolumeClaim", name]
         pv = objects["PersistentVolume", pin.volume_name]
+        local_path = pv["spec"].get("local", {}).get("path")
         expected_affinity = {
             "required": {
                 "nodeSelectorTerms": [
@@ -418,9 +439,12 @@ def _verify_claim_witnesses(objects, node, node_uid, witnesses):
             claim["spec"].get("volumeName") != pin.volume_name
             or pv["spec"].get("claimRef") != {"namespace": claim["metadata"]["namespace"], "name": name}
             or pv["spec"].get("nodeAffinity") != expected_affinity
-            or not pv["spec"].get("local", {}).get("path")
+            or not local_path
         ):
             raise ValueError(f"{name} does not match the retained static-volume declaration")
+        if local_path in declared_paths:
+            raise ValueError("Retained claims must not share a declared local volume path")
+        declared_paths.add(local_path)
 
 
 def _stage_account(deployment, stage):
@@ -470,6 +494,13 @@ def _stage_account(deployment, stage):
             },
         },
     ]
+
+
+def _uses_catalog_output_claim(spec):
+    return any(
+        volume.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM
+        for volume in spec.get("volumes", [])
+    )
 
 
 def _inputs_for(spec):

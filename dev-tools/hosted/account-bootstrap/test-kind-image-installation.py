@@ -14,6 +14,7 @@ class KindImageInstallationTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.archive = Path(temporary.name, "image.tar")
+        self.kind_binary = Path(temporary.name, "kind")
         self.archive.write_bytes(b"controlled archive object")
         self.node = KindImageNode("firemud-owned-run", "a" * 64, "sha256:" + "b" * 64)
         self.digest = "sha256:" + "c" * 64
@@ -40,7 +41,7 @@ class KindImageInstallationTest(unittest.TestCase):
         return install_verified_oci_image(
             self.custody,
             self.node,
-            kind_binary=Path("/owned/bin/kind"),
+            kind_binary=self.kind_binary,
             archive=self.archive,
             source_reference="example.test/firemud/world:source",
             platform_manifest_digest=self.digest,
@@ -59,7 +60,7 @@ class KindImageInstallationTest(unittest.TestCase):
         self.assertEqual(invocations[0], invocations[2])
         self.assertEqual(
             invocations[1],
-            ("/owned/bin/kind", "load", "image-archive", str(self.archive),
+            (str(self.kind_binary), "load", "image-archive", str(self.archive),
              "--name", self.node.cluster_name, "--nodes", self.node.node_name),
         )
         self.assertIn(self.node.container_id, invocations[3])
@@ -74,19 +75,54 @@ class KindImageInstallationTest(unittest.TestCase):
             self.install()
         self.assertEqual(run.call_count, 1)
 
+    def test_index_alias_is_not_a_platform_alias_and_exact_source_can_supply_it(self):
+        inspect = json.dumps([self.claim])
+        source = "example.test/firemud/world:source"
+        imported = f"{source} image {self.digest}\nimport-date@sha256:index image sha256:index\n"
+        installed = f"{imported}{self.image.image_reference} image {self.digest}\n"
+        with (
+            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, imported, "", inspect, installed])
+            as run,
+        ):
+            self.assertEqual(self.install(), self.image)
+        tag = run.call_args_list[4].args[0]
+        self.assertEqual(tag[-4:], ("images", "tag", source, self.image.image_reference))
+        self.assertEqual(run.call_args_list[6].args[0], run.call_args_list[3].args[0])
+
     def test_tag_alone_cannot_prove_digest_installation(self):
         inspect = json.dumps([self.claim])
         images = f"example.test/firemud/world:source image {self.digest}\n"
         with (
             patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
-            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images]),
+            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images, "", inspect, images]),
             self.assertRaisesRegex(ValueError, "did not retain the verified image"),
         ):
             self.install()
 
+    def test_missing_source_or_conflicting_refs_fail_without_tag_overwrite(self):
+        inspect = json.dumps([self.claim])
+        wrong_digest = "sha256:" + "f" * 64
+        source = "example.test/firemud/world:source"
+        valid_source = f"{source} image {self.digest}\n"
+        for images in (
+            "REF TYPE DIGEST\n",
+            f"{source} image {wrong_digest}\n",
+            f"{valid_source}{self.image.image_reference} image {wrong_digest}\n",
+            f"{valid_source}{valid_source}",
+        ):
+            with (
+                self.subTest(images=images),
+                patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images]) as run,
+                self.assertRaisesRegex(ValueError, "verified source tag|conflicting image reference"),
+            ):
+                self.install()
+            self.assertEqual(run.call_count, 4)
+
     def test_archive_replacement_during_import_prevents_positive_readback(self):
         def command(args, _environment, _timeout):
-            if args[0] == "/owned/bin/kind":
+            if args[0] == str(self.kind_binary):
                 self.archive.write_bytes(b"replacement")
                 return ""
             return json.dumps([self.claim])

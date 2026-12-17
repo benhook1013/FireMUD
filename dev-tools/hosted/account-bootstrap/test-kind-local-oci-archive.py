@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 
-from kind_local_oci_archive import _OciTarInfo, verify_local_oci_archive
+from kind_local_oci_archive import _members, _OciTarInfo, _OpenedArchive, verify_local_oci_archive
 
 REFERENCE = "docker.io/library/firemud-world:built"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -80,6 +80,37 @@ class LocalOciArchiveTest(unittest.TestCase):
                 tar.addfile(member, io.BytesIO(raw))
             for member in extras:
                 tar.addfile(member)
+
+    def test_opened_archive_bounds_reads_and_refuses_short_reads(self):
+        opened = _OpenedArchive(io.BytesIO(b"abcdefghi"), 6)
+        self.assertEqual(opened.read(100), b"abcdef")
+        self.assertEqual(opened.read(1), b"")
+        self.assertEqual(opened.seek(-2, 2), 4)
+        self.assertEqual(opened.read(100), b"ef")
+        opened = _OpenedArchive(io.BytesIO(b"short"), 6)
+        with self.assertRaisesRegex(ValueError, "shortened"):
+            opened.read(6)
+
+    def test_appended_padding_is_outside_opened_extent_and_rejected(self):
+        files, manifest, _, _ = self.fixture()
+        self.write_archive(files)
+        original_size = self.archive.stat().st_size
+
+        def append_after_members(tar):
+            result = _members(tar)
+            position = tar.fileobj.tell()
+            with self.archive.open("ab") as extra:
+                extra.write(b"\0" * 512)
+            self.assertEqual(tar.fileobj.seek(0, 2), original_size)
+            self.assertEqual(tar.fileobj.read(1), b"")
+            tar.fileobj.seek(position)
+            return result
+
+        with (
+            patch("kind_local_oci_archive._members", side_effect=append_after_members),
+            self.assertRaisesRegex(ValueError, "changed during verification"),
+        ):
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
 
     def test_exact_oci_pins(self):
         files, manifest, config, _ = self.fixture()

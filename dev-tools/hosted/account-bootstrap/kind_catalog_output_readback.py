@@ -92,7 +92,35 @@ def _unique_fields(pairs):
     return result
 
 
-def _validate(exact_bytes, request_id):
+def captured_catalog_bindings(captured):
+    """Project exact epoch, digest and required family roster from the original owner frames."""
+    return _validate(captured.exact_bytes, captured.request_id, include_bindings=True)
+
+
+def _catalog_family_ids(owner, catalog):
+    families = catalog.get("families")
+    if families is None or not isinstance(families, list):
+        raise ValueError(f"Missing runtime catalog family inventory for {owner}")
+    seen = set()
+    identifiers = set()
+    for family in families:
+        identifier = family.get("familyId") if isinstance(family, dict) else None
+        if not isinstance(identifier, str) or not identifier or identifier in seen:
+            raise ValueError(f"Invalid or duplicate runtime catalog family ID for {owner}")
+        seen.add(identifier)
+        if owner == "world-management-service":
+            # The source digest still covers every record. Private FRESH only
+            # consumes the S3 payload roster from this authenticated catalog.
+            classification = family.get("stateClass")
+            if classification not in ("S3", "NOT_PAYLOAD"):
+                raise ValueError(f"Invalid runtime catalog family class for {owner}")
+            if classification == "NOT_PAYLOAD":
+                continue
+        identifiers.add(identifier)
+    return identifiers
+
+
+def _validate(exact_bytes, request_id, *, include_bindings=False):
     document = json.loads(exact_bytes.decode("utf-8"), object_pairs_hook=_unique_fields)
     if (not isinstance(document, dict)
             or document.keys() != {"schema", "targetNamespace", "readRequestId", "sources"}
@@ -100,6 +128,7 @@ def _validate(exact_bytes, request_id):
             or document["readRequestId"] != str(request_id) or not isinstance(document["sources"], dict)
             or document["sources"].keys() != set(_OWNERS)):
         raise ValueError("Catalog capture does not match the exact request and source set")
+    bindings = {}
     for owner, source in document["sources"].items():
         if (not isinstance(source, dict) or source.keys() != {"catalogEpoch", "catalogDigest", "exactFrame"}
                 or type(source["catalogEpoch"]) is not int or not 0 < source["catalogEpoch"] < 2**63
@@ -110,7 +139,10 @@ def _validate(exact_bytes, request_id):
         value = base64.b64decode(source["exactFrame"], validate=True)
         if not 0 < len(value) <= _MAX_FRAME_BYTES or base64.b64encode(value).decode("ascii") != source["exactFrame"]:
             raise ValueError(f"Invalid original catalog evidence frame for {owner}")
-        _verify_frame(owner, request_id, source, value)
+        catalog = _verify_frame(owner, request_id, source, value)
+        if include_bindings:
+            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], _catalog_family_ids(owner, catalog)
+    return bindings
 
 
 def _verify_frame(owner, request_id, source, raw):
@@ -139,3 +171,4 @@ def _verify_frame(owner, request_id, source, raw):
     if (not isinstance(document, dict) or document.get("owner") != owner
             or document.get("catalogEpoch") != str(source["catalogEpoch"])):
         raise ValueError(f"Runtime catalog frame owner or epoch differs for {owner}")
+    return document

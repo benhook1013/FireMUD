@@ -5,7 +5,6 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import PurePosixPath
 from uuid import UUID
 
 from kind_application_inputs import valid_kind_namespace
@@ -19,6 +18,7 @@ from kind_application_manifest import (
 )
 from kind_application_prototype import valid_image_reference
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_world_socket_backing import is_canonical_mount_path, mount_paths_overlap
 
 _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -194,15 +194,15 @@ def catalog_capture_environment(request_id: UUID) -> dict[str, str]:
 def _mount_catalog_output(spec, container):
     volumes = spec.setdefault("volumes", [])
     mounts = container.setdefault("volumeMounts", [])
-    target = PurePosixPath(CATALOG_OUTPUT_PATH)
+    if not all(is_canonical_mount_path(item.get("mountPath")) for item in mounts):
+        raise ValueError("Game Session catalog output requires canonical absolute mount paths")
     if any(
         item["name"] == CATALOG_OUTPUT_CLAIM
         or item.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM
         for item in volumes
     ) or any(
         item["name"] == CATALOG_OUTPUT_CLAIM
-        or target.is_relative_to(PurePosixPath(item["mountPath"]))
-        or PurePosixPath(item["mountPath"]).is_relative_to(target)
+        or mount_paths_overlap(item["mountPath"], CATALOG_OUTPUT_PATH)
         for item in mounts
     ):
         raise ValueError("Game Session catalog output must have its own exclusive volume mount")

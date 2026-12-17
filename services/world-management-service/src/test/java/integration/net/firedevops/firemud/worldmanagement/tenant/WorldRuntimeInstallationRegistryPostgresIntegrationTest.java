@@ -620,6 +620,19 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       assertThat(retainedRows(db, "world_runtime_termination_owner_ack")).isEqualTo(retained);
       assertThat(retainedRows(db, "world_runtime_termination_owner_snapshot"))
           .isEqualTo(retainedSnapshot);
+
+      Object[] firstWorldAck = acknowledgement.clone();
+      firstWorldAck[9] = "world-management-service";
+      firstWorldAck[5] = 3L;
+      assertThatThrownBy(() -> db.fetchSingle(recordAck, firstWorldAck))
+          .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23503"));
+      assertThat(retainedRows(db, "world_runtime_termination_owner_ack")).isEqualTo(retained);
+
+      firstWorldAck[5] = 2L;
+      var worldReceipt = db.fetchSingle(recordAck, firstWorldAck);
+      assertThat(worldReceipt.get("evidence_digest", String.class)).isEqualTo(evidenceDigest);
+      assertThat(retainedRows(db, "world_runtime_termination_owner_ack"))
+          .hasSize(retained.size() + 1);
     }
   }
 

@@ -8,6 +8,31 @@ trust_source="$fixtures/account-jwt-api"
 trust_root=/etc/firemud/account-jwt-api
 trust_files=(binding.json serving-ca.pem validator-inventory.json)
 
+# The Account environment comes from the immutable authored fixture inputs.
+# Validate that configured group against the node owner's read-only signer
+# backing, and keep the image's ordinary supplementary groups.
+signer_groups() {
+  local signer_root=$1 signer_reader_gid lookup_status ordinary_groups
+  signer_reader_gid="${FIREMUD_PRE_V1_SIGNER_READER_GID:?missing fixture signer reader group}"
+  [[ "$signer_reader_gid" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+  [[ -d "$signer_root" && ! -L "$signer_root" ]] || return 1
+  [[ "$(stat -c '%g:%a' -- "$signer_root")" == "$signer_reader_gid:750" ]] || return 1
+  if getent group "$signer_reader_gid" >/dev/null; then
+    return 1
+  else
+    lookup_status=$?
+    (( lookup_status == 2 )) || return 1
+  fi
+  ordinary_groups=$(id -G firemud) || return 1
+  [[ "$ordinary_groups" =~ ^[0-9]+(\ [0-9]+)*$ ]] || return 1
+  [[ " $ordinary_groups " != *" $signer_reader_gid "* ]] || return 1
+  printf '%s,%s\n' "${ordinary_groups// /,}" "$signer_reader_gid"
+}
+groups=$(signer_groups /var/run/secrets/firemud/jwt) || {
+  echo 'Account signer group does not match the isolated fixture backing.' >&2
+  exit 1
+}
+
 # Resolve one kubelet atomic-writer generation for all three files.
 deadline=$((SECONDS + 900))
 while :; do
@@ -99,4 +124,4 @@ until refresh_bearer; do
 done
 (while sleep 10; do refresh_bearer || echo 'Account kubelet token refresh pending' >&2; done) &
 
-exec setpriv --reuid=firemud --regid=firemud --init-groups /usr/local/bin/start-service.sh
+exec setpriv --reuid=firemud --regid=firemud --groups="$groups" /usr/local/bin/start-service.sh

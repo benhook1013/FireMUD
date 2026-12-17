@@ -15,6 +15,7 @@ from kind_application_manifest import (
 from kind_receiver_deployments import (
     CATALOG_OUTPUT_PATH,
     ReceiverDeploymentInput,
+    _mount_catalog_output,
     build_receiver_deployments,
     catalog_capture_environment,
 )
@@ -185,6 +186,23 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "authored fixed Pod template"):
             build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request)
+
+
+    def test_catalog_output_requires_canonical_existing_mounts(self):
+        for path in ("//fixture-cache", "/fixture//cache", "fixture-cache"):
+            with self.subTest(path=path):
+                spec = {"volumes": []}
+                container = {"volumeMounts": [{"name": "cache", "mountPath": path}]}
+                with self.assertRaisesRegex(ValueError, "canonical absolute mount paths"):
+                    _mount_catalog_output(spec, container)
+                self.assertEqual(spec["volumes"], [])
+                self.assertEqual(len(container["volumeMounts"]), 1)
+        spec = {"volumes": []}
+        unrelated = {"name": "cache", "mountPath": "/fixture/cache"}
+        container = {"volumeMounts": [unrelated]}
+        _mount_catalog_output(spec, container)
+        self.assertEqual(container["volumeMounts"][0], unrelated)
+        self.assertEqual(container["volumeMounts"][1]["mountPath"], CATALOG_OUTPUT_PATH)
 
 
 if __name__ == "__main__":

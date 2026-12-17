@@ -69,17 +69,30 @@ def install_verified_oci_image(
         if _file_identity(archive) != archive_identity:
             raise ValueError("Fixture OCI archive changed during installation")
         _require_node(docker, environment, node)
-        rows = _run(
-            (*docker, "exec", node.container_id, "ctr", "--namespace", "k8s.io", "images", "list"),
-            environment,
-            15,
-        ).splitlines()
-        candidates = [columns for row in rows if (columns := row.split()) and columns[0] == image.image_reference]
-        if len(candidates) != 1 or len(candidates[0]) < 3 or candidates[0][2] != platform_manifest_digest:
-            raise ValueError("Fixture Kind node did not retain the verified image by manifest digest")
+        images = (*docker, "exec", node.container_id, "ctr", "--namespace", "k8s.io", "images")
+        rows = _run((*images, "list"), environment, 15)
+        if not _image_digest(rows, image.image_reference, platform_manifest_digest):
+            # Kind's native OCI import may provide a digest alias for the outer
+            # index only. Bind the missing platform alias to its verified tag.
+            if not _image_digest(rows, source_reference, platform_manifest_digest):
+                raise ValueError("Fixture Kind node did not retain the verified source tag")
+            _run((*images, "tag", source_reference, image.image_reference), environment, 15)
+            _require_node(docker, environment, node)
+            rows = _run((*images, "list"), environment, 15)
+            if not _image_digest(rows, image.image_reference, platform_manifest_digest):
+                raise ValueError("Fixture Kind node did not retain the verified image by manifest digest")
         return image
 
     return custody.mutate_installation(load_and_readback)
+
+
+def _image_digest(rows, reference, expected):
+    candidates = [columns for row in rows.splitlines() if (columns := row.split()) and columns[0] == reference]
+    if not candidates:
+        return False
+    if len(candidates) != 1 or len(candidates[0]) < 3 or candidates[0][2] != expected:
+        raise ValueError("Fixture Kind node retained a conflicting image reference")
+    return True
 
 
 def _file_identity(path):
