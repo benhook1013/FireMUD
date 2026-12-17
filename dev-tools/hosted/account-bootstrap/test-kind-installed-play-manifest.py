@@ -67,6 +67,86 @@ from kind_shared_backing import declarations as shared_backing_declarations
 from kind_world_socket_backing import WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
 
 
+class InstalledApplicationEndpointTest(unittest.TestCase):
+    def test_wait_requires_all_exact_ready_application_endpoints(self):
+        sys.path.insert(0, str(Path(__file__).with_name("installed-smoke")))
+        self.addCleanup(sys.path.pop, 0)
+        from kind_smoke_world_hold import _HELD_GRPC_SERVICES, application_endpoint_witness
+
+        services = {}
+        pods = {}
+        slices = {
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSliceList",
+            "metadata": {"resourceVersion": "101"},
+            "items": [],
+        }
+        for index, name in enumerate(_HELD_GRPC_SERVICES, 1):
+            service_uid, pod_uid, slice_uid = (str(UUID(int=index * 10 + suffix)) for suffix in range(3))
+            ip = f"10.20.0.{index}"
+            service_ports = [{"name": "grpc", "port": 6565, "targetPort": 6565, "protocol": "TCP"}]
+            if name == "game-session-service":
+                service_ports.append({"name": "fixture-wss", "port": 8444, "targetPort": 8444, "protocol": "TCP"})
+            services[name] = {
+                "metadata": {"uid": service_uid},
+                "spec": {"clusterIP": f"10.30.0.{index}", "ports": service_ports},
+            }
+            pods[name] = {"metadata": {"uid": pod_uid, "name": name}, "status": {"podIP": ip}}
+            slices["items"].append(
+                {
+                    "metadata": {
+                        "namespace": "dev",
+                        "uid": slice_uid,
+                        "labels": {
+                            "kubernetes.io/service-name": name,
+                            "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io",
+                        },
+                        "ownerReferences": [
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Service",
+                                "name": name,
+                                "uid": service_uid,
+                                "controller": True,
+                            }
+                        ],
+                    },
+                    "addressType": "IPv4",
+                    "ports": [
+                        {"name": port["name"], "port": port["targetPort"], "protocol": "TCP"} for port in service_ports
+                    ],
+                    "endpoints": [
+                        {
+                            "addresses": [ip],
+                            "nodeName": "kind-node",
+                            "targetRef": {"kind": "Pod", "namespace": "dev", "name": name, "uid": pod_uid},
+                            "conditions": {"ready": True, "serving": True, "terminating": False},
+                        }
+                    ],
+                }
+            )
+
+        selection = application_endpoint_witness(slices, services, pods, "kind-node")
+        self.assertEqual(set(selection), set(_HELD_GRPC_SERVICES))
+        [receiver] = [
+            item
+            for item in slices["items"]
+            if item["metadata"]["labels"]["kubernetes.io/service-name"] == "game-session-service"
+        ]
+        endpoint = receiver["endpoints"][0]
+        endpoint["conditions"]["ready"] = False
+        with self.assertRaisesRegex(ValueError, "game-session-service.*not ready"):
+            application_endpoint_witness(slices, services, pods, "kind-node")
+        endpoint["conditions"]["ready"] = True
+        endpoint["targetRef"]["uid"] = str(UUID(int=999))
+        with self.assertRaisesRegex(ValueError, "game-session-service.*pinned Pod"):
+            application_endpoint_witness(slices, services, pods, "kind-node")
+        endpoint["targetRef"]["uid"] = pods["game-session-service"]["metadata"]["uid"]
+        slices["items"].append(receiver)
+        with self.assertRaisesRegex(ValueError, "game-session-service.*one installed EndpointSlice"):
+            application_endpoint_witness(slices, services, pods, "kind-node")
+
+
 class InstalledPlayManifestTest(unittest.TestCase):
     def setUp(self):
         profile = runpy.run_path(str(Path(__file__).with_name("test-kind-application-manifest.py")))

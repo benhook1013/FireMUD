@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 import yaml
 from kind_application_custody import FixtureInstallationCustody
 from kind_catalog_output_readback import CatalogOutputReadback, _validate
+from kind_endpoint_readback import _complete_items
 from kind_first_open_lifecycle import first_open_owner_families
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
@@ -33,6 +34,60 @@ from kind_world_socket_backing import (
     OwnerSocketWitness,
     verify_world_socket_backing,
 )
+
+_HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
+
+
+def application_endpoint_witness(resource, services, pods, node):
+    """Pin the ready application endpoints used by first OPEN behind the fence."""
+    slices = _complete_items(resource, "discovery.k8s.io/v1", "EndpointSliceList")
+    witness = {}
+    for name in _HELD_GRPC_SERVICES:
+        service = services[name]
+        pod = pods[name]
+        service_uid = service["metadata"]["uid"]
+        selected = [
+            item
+            for item in slices
+            if item["metadata"].get("labels", {}).get("kubernetes.io/service-name") == name
+            or any(ref.get("uid") == service_uid for ref in item["metadata"].get("ownerReferences", ()))
+        ]
+        if len(selected) != 1:
+            raise ValueError(f"{name} does not have one installed EndpointSlice")
+        [candidate] = selected
+        meta = candidate["metadata"]
+        owners = meta.get("ownerReferences", ())
+        labels = meta.get("labels", {})
+        owner = {"apiVersion": "v1", "kind": "Service", "name": name, "uid": service_uid, "controller": True}
+        ports = sorted((port["name"], port["port"], port["protocol"]) for port in candidate["ports"])
+        expected_ports = sorted(
+            (port["name"], port["targetPort"], port.get("protocol", "TCP")) for port in service["spec"]["ports"]
+        )
+        if (
+            meta.get("namespace") != "dev"
+            or meta.get("deletionTimestamp")
+            or labels.get("kubernetes.io/service-name") != name
+            or labels.get("endpointslice.kubernetes.io/managed-by") != "endpointslice-controller.k8s.io"
+            or len(owners) != 1
+            or any(owners[0].get(key) != value for key, value in owner.items())
+            or candidate["addressType"] != "IPv4"
+            or ports != expected_ports
+            or ("grpc", 6565, "TCP") not in ports
+            or len(candidate["endpoints"]) != 1
+        ):
+            raise ValueError(f"{name} EndpointSlice does not match the installed Service")
+        [endpoint] = candidate["endpoints"]
+        ref = endpoint.get("targetRef", {})
+        target = {"kind": "Pod", "namespace": "dev", "name": pod["metadata"]["name"], "uid": pod["metadata"]["uid"]}
+        if (
+            endpoint.get("addresses") != [pod["status"]["podIP"]]
+            or endpoint.get("nodeName") != node
+            or endpoint.get("conditions") != {"ready": True, "serving": True, "terminating": False}
+            or any(ref.get(key) != value for key, value in target.items())
+        ):
+            raise ValueError(f"{name} EndpointSlice is not ready on the pinned Pod")
+        witness[name] = (str(UUID(meta["uid"])), service["spec"]["clusterIP"])
+    return witness
 
 
 def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None):
@@ -260,6 +315,13 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             )
         return roster
 
+    def observe_application_endpoints(items, lineage):
+        by_uid = {obj["metadata"]["uid"]: obj for key, obj in items.items() if key[:2] == ("Pod", "dev")}
+        service_objects = {name: items[("Service", "dev", name)] for name in _HELD_GRPC_SERVICES}
+        selected_pods = {name: by_uid[lineage[("active", name)][0]] for name in _HELD_GRPC_SERVICES}
+        slices = json.loads(run(kube + ["get", "--raw", "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices"]))
+        return application_endpoint_witness(slices, service_objects, selected_pods, node)
+
     def catalog(items):
         [pod] = [
             obj
@@ -383,6 +445,15 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     lineage = installed_identity(live)
     captured = catalog(live)
     sources = json.loads(captured.exact_bytes)["sources"]
+    for attempt in range(20):
+        try:
+            application_routes = observe_application_endpoints(live, lineage)
+        except ValueError:
+            if attempt == 19:
+                raise
+            time.sleep(0.5)
+        else:
+            break
     pv_names = sorted(
         obj["spec"]["volumeName"] for key, obj in live.items() if key[:2] == ("PersistentVolumeClaim", "dev")
     )
@@ -404,7 +475,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             verify_fence(fence, observed, *fence_identities, fence_probe(fence[0]))
 
         check_fence()
-        assert installed_identity(actual_objects()) == lineage
+        observed = actual_objects()
+        assert installed_identity(observed) == lineage
+        assert observe_application_endpoints(observed, lineage) == application_routes
         members = []
         for service, declared in sorted(workloads.items()):
             spec = declared["spec"] if declared["kind"] == "Pod" else declared["spec"]["template"]["spec"]
@@ -506,6 +579,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             check_fence()
             observed = actual_objects()
             assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
+            assert observe_application_endpoints(observed, lineage) == application_routes, (
+                "Installed application endpoints changed under the hold"
+            )
             witness = observe_world_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
             retained.setdefault("witness", witness)
             verify_world_socket_backing(
