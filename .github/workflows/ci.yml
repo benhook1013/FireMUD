@@ -569,6 +569,8 @@ jobs:
           set -x
           TIMEFORMAT='bash ./dev-tools/tests/cloc-report-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/cloc-report-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/pre-v1-gate-waivers-contract.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/pre-v1-gate-waivers-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/ci-lightweight-scope-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/ci-lightweight-scope-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/gradle-dependency-recovery-contract.sh: real=%3R user=%3U sys=%3S'
@@ -683,6 +685,8 @@ jobs:
           time bash ./dev-tools/tests/local-compose-mtls-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/dev-certs-retention-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/dev-certs-retention-contract.sh
+          TIMEFORMAT='bash ./dev-tools/tests/compose-gateway-uri-san-positive.sh: real=%3R user=%3U sys=%3S'
+          time bash ./dev-tools/tests/compose-gateway-uri-san-positive.sh
           TIMEFORMAT='bash ./dev-tools/tests/smoke-image-env-contract.sh: real=%3R user=%3U sys=%3S'
           time bash ./dev-tools/tests/smoke-image-env-contract.sh
           TIMEFORMAT='bash ./dev-tools/tests/minio-pr-smoke-bootstrap-contract.sh: real=%3R user=%3U sys=%3S'

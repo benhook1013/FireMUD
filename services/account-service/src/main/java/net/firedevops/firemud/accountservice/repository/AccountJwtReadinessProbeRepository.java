@@ -405,7 +405,7 @@ public class AccountJwtReadinessProbeRepository {
       return Optional.empty();
     }
     requireLiveInventoryMatches(stored, binding, trust, liveInventory, observationContext(current));
-    if (!hasCompletePodReceiptClosure(stored)) {
+    if (podReceiptClosureStatus(stored) != PodReceiptClosureStatus.AUTHENTICATED) {
       return Optional.empty();
     }
     AccountJwtJwksPublicationRepository.PromotionPublicationEvidence publication =
@@ -416,7 +416,8 @@ public class AccountJwtReadinessProbeRepository {
             current.result(),
             publication,
             "protected-validator-inventory:" + liveInventory.digest(),
-            liveInventory.digest()));
+            liveInventory.digest(),
+            true));
   }
 
   @Transactional(propagation = Propagation.MANDATORY)
@@ -482,7 +483,8 @@ public class AccountJwtReadinessProbeRepository {
               generation.operationId(), generation.operationDigest(), stored.expectedFence()));
       inventoryDigest = liveInventory.digest();
     }
-    if (!hasCompletePodReceiptClosure(stored)) {
+    PodReceiptClosureStatus closure = podReceiptClosureStatus(stored);
+    if (closure == PodReceiptClosureStatus.INCOMPLETE) {
       return Optional.empty();
     }
     ReadinessPromotionProof proof =
@@ -491,7 +493,8 @@ public class AccountJwtReadinessProbeRepository {
             generation,
             publication,
             "protected-validator-inventory:" + inventoryDigest,
-            inventoryDigest);
+            inventoryDigest,
+            closure == PodReceiptClosureStatus.AUTHENTICATED);
     if (!promotion.readinessEvidenceDigest().equals(proof.readinessEvidenceDigest())) {
       throw new QuarantinedStateException(
           "Recovered readiness proof differs from the immutable PREPARED evidence");
@@ -1331,6 +1334,27 @@ public class AccountJwtReadinessProbeRepository {
     return expectedPods;
   }
 
+  /** Returns only the exact current Pod targets that have no durable matching receipt yet. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public List<ExpectedPod> readCurrentPendingPods(
+      Binding binding,
+      TrustFence trust,
+      ProbeEntry expectedEntry,
+      InventorySnapshot liveInventory) {
+    List<ExpectedPod> expectedPods =
+        readCurrentExpectedPods(binding, trust, expectedEntry, liveInventory);
+    Map<String, PodReceipt> accepted =
+        validatePodReceiptSet(expectedEntry, expectedPods, selectPodReceipts(expectedEntry, true));
+    if (accepted.size() == expectedPods.size()) {
+      // The final acceptance and VERIFIED closure normally commit together. Do not
+      // treat a complete set beside an ISSUED row as a successful fixture pass.
+      throw new QuarantinedStateException("Complete readiness Pod receipts lack VERIFIED closure");
+    }
+    return expectedPods.stream()
+        .filter(pod -> !accepted.containsKey(pod.target().podUid()))
+        .toList();
+  }
+
   /**
    * Reads only the owner-retained coordinates and one Pod target for the authenticated V2 receiver
    * lookup. The caller's tuple is a selector: every returned coordinate is projected from locked
@@ -1781,14 +1805,21 @@ public class AccountJwtReadinessProbeRepository {
     }
   }
 
-  private boolean hasCompletePodReceiptClosure(ReadinessProbePlan plan) {
+  private enum PodReceiptClosureStatus {
+    INCOMPLETE,
+    LEGACY_OR_FIXTURE,
+    AUTHENTICATED
+  }
+
+  private PodReceiptClosureStatus podReceiptClosureStatus(ReadinessProbePlan plan) {
     if (plan.planVersion() != INVENTORY_PLAN_VERSION || !plan.validatorInventoryComplete()) {
-      return false;
+      return PodReceiptClosureStatus.INCOMPLETE;
     }
     int totalReceipts = 0;
+    boolean allAuthenticated = true;
     for (ProbeEntry entry : plan.entries()) {
       if (entry.state() != ProbeState.VERIFIED) {
-        return false;
+        return PodReceiptClosureStatus.INCOMPLETE;
       }
       VerificationReceipt receipt = entry.verificationReceipt().orElseThrow();
       if (receipt.receiptVersion() != 2) {
@@ -1802,7 +1833,7 @@ public class AccountJwtReadinessProbeRepository {
             "V2 readiness receipt count differs from its exact expected Pod inventory");
       }
       if (podReceipts.size() < expectedPods.size()) {
-        return false;
+        return PodReceiptClosureStatus.INCOMPLETE;
       }
       if (podReceipts.size() != expectedPods.size()) {
         throw new QuarantinedStateException(
@@ -1815,12 +1846,47 @@ public class AccountJwtReadinessProbeRepository {
         throw new QuarantinedStateException(
             "V2 readiness entry closure differs from retained per-Pod receipts");
       }
+      allAuthenticated &=
+          podReceipts.stream()
+              .allMatch(AccountJwtReadinessProbeRepository::authenticatedPodReceipt);
       totalReceipts = Math.addExact(totalReceipts, podReceipts.size());
       if (totalReceipts > MAX_POD_RECEIPTS_PER_OPERATION) {
         throw new QuarantinedStateException("Readiness Pod receipt closure exceeds its bound");
       }
     }
-    return totalReceipts > 0;
+    if (totalReceipts == 0) {
+      return PodReceiptClosureStatus.INCOMPLETE;
+    }
+    return allAuthenticated
+        ? PodReceiptClosureStatus.AUTHENTICATED
+        : PodReceiptClosureStatus.LEGACY_OR_FIXTURE;
+  }
+
+  /**
+   * Last reversible dispatch check, against every immutable expected Pod in the exact plan. A left
+   * join retains missing targets as refusals instead of dropping them from the count.
+   */
+  static boolean hasAuthenticatedPodReceiptsForDispatch(
+      DSLContext dsl, UUID operationId, String planDigest) {
+    Result<Record> rows =
+        dsl.fetch(
+            "SELECT receipt.* FROM "
+                + EXPECTED_POD_TABLE
+                + " expected LEFT JOIN "
+                + POD_RECEIPT_TABLE
+                + " receipt USING (rotation_operation_id, plan_digest, validator_id, "
+                + "token_profile, audience, probe_kind, pod_uid) "
+                + "WHERE expected.rotation_operation_id = ? AND expected.plan_digest = ? "
+                + "LIMIT ?",
+            operationId,
+            planDigest,
+            MAX_POD_RECEIPTS_PER_OPERATION + 1);
+    return !rows.isEmpty()
+        && rows.size() <= MAX_POD_RECEIPTS_PER_OPERATION
+        && rows.stream()
+            .allMatch(row ->
+                row.get("receipt_sha256", String.class) != null
+                    && authenticatedPodReceipt(decodePodReceipt(row)));
   }
 
   private void insertPodReceipt(PodReceipt receipt) {
@@ -1928,7 +1994,7 @@ public class AccountJwtReadinessProbeRepository {
             row.get("receiver_peer_spki_sha256", String.class),
             row.get("observed_at_epoch_seconds", Long.class),
             row.get("receipt_sha256", String.class));
-    if (!receipt.receiptSha256().equals(podReceiptDigest(receipt))) {
+    if (!validPodReceiptDigest(receipt)) {
       throw new QuarantinedStateException("Immutable per-Pod readiness receipt digest is invalid");
     }
     return receipt;
@@ -1988,7 +2054,7 @@ public class AccountJwtReadinessProbeRepository {
         unsigned.receiverServiceUri(),
         unsigned.receiverPeerSpkiSha256(),
         unsigned.observedAtEpochSecond(),
-        podReceiptDigest(unsigned));
+        podReceiptDigest(unsigned, acceptance.receiverAuthenticated()));
   }
 
   private static ProbeEntry sourceEntryForVerifiedClosure(ProbeEntry verified) {
@@ -2019,9 +2085,24 @@ public class AccountJwtReadinessProbeRepository {
         Optional.empty());
   }
 
-  private static String podReceiptDigest(PodReceipt receipt) {
+  private static boolean authenticatedPodReceipt(PodReceipt receipt) {
+    return receipt.receiptSha256().equals(podReceiptDigest(receipt, true));
+  }
+
+  private static boolean validPodReceiptDigest(PodReceipt receipt) {
+    return authenticatedPodReceipt(receipt)
+        || receipt.receiptSha256().equals(podReceiptDigest(receipt, false));
+  }
+
+  private static String podReceiptDigest(PodReceipt receipt, boolean receiverAuthenticated) {
     Map<String, Object> value = new LinkedHashMap<>();
-    value.put("domain", "account-jwt-readiness-per-pod-receipt/v1");
+    // The immutable legacy digest remains byte-identical. A newly authenticated receiver
+    // crosses a distinct digest domain without changing the SQL receipt or V2 closure shape.
+    value.put(
+        "domain",
+        receiverAuthenticated
+            ? "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2"
+            : "account-jwt-readiness-per-pod-receipt/v1");
     value.put("rotationOperationId", receipt.rotationOperationId().toString());
     value.put("planDigest", receipt.planDigest());
     value.put("validatorId", receipt.validatorId());
@@ -2047,11 +2128,8 @@ public class AccountJwtReadinessProbeRepository {
     return digest(value);
   }
 
-  private static VerificationReceipt podReceiptClosure(
-      ReadinessProbePlan plan,
-      ProbeEntry entry,
-      List<ExpectedPod> expectedPods,
-      List<PodReceipt> receipts) {
+  private static Map<String, PodReceipt> validatePodReceiptSet(
+      ProbeEntry entry, List<ExpectedPod> expectedPods, List<PodReceipt> receipts) {
     Map<String, ExpectedPod> expectedByUid = new LinkedHashMap<>();
     for (ExpectedPod expected : expectedPods) {
       if (expectedByUid.putIfAbsent(expected.target().podUid(), expected) != null) {
@@ -2086,14 +2164,23 @@ public class AccountJwtReadinessProbeRepository {
           || !receipt
               .receiverPeerSpkiSha256()
               .equals(expected.target().podLeafSpkiSha256().orElseThrow())
-          || !receipt.receiptSha256().equals(podReceiptDigest(receipt))) {
+          || !validPodReceiptDigest(receipt)) {
         throw new QuarantinedStateException(
             "Readiness Pod receipt does not match its exact target");
       }
     }
-    if (expectedByUid.size() != receiptsByUid.size()
-        || expectedByUid.isEmpty()
-        || expectedByUid.size() > MAX_POD_RECEIPTS_PER_OPERATION) {
+    return receiptsByUid;
+  }
+
+  private static VerificationReceipt podReceiptClosure(
+      ReadinessProbePlan plan,
+      ProbeEntry entry,
+      List<ExpectedPod> expectedPods,
+      List<PodReceipt> receipts) {
+    Map<String, PodReceipt> receiptsByUid = validatePodReceiptSet(entry, expectedPods, receipts);
+    if (expectedPods.size() != receiptsByUid.size()
+        || expectedPods.isEmpty()
+        || expectedPods.size() > MAX_POD_RECEIPTS_PER_OPERATION) {
       throw new QuarantinedStateException("Readiness Pod receipt closure is incomplete");
     }
     ProbeExpectation expectedOutcome = null;
@@ -3860,6 +3947,7 @@ public class AccountJwtReadinessProbeRepository {
     private final String inventoryEvidenceReference;
     private final String inventoryEvidenceDigest;
     private final List<VerifiedProbeEvidence> verifiedProbes;
+    private final boolean receiverAuthenticated;
     private final byte[] readinessEvidencePreimage;
     private final String readinessEvidenceDigest;
 
@@ -3868,7 +3956,8 @@ public class AccountJwtReadinessProbeRepository {
         GenerationResult generationResult,
         AccountJwtJwksPublicationRepository.PromotionPublicationEvidence publication,
         String inventoryEvidenceReference,
-        String inventoryEvidenceDigest) {
+        String inventoryEvidenceDigest,
+        boolean receiverAuthenticated) {
       this.plan = Objects.requireNonNull(plan);
       this.generationResult = Objects.requireNonNull(generationResult);
       this.publication = Objects.requireNonNull(publication);
@@ -3883,6 +3972,7 @@ public class AccountJwtReadinessProbeRepository {
       requireDigest(inventoryEvidenceDigest, "protected readiness inventory digest");
       this.inventoryEvidenceReference = inventoryEvidenceReference;
       this.inventoryEvidenceDigest = inventoryEvidenceDigest;
+      this.receiverAuthenticated = receiverAuthenticated;
       List<VerifiedProbeEvidence> verifiedProbes =
           plan.entries().stream().map(VerifiedProbeEvidence::from).toList();
       if (verifiedProbes.isEmpty()
@@ -3932,6 +4022,11 @@ public class AccountJwtReadinessProbeRepository {
 
     public String inventoryEvidenceDigest() {
       return inventoryEvidenceDigest;
+    }
+
+    /** Legacy frozen proof remains readable but never authorizes a promotion step. */
+    public boolean receiverAuthenticated() {
+      return receiverAuthenticated;
     }
 
     public List<VerifiedProbeEvidence> verifiedProbes() {

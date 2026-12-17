@@ -58,7 +58,7 @@ case "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" in
 esac
 
 initialize_run_owned_compose_proof "$@"
-install_run_owned_compose_proof_traps
+install_run_owned_compose_proof_traps stop_run_owned_mtls_compose_project
 
 bash "$ENSURE_ENV_SCRIPT"
 COMPOSE_SERVICES=()
@@ -107,7 +107,7 @@ if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then
 else
   echo "Fresh bootstrap proof: destroy this run-owned compose project's containers, networks, and named volumes, then rebuild and run held-admission edge checks plus the isolated backend LOGIN -> PLAY -> LOOK proof."
 fi
-echo "Destroyed named volumes: postgres-data, redis-coord-data, minio-data"
+echo "Reset removes all named volumes in the selected run-owned Compose configuration."
 if [[ -n "$FIREMUD_SMOKE_NO_CACHE_SERVICES" ]]; then
   echo "Forcing no-cache compose rebuild for: ${FIREMUD_SMOKE_NO_CACHE_SERVICES//,/ }"
 fi
@@ -122,7 +122,9 @@ FIREMUD_SMOKE_PROOF_CLAIMED=true
 export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
 bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
 ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" create-or-verify
+unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
 docker compose "${COMPOSE_FILES[@]}" down -v --remove-orphans
+discard_run_owned_receipt_after_fresh_reset
 bash "$BUILD_JARS_SCRIPT"
 if [[ "$FIREMUD_SMOKE_SERIAL_BUILD" == "1" ]]; then
   for service in "${COMPOSE_SERVICES[@]}"; do
@@ -152,7 +154,8 @@ if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then
   bash "$HEALTH_SCRIPT" "${COMPOSE_FILES[@]}"
   # Both transport legs are baseline-only; mutation parity requires independent
   # transport identities/state and is rejected by this wrapper above.
-  bash "$WS_SMOKE_SCRIPT"
+  FIREMUD_SMOKE_LOCK_FD="$FIREMUD_SMOKE_LOCK_FD" \
+    FIREMUD_SMOKE_LOCK_PROJECT_KEY="$FIREMUD_SMOKE_LOCK_PROJECT_KEY" bash "$WS_SMOKE_SCRIPT"
   bash "$TCP_SMOKE_SCRIPT"
 else
   echo "Smoke admission qualification: held (direct backend LOGIN -> PLAY -> LOOK plus Gateway/Telnet fail-closed proof)."

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Telnet -> Gateway -> Game Session smoke test: WORLDS + LOGIN + PLAY + LOOK over TCP Proxy.
+# Telnet -> Gateway -> Game Session smoke test over TCP Proxy and the authenticated Gateway listener.
+# The ordinary baseline requires successful WORLDS, LOGIN, PLAY and LOOK. Held admission
+# denial is qualified separately by the run-owned held-admission wrapper.
 set -euo pipefail
 
 FIREMUD_REPO_ROOT=${FIREMUD_REPO_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
@@ -27,6 +29,11 @@ SMOKE_STARTUP_EXPECT=${SMOKE_STARTUP_EXPECT:-"DISCONNECT startup_unavailable"}
 SMOKE_TIMEOUT_SECONDS=${SMOKE_TIMEOUT_SECONDS:-10}
 SMOKE_MUTATION_EXTENSION=${SMOKE_MUTATION_EXTENSION:-false}
 SMOKE_MUTATION_BOUNDARY=${SMOKE_MUTATION_BOUNDARY:-}
+if [[ ( "$SMOKE_MUTATION_EXTENSION" == true || "$SMOKE_MUTATION_EXTENSION" == 1 ) &&
+      "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true ]]; then
+  echo "Telnet mutation smoke is not supported with the canonical admission fixture." >&2
+  exit 1
+fi
 require_smoke_mutation_boundary
 if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   if [[ "$SMOKE_HOST" != "localhost" || "$TCP_PORT" != "2323" || "${TCP_PROXY_PORT:-2323}" != "2323" ]]; then
@@ -66,6 +73,7 @@ repo_root = Path(os.environ["FIREMUD_REPO_ROOT"])
 sys.path.insert(0, str(repo_root / "dev-tools" / "smoke"))
 
 from smoke_common import (
+    fixture_worlds_response_contains_selector,
     gameplay_item_container_equipment_steps,
     http_readiness_up,
     is_localhost_equivalent,
@@ -75,6 +83,7 @@ from smoke_common import (
     verify_smoke_account,
     wait_for_account_schema,
     wait_for_http_readiness,
+    worlds_response_contains_selector,
 )
 
 host = os.environ.get("SMOKE_TELNET_HOST", "localhost")
@@ -167,23 +176,33 @@ if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
         look_expect,
         world,
     )
+    discovery_selector = world
+    login_wait_seconds = 0
+    discovery_matcher = worlds_response_contains_selector
 else:
     steps = login_play_look_steps(
-        login_email,
-        password,
-        world,
-        worlds_expect,
-        login_expect,
-        play_expect,
-        look_expect,
+        login_email, password, world, worlds_expect, login_expect, play_expect, look_expect,
+    )
+    discovery_selector = world
+    # Authenticated LOGIN answers UNAVAILABLE until the Account JWT signer is promoted, which the
+    # pre-v1 stand-ins complete a few minutes after Account starts.
+    login_wait_seconds = int(os.environ.get("SMOKE_TELNET_LOGIN_WAIT_SECONDS", "480"))
+    discovery_matcher = (
+        fixture_worlds_response_contains_selector
+        if os.environ.get("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED") == "true"
+        else worlds_response_contains_selector
     )
 run_telnet_smoke_session(
     host,
     port,
     steps,
     timeout_seconds,
+    retry_window_seconds=login_wait_seconds,
+    retry_interval_seconds=15,
     tls_enabled=False,
-    discovery_selector=world,
+    discovery_selector=discovery_selector,
+    discovery_response_contains_selector=discovery_matcher,
+    retry_login_upstream_failure=login_wait_seconds > 0,
 )
 
 if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":

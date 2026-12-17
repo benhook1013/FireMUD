@@ -594,6 +594,7 @@ DEV_TOOLS_TEST_DISCOVERY_COMMAND = "python3 -m unittest discover -s dev-tools/te
 # Frozen full-run ownership: splitting lanes must neither lose nor repeat work.
 REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/cloc-report-contract.sh',
+    'bash ./dev-tools/tests/pre-v1-gate-waivers-contract.sh',
     'bash ./dev-tools/tests/ci-lightweight-scope-contract.sh',
     'bash ./dev-tools/tests/gradle-dependency-recovery-contract.sh',
     'bash ./dev-tools/tests/workflow-version-authority-contract.sh',
@@ -650,6 +651,7 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/ensure-local-compose-env-contract.sh',
     'bash ./dev-tools/tests/local-compose-mtls-contract.sh',
     'bash ./dev-tools/tests/dev-certs-retention-contract.sh',
+    'bash ./dev-tools/tests/compose-gateway-uri-san-positive.sh',
     'bash ./dev-tools/tests/smoke-image-env-contract.sh',
     'bash ./dev-tools/tests/minio-pr-smoke-bootstrap-contract.sh',
     'bash ./dev-tools/tests/architecture-doc-contracts.sh --defer-unit-tests',

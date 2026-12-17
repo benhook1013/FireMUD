@@ -90,6 +90,7 @@ _firemud_smoke_context() {
 }
 
 _firemud_smoke_prepare() {
+  local preparation_mode="${1:-create-or-verify}"
   _firemud_smoke_require_platform || return 1
   _firemud_smoke_context || return 1
   if [[ "${COMPOSE_PROJECT_NAME:-}" != "$FIREMUD_SMOKE_EXPECTED_PROJECT" ]]; then
@@ -117,6 +118,10 @@ _firemud_smoke_prepare() {
     return 1
   fi
   if [[ ! -d "$dir" ]]; then
+    if [[ "$preparation_mode" == reuse-only ]]; then
+      _firemud_smoke_fail "ownership directory is unavailable."
+      return 1
+    fi
     local previous_umask mkdir_status
     previous_umask="$(umask)"
     umask 077
@@ -663,10 +668,14 @@ PY
   export FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED
 }
 
-require_run_owned_compose_project() {
+_firemud_smoke_require_claim() {
   _firemud_smoke_prepare || return 1
   _firemud_smoke_lock || return 1
-  _firemud_smoke_verify_marker || return 1
+  _firemud_smoke_verify_marker
+}
+
+require_run_owned_compose_project() {
+  _firemud_smoke_require_claim || return 1
 
   local status=0
   _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
@@ -700,6 +709,7 @@ require_run_owned_compose_service() {
   local service="$1"
   local container_port="$2"
   local host_port="$3"
+  local host_address="${4:-}"
   local ids id service_id="" count=0 binding bindings
 
   require_run_owned_compose_project || return 1
@@ -729,8 +739,17 @@ require_run_owned_compose_service() {
     _firemud_smoke_fail "could not inspect published port for Compose service $service."
     return 1
   }
+  if [[ -n "$host_address" ]]; then
+    if [[ "$bindings" == "$host_address:$host_port" ]]; then
+      return 0
+    fi
+    _firemud_smoke_fail "Compose service $service must publish ${container_port}/tcp only on $host_address:$host_port."
+    return 1
+  fi
   while IFS= read -r binding; do
-    [[ "$binding" == *":$host_port" ]] && return 0
+    if [[ "$binding" == *":$host_port" ]]; then
+      return 0
+    fi
   done <<<"$bindings"
   _firemud_smoke_fail "Compose service $service does not publish ${container_port}/tcp on host port $host_port."
 }
@@ -797,7 +816,32 @@ release_run_owned_compose_project() {
   esac
 }
 
+_firemud_smoke_validate_down_arguments() {
+  local argument
+  for argument in "$@"; do
+    case "$argument" in
+      -p|-p?*|--project-name|--project-name=*)
+        _firemud_smoke_fail "Compose teardown uses only the authenticated project name."
+        return 1
+        ;;
+    esac
+  done
+}
+
+_firemud_smoke_down_owned_project() {
+  _firemud_smoke_validate_down_arguments "$@" || return 1
+  docker compose --project-name "$FIREMUD_SMOKE_EXPECTED_PROJECT" "$@" down -v --remove-orphans
+}
+
+# Only down parses these bind sources. Keep the authenticated claim guard.
+stop_run_owned_mtls_compose_project() {
+  FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT=/tmp/firemud-compose-grpc-mtls-config-only \
+  FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH=/tmp/firemud-compose-authored-world-source-config-only \
+    stop_run_owned_compose_project "$@"
+}
+
 stop_run_owned_compose_project() {
+  _firemud_smoke_validate_down_arguments "$@" || return 1
   _firemud_smoke_prepare || return 1
   _firemud_smoke_lock || return 1
   if ! _firemud_smoke_verify_marker; then
@@ -809,7 +853,7 @@ stop_run_owned_compose_project() {
   _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
   case "$status" in
     0)
-      docker compose "$@" down -v --remove-orphans || {
+      _firemud_smoke_down_owned_project "$@" || {
         _firemud_smoke_unlock
         return 1
       }
@@ -831,6 +875,56 @@ stop_run_owned_compose_project() {
     _firemud_smoke_unlock
     return 1
   fi
+}
+
+# Fresh bootstrap calls this after its existing Compose down -v and before any
+# new start. A retained host receipt is not evidence for newly seeded volumes.
+discard_run_owned_receipt_after_fresh_reset() {
+  _firemud_smoke_require_claim || return 1
+  _firemud_smoke_prepare_authored_world_source_receipt_directory reuse-only || return 1
+  local receipt="$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH/source-receipt.json"
+  if [[ -L "$receipt" || ( -e "$receipt" && ! -f "$receipt" ) ]]; then
+    _firemud_smoke_fail "expected a regular retained authored-world source receipt."
+    return 1
+  fi
+  [[ -e "$receipt" ]] || return 0
+
+  local status=0
+  _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
+  if ((status != 1)); then
+    _firemud_smoke_fail "could not prove the claimed project is empty after fresh reset."
+    return 1
+  fi
+  unlink -- "$receipt"
+}
+
+reset_run_owned_fixture_for_next_transport() {
+  if [[ "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" != true ]]; then
+    _firemud_smoke_fail "transport reset requires the verified initial-admission fixture."
+    return 1
+  fi
+  _firemud_smoke_require_claim || return 1
+  _firemud_smoke_validate_down_arguments "$@" || return 1
+  _firemud_smoke_prepare_authored_world_source_receipt_directory reuse-only || return 1
+  local receipt="$FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH/source-receipt.json"
+  if [[ -L "$receipt" || ! -f "$receipt" ]]; then
+    _firemud_smoke_fail "expected the first transport's regular authored-world source receipt."
+    return 1
+  fi
+
+  local status=0
+  _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
+  if ((status == 0)); then
+    _firemud_smoke_down_owned_project "$@" || return 1
+    _firemud_smoke_resource_status "$FIREMUD_SMOKE_EXPECTED_PROJECT" || status=$?
+  fi
+  if ((status != 1)); then
+    _firemud_smoke_fail "could not prove the claimed project is empty before the second transport."
+    return 1
+  fi
+  # Retain the claim, certificate authority and fixture capability. The newly seeded
+  # Game Design owner publishes a fresh receipt for this same isolated project.
+  unlink -- "$receipt"
 }
 
 # Proof wrappers share one local resource admission with nested jar builds.
@@ -860,7 +954,7 @@ initialize_run_owned_compose_proof() {
 }
 
 finish_run_owned_compose_proof() {
-  local proof_status="$1"
+  local proof_status="$1" stop_project="${2:-stop_run_owned_compose_project}"
   if [[ "${FIREMUD_SMOKE_PROOF_CLAIMED:-false}" != true ]]; then
     return "$proof_status"
   fi
@@ -868,7 +962,7 @@ finish_run_owned_compose_proof() {
     echo "Run-owned stack retained explicitly; caller owns authenticated teardown with the original capability." >&2
     return "$proof_status"
   fi
-  if ! stop_run_owned_compose_project "${COMPOSE_FILES[@]}"; then
+  if ! "$stop_project" "${COMPOSE_FILES[@]}"; then
     echo "Run-owned proof cleanup failed or remains unknown; ownership was not proven released." >&2
     ((proof_status != 0)) || proof_status=1
   fi
@@ -879,12 +973,15 @@ cleanup_run_owned_compose_proof() {
   local proof_status=$?
   trap - EXIT
   trap '' INT TERM HUP
-  finish_run_owned_compose_proof "$proof_status" || proof_status=$?
+  finish_run_owned_compose_proof "$proof_status" "$@" || proof_status=$?
   exit "$proof_status"
 }
 
 install_run_owned_compose_proof_traps() {
-  trap cleanup_run_owned_compose_proof EXIT
+  local cleanup_command
+  printf -v cleanup_command "cleanup_run_owned_compose_proof %q" "${1:-stop_run_owned_compose_project}"
+  # shellcheck disable=SC2064 # Capture the trusted cleanup function before it goes out of scope.
+  trap "$cleanup_command" EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'exit 129' HUP

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Context;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
@@ -10,7 +11,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -24,6 +27,8 @@ final class CanonicalGameplayControlledRegionTransferObservationFixture {
   private static final String KEY_ID = "controlled-region-transfer-attestor";
   private static final String BINDING = "controlled-region-transfer-attestor-binding";
   private static final JsonMapper JSON = JsonMapper.builder().build();
+  private static final Context.Key<ObservationAttempt> CURRENT_ATTEMPT =
+      Context.key("controlled-region-transfer-observation-attempt");
   private final KeyPair keys;
   private final Clock clock;
   private final Duration observationTtl;
@@ -56,6 +61,30 @@ final class CanonicalGameplayControlledRegionTransferObservationFixture {
 
   int observationCount() {
     return observationCount.get();
+  }
+
+  final class ObservationAttempt {
+    private final AtomicLong signedExpiresAt = new AtomicLong();
+
+    <T> T call(Callable<T> operation) throws Exception {
+      return Context.current().withValue(CURRENT_ATTEMPT, this).call(operation);
+    }
+
+    boolean signedWindowElapsed() {
+      long expiry = signedExpiresAt.get();
+      return expiry > 0 && clock.millis() >= expiry;
+    }
+
+    private void recordSignedExpiry(
+        CanonicalGameplayControlledRegionTransferObservationFixture attestor, long expiresAt) {
+      if (attestor == CanonicalGameplayControlledRegionTransferObservationFixture.this) {
+        signedExpiresAt.set(expiresAt);
+      }
+    }
+  }
+
+  ObservationAttempt newObservationAttempt() {
+    return new ObservationAttempt();
   }
 
   CanonicalGameplayProtectedIncarnationReceiver receiver(
@@ -171,8 +200,16 @@ final class CanonicalGameplayControlledRegionTransferObservationFixture {
       Signature signer = Signature.getInstance("SHA256withRSA");
       signer.initSign(keys.getPrivate());
       signer.update(canonical);
-      return new CanonicalGameplayProtectedIncarnationReceiver.SignedObservation(
-          KEY_ID, canonical, signer.sign());
+      var signed =
+          new CanonicalGameplayProtectedIncarnationReceiver.SignedObservation(
+              KEY_ID, canonical, signer.sign());
+      // The budget carries its caller context into the admitted resource thread. Capture
+      // the actual signed cutoff for this attempt, not an earlier invocation's window.
+      var attempt = CURRENT_ATTEMPT.get();
+      if (attempt != null) {
+        attempt.recordSignedExpiry(this, request.expiresAtEpochMillis());
+      }
+      return signed;
     } catch (java.security.GeneralSecurityException | java.io.IOException failure) {
       throw new IllegalStateException("Controlled transfer observation signing failed", failure);
     }

@@ -28,7 +28,19 @@ The explicitly approved nonproduction canonical-cutover scope has a [bounded Smo
 
 ### Pre-v1 gate waivers
 
-Nonproduction environments may set `FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED=true` ([`PreV1GateWaivers`](../../../services/common-platform-core/src/main/java/net/firedevops/firemud/common/prev1/PreV1GateWaivers.java)) to open gates whose production qualification is still owed. A service refuses to start with the switch on under the `prod` profile. Each waived gate is listed here with what it owes before v1, and with the switch off it keeps its fail-closed behaviour. [ADR 0185](../../architecture/decisions/adr-0185-no-data-carry-over-before-v1.md) covers data only and grants none of these waivers. No waiver grants gameplay admission or tenant entitlement: the Account runtime tenant entitlement read (`GetTenantEntitlementsForRuntime`) carries no PLAYER_ADMISSION evidence bundle and always returns `ENTITLEMENT_UNAVAILABLE`, so numeric WebSocket PLAY stays fail-closed until PLAY admits through the canonical chain.
+[ADR 0185](../../architecture/decisions/adr-0185-no-data-carry-over-before-v1.md) permits disposal of pre-v1 application data only. The rows below record implementation and qualification gaps in Compose smoke and previews, not waivers authorized by ADR 0185. The temporary `FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED` switch (`PreV1GateWaivers`) does not confer approval; any exception to security, readiness, or admission requirements needs its own explicit scope and approval. A service refuses to start with the switch on under the `prod` profile, and `dev-tools/tests/pre-v1-gate-waivers-contract.sh` fails if production charts, release tooling or prod profiles set it. Every row must be qualified and removed before v1.
+
+No waiver grants gameplay admission or tenant entitlement: the Account runtime tenant entitlement read carries no PLAYER_ADMISSION evidence and always returns ENTITLEMENT_UNAVAILABLE. Numeric WebSocket PLAY stays fail-closed until it uses canonical admission.
+
+| Current behavior or qualification gap | Owed before v1 |
+| --- | --- |
+| Gateway `gameplayRouteReadiness` remains unqualified and reports `OUT_OF_SERVICE` | Canonical Account connect-context production, shared replay fencing and dedicated Gateway signing keys; restore required positive runtime smoke when this qualification passes |
+| Script-seeded preview tenants lack an Account tenant source; the legacy runtime entitlement read returns `ENTITLEMENT_UNAVAILABLE` | Seeded tenants created through the real Game Design to Account tenant-creation flow, giving each an Account demo or paid source |
+| Game Session and Account LOGIN Coordination Redis accept plaintext `redis://` | TLS (`rediss://`) Coordination with peer verification |
+| Game Session initial LOGIN uses a process-local qualification lease | External Coordination qualification authority excluding reset, restore and promotion |
+| Compose Account JWT signer stand-ins remain isolated tooling fixtures; they do not qualify runtime smoke | Deployed materializer writing a real Secret, the real cluster API and RBAC for the `jwt-jwks` ConfigMap and validator inventory |
+| Account signer promotion rejects self-attested validator readiness; the old fixture driver is not scheduled | A Pod-bound readiness receiver client and orchestrator that verifies each validator Pod's acceptance |
+| The authenticated direct-text receiver handles `LOGIN`, `WORLDS`, `REALMS` and `JOIN`, but returns `ADMISSION_UNAVAILABLE` for `PLAY`. The existing direct LOGIN remains the baseline PLAY path; that is not proof of successful PLAY. | Deployed Account JWT signer materializer and public-JWKS API binding, protected Coordination Redis (TLS, ACL, AOF acknowledgement) and the external Coordination qualification authority, then PLAY moved onto the authenticated receiver |
 
 ### Direct-text scope and JOIN identifier cutover
 

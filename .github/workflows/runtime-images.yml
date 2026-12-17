@@ -1799,6 +1799,7 @@ jobs:
         continue-on-error: true
         if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         env:
+          # Keep the existing held edge and direct backend proof.
           FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held
           SMOKE_MINIO_SERVER_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.server_image_id }}
@@ -1942,11 +1943,16 @@ jobs:
             ${{ steps.minio-source.outputs.client_image_id }}
         run: |
           source ./dev-tools/smoke/run-owned-compose.sh
+
+          # Parse the claimed gRPC mTLS project without mounting bind sources.
+          export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-/tmp/firemud-compose-grpc-mtls-config-only}"
+          export FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH="${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-/tmp/firemud-compose-authored-world-source-config-only}"
           if ! stop_run_owned_compose_project \
             -f docker/docker-compose.yml \
             -f docker/docker-compose.override.yml \
             -f docker/docker-compose.smoke-images.override.yml \
-            -f docker/docker-compose.pr-local-minio.override.yml; then
+            -f docker/docker-compose.pr-local-minio.override.yml \
+            -f docker/docker-compose.grpc-mtls.override.yml; then
             echo "Unable to prove or release the smoke Compose project; refusing unowned teardown." >&2
             exit 1
           fi

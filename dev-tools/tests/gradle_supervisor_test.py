@@ -38,7 +38,14 @@ state_path = pathlib.Path(os.environ['MOCK_DOCKER_STATE'])
 all_state = json.loads(state_path.read_text())
 if arguments and arguments[0] == 'compose':
     project = os.environ['COMPOSE_PROJECT_NAME']
-    if 'down' in arguments: all_state.pop(project, None)
+    if 'down' in arguments:
+        if project == 'firemud-smoke-doc-chain':
+            assert arguments[1:3] == ['--project-name', project], arguments
+            assert arguments[-3:] == ['down', '-v', '--remove-orphans'], arguments
+            assert 'docker/docker-compose.grpc-mtls.override.yml' in arguments
+            assert 'docker/docker-compose.pre-v1-login.override.yml' not in arguments
+            assert os.environ['FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT'] == '/tmp/firemud-compose-grpc-mtls-config-only'
+        all_state.pop(project, None)
     elif 'up' in arguments or 'restart' in arguments: all_state[project] = ['running']
     else: raise SystemExit('unexpected mock Compose command')
     state_path.write_text(json.dumps(all_state))
@@ -546,9 +553,20 @@ set -e
         checkout = wrapper.parents[2]
         helper = checkout / "dev-tools/smoke/run-owned-compose.sh"
         helper.parent.mkdir()
-        shutil.copy(ROOT / "dev-tools/smoke/run-owned-compose.sh", helper)
+        # Keep the real ownership and teardown code; the fake Docker never
+        # launches a service or mounts the deliberately invalid signer input.
+        helper.write_text((ROOT / "dev-tools/smoke/run-owned-compose.sh").read_text())
+        signer_helper = "pre-v1-signer-fixtures.sh"
+        (helper.parent / signer_helper).write_text(
+            (ROOT / "dev-tools/smoke" / signer_helper).read_text()
+        )
         for name, claim in (("verify-fresh-bootstrap.sh", "claim_run_owned_compose_project"),
                             ("verify-restart-state.sh", "require_run_owned_compose_project")):
+            material = """
+cert_root="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
+mkdir -p -- "$cert_root.pre-v1-signer/keyrings/request-digest"
+printf 'not a valid keyring' > "$cert_root.pre-v1-signer/keyrings/request-digest/keyring"
+""" if name == "verify-fresh-bootstrap.sh" else ""
             (checkout / "dev-tools" / name).write_text(f"""#!/usr/bin/env bash
 set -euo pipefail
 ROOT_DIR='{checkout}'
@@ -557,6 +575,7 @@ initialize_run_owned_compose_proof "$@"
 COMPOSE_FILES=(-f docker/docker-compose.yml -f docker/docker-compose.override.yml -f docker/docker-compose.grpc-mtls.override.yml)
 install_run_owned_compose_proof_traps
 {claim}
+{material}
 FIREMUD_SMOKE_PROOF_CLAIMED=true
 docker compose "${{COMPOSE_FILES[@]}}" up -d
 set +e
@@ -577,7 +596,16 @@ set -e
                                              FIREMUD_SMOKE_OWNERSHIP_TOKEN="a" * 64,
                                              FIREMUD_SMOKE_TEST_MODE="1",
                                              FIREMUD_SMOKE_OWNERSHIP_DIR=str(self.root / "ownership"))
-        self.assertEqual(process.wait(timeout=5), 0, self.output(log))
+        # Give the two mock launches and verified teardown time on a shared
+        # runner. The test resource session keeps its 10s run and 2s cancel limits.
+        harness_timeout = 20
+        try:
+            status = process.wait(timeout=harness_timeout)
+        except subprocess.TimeoutExpired:
+            self.fail(
+                f"Documented resource session did not exit within {harness_timeout}s:\n{self.output(log)}"
+            )
+        self.assertEqual(status, 0, self.output(log))
         self.assertEqual(json.loads(self.docker_state.read_text()), {})
         self.assertFalse(list((self.root / "ownership").glob("*.marker")))
         admitted, _fixture, log = self.launch("after-documented-chain", FIXTURE_MODE="exit")

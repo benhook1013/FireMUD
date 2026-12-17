@@ -85,6 +85,12 @@ docker() {
       ;;
     compose\ *)
       shift
+      local explicit_project=false
+      if [[ "${1:-}" == --project-name ]]; then
+        [[ -n "${COMPOSE_PROJECT_NAME:-}" && "${2:-}" == "$COMPOSE_PROJECT_NAME" ]] || return 97
+        explicit_project=true
+        shift 2
+      fi
       local -a compose_options=()
       while [[ "${1:-}" == -f || "${1:-}" == --project-directory ]]; do
         [[ $# -ge 3 ]] || return 97
@@ -92,6 +98,23 @@ docker() {
         shift 2
       done
       local operation="${1:-}"
+      if [[ "$explicit_project" == true ]]; then
+        [[ "$operation" == down && $# -eq 3 && "$2" == -v && "$3" == --remove-orphans ]] || return 97
+      elif [[ "$operation" == -* ]]; then
+        return 97
+      fi
+      if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" && "${compose_options[0]:-}" == -f &&
+        "${SMOKE_MINIO_LOCAL_ONLY:-false}" != true ]]; then
+        # Tag-only smoke retains the original direct backend path over the mTLS profile.
+        local -a tag_files=() option
+        for option in "${compose_options[@]}"; do
+          [[ "$option" == -f ]] || tag_files+=("${option##*/}")
+        done
+        [[ ${#compose_options[@]} -eq 8 && "${tag_files[*]}" == "docker-compose.yml docker-compose.override.yml docker-compose.smoke-images.override.yml docker-compose.grpc-mtls.override.yml" ]] || {
+          printf '%q ' compose "${compose_options[@]}" "$@" >>"$TEST_OWNERSHIP_DIR/disallowed-compose-operations"
+          return 98
+        }
+      fi
       local protected_options_match=false
       if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
         local compose_root="$FIREMUD_SMOKE_SOURCE_ROOT/docker"
@@ -151,7 +174,13 @@ docker() {
             return 95
           fi
         elif [[ "$operation" == down ]]; then
-          if [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" ]]; then
+          if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" &&
+            ( "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" == /tmp/firemud-compose-grpc-mtls-config-only || "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" == /tmp/firemud-compose-authored-world-source-config-only ) ]]; then
+            # Tag-only automatic teardown renders with inert values after cleanup.
+            [[ "$explicit_project" == true &&
+              "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" == /tmp/firemud-compose-grpc-mtls-config-only &&
+              "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" == /tmp/firemud-compose-authored-world-source-config-only ]] || return 96
+          elif [[ -e "$TEST_OWNERSHIP_DIR/$GITHUB_RUN_ID.resources" ]]; then
             [[ -n "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" &&
               -n "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" &&
               "$(printf '%s\n' "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" \
@@ -257,6 +286,14 @@ python3() {
     && "${2:-}" == "-f" ]]; then
     printf 'MOCK_HELD_ADMISSION_PROBE\n'
     return "${SMOKE_TEST_HELD_ADMISSION_STATUS:-0}"
+  fi
+  if [[ "${SMOKE_TEST_DIAGNOSTICS_MODE:-}" == true \
+    && "${1:-}" == */pre-v1-signer-fixtures.py ]]; then
+    # The mock certificates cannot sign real pre-v1 signer leaves; only the identity is consumed.
+    mkdir -p "$2"
+    printf '%s\n' '{"expectedNamespaceUid":"mock-ns","expectedClusterIncarnationUid":"mock-cluster","configMapUid":"mock-cm"}' \
+      >"$2/identity.json"
+    return 0
   fi
   command python3 "$@"
 }

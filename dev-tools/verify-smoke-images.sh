@@ -141,6 +141,7 @@ cleanup() {
   local capture_failed=false
   local capture_file
   local service
+  local stop_project=stop_run_owned_compose_project
   trap - EXIT
   trap '' INT TERM HUP
   if [[ "$COMPOSE_START_ATTEMPTED" == true && -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
@@ -168,7 +169,10 @@ cleanup() {
       echo "Could not capture run-owned smoke service logs." >&2
     fi
   fi
-  finish_run_owned_compose_proof "$exit_status" || exit_status=$?
+  if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+    stop_project=stop_run_owned_mtls_compose_project
+  fi
+  finish_run_owned_compose_proof "$exit_status" "$stop_project" || exit_status=$?
   if [[ -n "$COMPOSE_CONFIG_FILE" ]] &&
     { [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]] ||
       [[ ! -e "${FIREMUD_SMOKE_MARKER_PATH:-}" && ! -L "${FIREMUD_SMOKE_MARKER_PATH:-}" ]]; }; then
@@ -276,9 +280,11 @@ compose_up_with_retry() {
     fi
     echo "docker compose up failed on attempt ${attempt}/${max_attempts}; retrying after ${SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS}s" >&2
     claim_run_owned_compose_project
-    if ! docker compose "${startup_files[@]}" down -v --remove-orphans &&
-      [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+    if ! docker compose "${startup_files[@]}" down -v --remove-orphans; then
       return 1
+    fi
+    if [[ -z "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
+      discard_run_owned_receipt_after_fresh_reset || return 1
     fi
     sleep "$SMOKE_COMPOSE_UP_RETRY_DELAY_SECONDS"
     attempt=$((attempt + 1))
@@ -325,6 +331,7 @@ FIREMUD_SMOKE_PROOF_CLAIMED=true
 export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
 bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
 ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" create-or-verify
+unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
 
 if [[ -n "${FIREMUD_SMOKE_RUNTIME_DIGESTS:-}" ]]; then
   if [[ "$SMOKE_MINIO_LOCAL_ONLY" == "true" || "${SMOKE_IMAGE_LOCAL_ONLY:-false}" == "true" ]]; then
@@ -379,7 +386,8 @@ if [[ "$FIREMUD_SMOKE_ADMISSION_QUALIFICATION" == "baseline" ]]; then
   bash "$HEALTH_CHECK_SCRIPT" "${COMPOSE_FILES[@]}"
   # Both transport legs are baseline-only; mutation parity requires independent
   # transport identities/state and is rejected by this wrapper above.
-  bash "$WS_SMOKE_SCRIPT"
+  FIREMUD_SMOKE_LOCK_FD="$FIREMUD_SMOKE_LOCK_FD" \
+    FIREMUD_SMOKE_LOCK_PROJECT_KEY="$FIREMUD_SMOKE_LOCK_PROJECT_KEY" bash "$WS_SMOKE_SCRIPT"
   bash "$TCP_SMOKE_SCRIPT"
 else
   run_held_admission_qualification "${COMPOSE_FILES[@]}"
