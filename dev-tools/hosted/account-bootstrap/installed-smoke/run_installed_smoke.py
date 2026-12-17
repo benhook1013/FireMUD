@@ -247,7 +247,8 @@ def prove_held_clients(scope, gateway, proxy, gs):
     # The authenticated route reports its canonical hold before the PLAY owner is enabled.
     plan = [
         ("WORLDS", ["OK WORLDS"], "WORLDS"),
-        ("LOGIN demo@example.com swordfish", ["OK LOGIN"], "LOGIN", 60),
+        # One LOGIN must finish its repeated protected owner readbacks on the hosted runner.
+        ("LOGIN demo@example.com swordfish", ["OK LOGIN"], "LOGIN", 100),
         (f"PLAY {selector}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"),
     ]
     rounds = []
@@ -274,6 +275,10 @@ def prove_held_clients(scope, gateway, proxy, gs):
         )
     if rounds[-1]["response"] != "ERROR ADMISSION_UNAVAILABLE Canonical gameplay admission unavailable":
         raise ValueError("Protected PLAY did not return its exact held admission refusal")
+    print(
+        "Installed held WebSocket proof: " + ", ".join(f"{entry['label']} {entry['latencyMs']}ms" for entry in rounds),
+        file=sys.stderr,
+    )
     write_json(
         scope.root / "held-player-smoke-receipt.json",
         {

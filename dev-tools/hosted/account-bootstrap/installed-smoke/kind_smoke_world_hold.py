@@ -540,10 +540,16 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             try:
                 return native_coordination()
             except (OSError, RuntimeError, ValueError) as failure:
-                print(f"Installed Coordination currentness refused: {type(failure).__name__}", file=sys.stderr, flush=True)
+                print(
+                    f"Installed Coordination currentness refused: {type(failure).__name__}", file=sys.stderr, flush=True
+                )
                 raise
             finally:
-                print(f"Installed Coordination readback took {time.monotonic() - started:.3f}s", file=sys.stderr, flush=True)
+                print(
+                    f"Installed Coordination readback took {time.monotonic() - started:.3f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         client_failure = None
 
@@ -556,6 +562,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 "fixture": scope["cluster"],
             }
             (root / "first-open-terminal-receipt.json").write_bytes(encoded(first_open))
+            print(f"Installed World first OPEN {terminal[2]}: {terminal[0]} ({terminal[1]})", file=sys.stderr)
             try:
                 if after_terminal is not None:
                     after_terminal(terminal)
