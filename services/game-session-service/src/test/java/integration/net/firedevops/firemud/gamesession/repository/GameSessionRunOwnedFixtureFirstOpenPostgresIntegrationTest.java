@@ -132,9 +132,17 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     var target =
         new CanonicalPlayerRouteReadService(NAMESPACE, f.catalogs, f.admissions, f.launches)
             .readCurrentTarget(open.tenantId());
-    var publisher = FixtureBindingOpenBoundaryProbe.preparePublisher(f.dsl, target);
     var waiter = new AtomicReference<CompletableFuture<String>>();
-    try (var executor = Executors.newSingleThreadExecutor()) {
+    try (var publisherConnection = f.dataSource.getConnection();
+        var executor = Executors.newSingleThreadExecutor()) {
+      // The dedicated session preserves the repository-owned transaction and scopes both bounds.
+      var publicationDsl = DSL.using(publisherConnection, SQLDialect.POSTGRES);
+      publicationDsl.execute("SET lock_timeout = '15s'");
+      publicationDsl.execute("SET statement_timeout = '20s'");
+      int publisherPid =
+          publicationDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      var publisher =
+          FixtureBindingOpenBoundaryProbe.preparePublisher(f.dsl, publicationDsl, target);
       f.transactions.executeWithoutResult(status -> {
         // Real exact OPEN replay holds the realm advisory lock while the publisher waits.
         assertThat(f.admissions.commitFixture(open.request(), open.worldProof())).isFalse();
@@ -147,10 +155,12 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
                 Boolean.TRUE.equals(
                     f.dsl
                         .fetchSingle(
-                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE "
-                                + "locktype = 'advisory' AND NOT granted "
-                                + "AND ? = ANY(pg_blocking_pids(pid)))",
-                            holderPid)
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = ? "
+                                + "AND locktype = 'advisory' AND NOT granted) "
+                                + "AND ? = ANY(pg_blocking_pids(?))",
+                            publisherPid,
+                            holderPid,
+                            publisherPid)
                         .get(0, Boolean.class)));
         assertThat(waiter.get().isDone()).isFalse();
       });

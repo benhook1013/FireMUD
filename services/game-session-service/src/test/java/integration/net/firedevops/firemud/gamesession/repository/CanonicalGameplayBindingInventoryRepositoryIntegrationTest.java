@@ -1265,7 +1265,8 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
   }
 
   static java.util.function.Supplier<CanonicalGameplayBindingTransitionSnapshot>
-      prepareExactFixtureBindingPublisher(DSLContext dsl, CanonicalPlayableTarget target) {
+      prepareExactFixtureBindingPublisher(
+          DSLContext dsl, DSLContext publicationDsl, CanonicalPlayableTarget target) {
     // Test-only bootstrap disposition and Account lease carrier, using the same inputs as
     // the ordinary repository fixture. The target and all database publication are real.
     seedSyntheticVerifiedLegacyDisposition(dsl);
@@ -1295,7 +1296,9 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
             generation,
             null,
             target);
-    return () -> repository.markProvisional(evidence, decision);
+    return () ->
+        new CanonicalGameplayBindingInventoryRepository(publicationDsl)
+            .markProvisional(evidence, decision);
   }
 
   private static AccountGameplayAdmissionLeaseEvidence leaseEvidence(

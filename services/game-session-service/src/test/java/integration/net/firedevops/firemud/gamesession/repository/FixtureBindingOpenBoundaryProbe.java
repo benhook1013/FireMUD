@@ -9,9 +9,14 @@ public final class FixtureBindingOpenBoundaryProbe {
 
   public static java.util.function.Supplier<String> preparePublisher(
       DSLContext dsl, CanonicalPlayableTarget expected) {
+    return preparePublisher(dsl, dsl, expected);
+  }
+
+  public static java.util.function.Supplier<String> preparePublisher(
+      DSLContext dsl, DSLContext publicationDsl, CanonicalPlayableTarget expected) {
     var publisher =
         CanonicalGameplayBindingInventoryRepositoryIntegrationTest
-            .prepareExactFixtureBindingPublisher(dsl, expected);
+            .prepareExactFixtureBindingPublisher(dsl, publicationDsl, expected);
     return () -> publisher.get().status().name();
   }
 
