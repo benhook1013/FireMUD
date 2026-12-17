@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -51,6 +52,7 @@ import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.service.SessionStateService;
 import net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
+import net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import org.junit.jupiter.api.BeforeEach;
@@ -1545,6 +1547,65 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void stopRetryDispatchesAnOrdinaryStopInterruptedBeforeWorldWasCalled() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    UUID requestId = UUID.randomUUID();
+    store.get(10L).setStopRequestId(requestId);
+
+    assertEquals("STOPPED", service.stopSession(10L).status());
+
+    verify(stateService).deleteState(1L, 10L);
+    verify(worldManagementClient)
+        .terminateWorldInstance(1L, 10L, 2L, "session-stop-" + requestId, "session stop requested");
+    assertNull(store.get(10L).getStopRequestId());
+    assertNull(store.get(10L).getStopExpectedActiveEpoch());
+  }
+
+  @Test
+  void stopRetryPreservesTheSameWorldRequestAfterDispatchBecameUncertain() {
+    persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
+    when(worldManagementClient.terminateWorldInstance(
+            eq(1L), eq(10L), eq(2L), anyString(), anyString()))
+        .thenThrow(new IllegalStateException("transport interrupted"))
+        .thenReturn(
+            TerminateWorldInstanceResponse.newBuilder()
+                .setWorldInstance(
+                    WorldInstanceLifecycleSnapshot.newBuilder()
+                        .setTenantId("1")
+                        .setGameInstanceId("10")
+                        .setLifecycleEpoch(3L)
+                        .setStatus(
+                            WorldInstanceLifecycleStatus
+                                .WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED))
+                .build());
+
+    assertThrows(IllegalStateException.class, () -> service.stopSession(10L));
+    UUID requestId = store.get(10L).getStopRequestId();
+    assertNotNull(requestId);
+    assertEquals(2L, store.get(10L).getStopExpectedActiveEpoch());
+
+    assertEquals("STOPPED", service.stopSession(10L).status());
+    verify(stateService).deleteState(1L, 10L);
+    verify(worldManagementClient, times(2))
+        .terminateWorldInstance(1L, 10L, 2L, "session-stop-" + requestId, "session stop requested");
+  }
+
+  @Test
+  void retainedPredecessorStoppingDoesNotCreateANewWorldRequest() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+
+    LifecycleOutcomeException pending =
+        assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+
+    assertEquals("WORLD_TERMINATION_IN_PROGRESS", pending.code());
+    assertEquals("STOPPING", store.get(10L).getStatus());
+    assertNull(store.get(10L).getStopRequestId());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
   void stopSessionFailsFastWhenStateDeleteFails() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
     doThrow(new IllegalStateException("redis down")).when(stateService).deleteState(1L, 10L);
@@ -2423,6 +2484,8 @@ class GameInstanceServiceImplTest {
         instance.getRunOwnedStartPublishedReleaseBundleRef());
     copy.setRunOwnedStartPreparingEpoch(instance.getRunOwnedStartPreparingEpoch());
     copy.setRunOwnedStartActiveEpoch(instance.getRunOwnedStartActiveEpoch());
+    copy.setStopRequestId(instance.getStopRequestId());
+    copy.setStopExpectedActiveEpoch(instance.getStopExpectedActiveEpoch());
     return copy;
   }
 

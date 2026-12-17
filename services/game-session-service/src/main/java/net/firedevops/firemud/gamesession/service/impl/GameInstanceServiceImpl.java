@@ -364,36 +364,57 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   @Override
   @Timed(value = "gamesession.stop")
   public GameInstanceDto stopSession(long sessionId) {
-    GameInstanceDto runningState = inTransaction(() -> stageStopSession(sessionId), "stage stop");
-    boolean worldTerminationRequested = false;
-    boolean worldTerminationCompleted = false;
+    StopAttempt attempt = inTransaction(() -> stageStopSession(sessionId), "stage stop");
+    boolean terminationCompleted = false;
+    boolean terminationMayBeInProgress = false;
     try {
-      sessionStateService.deleteState(runningState.tenantId(), runningState.id());
-      WorldInstanceLifecycleSnapshot lifecycle = readWorldInstanceLifecycle(runningState);
-      if (lifecycle.getStatus()
-          == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED) {
-        worldTerminationRequested = true;
-        worldTerminationCompleted = true;
-      } else if (lifecycle.getStatus()
-          == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATING) {
-        worldTerminationRequested = true;
-        throw new LifecycleOutcomeException(
-            "WORLD_TERMINATION_IN_PROGRESS", "session termination is already in progress");
-      } else {
-        requireLifecycleStatus(
-            lifecycle, WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE);
-        worldTerminationRequested = true;
-        terminateWorldInstance(
-            runningState,
-            lifecycle.getLifecycleEpoch(),
-            "session-stop-" + UUID.randomUUID(),
-            "session stop requested");
-        worldTerminationCompleted = true;
+      if (attempt.requestId() != null
+          && !inTransaction(() -> withdrawStopProjection(attempt), "withdraw stopping session")) {
+        return inTransaction(() -> finalizeStoppedSession(attempt), "finalize stop");
       }
-      return inTransaction(() -> finalizeStoppedSession(sessionId), "finalize stop");
-    } catch (RuntimeException ex) {
-      compensateStopFailure(runningState, worldTerminationRequested, worldTerminationCompleted);
-      throw ex;
+
+      WorldInstanceLifecycleSnapshot lifecycle = readWorldInstanceLifecycle(attempt.snapshot());
+      WorldInstanceLifecycleStatus status = lifecycle.getStatus();
+      if (status == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED) {
+        terminationCompleted = true;
+      } else {
+        boolean terminating =
+            status == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATING;
+        terminationMayBeInProgress = terminating;
+        if (attempt.requestId() == null || (terminating && attempt.dispatchEpoch() == null)) {
+          throw new LifecycleOutcomeException(
+              "WORLD_TERMINATION_IN_PROGRESS",
+              terminating
+                  ? "session termination is already in progress"
+                  : "session termination is not yet confirmed");
+        }
+
+        final Long epoch;
+        if (terminating) {
+          // World only resumes this exact already-dispatched request while TERMINATING.
+          epoch = attempt.dispatchEpoch();
+        } else {
+          requireLifecycleStatus(
+              lifecycle, WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE);
+          epoch =
+              inTransaction(
+                  () -> retainStopDispatch(attempt, lifecycle.getLifecycleEpoch()),
+                  "retain exact stop dispatch");
+        }
+        if (epoch != null) {
+          terminationMayBeInProgress = true;
+          terminateWorldInstance(
+              attempt.snapshot(),
+              epoch,
+              "session-stop-" + attempt.requestId(),
+              "session stop requested");
+        }
+        terminationCompleted = true;
+      }
+      return inTransaction(() -> finalizeStoppedSession(attempt), "finalize stop");
+    } catch (RuntimeException failure) {
+      compensateStopFailure(attempt, terminationMayBeInProgress, terminationCompleted);
+      throw failure;
     }
   }
 
@@ -471,23 +492,85 @@ public class GameInstanceServiceImpl implements GameInstanceService {
     repository.save(existingRunning);
   }
 
-  private GameInstanceDto stageStopSession(long sessionId) {
-    GameInstance instance =
+  private GameInstance lockSessionLifecycle(long sessionId) {
+    GameInstance observed =
         repository
             .findById(sessionId)
             .orElseThrow(() -> new IllegalArgumentException("Session not found"));
-    GameInstanceDto runningState = snapshot(instance);
-    instance.setStatus(STATUS_STOPPING);
-    repository.save(instance);
-    return runningState;
+    return repository
+        .findByTenantIdAndGameInstanceIdForUpdate(observed.getTenantId(), sessionId)
+        .orElseThrow(() -> new IllegalArgumentException("Session not found"));
   }
 
-  private GameInstanceDto finalizeStoppedSession(long sessionId) {
+  private StopAttempt stageStopSession(long sessionId) {
+    GameInstance instance = lockSessionLifecycle(sessionId);
+    GameInstanceDto previous = snapshot(instance);
+    if (STATUS_STOPPING.equals(previous.status())) {
+      // Rows staged before this flow, and replacement stops, can already have an unknown request.
+      return new StopAttempt(
+          previous, instance.getStopRequestId(), instance.getStopExpectedActiveEpoch(), false);
+    }
+    UUID requestId = UUID.randomUUID();
+    instance.setStatus(STATUS_STOPPING);
+    instance.setStopRequestId(requestId);
+    repository.save(instance);
+    return new StopAttempt(previous, requestId, null, true);
+  }
+
+  private GameInstance lockStopAttempt(StopAttempt attempt) {
+    GameInstanceDto snapshot = attempt.snapshot();
     GameInstance instance =
         repository
-            .findById(sessionId)
+            .findByTenantIdAndGameInstanceIdForUpdate(snapshot.tenantId(), snapshot.id())
             .orElseThrow(() -> new IllegalArgumentException("Session not found"));
+    if (!STATUS_STOPPED.equals(instance.getStatus())
+        && (!STATUS_STOPPING.equals(instance.getStatus())
+            || !Objects.equals(attempt.requestId(), instance.getStopRequestId()))) {
+      throw new LifecycleOutcomeException(
+          "SESSION_STOP_CHANGED", "session no longer has the retained stopping state");
+    }
+    return instance;
+  }
+
+  private boolean withdrawStopProjection(StopAttempt attempt) {
+    GameInstance instance = lockStopAttempt(attempt);
+    if (STATUS_STOPPED.equals(instance.getStatus())) {
+      return false;
+    }
+    // A committed dispatch epoch already proves this projection was withdrawn.
+    if (instance.getStopExpectedActiveEpoch() == null) {
+      sessionStateService.deleteState(instance.getTenantId(), instance.getId());
+    }
+    return true;
+  }
+
+  private Long retainStopDispatch(StopAttempt attempt, long worldEpoch) {
+    GameInstance instance = lockStopAttempt(attempt);
+    if (STATUS_STOPPED.equals(instance.getStatus())) {
+      return null;
+    }
+    Long retainedEpoch = instance.getStopExpectedActiveEpoch();
+    if (retainedEpoch == null) {
+      instance.setStopExpectedActiveEpoch(worldEpoch);
+      repository.save(instance);
+    } else if (retainedEpoch != worldEpoch) {
+      throw new LifecycleOutcomeException(
+          "WORLD_LIFECYCLE_EPOCH_MISMATCH", "current World epoch differs from the retained stop");
+    }
+    return worldEpoch;
+  }
+
+  private GameInstanceDto finalizeStoppedSession(StopAttempt attempt) {
+    GameInstance instance = lockStopAttempt(attempt);
+    if (STATUS_STOPPED.equals(instance.getStatus())) {
+      return mapper.toDto(instance);
+    }
+    if (attempt.requestId() == null) {
+      sessionStateService.deleteState(instance.getTenantId(), instance.getId());
+    }
     instance.setStatus(STATUS_STOPPED);
+    instance.setStopRequestId(null);
+    instance.setStopExpectedActiveEpoch(null);
     return mapper.toDto(repository.save(instance));
   }
 
@@ -626,40 +709,33 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   }
 
   private void compensateStopFailure(
-      GameInstanceDto runningState,
-      boolean worldTerminationRequested,
-      boolean worldTerminationCompleted) {
-    if (worldTerminationCompleted) {
+      StopAttempt attempt, boolean terminationMayBeInProgress, boolean terminationCompleted) {
+    if (terminationCompleted) {
       runRollbackSafely(
           "finalize terminated session row",
           () ->
               inTransaction(
-                  () -> {
-                    finalizeStoppedSession(runningState.id());
-                    return null;
-                  },
-                  "finalize terminated session row"));
-    } else if (!worldTerminationRequested) {
+                  () -> finalizeStoppedSession(attempt), "finalize terminated session row"));
+    } else if (attempt.newlyStaged() && !terminationMayBeInProgress) {
       runRollbackSafely(
-          "restore stopped session runtime state",
-          () -> sessionStateService.saveState(runningState));
-      runRollbackSafely(
-          "restore stopping session row",
+          "restore unissued stopping session",
           () ->
               inTransaction(
                   () -> {
-                    GameInstance instance =
-                        repository
-                            .findById(runningState.id())
-                            .orElseThrow(() -> new IllegalArgumentException("Session not found"));
-                    restoreSessionSnapshot(instance, runningState);
+                    GameInstance instance = lockStopAttempt(attempt);
+                    if (STATUS_STOPPING.equals(instance.getStatus())
+                        && instance.getStopExpectedActiveEpoch() == null) {
+                      sessionStateService.saveState(attempt.snapshot());
+                      instance.setStopRequestId(null);
+                      restoreSessionSnapshot(instance, attempt.snapshot());
+                    }
                     return null;
                   },
-                  "restore stopping session row"));
+                  "restore unissued stopping session"));
     } else {
       logger.warn(
-          "Leaving session {} STOPPING with runtime state absent after ambiguous World termination",
-          runningState.id());
+          "Leaving session {} STOPPING for World termination reconciliation",
+          attempt.snapshot().id());
     }
   }
 
@@ -1816,6 +1892,12 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   private interface TransactionSupplier<T> {
     T get();
   }
+
+  private record StopAttempt(
+      GameInstanceDto snapshot,
+      @Nullable UUID requestId,
+      @Nullable Long dispatchEpoch,
+      boolean newlyStaged) {}
 
   private record StartSessionStage(
       GameInstanceDto startingState, @Nullable GameInstanceDto existingRunningState) {}

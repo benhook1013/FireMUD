@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.entity;
 
 import java.time.Instant;
+import java.util.UUID;
 import lombok.Data;
 
 @Data
@@ -30,4 +31,6 @@ public class GameInstance {
   private String runOwnedStartPublishedReleaseBundleRef;
   private Long runOwnedStartPreparingEpoch;
   private Long runOwnedStartActiveEpoch;
+  private UUID stopRequestId;
+  private Long stopExpectedActiveEpoch;
 }
