@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 
+from kind_application_custody import FixtureInstallationCustody
+from kind_image_installation import KindImageNode, install_verified_oci_image
 from kind_local_oci_archive import _members, _OciTarInfo, _OpenedArchive, verify_local_oci_archive
 
 REFERENCE = "docker.io/library/firemud-world:built"
@@ -116,6 +118,34 @@ class LocalOciArchiveTest(unittest.TestCase):
         for name in ("firemud-world:built", "team/firemud-world:built"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "registry-qualified"):
                 verify_local_oci_archive(self.archive, name, digest(b"platform"))
+
+    def test_installer_refuses_normalized_repositories_before_native_dispatch(self):
+        references = ("docker.io/firemud-world:built", "index.docker.io/team/firemud-world:built")
+        for reference in references:
+            files, manifest, _, _ = self.fixture(annotation=reference)
+            self.write_archive(files)
+            with (
+                self.subTest(reference=reference),
+                patch("kind_image_installation._run") as run,
+                self.assertRaisesRegex(ValueError, "canonical source image repository"),
+            ):
+                install_verified_oci_image(
+                    FixtureInstallationCustody("owned-run"),
+                    KindImageNode("firemud-owned-run", "a" * 64, "sha256:" + "b" * 64),
+                    kind_binary=self.archive.parent / "kind",
+                    archive=self.archive,
+                    source_reference=reference,
+                    platform_manifest_digest=manifest["digest"],
+                )
+            run.assert_not_called()
+
+    def test_keeps_canonical_docker_hub_and_private_repository_pins(self):
+        for reference in (REFERENCE, "docker.io/team/world:built", "localhost:5000/world:built"):
+            with self.subTest(reference=reference):
+                files, manifest, _, _ = self.fixture(annotation=reference)
+                self.write_archive(files)
+                result = verify_local_oci_archive(self.archive, reference, manifest["digest"])
+                self.assertEqual(result.image_reference, f"{reference.rsplit(':', 1)[0]}@{manifest['digest']}")
 
     def test_exact_oci_pins(self):
         files, manifest, config, _ = self.fixture()
