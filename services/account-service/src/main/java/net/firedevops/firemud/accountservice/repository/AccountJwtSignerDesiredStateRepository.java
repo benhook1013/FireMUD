@@ -530,6 +530,11 @@ public class AccountJwtSignerDesiredStateRepository {
     if (promotion == null || !"PREPARED".equals(promotion.status())) {
       throw new QuarantinedStateException("Account PREPARED JWT signer operation is missing");
     }
+    if (!AccountJwtReadinessProbeRepository.hasAuthenticatedPodReceiptsForDispatch(
+        dsl, promotion.generationOperationId(), promotion.readinessPlanDigest())) {
+      throw new PromotionPrerequisitesIncompleteException(
+          "Every expected Pod requires authenticated receiver evidence for private dispatch");
+    }
     int expectedReadinessProbeCount = 0;
     if (!promotion.privatePromotionDispatched()) {
       expectedReadinessProbeCount =
@@ -1415,7 +1420,8 @@ public class AccountJwtSignerDesiredStateRepository {
       throw new IdempotencyConflictException(
           "Readiness recovery proof changed from the exact frozen PREPARED evidence");
     }
-    if (!plan.validatorInventoryComplete()
+    if (!proof.receiverAuthenticated()
+        || !plan.validatorInventoryComplete()
         || proof.inventoryEvidenceReference() == null
         || !proof.inventoryEvidenceReference().matches("[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}")
         || proof.inventoryEvidenceDigest() == null

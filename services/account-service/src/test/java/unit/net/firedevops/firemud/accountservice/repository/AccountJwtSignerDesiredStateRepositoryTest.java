@@ -1150,6 +1150,7 @@ class AccountJwtSignerDesiredStateRepositoryTest {
 
     private Conversation(long historicalGenerationHighWater) {
       this.historicalGenerationHighWater = historicalGenerationHighWater;
+      stubDispatchReceipts();
       when(dsl.execute(anyString(), any(Object[].class)))
           .thenAnswer(invocation -> {
             String sql = invocation.getArgument(0);
@@ -1237,6 +1238,101 @@ class AccountJwtSignerDesiredStateRepositoryTest {
             }
             return null;
           });
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stubDispatchReceipts() {
+      when(dsl.fetch(anyString(), any(Object[].class)))
+          .thenAnswer(invocation -> {
+            String sql = invocation.getArgument(0);
+            if (!sql.contains("account_jwt_readiness_validator_pods")
+                || !sql.contains("LEFT JOIN account_jwt_readiness_pod_receipts")) {
+              throw new AssertionError("Unexpected receipt query");
+            }
+            var rows = (org.jooq.Result<Record>) mock(org.jooq.Result.class);
+            UUID generationOperationId = invocation.getArgument(1);
+            String planDigest = invocation.getArgument(2);
+            assertThat(generationOperationId)
+                .isEqualTo(preparedPromotionValues.get("generation_operation_id"));
+            assertThat(planDigest).isEqualTo(preparedPromotionValues.get("readiness_plan_digest"));
+            Record receipt = authenticatedReceipt(generationOperationId, planDigest);
+            when(rows.isEmpty()).thenReturn(false);
+            when(rows.size()).thenReturn(1);
+            when(rows.stream()).thenAnswer(ignored -> java.util.stream.Stream.of(receipt));
+            return rows;
+          });
+    }
+
+    private Record authenticatedReceipt(UUID generationOperationId, String planDigest)
+        throws Exception {
+      UUID podUid = UUID.fromString("77777777-7777-4777-8777-777777777777");
+      UUID jti = UUID.fromString("88888888-8888-4888-8888-888888888888");
+      String targetKid = (String) preparedPromotionValues.get("target_kid");
+      long targetGeneration =
+          ((Number) preparedPromotionValues.get("target_generation")).longValue();
+      String tokenDigest = "1".repeat(64);
+      String image = "example.invalid/validator@sha256:" + "2".repeat(64);
+      String verifierDigest = "3".repeat(64);
+      String peerDigest = "4".repeat(64);
+      String endpoint = "https://validator.example.invalid/probe";
+      String identity = "spiffe://firemud/ns/firemud-prod/sa/account-service";
+      // Model the persisted receiver-authenticated row; no service call or real token.
+      Map<String, Object> preimage =
+          Map.ofEntries(
+              Map.entry(
+                  "domain", "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2"),
+              Map.entry("rotationOperationId", generationOperationId.toString()),
+              Map.entry("planDigest", planDigest),
+              Map.entry("validatorId", "account-service"),
+              Map.entry("tokenProfile", "account-session"),
+              Map.entry("audience", "firemud"),
+              Map.entry("probeKind", "CANARY"),
+              Map.entry("podUid", podUid.toString()),
+              Map.entry("jti", jti.toString()),
+              Map.entry("sourceEntryVersion", 1L),
+              Map.entry("compactTokenSha256", tokenDigest),
+              Map.entry("targetGeneration", Long.toString(targetGeneration)),
+              Map.entry("targetKid", targetKid),
+              Map.entry("expectedActive", Map.of("present", false)),
+              Map.entry("outcome", "ACCEPT"),
+              Map.entry("observedPodUid", podUid.toString()),
+              Map.entry("image", image),
+              Map.entry("verifierConfigSha256", verifierDigest),
+              Map.entry("verifiedKid", targetKid),
+              Map.entry("receiverEndpoint", endpoint),
+              Map.entry("receiverServiceUri", identity),
+              Map.entry("receiverPeerSpkiSha256", peerDigest),
+              Map.entry("observedAtEpochSecond", 140L));
+      String receiptDigest =
+          sha256(
+              new String(
+                  Rfc8785CanonicalJson.canonicalizeUtf8(
+                      JsonMapper.builder().build().writeValueAsString(preimage)),
+                  StandardCharsets.UTF_8));
+      return record(
+          Map.ofEntries(
+              Map.entry("rotation_operation_id", generationOperationId),
+              Map.entry("plan_digest", planDigest),
+              Map.entry("validator_id", "account-service"),
+              Map.entry("token_profile", "account-session"),
+              Map.entry("audience", "firemud"),
+              Map.entry("probe_kind", "CANARY"),
+              Map.entry("pod_uid", podUid),
+              Map.entry("jti", jti),
+              Map.entry("source_entry_version", 1L),
+              Map.entry("compact_token_sha256", tokenDigest),
+              Map.entry("target_generation", targetGeneration),
+              Map.entry("target_kid", targetKid),
+              Map.entry("outcome", "ACCEPT"),
+              Map.entry("observed_pod_uid", podUid),
+              Map.entry("observed_image", image),
+              Map.entry("observed_verifier_config_sha256", verifierDigest),
+              Map.entry("verified_kid", targetKid),
+              Map.entry("receiver_endpoint", endpoint),
+              Map.entry("receiver_service_uri", identity),
+              Map.entry("receiver_peer_spki_sha256", peerDigest),
+              Map.entry("observed_at_epoch_seconds", 140L),
+              Map.entry("receipt_sha256", receiptDigest)));
     }
 
     private GenerationRequest ensureRequest() {
@@ -1335,6 +1431,7 @@ class AccountJwtSignerDesiredStateRepositoryTest {
 
       var proof = mock(ReadinessPromotionProof.class);
       when(proof.plan()).thenReturn(plan);
+      when(proof.receiverAuthenticated()).thenReturn(true);
       when(proof.generationResult()).thenReturn(result);
       when(proof.publication()).thenReturn(publication);
       when(proof.inventoryEvidenceReference())

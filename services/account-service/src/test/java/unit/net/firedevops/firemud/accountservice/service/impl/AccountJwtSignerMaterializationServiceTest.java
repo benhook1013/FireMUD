@@ -355,12 +355,14 @@ class AccountJwtSignerMaterializationServiceTest {
         .thenReturn(prepared);
     when(fixture.inventorySource.observe(any(ObservationContext.class)))
         .thenReturn(mock(InventorySnapshot.class));
+    ReadinessPromotionProof genuineProof = mock(ReadinessPromotionProof.class);
+    when(genuineProof.receiverAuthenticated()).thenReturn(true);
     when(fixture.readinessRepository.readPromotionProof(
             eq(accountBinding(fixture.binding)),
             eq(trustFence(fixture.binding)),
             eq(OPERATION_ID),
             any(InventorySnapshot.class)))
-        .thenReturn(Optional.of(mock(ReadinessPromotionProof.class)));
+        .thenReturn(Optional.of(genuineProof));
     AtomicInteger committedTransactions = new AtomicInteger();
     doAnswer(
             invocation -> {
