@@ -25,10 +25,46 @@ from kind_account_api_projection import (
 
 
 class AccountProjectionTest(unittest.TestCase):
+    @staticmethod
+    def bearer_functions(entrypoint):
+        return "pending_retirement=" + entrypoint.split("pending_retirement=", 1)[1].split(
+            "# A kubelet generation", 1,
+        )[0]
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux shell")
+    def test_inert_pending_predecessor_is_retried_without_touching_current(self):
+        entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            script = """
+set -euo pipefail
+protected=$1
+projected=$1/projected
+""" + self.bearer_functions(entrypoint) + """
+mkdir "$protected/..current" "$protected/..previous" "$projected"
+touch "$protected/..current/token" "$protected/..previous/token" "$protected/..previous/extra"
+ln -s ..current/token "$protected/token"
+ln -s ..current "$projected/..data"
+pending_retirement=..previous
+if refresh_bearer; then exit 1; fi
+[[ "$pending_retirement" == ..previous && -f "$protected/..current/token" ]]
+rm -- "$protected/..previous/extra"
+refresh_bearer
+[[ ! -e "$protected/..previous" && -z "$pending_retirement" ]]
+pending_retirement=..current
+if refresh_bearer; then exit 1; fi
+[[ -f "$protected/..current/token" && "$(readlink "$protected/token")" == ..current/token ]]
+"""
+            result = subprocess.run(
+                ["bash", "-c", script, "retirement-fixture", directory],
+                check=False, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "")
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux shell and atomic symlink rename")
     def test_refresh_retries_failed_publish_without_reusing_staging(self):
         entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
-        refresh = entrypoint.split("refresh_bearer() {", 1)[1].split("\n}\n", 1)[0]
+        refresh = self.bearer_functions(entrypoint)
         for fail_stage, rotated in product(("mktemp", "ln", "mv"), (False, True)):
             with self.subTest(fail_stage=fail_stage, rotated=rotated), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -71,10 +107,9 @@ mv() {
   [[ "$fail_stage" != mv ]] || return 1
   command mv "$@"
 }
-refresh_bearer() {"""
+"""
                     + refresh
                     + """
-}
 if refresh_bearer; then
   exit 1
 fi

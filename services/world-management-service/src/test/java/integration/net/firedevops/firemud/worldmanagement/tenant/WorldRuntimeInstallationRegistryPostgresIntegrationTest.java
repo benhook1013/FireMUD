@@ -672,6 +672,22 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       for (String table :
           List.of(
               "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack")) {
+        String trigger =
+            table.endsWith("_snapshot")
+                ? "world_runtime_termination_snapshot_no_truncate"
+                : "world_runtime_termination_ack_no_truncate";
+        assertThat(
+                db.fetchSingle(
+                        """
+                        SELECT count(*) FROM pg_trigger
+                        WHERE tgrelid = to_regclass(?) AND tgname = ? AND NOT tgisinternal
+                          AND tgenabled IN ('O', 'A') AND tgtype = 34
+                        """,
+                        table,
+                        trigger)
+                    .get(0, Long.class))
+            .as("%s has its own enabled statement-level BEFORE TRUNCATE trigger", table)
+            .isEqualTo(1L);
         for (String statement :
             List.of(
                 "UPDATE " + table + " SET termination_request_id=" + "termination_request_id",
