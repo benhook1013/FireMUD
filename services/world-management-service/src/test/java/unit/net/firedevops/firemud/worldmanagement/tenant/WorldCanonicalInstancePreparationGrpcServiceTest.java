@@ -443,6 +443,37 @@ class WorldCanonicalInstancePreparationGrpcServiceTest {
   }
 
   @Test
+  void exactRetainedRunningRetryReturnsIndependentOwnerLifecycleReadback() {
+    Harness harness = new Harness("RUNNING");
+    when(harness.preparationRepository.readOwnerPreparation(harness.input))
+        .thenReturn(Optional.of(harness.prepared));
+    var responseLifecycleBytes =
+        "retained lifecycle bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    when(harness.lifecycle.canonicalBytes()).thenReturn(responseLifecycleBytes);
+    var originalRequest = request(harness.selector);
+
+    Collector result = call(harness.service, originalRequest, peer("game-session-service", NAMESPACE));
+
+    assertThat(result.error).isNull();
+    assertThat(result.completed).isTrue();
+    assertThat(result.value.getRequest()).isEqualTo(originalRequest);
+    assertThat(result.value.getLifecycle().getCanonicalResponseBytes().toByteArray())
+        .containsExactly(responseLifecycleBytes);
+    var ordered =
+        inOrder(harness.preparationRepository, harness.preparation, harness.lifecycleRepository);
+    ordered.verify(harness.preparationRepository).readOwnerPreparation(harness.input);
+    var operation =
+        org.mockito.ArgumentCaptor.forClass(
+            CanonicalWorldInstancePreparationGrpcCodec.OriginalOperationInput.class);
+    ordered.verify(harness.preparation).prepare(eq(harness.input), operation.capture());
+    assertThat(operation.getValue())
+        .usingRecursiveComparison()
+        .isEqualTo(
+            CanonicalWorldInstancePreparationGrpcCodec.fromOriginalOperationRequest(originalRequest));
+    ordered.verify(harness.lifecycleRepository).read(harness.lifecycleRequest);
+  }
+
+  @Test
   void bindsBeforeAssemblyThenRequiresExactMaterializationAndIndependentLifecycleReadback() {
     Harness harness = new Harness("STARTING");
     var responseLifecycleBytes =

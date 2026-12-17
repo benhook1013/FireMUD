@@ -164,6 +164,19 @@ class KindApplicationInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct backing"):
             self.resolve()
 
+    def test_projected_secret_is_canonicalized_for_api_readback(self):
+        secret = resource("Secret", "fixture-projected", immutable=True, stringData={"token": "inert"})
+        self.resources.append(secret)
+        self.bindings["run:initial-admission-capability.json"] = {"secret": {"secretName": "fixture-projected"}}
+        resolved = self.resolve()
+        installed = next(item for item in resolved["resources"] if item["metadata"]["name"] == "fixture-projected")
+        self.assertEqual(
+            installed,
+            resource("Secret", "fixture-projected", immutable=True, type="Opaque", data={"token": "aW5lcnQ="}),
+        )
+        self.assertEqual(secret["stringData"], {"token": "inert"})
+        self.assertNotIn("type", secret)
+
     def test_single_writer_empty_dir_and_verified_immutable_projection(self):
         self.bindings["volume:minio-data"] = {"emptyDir": {}}
         secret = resource("Secret", "fixture-projected", immutable=True, stringData={"token": "inert"})
