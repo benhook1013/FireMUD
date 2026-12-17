@@ -88,6 +88,39 @@ class KindApplicationInputsTest(unittest.TestCase):
         self.assertNotIn("binaryData", pinned)
         self.assertEqual(configmap["binaryData"], {})
 
+    def test_supplied_projected_payload_limit_counts_both_fields_in_raw_bytes(self):
+        half = 512 * 1024
+        text = "é" * (half // 2)
+        binary = b"x" * half
+        for kind, text_field, binary_field in (
+            ("ConfigMap", "data", "binaryData"),
+            ("Secret", "stringData", "data"),
+        ):
+            with self.subTest(kind=kind):
+                provided = resource(kind, "payload-limit", immutable=True)
+                provided[text_field] = {"text": text}
+                provided[binary_field] = {"bytes": base64.b64encode(binary).decode("ascii")}
+                self.resources.append(provided)
+                self.resolve()
+                provided[binary_field]["bytes"] = base64.b64encode(binary + b"!").decode("ascii")
+                with self.assertRaises(ValueError) as raised:
+                    self.resolve()
+                self.assertEqual(str(raised.exception), f"{kind} payload-limit payload exceeds 1 MiB")
+                self.resources.pop()
+
+    def test_generated_environment_payload_limit_counts_utf8_bytes(self):
+        values = self.rendered["services"]["account-service"]["environment"]
+        for key in values:
+            values[key] = ""
+        values["BYTE_BUDGET"] = "é" * (512 * 1024)
+        self.resolve()
+        values["OTHER_FIELD"] = "!"
+        with self.assertRaises(ValueError) as raised:
+            self.resolve()
+        self.assertEqual(
+            str(raised.exception), "Generated environment Secret for account-service payload exceeds 1 MiB"
+        )
+
     def test_cover_requires_both_exact_services_and_declared_environment(self):
         account = self.rendered["services"].pop("account-service")
         with self.assertRaisesRegex(ValueError, "identical keys"):

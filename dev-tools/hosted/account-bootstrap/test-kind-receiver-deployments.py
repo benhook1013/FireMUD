@@ -66,6 +66,7 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         original = deepcopy(self.pods)
         result = build_receiver_deployments("fixture", self.pods, self.inputs)
         self.assertEqual(self.pods, original)
+        self.assertEqual(result.keys(), {"account-service", "game-session-service"})
         for name, deployment in result.items():
             self.assertEqual(deployment["kind"], "Deployment")
             self.assertEqual(deployment["spec"]["replicas"], 1)
@@ -97,6 +98,32 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             self.assertEqual(volumes, original[name]["spec"]["volumes"])
             self.assertNotIn("envFrom", container)
             self.assertEqual(container["env"], before.get("env", []) + self.inputs[name].literal_env)
+
+    def test_accepts_the_kind_builder_digit_leading_namespace(self):
+        for pod in self.pods.values():
+            pod["metadata"]["namespace"] = "1-fixture"
+        result = build_receiver_deployments("1-fixture", self.pods, self.inputs)
+        self.assertEqual({value["metadata"]["namespace"] for value in result.values()}, {"1-fixture"})
+
+    def test_requires_the_complete_authored_staging_shape(self):
+        for missing in ("annotation", "entrypoint", "mount", "volume", "args"):
+            with self.subTest(missing=missing):
+                pods = deepcopy(self.pods)
+                pod = pods["game-session-service"]
+                spec = pod["spec"]
+                (container,) = spec["containers"]
+                if missing == "annotation":
+                    pod["metadata"].pop("annotations")
+                elif missing == "entrypoint":
+                    container.pop("command")
+                elif missing == "mount":
+                    container["volumeMounts"].pop()
+                elif missing == "volume":
+                    spec["volumes"].pop()
+                else:
+                    container["args"] = ["extra"]
+                with self.assertRaisesRegex(ValueError, "authored staged entrypoint"):
+                    build_receiver_deployments("fixture", pods, self.inputs)
 
     def test_refuses_unpinned_values_and_signing_material(self):
         name = "account-service"
