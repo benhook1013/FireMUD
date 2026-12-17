@@ -458,15 +458,14 @@ def _matches_mount_source(rendered, source):
 
 
 def _projected_file(name, reference, volume):
-    basename = PurePosixPath(reference.split(":", 1)[1]).name
     if "projected" in volume:
         projection = volume["projected"]
         sources = [next(iter(source.values())) for source in projection["sources"]]
     else:
         projection = volume.get("secret", volume.get("configMap", {}))
         sources = [projection]
-    entries = [item for source in sources for item in source.get("items", []) if item["key"] == basename]
-    if len(entries) != 1:
+    entries = [item for source in sources for item in source.get("items", [])]
+    if len(entries) != 1 or any(not source.get("items") for source in sources):
         raise ValueError(f"{name} requires one explicit projected file item for its file mount")
     entry = entries[0]
     if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not (
