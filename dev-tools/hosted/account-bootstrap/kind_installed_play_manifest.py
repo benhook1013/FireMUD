@@ -17,9 +17,14 @@ from kind_account_api_projection import (
     account_owned_stage_command,
     verify_account_api_projection_stage,
 )
-from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_MARKER, build_kind_manifest
+from kind_application_manifest import (
+    ANNOTATION_PREFIX,
+    RECEIVER_MARKER,
+    build_kind_manifest,
+    incompatible_fixture_spring_profile,
+)
 from kind_catalog_output_readback import CatalogOutputReadback, captured_catalog_bindings
-from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments, selects_production_profile
+from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
 from kind_serial_hold import serve_late_pinned_installation
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
@@ -219,8 +224,8 @@ def build_installed_play_manifest(
                 env = obj.get("stringData", {}) | {
                     key: b64decode(value, validate=True).decode("utf-8") for key, value in obj.get("data", {}).items()
                 }
-                if any(selects_production_profile(key, value) for key, value in env.items()):
-                    raise ValueError("Game Session catalog capture refuses the prod Spring profile")
+                if any(incompatible_fixture_spring_profile(key, value) for key, value in env.items()):
+                    raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
@@ -382,11 +387,17 @@ def _configure_world_late_pin(container, environment):
     ):
         raise ValueError("World late registration requires the explicitly enabled protected fixture")
     if any(
-        key in {"SPRING_APPLICATION_JSON", "SPRING_PROFILES_INCLUDE"}
-        or key.replace("_", "").startswith("FIREMUDWORLDKINDINSTALLATION")
+        key.replace("_", "").startswith("FIREMUDWORLDKINDINSTALLATION")
         for key in environment_keys
     ):
         raise ValueError("World late registration settings collide with an installation input")
+    if any(
+        incompatible_fixture_spring_profile(key, value)
+        for key, value in (text | {
+            key: b64decode(value, validate=True).decode("utf-8") for key, value in encoded.items()
+        }).items()
+    ):
+        raise ValueError("World late registration requires fixture-only Spring profiles")
     if container.get("env"):
         (authored,) = container["env"]
         configuration = json.loads(authored["value"])

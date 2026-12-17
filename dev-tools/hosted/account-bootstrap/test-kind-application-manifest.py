@@ -166,7 +166,7 @@ class KindApplicationManifestTest(unittest.TestCase):
         for before, after in zip(baseline, enabled, strict=True):
             if after["kind"] == "Pod" and after["metadata"]["name"] in readers:
                 environment = after["spec"]["containers"][0].pop("env")
-                self.assertEqual(environment[0]["name"], "SPRING_APPLICATION_JSON")
+                self.assertEqual([entry["name"] for entry in environment], ["SPRING_APPLICATION_JSON"])
                 self.assertEqual(
                     json.loads(environment[0]["value"]),
                     {
@@ -195,6 +195,8 @@ class KindApplicationManifestTest(unittest.TestCase):
         environment = self.rendered["services"]["world-management-service"]["environment"]
         for key, value in (
             ("SPRING_PROFILES_INCLUDE", "other"),
+            ("SPRING_PROFILES_ACTIVE_0", "prod"),
+            ("SPRING_PROFILES_DEFAULT_0", "prod"),
             ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false"),
             ("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "foreign"),
         ):

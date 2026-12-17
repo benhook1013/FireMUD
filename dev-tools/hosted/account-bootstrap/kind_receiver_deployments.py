@@ -15,6 +15,7 @@ from kind_application_manifest import (
     RECEIVER_MARKER,
     RECEIVER_MOUNT,
     RUNTIME_CATALOG_PROFILE,
+    incompatible_fixture_spring_profile,
 )
 from kind_application_prototype import valid_image_reference
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
@@ -235,13 +236,6 @@ def stage_protected_pod_uid(spec: dict) -> None:
     mounts.append({"name": volume_name, "mountPath": mount_path, "readOnly": True})
 
 
-def selects_production_profile(key, value):
-    return (
-        re.sub(r"[_.-]", "", key).upper() in {"SPRINGPROFILESACTIVE", "SPRINGPROFILESINCLUDE"}
-        and "prod" in {profile.strip() for profile in value.split(",")}
-    )
-
-
 def has_signer_reader_gid(env):
     """Use the launcher's exact numeric syntax; live backing still owns the GID."""
     return any(
@@ -286,8 +280,10 @@ def _verify_literal_environment(name, pin, capture=None):
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
     if name == "account-service" and not has_signer_reader_gid(env):
         raise ValueError("Account requires a pinned signer reader GID")
-    if capture is not None and any(selects_production_profile(entry["name"], entry["value"]) for entry in env):
-        raise ValueError("Game Session catalog capture refuses the prod Spring profile")
+    if capture is not None and any(
+        entry != capture and incompatible_fixture_spring_profile(entry["name"], entry["value"]) for entry in env
+    ):
+        raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
     encoded = json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
     if sha256(encoded).hexdigest() != pin.literal_env_sha256:
         raise ValueError(f"{name} literal environment differs from its independent pin")

@@ -278,14 +278,23 @@ def build_kind_manifest(
     return manifest + pods
 
 
+def incompatible_fixture_spring_profile(key: str, value: str) -> bool:
+    """Accept only the fixture's existing profile selectors, without rewriting them."""
+    normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+    if normalized == "SPRINGAPPLICATIONJSON" or normalized.startswith(
+        ("SPRINGPROFILESINCLUDE", "SPRINGPROFILESGROUP")
+    ):
+        return True
+    if re.fullmatch(r"SPRINGPROFILES(?:ACTIVE|DEFAULT)[0-9]*", normalized):
+        return any(profile.strip() not in {"local-fixture", "default"} for profile in value.split(","))
+    return False
+
+
 def _configure_runtime_catalog_reader(container, name, secret):
     projected = {} if secret is None else (
         {key: base64.b64decode(value, validate=True).decode("utf-8") for key, value in secret.get("data", {}).items()}
         | secret.get("stringData", {})
     )
-    reserved = {
-        "SPRINGAPPLICATIONJSON", "SPRINGPROFILESINCLUDE", "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED",
-    }
     fixed_inputs = {
         "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
         "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
@@ -293,7 +302,9 @@ def _configure_runtime_catalog_reader(container, name, secret):
     observed = set()
     for key, value in projected.items():
         normalized = re.sub(r"[_.-]", "", key).upper()
-        if normalized in reserved or (
+        if incompatible_fixture_spring_profile(key, value) or (
+            normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
+        ) or (
             normalized in fixed_inputs and (normalized in observed or value != fixed_inputs[normalized])
         ):
             raise ValueError(f"{name} runtime catalog settings collide with a declared input")

@@ -231,8 +231,8 @@ class InstalledPlayManifestTest(unittest.TestCase):
             obj["stringData"] for obj in self.arguments["inputs"]["resources"]
             if obj["kind"] == "Secret" and obj["metadata"]["name"] == previous.environment_source
         )
-        config["SPRING_PROFILES_ACTIVE"] = source["SPRING_PROFILES_ACTIVE"] = "prod"
-        with self.assertRaisesRegex(ValueError, "refuses the prod Spring profile"):
+        config["SPRING_PROFILES_ACTIVE_0"] = source["SPRING_PROFILES_ACTIVE_0"] = "prod"
+        with self.assertRaisesRegex(ValueError, "requires fixture-only Spring profiles"):
             build_installed_play_manifest(
                 **dict(self.arguments, retained_stages=retained, prebound_claims=claims, receiver_inputs=receivers),
                 catalog_capture_request_id=request, world_socket_owner_uid=10001,
@@ -272,8 +272,14 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "explicitly enabled"):
             build_installed_play_manifest(**self.arguments)
         self.set_world_input(flag, "true")
+        self.set_world_input("SPRING_PROFILES_ACTIVE_0", "local-fixture")
+        build_installed_play_manifest(**self.arguments)
+        self.set_world_input("SPRING_PROFILES_ACTIVE_0", "prod")
+        with self.assertRaisesRegex(ValueError, "World late registration requires fixture-only Spring profiles"):
+            build_installed_play_manifest(**self.arguments)
+        self.set_world_input("SPRING_PROFILES_ACTIVE_0", "local-fixture")
         self.set_world_input("SPRING_APPLICATION_JSON", "{}")
-        with self.assertRaisesRegex(ValueError, "settings collide"):
+        with self.assertRaisesRegex(ValueError, "World late registration requires fixture-only Spring profiles"):
             build_installed_play_manifest(**self.arguments)
 
 
