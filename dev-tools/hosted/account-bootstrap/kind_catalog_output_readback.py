@@ -93,7 +93,7 @@ def _unique_fields(pairs):
 
 
 def captured_catalog_bindings(captured):
-    """Project exact source epoch, digest and complete family IDs from the original owner frames."""
+    """Project exact epoch, digest and required family roster from the original owner frames."""
     return _validate(captured.exact_bytes, captured.request_id, include_bindings=True)
 
 
@@ -101,11 +101,21 @@ def _catalog_family_ids(owner, catalog):
     families = catalog.get("families")
     if families is None or not isinstance(families, list):
         raise ValueError(f"Missing runtime catalog family inventory for {owner}")
+    seen = set()
     identifiers = set()
     for family in families:
         identifier = family.get("familyId") if isinstance(family, dict) else None
-        if not isinstance(identifier, str) or not identifier or identifier in identifiers:
+        if not isinstance(identifier, str) or not identifier or identifier in seen:
             raise ValueError(f"Invalid or duplicate runtime catalog family ID for {owner}")
+        seen.add(identifier)
+        if owner == "world-management-service":
+            # The source digest still covers every record. Private FRESH only
+            # consumes the S3 payload roster from this authenticated catalog.
+            classification = family.get("stateClass")
+            if classification not in ("S3", "NOT_PAYLOAD"):
+                raise ValueError(f"Invalid runtime catalog family class for {owner}")
+            if classification == "NOT_PAYLOAD":
+                continue
         identifiers.add(identifier)
     return identifiers
 

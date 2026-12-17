@@ -105,7 +105,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             "prebound_claims": claims,
             "receiver_inputs": receivers,
             "account_stage": AccountApiProjectionStage(
-                namespace, "account-service", "fixture-account", "test-api", 600, "api-token", "api-trust", "api-trust"
+                namespace, "account-service", "account-service", "test-api", 600, "api-token", "api-trust", "api-trust"
             ),
         }
 
@@ -140,7 +140,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             {"socket": WORLD_SOCKET_PATH, "late-pin": True},
         )
         account = workloads["account-service"]["spec"]["template"]["spec"]
-        self.assertEqual(account["serviceAccountName"], "fixture-account")
+        self.assertEqual(account["serviceAccountName"], "account-service")
         trust = next(volume["configMap"] for volume in account["volumes"] if volume["name"] == "api-trust")
         self.assertIs(trust["optional"], True)
         receiver = workloads["game-session-service"]["spec"]["template"]["spec"]
@@ -267,16 +267,24 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             workload: ["first", "second"] if workload == "entity-management-service" else ["first"]
             for workload in tags
         }
+        world = "world-management-service"
+        family_ids[world] = ["region_instance", "zone_instance"]
 
         def field(value):
             return struct.pack(">I", len(value)) + value
 
         sources = {}
         for workload, tag in tags.items():
+            families = [{"familyId": identifier} for identifier in family_ids[workload]]
+            if workload == world:
+                families = [
+                    *[{**family, "stateClass": "S3"} for family in families],
+                    {"familyId": "termination_ledger", "stateClass": "NOT_PAYLOAD"},
+                ]
             catalog = json.dumps({
                 "owner": workload,
                 "catalogEpoch": "2",
-                "families": [{"familyId": identifier} for identifier in family_ids[workload]],
+                "families": families,
             }).encode()
             catalog_digest = "sha256:" + sha256(catalog).hexdigest()
             request_frame = tag + b"CR1" + request.bytes + field(b"dev")
@@ -312,7 +320,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                         else f"{workload}-catalog/v1",
                     }],
                     "families": [
-                        {"familyId": identifier, "catalogSourceId": "captured"} for identifier in family_ids[workload]
+                        {"familyId": identifier, "catalogSourceId": "captured", "replacementClass": "S3"}
+                        for identifier in family_ids[workload]
                     ],
                 } for workload in tags
             ],
@@ -331,6 +340,25 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         _verify_catalog_bindings(installation, request, capture)
         world_owner = installation["members"][-1]
         world_source = world_owner["catalogSources"][0]
+        world_families = world_owner["families"]
+        world_families.append({
+            "familyId": "termination_ledger", "catalogSourceId": "captured", "replacementClass": "S3",
+        })
+        with self.assertRaisesRegex(ValueError, "world-management-service.*exact captured family inventory"):
+            _verify_catalog_bindings(installation, request, capture)
+        world_families.pop()
+        world_owner["catalogSources"].append({**world_source, "sourceId": "other-exact-source"})
+        _verify_catalog_bindings(installation, request, capture)
+        world_families[1]["catalogSourceId"] = "other-exact-source"
+        with self.assertRaisesRegex(ValueError, "World S3 roster.*one exact"):
+            _verify_catalog_bindings(installation, request, capture)
+        world_families[1]["catalogSourceId"] = "captured"
+        world_owner["catalogSources"].pop()
+        world_families[1]["replacementClass"] = "S2"
+        with self.assertRaisesRegex(ValueError, "World S3 roster.*one exact"):
+            _verify_catalog_bindings(installation, request, capture)
+        world_families[1]["replacementClass"] = "S3"
+        _verify_catalog_bindings(installation, request, capture)
         for record, field, wrong_value, diagnostic in (
             (world_owner, "ownerId", "unrelated-owner", "canonical world-management-service owner"),
             (world_source, "contract", "unrelated-catalog/v1", "world-management-service catalog"),

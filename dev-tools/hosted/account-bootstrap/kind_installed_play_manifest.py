@@ -327,6 +327,14 @@ def _verify_catalog_bindings(installation, request_id, captured):
         declared_ids = [family["familyId"] for family in member["families"]]
         if len(declared_ids) != len(set(declared_ids)) or set(declared_ids) != captured_family_ids:
             raise ValueError(f"Installation {workload} families differ from the exact captured family inventory")
+        if workload == WORLD_NAME and not any(
+            {
+                family["familyId"] for family in member["families"]
+                if family["catalogSourceId"] == source_id and family.get("replacementClass") == "S3"
+            } == captured_family_ids
+            for source_id in captured_source_ids
+        ):
+            raise ValueError("Installation World S3 roster must be covered by one exact captured catalog source")
 
 
 def _configure_world_late_pin(container, environment):
