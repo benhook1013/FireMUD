@@ -450,13 +450,18 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(prepared.tenantId()).isEqualTo(gameSession.gameSessionTenantId());
     assertThat(prepared.gameInstanceId()).isEqualTo(gameSession.gameInstanceId());
     assertThat(prepared.versionId()).isEqualTo(evidence.launchDescriptor().versionId());
-    assertThat(prepared.tenantId()).isNotEqualTo(worldPrivateKeys.tenantId());
-    assertThat(prepared.gameInstanceId()).isNotEqualTo(worldPrivateKeys.gameInstanceId());
-    assertThat(prepared.versionId()).isNotEqualTo(worldPrivateKeys.versionId());
+    // The echoes and the storage keys come from independent owners. Their numeric values
+    // can coincide, so assert each projection against its own authority and bind the stored row
+    // to the exact canonical tenant and instance rather than relying on accidental inequality.
     var storedWorldKeys =
         dsl.fetchSingle(
-            "SELECT tenant_id, game_instance_id, version_id FROM world_instance WHERE id = ?",
+            "SELECT tenant_id, game_instance_id, version_id, canonical_tenant_id, "
+                + "canonical_game_instance_id FROM world_instance WHERE id = ?",
             association.worldInstanceId());
+    assertThat(storedWorldKeys.get("canonical_tenant_id", UUID.class))
+        .isEqualTo(association.identity().canonicalTenantId());
+    assertThat(storedWorldKeys.get("canonical_game_instance_id", UUID.class))
+        .isEqualTo(gameSession.gameInstanceUuid());
     assertThat(storedWorldKeys.get("tenant_id", Long.class)).isEqualTo(worldPrivateKeys.tenantId());
     assertThat(storedWorldKeys.get("game_instance_id", Long.class))
         .isEqualTo(worldPrivateKeys.gameInstanceId());
