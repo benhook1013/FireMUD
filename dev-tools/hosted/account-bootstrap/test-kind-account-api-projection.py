@@ -382,6 +382,11 @@ if (signer_groups "$1/slot"); then exit 1; fi
                 with self.assertRaisesRegex(ValueError, "unexpected API token projection"):
                     self.check([changed])
 
+    def test_account_requires_isolated_process_namespace(self):
+        self.pod["spec"]["shareProcessNamespace"] = True
+        with self.assertRaisesRegex(ValueError, "wrong or ambiguous Account"):
+            self.check()
+
     def test_additional_fixture_container_must_not_share_api_projection(self):
         self.pod["spec"]["initContainers"] = [
             {
@@ -389,7 +394,7 @@ if (signer_groups "$1/slot"); then exit 1; fi
                 "volumeMounts": [{"name": "api-token", "mountPath": "/tmp", "readOnly": True}],
             }
         ]
-        with self.assertRaisesRegex(ValueError, "not exclusive"):
+        with self.assertRaisesRegex(ValueError, "wrong or ambiguous Account"):
             self.check()
 
 
