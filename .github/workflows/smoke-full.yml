@@ -215,13 +215,6 @@ jobs:
           if [[ -n "$FIREMUD_SMOKE_RUNTIME_DIGESTS" ]]; then
             protected_config="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.compose.json"
             compose_files=(--project-directory "$PWD/docker" -f "$protected_config")
-          else
-            # Teardown parses the same pre-v1 overlay used by the tag-based smoke.
-            export FIREMUD_PRE_V1_SIGNER_FIXTURES="${FIREMUD_PRE_V1_SIGNER_FIXTURES:-/tmp/firemud-pre-v1-config-only}"
-            export FIREMUD_PRE_V1_NAMESPACE_UID="${FIREMUD_PRE_V1_NAMESPACE_UID:-config-only}"
-            export FIREMUD_PRE_V1_CLUSTER_UID="${FIREMUD_PRE_V1_CLUSTER_UID:-config-only}"
-            export FIREMUD_PRE_V1_CONFIG_MAP_UID="${FIREMUD_PRE_V1_CONFIG_MAP_UID:-config-only}"
-            compose_files+=(-f docker/docker-compose.pre-v1-login.override.yml)
           fi
           if ! stop_run_owned_compose_project "${compose_files[@]}"; then
             echo "Unable to prove or release the smoke Compose project; refusing unowned teardown." >&2
