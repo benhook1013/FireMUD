@@ -170,6 +170,11 @@ class FixtureReceiverTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify(lambda *_: True)
             marker["items"] = deepcopy(required_items)
+            marker["defaultMode"] = 0
+            with self.assertRaises(ValueError):
+                self.verify(lambda *_: True)
+            marker["defaultMode"] = 0o644
+            self.verify(lambda *_: True)
         lineage = self.verify(lambda *_: True)
         verified = lineage.staged_game_session["pod-2"]
         marker = receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=verified)
