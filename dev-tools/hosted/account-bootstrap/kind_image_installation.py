@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,7 +76,8 @@ def install_verified_oci_image(
         _require_node(docker, environment, node)
         images = (*docker, "exec", node.container_id, "ctr", "--namespace", "k8s.io", "images")
         rows = _run((*images, "list"), environment, 15)
-        if not _image_digest(rows, image.image_reference, platform_manifest_digest):
+        needs_alias = not _image_digest(rows, image.image_reference, platform_manifest_digest)
+        if needs_alias:
             # Kind's native OCI import may provide a digest alias for the outer
             # index only. Bind the missing platform alias to its verified tag.
             if not _image_digest(rows, source_reference, platform_manifest_digest):
@@ -89,11 +91,47 @@ def install_verified_oci_image(
         cri = (*docker, "exec", node.container_id, "crictl",
                "--image-endpoint", "unix:///run/containerd/containerd.sock",
                "inspecti", "--output", "json", image.image_reference)
-        _require_cri_image(_run(cri, environment, 15), image)
+        _read_cri_image(cri, docker, environment, node, image, recently_tagged=needs_alias)
         _require_node(docker, environment, node)
         return image
 
     return custody.mutate_installation(load_and_readback)
+
+
+def _read_cri_image(command, docker, environment, node, image, *, recently_tagged):
+    deadline = time.monotonic() + 15
+    for attempt in range(3):
+        try:
+            raw = _run(command, environment, _cri_time_left(deadline))
+        except subprocess.CalledProcessError as exc:
+            if not recently_tagged or attempt == 2 or not _cri_image_is_absent(exc, image.image_reference):
+                raise
+            # containerd updates its separate CRI index from image events.
+            # Only the native exact absence can warrant waiting for that index.
+            time.sleep(min(0.25 * (attempt + 1), _cri_time_left(deadline)))
+            _require_node(docker, environment, node, _cri_time_left(deadline))
+            continue
+        _cri_time_left(deadline)
+        _require_cri_image(raw, image)
+        return
+
+
+def _cri_time_left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("Fixture CRI image visibility deadline elapsed")
+    return remaining
+
+
+def _cri_image_is_absent(error, reference):
+    if error.returncode != 1 or error.stdout != "":
+        return False
+    # Pinned crictl 1.36.0 prints a single fatal log line for a nil image.
+    message = json.dumps(f"no such image {json.dumps(reference)} present")
+    return re.fullmatch(
+        r'time="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z" level=fatal msg='
+        + re.escape(message) + r"\n", error.stderr or "",
+    ) is not None
 
 
 def _require_cri_image(raw, image):
@@ -137,8 +175,8 @@ def _snapshot_archive(archive, snapshot):
             raise ValueError("OCI archive changed during snapshot")
 
 
-def _require_node(docker, environment, node):
-    raw = _run((*docker, "inspect", "--type", "container", node.container_id), environment, 15)
+def _require_node(docker, environment, node, timeout_seconds=15):
+    raw = _run((*docker, "inspect", "--type", "container", node.container_id), environment, timeout_seconds)
     observed = json.loads(raw)
     if not isinstance(observed, list) or len(observed) != 1 or not isinstance(observed[0], dict):
         raise ValueError("Fixture Kind node identity is unavailable")

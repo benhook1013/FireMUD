@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -115,6 +116,92 @@ class KindImageInstallationTest(unittest.TestCase):
         tag = run.call_args_list[4].args[0]
         self.assertEqual(tag[-4:], ("images", "tag", source, self.image.image_reference))
         self.assertEqual(run.call_args_list[6].args[0], run.call_args_list[3].args[0])
+
+    def cri_absent(self, *, reference=None, output="", suffix="\n"):
+        reference = reference or self.image.image_reference
+        message = fr'time="2026-12-17T21:18:36Z" level=fatal msg="no such image \"{reference}\" present"'
+        return subprocess.CalledProcessError(1, "inspecti", output=output, stderr=message + suffix)
+
+    def after_tag(self, *cri_results, needs_tag=True):
+        inspect = json.dumps([self.claim])
+        source = f"example.test/firemud/world:source image {self.digest}\n"
+        installed = f"{source}{self.image.image_reference} image {self.digest}\n"
+        if needs_tag:
+            return [inspect, "", inspect, source, "", inspect, installed, inspect, *cri_results]
+        return [inspect, "", inspect, installed, inspect, *cri_results]
+
+    def test_only_exact_native_absence_after_fallback_tag_retries_read_only(self):
+        inspect = json.dumps([self.claim])
+        with (
+            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+            patch("kind_image_installation._run", side_effect=self.after_tag(
+                self.cri_absent(), inspect, self.cri_status(), inspect,
+            )) as run,
+            patch("kind_image_installation.time.sleep") as pause,
+        ):
+            self.assertEqual(self.install(), self.image)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(sum("tag" in command for command in commands), 1)
+        self.assertEqual(sum("image-archive" in command for command in commands), 1)
+        self.assertEqual(commands[8], commands[10])
+        self.assertEqual(commands[7], commands[9])
+        self.assertEqual(commands[9], commands[11])
+        pause.assert_called_once_with(0.25)
+
+    def test_other_cri_failure_or_unexpected_absence_never_retries(self):
+        cases = (
+            (self.cri_absent(reference="other.test/world@" + self.digest), True),
+            (self.cri_absent(output="partial output"), True),
+            (self.cri_absent(suffix="\nwarning: unexpected output\n"), True),
+            (subprocess.CalledProcessError(1, "inspecti", output="", stderr="dial failure"), True),
+            (subprocess.TimeoutExpired("inspecti", 15), True),
+            (self.cri_absent(), False),
+        )
+        for error, needs_tag in cases:
+            with (
+                self.subTest(error=error, needs_tag=needs_tag),
+                patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                patch("kind_image_installation._run", side_effect=self.after_tag(error, needs_tag=needs_tag)) as run,
+                patch("kind_image_installation.time.sleep") as pause,
+                self.assertRaises(type(error)),
+            ):
+                self.install()
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(sum("inspecti" in command for command in commands), 1)
+            pause.assert_not_called()
+
+    def test_exact_absence_does_not_retry_forever_or_continue_on_replaced_node(self):
+        inspect = json.dumps([self.claim])
+        replaced = json.dumps([{**self.claim, "Id": "9" * 64}])
+        cases = (
+            ((self.cri_absent(), inspect, self.cri_absent(), inspect, self.cri_absent()), 3,
+             subprocess.CalledProcessError),
+            ((self.cri_absent(), replaced), 1, ValueError),
+            ((self.cri_absent(), inspect, '{"status": {"id": "wrong"}}'), 2, ValueError),
+        )
+        for responses, count, error in cases:
+            with (
+                self.subTest(count=count, error=error),
+                patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                patch("kind_image_installation._run", side_effect=self.after_tag(*responses)) as run,
+                patch("kind_image_installation.time.sleep"),
+                self.assertRaises(error),
+            ):
+                self.install()
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(sum("inspecti" in command for command in commands), count)
+
+    def test_cri_visibility_retries_share_the_original_timeout(self):
+        with (
+            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+            patch("kind_image_installation._run", side_effect=self.after_tag(self.cri_absent())) as run,
+            patch("kind_image_installation.time.monotonic", side_effect=[0, 0, 15]),
+            patch("kind_image_installation.time.sleep") as pause,
+            self.assertRaisesRegex(ValueError, "visibility deadline elapsed"),
+        ):
+            self.install()
+        self.assertEqual(run.call_args.args[2], 15)
+        pause.assert_not_called()
 
     def test_tag_alone_cannot_prove_digest_installation(self):
         inspect = json.dumps([self.claim])
