@@ -2,8 +2,8 @@
 """Offline shapes for all authored held-LOGIN workloads using inert inputs."""
 
 import json
-from copy import deepcopy
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
