@@ -466,7 +466,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           "INSERT INTO "
               + f.history
               + "(installed_rank,version,description,type,script,checksum,installed_by,execution_time,success)"
-              + " VALUES(10000,'1067','controlled later migration','SQL','V1067__probe.sql',1,current_user,0,true)");
+              + " VALUES(10000,'1099','controlled later migration','SQL','V1099__probe.sql',1,current_user,0,true)");
       assertThatThrownBy(() -> f.owner().readExact(original.request()))
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
     }
@@ -1275,6 +1275,52 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   && fact.identity().equals("catalog-installation:1066.1"));
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       migration(f.source, f.schema, f.history, "1066.1").validate();
+    }
+  }
+
+  @Test
+  void ordinaryStopUpgradeFrom1066Point1SealsAndPreservesPriorEvidence() {
+    try (Fixture f = fixture("1066.1")) {
+      f.populatePredecessor();
+      var original = f.owner().capture(request());
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
+      var before = f.rows(f.tables());
+      before.remove(f.history);
+      before.remove(EPOCHS);
+      before.remove("game_instances");
+      var history = f.historyRows(false);
+
+      migration(f.source, f.schema, f.history, "1067").migrate();
+
+      assertThat(f.rows(before.keySet())).isEqualTo(before);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 1);
+      assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
+      assertThat(f.evidence(original.request()))
+          .isEqualTo(GameSessionRuntimeFamilyCatalogCodec.evidenceBytes(original));
+      assertThatThrownBy(() -> f.owner().readExact(original.request()))
+          .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+      assertThat(f.count("game_instances")).isPositive();
+      assertThat(
+              f.dsl.fetchCount(
+                  org.jooq.impl.DSL.table("game_instances"),
+                  org.jooq.impl.DSL.condition(
+                      "stop_request_id IS NOT NULL OR stop_expected_active_epoch IS NOT NULL")))
+          .isZero();
+
+      var current = f.owner().capture(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(14);
+      assertThat(current.catalog().schemaFacts())
+          .anyMatch(fact ->
+              fact.kind() == FactKind.COLUMN
+                  && fact.identity().equals("game_instances.stop_request_id"))
+          .anyMatch(fact ->
+              fact.kind() == FactKind.COLUMN
+                  && fact.identity().equals("game_instances.stop_expected_active_epoch"))
+          .anyMatch(fact ->
+              fact.kind() == FactKind.MIGRATION
+                  && fact.identity().equals("catalog-installation:1067"));
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+      migration(f.source, f.schema, f.history, "1067").validate();
     }
   }
 
