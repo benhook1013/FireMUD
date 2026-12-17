@@ -389,7 +389,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       var retainedSnapshots = f.retainedRows("world_runtime_family_catalog_snapshot");
       var retainedHistory = f.retainedRows(HISTORY);
 
-      migration(f.source, f.schema, null).migrate();
+      migration(f.source, f.schema, "1070.1").migrate();
 
       var current = catalog.read(new Request(UUID.randomUUID(), NAMESPACE)).catalog();
       assertThat(current.catalogEpoch()).isEqualTo(historical.catalog().catalogEpoch() + 1);
