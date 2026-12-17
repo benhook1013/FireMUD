@@ -75,6 +75,11 @@ jobs:
           ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        # Historical exact checkouts may predate this action.
+        if: ${{ hashFiles('.github/actions/docker-hub-mirror/action.yml') != '' }}
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Set up canonical Python
         uses: ./.github/actions/setup-python
         with:

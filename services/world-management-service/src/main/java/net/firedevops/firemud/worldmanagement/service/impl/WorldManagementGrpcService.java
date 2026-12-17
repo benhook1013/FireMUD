@@ -67,7 +67,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.grpc.server.service.GrpcService;
-import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.databind.ObjectMapper;
 
@@ -203,7 +202,13 @@ public class WorldManagementGrpcService
               .withDescription("World fixture owner read temporarily unavailable")
               .asRuntimeException());
       return;
-    } catch (RegistryUnavailableException | CannotCreateTransactionException unavailable) {
+    } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
+      responseObserver.onError(
+          Status.UNAVAILABLE
+              .withDescription("World fixture storage temporarily unavailable")
+              .asRuntimeException());
+      return;
+    } catch (RegistryUnavailableException unavailable) {
       responseObserver.onError(
           Status.UNAVAILABLE
               .withDescription("World runtime installation registry unavailable")
@@ -241,7 +246,13 @@ public class WorldManagementGrpcService
               .withDescription("World fixture owner read temporarily unavailable")
               .asRuntimeException());
       return;
-    } catch (RegistryUnavailableException | CannotCreateTransactionException unavailable) {
+    } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
+      responseObserver.onError(
+          Status.UNAVAILABLE
+              .withDescription("World fixture storage temporarily unavailable")
+              .asRuntimeException());
+      return;
+    } catch (RegistryUnavailableException unavailable) {
       responseObserver.onError(
           Status.UNAVAILABLE
               .withDescription("World runtime installation registry unavailable")
