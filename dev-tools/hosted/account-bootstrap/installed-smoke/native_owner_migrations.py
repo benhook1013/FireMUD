@@ -1,0 +1,130 @@
+"""Run repository Flyway against the installed native Postgres owner databases."""
+
+import os
+import subprocess
+import tempfile
+import time
+
+from native_catalog_support import commands, postgres_pod, read_json, require, run, save_receipt
+
+
+def migrate_owners(repo, root, targets, receipt_name):
+    _, kube, _ = commands(root)
+    backing = read_json(root / "postgres-installation-receipt.json")
+    postgres_pod(kube, backing)
+    credentials = read_json(root / "database-credentials.json")["owners"]
+    tunnel_command = kube + ["port-forward", "--address", "127.0.0.1", "pod/postgres", ":5432"]
+    saga = repo / "services/common-saga/src/main/resources/db/migration/saga"
+    results = {}
+    with tempfile.TemporaryFile() as output, subprocess.Popen(tunnel_command, stdout=output, stderr=output) as tunnel:
+        try:
+            port = bound_port(tunnel, output.fileno())
+            for service, (schema, version) in targets.items():
+                postgres_pod(kube, backing)
+                locations = (repo / "services" / service / "src/main/resources/db/migration", saga)
+                env = dict(
+                    os.environ,
+                    FLYWAY_URL=f"jdbc:postgresql://127.0.0.1:{port}/{schema}",
+                    FLYWAY_USER=schema,
+                    FLYWAY_PASSWORD=credentials[schema],
+                    FIREMUD_LOCK_GRADLE_WAIT="1",
+                )
+                exercise = [
+                    "bash",
+                    "dev-tools/validation/run-locked-gradle.sh",
+                    "--no-configuration-cache",
+                    f"-Dflyway.schemas={schema}",
+                    f"-Dflyway.defaultSchema={schema}",
+                    f"-Dflyway.table=flyway_schema_history_{schema}",
+                    "-Dflyway.postgresql.transactional.lock=false",
+                    f"-Dflyway.placeholders.serviceSchema={schema}",
+                    "-Dflyway.locations=" + ",".join(f"filesystem:{path}" for path in locations),
+                    f":{service}:flywayMigrate",
+                ]
+                result = subprocess.run(
+                    exercise,
+                    cwd=repo,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=300,
+                    check=False,
+                )
+                require(result.returncode == 0, f"{service} owner migration failed ({result.returncode})")
+                query = (
+                    f"SELECT version FROM {schema}.flyway_schema_history_{schema} "
+                    "WHERE success ORDER BY installed_rank DESC LIMIT 1;"
+                )
+                live_version = run(
+                    kube
+                    + [
+                        "exec",
+                        "postgres",
+                        "--",
+                        "psql",
+                        "-XqAt",
+                        "-U",
+                        "postgres",
+                        "-d",
+                        schema,
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                        "-c",
+                        query,
+                    ]
+                ).strip()
+                require(live_version == version, f"{service} owner migration version differs: {live_version}")
+                postgres_pod(kube, backing)
+                results[service] = live_version
+        finally:
+            if tunnel.poll() is None:
+                tunnel.terminate()
+                try:
+                    tunnel.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    tunnel.kill()
+                    tunnel.wait()
+    return save_receipt(
+        root,
+        receipt_name,
+        {
+            "ownerMigrations": results,
+            "postgresPodUid": backing["podUid"],
+            "fresh": True,
+        },
+    )
+
+
+def bound_port(tunnel, output):
+    for _ in range(60):
+        for line in os.pread(output, 8192, 0).decode().splitlines():
+            if line.startswith("Forwarding from 127.0.0.1:"):
+                return int(line.split(":", 2)[-1].split()[0])
+        require(tunnel.poll() is None, "Fresh owner database TCP tunnel exited before binding")
+        time.sleep(0.1)
+    raise RuntimeError("Fresh owner database TCP tunnel did not bind")
+
+
+def migrate_first_open_owners(repo, root):
+    return migrate_owners(
+        repo,
+        root,
+        {
+            "game-session-service": ("game_session_service", "1071.3"),
+            "world-management-service": ("world_management_service", "1070.5"),
+        },
+        "fresh-owner-migration-receipt.json",
+    )
+
+
+def migrate_observer_owners(repo, root):
+    return migrate_owners(
+        repo,
+        root,
+        {
+            "automation-scripting-service": ("automation_scripting_service", "1007"),
+            "social-groups-service": ("social_groups_service", "1007"),
+            "entity-management-service": ("entity_management_service", "1026"),
+        },
+        "observer-migrations-receipt.json",
+    )

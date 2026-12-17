@@ -121,6 +121,7 @@ jobs:
               ".env.sample",
               "dev-tools/certs/ensure-dev-certs.sh",
               "dev-tools/smoke/",
+              "dev-tools/hosted/account-bootstrap/installed-smoke/",
               "dev-tools/minio/",
             ];
             const fullRelevantFiles = new Set([
@@ -532,6 +533,7 @@ jobs:
                     "docker/",
                     "dev-tools/minio/",
                     "dev-tools/smoke/",
+                    "dev-tools/hosted/account-bootstrap/installed-smoke/",
                     "gradle/",
                     "protos/",
                     ".github/actions/load-workflow-tool-versions/",
@@ -748,6 +750,7 @@ jobs:
               "docker/",
               "dev-tools/minio/",
               "dev-tools/smoke/",
+              "dev-tools/hosted/account-bootstrap/installed-smoke/",
               "gradle/",
               "protos/",
               ".github/actions/load-workflow-tool-versions/",
@@ -1753,6 +1756,26 @@ jobs:
           bash ./dev-tools/minio/build-and-smoke-images.sh \
             "$SMOKE_MINIO_SERVER_IMAGE" "$SMOKE_MINIO_CLIENT_IMAGE"
 
+      - name: Set up canonical kubectl for installed PR Smoke
+        if: ${{ github.event_name == 'pull_request' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        uses: ./.github/actions/setup-kubectl
+
+      - name: Install pinned Kind tooling for installed PR Smoke
+        if: ${{ github.event_name == 'pull_request' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        env:
+          KIND_VERSION: ${{ steps.workflow-tool-versions.outputs.kind-version }}
+          KIND_LINUX_AMD64_SHA256: ${{ steps.workflow-tool-versions.outputs.kind-linux-amd64-sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --require-hashes -r config/python/yaml-requirements.txt
+          mkdir -m 0700 -- "${RUNNER_TEMP:?}/firemud-installed-smoke-tools"
+          kind_binary="$RUNNER_TEMP/firemud-installed-smoke-tools/kind"
+          curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 30 \
+            --connect-timeout 10 --max-time 90 --max-filesize 134217728 \
+            "https://kind.sigs.k8s.io/dl/v${KIND_VERSION:?}/kind-linux-amd64" -o "$kind_binary"
+          printf '%s  %s\n' "${KIND_LINUX_AMD64_SHA256:?}" "$kind_binary" | sha256sum --check --status
+          chmod 0755 "$kind_binary"
+
       - name: Run credential-free full-stack smoke
         id: runtime-smoke
         # The terminal guard admits only the classified, labeled transition failure.
@@ -1766,7 +1789,17 @@ jobs:
             ${{ steps.minio-source.outputs.server_image_id }}
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.client_image_id }}
-        run: bash ./dev-tools/verify-smoke-images.sh --keep-running
+          KIND_NODE_IMAGE: ${{ steps.workflow-tool-versions.outputs.kind-node-image }}
+          MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
+        run: |
+          if [[ "$FIREMUD_SMOKE_HELD_PLAY_PHASE" == login ]]; then
+            python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+              --repo "$GITHUB_WORKSPACE" --run-directory "$RUNNER_TEMP/firemud-installed-smoke" \
+              --kind-binary "$RUNNER_TEMP/firemud-installed-smoke-tools/kind" \
+              --node-image "$KIND_NODE_IMAGE" --image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$MERGE_SHA"
+          else
+            bash ./dev-tools/verify-smoke-images.sh --keep-running
+          fi
 
       # A recomputed retarget merge differs from the run title's merge, so the
       # publisher could never select its archive; the typed refresh publishes it.
@@ -1874,6 +1907,7 @@ jobs:
       - name: Dump Docker Compose logs on failure
         if: >-
           ${{ always() && steps.runtime-smoke.outcome == 'failure' &&
+          github.event_name != 'pull_request' &&
           needs.image-meta.outputs.runtime_smoke_required == 'true' &&
           steps.minio-source.outputs.server_image_id != '' &&
           steps.minio-source.outputs.client_image_id != '' }}
@@ -1903,6 +1937,11 @@ jobs:
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.client_image_id }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+              --verify-cleanup "$RUNNER_TEMP/firemud-installed-smoke"
+            exit
+          fi
           source ./dev-tools/smoke/run-owned-compose.sh
           # Teardown names every file the smoke started with, so the pre-v1 signer and gRPC mTLS
           # services are removed too; bind sources do not matter for `down`.
@@ -1922,6 +1961,21 @@ jobs:
             echo "Unable to prove or release the smoke Compose project; refusing unowned teardown." >&2
             exit 1
           fi
+
+      - name: Retain installed PR Smoke receipts
+        if: >-
+          ${{ always() && github.event_name == 'pull_request' &&
+          needs.image-meta.outputs.runtime_smoke_required == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installed-pr-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/firemud-installed-smoke/first-open-terminal-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/held-player-smoke-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/first-open-termination-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/smoke-cleanup-receipt.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       # Canonical-transition diagnostic evidence, not runtime qualification. The
       # native smoke outcome remains failed; only the terminal guard, after a live

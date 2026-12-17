@@ -1,0 +1,608 @@
+"""Serve the real installation held by the fresh isolated Kind run owner."""
+
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import re
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from copy import deepcopy
+from functools import lru_cache
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import yaml
+from kind_application_custody import FixtureInstallationCustody
+from kind_catalog_output_readback import CatalogOutputReadback, _validate
+from kind_first_open_lifecycle import first_open_owner_families
+from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
+from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
+from kind_receiver_lineage import VerifiedGameSessionPod
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_world_socket_backing import (
+    NODE_SOCKET_DIR,
+    SOCKET_NAME,
+    WORLD_SOCKET_DIR,
+    OwnerSocketWitness,
+    verify_world_socket_backing,
+)
+
+
+def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None):
+    """Use actual installed owner evidence from this fresh run through first OPEN."""
+    scope = json.loads((root / "scope.json").read_bytes())
+    world_socket = json.loads((root / "world-backing-receipt.json").read_bytes())
+    owner_input = json.loads((root / "owner-inputs-receipt.json").read_bytes())
+    saved_lineages = json.loads((root / "lineages.json").read_bytes())
+    node = scope["node"]
+    home = Path(scope["directory"]) / "world-hold"
+    owner_lock = (root / "native-first-open-owner.lock").open("a")
+    fcntl.flock(owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if (home / "expected-digest").exists():
+        raise RuntimeError("This run already issued an immutable World installation hold")
+    kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", "dev", "--request-timeout=8s"]
+    node_exec = ["docker", "exec", node]
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    assert re.fullmatch(r"[0-9a-f]{40}", head)
+    cast = {
+        "game-session-service": "game-session-runtime-family-catalog/v1",
+        "world-management-service": "world-runtime-family-catalog/v1",
+    }
+    observers = {"automation-scripting-service", "social-groups-service", "entity-management-service"}
+    nonowners = observers | {
+        "account-service",
+        "game-design-service",
+        "account-jwt-materializer",
+        "postgres",
+        "redis-cache",
+        "redis-coord",
+        "redis-coord-replica",
+        "spring-cloud-gateway",
+        "tcp-proxy-service",
+    }
+    stage_paths = sorted(
+        (*root.glob("authored-*.yaml"), *((root / "coordination").glob("authored-stage-*.yaml"))),
+        key=lambda p: (p.stat().st_mtime_ns, str(p)),
+    )
+
+    def digest(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    def run(command, payload=None):
+        return subprocess.check_output(command, input=payload, timeout=15)
+
+    def read(*resources):
+        return json.loads(run(kube + ["get", *resources, "-o", "json"]))
+
+    def oid(obj):
+        return obj["kind"], obj["metadata"].get("namespace"), obj["metadata"]["name"]
+
+    def encoded(data):
+        return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+
+    def docs(path):
+        raw = path.read_bytes()
+        assert raw.startswith(b"---\n") and raw.endswith(b"\n")
+        return [(oid(yaml.safe_load(b"---\n" + part)), b"---\n" + part) for part in raw.split(b"---\n")[1:]]
+
+    authored = {}
+    for path in stage_paths:
+        for key, document in docs(path):
+            # Earlier incarnations are evidence of a failed diagnostic, not members of this installation.
+            authored.pop(key, None)
+            if key not in {
+                ("ConfigMap", "dev", "installed-account-api-trust-v3"),
+                ("ConfigMap", "dev", "installed-account-api-trust-fresh-receivers"),
+                ("ConfigMap", "dev", "installed-account-api-trust-world-first-open"),
+                ("ConfigMap", "dev", "installed-account-api-trust-current-world-owner"),
+                ("ConfigMap", "dev", "installed-account-api-trust-sealed-catalog"),
+                ("ConfigMap", "dev", "installed-account-api-trust-current-catalog"),
+                ("ConfigMap", "dev", "installed-account-api-trust-first-open-only"),
+                ("ConfigMap", "dev", "installed-account-api-trust-current-world-owner"),
+            }:
+                authored[key] = document
+    expected = {key: yaml.safe_load(document) for key, document in authored.items()}
+    workloads = {key[2]: obj for key, obj in expected.items() if key[0] in {"Pod", "Deployment"}}
+    assert set(workloads) == set(cast) | nonowners, sorted(workloads)
+
+    def subset(expected, live):
+        if type(expected) is dict:
+            return isinstance(live, dict) and all(
+                (key == "readOnly" and val is False and key not in live) or (key in live and subset(val, live[key]))
+                for key, val in expected.items()
+            )
+        if type(expected) is list:
+            return (
+                isinstance(live, list)
+                and len(expected) == len(live)
+                and all(subset(a, b) for a, b in zip(expected, live))
+            )
+        return expected == live
+
+    def actual_objects():
+        # The fixture administrator owns this one cluster. No returned payload is printed.
+        items = {}
+        for resources in (
+            (
+                "pods,deployments,replicasets,services,configmaps,secrets,persistentvolumeclaims,serviceaccounts,roles,rolebindings",
+            ),
+            ("nodes,persistentvolumes,namespaces,clusterroles,clusterrolebindings",),
+        ):
+            items.update({oid(x): x for x in read(*resources)["items"]})
+        return items
+
+    @lru_cache(maxsize=32)
+    def image_chain(root_digest):
+        command = node_exec + ["ctr", "-n", "k8s.io", "content", "get"]
+        seen = set()
+        current = root_digest
+        for _ in range(5):
+            assert re.fullmatch(r"sha256:[0-9a-f]{64}", current) and current not in seen
+            data = run(command + [current])
+            assert digest(data) == current
+            seen.add(current)
+            document = json.loads(data)
+            if "config" in document:
+                config = document["config"]["digest"]
+                raw_config = run(command + [config])
+                assert digest(raw_config) == config
+                config_document = json.loads(raw_config)
+                assert (config_document["os"], config_document["architecture"]) == ("linux", "amd64")
+                return frozenset(seen | {config}), current, config
+            descriptors = document["manifests"]
+            if len(descriptors) != 1:
+                descriptors = [
+                    row
+                    for row in descriptors
+                    if row.get("platform", {}).get("os") == "linux"
+                    and row.get("platform", {}).get("architecture") == "amd64"
+                ]
+            [descriptor] = descriptors
+            platform = descriptor.get("platform")
+            if platform:
+                assert (platform["os"], platform["architecture"]) == ("linux", "amd64")
+            current = descriptor["digest"]
+        raise ValueError("Image platform manifest exceeds the permitted index depth")
+
+    def installed_identity(items, *, require_published_signer=True):
+        roster = {}
+        for key, declared in expected.items():
+            actual = items[key]
+            assert not actual["metadata"].get("deletionTimestamp"), key
+            wanted = {field: value for field, value in declared.items() if field not in ("metadata", "stringData")}
+            if declared["kind"] == "Pod" and "serviceAccount" in wanted["spec"]:
+                # Kubernetes normalizes the deprecated alias to the authoritative field.
+                wanted = deepcopy(wanted)
+                assert "serviceAccountName" in wanted["spec"]
+                assert actual["spec"]["serviceAccount"] == actual["spec"]["serviceAccountName"]
+                wanted["spec"].pop("serviceAccount")
+            if declared["kind"] == "Secret":
+                wanted["data"] = {
+                    **wanted.get("data", {}),
+                    **{n: base64.b64encode(v.encode()).decode() for n, v in declared.get("stringData", {}).items()},
+                }
+            if key == ("ConfigMap", "dev", "jwt-jwks"):
+                # Account owns the sole runtime publication. Pin its genuine post-promotion contents.
+                if require_published_signer:
+                    assert json.loads(actual["data"]["jwks.json"])["keys"], "Account has not published a signer"
+                wanted["data"] = actual["data"]
+            assert subset(wanted, actual), f"Applied object differs from authored scope: {key}"
+            roster[key] = (actual["metadata"]["uid"], digest(encoded(wanted)))
+        active = {
+            x["metadata"]["name"]: x
+            for key, x in items.items()
+            if key[:2] == ("Pod", "dev")
+            and x["status"]["phase"] in ("Pending", "Running")
+            and not x["metadata"].get("deletionTimestamp")
+        }
+        assert len(active) == len(workloads), sorted(active)
+        for name, declared in workloads.items():
+            selected = (
+                [pod for pod in active.values() if pod["metadata"]["name"] == name]
+                if declared["kind"] == "Pod"
+                else [
+                    pod
+                    for pod in active.values()
+                    if subset(declared["spec"]["selector"]["matchLabels"], pod["metadata"].get("labels", {}))
+                ]
+            )
+            [pod] = selected
+            parent = pod["metadata"].get("ownerReferences", [])
+            if declared["kind"] == "Deployment":
+                [reference] = parent
+                assert reference["kind"] == "ReplicaSet" and reference["controller"]
+                rs = items[("ReplicaSet", "dev", reference["name"])]
+                assert rs["metadata"]["uid"] == reference["uid"]
+                [deployment] = rs["metadata"]["ownerReferences"]
+                assert deployment["controller"] and deployment["kind"] == "Deployment" and deployment["name"] == name
+                assert deployment["uid"] == items[("Deployment", "dev", name)]["metadata"]["uid"]
+                spec = declared["spec"]["template"]["spec"]
+            else:
+                assert not parent
+                spec = deepcopy(declared["spec"])
+                if "serviceAccountName" in spec:
+                    spec.pop("serviceAccount", None)
+            assert subset(spec, pod["spec"]), (
+                f"Live Pod mount or environment differs from its authored template: {name}"
+            )
+            assert not any(
+                pod["spec"].get(key)
+                for key in ("initContainers", "ephemeralContainers", "hostPID", "hostIPC", "hostNetwork")
+            )
+            assert pod["spec"]["nodeName"] == node and pod["spec"]["automountServiceAccountToken"] is False
+            [container] = pod["spec"]["containers"]
+            [status] = pod["status"]["containerStatuses"]
+            # Capture the present process. A later restart changes the retained
+            # container ID and restart count and invalidates currentness under the hold.
+            assert status["name"] == container["name"] and status["state"].get("running") is not None
+            image = container["image"]
+            assert re.fullmatch(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}", image), name
+            image_index = image.rsplit("@", 1)[1]
+            image_id = status["imageID"].rsplit("@", 1)[-1].rsplit("//", 1)[-1]
+            expected_chain, platform_manifest, platform_config = image_chain(image_index)
+            if image_id not in expected_chain:
+                _, observed_manifest, observed_config = image_chain(image_id)
+                # The native CRI can select another OCI index around the same exact platform image.
+                assert (observed_manifest, observed_config) == (platform_manifest, platform_config), name
+            roster[("active", name)] = (
+                pod["metadata"]["uid"],
+                status["containerID"],
+                status["imageID"],
+                pod["status"]["podIP"],
+                status["restartCount"],
+            )
+        return roster
+
+    def catalog(items):
+        [pod] = [
+            obj
+            for key, obj in items.items()
+            if key[:2] == ("Pod", "dev") and obj["metadata"]["uid"] in saved_lineages["game-session-service"]["pods"]
+        ]
+        [reference] = pod["metadata"]["ownerReferences"]
+        [status] = pod["status"]["containerStatuses"]
+        writer = VerifiedGameSessionPod(
+            "dev",
+            pod["metadata"]["name"],
+            pod["metadata"]["uid"],
+            pod["status"]["podIP"],
+            status["containerID"],
+            reference["name"],
+            reference["uid"],
+        )
+        assert writer.matches(pod)
+        pvc = items[("PersistentVolumeClaim", "dev", CATALOG_OUTPUT_CLAIM)]
+        pv = items[("PersistentVolume", None, pvc["spec"]["volumeName"])]
+        assert pv["spec"]["claimRef"]["uid"] == pvc["metadata"]["uid"]
+        location = pv["spec"]["local"]["path"]
+        assert location == "/var/lib/firemud-fixture/dev/runtime-catalog-output"
+        file = location + "/catalogs.json"
+
+        def metadata(path):
+            return run(node_exec + ["stat", "-c", "%d:%i:%u:%a:%h:%s:%Y", path]).decode().strip().split(":")
+
+        directory = metadata(location)
+        before = metadata(file)
+        assert directory[2:4] == [str(os.getuid()), "700"] and before[2:5] == [str(os.getuid()), "600", "1"]
+        raw = run(node_exec + ["cat", file])
+        assert 0 < len(raw) <= 32 * 1024 * 1024 and len(raw) == int(before[5]) and before == metadata(file)
+        _validate(raw, request)
+        return CatalogOutputReadback(request, writer, (int(before[0]), int(before[1])), raw, digest(raw))
+
+    def observe_world_socket(node_uid, node_path, socket):
+        assert (node_uid, node_path, socket) == (world_socket["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
+        native = home / SOCKET_NAME
+        local = (home.stat(), native.lstat())
+        assert local[0].st_uid == local[1].st_uid == os.getuid()
+        quantities = []
+        for host_path, pod_path, original in zip(
+            (node_path, f"{node_path}/{socket}"),
+            (WORLD_SOCKET_DIR, f"{WORLD_SOCKET_DIR}/{socket}"),
+            local,
+            strict=True,
+        ):
+            args = ["stat", "-c", "%d:%i:%u:%a"]
+            row = run(node_exec + args + [host_path])
+            assert row == run(kube + ["exec", "world-management-service", "--"] + args + [pod_path])
+            dev, ino, uid, mode = row.decode().strip().split(":")
+            assert (int(ino), int(uid)) == (original.st_ino, os.getuid())
+            quantities.append(((int(dev), int(ino)), int(mode, 8)))
+        [(directory, directory_mode), (socket_identity, socket_mode)] = quantities
+        uid = int(run(kube + ["exec", "world-management-service", "--", "id", "-u"]).strip())
+        return OwnerSocketWitness(node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, uid)
+
+    def pg(owner, statement, fields, *, restricted=False, read_only=True):
+        schema = owner.replace("-", "_")
+        role = "game_session_first_open" if restricted else schema
+        password = (
+            (root / "game-session/first-open-runtime.password").read_text().strip()
+            if restricted
+            else (json.loads((root / "database-credentials.json").read_bytes())["owners"][schema])
+        )
+        args = kube + [
+            "exec",
+            "-i",
+            "postgres",
+            "--",
+            "sh",
+            "-ceu",
+            'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"',
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            role,
+            "-d",
+            schema,
+        ]
+        bindings = [f"--set={key}={value}" for key, value in fields.items()]
+        opening = "BEGIN READ ONLY;" if read_only else "BEGIN;"
+        payload = f"{password}\n{opening}\n{statement}\nCOMMIT;\n".encode()
+        return run(args + bindings, payload).decode().strip()
+
+    def fence_probe(policy):
+        config = yaml.safe_load((root / "kubeconfig").read_bytes())
+        (cluster,) = config["clusters"]
+        (user,) = config["users"]
+        endpoint = cluster["cluster"]["server"]
+        assert endpoint.startswith("https://127.0.0.1:")
+        context = ssl.create_default_context(
+            cadata=base64.b64decode(cluster["cluster"]["certificate-authority-data"]).decode()
+        )
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            credential = Path(directory) / "tls.pem"
+            credential.write_bytes(
+                base64.b64decode(user["user"]["client-certificate-data"])
+                + base64.b64decode(user["user"]["client-key-data"])
+            )
+            context.load_cert_chain(credential)
+        url = endpoint + "/api/v1/namespaces/dev/configmaps?dryRun=All"
+        req = urllib.request.Request(
+            url, data=encoded(denial_probe(policy)), headers={"Content-Type": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5, context=context) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as failure:
+            with failure:
+                return json.load(failure)
+
+    request = UUID((root / "catalog-request").read_text().strip())
+    operation = UUID(json.loads((root / "capability.json").read_bytes())["operationId"])
+    live = actual_objects()
+    lineage = installed_identity(live)
+    captured = catalog(live)
+    sources = json.loads(captured.exact_bytes)["sources"]
+    pv_names = sorted(
+        obj["spec"]["volumeName"] for key, obj in live.items() if key[:2] == ("PersistentVolumeClaim", "dev")
+    )
+    fence = render_fence(scope["cluster"] + "-world-hold", node, pv_names)
+    fence_identities = []
+    result = None
+    try:
+        for definition in fence:
+            resource = json.loads(run(kube + ["create", "-f", "-", "-o", "json"], encoded(definition)))
+            meta = resource["metadata"]
+            fence_identities.append(FenceIdentity(meta["uid"], meta.get("generation")))
+        for _ in range(30):
+            if fence_probe(fence[0]).get("code") == 403:
+                break
+            time.sleep(0.25)
+
+        def check_fence():
+            observed = tuple(read(f["kind"].lower(), f["metadata"]["name"]) for f in fence)
+            verify_fence(fence, observed, *fence_identities, fence_probe(fence[0]))
+
+        check_fence()
+        assert installed_identity(actual_objects()) == lineage
+        members = []
+        for service, declared in sorted(workloads.items()):
+            spec = declared["spec"] if declared["kind"] == "Pod" else declared["spec"]["template"]["spec"]
+            [container] = spec["containers"]
+            payload = {
+                "workloadApiVersion": declared["apiVersion"],
+                "workloadKind": declared["kind"],
+                "workloadNamespace": "dev",
+                "workloadName": service,
+                "containerKind": "APPLICATION",
+                "containerName": container["name"],
+            }
+            if service in cast:
+                identifier = service + "-postgresql"
+                source = sources[service]
+                payload.update(
+                    ownership="RUNTIME_OWNER",
+                    ownerId=service,
+                    catalogSources=[
+                        {
+                            "sourceId": identifier,
+                            "contract": cast[service],
+                            "epoch": str(source["catalogEpoch"]),
+                            "digest": source["catalogDigest"],
+                        }
+                    ],
+                    families=first_open_owner_families(service, identifier),
+                )
+            else:
+                payload.update(ownership="NO_INSTANCE_STATE", ownerId="", catalogSources=[], families=[])
+            members.append(payload)
+        configurations = [
+            {"name": "run-owned-runtime-family-catalog-capture", "version": str(request), "digest": captured.digest}
+        ]
+        configurations.extend(
+            {"name": key[2], "version": value[0], "digest": value[1]}
+            for key, value in sorted(lineage.items())
+            if key[0] == "ConfigMap"
+        )
+        bindings = {
+            "configurations": configurations,
+            "secretContracts": [
+                {"name": k[2], "version": v[0], "digest": v[1]} for k, v in sorted(lineage.items()) if k[0] == "Secret"
+            ],
+            "mountedResources": [
+                {"name": k[2], "version": v[0], "digest": v[1]}
+                for k, v in sorted(lineage.items())
+                if k[0] == "PersistentVolumeClaim"
+            ],
+            "externalBindings": [
+                {
+                    "name": "redis-coordination",
+                    "version": scope["cluster"],
+                    "digest": digest((root / "coordination/same-run-coordination-receipt.json").read_bytes()),
+                }
+            ],
+            "migrations": [
+                {
+                    "name": service,
+                    "version": version,
+                    "digest": digest((root / "fresh-owner-migration-receipt.json").read_bytes()),
+                }
+                for service, version in (("world-management-service", "1070.5"), ("game-session-service", "1071.3"))
+            ],
+        }
+        classifications = sorted(
+            {(obj["apiVersion"], obj["kind"]) for key, obj in expected.items() if key[0] not in ("Pod", "Deployment")}
+        )
+        declarations = {
+            "schema": "firemud-runtime-installation-declarations/v1",
+            "artifactId": str(uuid4()),
+            "installationId": str(uuid4()),
+            "environment": "local-dev",
+            "generation": scope["cluster"],
+            "clusterUid": read("namespace", "kube-system")["metadata"]["uid"],
+            "namespaceUid": owner_input["namespaceUid"],
+            "namespace": "dev",
+            "sourceCommit": head,
+            "executor": {
+                "identity": "local-kind-fixture-owner/v1",
+                "versionDigest": digest(Path(__file__).read_bytes()),
+            },
+            "inputBindings": bindings,
+            "members": members,
+            "nonWorkloadKinds": [{"apiVersion": api, "kind": kind} for api, kind in classifications],
+        }
+        declared_bytes = encoded(declarations)
+        (root / "qualified-first-open-declarations.json").write_bytes(declared_bytes)
+        stages = tuple(authored.values())
+        manifest = InstalledPlayManifest(stages[:-1], stages[-1], {}, request, True)
+        pins = {k: world_socket[k] for k in ("nodeUid", "pvUid", "claimUid")}
+        pins.update(
+            namespaceUid=owner_input["namespaceUid"], worldUid=lineage[("active", "world-management-service")][0]
+        )
+        retained = {}
+
+        def verify_installation(artifact, path):
+            assert path == home / SOCKET_NAME
+            check_fence()
+            observed = actual_objects()
+            assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
+            witness = observe_world_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
+            retained.setdefault("witness", witness)
+            verify_world_socket_backing(
+                namespace="dev",
+                node=node,
+                pins=pins,
+                namespace_read=observed[("Namespace", None, "dev")],
+                node_read=observed[("Node", None, node)],
+                pv_read=observed[("PersistentVolume", None, "dev-world-installation-hold")],
+                claim_read=observed[("PersistentVolumeClaim", "dev", "world-installation-hold")],
+                world_pod=observed[("Pod", "dev", "world-management-service")],
+                retained_witness=retained["witness"],
+                read_held_socket=observe_world_socket,
+            )
+            if not (root / "consumed-installation.json").exists():
+                (root / "consumed-installation.json").write_bytes(artifact)
+
+        custody = FixtureInstallationCustody(scope["cluster"])
+        native_coordination = None
+
+        def read_coordination_owner():
+            nonlocal native_coordination
+            if native_coordination is None:
+                native_coordination = coordinate(
+                    custody,
+                    digest((root / "consumed-installation.json").read_bytes()),
+                    fence,
+                    fence_identities,
+                    pv_names,
+                )
+            started = time.monotonic()
+            try:
+                return native_coordination()
+            except (OSError, RuntimeError, ValueError) as failure:
+                print(f"Installed Coordination currentness refused: {type(failure).__name__}", file=sys.stderr, flush=True)
+                raise
+            finally:
+                print(f"Installed Coordination readback took {time.monotonic() - started:.3f}s", file=sys.stderr, flush=True)
+
+        client_failure = None
+
+        def check_clients(terminal):
+            nonlocal client_failure
+            first_open = {
+                "operation": terminal[0],
+                "artifactDigest": terminal[1],
+                "outcome": terminal[2],
+                "fixture": scope["cluster"],
+            }
+            (root / "first-open-terminal-receipt.json").write_bytes(encoded(first_open))
+            try:
+                if after_terminal is not None:
+                    after_terminal(terminal)
+            except (OSError, ValueError, RuntimeError) as failure:
+                # Close the authenticated fixture while the same authority is held,
+                # then propagate the original failed client proof to the Smoke gate.
+                client_failure = failure
+                print(f"Installed held client failed: {type(failure).__name__}: {failure}", flush=True)
+
+        result = serve_installed_play_fixture(
+            custody,
+            manifest,
+            (manifest.input_stage,),
+            declared_bytes,
+            socket_path=home / SOCKET_NAME,
+            operation_id=operation,
+            verify_installation=verify_installation,
+            read_first_open_sql=pg,
+            read_game_session_runtime_sql=lambda *args: pg(*args, restricted=True),
+            read_catalog_capture=lambda: catalog(actual_objects()),
+            after_terminal=check_clients,
+            coordination_endpoint=coordination_endpoint,
+            read_coordination_owner=read_coordination_owner if coordinate is not None else None,
+            coordination_exchange_seconds=90,
+            termination_request_id=uuid4(),
+            execute_owner_sql=lambda *args: pg(*args, read_only=False),
+        )
+        termination = {
+            "operation": result[0],
+            "artifactDigest": result[1],
+            "outcome": result[2],
+            "fixture": scope["cluster"],
+        }
+        (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
+        if client_failure is not None:
+            raise client_failure
+        return termination
+    finally:
+        if not (home / "expected-digest").exists():
+            for definition, pin in reversed(tuple(zip(fence, fence_identities))):
+                group = "admissionregistration.k8s.io/v1"
+                resource = {
+                    "ValidatingAdmissionPolicy": "validatingadmissionpolicies",
+                    "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings",
+                }[definition["kind"]]
+                name = definition["metadata"]["name"]
+                run(
+                    kube + ["delete", "--raw", f"/apis/{group}/{resource}/{name}", "-f", "-"],
+                    encoded({"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": pin.uid}}),
+                )
