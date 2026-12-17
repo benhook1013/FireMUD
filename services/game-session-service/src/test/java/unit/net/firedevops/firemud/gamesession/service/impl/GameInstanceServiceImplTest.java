@@ -23,6 +23,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Status;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.charset.StandardCharsets;
@@ -463,7 +464,7 @@ class GameInstanceServiceImplTest {
                     invocation.getArgument(1, Long.class),
                     1L,
                     WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING));
-            throw new IllegalStateException("prepare response timed out");
+            throw Status.DEADLINE_EXCEEDED.asRuntimeException();
           }
           return net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse.newBuilder()
               .setWorldInstance(worldState.get())
@@ -553,7 +554,7 @@ class GameInstanceServiceImplTest {
         new StartSessionRequest(
             1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
     AtomicReference<WorldInstanceLifecycleSnapshot> worldState = configureRunOwnedWorld(request);
-    doThrow(new IllegalStateException("activation response timed out"))
+    doThrow(Status.DEADLINE_EXCEEDED.asRuntimeException())
         .when(worldManagementClient)
         .activatePreparedWorldInstance(1L, 10L, 1L);
 

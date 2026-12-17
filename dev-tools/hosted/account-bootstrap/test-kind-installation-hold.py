@@ -89,7 +89,7 @@ class KindInstallationHoldTest(unittest.TestCase):
 
     def test_cleanup_preserves_an_unrelated_replacement_entry(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "hold"
+            path = Path(directory).resolve() / "hold"
             socket_context = MagicMock()
             listener = socket_context.__enter__.return_value
             listener.bind.side_effect = lambda _path: path.write_text("bound fixture")
@@ -100,7 +100,7 @@ class KindInstallationHoldTest(unittest.TestCase):
 
     def test_listener_is_owner_only_and_removed_at_end_of_local_scope(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "hold"
+            path = Path(directory).resolve() / "hold"
             with private_hold_socket(path):
                 self.assertTrue(path.is_socket())
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
