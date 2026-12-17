@@ -8,8 +8,36 @@ import unittest
 from pathlib import Path
 from uuid import UUID
 
-from kind_catalog_output_readback import read_catalog_output
+from kind_catalog_output_readback import _catalog_family_ids, read_catalog_output
 from kind_receiver_lineage import VerifiedGameSessionPod
+
+
+class GameSessionFreshEligibilityTest(unittest.TestCase):
+    def test_owner_catalog_preserves_blocking_facts_without_s3_credit(self):
+        family = {"familyId": "owner_fact", "stateClass": "UNKNOWN",
+                  "freshDisposition": "STATE_CLASS_UNKNOWN_BLOCKING"}
+        self.assertEqual(
+            _catalog_family_ids("automation-scripting-service", {"families": [family]}),
+            ({"owner_fact"}, set(), {"owner_fact"}),
+        )
+        self.assertEqual(
+            _catalog_family_ids("entity-management-service", {"families": [family]})[2],
+            {"owner_fact"},
+        )
+
+    def test_owner_catalog_qualifies_only_a_supported_disposition(self):
+        eligible = {"familyId": "owned_source", "stateClass": "NOT_PAYLOAD", "freshDisposition": "SOURCE_ONLY"}
+        self.assertEqual(_catalog_family_ids("game-session-service", {"families": [eligible]}), ({"owned_source"}, set(), set()))
+        for state, disposition in (
+            ("UNRESOLVED", "UNSUPPORTED_SOURCE_BLOCKING"),
+            ("NOT_PAYLOAD", "RUNTIME_EVIDENCE_BLOCKING"),
+            ("UNKNOWN", "STATE_CLASS_UNKNOWN_BLOCKING"),
+            ("NOT_PAYLOAD", None),
+        ):
+            with self.subTest(state=state, disposition=disposition):
+                blocked = {"familyId": "retained_owner_record", "stateClass": state, "freshDisposition": disposition}
+                with self.assertRaisesRegex(ValueError, "blocking or unknown FRESH family"):
+                    _catalog_family_ids("game-session-service", {"families": [eligible, blocked]})
 
 
 @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() != 0, "requires a nonroot POSIX fixture writer")
