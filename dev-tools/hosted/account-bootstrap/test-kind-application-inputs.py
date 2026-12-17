@@ -78,6 +78,16 @@ class KindApplicationInputsTest(unittest.TestCase):
             else:
                 self.assertIsNone(secret_name)
 
+    def test_empty_configmap_payload_maps_use_api_readback_shape(self):
+        configmap = next(item for item in self.resources if item["kind"] == "ConfigMap")
+        configmap["binaryData"] = {}
+        pinned = next(
+            item for item in self.resolve()["resources"] if item["metadata"] == configmap["metadata"]
+        )
+        self.assertEqual(pinned["data"], {"fixture": "inert"})
+        self.assertNotIn("binaryData", pinned)
+        self.assertEqual(configmap["binaryData"], {})
+
     def test_cover_requires_both_exact_services_and_declared_environment(self):
         account = self.rendered["services"].pop("account-service")
         with self.assertRaisesRegex(ValueError, "identical keys"):

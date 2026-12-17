@@ -3,7 +3,7 @@
 import os
 import socket
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Event, Timer
 
 from kind_installation_hold import hold_digest_identity, private_hold_socket, publish_hold_digest
@@ -107,43 +107,59 @@ def _require_bounds(operation_id, digest, total, idle):
         raise ValueError("bounded hold and an exact operation identity are required")
 
 
+def _observe_terminal(verify_terminal, operation_id, digest, deadline):
+    if time.monotonic() >= deadline:
+        return None
+    terminal = verify_terminal()
+    if time.monotonic() >= deadline or terminal is None:
+        return None
+    if (
+        not isinstance(terminal, tuple)
+        or len(terminal) != 3
+        or terminal[:2] != (operation_id, digest)
+        or terminal[2] not in ("committed", "aborted")
+    ):
+        raise TerminalHoldUnavailable("terminal evidence does not match the held operation")
+    return terminal
+
+
 def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, idle):
     deadline = time.monotonic() + total
-    while time.monotonic() < deadline:
-        terminal = verify_terminal()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        if terminal is not None:
-            if (
-                not isinstance(terminal, tuple)
-                or len(terminal) != 3
-                or terminal[:2]
-                != (
-                    operation_id,
-                    digest,
-                )
-                or terminal[2] not in ("committed", "aborted")
-            ):
-                raise TerminalHoldUnavailable("terminal evidence does not match the held operation")
-            return terminal
-        # Check owner-side evidence even when no receiver connects again.
-        # Leave room for another read near the end of the same hard deadline.
-        listener.settimeout(min(idle, 0.25, remaining / 2))
-        try:
-            connection, _ = listener.accept()
-        except TimeoutError:
-            continue
-        with connection:
+    # Join the sole receiver worker before its socket or custody goes out of scope.
+    # Socket interruption bounds exchanges, not a verifier doing external I/O.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-hold-receiver") as executor:
+        while time.monotonic() < deadline:
+            terminal = _observe_terminal(verify_terminal, operation_id, digest, deadline)
+            if terminal is not None:
+                return terminal
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            # A chatty connection must not renew the overall hold deadline.
-            timer = Timer(remaining, _interrupt, args=(connection,))
-            timer.daemon = True
-            timer.start()
+            listener.settimeout(min(idle, 0.25, remaining / 2))
             try:
-                hold.serve(connection, idle_seconds=min(idle, remaining))
-            finally:
-                timer.cancel()
+                connection, _ = listener.accept()
+            except TimeoutError:
+                continue
+            with connection:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                timer = Timer(remaining, _interrupt, args=(connection,))
+                timer.daemon = True
+                timer.start()
+                receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining))
+                try:
+                    while terminal is None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or wait((receiver,), timeout=min(0.025, remaining)).done:
+                            break
+                        terminal = _observe_terminal(verify_terminal, operation_id, digest, deadline)
+                finally:
+                    try:
+                        # Terminal evidence does not cancel an active scope.
+                        receiver.result()
+                    finally:
+                        timer.cancel()
+                if terminal is not None:
+                    return terminal
     raise TerminalHoldUnavailable("no exact terminal evidence before the fixture hold deadline")

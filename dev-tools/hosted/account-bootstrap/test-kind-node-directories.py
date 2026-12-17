@@ -16,7 +16,12 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         self.fd = os.open(self.temp.name, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, self.fd)
         self.held = "node-1"
-        self.signer_gid = os.getegid() or 27001
+        owner_gid = os.getegid()
+        other_groups = sorted(set(os.getgroups()) - {0, owner_gid})
+        if os.geteuid() == 0:
+            self.signer_gid = 27001 if owner_gid != 27001 else 27002
+        else:
+            self.signer_gid = (other_groups or [owner_gid])[0]
 
     def create(self):
         scope = HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1", lambda: self.held,
@@ -48,14 +53,17 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
             with self.subTest(name=name):
                 backing = fixture / name
                 live = backing.stat()
-                self.assertEqual((live.st_uid, live.st_gid, stat.S_IMODE(live.st_mode)),
-                                 (os.geteuid(), gid, mode))
+                self.assertEqual((live.st_uid, stat.S_IMODE(live.st_mode)), (os.geteuid(), mode))
                 path = next(path for path, source in scope.paths.items() if source == name)
                 self.assertEqual(scope.owned_backing(path), ("node-1", (live.st_dev, live.st_ino)))
                 backing.chmod(mode ^ 0o020)
                 with self.assertRaisesRegex(ValueError, "backing policy"):
                     scope.owned_backing(path)
                 backing.chmod(mode)
+                with self.subTest(attribute='gid'):
+                    if name == 'pre-v1-jwt-secret' and gid == os.getegid():
+                        self.skipTest('No distinct supplementary group for the signer GID assertion')
+                    self.assertEqual(live.st_gid, gid)
 
     def test_nonprivate_root_and_preexisting_namespace_are_refused(self):
         os.chmod(self.temp.name, 0o755)

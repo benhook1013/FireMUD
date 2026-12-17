@@ -249,13 +249,15 @@ class KindApplicationManifestTest(unittest.TestCase):
             for mount in container.get("volumeMounts", [])
             if mount["name"] == volume_name(reference)
         }
-        self.assertEqual(
-            mounts,
-            {
-                name: ("capability.json", "/app/run-owned-initial-admission-capability.json", True)
-                for name in ("game-design-service", "game-session-service", "world-management-service")
-            },
-        )
+        authored = json.loads(INVENTORY.read_text())["renderedInventory"]["workloads"]
+        expected = {
+            workload: ("capability.json", target, mode == "ro")
+            for workload, row in authored.items()
+            for mount_type, source, target, mode in row.get("mounts", [])
+            if mount_type == "bind" and source == reference
+        }
+        self.assertTrue(expected, "authored workload census must contain fixture capability consumers")
+        self.assertEqual(mounts, expected)
 
     def test_readiness_preserves_effective_shell_dollar_syntax(self):
         self.rendered["services"]["postgres"]["healthcheck"]["test"] = ["CMD-SHELL", 'test "$$" -gt 1']

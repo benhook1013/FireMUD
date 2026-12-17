@@ -50,7 +50,6 @@ BEGIN
         ('1065.2','V1065.2__account_fence_historical_final_observation.sql'),
         ('1066','V1066__original_new_admitted_logout_intent.sql'),
         ('1066.1','V1066.1__transferred_capacity_origin_recovery.sql'),
-        ('1066.2','V1066.2__retain_legacy_game_manifest_without_writers.sql'),
         ('1067','V1067__retain_ordinary_world_stop_dispatch.sql'),
         ('1070','V1070__game_session_run_owned_fixture_initial_admission.sql'),
         ('1071','V1071__run_owned_fixture_preseeded_only_catalog.sql');$needle$;
