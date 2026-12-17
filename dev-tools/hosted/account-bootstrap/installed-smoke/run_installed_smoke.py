@@ -410,7 +410,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         )
 
     wait_for(matured_plan, 410, "Account's exact readiness plan and its cache-age interval")
-    stage_script(repo, root, "kind_smoke_receivers.py", "deliver", seconds=90)
+    stage_script(repo, root, "kind_smoke_receivers.py", "deliver", seconds=150)
     finish_installed_smoke(repo, scope, backing, redis_installation)
 
 

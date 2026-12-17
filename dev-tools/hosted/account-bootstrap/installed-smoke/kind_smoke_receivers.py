@@ -897,11 +897,15 @@ def deliver():
                     signer_image,
                     "/deliver-readiness.py",
                 ]
-            subprocess.run(
-                [*command, "--port", port, "--plan", f"{plan['operation_id']}:{plan['plan_digest']}"],
-                check=True,
-                timeout=65,
-            )
+            try:
+                subprocess.run(
+                    [*command, "--port", port, "--plan", f"{plan['operation_id']}:{plan['plan_digest']}"],
+                    check=True,
+                    timeout=65,
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                report_readiness_delivery_failure(sql, plan, name, before)
+                raise
             account = get("-n", ns, "pod", name)
             after = (account["metadata"]["uid"], account["status"]["containerStatuses"][0]["containerID"])
             if after != before or forward.poll() is not None:
@@ -928,6 +932,43 @@ def deliver():
         or {row["validator_id"] for row in rows} != set(services)
     ):
         raise RuntimeError("The authenticated delivery did not retain both real validator receipts")
+
+
+def report_readiness_delivery_failure(sql, plan, name, before):
+    operation = UUID(plan["operation_id"])
+    digest = plan["plan_digest"]
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return
+    try:
+        progress = sql(f"""
+          SELECT json_build_object(
+            'claimed', EXISTS (SELECT 1 FROM account_jwt_readiness_delivery_claims
+                                WHERE rotation_operation_id = '{operation}' AND plan_digest = '{digest}'),
+            'entries', COALESCE(json_agg(state_counts), '[]'::json))
+          FROM (SELECT validator_id, probe_kind, state, count(*) AS entries,
+                       count(signing_attempted_at_epoch_seconds) AS signing_attempts,
+                       count(verification_receipt_sha256) AS receipts
+                FROM account_jwt_readiness_probe_entries
+                WHERE rotation_operation_id = '{operation}'
+                GROUP BY validator_id, probe_kind, state
+                ORDER BY validator_id, probe_kind, state) state_counts""")
+        print(f"Account readiness delivery progress: {progress}", file=sys.stderr)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        print("Account readiness delivery progress was unavailable.", file=sys.stderr)
+
+    try:
+        current = get("-n", ns, "pod", name)
+        [container] = current["status"].get("containerStatuses") or [{}]
+        if (current["metadata"]["uid"], container.get("containerID")) != before:
+            print("The exact Account receiver changed during readiness delivery.", file=sys.stderr)
+            return
+        logs = run(kube + ["-n", ns, "logs", name, "--since=2m", "--limit-bytes=32768"])
+        # Keep Account's bounded exception class without replaying arbitrary log contents.
+        failures = re.findall(r"Installed readiness delivery failed: ([A-Za-z][A-Za-z0-9_.$]+)", logs)
+        if failures:
+            print("Account readiness delivery failure types: " + ", ".join(dict.fromkeys(failures)), file=sys.stderr)
+    except (RuntimeError, subprocess.TimeoutExpired):
+        print("The exact Account readiness failure log was unavailable.", file=sys.stderr)
 
 
 if __name__ == "__main__":
