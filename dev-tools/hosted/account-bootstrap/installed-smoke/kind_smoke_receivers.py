@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import runpy
 import secrets
 import subprocess
@@ -633,6 +634,88 @@ def release_game_session():
         data={"pod-ip": gs["status"]["podIP"], "pod-uid": gs["metadata"]["uid"]},
     )
     print(apply(marker), end="")
+    print("Published the startup marker for the pinned Game Session Pod.", file=sys.stderr)
+    observe_game_session_start(gs, exec_pod, marker["data"])
+
+
+def observe_game_session_start(staged, exec_pod, marker):
+    name = staged["metadata"]["name"]
+    initial = staged["status"]["containerStatuses"][0]["containerID"]
+
+    def receiver_status():
+        current = get("-n", ns, "pod", name)
+        [status] = current["status"]["containerStatuses"]
+        if (
+            current["metadata"]["uid"] != marker["pod-uid"]
+            or current["metadata"].get("deletionTimestamp")
+            or current["status"].get("podIP") != marker["pod-ip"]
+            or status.get("containerID") != initial
+        ):
+            raise RuntimeError("The staged Game Session receiver changed during startup")
+        if "running" not in status["state"]:
+            report_game_session_startup_failure(name, status)
+            raise RuntimeError("The released Game Session receiver stopped during startup")
+        return status
+
+    deadline = time.monotonic() + 135
+    while time.monotonic() < deadline:
+        status = receiver_status()
+        probe = subprocess.run(
+            exec_pod
+            + [
+                "/bin/sh",
+                "-ec",
+                'test "$(cat "$1/pod-ip")" = "$2" && test "$(cat "$1/pod-uid")" = "$3"',
+                "--",
+                RECEIVER_MOUNT,
+                marker["pod-ip"],
+                marker["pod-uid"],
+            ],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=12,
+        )
+        if probe.returncode == 0:
+            print("The pinned Game Session Pod observed its startup marker.", file=sys.stderr)
+            break
+        time.sleep(2)
+    else:
+        report_game_session_startup_failure(name, status)
+        raise RuntimeError("The Game Session startup marker did not reach the pinned Pod")
+
+    deadline = time.monotonic() + 170
+    while time.monotonic() < deadline:
+        status = receiver_status()
+        if status["ready"]:
+            return
+        time.sleep(2)
+    report_game_session_startup_failure(name, status)
+    raise RuntimeError("The pinned Game Session receiver did not become ready after observing its startup marker")
+
+
+def report_game_session_startup_failure(name, status):
+    print(
+        f"Game Session receiver state: {sorted(status['state'])}, "
+        f"exit code: {status['state'].get('terminated', {}).get('exitCode')}, "
+        f"OOM killed: {status['state'].get('terminated', {}).get('reason') == 'OOMKilled'}",
+        file=sys.stderr,
+    )
+    # Raw application messages can contain run-owned credentials. Retain types only.
+    try:
+        logs = subprocess.run(
+            kube + ["-n", ns, "logs", name, "--tail=120", "--limit-bytes=32768"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=12,
+        )
+    except subprocess.TimeoutExpired:
+        print("Game Session startup log collection timed out.", file=sys.stderr)
+        return
+    error_types = re.findall(r"(?:Caused by: |^)([a-z][\w.$]*(?:Exception|Error))(?=[:\s])", logs.stdout, re.MULTILINE)
+    if error_types:
+        print("Game Session startup error types: " + ", ".join(dict.fromkeys(error_types)), file=sys.stderr)
 
 
 def materializer():
