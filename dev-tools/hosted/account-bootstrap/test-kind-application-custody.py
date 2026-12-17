@@ -44,6 +44,36 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
         with self.assertRaises(FixtureCustodyUnavailable):
             custody.cleanup(lambda: ("operation", PIN, "committed"), lambda: calls.append("duplicate"))
 
+    def test_removal_retry_rechecks_exact_terminal_and_never_reopens_seal(self):
+        custody = FixtureInstallationCustody("run", PIN)
+        custody.seal("operation", ARTIFACT, lambda: None)
+        attempts = []
+
+        def remove():
+            attempts.append("remove")
+            if len(attempts) == 1:
+                raise OSError("disposable removal was interrupted")
+
+        def terminal():
+            return ("operation", PIN, "committed")
+
+        with self.assertRaisesRegex(OSError, "removal was interrupted"):
+            custody.cleanup(terminal, remove)
+        for preserve_seal in (
+            custody.require_current,
+            lambda: custody.mutate_installation(remove),
+            lambda: custody.seal("operation", ARTIFACT, remove),
+            lambda: custody.cleanup(lambda: ("operation", PIN, "aborted"), remove),
+            lambda: custody.cleanup(lambda: ("different", PIN, "committed"), remove),
+        ):
+            with self.assertRaises(FixtureCustodyUnavailable):
+                preserve_seal()
+        self.assertEqual(attempts, ["remove"])
+        custody.cleanup(terminal, remove)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.cleanup(terminal, remove)
+        self.assertEqual(attempts, ["remove", "remove"])
+
     def test_sealing_waits_for_all_nested_mutations_to_return(self):
         custody = FixtureInstallationCustody("run", PIN)
         writes = []

@@ -103,19 +103,21 @@ class FixtureInstallationCustody:
 
     def cleanup(self, verify_terminal: Callable[[], tuple[str, str, str]],
                 remove_installation: Callable[[], None]) -> None:
-        """Use an independently authenticated terminal result, never CLOSE alone."""
+        """Use exact terminal evidence; removals must tolerate partial completion."""
         with self._scope_lock, self._lock:
-            _require(self._phase in ("sealed", "quarantined") and self._owner is not None,
+            _require(self._phase in ("sealed", "quarantined", "removing") and self._owner is not None,
                      "installation cannot be cleaned")
             operation_id, digest, outcome = verify_terminal()
             try:
                 self._owner.record_terminal(operation_id, digest, outcome)
-                self._owner.cleanup(digest)
+                if self._phase != "removing":
+                    self._owner.cleanup(digest)
+                    self._phase = "removing"
             except KindApplicationOwnerUnavailable as exc:
                 raise FixtureCustodyUnavailable("exact terminal evidence is required") from exc
             # Even an uncertain deletion attempt must not reopen the old seal.
-            self._phase = "consumed"
             remove_installation()
+            self._phase = "consumed"
 
 
 @dataclass(frozen=True)
