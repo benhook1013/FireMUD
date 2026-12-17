@@ -19,6 +19,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import yaml
+from kind_account_api_projection import TRUST_KEYS, TRUST_ROOT
 from kind_application_custody import FixtureInstallationCustody
 from kind_catalog_output_readback import CatalogOutputReadback, _validate
 from kind_endpoint_readback import _complete_items
@@ -103,7 +104,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     if (home / "expected-digest").exists():
         raise RuntimeError("This run already issued an immutable World installation hold")
     kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", "dev", "--request-timeout=8s"]
-    node_exec = ["docker", "exec", node]
+    node_exec = ["docker", "exec", scope["containerId"]]
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     assert re.fullmatch(r"[0-9a-f]{40}", head)
     cast = {
@@ -150,19 +151,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     authored = {}
     for path in stage_paths:
         for key, document in docs(path):
-            # Earlier incarnations are evidence of a failed diagnostic, not members of this installation.
+            # Only stages authored within this fresh diagnostic run are eligible.
             authored.pop(key, None)
-            if key not in {
-                ("ConfigMap", "dev", "installed-account-api-trust-v3"),
-                ("ConfigMap", "dev", "installed-account-api-trust-fresh-receivers"),
-                ("ConfigMap", "dev", "installed-account-api-trust-world-first-open"),
-                ("ConfigMap", "dev", "installed-account-api-trust-current-world-owner"),
-                ("ConfigMap", "dev", "installed-account-api-trust-sealed-catalog"),
-                ("ConfigMap", "dev", "installed-account-api-trust-current-catalog"),
-                ("ConfigMap", "dev", "installed-account-api-trust-first-open-only"),
-                ("ConfigMap", "dev", "installed-account-api-trust-current-world-owner"),
-            }:
-                authored[key] = document
+            authored[key] = document
     expected = {key: yaml.safe_load(document) for key, document in authored.items()}
     workloads = {key[2]: obj for key, obj in expected.items() if key[0] in {"Pod", "Deployment"}}
     assert set(workloads) == set(cast) | nonowners, sorted(workloads)
@@ -315,6 +306,103 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             )
         return roster
 
+    def mounted_file_digests(command, paths):
+        rows = run(command + ["sha256sum", *paths]).decode().splitlines()
+        columns = (row.split("  ", 1) for row in rows)
+        values = {path: fingerprint for fingerprint, path in columns}
+        assert set(values) == set(paths) and len(rows) == len(paths)
+        assert all(re.fullmatch(r"[0-9a-f]{64}", value) for value in values.values())
+        return values
+
+    def observe_materialized_inputs(items, lineage):
+        def pod_for(workload):
+            [pod] = [
+                item
+                for key, item in items.items()
+                if key[:2] == ("Pod", "dev") and item["metadata"]["uid"] == lineage[("active", workload)][0]
+            ]
+            return pod
+
+        owner_pods = {
+            name: pod_for(name) for name in ("account-service", "game-session-service", "account-jwt-materializer")
+        }
+        reference_fields = {
+            "secret": ("Secret", "secretName"),
+            "configMap": ("ConfigMap", "name"),
+            "persistentVolumeClaim": ("PersistentVolumeClaim", "claimName"),
+        }
+        pod_mounts = {}
+        for workload, pod in owner_pods.items():
+            [container] = pod["spec"]["containers"]
+            volumes = {volume["name"]: volume for volume in pod["spec"]["volumes"]}
+            mounts = container["volumeMounts"]
+            assert {mount["name"] for mount in mounts} == set(volumes), f"Open mount roster: {workload}"
+            for mount in mounts:
+                source = volumes[mount["name"]]
+                [kind] = set(source) - {"name"}
+                if (workload, mount["name"], kind) in {
+                    ("account-service", "account-api-token", "projected"),
+                    ("game-session-service", "protected-pod-identity", "downwardAPI"),
+                }:
+                    # Retained in the exact authored Pod spec. The token is never read here.
+                    continue
+                resource_kind, field = reference_fields[kind]
+                resource = (resource_kind, "dev", source[kind][field])
+                assert resource in lineage, f"Mounted input is absent from the owner roster: {workload}/{mount['name']}"
+                pod_mounts[workload, mount["mountPath"]] = resource
+
+        def pod_command(workload):
+            return kube + ["exec", owner_pods[workload]["metadata"]["name"], "--"]
+
+        trust_key = pod_mounts["account-service", TRUST_ROOT]
+        trust = items[trust_key]
+        assert trust_key[0] == "ConfigMap" and trust["immutable"] is True and set(trust["data"]) == TRUST_KEYS
+        trust_digests = {
+            f"{TRUST_ROOT}/{key}": hashlib.sha256(value.encode()).hexdigest() for key, value in trust["data"].items()
+        }
+        assert mounted_file_digests(pod_command("account-service"), sorted(trust_digests)) == trust_digests
+
+        def backing(workload, mount_path, claim_name):
+            claim_key = pod_mounts[workload, mount_path]
+            assert claim_key == ("PersistentVolumeClaim", "dev", claim_name)
+            pins = world_socket["claims"][claim_name]
+            claim = items[claim_key]
+            volume = items["PersistentVolume", None, pins["volumeName"]]
+            assert claim["metadata"]["uid"] == pins["claimUid"] and claim["spec"]["volumeName"] == pins["volumeName"]
+            assert volume["metadata"]["uid"] == pins["pvUid"] and volume["spec"]["claimRef"]["uid"] == pins["claimUid"]
+            node_path = pins["nodePath"]
+            assert volume["spec"]["local"]["path"] == node_path
+            stat = ["stat", "-c", "%d:%i:%u:%g:%a"]
+            identity = run(node_exec + stat + [node_path])
+            assert identity == run(pod_command(workload) + stat + [mount_path])
+            return node_path, identity.decode().strip()
+
+        source_mount = "/app/run-owned-authored-world-source"
+        source_location, source_pin = backing("game-session-service", source_mount, "authored-world-source")
+        source_file = source_mount + "/source-receipt.json"
+        expected_source = hashlib.sha256((root / "authored-source-owner-receipt.json").read_bytes()).hexdigest()
+        assert mounted_file_digests(pod_command("game-session-service"), [source_file])[source_file] == expected_source
+
+        account_mount = "/var/run/secrets/firemud/jwt"
+        materializer_mount = "/secret"
+        signer_location, signer_pin = backing("account-service", account_mount, "pre-v1-jwt-secret")
+        assert backing("account-jwt-materializer", materializer_mount, "pre-v1-jwt-secret") == (
+            signer_location,
+            signer_pin,
+        )
+        signer_file = account_mount + "/current.key"
+        signer_digest = mounted_file_digests(pod_command("account-service"), [signer_file])[signer_file]
+        materializer = pod_command("account-jwt-materializer")
+        marker = run(materializer + ["cat", "/tmp/firemud-signer-promoted"]).decode()
+        jwks = json.loads(items["ConfigMap", "dev", "jwt-jwks"]["data"]["jwks.json"])
+        assert marker and sum(key["kid"] == marker for key in jwks["keys"]) == 1
+        files = {
+            f"{source_location}/source-receipt.json": expected_source,
+            f"{signer_location}/current.key": signer_digest,
+        }
+        assert mounted_file_digests(node_exec, files) == files
+        return {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
+
     def observe_application_endpoints(items, lineage):
         by_uid = {obj["metadata"]["uid"]: obj for key, obj in items.items() if key[:2] == ("Pod", "dev")}
         service_objects = {name: items[("Service", "dev", name)] for name in _HELD_GRPC_SERVICES}
@@ -443,6 +531,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     operation = UUID(json.loads((root / "capability.json").read_bytes())["operationId"])
     live = actual_objects()
     lineage = installed_identity(live)
+    mounted_inputs = observe_materialized_inputs(live, lineage)
     captured = catalog(live)
     sources = json.loads(captured.exact_bytes)["sources"]
     for attempt in range(20):
@@ -478,6 +567,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         observed = actual_objects()
         assert installed_identity(observed) == lineage
         assert observe_application_endpoints(observed, lineage) == application_routes
+        assert observe_materialized_inputs(observed, lineage) == mounted_inputs, (
+            "Materialized owner inputs changed at seal"
+        )
         members = []
         for service, declared in sorted(workloads.items()):
             spec = declared["spec"] if declared["kind"] == "Pod" else declared["spec"]["template"]["spec"]
@@ -581,6 +673,10 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
             assert observe_application_endpoints(observed, lineage) == application_routes, (
                 "Installed application endpoints changed under the hold"
+            )
+            files = mounted_inputs["files"]
+            assert mounted_file_digests(node_exec, files) == files, (
+                "Installed materialized inputs changed under the hold"
             )
             witness = observe_world_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
             retained.setdefault("witness", witness)
