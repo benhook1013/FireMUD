@@ -339,7 +339,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         return bool(json.loads(json.loads(snapshot)["data"]["jwks.json"])["keys"])
 
     wait_for(account_prepublished, 90, "the real Account signer prepublication")
-    stage_script(repo, root, "kind_smoke_receivers.py", "release-game-session", seconds=445)
+    stage_script(repo, root, "kind_smoke_receivers.py", "release-game-session", seconds=515)
     pods_ready(scope, "deployment/game-session-service")
 
     def matured_plan():

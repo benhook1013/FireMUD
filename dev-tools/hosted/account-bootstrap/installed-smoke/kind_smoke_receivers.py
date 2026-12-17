@@ -626,6 +626,7 @@ def release_game_session():
         raise RuntimeError("The pinned Game Session Pod has not received Account's prepublication")
     assert get("-n", ns, "configmap", "jwt-jwks")["data"]["jwks.json"] == published
     assert get("-n", ns, "pod", pod_name)["metadata"]["uid"] == gs["metadata"]["uid"]
+    require_game_session_owner_listeners(exec_pod)
     marker = obj(
         "v1",
         "ConfigMap",
@@ -636,6 +637,27 @@ def release_game_session():
     print(apply(marker), end="")
     print("Published the startup marker for the pinned Game Session Pod.", file=sys.stderr)
     observe_game_session_start(gs, exec_pod, marker["data"])
+
+
+def require_game_session_owner_listeners(exec_pod):
+    # Game Session captures the installed owner catalogs during application startup.
+    # Check the Service routes from its held Pod before releasing that startup.
+    for owner in (
+        "world-management-service",
+        "entity-management-service",
+        "automation-scripting-service",
+        "social-groups-service",
+        "account-service",
+    ):
+        try:
+            run(exec_pod + ["env", "WAITFORIT_TIMEOUT=15", "/usr/local/bin/wait-for-it.sh", owner, "6565"])
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            pods = get("-n", ns, "pods", "-l", f"firemud.dev/workload={owner}")
+            for pod in pods["items"]:
+                for status in pod["status"].get("containerStatuses", []):
+                    report_startup_failure(owner, pod["metadata"]["name"], status)
+            raise RuntimeError(f"The held Game Session Pod could not reach the installed {owner} listener") from error
+    print("The pinned Game Session Pod reached each installed startup owner listener.", file=sys.stderr)
 
 
 def observe_game_session_start(staged, exec_pod, marker):
@@ -653,7 +675,7 @@ def observe_game_session_start(staged, exec_pod, marker):
         ):
             raise RuntimeError("The staged Game Session receiver changed during startup")
         if "running" not in status["state"]:
-            report_game_session_startup_failure(name, status)
+            report_startup_failure("Game Session", name, status)
             raise RuntimeError("The released Game Session receiver stopped during startup")
         return status
 
@@ -681,7 +703,7 @@ def observe_game_session_start(staged, exec_pod, marker):
             break
         time.sleep(2)
     else:
-        report_game_session_startup_failure(name, status)
+        report_startup_failure("Game Session", name, status)
         raise RuntimeError("The Game Session startup marker did not reach the pinned Pod")
 
     deadline = time.monotonic() + 170
@@ -690,13 +712,13 @@ def observe_game_session_start(staged, exec_pod, marker):
         if status["ready"]:
             return
         time.sleep(2)
-    report_game_session_startup_failure(name, status)
+    report_startup_failure("Game Session", name, status)
     raise RuntimeError("The pinned Game Session receiver did not become ready after observing its startup marker")
 
 
-def report_game_session_startup_failure(name, status):
+def report_startup_failure(workload, name, status):
     print(
-        f"Game Session receiver state: {sorted(status['state'])}, "
+        f"{workload} state: {sorted(status['state'])}, "
         f"exit code: {status['state'].get('terminated', {}).get('exitCode')}, "
         f"OOM killed: {status['state'].get('terminated', {}).get('reason') == 'OOMKilled'}",
         file=sys.stderr,
@@ -711,11 +733,11 @@ def report_game_session_startup_failure(name, status):
             timeout=12,
         )
     except subprocess.TimeoutExpired:
-        print("Game Session startup log collection timed out.", file=sys.stderr)
+        print(f"{workload} startup log collection timed out.", file=sys.stderr)
         return
     error_types = re.findall(r"(?:Caused by: |^)([a-z][\w.$]*(?:Exception|Error))(?=[:\s])", logs.stdout, re.MULTILINE)
     if error_types:
-        print("Game Session startup error types: " + ", ".join(dict.fromkeys(error_types)), file=sys.stderr)
+        print(f"{workload} startup error types: " + ", ".join(dict.fromkeys(error_types)), file=sys.stderr)
 
 
 def materializer():
