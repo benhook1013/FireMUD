@@ -79,7 +79,16 @@ refresh_bearer() {
     rmdir -- "$protected/$previous"
   fi
 }
-refresh_bearer
+# A kubelet generation may disappear during the first copy, just as it can
+# during periodic refresh. Do not start Account without a complete token.
+token_deadline=$((SECONDS + 30))
+until refresh_bearer; do
+  if (( SECONDS >= token_deadline )); then
+    echo 'Timed out waiting for a stable Account kubelet token projection.' >&2
+    exit 1
+  fi
+  sleep 1
+done
 (while sleep 10; do refresh_bearer || echo 'Account kubelet token refresh pending' >&2; done) &
 
 exec setpriv --reuid=firemud --regid=firemud --init-groups /usr/local/bin/start-service.sh

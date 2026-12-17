@@ -216,6 +216,8 @@ def build_installed_play_manifest(
     rendered: dict,
     mapping: dict,
     inputs: dict,
+    repo_root: str,
+    run_root: str,
     retained_stages: tuple[bytes, ...],
     prebound_claims: Mapping[str, PreboundClaim],
     receiver_inputs: dict[str, ReceiverDeploymentInput],
@@ -276,6 +278,7 @@ def build_installed_play_manifest(
             raise ValueError("Protected Coordination requires the exact retained transport and distinct data backing")
     baseline = build_kind_manifest(
         namespace, rendered, mapping, inputs,
+        repo_root=repo_root, run_root=run_root,
         enable_runtime_catalog_reads=catalog_capture_request_id is not None,
     )
     pods = {item["metadata"]["name"]: item for item in baseline if item["kind"] == "Pod"}
@@ -302,6 +305,8 @@ def build_installed_play_manifest(
     )
     if marker != RECEIVER_MARKER or ("ConfigMap", marker) in retained:
         raise ValueError("Game Session requires its authored, still-unpublished startup marker")
+    if account_stage.trust_config_map == marker:
+        raise ValueError("Account trust must not share the Game Session startup marker name")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
@@ -508,7 +513,10 @@ def _configure_world_late_pin(container, environment):
         configuration = json.loads(authored["value"])
         configuration["spring"]["profiles"]["include"].append("run-owned-kind-world-installation")
     else:
-        configuration = {"spring": {"profiles": {"include": "run-owned-kind-world-installation"}}, "firemud": {}}
+        configuration = {
+            "spring": {"profiles": {"include": "run-owned-kind-world-installation"}},
+            "firemud": {"grpc": {"workload-namespace": "dev"}},
+        }
     configuration["firemud"]["world"] = {"kind-installation": {"socket": WORLD_SOCKET_PATH, "late-pin": True}}
     container["env"] = [{"name": "SPRING_APPLICATION_JSON", "value": json.dumps(configuration, sort_keys=True)}]
 
