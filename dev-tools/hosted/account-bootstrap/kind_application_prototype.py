@@ -1,13 +1,36 @@
 """In-process, offline preparation for a disposable Kind application plan."""
 
 import hashlib
+import ipaddress
 import json
 import re
 
 from kind_application_mapping import map_workloads
 
 SOURCE_COMMIT = re.compile(r"[0-9a-f]{40}")
-IMAGE_REFERENCE = re.compile(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}")
+_REGISTRY_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+_IMAGE_PATH_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+IMAGE_REFERENCE = re.compile(
+    rf"(?:(?:{_REGISTRY_LABEL}(?:\.{_REGISTRY_LABEL})*|\[[A-Fa-f0-9:]+\])(?::[0-9]+)?/)?"
+    rf"{_IMAGE_PATH_COMPONENT}(?:/{_IMAGE_PATH_COMPONENT})*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[0-9a-f]{64}"
+)
+
+
+def valid_image_reference(value):
+    if not isinstance(value, str) or not IMAGE_REFERENCE.fullmatch(value):
+        return False
+    named = value.rsplit("@", 1)[0]
+    leaf = named.rsplit("/", 1)[-1]
+    repository = named[: len(named) - (len(leaf) - len(leaf.split(":", 1)[0]))]
+    if len(repository) > 255:
+        return False
+    if repository.startswith("["):
+        try:
+            ipaddress.IPv6Address(repository[1 : repository.index("]")])
+        except ValueError:
+            return False
+    return True
 
 
 def _digest(raw: bytes) -> str:
@@ -59,7 +82,7 @@ def prepare_application_plan(
     ):
         raise ValueError("local image receipt must match the run and source commit")
     images = image_manifest["images"]
-    if any(not isinstance(value, str) or not IMAGE_REFERENCE.fullmatch(value) for value in images.values()):
+    if any(not valid_image_reference(value) for value in images.values()):
         raise ValueError("each workload requires an immutable image reference")
     declaration = _read_pinned_object(inventory, inventory_digest, "authored inventory")
     plan = {

@@ -21,9 +21,9 @@ class KindPlayMutationFenceTest(unittest.TestCase):
         self.actual = deepcopy(self.expected)
         policy, binding = self.actual
         policy["metadata"].update(uid="policy-uid", generation=1, resourceVersion="8")
-        binding["metadata"].update(uid="binding-uid", resourceVersion="9")
+        binding["metadata"].update(uid="binding-uid", generation=1, resourceVersion="9")
         self.policy_pin = FenceIdentity("policy-uid", 1)
-        self.binding_pin = FenceIdentity("binding-uid", None)
+        self.binding_pin = FenceIdentity("binding-uid", 1)
         self.denied = {
             "apiVersion": "v1",
             "kind": "Status",
@@ -117,7 +117,8 @@ class KindPlayMutationFenceTest(unittest.TestCase):
             (0, "uid", "replaced-policy"),
             (1, "uid", "replaced-binding"),
             (0, "generation", 2),
-            (1, "generation", 1),
+            (1, "generation", 2),
+            (1, "generation", None),
             (0, "generation", True),
             (1, "deletionTimestamp", "2026-12-16T00:00:00Z"),
         ):

@@ -1,4 +1,5 @@
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,9 +15,11 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         self.fd = os.open(self.temp.name, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, self.fd)
         self.held = "node-1"
+        self.signer_gid = os.getegid() or 27001
 
     def create(self):
-        scope = HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1", lambda: self.held)
+        scope = HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1", lambda: self.held,
+                                    signer_reader_gid=self.signer_gid)
         self.addCleanup(scope.close)
         return scope
 
@@ -32,6 +35,27 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             scope.owned_backing(next(iter(scope.paths)))
 
+    def test_each_backing_retains_exact_permission_policy(self):
+        scope = self.create()
+        fixture = Path(self.temp.name, "fixture-one")
+        self.assertEqual(stat.S_IMODE(fixture.stat().st_mode), 0o700)
+        for name, gid, mode in (
+            ("authored-world-source", os.getegid(), 0o700),
+            ("pre-v1-jwt-secret", self.signer_gid, 0o750),
+            ("pre-v1-jwks-projection", os.getegid(), 0o755),
+        ):
+            with self.subTest(name=name):
+                backing = fixture / name
+                live = backing.stat()
+                self.assertEqual((live.st_uid, live.st_gid, stat.S_IMODE(live.st_mode)),
+                                 (os.geteuid(), gid, mode))
+                path = next(path for path, source in scope.paths.items() if source == name)
+                self.assertEqual(scope.owned_backing(path), ("node-1", (live.st_dev, live.st_ino)))
+                backing.chmod(mode ^ 0o020)
+                with self.assertRaisesRegex(ValueError, "backing policy"):
+                    scope.owned_backing(path)
+                backing.chmod(mode)
+
     def test_nonprivate_root_and_preexisting_namespace_are_refused(self):
         os.chmod(self.temp.name, 0o755)
         with self.assertRaises(ValueError):
@@ -46,16 +70,16 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         writer = os.geteuid()
         with self.assertRaises(ValueError):
             HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1",
-                                lambda: self.held, catalog_writer_uid=writer)
+                                lambda: self.held, signer_reader_gid=self.signer_gid, catalog_writer_uid=writer)
         scope = HeldNodeDirectories(self.fd, "dev", "kind-node", "node-1",
-                                    lambda: self.held, catalog_writer_uid=writer)
+                                    lambda: self.held, signer_reader_gid=self.signer_gid, catalog_writer_uid=writer)
         self.addCleanup(scope.close)
         catalog_path = next(path for path in scope.paths if path.endswith(f"/{CATALOG_OUTPUT_CLAIM}"))
         identity = scope.owned_backing(catalog_path)
         directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
         self.assertEqual(identity[1][1], directory.stat().st_ino)
         self.assertEqual(directory.stat().st_uid, writer)
-        with self.assertRaisesRegex(ValueError, "private to its pinned owner"), scope.open_catalog_output() as output:
+        with self.assertRaisesRegex(ValueError, "backing policy"), scope.open_catalog_output() as output:
             self.assertEqual(os.fstat(output).st_ino, identity[1][1])
             os.chmod(directory, 0o750)
 
