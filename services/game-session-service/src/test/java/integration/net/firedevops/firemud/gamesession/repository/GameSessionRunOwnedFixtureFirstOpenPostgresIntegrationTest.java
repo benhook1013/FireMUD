@@ -328,7 +328,8 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     return openFixture(f, checkCurrentGuards, false);
   }
 
-  private static OpenFixture openFixture(Fixture f, boolean checkCurrentGuards, boolean checkDrain) {
+  private static OpenFixture openFixture(
+      Fixture f, boolean checkCurrentGuards, boolean checkDrain) {
     AuthoredWorldSourceEvidence source = source();
     RunOwnedInitialAdmissionLaunchEvidence evidence = launchEvidence(source);
     UUID fixtureOperationId = UUID.fromString(evidence.fixtureCapability().operationId());
@@ -648,8 +649,8 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
                   pointerVersion,
                   terminationRequestId))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
-      assertThatThrownBy(
-              () -> f.dsl.execute("UPDATE gameplay_admission_pointer SET representation_version = 4"))
+      assertThatThrownBy(() ->
+              f.dsl.execute("UPDATE gameplay_admission_pointer SET representation_version = 4"))
           .hasStackTraceContaining("Canonical OPEN pointer is immutable");
 
       Object[] exactDrain = {
