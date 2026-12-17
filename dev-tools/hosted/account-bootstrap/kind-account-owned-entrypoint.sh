@@ -79,8 +79,27 @@ projected=/run/firemud-kube-token
 protected=/var/run/secrets/firemud/account-jwt-api-token
 install -d -o root -g firemud -m 0750 "$protected"
 
+# Only the sole refresh loop owns this exact predecessor after a successful swap.
+pending_retirement=
+retire_previous_bearer() {
+  local active previous="$pending_retirement"
+  [[ -n "$previous" ]] || return 0
+  [[ "$previous" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
+  active=$(readlink "$protected/token") || return 1
+  [[ "$active" =~ ^\.\.[a-zA-Z0-9._-]+/token$ && "$active" != "$previous/token" ]] || return 1
+  [[ ! -L "$protected/$previous" ]] || return 1
+  if [[ -d "$protected/$previous" ]]; then
+    rm -f -- "$protected/$previous/token" || return 1
+    rmdir -- "$protected/$previous" || return 1
+  elif [[ -e "$protected/$previous" ]]; then
+    return 1
+  fi
+  pending_retirement=
+}
+
 refresh_bearer() {
   local generation current file staging temporary published
+  retire_previous_bearer || return 1
   generation=$(readlink "$projected/..data") || return 1
   [[ "$generation" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
   current=$(readlink "$protected/token") || current=
@@ -111,12 +130,11 @@ refresh_bearer() {
     rmdir -- "$protected/$generation"
     return 1
   fi
-  rmdir -- "$staging"
   if [[ "$current" =~ ^(\.\.[a-zA-Z0-9._-]+)/token$ ]]; then
-    local previous="${BASH_REMATCH[1]}"
-    rm -f -- "$protected/$previous/token"
-    rmdir -- "$protected/$previous"
+    pending_retirement="${BASH_REMATCH[1]}"
   fi
+  rmdir -- "$staging"
+  retire_previous_bearer
 }
 # A kubelet generation may disappear during the first copy, just as it can
 # during periodic refresh. Do not start Account without a complete token.

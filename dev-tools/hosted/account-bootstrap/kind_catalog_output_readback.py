@@ -123,6 +123,11 @@ def _catalog_family_ids(owner, catalog):
         if not isinstance(identifier, str) or not identifier or identifier in seen:
             raise ValueError(f"Invalid or duplicate runtime catalog family ID for {owner}")
         seen.add(identifier)
+        # Complete capture is still retained. Only the full-owner binding
+        # needs a resolved Entity classification; an installation label
+        # cannot supply owner resolution for an explicitly unresolved family.
+        if owner == "entity-management-service" and family.get("stateClass") == "UNRESOLVED":
+            raise ValueError("Installed Entity catalog requires owner resolution for a FRESH family")
         if _blocks_s3(owner, family):
             blocking.add(identifier)
         # The authenticated owner catalog, not the installation's proposed
