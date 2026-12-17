@@ -57,16 +57,14 @@ Automated local chains that need a retained intermediate stack must run within o
 ```bash
 bash dev-tools/validation/run-locked-gradle.sh --resource-session bash -e -c '
   source dev-tools/smoke/run-owned-compose.sh
-  source dev-tools/smoke/pre-v1-signer-fixtures.sh
   cleanup() {
     status=$?
     trap - EXIT
     trap "" INT TERM HUP
-    if ! stop_run_owned_pre_v1_compose_project \
+    if ! stop_run_owned_mtls_compose_project \
       -f docker/docker-compose.yml \
       -f docker/docker-compose.override.yml \
-      -f docker/docker-compose.grpc-mtls.override.yml \
-      -f docker/docker-compose.pre-v1-login.override.yml; then
+      -f docker/docker-compose.grpc-mtls.override.yml; then
       ((status != 0)) || status=1
     fi
     exit "$status"
@@ -102,7 +100,7 @@ Do not request mutating parity through these entrypoints; the wrappers reject `S
 
 Fresh-bootstrap and image smoke intentionally use guarded `down -v` teardown for their claimed Compose project, deleting that project's `postgres-data`, `redis-coord-data`, and `minio-data` volumes. Restart-state preserves named volumes during restart; its default final proof cleanup disposes them, while explicit `--keep-running` retains them. `devDown` preserves named volumes. This disposes a test deployment; it is not authority to reset Coordination Redis. Follow the owning [Redis reset and recovery](../design/architecture/system-architecture-redis-reset-and-recovery.md) contract for reset questions.
 
-When the run-owned canonical WebSocket proof is enabled, its client uses a dedicated mTLS certificate from the claimed Compose fixture and connects to the loopback-only Game Session listener. This is unqualified wiring, not a completed gameplay proof: the first protected `PLAY` cannot complete, so the probes do not reach `LOOK` or the reset between them. Once canonical admission succeeds, the wrapper is designed to verify the claimed project is empty, remove its generated authored-world receipt, and recreate the project under the original capability for the second probe. The authenticated receiver remains fail-closed, and the public Gateway and first-party browser bootstrap are outside this scope.
+These entrypoints exercise the existing direct backend flow, not installed protected LOGIN. The private WebSocket fixture and its mTLS listener do not claim protected LOGIN, PLAY or LOOK. Those claims require the installed proof with genuine Account and Game Session Pod receipts. The old Compose signer fixtures remain available for isolated contract tests, not as a runtime signer proof.
 
 Gradle-managed local prebuilt-image stack:
 

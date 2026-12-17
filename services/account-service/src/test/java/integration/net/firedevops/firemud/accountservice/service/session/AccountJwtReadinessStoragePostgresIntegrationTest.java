@@ -224,6 +224,80 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
   }
 
   @Test
+  void oneFixtureReceiptKeepsAnOtherwiseCompletePlanIneligibleForPromotion() throws Exception {
+    TestContext context = newTestContext(null);
+    OwnerState owner = createOwnerState(context);
+    ObservationContext observationContext =
+        inTransaction(
+            context,
+            () -> owner.readiness().readCurrentInventoryObservationContext(BINDING, owner.trust()));
+    Instant plannedAt =
+        Instant.ofEpochSecond(
+            databaseNow(context)
+                - AccountJwtReadinessProbeRepository.MAX_VALIDATOR_CACHE_AGE_SECONDS);
+    InventorySnapshot planningInventory = completeInventorySnapshot(plannedAt, observationContext);
+    ReadinessProbePlan plan =
+        inTransaction(
+            context,
+            () ->
+                owner
+                    .readiness()
+                    .planCurrent(BINDING, owner.trust(), plannedAt, planningInventory));
+    InventorySnapshot freshInventory =
+        completeInventorySnapshot(
+            Instant.ofEpochSecond(databaseClockNow(context)), observationContext);
+    Path privateMount = Files.createDirectory(tempDirectory.resolve("mixed-private"));
+    Path publicMount = Files.createDirectory(tempDirectory.resolve("mixed-public"));
+    Files.writeString(
+        privateMount.resolve("pending.key"),
+        privateBundleJson(owner.request(), owner.result(), owner.keyPair()));
+    Files.writeString(publicMount.resolve("jwks.json"), owner.desiredJwks());
+    var expectedIdentity =
+        new AccountMountedJwtSignerBundle.ExpectedIdentity(
+            BINDING.environmentId(),
+            BINDING.clusterId(),
+            BINDING.namespace(),
+            owner.result().operationId().toString(),
+            owner.result().targetGeneration(),
+            owner.result().targetKid(),
+            owner.result().publicKeyFingerprint());
+    assertThat(
+            completeRemainingProbes(
+                context,
+                owner,
+                plan,
+                freshInventory,
+                privateMount,
+                publicMount,
+                expectedIdentity,
+                true))
+        .isEqualTo(12L);
+    ReadinessProbePlan retained =
+        inTransaction(
+            context,
+            () ->
+                owner
+                    .readiness()
+                    .readCurrentPlan(BINDING, owner.trust(), owner.result().operationId()));
+    assertThat(retained.entries())
+        .allSatisfy(entry -> {
+          assertThat(entry.state()).isEqualTo(ProbeState.VERIFIED);
+          assertThat(entry.verificationReceipt().orElseThrow().receiptVersion()).isEqualTo(2);
+        });
+    assertThat(
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .readCurrentPromotionPrerequisites(
+                            BINDING, owner.trust(), owner.result().operationId(), freshInventory)))
+        .isEmpty();
+    assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(12L);
+    assertThat(count(context, "account_jwt_signer_promotion_operations")).isZero();
+  }
+
+  @Test
   void recoversDispatchedReceiptBoundPromotionAfterReadinessPlanExpiry() throws Exception {
     TestContext context = newTestContext(null);
     OwnerState owner = createOwnerState(context);
@@ -1721,6 +1795,21 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       Path publicMount,
       AccountMountedJwtSignerBundle.ExpectedIdentity expectedIdentity)
       throws Exception {
+    return completeRemainingProbes(
+        context, owner, plan, inventory, privateMount, publicMount, expectedIdentity, false);
+  }
+
+  private static long completeRemainingProbes(
+      TestContext context,
+      OwnerState owner,
+      ReadinessProbePlan plan,
+      InventorySnapshot inventory,
+      Path privateMount,
+      Path publicMount,
+      AccountMountedJwtSignerBundle.ExpectedIdentity expectedIdentity,
+      boolean firstFixtureReceipt)
+      throws Exception {
+    boolean fixturePending = firstFixtureReceipt;
     long expectedPodReceiptCount = 0;
     for (ProbeEntry planned : plan.entries()) {
       ProbeEntry current =
@@ -1792,7 +1881,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       expectedPodReceiptCount += pods.size();
       for (ExpectedPod pod : pods) {
         ProbeEntry currentEvidence = issued;
-        var acceptance = testAcceptance(currentEvidence, pod, databaseNow(context));
+        var acceptance =
+            fixturePending
+                ? fixtureAcceptance(currentEvidence, pod, databaseNow(context))
+                : testAcceptance(currentEvidence, pod, databaseNow(context));
+        fixturePending = false;
         issued =
             inTransaction(
                 context,
@@ -2548,7 +2641,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       ExpectedPod expectedPod,
       AuthenticatedAcceptance acceptance) {
     Map<String, Object> digestFields = new LinkedHashMap<>();
-    digestFields.put("domain", "account-jwt-readiness-per-pod-receipt/v1");
+    digestFields.put(
+        "domain",
+        acceptance.receiverAuthenticated()
+            ? "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2"
+            : "account-jwt-readiness-per-pod-receipt/v1");
     digestFields.put("rotationOperationId", entry.rotationOperationId().toString());
     digestFields.put("planDigest", entry.planDigest());
     digestFields.put("validatorId", entry.validatorId());
@@ -2734,6 +2831,23 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             .resultQuery("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
             .fetchOne(0, Long.class),
         "Database clock query returned no row.");
+  }
+
+  private static AuthenticatedAcceptance fixtureAcceptance(
+      ProbeEntry entry, ExpectedPod pod, long observedAtEpochSecond) {
+    var target = pod.target();
+    return AccountJwtReadinessReceiverInvocationPort.fixtureAcceptance(
+        target.podUid(),
+        target.exactPodEndpoint().orElseThrow().toString(),
+        target.image(),
+        target.verifierConfigSha256(),
+        target.canonicalServiceUri().orElseThrow(),
+        target.podLeafSpkiSha256().orElseThrow(),
+        entry.jti(),
+        entry.compactTokenSha256().orElseThrow(),
+        entry.targetKid(),
+        target.expectation(),
+        observedAtEpochSecond);
   }
 
   private static AuthenticatedAcceptance testAcceptance(
