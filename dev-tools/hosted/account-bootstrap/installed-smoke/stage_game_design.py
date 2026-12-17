@@ -187,7 +187,8 @@ def stage_game_design(repo, root, head):
         "volumeMounts": mounts,
         "ports": [{"name": "grpc", "containerPort": 6565}, {"name": "http", "containerPort": 8080}],
         "readinessProbe": {"httpGet": {"path": "/actuator/health/readiness", "port": 8080}, "periodSeconds": 3},
-        "resources": {"limits": {"memory": "960Mi", "cpu": "2"}},
+        # World inherits this container template. Reserve only the fixture startup share on the CI node.
+        "resources": {"requests": {"cpu": "150m"}, "limits": {"memory": "960Mi", "cpu": "2"}},
         "securityContext": {
             "runAsUser": 10001,
             "runAsGroup": 10001,
