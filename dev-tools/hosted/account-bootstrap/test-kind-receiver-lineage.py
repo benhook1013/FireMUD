@@ -38,6 +38,7 @@ class FixtureReceiverTest(unittest.TestCase):
             env_digest = sha256(json.dumps(env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             spec = {
                 "restartPolicy": "Always",
+                "automountServiceAccountToken": False,
                 "containers": [{"name": name, "image": image, "env": env, "restartPolicy": "Never"}],
             }
             dep = object_("Deployment", "apps/v1", name, duid, "fixture")
@@ -89,6 +90,19 @@ class FixtureReceiverTest(unittest.TestCase):
 
         self.assertEqual(self.verify(witness).pods, {name: pin.pods for name, pin in self.pins.items()})
         self.assertEqual(calls, [("ns", "node", frozenset(("deployment-1", "deployment-2")))] * 2)
+
+    def test_explicit_service_account_token_opt_out_is_required_at_each_level(self):
+        dep, rs, (pod,) = self.observed["account-service"]
+        specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
+        for level, spec in enumerate(specs):
+            with self.subTest(level=level):
+                token_opt_out = spec.pop("automountServiceAccountToken")
+                try:
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                finally:
+                    spec["automountServiceAccountToken"] = token_opt_out
+        self.verify(lambda *_: True)
 
     def test_kubernetes_omitted_empty_literal_matches_canonical_digest(self):
         dep, rs, (pod,) = self.observed["account-service"]

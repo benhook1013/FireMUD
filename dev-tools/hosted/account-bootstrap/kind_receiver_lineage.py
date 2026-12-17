@@ -107,6 +107,7 @@ def _verify_container(spec, workload, pin):
     env = container.get("env", [])
     _require(
         spec.get("restartPolicy") == "Always"
+        and spec.get("automountServiceAccountToken") is False
         and container.get("restartPolicy") == "Never"
         and not container.get("restartPolicyRules")
         and container.get("name") == workload
