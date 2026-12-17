@@ -25,6 +25,24 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
             {"owner_fact"},
         )
 
+    def test_entity_owner_retains_resolved_and_conditional_classes(self):
+        families = [
+            {"familyId": "owner_namespace", "stateClass": "S1", "freshDisposition": "PROVISIONAL_NAMESPACE"},
+            {"familyId": "owner_template", "stateClass": "S2", "freshDisposition": "TEMPLATE_MAPPING_REQUIRED"},
+            {"familyId": "holder", "stateClass": "CONDITIONAL_HOLDER", "freshDisposition": "BLOCKING_HOLDER_CLOSURE"},
+        ]
+        self.assertEqual(
+            _catalog_family_ids("entity-management-service", {"families": families}),
+            ({"owner_namespace", "owner_template", "holder"}, set(), {"holder"}),
+        )
+
+    def test_entity_owner_resolution_is_required_for_binding(self):
+        for disposition in ("BLOCKING_MIXED_NPC", "BLOCKING_ALLOCATOR_CLASS"):
+            with self.subTest(disposition=disposition):
+                owner_fact = {"familyId": "owner_fact", "stateClass": "UNRESOLVED", "freshDisposition": disposition}
+                with self.assertRaisesRegex(ValueError, "requires owner resolution"):
+                    _catalog_family_ids("entity-management-service", {"families": [owner_fact]})
+
     def test_owner_catalog_qualifies_only_a_supported_disposition(self):
         eligible = {"familyId": "owned_source", "stateClass": "NOT_PAYLOAD", "freshDisposition": "SOURCE_ONLY"}
         self.assertEqual(_catalog_family_ids("game-session-service", {"families": [eligible]}), ({"owned_source"}, set(), set()))
