@@ -35,7 +35,7 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
   @TempDir Path directory;
 
   @Test
-  void holdsTheExternalScopeThroughCurrentnessAndAcknowledgedClose() throws Exception {
+  void holdsTheExternalScopeThroughCurrentnessAndSlowAcknowledgedClose() throws Exception {
     try (var server = owner(OWNER_JSON);
         var executor = Executors.newSingleThreadExecutor()) {
       var transcript =
@@ -52,6 +52,8 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
               assertThat(input.readLine()).isEqualTo("CURRENT");
               answer(output, "OK");
               assertThat(input.readLine()).isEqualTo("CLOSE");
+              // The two-CPU installed owner took over five seconds for this last readback.
+              TimeUnit.MILLISECONDS.sleep(5_300);
               answer(output, "OK");
               return true;
             }

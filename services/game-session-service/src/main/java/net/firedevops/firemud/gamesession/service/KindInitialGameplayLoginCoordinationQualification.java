@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -16,6 +17,8 @@ import tools.jackson.databind.json.JsonMapper;
 public final class KindInitialGameplayLoginCoordinationQualification
     implements InitialGameplayLoginCoordinationQualification {
   private static final int MAX_LEASE_BYTES = 2048;
+  // The disposable Coordination owner checks both Kubernetes and native Redis on every exchange.
+  private static final Duration OWNER_EXCHANGE_TIMEOUT = Duration.ofSeconds(10);
   private static final String SCHEMA = "firemud-kind-initial-login-coordination-hold/v1";
   private static final Set<String> FIELDS =
       Set.of("schema", "runId", "protectedBindingId", "familyScope", "fence");
@@ -37,7 +40,8 @@ public final class KindInitialGameplayLoginCoordinationQualification
     if (bindingId == null || !bindingId.matches("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")) {
       throw new IllegalArgumentException("The exact installed Coordination binding is required");
     }
-    this.owner = RunOwnedFixtureOwnerHoldClient.withLatePin(socket, MAX_LEASE_BYTES);
+    this.owner =
+        RunOwnedFixtureOwnerHoldClient.withLatePin(socket, MAX_LEASE_BYTES, OWNER_EXCHANGE_TIMEOUT);
     this.runId = runId;
     this.bindingId = bindingId;
   }

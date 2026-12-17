@@ -10,7 +10,7 @@ from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, RECEIVER_MOUNT
 from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
 from kind_first_open_storage import first_open_database_reference, first_open_storage_environment
-from kind_receiver_deployments import FIRST_OPEN_PROFILE
+from kind_receiver_deployments import FIRST_OPEN_PROFILE, stage_protected_pod_uid
 
 _RECEIVERS = frozenset(("account-service", "game-session-service"))
 _OCI = re.compile(r"[^@]+@sha256:[0-9a-f]{64}\Z")
@@ -118,6 +118,20 @@ def _verify_container(spec, workload, pin):
     staged = workload == "game-session-service" and container.get("command") == RECEIVER_COMMAND
     if staged:
         marker_mount = {"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True}
+        # Compare the live shape with the renderer's exact projection contract.
+        protected = {"containers": [{}]}
+        stage_protected_pod_uid(protected)
+        (uid_volume,) = protected["volumes"]
+        (uid_mount,) = protected["containers"][0]["volumeMounts"]
+        _require(
+            [volume for volume in spec.get("volumes", []) if volume.get("name") == uid_volume["name"]] == [uid_volume]
+            and [
+                mount
+                for mount in container.get("volumeMounts", [])
+                if mount.get("name") == uid_mount["name"] or mount.get("mountPath") == uid_mount["mountPath"]
+            ]
+            == [uid_mount]
+        )
         _require(
             env[:2] == RECEIVER_IDENTITY_ENV
             and not container.get("args")
@@ -158,10 +172,13 @@ def _verify_container(spec, workload, pin):
     )
     _require(
         all(
-            entry.keys() == {"name", "value"} and bool(entry["name"]) and isinstance(entry["value"], str)
+            entry.keys() in ({"name"}, {"name", "value"})
+            and bool(entry["name"])
+            and isinstance(entry.get("value", ""), str)
             for entry in literals
         )
     )
+    literals = [{"name": entry["name"], "value": entry.get("value", "")} for entry in literals]
     _require(any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in literals))
     environment = {entry["name"]: entry["value"] for entry in literals}
     profiles = environment.get("SPRING_PROFILES_INCLUDE", "").split(",")

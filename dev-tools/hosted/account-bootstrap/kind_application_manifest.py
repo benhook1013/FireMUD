@@ -1,5 +1,6 @@
 """Compile the held-LOGIN Kind Pod definitions without applying them."""
 
+import base64
 import hashlib
 import ipaddress
 import json
@@ -9,7 +10,8 @@ from decimal import Decimal
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from kind_application_prototype import IMAGE_REFERENCE
+from kind_application_inputs import valid_kind_namespace
+from kind_application_prototype import valid_image_reference
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 if TYPE_CHECKING:
@@ -117,7 +119,7 @@ def build_kind_manifest(
     """
     workloads = mapping["workloads"]
     services = rendered["services"]
-    if not DNS_LABEL.fullmatch(namespace):
+    if not valid_kind_namespace(namespace):
         raise ValueError("the Kind namespace must be a DNS label")
     if enable_runtime_catalog_reads and namespace != "dev":
         raise ValueError("Runtime catalog readers require the exact disposable dev namespace")
@@ -127,7 +129,8 @@ def build_kind_manifest(
     ):
         raise ValueError("normalized services, mapping, and resolved inputs must cover the exact 21 workloads")
     if (
-        set(rendered) - {"name", "services", "networks", "volumes"}
+        {key for key in rendered if not (isinstance(key, str) and key.startswith("x-"))}
+        - {"name", "services", "networks", "volumes"}
         or set(rendered.get("networks", {})) != {"default"}
         or mapping["networks"] != ["default"]
         or sorted(rendered.get("volumes", {})) != sorted(mapping["namedVolumeSources"])
@@ -164,7 +167,7 @@ def build_kind_manifest(
             or plan["automountServiceAccountToken"] is not False
             or plan["controller"] is not None
             or plan["dockerAccess"] is not False
-            or not IMAGE_REFERENCE.fullmatch(plan["image"])
+            or not valid_image_reference(plan["image"])
         ):
             raise ValueError(f"{name} requires a fixed Pod and digest-pinned image")
         metadata = {"name": name, "namespace": namespace, "labels": {"firemud.dev/workload": name}}
@@ -174,7 +177,7 @@ def build_kind_manifest(
         if not set(plan["environmentKeys"]) <= environment.keys() or (
             bool(environment) != (secret is not None)
             or (secret is None and inputs["environment"][name] is not None)
-            or (secret is not None and secret.get("immutable") is not True)
+            or (secret is not None and not _matches_environment(secret, environment))
         ):
             raise ValueError(f"{name} requires an immutable environment input")
         volumes, mounts = _pod_mounts(name, service, plan, mapping["volumes"], inputs["podVolumes"][name])
@@ -222,6 +225,8 @@ def build_kind_manifest(
         if volumes:
             pod_spec["volumes"] = volumes
         if name == "game-session-service" and ANNOTATION_PREFIX + "compose-fixed-ip" in metadata["annotations"]:
+            if ("ConfigMap", RECEIVER_MARKER) in resources:
+                raise ValueError("Staged receiver marker is reserved for the run owner")
             _stage_receiver_address(pod_spec, container)
             metadata["annotations"][ANNOTATION_PREFIX + "receiver-address-marker"] = RECEIVER_MARKER
         ports = _ports(name, service)
@@ -271,6 +276,24 @@ def _configure_runtime_catalog_reader(container, name, secret):
     container["env"] = [{"name": "SPRING_APPLICATION_JSON", "value": json.dumps(settings, sort_keys=True)}]
 
 
+def _matches_environment(secret, environment):
+    data = secret.get("data", {})
+    strings = secret.get("stringData", {})
+    if (
+        secret.get("immutable") is not True
+        or secret.get("type", "Opaque") != "Opaque"
+        or not isinstance(data, dict)
+        or not isinstance(strings, dict)
+        or data.keys() & strings.keys()
+    ):
+        return False
+    try:
+        decoded = {key: base64.b64decode(value, validate=True).decode("utf-8") for key, value in data.items()}
+    except (ValueError, TypeError):
+        return False
+    return decoded | strings == environment
+
+
 def _stage_receiver_address(pod_spec, container):
     # The marker is the only optional input. The application starts only after
     # the run owner has observed and bound this same Pod's address.
@@ -304,7 +327,7 @@ def receiver_address_marker(
 
         owns_pod = isinstance(verified_receiver, VerifiedGameSessionPod) and verified_receiver.matches(pod)
     if (
-        not DNS_LABEL.fullmatch(namespace)
+        not valid_kind_namespace(namespace)
         or metadata.get("namespace") != namespace
         or not owns_pod
         or metadata.get("deletionTimestamp")

@@ -577,9 +577,6 @@ def main():
         raise ValueError("Installed Smoke requires the exact CI checkout and local image tag")
     sys.path[:0] = [str(repo / "dev-tools/hosted/account-bootstrap"), str(repo / "dev-tools/smoke")]
     qualify_installed_smoke(repo, args.run_directory, args.kind_binary, args.node_image, args.image_tag, actual)
-    if output := os.environ.get("GITHUB_OUTPUT"):
-        with open(output, "a", encoding="utf-8") as stream:
-            stream.write("held_play_phase=login\n")
 
 
 if __name__ == "__main__":

@@ -92,7 +92,7 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
         fenced_volumes = tuple(volumes)
         policy, binding = render_fence(FENCE, NODE, fenced_volumes)
         policy["metadata"].update(uid=uid(32), generation=4)
-        binding["metadata"].update(uid=uid(33))
+        binding["metadata"].update(uid=uid(33), generation=1)
         denial = {
             "apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "Forbidden", "code": 403,
             "details": {"kind": "configmaps", "name": f"{FENCE}-probe"},
@@ -108,7 +108,7 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
         )
         self.owner = CoordinationOwnerReadback(
             PROTECTION, self.transport, EPOCH, receipt, NODE, uid(10), members, primary, uid(31), FENCE,
-            FenceIdentity(uid(32), 4), FenceIdentity(uid(33), None), fenced_volumes,
+            FenceIdentity(uid(32), 4), FenceIdentity(uid(33), 1), fenced_volumes,
             lambda: self.events.append("exclusion"), self.read, self.backing.__getitem__,
         )
 

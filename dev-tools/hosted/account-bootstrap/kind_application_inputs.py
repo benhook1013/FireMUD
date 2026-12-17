@@ -3,6 +3,7 @@
 import base64
 import binascii
 import hashlib
+import json
 import re
 from copy import deepcopy
 
@@ -13,19 +14,46 @@ _ACCESS_MODES = {"ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOnc
 _PROJECTED_KINDS = {"configMap": "ConfigMap", "secret": "Secret"}
 
 
+def decode_interpolated_compose_json(serialized):
+    """Decode the escaping added by Compose v2 interpolated config JSON output.
+
+    This is the serialization boundary only. Apply it once to stdout from
+    `compose config --format json`, not to already-effective values or to a
+    render using --no-interpolate. Callers still normalize paths and volume
+    bindings separately.
+    """
+    if not isinstance(serialized, str) or re.search(r"(?<!\$)(?:\$\$)*\$(?!\$)", serialized):
+        raise ValueError("Expected dollar-escaped Compose config JSON")
+    try:
+        rendered = json.loads(serialized.replace("$$", "$"))
+    except (TypeError, ValueError):
+        raise ValueError("Expected dollar-escaped Compose config JSON") from None
+    if not isinstance(rendered, dict):
+        raise TypeError("Expected a Compose config JSON object")
+    return rendered
+
+
 def _resource_name(value):
     return isinstance(value, str) and len(value) <= 253 and all(_DNS_LABEL.fullmatch(part) for part in value.split("."))
 
 
+def valid_kind_namespace(value):
+    return isinstance(value, str) and _DNS_LABEL.fullmatch(value) is not None
+
+
+def _valid_data_key(key):
+    return (
+        isinstance(key, str)
+        and len(key) <= 253
+        and bool(_DATA_KEY.fullmatch(key))
+        and key != "."
+        and not key.startswith("..")
+    )
+
+
 def _validate_data(data, encoded=False):
     if not isinstance(data, dict) or any(
-        not isinstance(key, str)
-        or len(key) > 253
-        or not _DATA_KEY.fullmatch(key)
-        or key in {".", ".."}
-        or key.startswith("..")
-        or not isinstance(value, str)
-        for key, value in data.items()
+        not _valid_data_key(key) or not isinstance(value, str) for key, value in data.items()
     ):
         raise ValueError("Invalid immutable resource data")
     try:
@@ -115,7 +143,7 @@ def _quantity(value):
         return value > 0
     if not isinstance(value, str):
         return False
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[numkKMGTPE]|[KMGTPE]i)?", value)
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+|[numkMGTPE]|[KMGTPE]i)?", value)
     return bool(match and any(digit in "123456789" for digit in match[1]))
 
 
@@ -236,7 +264,7 @@ def resolve_kind_inputs(namespace, rendered, mapping, volume_bindings, *, resour
     payloads, and local storage. Claim sharing assumes one Kind worker node.
     The run owner establishes storage-class and pre-bound volume custody.
     """
-    if not isinstance(namespace, str) or not _DNS_LABEL.fullmatch(namespace):
+    if not valid_kind_namespace(namespace):
         raise ValueError("Input namespace must be a Kubernetes DNS label")
     services = rendered.get("services")
     workloads = mapping["workloads"]
@@ -257,11 +285,7 @@ def resolve_kind_inputs(namespace, rendered, mapping, volume_bindings, *, resour
         if not isinstance(values, dict) or set(workload["environmentKeys"]) - values.keys():
             raise ValueError(f"Missing normalized environment for {name}")
         if any(
-            not isinstance(key, str)
-            or len(key) > 253
-            or not _ENV_KEY.fullmatch(key)
-            or not isinstance(value, str)
-            or "\0" in value
+            not _valid_data_key(key) or not _ENV_KEY.fullmatch(key) or not isinstance(value, str) or "\0" in value
             for key, value in values.items()
         ):
             raise ValueError(f"Invalid normalized environment for {name}")

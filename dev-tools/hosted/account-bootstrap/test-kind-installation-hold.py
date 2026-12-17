@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from threading import Thread
+from unittest.mock import MagicMock, patch
 
 from kind_installation_hold import KindInstallationHold, private_hold_socket
 
@@ -15,9 +16,11 @@ PIN = f"sha256:{hashlib.sha256(ARTIFACT).hexdigest()}"
 
 
 class KindInstallationHoldTest(unittest.TestCase):
-    def start_exchange(self, hold):
+    def start_exchange(self, hold, *, queue_acquire=False):
         client, owner = socket.socketpair()
         client.settimeout(2)
+        if queue_acquire:
+            client.sendall(b"ACQUIRE\n")
         worker = Thread(target=hold.serve, args=(owner,), kwargs={"idle_seconds": 2}, daemon=True)
         worker.start()
         self.addCleanup(worker.join, 3)
@@ -50,7 +53,7 @@ class KindInstallationHoldTest(unittest.TestCase):
             self.assertEqual(response.read(len(ARTIFACT)), ARTIFACT)
         worker.join(3)
         self.assertFalse(worker.is_alive())
-        client, _ = self.start_exchange(held)
+        client, _ = self.start_exchange(held, queue_acquire=True)
         with client, client.makefile("rb") as response:
             self.assertEqual(response.readline(), b"UNAVAILABLE\n")
 
@@ -71,9 +74,30 @@ class KindInstallationHoldTest(unittest.TestCase):
             client.sendall(b"CURRENT\n")
             self.assertEqual(response.readline(), b"UNAVAILABLE\n")
         worker.join(3)
-        client, _ = self.start_exchange(hold)
+        ready = True
+        client, _ = self.start_exchange(hold, queue_acquire=True)
         with client, client.makefile("rb") as response:
             self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+
+    def test_refusal_write_failure_does_not_escape_the_owner_loop(self):
+        held = KindInstallationHold(ARTIFACT, PIN, lambda: None)
+        held._uncertain = True
+        connection = MagicMock()
+        connection.sendall.side_effect = BrokenPipeError
+        held.serve(connection)
+        connection.sendall.assert_called_once_with(b"UNAVAILABLE\n")
+
+    def test_cleanup_preserves_an_unrelated_replacement_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "hold"
+            socket_context = MagicMock()
+            listener = socket_context.__enter__.return_value
+            listener.bind.side_effect = lambda _path: path.write_text("bound fixture")
+            with patch("kind_installation_hold.socket.socket", return_value=socket_context):
+                with private_hold_socket(path):
+                    path.rename(path.with_name("old"))
+                    path.write_text("replacement fixture")
+            self.assertEqual(path.read_text(), "replacement fixture")
 
     def test_listener_is_owner_only_and_removed_at_end_of_local_scope(self):
         with tempfile.TemporaryDirectory() as directory:
