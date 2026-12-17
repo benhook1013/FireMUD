@@ -13,6 +13,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.util.UUID;
 import net.firedevops.firemud.cache.LookCacheService;
 import net.firedevops.firemud.cache.ScreenBufferService;
 import net.firedevops.firemud.common.conflict.ConflictTracker;
@@ -471,6 +472,43 @@ class GameInstanceServiceLifecycleIntegrationTest {
 
     assertThat(repository.findById(instanceId)).isPresent();
     assertThat(repository.findById(instanceId).orElseThrow().getStatus()).isEqualTo("RUNNING");
+    verify(sessionStateService).deleteState(42L, instanceId);
+  }
+
+  @Test
+  void retainedOrdinaryStopPersistsItsOriginalWorldDispatchBeforeRemoteWork() {
+    GameInstance instance = new GameInstance();
+    instance.setTenantId(42L);
+    instance.setRuntimeVersion("1.0.0");
+    instance.setScriptPatchVersion("patch-1");
+    instance.setScriptPinEpoch(1L);
+    instance.setScriptPatchPinnedControlPlaneRequestId("pin-request-1");
+    instance.setOwnerAccountId(100L);
+    instance.setStatus("RUNNING");
+    instance = repository.saveAndFlush(instance);
+    UUID requestId = UUID.randomUUID();
+    instance.setStatus("STOPPING");
+    instance.setStopRequestId(requestId);
+    long instanceId = repository.saveAndFlush(instance).getId();
+
+    String expectedDispatch = "session-stop-" + requestId;
+    when(worldManagementClient.terminateWorldInstance(
+            42L, instanceId, 2L, expectedDispatch, "session stop requested"))
+        .thenAnswer(call -> {
+          GameInstance retained = repository.findById(instanceId).orElseThrow();
+          assertThat(retained.getStopRequestId()).isEqualTo(requestId);
+          assertThat(retained.getStopExpectedActiveEpoch()).isEqualTo(2L);
+          assertThat(retained.getStatus()).isEqualTo("STOPPING");
+          throw new IllegalStateException("World response unavailable");
+        });
+
+    assertThatThrownBy(() -> service.stopSession(instanceId))
+        .hasMessage("world termination authority unavailable");
+
+    GameInstance unresolved = repository.findById(instanceId).orElseThrow();
+    assertThat(unresolved.getStopRequestId()).isEqualTo(requestId);
+    assertThat(unresolved.getStopExpectedActiveEpoch()).isEqualTo(2L);
+    assertThat(unresolved.getStatus()).isEqualTo("STOPPING");
     verify(sessionStateService).deleteState(42L, instanceId);
   }
 
