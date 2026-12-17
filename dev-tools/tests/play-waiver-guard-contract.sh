@@ -25,6 +25,7 @@ assert str(guard.get("continue-on-error", "false")).lower() == "false"
 assert guard["env"] == {
     "RUNTIME_SMOKE_REQUIRED": "${{ needs.image-meta.outputs.runtime_smoke_required }}",
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
+    "RUNTIME_HELD_PLAY_PHASE": "${{ steps.runtime-smoke.outputs.held_play_phase }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
     "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
     "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",
@@ -247,6 +248,8 @@ const label = [{name: "canonical-play-transition"}];
     {...waiver, RUNTIME_CLEANUP_OUTCOME: "failure"},
     {...waiver, RUNTIME_SMOKE_OUTCOME: "cancelled"},
     {RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_CLEANUP_OUTCOME: "skipped"},
+    {RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: "before-first-open"},
+    {RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: "login"},
   ]) {
     r = await run(env, label);
     assert.equal(r.failures.length, 1, `must fail: ${JSON.stringify(env)}`);
