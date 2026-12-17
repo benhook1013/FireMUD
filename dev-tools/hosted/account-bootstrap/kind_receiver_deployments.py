@@ -41,6 +41,7 @@ def build_receiver_deployments(
     inputs: dict[str, ReceiverDeploymentInput],
     *,
     catalog_capture_request_id: UUID | None = None,
+    catalog_writer_uid: int | None = None,
 ) -> dict[str, dict]:
     """Render the two authored fixed Pod templates with independently pinned literal settings.
 
@@ -51,6 +52,12 @@ def build_receiver_deployments(
         raise ValueError("Receiver Deployments require the exact namespace and receiver pair")
     if catalog_capture_request_id is not None and namespace != "dev":
         raise ValueError("Game Session catalog capture requires the disposable dev namespace")
+
+    if catalog_capture_request_id is not None:
+        if type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**32 - 1:
+            raise ValueError("Game Session catalog capture requires the retained nonroot writer UID")
+    elif catalog_writer_uid is not None:
+        raise ValueError("Catalog writer UID requires a capture request")
 
     deployments = {}
     for name, pod in pods.items():
@@ -122,6 +129,12 @@ def build_receiver_deployments(
         if staged:
             stage_protected_pod_uid(template_spec)
         if capture is not None:
+            security = template_container.setdefault("securityContext", {})
+            pod_user = template_spec.get("securityContext", {}).get("runAsUser")
+            current = security.get("runAsUser", pod_user)
+            if current is not None and (type(current) is not int or current != catalog_writer_uid):
+                raise ValueError("Game Session identity differs from its retained catalog writer UID")
+            security.update(runAsUser=catalog_writer_uid, runAsNonRoot=True)
             _mount_catalog_output(template_spec, template_container)
         template_metadata = deepcopy({"labels": labels, "annotations": annotations})
         deployments[name] = {

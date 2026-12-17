@@ -181,7 +181,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             build_installed_play_manifest(**self.arguments, catalog_capture_request_id=request)
         with self.assertRaisesRegex(ValueError, "exact retained output backing"):
             build_installed_play_manifest(
-                **self.arguments, catalog_capture_request_id=request, world_socket_owner_uid=10001,
+                **self.arguments, catalog_capture_request_id=request, world_socket_owner_uid=10001, catalog_writer_uid=10001,
             )
         catalog_pv, catalog_claim = shared_backing_declarations("dev", "node", catalog_output=True)[-1]
         retained = (*self.arguments["retained_stages"],
@@ -203,7 +203,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
         manifest = build_installed_play_manifest(
             **dict(self.arguments, retained_stages=retained, prebound_claims=claims, receiver_inputs=receivers),
             catalog_capture_request_id=request,
-            world_socket_owner_uid=10001,
+            world_socket_owner_uid=10001, catalog_writer_uid=10001,
         )
         world = yaml.safe_load(manifest.workload_stages["world-management-service"])
         self.assertEqual(world["spec"]["containers"][0]["securityContext"]["runAsUser"], 10001)
@@ -236,7 +236,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires fixture-only Spring profiles"):
             build_installed_play_manifest(
                 **dict(self.arguments, retained_stages=retained, prebound_claims=claims, receiver_inputs=receivers),
-                catalog_capture_request_id=request, world_socket_owner_uid=10001,
+                catalog_capture_request_id=request, world_socket_owner_uid=10001, catalog_writer_uid=10001,
             )
 
         self.assertFalse(_uses_catalog_output_claim(world["spec"]))

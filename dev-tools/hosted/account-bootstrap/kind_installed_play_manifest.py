@@ -149,6 +149,7 @@ def build_installed_play_manifest(
     account_stage: AccountApiProjectionStage,
     catalog_capture_request_id: UUID | None = None,
     world_socket_owner_uid: int | None = None,
+    catalog_writer_uid: int | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -224,6 +225,7 @@ def build_installed_play_manifest(
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
+        catalog_writer_uid=catalog_writer_uid,
     )
     _stage_account(deployments["account-service"], account_stage)
     verify_account_api_projection_stage(
