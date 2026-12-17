@@ -1431,5 +1431,35 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         ])
 
 
+class NativeCurrentReadDeadlineTest(unittest.TestCase):
+    def test_scoped_kubectl_read_caps_and_refuses_prelaunch_at_expiry(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        kube = ["kubectl", "--request-timeout=8s"]
+
+        def serve(_connection, *, idle_seconds):
+            self.assertEqual(3, idle_seconds)
+            return world._read_current_resource_list(kube, ("pods",))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(7, 10)),
+            patch.object(world.subprocess, "check_output", return_value=b'{"items": []}') as invoke,
+        ):
+            self.assertEqual(
+                world._read_current_resource_list(kube, ("pods",)), {"items": []},
+            )
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 3, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 3, 10)
+            self.assertEqual([c.kwargs["timeout"] for c in invoke.call_args_list], [15, 3])
+            self.assertEqual(invoke.call_args.args[0], [
+                "kubectl", "--request-timeout=3000ms", "get", "pods", "-o", "json",
+            ])
+            self.assertEqual(kind_serial_hold.current_read_seconds(15), 15)
+
+
 if __name__ == "__main__":
     unittest.main()

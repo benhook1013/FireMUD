@@ -4,10 +4,31 @@ import os
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from threading import Event, Timer
 
 from kind_application_owner import is_exact_terminal_evidence
 from kind_installation_hold import hold_digest_identity, private_hold_socket, publish_hold_digest
+
+_CURRENT_DEADLINE = ContextVar("fixture_current_owner_deadline", default=None)
+
+
+def current_read_seconds(cap):
+    deadline = _CURRENT_DEADLINE.get()
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TerminalHoldUnavailable("native CURRENT read exceeded the fixture hold deadline")
+    return min(cap, remaining)
+
+
+def _serve_current(hold, connection, idle_seconds, deadline):
+    token = _CURRENT_DEADLINE.set(deadline)
+    try:
+        hold.serve(connection, idle_seconds=idle_seconds)
+    finally:
+        _CURRENT_DEADLINE.reset(token)
 
 
 class TerminalHoldUnavailable(RuntimeError):
@@ -152,7 +173,10 @@ def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, 
                 timer = Timer(remaining, _interrupt, args=(connection,))
                 timer.daemon = True
                 timer.start()
-                receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining))
+                if terminal_deadline:
+                    receiver = executor.submit(_serve_current, hold, connection, min(idle, remaining), deadline)
+                else:
+                    receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining))
                 try:
                     while terminal is None:
                         remaining = deadline - time.monotonic()

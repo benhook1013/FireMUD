@@ -24,7 +24,7 @@ from kind_first_open_lifecycle import first_open_owner_families
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
-from kind_serial_hold import terminal_read_seconds
+from kind_serial_hold import current_read_seconds, terminal_read_seconds
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
@@ -38,6 +38,18 @@ from kind_world_socket_backing import (
 )
 
 _HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
+
+
+def _read_current_resource_list(kube, resources):
+    timeout = current_read_seconds(15)
+    request_ms = min(8_000, int(timeout * 1_000))
+    if request_ms <= 0:
+        raise TimeoutError("native CURRENT resource-list budget exhausted")
+    command = [
+        f"--request-timeout={request_ms}ms" if arg == "--request-timeout=8s" and request_ms < 8_000 else arg
+        for arg in kube
+    ] + ["get", *resources, "-o", "json"]
+    return json.loads(subprocess.check_output(command, timeout=timeout))
 
 
 def application_endpoint_witness(resource, services, pods, node):
@@ -174,7 +186,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             )
         return expected == live
 
-    def actual_objects():
+    def actual_objects(*, current_scope=False):
         # The fixture administrator owns this one cluster. No returned payload is printed.
         items = {}
         for resources in (
@@ -183,7 +195,13 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             ),
             ("nodes,persistentvolumes,namespaces,clusterroles,clusterrolebindings",),
         ):
-            items.update({oid(x): x for x in read(*resources)["items"]})
+            if current_scope:
+                # These existing GETs never mutate. Preserve the kube API cap
+                # and reap the local child when the owner has less time left.
+                observed = _read_current_resource_list(kube, resources)
+            else:
+                observed = read(*resources)
+            items.update({oid(x): x for x in observed["items"]})
         return items
 
     @lru_cache(maxsize=32)
@@ -720,7 +738,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         def verify_installation(artifact, path):
             assert path == home / SOCKET_NAME
             check_fence()
-            observed = actual_objects()
+            observed = actual_objects(current_scope=True)
             assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
             assert observe_application_endpoints(observed, lineage) == application_routes, (
                 "Installed application endpoints changed under the hold"
