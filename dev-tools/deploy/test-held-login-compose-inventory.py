@@ -90,7 +90,8 @@ class HeldLoginComposeInventoryTest(unittest.TestCase):
         self.assertEqual(set(config["services"]), set(inventory["workloadDeclarations"]))
         for declaration in inventory["workloadDeclarations"].values():
             self.assertTrue(declaration["responsibility"])
-            for path in declaration.get("sourceEvidence", []):
+            self.assertTrue(declaration["sourceEvidence"])
+            for path in declaration["sourceEvidence"]:
                 self.assertTrue((ROOT / path).exists(), path)
 
 

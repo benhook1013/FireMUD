@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Base64;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
@@ -24,7 +25,6 @@ import tools.jackson.databind.json.JsonMapper;
 
 class RunOwnedRuntimeCatalogOutputTest {
   private static final UUID REQUEST_ID = UUID.fromString("6b539665-4065-4afb-813c-869250486adb");
-  private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final byte[] WORLD_CATALOG =
       """
       {"schema":"world-runtime-family-catalog/v1","owner":"world-management-service","catalogEpoch":"11",
@@ -63,16 +63,25 @@ class RunOwnedRuntimeCatalogOutputTest {
             "automation-scripting-service",
             "social-groups-service",
             "game-session-service");
-    var world = sources.get("world-management-service");
-    assertThat(world.propertyNames())
-        .containsExactly("catalogEpoch", "catalogDigest", "exactFrame");
-    assertThat(world.get("catalogEpoch").isIntegralNumber()).isTrue();
-    assertThat(world.get("catalogEpoch").asLong()).isEqualTo(11);
-    assertThat(world.get("catalogDigest").asString()).isEqualTo(captured.world().catalogDigest());
-    String base64 = world.get("exactFrame").asString();
-    byte[] frame = Base64.getDecoder().decode(base64);
-    assertThat(frame).isEqualTo(captured.world().exactFrame().toByteArray());
-    assertThat(base64).isEqualTo(Base64.getEncoder().encodeToString(frame));
+    Map.of(
+            "world-management-service", captured.world(),
+            "entity-management-service", captured.entity(),
+            "automation-scripting-service", captured.automation(),
+            "social-groups-service", captured.social(),
+            "game-session-service", captured.gameSession())
+        .forEach((owner, expected) -> {
+          var source = sources.get(owner);
+          assertThat(source.propertyNames())
+              .containsExactly("catalogEpoch", "catalogDigest", "exactFrame");
+          assertThat(source.get("catalogEpoch").isIntegralNumber()).isTrue();
+          assertThat(source.get("catalogEpoch").asLong()).isEqualTo(expected.catalogEpoch());
+          assertThat(source.get("catalogDigest").asString()).isEqualTo(expected.catalogDigest());
+          assertThat(source.get("exactFrame").asString())
+              .isEqualTo(Base64.getEncoder().encodeToString(expected.exactFrame().toByteArray()));
+        });
+    byte[] frame =
+        Base64.getDecoder()
+            .decode(sources.get("world-management-service").get("exactFrame").asString());
     assertThat(WorldRuntimeFamilyCatalogCodec.evidenceFromStored(frame))
         .isEqualTo(captured.world().evidence());
     assertThat(Files.getPosixFilePermissions(path))
@@ -191,6 +200,9 @@ class RunOwnedRuntimeCatalogOutputTest {
 
   private static <E> SourceSnapshot<E> sampleSource(int epoch) {
     return new SourceSnapshot<>(
-        null, ByteString.copyFrom(new byte[] {(byte) epoch}), epoch, DIGEST);
+        null,
+        ByteString.copyFrom(new byte[] {(byte) epoch}),
+        epoch,
+        "sha256:" + Integer.toHexString(epoch).repeat(32));
   }
 }

@@ -6,6 +6,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog;
@@ -140,16 +141,33 @@ public final class RunOwnedRuntimeCatalogCapture {
   }
 
   private static <E> E readAfterPossibleCommit(Supplier<E> read) {
-    try {
-      return read.get();
-    } catch (StatusRuntimeException failure) {
-      if (failure.getStatus().getCode() != Status.Code.DEADLINE_EXCEEDED) {
-        throw failure;
+    boolean deadlineRetried = false;
+    long startupDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    for (; ; ) {
+      try {
+        return read.get();
+      } catch (StatusRuntimeException failure) {
+        // An owner can commit just before a deadline. Retry that exact request once.
+        if (failure.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED && !deadlineRetried) {
+          deadlineRetried = true;
+          continue;
+        }
+        if (failure.getStatus().getCode() != Status.Code.UNAVAILABLE
+            || startupDeadline - System.nanoTime() <= 0) {
+          throw failure;
+        }
+        // Marker publication can precede the listener. Do not change the bound identity,
+        // and never retry authorization, provenance, or catalog validation refusals.
+        try {
+          TimeUnit.MILLISECONDS.sleep(250);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw Status.CANCELLED
+              .withDescription("Fixture catalog capture interrupted")
+              .asRuntimeException();
+        }
       }
     }
-    // The owner may have committed the immutable result just before the deadline.
-    // Retry once with the same bound request and the client's existing deadline.
-    return read.get();
   }
 
   private static <E, R> E requireExactEvidence(E evidence, R expected, Function<E, R> request) {
