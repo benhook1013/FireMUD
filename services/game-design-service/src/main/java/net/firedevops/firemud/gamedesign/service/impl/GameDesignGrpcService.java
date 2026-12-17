@@ -1057,10 +1057,32 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               launchDescriptorErrorCode(ex.getMessage(), true),
               ex.getMessage()));
     } catch (Exception ex) {
+      if (launchDescriptorStorageUnavailable(ex)) {
+        responseObserver.onError(
+            Status.UNAVAILABLE
+                .withDescription("Launch descriptor storage is unavailable")
+                .asRuntimeException());
+        return;
+      }
       builder.setError(GrpcAppErrors.internal(meterRegistry, logger, "GetLaunchDescriptor", ex));
     }
     responseObserver.onNext(builder.build());
     responseObserver.onCompleted();
+  }
+
+  private static boolean launchDescriptorStorageUnavailable(Exception failure) {
+    boolean resourceFailure = false;
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
+        String state = sql.getSQLState();
+        return state.startsWith("08")
+            || "57P01".equals(state)
+            || "57P02".equals(state)
+            || "57P03".equals(state);
+      }
+      resourceFailure |= cause instanceof DataAccessResourceFailureException;
+    }
+    return resourceFailure;
   }
 
   @Override

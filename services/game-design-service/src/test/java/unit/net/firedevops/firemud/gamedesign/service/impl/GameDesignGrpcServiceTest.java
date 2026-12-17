@@ -1640,6 +1640,83 @@ class GameDesignGrpcServiceTest {
   }
 
   @Test
+  void exactLaunchDescriptorReadOnlyRetriesSpecificStorageOutage() {
+    List<RuntimeException> failures =
+        List.of(
+            new org.jooq.exception.DataAccessException(
+                "private storage details", new java.sql.SQLException("connection lost", "08006")),
+            new org.springframework.transaction.CannotCreateTransactionException(
+                "private storage details",
+                new org.springframework.dao.DataAccessResourceFailureException(
+                    "data source unavailable")),
+            new org.jooq.exception.DataAccessException(
+                "private storage details", new java.sql.SQLException("query rejected", "23514")),
+            new IllegalStateException("unexpected owner bug"));
+    var request = launchRequest("cp-outage-read");
+    var evidence = launchEvidence(request);
+    UUID readId = UUID.fromString("32345678-1234-4234-8234-123456789abc");
+    var readRequest =
+        GetLaunchDescriptorRequest.newBuilder()
+            .setRequestId(readId.toString())
+            .setCanonicalTenantId(CANONICAL_TENANT_ID.toString())
+            .setWorldSlug("silver-march")
+            .setControlPlaneRequestId("cp-outage-read")
+            .setExpectedRequestDigest(evidence.requestDigest())
+            .setExpectedResultDigest(evidence.resultDigest())
+            .build();
+
+    Mockito.when(
+            launchDescriptorService.getLaunchDescriptor(
+                readId,
+                CANONICAL_TENANT_ID,
+                "silver-march",
+                "cp-outage-read",
+                evidence.requestDigest(),
+                evidence.resultDigest()))
+        .thenThrow(failures.toArray(RuntimeException[]::new))
+        .thenReturn(launchDto(evidence));
+    for (int i = 0; i < failures.size() + 1; i++) {
+      AtomicReference<GetLaunchDescriptorResponse> response = new AtomicReference<>();
+      AtomicReference<Throwable> error = new AtomicReference<>();
+      underLaunchPeer(
+          "world-management-service",
+          () ->
+              service.getLaunchDescriptor(
+                  readRequest,
+                  new StreamObserver<>() {
+                    @Override
+                    public void onNext(GetLaunchDescriptorResponse value) {
+                      response.set(value);
+                    }
+
+                    @Override
+                    public void onError(Throwable failure) {
+                      error.set(failure);
+                    }
+
+                    @Override
+                    public void onCompleted() {}
+                  }));
+      if (i < 2) {
+        assertEquals(null, response.get());
+        assertEquals(
+            io.grpc.Status.Code.UNAVAILABLE, io.grpc.Status.fromThrowable(error.get()).getCode());
+        assertEquals(
+            "Launch descriptor storage is unavailable",
+            io.grpc.Status.fromThrowable(error.get()).getDescription());
+      } else if (i < failures.size()) {
+        assertEquals(null, error.get());
+        assertEquals("INTERNAL", response.get().getError().getCode());
+      } else {
+        assertEquals(null, error.get());
+        assertEquals(
+            evidence.resultDigest(),
+            response.get().getLaunchDescriptor().getAuthoredWorldBinding().getResultDigest());
+      }
+    }
+  }
+
+  @Test
   void resolveLaunchDescriptorRejectsUnknownFieldsBeforeOwnerRead() {
     var request =
         resolveRequest("cp-unknown").toBuilder()
