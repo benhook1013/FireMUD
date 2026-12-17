@@ -23,6 +23,16 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.accountservice.client.GameDesignFreshTenantIdentityClient;
+import net.firedevops.firemud.accountservice.data.RunOwnedFixtureDemoTenantEnrollmentDriver;
+import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
+import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantEntitlementOutboxRepository;
+import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
+import net.firedevops.firemud.accountservice.service.FreshTenantIdentityEnrollmentService;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
@@ -60,6 +70,8 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.DefaultApplicationArguments;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
@@ -102,6 +114,183 @@ class RunOwnedFixtureOwnerCompositionCrossServiceTest extends TestDataSeederInte
   @Container
   static PostgreSQLContainer<?> composedWorldPostgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void accountEnrollmentValidatesImmutableFixtureRefusalLimit(
+      boolean mismatchedLimit, @TempDir Path work) throws Exception {
+    var fixture = prepareFixture(work);
+    configureSeeder(fixture);
+    seeder.run(new DefaultApplicationArguments(new String[] {}));
+    var capability =
+        net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec
+            .parseCapability(Files.readAllBytes(fixture.capabilityPath()));
+    var receipt =
+        net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec
+            .parseSourceReceipt(Files.readAllBytes(fixture.receiptPath()), capability);
+    var tenant = receipt.creationEvidence().canonicalTenantId();
+
+    var designLeaf =
+        issueFixedReadLeaf(
+            fixture,
+            "account-enrollment-design",
+            "spiffe://firemud/ns/dev/sa/game-design-service",
+            true);
+    var accountLeaf =
+        issueFixedReadLeaf(
+            fixture,
+            "account-enrollment-client",
+            "spiffe://firemud/ns/dev/sa/account-service",
+            false);
+    var channels = new CopyOnWriteArrayList<ManagedChannel>();
+    var rpc =
+        net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc
+            .getResolveFreshTenantCreationMethod();
+    Server server =
+        fixedProductionServer(
+            fixture,
+            designLeaf,
+            Set.of(rpc.getFullMethodName()),
+            new net.firedevops.firemud.gamedesign.service.impl.TenantIdentityGrpcService(
+                creationRepository, NAMESPACE));
+    try (var accountPostgres = new PostgreSQLContainer<>(TestContainerImages.postgres())) {
+      accountPostgres.start();
+      var account = composedOwnerDatabase(accountPostgres, "account-service", "account_service");
+      var endpoints = new ServiceEndpointsProperties();
+      endpoints.setGameDesignService("127.0.0.1:" + server.getPort());
+      var client =
+          new GameDesignFreshTenantIdentityClient(
+              endpoints,
+              fixedReadTls(fixture, accountLeaf.certificate(), accountLeaf.privateKey()),
+              composedChannelFactory(channels),
+              NAMESPACE);
+      client.init();
+      var dsl = account.dsl();
+      var identity = new FreshTenantIdentityAssociationRepository(dsl, NAMESPACE);
+      var generations = new AccountAuthorityGenerationRepository(dsl);
+      var outbox = new AccountTenantEntitlementOutboxRepository(dsl);
+      var tenantEvents =
+          new AccountTenantAuthorityEventRepository(
+              dsl, new AccountAuthorityOutboxRepository(dsl), outbox, identity, generations);
+      var demos =
+          new AccountDemoTenantEntitlementRepository(
+              dsl, identity, generations, outbox, tenantEvents);
+      var tx =
+          new org.springframework.transaction.support.TransactionTemplate(account.transactions());
+      tx.setPropagationBehavior(
+          org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+      tx.setIsolationLevel(
+          org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
+      var enrollment = new FreshTenantIdentityEnrollmentService(client, identity, generations, tx);
+      if (mismatchedLimit) {
+        // Retain the same legitimate fixture birth and a different immutable owner limit, but
+        // no demo entitlement; this isolates budget validation from capacity-birth validation.
+        enrollment.enrollAndInitialize(
+            receipt.creationEvidence().creationRequestId(),
+            receipt.creationEvidence().requestDigest(),
+            creation -> {
+              dsl.execute(
+                  "INSERT INTO account_run_owned_fixture_capacity_birth"
+                      + " (tenant_uuid, fixture_operation_id, run_id, compose_project,"
+                      + " creation_evidence_digest, fixture_policy_evidence_digest)"
+                      + " VALUES (?, ?, ?, ?, ?, ?)",
+                  tenant,
+                  creation.creationRequestId(),
+                  fixture.runId(),
+                  fixture.composeProjectName(),
+                  creation.evidenceDigest(),
+                  receipt.fixturePolicySeal().evidenceDigest());
+              new AccountCapacityRefusalBudgetRepository(dsl).provision(tenant, 127);
+            });
+      }
+      var retainedBudget =
+          mismatchedLimit
+              ? dsl.fetchSingle(
+                      "SELECT *, xmin::text AS row_version FROM account_capacity_origin_refusal_budget"
+                          + " WHERE tenant_uuid = ?",
+                      tenant)
+                  .intoMap()
+              : null;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        var driver =
+            new RunOwnedFixtureDemoTenantEnrollmentDriver(
+                enrollment,
+                demos,
+                dsl,
+                true,
+                fixture.capabilityPath(),
+                fixture.receiptPath(),
+                fixture.runId(),
+                fixture.composeProjectName());
+        driver.enrollWhenReady();
+        assertThat(driver.enrolled())
+            .as("Account enrollment pass %s", attempt + 1)
+            .isEqualTo(!mismatchedLimit);
+        var retainedIdentity = tx.execute(status -> identity.read(tenant));
+        assertThat(retainedIdentity).contains(receipt.creationEvidence());
+        assertThat(
+                dsl.fetch(
+                    "SELECT fixture_operation_id, run_id, compose_project, creation_evidence_digest,"
+                        + " fixture_policy_evidence_digest FROM account_run_owned_fixture_capacity_birth"
+                        + " WHERE tenant_uuid = ?",
+                    tenant))
+            .singleElement()
+            .satisfies(row -> {
+              assertThat(row.get("fixture_operation_id", UUID.class))
+                  .isEqualTo(receipt.creationEvidence().creationRequestId());
+              assertThat(row.get("run_id", String.class)).isEqualTo(fixture.runId());
+              assertThat(row.get("compose_project", String.class))
+                  .isEqualTo(fixture.composeProjectName());
+              assertThat(row.get("creation_evidence_digest", String.class))
+                  .isEqualTo(receipt.creationEvidence().evidenceDigest());
+              assertThat(row.get("fixture_policy_evidence_digest", String.class))
+                  .isEqualTo(receipt.fixturePolicySeal().evidenceDigest());
+            });
+        assertThat(
+                dsl.fetch(
+                    "SELECT creation_evidence_digest FROM account_tenant_capacity_usage"
+                        + " WHERE tenant_uuid = ? AND fixture_birth_tenant_uuid = ?"
+                        + " AND owner_service = 'game-session-service'",
+                    tenant,
+                    tenant))
+            .singleElement()
+            .satisfies(row ->
+                assertThat(row.get(0, String.class))
+                    .isEqualTo(receipt.creationEvidence().evidenceDigest()));
+        assertThat(
+                dsl.fetch(
+                    "SELECT maximum_refusals FROM account_capacity_origin_refusal_budget"
+                        + " WHERE tenant_uuid = ?",
+                    tenant))
+            .singleElement()
+            .satisfies(row ->
+                assertThat(row.get(0, Integer.class)).isEqualTo(mismatchedLimit ? 127 : 128));
+        assertThat(dsl.fetchCount(org.jooq.impl.DSL.table("account_demo_tenant_entitlements")))
+            .isEqualTo(mismatchedLimit ? 0 : 1);
+        assertThat(
+                dsl.fetchCount(
+                    org.jooq.impl.DSL.table("account_demo_tenant_entitlement_operations")))
+            .isEqualTo(mismatchedLimit ? 0 : 1);
+        assertThat(
+                dsl.fetchCount(org.jooq.impl.DSL.table("account_tenant_entitlement_outbox_events")))
+            .isEqualTo(mismatchedLimit ? 0 : 1);
+        if (mismatchedLimit) {
+          assertThat(
+                  dsl.fetchSingle(
+                          "SELECT *, xmin::text AS row_version FROM account_capacity_origin_refusal_budget"
+                              + " WHERE tenant_uuid = ?",
+                          tenant)
+                      .intoMap())
+              .isEqualTo(retainedBudget);
+        }
+        assertThat(dsl.fetchCount(org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
+            .isZero();
+      }
+    } finally {
+      channels.forEach(ManagedChannel::shutdownNow);
+      server.shutdownNow();
+    }
+  }
 
   @Test
   void actualProducerAndCanonicalOwnersComposeOverMutualTlsOwnerReads(@TempDir Path testDirectory)
