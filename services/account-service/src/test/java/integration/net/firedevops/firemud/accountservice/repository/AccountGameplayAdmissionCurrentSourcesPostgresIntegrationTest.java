@@ -116,7 +116,6 @@ import net.firedevops.firemud.accountservice.service.session.AccountGameplayDele
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeKeyring;
 import net.firedevops.firemud.accountservice.service.session.AccountSelectedGameplayAuthorityProjection;
-import net.firedevops.firemud.accountservice.service.session.LettuceAccountCoordinationPinnedConnectionProvider;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
@@ -4251,7 +4250,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     private RedisClient bootstrapClient;
     private RedisClient issuerOwnerClient;
-    private LettuceAccountCoordinationPinnedConnectionProvider accountProvider;
+    private RedisClient accountOwnerClient;
     private AccountGameplayDelegationRedisClient accountClient;
 
     static PhysicalRedisFixture start() throws InterruptedException {
@@ -4293,11 +4292,12 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
                   AccountGameplayDelegationRedisClient.REQUIRED_ACL_IDENTITY, ACCOUNT_PASSWORD)
               .build();
       accountUri.setTimeout(Duration.ofSeconds(5));
-      accountProvider = new LettuceAccountCoordinationPinnedConnectionProvider(accountUri);
+      // Wait for endpoint activation before handing this pinned connection to the owner.
+      accountOwnerClient = PinnedRedisClient.create(accountUri);
       ClassLoader classLoader = PhysicalRedisFixture.class.getClassLoader();
       accountClient =
           new AccountGameplayDelegationRedisClient(
-              accountProvider,
+              () -> accountOwnerClient.connect(ByteArrayCodec.INSTANCE),
               RedisScriptCatalog.loadInstalled(classLoader),
               new AcknowledgementRequirements(1, 1, 5_000),
               Clock.systemUTC(),
@@ -4427,9 +4427,9 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     @Override
     public void close() {
       RuntimeException cleanupFailure = null;
-      if (accountProvider != null) {
+      if (accountOwnerClient != null) {
         try {
-          accountProvider.close();
+          accountOwnerClient.shutdown(Duration.ZERO, Duration.ofSeconds(2));
         } catch (RuntimeException failure) {
           cleanupFailure = failure;
         }
