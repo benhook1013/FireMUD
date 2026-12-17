@@ -53,6 +53,20 @@ class EntityHolderClosureTest {
   }
 
   @Test
+  void classifiesTogetherWhenContainerAndBackingShareAnOwnerAppliedRemap() {
+    var player = new Player(NAMESPACE, ISOLATED, 21);
+    var item = new Key(ITEM, 12);
+    var container = new Key(CONTAINER, 12);
+    var rows =
+        List.of(
+            new Row(item, TENANT, player, null, OWNER_APPLIED_REMAP),
+            new Row(container, TENANT, player, item, OWNER_APPLIED_REMAP));
+    assertThat(EntityHolderClosure.classify(SOURCE, rows))
+        .extracting(EntityHolderClosure.Member::applicability)
+        .containsExactly(S2_SURVIVOR, S2_SURVIVOR);
+  }
+
+  @Test
   void qualifiesOnlyExactGroundInstanceIncludingItsClosedContainerMembership() {
     var ground = new Ground("instance-one", "room-one");
     var item = new Key(ITEM, 12);
