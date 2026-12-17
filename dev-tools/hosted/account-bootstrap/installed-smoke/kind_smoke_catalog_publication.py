@@ -105,7 +105,7 @@ def wait_for_publication(observe, *, seconds: float, clock=time.monotonic, pause
         raise ValueError("Invalid initial catalog publication budget")
     deadline = clock() + seconds
     pending = None
-    while (remaining := deadline - clock()) > 0:
+    while deadline - clock() > 0:
         state = observe(deadline)
         if clock() >= deadline:
             break

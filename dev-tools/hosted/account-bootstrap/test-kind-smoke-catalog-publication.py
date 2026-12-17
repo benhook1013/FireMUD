@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
-from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
+from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, parse_probe, wait_for_publication
 
 
 @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() > 0, "requires a nonroot Linux catalog writer")
@@ -134,7 +134,7 @@ class NativeCatalogPublicationTest(unittest.TestCase):
             with self.subTest(changed=changed):
                 steps = iter([pending, changed])
                 with self.assertRaisesRegex(ValueError, "identity changed"):
-                    self.wait(lambda _: next(steps))
+                    self.wait(lambda _, steps=steps: next(steps))
 
     def test_already_completed_exact_publication_is_not_delayed(self):
         self.create_partial()
