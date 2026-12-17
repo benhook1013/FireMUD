@@ -73,9 +73,11 @@ class SerialHoldTest(unittest.TestCase):
         exact = ("op", "digest", "committed")
         for index in range(len(exact)):
             terminal = tuple(StringValue(value) if index == i else value for i, value in enumerate(exact))
-            with self.subTest(index=index):
-                with self.assertRaisesRegex(TerminalHoldUnavailable, "terminal evidence does not match"):
-                    _serve_serial(Listener(), Hold(), "op", "digest", lambda: terminal, 1, 0.25)
+            with (
+                self.subTest(index=index),
+                self.assertRaisesRegex(TerminalHoldUnavailable, "terminal evidence does not match"),
+            ):
+                _serve_serial(Listener(), Hold(), "op", "digest", lambda value=terminal: value, 1, 0.25)
         self.assertEqual(
             _serve_serial(Listener(), Hold(), "op", "digest", lambda: exact, 1, 0.25),
             exact,
