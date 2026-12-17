@@ -1105,6 +1105,17 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(state.get(0, String.class)).isEqualTo("ACTIVE");
     assertThat(state.get(1, Long.class)).isEqualTo(2L).isEqualTo(state.get(3, Long.class));
     assertThat(state.get(2, Long.class)).isEqualTo(1L).isEqualTo(state.get(4, Long.class));
+    ownerTransaction(evidence)
+        .executeWithoutResult(status -> {
+          assertThat(repository.hasRetainedFixtureActivationInOwnerTransaction(association, 1L))
+              .isTrue();
+          assertThat(repository.activateRunOwnedFixtureInOwnerTransaction(association, 1L, 0L))
+              .isFalse();
+          assertThat(repository.hasRetainedFixtureActivationInOwnerTransaction(association, 2L))
+              .isTrue();
+          assertThat(repository.activateRunOwnedFixtureInOwnerTransaction(association, 2L, 1L))
+              .isFalse();
+        });
   }
 
   @Test
