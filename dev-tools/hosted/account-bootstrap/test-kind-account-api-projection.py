@@ -89,6 +89,51 @@ refresh_bearer
             self.assertEqual((protected / ".next-token").readlink(), Path("foreign-stage"))
             self.assertEqual(list(protected.glob(".token-publish.*")), [protected / ".token-publish.foreign"])
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux shell and stat semantics")
+    def test_launcher_preserves_image_groups_and_requires_the_exact_backing_group(self):
+        entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
+        groups = entrypoint.split("signer_groups() {", 1)[1].split("\n}\n", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "slot").mkdir()
+            (root / "alias").symlink_to("slot")
+            script = (
+                """
+set -euo pipefail
+export FIREMUD_PRE_V1_SIGNER_READER_GID=27001
+metadata=27001:750
+fixture_lookup_status=2
+stat() { printf '%s\n' "$metadata"; }
+getent() { return "$fixture_lookup_status"; }
+id() { printf '%s\n' '1000 1001'; }
+signer_groups() {"""
+                + groups
+                + """
+}
+[[ "$(signer_groups "$1/slot")" == "1000,1001,27001" ]]
+if signer_groups "$1/alias"; then exit 1; fi
+for metadata in 27002:750 27001:770; do
+  if signer_groups "$1/slot"; then exit 1; fi
+done
+metadata=27001:750
+for fixture_lookup_status in 0 1; do
+  if signer_groups "$1/slot"; then exit 1; fi
+done
+fixture_lookup_status=2
+unset FIREMUD_PRE_V1_SIGNER_READER_GID
+if (signer_groups "$1/slot"); then exit 1; fi
+"""
+            )
+            completed = subprocess.run(
+                ["bash", "-c", script, "signer-group-fixture", str(root)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn('exec setpriv --reuid=firemud --regid=firemud --groups="$groups"', entrypoint)
+
     def setUp(self):
         data = {
             name: "inert fixture " + name
@@ -111,7 +156,7 @@ refresh_bearer
             namespace="dev",
             pod_name="account-fixture",
             pod_uid="pod-uid",
-            service_account="account-reader",
+            service_account=ACCOUNT,
             audience="fixture-api",
             expiration_seconds=600,
             token_volume="api-token",
@@ -124,7 +169,7 @@ refresh_bearer
             "metadata": {"namespace": "dev", "name": "account-fixture", "uid": "pod-uid"},
             "spec": {
                 "automountServiceAccountToken": False,
-                "serviceAccountName": "account-reader",
+                "serviceAccountName": ACCOUNT,
                 "containers": [
                     {
                         "name": ACCOUNT,
@@ -231,6 +276,13 @@ refresh_bearer
                 changed["spec"]["containers"][0] = {**container, name: invalid}
                 with self.assertRaisesRegex(ValueError, "staging command"):
                     verify_account_api_projection_stage([changed], stage=stage)
+
+    def test_stage_rejects_even_matching_non_account_service_identity(self):
+        stage, pod = self.staged_objects()
+        del pod["metadata"]["uid"]
+        pod["spec"]["serviceAccountName"] = "fixture-account"
+        with self.assertRaisesRegex(ValueError, "invalid independent pins"):
+            verify_account_api_projection_stage([pod], stage=replace(stage, service_account="fixture-account"))
 
     def test_stage_requires_the_separate_read_only_token_source(self):
         stage, pod = self.staged_objects()

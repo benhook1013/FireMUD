@@ -139,7 +139,7 @@ def _verify_pods(pods, pin, *, pod_uid, staged):
                 pin.trust_config_map,
             )
         )
-        and pin.service_account != "default"
+        and pin.service_account == ACCOUNT
         and pin.token_volume != pin.trust_volume
         and isinstance(pin.audience, str)
         and 0 < len(pin.audience) <= 256
