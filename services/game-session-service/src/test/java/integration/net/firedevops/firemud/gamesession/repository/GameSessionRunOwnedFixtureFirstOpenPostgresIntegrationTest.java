@@ -132,42 +132,29 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
     var target =
         new CanonicalPlayerRouteReadService(NAMESPACE, f.catalogs, f.admissions, f.launches)
             .readCurrentTarget(open.tenantId());
-    var waiterPid = new CompletableFuture<Integer>();
-    var waiter = new AtomicReference<CompletableFuture<Void>>();
+    var publisher = FixtureBindingOpenBoundaryProbe.preparePublisher(f.dsl, target);
+    var waiter = new AtomicReference<CompletableFuture<String>>();
     try (var executor = Executors.newSingleThreadExecutor()) {
       f.transactions.executeWithoutResult(status -> {
-        // Committed exact replay is the real OPEN owner path, acquiring the same
-        // realm/attempt locks without editing the already published receipt.
+        // Real exact OPEN replay holds the realm advisory lock while the publisher waits.
         assertThat(f.admissions.commitFixture(open.request(), open.worldProof())).isFalse();
         int holderPid = f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-        waiter.set(
-            CompletableFuture.runAsync(
-                () ->
-                    f.transactions.executeWithoutResult(waitingStatus -> {
-                      f.dsl.execute("SET LOCAL lock_timeout = '15s'");
-                      waiterPid.complete(
-                          f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                      FixtureBindingOpenBoundaryProbe.requireCurrent(f.dsl, target);
-                    }),
-                executor));
+        waiter.set(CompletableFuture.supplyAsync(publisher, executor));
         Awaitility.await()
             .pollInSameThread()
             .atMost(Duration.ofSeconds(8))
             .until(() ->
-                waiterPid.isDone()
-                    && Boolean.TRUE.equals(
-                        f.dsl
-                            .fetchSingle(
-                                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = ? "
-                                    + "AND locktype = 'advisory' AND NOT granted) "
-                                    + "AND ? = ANY(pg_blocking_pids(?))",
-                                waiterPid.join(),
-                                holderPid,
-                                waiterPid.join())
-                            .get(0, Boolean.class)));
+                Boolean.TRUE.equals(
+                    f.dsl
+                        .fetchSingle(
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE "
+                                + "locktype = 'advisory' AND NOT granted "
+                                + "AND ? = ANY(pg_blocking_pids(pid)))",
+                            holderPid)
+                        .get(0, Boolean.class)));
         assertThat(waiter.get().isDone()).isFalse();
       });
-      waiter.get().get(20, TimeUnit.SECONDS);
+      assertThat(waiter.get().get(20, TimeUnit.SECONDS)).isEqualTo("PROVISIONAL");
     }
     assertThat(
             f.admissions.readCurrentOpenSnapshotForRealm(
@@ -229,6 +216,11 @@ class GameSessionRunOwnedFixtureFirstOpenPostgresIntegrationTest {
             f.admissions.readCurrentOpenSnapshotForRealm(
                 NAMESPACE, open.tenantId(), open.realmId()))
         .isEqualTo(snapshot);
+    var exactTarget =
+        new CanonicalPlayerRouteReadService(NAMESPACE, f.catalogs, f.admissions, f.launches)
+            .readCurrentTarget(open.tenantId());
+    assertThat(FixtureBindingOpenBoundaryProbe.preparePublisher(f.dsl, exactTarget).get())
+        .isEqualTo("PROVISIONAL");
     // The installed floor is inclusive and still rejects a completion from the candidate's future.
     assertThat(hasFixtureBindingSource(f, requestId, pointerSnapshotDigest, completedVersion, 0L))
         .isTrue();

@@ -1264,6 +1264,40 @@ class CanonicalGameplayBindingInventoryRepositoryIntegrationTest {
         repository, leaseEvidence, preparedEvidence, decision, runtimeTarget);
   }
 
+  static java.util.function.Supplier<CanonicalGameplayBindingTransitionSnapshot>
+      prepareExactFixtureBindingPublisher(DSLContext dsl, CanonicalPlayableTarget target) {
+    // Test-only bootstrap disposition and Account lease carrier, using the same inputs as
+    // the ordinary repository fixture. The target and all database publication are real.
+    seedSyntheticVerifiedLegacyDisposition(dsl);
+    var repository = new CanonicalGameplayBindingInventoryRepository(dsl);
+    var candidate =
+        identity(
+            candidateSession(1),
+            target.canonicalTenantId(),
+            target.playableStateNamespaceId(),
+            target.canonicalGameInstanceId(),
+            target.gameInstanceId());
+    repository.prepare(
+        new CanonicalGameplayBindingTransitionRequest(
+            TRANSITION_ID,
+            ACCOUNT_INDEX_FENCE,
+            candidate,
+            reservation(RESERVATION_FENCE),
+            null,
+            null));
+    var evidence = repository.readProvisionalCasEvidence(TRANSITION_ID);
+    var generation = evidence.transition().bindingGeneration();
+    var decision =
+        new CanonicalGameplayAdmissionDecision(
+            TRANSITION_ID,
+            leaseEvidence(candidate, generation, target),
+            candidate,
+            generation,
+            null,
+            target);
+    return () -> repository.markProvisional(evidence, decision);
+  }
+
   private static AccountGameplayAdmissionLeaseEvidence leaseEvidence(
       CanonicalGameplayBindingIdentity candidate,
       BigInteger bindingGeneration,
