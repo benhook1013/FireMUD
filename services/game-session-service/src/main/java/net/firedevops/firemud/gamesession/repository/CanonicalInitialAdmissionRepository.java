@@ -801,6 +801,7 @@ public class CanonicalInitialAdmissionRepository {
     owner.verifyCommittedReadback(
         attempt,
         lockedCatalog,
+        true,
         () ->
             pointers.readImmutableOriginalClosedOrigin(
                 attempt.targetNamespace(), attempt.priorPointerRequestId()));
@@ -1437,12 +1438,14 @@ public class CanonicalInitialAdmissionRepository {
 
   private void verifyCommittedReadback(
       Attempt attempt, CanonicalRealmCatalogSnapshot catalog, boolean ownerLocked) {
-    verifyCommittedReadback(attempt, catalog, () -> readOriginalClosedOrigin(attempt, ownerLocked));
+    verifyCommittedReadback(
+        attempt, catalog, ownerLocked, () -> readOriginalClosedOrigin(attempt, ownerLocked));
   }
 
   private void verifyCommittedReadback(
       Attempt attempt,
       CanonicalRealmCatalogSnapshot catalog,
+      boolean ownerLocked,
       Supplier<Optional<CanonicalClosedAdmissionPointerSnapshot>> originalClosedOrigin) {
     CanonicalInitialAdmissionRequest request = attempt.asRequest();
     requireRequestMatchesCatalog(request, catalog);
