@@ -566,7 +566,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             try:
                 if after_terminal is not None:
                     after_terminal(terminal)
-            except (OSError, ValueError, RuntimeError) as failure:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as failure:
                 # Close the authenticated fixture while the same authority is held,
                 # then propagate the original failed client proof to the Smoke gate.
                 client_failure = failure
