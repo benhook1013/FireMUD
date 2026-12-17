@@ -52,6 +52,10 @@ def _read_current_resource_list(kube, resources):
     return json.loads(subprocess.check_output(command, timeout=timeout))
 
 
+def _read_current_mounted_digest(command):
+    return subprocess.check_output(command, timeout=current_read_seconds(15))
+
+
 def application_endpoint_witness(resource, services, pods, node):
     """Pin the ready application endpoints used by first OPEN behind the fence."""
     slices = _complete_items(resource, "discovery.k8s.io/v1", "EndpointSliceList")
@@ -326,8 +330,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             )
         return roster
 
-    def mounted_file_digests(command, paths):
-        rows = run(command + ["sha256sum", *paths]).decode().splitlines()
+    def mounted_file_digests(command, paths, *, current_scope=False):
+        invoke = _read_current_mounted_digest if current_scope else run
+        rows = invoke(command + ["sha256sum", *paths]).decode().splitlines()
         columns = (row.split("  ", 1) for row in rows)
         values = {path: fingerprint for fingerprint, path in columns}
         assert set(values) == set(paths) and len(rows) == len(paths)
@@ -747,7 +752,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 "Installed application endpoints changed under the hold"
             )
             files = mounted_inputs["files"]
-            assert mounted_file_digests(node_exec, files) == files, (
+            assert mounted_file_digests(node_exec, files, current_scope=True) == files, (
                 "Installed materialized inputs changed under the hold"
             )
             witness = observe_world_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)

@@ -1461,5 +1461,30 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
             self.assertEqual(kind_serial_hold.current_read_seconds(15), 15)
 
 
+    def test_scoped_mounted_digest_preserves_input_and_uses_remaining(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        argv = ["docker", "exec", "fixture-node", "sha256sum", "/fixture/config"]
+        expected = b"fixture digest"
+        calls = []
+
+        def serve(_connection, *, idle_seconds):
+            self.assertEqual(2, idle_seconds)
+            calls.append(world._read_current_mounted_digest(argv))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(8, 10)),
+            patch.object(world.subprocess, "check_output", return_value=expected) as invoke,
+        ):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            invoke.assert_called_once_with(argv, timeout=2)
+            self.assertEqual(calls, [expected])
+
+
 if __name__ == "__main__":
     unittest.main()
