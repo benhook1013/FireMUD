@@ -138,6 +138,23 @@ class SerialHoldTest(unittest.TestCase):
                 custody.cleanup(lambda: exact, lambda: cleanups.append(True))
                 self.assertEqual(cleanups, [True])
 
+    def test_terminal_is_observed_without_another_receiver_before_deadline(self):
+        now = 0.0
+        exact = ("op", "digest", "committed")
+
+        class IdleListener(Listener):
+            def accept(self):
+                nonlocal now
+                now += self.timeout
+                raise TimeoutError
+
+        def read_terminal():
+            return exact if now >= 4.1 else None
+
+        with patch("kind_serial_hold.time.monotonic", side_effect=lambda: now):
+            self.assertEqual(_serve_serial(IdleListener(), Hold(), "op", "digest", read_terminal, 5, 5), exact)
+        self.assertLess(now, 5)
+
     def test_no_or_wrong_terminal_never_returns_cleanup_evidence(self):
         for invalid in (False, ("other", "digest", "committed"), ("op", "digest", "open")):
             with self.subTest(invalid=invalid), self.assertRaises(TerminalHoldUnavailable):

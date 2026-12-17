@@ -100,6 +100,20 @@ def _index_resources(namespace, resources):
             _validate_data(extra, encoded=kind == "ConfigMap")
             if data.keys() & extra.keys():
                 raise ValueError("Duplicate immutable resource data key")
+            if kind == "Secret":
+                # Match the API readback shape without mutating caller inputs.
+                resource = {key: value for key, value in resource.items() if key not in {"data", "stringData"}}
+                resource["type"] = "Opaque"
+                payload = {
+                    key: base64.b64encode(base64.b64decode(value, validate=True)).decode("ascii")
+                    for key, value in data.items()
+                }
+                payload.update({
+                    key: base64.b64encode(value.encode("utf-8")).decode("ascii")
+                    for key, value in extra.items()
+                })
+                if payload:
+                    resource["data"] = payload
         elif kind == "PersistentVolumeClaim":
             if resource.keys() != {"apiVersion", "kind", "metadata", "spec"}:
                 raise ValueError("Storage claims require an explicit local spec")

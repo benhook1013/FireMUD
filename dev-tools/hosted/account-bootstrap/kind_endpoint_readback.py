@@ -328,6 +328,7 @@ def verify_kind_internal_endpoint_readback(
             "endpointSliceUid": matches[0]["metadata"]["uid"],
         }
         if held_receiver is not None:
+            # This proves exclusion from normal Service routing, not network isolation.
             result[name]["trafficHeld"] = True
     return result
 
