@@ -15,6 +15,9 @@ def migrate_owners(repo, root, targets, receipt_name):
     credentials = read_json(root / "database-credentials.json")["owners"]
     tunnel_command = kube + ["port-forward", "--address", "127.0.0.1", "pod/postgres", ":5432"]
     saga = repo / "services/common-saga/src/main/resources/db/migration/saga"
+    # The Gradle supervisor verifies the existing local resource-session lease.
+    session_fd = os.environ.get("FIREMUD_LOCAL_RESOURCE_SESSION_FD")
+    session_fds = (int(session_fd),) if session_fd is not None else ()
     results = {}
     with tempfile.TemporaryFile() as output, subprocess.Popen(tunnel_command, stdout=output, stderr=output) as tunnel:
         try:
@@ -49,6 +52,7 @@ def migrate_owners(repo, root, targets, receipt_name):
                     stderr=subprocess.DEVNULL,
                     timeout=300,
                     check=False,
+                    pass_fds=session_fds,
                 )
                 require(result.returncode == 0, f"{service} owner migration failed ({result.returncode})")
                 query = (
