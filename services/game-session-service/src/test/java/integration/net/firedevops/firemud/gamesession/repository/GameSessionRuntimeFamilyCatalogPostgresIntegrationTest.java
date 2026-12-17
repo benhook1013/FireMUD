@@ -103,7 +103,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(19);
+      assertThat(catalog.catalogEpoch()).isEqualTo(20);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -215,6 +215,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1066",
               "catalog-installation:1066.1",
               "catalog-installation:1066.2",
+              "catalog-installation:1067",
               "catalog-installation:1070",
               "catalog-installation:1071",
               "catalog-installation:1071.1",
@@ -235,6 +236,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1066:")
                   || identity.contains(":1066.1:")
                   || identity.contains(":1066.2:")
+                  || identity.contains(":1067:")
                   || identity.contains(":1070:")
                   || identity.contains(":1071:")
                   || identity.contains(":1071.1:")
@@ -355,7 +357,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(19);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(20);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -497,6 +499,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1066",
               "1066.1",
               "1066.2",
+              "1067",
               "1070",
               "1071",
               "1071.1",
@@ -546,7 +549,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(19);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(20);
     }
   }
 
@@ -1353,7 +1356,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       migration(f.source, f.schema, f.history, "1070").migrate();
 
       assertThat(f.rows(before.keySet())).isEqualTo(before);
-      assertThat(f.historyRows(false)).hasSize(history.size() + 1);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 2);
       assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
       assertThat(f.classificationRows())
           .containsAllEntriesOf(classifications)
@@ -1363,7 +1366,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
 
       var current = f.owner().capture(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(15);
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(16);
       assertThat(current.catalog().families())
           .filteredOn(
               item -> item.familyId().equals("game_session_run_owned_fixture_runtime_completion"))
@@ -1394,7 +1397,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               9, 'target', 4, 'REMOTE_APPLIED', '2026-06-25T12:00:00Z')
           """);
       var original = f.owner().capture(request());
-      assertThat(original.catalog().catalogEpoch()).isEqualTo(17);
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(18);
       var retained = f.rows(List.of("remote_followup_result"));
       var dispositions = f.classificationRows();
 
@@ -1403,7 +1406,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(f.rows(retained.keySet())).isEqualTo(retained);
       assertThat(f.classificationRows()).isEqualTo(dispositions);
       var current = f.owner().capture(request());
-      assertThat(current.catalog().catalogEpoch()).isEqualTo(18);
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(19);
       assertThat(current.catalog().schemaFacts())
           .anyMatch(fact ->
               fact.kind() == FactKind.TRIGGER
