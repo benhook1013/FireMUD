@@ -1,0 +1,230 @@
+import hashlib
+import unittest
+from copy import deepcopy
+
+from kind_account_api_projection import (
+    ACCOUNT,
+    TOKEN_ROOT,
+    TOKEN_STAGE_ROOT,
+    TRUST_ROOT,
+    AccountApiProjectionPin,
+    AccountApiProjectionPlan,
+    AccountApiProjectionStage,
+    account_owned_stage_command,
+    verify_account_api_projection,
+    verify_account_api_projection_plan,
+    verify_account_api_projection_stage,
+    verify_staged_account_api_projection,
+)
+
+
+class AccountProjectionTest(unittest.TestCase):
+    def setUp(self):
+        data = {
+            name: "inert fixture " + name
+            for name in (
+                "binding.json",
+                "serving-ca.pem",
+                "validator-inventory.json",
+            )
+        }
+        self.trust = {
+            "immutable": True,
+            "metadata": {
+                "name": "account-api-trust",
+                "namespace": "dev",
+                "uid": "trust-uid",
+            },
+            "data": data,
+        }
+        self.pin = AccountApiProjectionPin(
+            namespace="dev",
+            pod_name="account-fixture",
+            pod_uid="pod-uid",
+            service_account="account-reader",
+            audience="fixture-api",
+            expiration_seconds=600,
+            token_volume="api-token",
+            trust_volume="api-trust",
+            trust_config_map="account-api-trust",
+            trust_uid="trust-uid",
+            trust_sha256={name: hashlib.sha256(content.encode()).hexdigest() for name, content in data.items()},
+        )
+        self.pod = {
+            "metadata": {"namespace": "dev", "name": "account-fixture", "uid": "pod-uid"},
+            "spec": {
+                "automountServiceAccountToken": False,
+                "serviceAccountName": "account-reader",
+                "containers": [
+                    {
+                        "name": ACCOUNT,
+                        "volumeMounts": [
+                            {"name": "api-token", "mountPath": TOKEN_ROOT, "readOnly": True},
+                            {"name": "api-trust", "mountPath": TRUST_ROOT, "readOnly": True},
+                        ],
+                    }
+                ],
+                "volumes": [
+                    {
+                        "name": "api-token",
+                        "projected": {
+                            "defaultMode": 0o440,
+                            "sources": [
+                                {
+                                    "serviceAccountToken": {
+                                        "path": "token",
+                                        "audience": "fixture-api",
+                                        "expirationSeconds": 600,
+                                    }
+                                },
+                            ],
+                        },
+                    },
+                    {
+                        "name": "api-trust",
+                        "configMap": {
+                            "name": "account-api-trust",
+                            "defaultMode": 0o440,
+                        },
+                    },
+                ],
+            },
+        }
+
+    def check(self, pods=None):
+        return verify_account_api_projection(
+            [self.pod] if pods is None else pods,
+            self.trust,
+            pin=self.pin,
+        )
+
+    def test_exact_projected_readback(self):
+        self.assertEqual(self.check(), ("pod-uid", "api-token"))
+
+    def test_render_identity_is_not_live_identity(self):
+        plan_values = {key: value for key, value in vars(self.pin).items() if key not in {"pod_uid", "trust_uid"}}
+        plan = AccountApiProjectionPlan(**plan_values)
+        pod, trust = deepcopy(self.pod), deepcopy(self.trust)
+        del pod["metadata"]["uid"]
+        del trust["metadata"]["uid"]
+        self.assertEqual(verify_account_api_projection_plan([pod], trust, plan=plan), ("account-fixture", "api-token"))
+        with self.assertRaisesRegex(ValueError, "immutable trust"):
+            verify_account_api_projection([pod], trust, pin=self.pin)
+        with self.assertRaisesRegex(ValueError, "immutable trust"):
+            verify_account_api_projection_plan([self.pod], self.trust, plan=plan)
+        pod["spec"]["serviceAccountName"] = "default"
+        with self.assertRaisesRegex(ValueError, "service identity"):
+            verify_account_api_projection_plan([pod], trust, plan=plan)
+
+    def staged_objects(self):
+        stage_values = {
+            key: value for key, value in vars(self.pin).items() if key not in {"pod_uid", "trust_uid", "trust_sha256"}
+        }
+        pod = deepcopy(self.pod)
+        pod["spec"]["volumes"][1]["configMap"]["optional"] = True
+        pod["spec"]["containers"][0]["command"] = account_owned_stage_command()
+        pod["spec"]["containers"][0]["volumeMounts"][0]["mountPath"] = TOKEN_STAGE_ROOT
+        return AccountApiProjectionStage(**stage_values), pod
+
+    def test_exact_stage_command_can_schedule_before_trust_exists(self):
+        stage, pod = self.staged_objects()
+        del pod["metadata"]["uid"]
+        self.assertEqual(verify_account_api_projection_stage([pod], stage=stage), ("account-fixture", "api-token"))
+        container = pod["spec"]["containers"][0]
+        for name, invalid in (("command", ["/bin/bash", "-c", "exit 0"]), ("args", ["other"])):
+            with self.subTest(name=name):
+                changed = deepcopy(pod)
+                changed["spec"]["containers"][0] = {**container, name: invalid}
+                with self.assertRaisesRegex(ValueError, "staging command"):
+                    verify_account_api_projection_stage([changed], stage=stage)
+
+    def test_stage_requires_the_separate_read_only_token_source(self):
+        stage, pod = self.staged_objects()
+        del pod["metadata"]["uid"]
+        token = pod["spec"]["containers"][0]["volumeMounts"][0]
+        for changed in ({"mountPath": TOKEN_ROOT}, {"readOnly": False}):
+            with self.subTest(changed=changed):
+                original = dict(token)
+                token.update(changed)
+                with self.assertRaisesRegex(ValueError, "not exclusive"):
+                    verify_account_api_projection_stage([pod], stage=stage)
+                token.update(original)
+
+    def test_stage_cannot_use_default_mandatory_trust_exception(self):
+        _, pod = self.staged_objects()
+        with self.assertRaisesRegex(ValueError, "unexpected trust projection"):
+            self.check([pod])
+
+    def test_staged_live_projection_requires_immutable_and_effective_trust(self):
+        _, pod = self.staged_objects()
+        self.assertEqual(
+            verify_staged_account_api_projection(
+                [pod],
+                self.trust,
+                pin=self.pin,
+                effective_trust_sha256=dict(self.pin.trust_sha256),
+            ),
+            ("pod-uid", "api-token"),
+        )
+        for trust in (
+            None,
+            {**self.trust, "immutable": False},
+            {**self.trust, "metadata": {**self.trust["metadata"], "uid": "replacement"}},
+        ):
+            with self.subTest(trust=trust), self.assertRaisesRegex(ValueError, "immutable trust"):
+                verify_staged_account_api_projection(
+                    [pod],
+                    trust,
+                    pin=self.pin,
+                    effective_trust_sha256=self.pin.trust_sha256,
+                )
+        for effective in ({}, {**self.pin.trust_sha256, "validator-inventory.json": "0" * 64}):
+            with self.subTest(effective=effective), self.assertRaisesRegex(ValueError, "effective trust"):
+                verify_staged_account_api_projection(
+                    [pod],
+                    self.trust,
+                    pin=self.pin,
+                    effective_trust_sha256=effective,
+                )
+
+    def test_incomplete_readback_keeps_default_closed(self):
+        with self.assertRaisesRegex(ValueError, "not observed"):
+            self.check([])
+        with self.assertRaisesRegex(ValueError, "implicit API token"):
+            self.pod["spec"]["automountServiceAccountToken"] = True
+            self.check()
+
+    def test_identity_mount_and_trust_must_match_owner_pins(self):
+        changed = deepcopy(self.pod)
+        changed["spec"]["serviceAccountName"] = "default"
+        with self.assertRaisesRegex(ValueError, "service identity"):
+            self.check([changed])
+        changed = deepcopy(self.pod)
+        changed["spec"]["containers"][0]["volumeMounts"][0]["readOnly"] = False
+        with self.assertRaisesRegex(ValueError, "not exclusive"):
+            self.check([changed])
+        self.trust["data"]["serving-ca.pem"] = "changed fixture"
+        with self.assertRaisesRegex(ValueError, "immutable trust"):
+            self.check()
+
+    def test_token_projection_must_match_all_pins(self):
+        for key, value in (("path", "other"), ("audience", "other"), ("expirationSeconds", 601)):
+            with self.subTest(key=key):
+                changed = deepcopy(self.pod)
+                changed["spec"]["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"][key] = value
+                with self.assertRaisesRegex(ValueError, "unexpected API token projection"):
+                    self.check([changed])
+
+    def test_additional_fixture_container_must_not_share_api_projection(self):
+        self.pod["spec"]["initContainers"] = [
+            {
+                "name": "setup",
+                "volumeMounts": [{"name": "api-token", "mountPath": "/tmp", "readOnly": True}],
+            }
+        ]
+        with self.assertRaisesRegex(ValueError, "not exclusive"):
+            self.check()
+
+
+if __name__ == "__main__":
+    unittest.main()

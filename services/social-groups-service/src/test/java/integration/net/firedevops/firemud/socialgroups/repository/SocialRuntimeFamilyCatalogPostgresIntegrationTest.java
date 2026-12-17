@@ -93,6 +93,10 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
             .anySatisfy(fact -> {
               assertThat(fact.kind()).isEqualTo(FactKind.MIGRATION);
               assertThat(fact.identity()).isEqualTo("catalog-installation:1006");
+            })
+            .anySatisfy(fact -> {
+              assertThat(fact.kind()).isEqualTo(FactKind.MIGRATION);
+              assertThat(fact.identity()).isEqualTo("catalog-installation:1007");
             });
         assertThat(f.owner().readExact(evidence.request())).isEqualTo(evidence);
         assertThat(
@@ -115,7 +119,7 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
       throws Exception {
     try (Fixture f = fixture(null)) {
       var catalog = f.owner().read(request()).catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(3);
+      assertThat(catalog.catalogEpoch()).isEqualTo(4);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -221,7 +225,7 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(f.count("unknown_runtime_family")).isZero();
       assertThatThrownBy(() -> f.owner().readExact(retained)).hasMessageContaining("Unclassified");
       assertThatThrownBy(() -> f.owner().read(request())).hasMessageContaining("Unclassified");
-      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(3);
+      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(4);
       assertThat(f.count("social_runtime_family_catalog_snapshot")).isEqualTo(1);
     }
   }
@@ -303,7 +307,7 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(SocialRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(SocialRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(3);
+      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(4);
       assertThat(f.count("social_runtime_family_catalog_snapshot")).isEqualTo(1);
     }
     try (Fixture f = fixture(null)) {
@@ -367,9 +371,9 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(() ->
               f.dsl.execute(
                   "INSERT INTO social_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-                      + " SELECT 4,catalog_bytes,catalog_digest FROM social_runtime_family_catalog_epoch WHERE catalog_epoch=3"))
+                      + " SELECT 5,catalog_bytes,catalog_digest FROM social_runtime_family_catalog_epoch WHERE catalog_epoch=4"))
           .hasMessageContaining("exact classified installed schema");
-      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(3);
+      assertThat(f.count("social_runtime_family_catalog_epoch")).isEqualTo(4);
     }
   }
 
@@ -417,7 +421,7 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
         migrate(f, null);
         Request read = request();
         var original = f.owner().read(read);
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(3);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(4);
         assertThat(original.catalog().schemaFacts())
             .anySatisfy(fact -> {
               assertThat(fact.kind()).isEqualTo(FactKind.VIEW);
@@ -460,8 +464,8 @@ class SocialRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void allThreeExactSuccessfulCatalogInstallationsAreRequired() throws Exception {
-    for (String version : List.of("1004", "1005", "1006")) {
+  void allExactSuccessfulCatalogInstallationsAreRequired() throws Exception {
+    for (String version : List.of("1004", "1005", "1006", "1007")) {
       for (String change : List.of("success=false", "script='wrong_catalog_installation.sql'")) {
         try (Fixture f = fixture(null)) {
           Request read = request();

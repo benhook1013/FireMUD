@@ -18,6 +18,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Profile;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
@@ -25,6 +26,7 @@ import org.springframework.stereotype.Component;
 
 /** Periodically processes ticks for all running sessions. */
 @Component
+@Profile("!(installed-play-kind & installed-play-first-open-only & !prod & !production)")
 public final class TickScheduler {
   private static final Logger logger = LoggerFactory.getLogger(TickScheduler.class);
   private static final int DEFAULT_REJECTION_ALERT_CONSECUTIVE_CYCLES = 3;

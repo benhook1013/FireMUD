@@ -6,7 +6,6 @@ COMPOSE_FILES=(
   -f "$ROOT_DIR/docker/docker-compose.yml"
   -f "$ROOT_DIR/docker/docker-compose.override.yml"
   -f "$ROOT_DIR/docker/docker-compose.grpc-mtls.override.yml"
-  -f "$ROOT_DIR/docker/docker-compose.pre-v1-login.override.yml"
 )
 TCP_SMOKE_SCRIPT="$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"
 WS_SMOKE_SCRIPT="$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"
@@ -16,8 +15,6 @@ ENSURE_CERTS_SCRIPT="$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh"
 ENSURE_ENV_SCRIPT="$ROOT_DIR/dev-tools/ensure-local-compose-env.sh"
 # shellcheck disable=SC1091 # The repository root is resolved at runtime.
 source "$ROOT_DIR/dev-tools/smoke/run-owned-compose.sh"
-# shellcheck source=dev-tools/smoke/pre-v1-signer-fixtures.sh
-source "$ROOT_DIR/dev-tools/smoke/pre-v1-signer-fixtures.sh"
 export FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=false
 export FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH=/app/run-owned-initial-admission-capability.json
 unset FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_HOST_PATH
@@ -41,7 +38,7 @@ case "$SMOKE_MUTATION_EXTENSION" in
 esac
 
 initialize_run_owned_compose_proof "$@"
-install_run_owned_compose_proof_traps stop_run_owned_pre_v1_compose_project
+install_run_owned_compose_proof_traps stop_run_owned_mtls_compose_project
 
 echo "Restart-state proof: preserve local compose volumes, restart the stack, then run WebSocket/Telnet LOGIN -> PLAY -> LOOK baseline proofs."
 echo "Local volumes are preserved during restart; default final proof cleanup disposes the run-owned deployment."
@@ -53,8 +50,7 @@ export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVE
 bash "$ENSURE_ENV_SCRIPT"
 bash "$ENSURE_CERTS_SCRIPT" --compose-mtls "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only
 ensure_run_owned_initial_admission_capability "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only
-reuse_pre_v1_signer_fixtures "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT"
-configure_run_owned_websocket_client "$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT" reuse-only
+unset FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256
 bash "$BUILD_JARS_SCRIPT"
 docker compose "${COMPOSE_FILES[@]}" up -d --build
 docker compose "${COMPOSE_FILES[@]}" restart

@@ -50,7 +50,8 @@ public final class AccountJwtReadinessProbeService {
   @SuppressFBWarnings(
       value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
       justification =
-          "The interim private signer projection is intentionally fixed to Account's protected read-only mount.")
+          "The interim private signer projection is intentionally fixed to Account's protected"
+              + " read-only mount.")
   private static Path privateSignerMount() {
     return Path.of("/var/run/secrets/firemud/jwt");
   }
@@ -58,7 +59,8 @@ public final class AccountJwtReadinessProbeService {
   @SuppressFBWarnings(
       value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
       justification =
-          "The public JWKS projection is intentionally fixed to Account's read-only validator-consumed mount.")
+          "The public JWKS projection is intentionally fixed to Account's read-only"
+              + " validator-consumed mount.")
   private static Path publicJwksMount() {
     return Path.of("/var/run/secrets/firemud/jwks");
   }
@@ -146,10 +148,24 @@ public final class AccountJwtReadinessProbeService {
       return inTransaction(
           () -> repository.planCurrent(binding, trust, Instant.ofEpochSecond(nowEpochSecond())));
     }
+    return planCurrentWithInventory(binding, trust, false);
+  }
+
+  ReadinessProbePlan planCurrentWithReadyInventory(Binding binding, TrustFence trust) {
+    if (inventorySource == null) {
+      throw new AccountJwtValidatorInventorySource.InventoryUnavailableException();
+    }
+    return planCurrentWithInventory(binding, trust, true);
+  }
+
+  private ReadinessProbePlan planCurrentWithInventory(
+      Binding binding, TrustFence trust, boolean requireReady) {
     ObservationContext observationContext =
         inTransaction(() -> repository.readCurrentInventoryObservationContext(binding, trust));
     AccountJwtValidatorInventorySource.InventorySnapshot snapshot =
-        inventorySource.observe(observationContext);
+        requireReady
+            ? inventorySource.observeReady(observationContext)
+            : inventorySource.observe(observationContext);
     return inTransaction(() ->
         repository.planCurrent(binding, trust, Instant.ofEpochSecond(nowEpochSecond()), snapshot));
   }
@@ -236,6 +252,75 @@ public final class AccountJwtReadinessProbeService {
   /** Reads the exact durable operation and latest receipt state without creating evidence. */
   ReadinessProbePlan readCurrentPlan(Binding binding, TrustFence trust, UUID operationId) {
     return inTransaction(() -> repository.readCurrentPlan(binding, trust, operationId));
+  }
+
+  /**
+   * Explicit fixture composition only. No synthetic receipt or transient JWT recovery is allowed.
+   * The fixture caller must qualify and bind both receiver routes before acquiring its claim.
+   */
+  List<ProbeEntry> issueProtectedFixturePlan(
+      Binding binding,
+      TrustFence trust,
+      UUID operationId,
+      DeliveryClaim claim,
+      AccountFixtureReadinessReceiverRouter receiver) {
+    Objects.requireNonNull(receiver).requireAvailable();
+    var plan = inTransaction(() -> repository.readCurrentPlan(binding, trust, operationId));
+    if (!plan.validatorInventoryComplete()
+        || plan.planVersion() != AccountJwtReadinessProbeRepository.INVENTORY_PLAN_VERSION) {
+      throw new AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException();
+    }
+    return issueCurrentPlan(
+        binding,
+        trust,
+        operationId,
+        claim,
+        (metadata, token) -> {
+          var issuedPlan =
+              inTransaction(() -> repository.readCurrentPlan(binding, trust, operationId));
+          if (!plan.planDigest().equals(issuedPlan.planDigest())
+              || !plan.operationDigest().equals(issuedPlan.operationDigest())) {
+            throw new AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException();
+          }
+          var entry =
+              issuedPlan.entries().stream()
+                  .filter(value -> metadata.jti().equals(value.jti()))
+                  .findFirst()
+                  .orElseThrow(
+                      AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException::new);
+          var pending = readCurrentPendingPods(binding, trust, entry);
+          if (pending.isEmpty()) {
+            throw new AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException();
+          }
+          for (var pod : pending) {
+            var target = pod.target();
+            var invocation =
+                new AccountJwtReadinessReceiverInvocationPort.Invocation(
+                    operationId,
+                    issuedPlan.operationDigest(),
+                    metadata.planDigest(),
+                    metadata.planVersion(),
+                    issuedPlan.expiresAtEpochSecond(),
+                    metadata.validatorId(),
+                    metadata.tokenProfile(),
+                    metadata.audience(),
+                    metadata.probeKind(),
+                    target.expectation(),
+                    metadata.registryVersion(),
+                    metadata.entryVersion(),
+                    metadata.jti(),
+                    new String(token, java.nio.charset.StandardCharsets.US_ASCII),
+                    metadata.compactTokenSha256(),
+                    metadata.targetGeneration(),
+                    metadata.targetKid(),
+                    metadata.expectedActiveGeneration(),
+                    metadata.expectedActiveKid(),
+                    metadata.issuedAtEpochSecond(),
+                    metadata.expiresAtEpochSecond(),
+                    target);
+            recordPodAcceptance(binding, trust, entry, pod, receiver.invoke(invocation));
+          }
+        });
   }
 
   /**

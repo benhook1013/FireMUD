@@ -1,0 +1,307 @@
+"""Render the fixed protected Coordination primary and replica from run-owner inputs."""
+
+import re
+import subprocess
+from base64 import b64encode
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import quote, unquote, urlsplit
+from uuid import UUID
+
+REDIS_IMAGE = "redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed"
+REDIS_ROOT = Path("/etc/firemud/coordination-redis")
+PRIMARY_HOST = "redis-coord"
+REPLICA_HOST = "redis-coord-replica"
+REDIS_PORT = 6379
+ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
+REPLICA_PRINCIPAL = "coord_replica"
+OWNER_PRINCIPAL = "coord_fixture_owner"
+_OWNER_READ_COMMANDS = "+hello +ping +client|setinfo +client|id +info"
+BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201c9d9f0"
+
+ACCOUNT_PREFIX = "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_"
+GAME_SESSION_PREFIX = "FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_"
+_CLIENTS = {
+    "account_coord_app": ("account-service", ACCOUNT_PREFIX, (
+        "~session:auth:token:*",
+        "~session:auth:generation:issuer:*",
+        "~session:auth:generation:account:*",
+        "~session:auth:generation:tenant:*",
+        "~session:auth:generation:membership:*",
+    )),
+    "gamesession_coord_app": ("game-session-service", GAME_SESSION_PREFIX, (
+        "~session:game:initial-context:v1:*",
+    )),
+}
+# Same named LOGIN command and key grants as docker-compose.pre-v1-login.override.yml.
+_COMMANDS = (
+    "+hello", "+ping", "+client|setinfo", "+acl|whoami", "+script|load",
+    "+evalsha", "+get", "+set", "+pexpiretime", "+pttl", "+type", "+waitaof",
+)
+_FILES = ("redis.conf", "ca.crt", "tls.crt", "tls.key", "replica.crt", "replica.key")
+_SHA256 = re.compile(r"[a-f0-9]{64}\Z")
+_IDENTITY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}\Z")
+_PEM_CERT = re.compile(rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\r?\n?")
+
+
+@dataclass(frozen=True)
+class RunScope:
+    run_id: str
+    cluster_uid: UUID
+    namespace_uid: UUID
+    protected_binding_id: str
+    namespace: str = "dev"
+
+
+@dataclass(frozen=True)
+class PinnedInputs:
+    """Digests supplied from retained, independent run-owner evidence."""
+
+    scope: RunScope
+    root: Path
+    sha256_by_name: dict[str, str] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ReplicaInput:
+    scope: RunScope
+    primary_endpoint: str
+    replica_host: str
+    password: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class OwnerProbeInput:
+    scope: RunScope
+    primary_password: str = field(repr=False)
+    replica_password: str = field(repr=False)
+
+    @property
+    def key(self):
+        return f"firemud:fixture:coordination:owner-proof:{self.scope.namespace_uid}"
+
+
+@dataclass(frozen=True)
+class CoordinationTransport:
+    image: str
+    command: tuple[str, ...]
+    ca_sha256: str
+    server_cert_sha256: str
+    replica_cert_sha256: str
+    # ACL hashes, Redis server key, and client URIs are private installer inputs.
+    redis_files: dict[str, bytes] = field(repr=False)
+    replica_files: dict[str, bytes] = field(repr=False)
+    client_env: dict[str, dict[str, str]] = field(repr=False)
+    owner_probe_key: str | None = None
+
+
+
+def receiver_coordination_prefix(workload):
+    if workload == "account-service":
+        return ACCOUNT_PREFIX
+    if workload == "game-session-service":
+        return GAME_SESSION_PREFIX
+    raise ValueError("Coordination credentials require an exact protected receiver")
+
+
+def receiver_coordination_reference(workload):
+    """The only Secret environment reference permitted for each protected receiver."""
+    return {
+        "name": receiver_coordination_prefix(workload) + "URI",
+        "valueFrom": {"secretKeyRef": {"name": f"play-coordination-{workload}", "key": "uri"}},
+    }
+
+
+def _inputs(scope, pins):
+    if (
+        not isinstance(scope, RunScope)
+        or not isinstance(pins, PinnedInputs)
+        or scope != pins.scope
+        or scope.namespace != "dev"
+        or not isinstance(scope.cluster_uid, UUID)
+        or not isinstance(scope.namespace_uid, UUID)
+        or scope.cluster_uid.int == 0
+        or scope.namespace_uid.int == 0
+        or scope.cluster_uid == scope.namespace_uid
+        or not all(isinstance(value, str) and _IDENTITY.fullmatch(value)
+                   for value in (scope.run_id, scope.protected_binding_id))
+    ):
+        raise ValueError("Coordination input scope differs from the held dev run")
+    digests = pins.sha256_by_name
+    if (
+        not isinstance(digests, dict)
+        or digests.keys() != set(_FILES)
+        or digests["redis.conf"] != BASE_CONFIG_SHA256
+        or any(not isinstance(value, str) or not _SHA256.fullmatch(value) for value in digests.values())
+    ):
+        raise ValueError("Exact Coordination input digests required")
+    root = pins.root
+    files = {}
+    try:
+        if not isinstance(root, Path) or not root.is_absolute() or root.resolve(strict=True) != root:
+            raise ValueError
+        for name in _FILES:
+            path = root / name
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise ValueError
+            data = path.read_bytes()
+            if not data or sha256(data).hexdigest() != digests[name]:
+                raise ValueError
+            files[name] = data
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("Coordination input path or content differs from the pinned input") from None
+    return files
+
+
+def _openssl(directory, *arguments):
+    try:
+        result = subprocess.run(
+            ["openssl", *arguments], cwd=directory, stdin=subprocess.DEVNULL,
+            capture_output=True, check=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Coordination certificate verification failed") from None
+    return result.stdout
+
+
+def _verify_tls(files):
+    identities = (("tls", PRIMARY_HOST), ("replica", REPLICA_HOST))
+    certificates = [files[name] for name in ("ca.crt", "tls.crt", "replica.crt")]
+    if any(not _PEM_CERT.fullmatch(data) for data in certificates) or len(set(certificates)) != 3:
+        raise ValueError("Coordination requires distinct PEM root, primary and replica certificates")
+    with TemporaryDirectory(prefix="firemud-coordination-cert-") as directory:
+        # Verify the exact captured bytes even if an installation input path changes later.
+        for name in ("ca.crt", "tls.crt", "tls.key", "replica.crt", "replica.key"):
+            (Path(directory) / name).write_bytes(files[name])
+        verify = ("verify", "-x509_strict", "-check_ss_sig", "-CAfile", "ca.crt",
+                  "-no-CApath", "-no-CAstore")
+        _openssl(directory, *verify, "ca.crt")
+        constraints = _openssl(directory, "x509", "-in", "ca.crt", "-noout", "-ext", "basicConstraints")
+        if not constraints or re.fullmatch(rb"CA:TRUE(?:, pathlen:\d+)?", constraints.splitlines()[-1].strip()) is None:
+            raise ValueError("Coordination trust input must be a dedicated CA")
+        public_keys = set()
+        for stem, host in identities:
+            cert = f"{stem}.crt"
+            _openssl(directory, *verify, "-purpose", "sslserver", "-verify_hostname", host, cert)
+            san = _openssl(directory, "x509", "-in", cert, "-noout", "-ext", "subjectAltName")
+            if not san or san.splitlines()[-1].strip() != f"DNS:{host}".encode("ascii"):
+                raise ValueError("Coordination certificate must contain only its exact node DNS SAN")
+            cert_key = _openssl(directory, "x509", "-in", cert, "-noout", "-pubkey")
+            private_key = _openssl(directory, "pkey", "-in", f"{stem}.key", "-passin", "pass:", "-pubout")
+            if cert_key != private_key or cert_key in public_keys:
+                raise ValueError("Coordination certificate requires its own matching private key")
+            public_keys.add(cert_key)
+
+
+def _password(uri, principal):
+    try:
+        if type(uri) is not str or len(uri) > 4096:
+            raise ValueError
+        parsed = urlsplit(uri)
+        secret = unquote(parsed.password or "", errors="strict")
+        if (
+            not secret
+            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in secret)
+            or uri != f"rediss://{principal}:{quote(secret, safe='')}@{ENDPOINT}/0"
+        ):
+            raise ValueError
+    except (UnicodeError, ValueError):
+        raise ValueError("Exact protected rediss Coordination URI required") from None
+    return secret.encode()
+
+
+def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client_uris: dict[str, str],
+           command_timeout_ms: int, acknowledgement_timeout_ms: int,
+           owner_probe: OwnerProbeInput | None = None) -> CoordinationTransport:
+    """Return private install inputs. The caller retains deployment and evidence custody."""
+    files = _inputs(scope, pins)
+    if (
+        not isinstance(client_uris, dict)
+        or client_uris.keys() != _CLIENTS.keys()
+        or type(command_timeout_ms) is not int
+        or type(acknowledgement_timeout_ms) is not int
+        or not 1 <= acknowledgement_timeout_ms < command_timeout_ms <= 60_000
+    ):
+        raise ValueError("Exact Coordination clients and bounded acknowledgement time required")
+    credentials = {principal: _password(uri, principal) for principal, uri in client_uris.items()}
+    if len(set(credentials.values())) != len(_CLIENTS):
+        raise ValueError("Coordination clients must have distinct credentials")
+    if (
+        not isinstance(replica, ReplicaInput)
+        or replica.scope != scope
+        or replica.primary_endpoint != ENDPOINT
+        or replica.replica_host != REPLICA_HOST
+        or not isinstance(replica.password, str)
+        or not _SHA256.fullmatch(replica.password)
+        or replica.password.encode("ascii") in credentials.values()
+    ):
+        raise ValueError("Exact Coordination replica topology and independent credential required")
+    if owner_probe is not None and (
+        type(owner_probe) is not OwnerProbeInput
+        or owner_probe.scope != scope
+        or not all(
+            type(password) is str and _SHA256.fullmatch(password)
+            for password in (owner_probe.primary_password, owner_probe.replica_password)
+        )
+        or len({*credentials.values(), replica.password.encode(), owner_probe.primary_password.encode(),
+                owner_probe.replica_password.encode()}) != 5
+    ):
+        raise ValueError("Coordination owner observer requires independent scoped credentials")
+    _verify_tls(files)
+
+    acl = ["user default reset off"]
+    env = {}
+    for principal, (service, prefix, keys) in _CLIENTS.items():
+        credential_hash = sha256(credentials[principal]).hexdigest()
+        acl.append(" ".join(("user", principal, "reset", "on", f"#{credential_hash}",
+                             "resetchannels", *keys, *_COMMANDS)))
+        env[service] = {
+            f"{prefix}URI": client_uris[principal],
+            f"{prefix}COMMAND_TIMEOUT_MILLIS": str(command_timeout_ms),
+            f"{prefix}REQUIRED_LOCAL_AOF_COUNT": "1",
+            f"{prefix}REQUIRED_REPLICA_AOF_COUNT": "1",
+            f"{prefix}ACKNOWLEDGEMENT_TIMEOUT_MILLIS": str(acknowledgement_timeout_ms),
+            f"{prefix}INSTALLED_CA_PEM_BASE64": b64encode(files["ca.crt"]).decode("ascii"),
+            f"{prefix}INSTALLED_CA_SHA256": pins.sha256_by_name["ca.crt"],
+        }
+    env["game-session-service"].update({
+        f"{GAME_SESSION_PREFIX}PROTECTED_BINDING_ID": scope.protected_binding_id,
+        f"{GAME_SESSION_PREFIX}PROFILE": "REPLICATED",
+    })
+    replica_credential = sha256(replica.password.encode("ascii")).hexdigest()
+    acl.append(f"user {REPLICA_PRINCIPAL} reset on #{replica_credential} resetchannels +ping +replconf +psync")
+    replica_acl = ["user default reset off"]
+    if owner_probe is not None:
+        primary_digest = sha256(owner_probe.primary_password.encode("ascii")).hexdigest()
+        replica_digest = sha256(owner_probe.replica_password.encode("ascii")).hexdigest()
+        acl.append(
+            f"user {OWNER_PRINCIPAL} reset on #{primary_digest} resetchannels "
+            f"~{owner_probe.key} {_OWNER_READ_COMMANDS} +get +set +waitaof"
+        )
+        replica_acl.append(f"user {OWNER_PRINCIPAL} reset on #{replica_digest} resetchannels {_OWNER_READ_COMMANDS}")
+    common_config = files["redis.conf"].replace(b"appendfsync everysec\n", b"appendfsync always\n") + (
+        f"port 0\ntls-port {REDIS_PORT}\n"
+        f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"
+        f"tls-ca-cert-file {REDIS_ROOT / 'ca.crt'}\ntls-auth-clients no\ntls-replication yes\n"
+        f"tls-protocols \"TLSv1.2 TLSv1.3\"\naclfile {REDIS_ROOT / 'users.acl'}\n"
+    ).encode()
+    replica_config = common_config + (
+        f"bind 127.0.0.1\nreplicaof {PRIMARY_HOST} {REDIS_PORT}\nreplica-read-only yes\n"
+        f"tls-expected-peer-name {PRIMARY_HOST}\nmasteruser {REPLICA_PRINCIPAL}\n"
+        f"masterauth {replica.password}\n"
+    ).encode("ascii")
+    primary_files = {
+        "ca.crt": files["ca.crt"], "tls.crt": files["tls.crt"], "tls.key": files["tls.key"],
+        "redis.conf": common_config, "users.acl": ("\n".join(acl) + "\n").encode(),
+    }
+    replica_files = {
+        "ca.crt": files["ca.crt"], "tls.crt": files["replica.crt"], "tls.key": files["replica.key"],
+        "redis.conf": replica_config, "users.acl": ("\n".join(replica_acl) + "\n").encode(),
+    }
+    return CoordinationTransport(
+        REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), pins.sha256_by_name["ca.crt"],
+        pins.sha256_by_name["tls.crt"], pins.sha256_by_name["replica.crt"],
+        primary_files, replica_files, env, None if owner_probe is None else owner_probe.key,
+    )

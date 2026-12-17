@@ -55,6 +55,8 @@ The current live moderation seam is the synchronous `EvaluateModerationPolicy` r
 - Target `chat_restriction` and `chat_restriction_revision` tables store owner-local `chat_mute`/`chat_ban` state and immutable revisions.
 - **Target state:** Social owns durable player faction reputation/standing under the stable playable-state namespace. Automation and Game Logic consume that owner-read contract to evaluate NPC behavior; owning behavior evaluation or local faction behavior definitions does not make Automation the authority for player standing truth.
 
+V1007 prepares Social storage for tenant-qualified faction definitions and the stable standing identity. Its catalog keeps ownership adoption unproven until the authoritative faction mapping, retained standing disposition, and consumer cutover are established.
+
 ## Owner-Local Runtime-Family Catalog
 
 The additive V1004 owner-local catalog is schema-derived source evidence. It assigns an explicit Social role, current disposition, and applicable target owner to every installed Social, Saga, and actual configured Flyway-history table. Component entries identify selected Account-identity carriers and the chat effect replay key; the complete catalog also binds current PostgreSQL table, column, constraint, index, trigger, policy, rule, routine, sequence-definition, view, type, and installed-migration facts. Definition digests do not contain row contents, counts, sequence positions, OIDs, statistics, or installation times. The known non-SQL contract gaps remain explicit in the catalog.

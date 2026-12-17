@@ -14,6 +14,7 @@ import static org.mockito.Mockito.when;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.util.concurrent.CountDownLatch;
@@ -27,6 +28,22 @@ import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 
 class LettuceAccountCoordinationPinnedConnectionProviderTest {
+  @Test
+  void setsPerClientTrustWithoutReenablingReconnect() {
+    RedisClient client = mock(RedisClient.class);
+    RedisURI uri = RedisURI.Builder.redis("redis-coord", 6379).withSsl(true).build();
+    var sslOptions = SslOptions.builder().build();
+    try (var factory = mockStatic(RedisClient.class)) {
+      factory.when(() -> RedisClient.create(uri)).thenReturn(client);
+      try (var provider = new LettuceAccountCoordinationPinnedConnectionProvider(uri, sslOptions)) {
+        var configured = ArgumentCaptor.forClass(ClientOptions.class);
+        verify(client).setOptions(configured.capture());
+        assertThat(configured.getValue().getSslOptions()).isSameAs(sslOptions);
+        assertThat(configured.getValue().isAutoReconnect()).isFalse();
+      }
+    }
+  }
+
   @Test
   void disablesReconnectBeforeOpeningDedicatedBinaryConnectionAndOwnsClientLifecycle() {
     RedisClient client = mock(RedisClient.class);

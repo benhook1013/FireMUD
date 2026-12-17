@@ -293,6 +293,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Set up canonical Python dependencies
         uses: ./.github/actions/setup-python
         with:
@@ -987,6 +990,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Set up kubectl
         uses: ./.github/actions/setup-kubectl
 
@@ -1242,6 +1248,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Prepare shared Gradle module environment
         id: shared-gradle-environment
         if: ${{ matrix.second != '' }}
@@ -1358,6 +1367,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Validate module and retain proof
         id: validate-primary-module
         if: ${{ !cancelled() }}
@@ -1399,6 +1411,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Configure Docker Hub mirror
+        uses: ./.github/actions/docker-hub-mirror
+
       - name: Validate module and retain proof
         id: validate-primary-module
         if: ${{ !cancelled() }}
@@ -1439,6 +1454,9 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+
+      - name: Configure Docker Hub mirror
+        uses: ./.github/actions/docker-hub-mirror
 
       - name: Validate module and retain proof
         id: validate-primary-module

@@ -77,7 +77,36 @@ public abstract class AccountJwtReadinessReceiverInvocationPort {
         compactTokenSha256,
         verifiedKid,
         result,
-        observedAtEpochSecond);
+        observedAtEpochSecond,
+        true);
+  }
+
+  /** A pre-v1 fixture observation is never receiver-authenticated promotion evidence. */
+  static AuthenticatedAcceptance fixtureAcceptance(
+      String podUid,
+      String actualPodEndpoint,
+      String image,
+      String verifierConfigSha256,
+      String actualServiceUri,
+      String actualPeerSpkiSha256,
+      UUID jti,
+      String compactTokenSha256,
+      String verifiedKid,
+      ProbeExpectation result,
+      long observedAtEpochSecond) {
+    return new AuthenticatedAcceptance(
+        podUid,
+        actualPodEndpoint,
+        image,
+        verifierConfigSha256,
+        actualServiceUri,
+        actualPeerSpkiSha256,
+        jti,
+        compactTokenSha256,
+        verifiedKid,
+        result,
+        observedAtEpochSecond,
+        false);
   }
 
   /** Exact, non-secret Pod target derived by Account from one protected inventory snapshot. */
@@ -394,6 +423,7 @@ public abstract class AccountJwtReadinessReceiverInvocationPort {
     private final String verifiedKid;
     private final ProbeExpectation result;
     private final long observedAtEpochSecond;
+    private final boolean receiverAuthenticated;
 
     private AuthenticatedAcceptance(
         String podUid,
@@ -406,7 +436,8 @@ public abstract class AccountJwtReadinessReceiverInvocationPort {
         String compactTokenSha256,
         String verifiedKid,
         ProbeExpectation result,
-        long observedAtEpochSecond) {
+        long observedAtEpochSecond,
+        boolean receiverAuthenticated) {
       requireCanonicalUuid(podUid, "receiver-reported local Pod UID");
       requirePodEndpointShape(actualPodEndpoint);
       if (image == null || !image.matches("[^\\s@]+@sha256:[0-9a-f]{64}")) {
@@ -435,6 +466,7 @@ public abstract class AccountJwtReadinessReceiverInvocationPort {
       this.compactTokenSha256 = compactTokenSha256;
       this.verifiedKid = verifiedKid;
       this.observedAtEpochSecond = observedAtEpochSecond;
+      this.receiverAuthenticated = receiverAuthenticated;
     }
 
     public String podUid() {
@@ -479,6 +511,10 @@ public abstract class AccountJwtReadinessReceiverInvocationPort {
 
     public long observedAtEpochSecond() {
       return observedAtEpochSecond;
+    }
+
+    public boolean receiverAuthenticated() {
+      return receiverAuthenticated;
     }
 
     @Override

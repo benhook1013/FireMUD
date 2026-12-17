@@ -512,11 +512,11 @@ class GameDesignGrpcServiceAuthTest {
         GrpcPeerIdentity.parseUri(
                 "spiffe://firemud/ns/" + WORKLOAD_NAMESPACE + "/sa/world-management-service")
             .orElseThrow();
-    var response = new AtomicReference<GetCompleteLaunchBindingResponse>();
+    StreamObserver<GetCompleteLaunchBindingResponse> observer = Mockito.mock();
     Context.current()
         .withValue(GrpcPeerIdentity.CONTEXT_KEY, world)
-        .run(() -> service.getCompleteLaunchBinding(request, responseObserver(response)));
-    var calls = Mockito.inOrder(verifier, owner);
+        .run(() -> service.getCompleteLaunchBinding(request, observer));
+    var calls = Mockito.inOrder(verifier, owner, observer);
     calls.verify(verifier).verify(request);
     calls
         .verify(owner)
@@ -528,15 +528,20 @@ class GameDesignGrpcServiceAuthTest {
             descriptor.requestDigest(),
             descriptor.resultDigest());
     calls.verify(verifier).verify(request);
+    var capturedResponse =
+        org.mockito.ArgumentCaptor.forClass(GetCompleteLaunchBindingResponse.class);
+    calls.verify(observer).onNext(capturedResponse.capture());
+    calls.verify(observer).onCompleted();
     calls.verifyNoMoreInteractions();
-    assertNotNull(response.get());
-    assertFalse(response.get().hasError());
-    assertEquals(readId.toString(), response.get().getRequestId());
+    Mockito.verifyNoMoreInteractions(observer);
+    var response = capturedResponse.getValue();
+    assertNotNull(response);
+    assertFalse(response.hasError());
+    assertEquals(readId.toString(), response.getRequestId());
     assertEquals(
         descriptor.resultDigest(),
-        response.get().getLaunchDescriptor().getAuthoredWorldBinding().getResultDigest());
-    assertEquals(
-        release.evidenceDigest(), response.get().getReleaseAttestation().getEvidenceDigest());
+        response.getLaunchDescriptor().getAuthoredWorldBinding().getResultDigest());
+    assertEquals(release.evidenceDigest(), response.getReleaseAttestation().getEvidenceDigest());
   }
 
   private GameDesignGrpcService newService(

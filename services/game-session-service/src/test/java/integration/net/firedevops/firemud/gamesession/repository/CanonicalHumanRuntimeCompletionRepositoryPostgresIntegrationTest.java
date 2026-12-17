@@ -920,6 +920,28 @@ class CanonicalHumanRuntimeCompletionRepositoryPostgresIntegrationTest {
       commitControlledHumanAdmission(harness, prepared);
       var target = humanPlayableTarget(harness, prepared, false);
       String originalCompletion = completionImage(harness);
+      // Reproduce the historical save without current repository columns on the V1044.1 schema.
+      assertThat(
+              harness
+                  .dsl()
+                  .execute(
+                      "UPDATE game_instances SET row_version = row_version + 1"
+                          + " WHERE id = ? AND status = 'RUNNING'",
+                      target.gameInstanceId()))
+          .isEqualTo(1);
+      assertThat(completionImage(harness)).isEqualTo(originalCompletion);
+      byte[] candidate =
+          CanonicalGameplayBindingRuntimeTestFixtures.seedCandidateAndPreparedTransition(
+              harness.dsl(), target);
+
+      // V1044 required equality with the immutable completion and refused a later decision after
+      // the owner save.
+      assertThatThrownBy(() ->
+              CanonicalGameplayBindingRuntimeTestFixtures.markProvisional(
+                  harness.dsl(), target, candidate))
+          .hasMessageContaining("exact current RUNNING launch row and candidate identity");
+      harness.migrateLatest();
+
       var repository = new GameInstanceRepository(harness.dsl());
       var before = repository.findById(target.gameInstanceId()).orElseThrow();
       assertThat(before.getStatus()).isEqualTo("RUNNING");
@@ -928,16 +950,6 @@ class CanonicalHumanRuntimeCompletionRepositoryPostgresIntegrationTest {
       assertThat(saved.getStatus()).isEqualTo("RUNNING");
       assertThat(saved.getRowVersion()).isEqualTo(before.getRowVersion() + 1L);
       assertThat(completionImage(harness)).isEqualTo(originalCompletion);
-      byte[] candidate =
-          CanonicalGameplayBindingRuntimeTestFixtures.seedCandidateAndPreparedTransition(
-              harness.dsl(), target);
-
-      // V1044 required equality with the immutable completion and refused this real owner save.
-      assertThatThrownBy(() ->
-              CanonicalGameplayBindingRuntimeTestFixtures.markProvisional(
-                  harness.dsl(), target, candidate))
-          .hasMessageContaining("exact current RUNNING launch row and candidate identity");
-      harness.migrateLatest();
 
       CanonicalGameplayBindingRuntimeTestFixtures.markProvisional(harness.dsl(), target, candidate);
 
@@ -1050,10 +1062,13 @@ class CanonicalHumanRuntimeCompletionRepositoryPostgresIntegrationTest {
                 catalog.targetNamespace(), catalog.tenantId(), catalog.realmId());
     var proof = snapshot.ownerProof();
     long versionId =
-        new GameInstanceRepository(harness.dsl())
-            .findById(prepared.target().gameInstanceId())
-            .orElseThrow()
-            .getVersionId();
+        harness
+            .dsl()
+            .fetchSingle(
+                "SELECT version_id FROM game_instances WHERE tenant_id = ? AND id = ?",
+                prepared.target().gameSessionTenantId(),
+                prepared.target().gameInstanceId())
+            .get(0, Long.class);
     return new CanonicalPlayableTarget(
         catalog.targetNamespace(),
         catalog.tenantSlug(),

@@ -7,6 +7,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.ByteString;
+import io.grpc.stub.StreamObserver;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
@@ -22,6 +23,7 @@ import net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvide
 import net.firedevops.firemud.common.world.CanonicalGameplayRunOwnedFixtureSourceEvidence;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
@@ -35,9 +37,14 @@ import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.CanonicalRealmCatalogSnapshot;
 import net.firedevops.firemud.gamesession.dto.StartSessionRequest;
 import net.firedevops.firemud.gamesession.repository.GameSessionAuthoredWorldSourceRepository.IntakeReceipt;
+import net.firedevops.firemud.gamesession.security.CanonicalGameplayAdmissionDecisionReadWorkloadGuard;
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
 import net.firedevops.firemud.gamesession.service.CanonicalPublishedPlayerRouteReadService;
+import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayAdmissionDecisionReadGrpcService;
+import net.firedevops.firemud.gamesession.v1.GetPublishedRealmAdmissionOwnerReadResponse;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 
 /** Closed run-owned fixture variant of the Account published-realm owner-read wire contract. */
 class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
@@ -366,7 +373,10 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
     when(descriptor.worldSlug()).thenReturn(request.worldSlug());
     when(descriptor.authoredWorldSourceOperationId()).thenReturn(source.operationId());
     when(descriptor.authoredWorldSourceEvidenceDigest()).thenReturn(source.evidenceDigest());
-    when(descriptor.controlPlaneRequestId()).thenReturn("fixture-launch");
+    when(descriptor.controlPlaneRequestId()).thenReturn(seal.operationId().toString());
+    var sealedDescriptor = fixture.launchDescriptor().getAuthoredWorldBinding();
+    when(descriptor.requestDigest()).thenReturn(sealedDescriptor.getRequestDigest());
+    when(descriptor.resultDigest()).thenReturn(sealedDescriptor.getResultDigest());
     when(descriptor.launchDescriptorId()).thenReturn("fixture-descriptor");
     when(descriptor.versionId()).thenReturn(current.runtimeVersionId());
     when(descriptor.versionStateEpoch()).thenReturn(fixture.versionState().getVersionStateEpoch());
@@ -385,7 +395,9 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
     when(association.publicProduction()).thenReturn(true);
     when(association.currentGameInstanceStatus())
         .thenReturn(CanonicalGameInstanceLaunchAssociation.CurrentGameInstanceStatus.RUNNING);
-    when(association.controlPlaneRequestId()).thenReturn("fixture-launch");
+    when(association.controlPlaneRequestId()).thenReturn(seal.operationId().toString());
+    when(association.attestationDigest()).thenReturn(seal.evidenceDigest());
+    when(association.gameSessionTenantId()).thenReturn(route.gameSessionTenantId());
     when(association.launchDescriptorId()).thenReturn("fixture-descriptor");
     when(association.descriptor()).thenReturn(descriptor);
     when(association.canonicalVersionId()).thenReturn(VERSION);
@@ -414,6 +426,38 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
             CanonicalGameplayRunOwnedFixtureSourceEvidence.fromStored(
                 result.runOwnedFixture().canonicalBytes()))
         .isEqualTo(expected);
+
+    var world = mock(WorldCanonicalInstanceLifecycleClient.class);
+    var activeLifecycle = lifecycle(expected, "ACTIVE", request.expectedActiveWorldEpoch());
+    when(world.readRunOwnedFixture(activeLifecycle.request(), null)).thenReturn(activeLifecycle);
+    var handler =
+        new CanonicalGameplayAdmissionDecisionReadGrpcService(
+            mock(CanonicalGameplayBindingInventoryRepository.class),
+            mock(CanonicalGameplayAdmissionDecisionReadWorkloadGuard.class),
+            NAMESPACE,
+            null,
+            routes,
+            service,
+            launches,
+            world);
+    var wireRequest =
+        CanonicalGameplayAdmissionDecisionReadGrpcCodec.toPublishedRealmRequest(request);
+    StreamObserver<GetPublishedRealmAdmissionOwnerReadResponse> observer = Mockito.mock();
+    handler.getPublishedRealmAdmissionOwnerRead(wireRequest, observer);
+
+    var response = ArgumentCaptor.forClass(GetPublishedRealmAdmissionOwnerReadResponse.class);
+    var calls = Mockito.inOrder(world, observer);
+    calls.verify(world).readRunOwnedFixture(activeLifecycle.request(), null);
+    calls.verify(observer).onNext(response.capture());
+    calls.verify(observer).onCompleted();
+    Mockito.verifyNoMoreInteractions(observer);
+    var decoded =
+        CanonicalGameplayAdmissionDecisionReadGrpcCodec.fromPublishedRealmResponse(
+            CanonicalGameplayAdmissionDecisionReadGrpcCodec.parsePublishedRealmRequest(wireRequest),
+            response.getValue());
+    assertThat(decoded.fixtureSource()).isEqualTo(expected);
+    assertThat(decoded.currentTarget()).isEqualTo(current);
+    assertThat(decoded.fixtureLifecycleEvidence()).isEqualTo(activeLifecycle);
 
     when(association.fixtureProvenanceDigest()).thenReturn("sha256:" + "0".repeat(64));
     assertThatThrownBy(() -> service.readCurrentAdmissionSource(request))

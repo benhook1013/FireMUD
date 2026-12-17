@@ -12,8 +12,10 @@ import net.firedevops.firemud.accountservice.service.session.AccountGameplayDele
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistry;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayPrimaryCredentialVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountInitialGameplayLoginDisposalOwner;
+import net.firedevops.firemud.accountservice.service.session.AccountInstalledFixtureScope;
 import net.firedevops.firemud.accountservice.service.session.AccountMountedGameplayCredentialDigestKeySource;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -36,6 +38,7 @@ public class CanonicalGameplayRuntimeConfiguration {
       AccountGameplayDelegationResponseRecoveryOwner recovery,
       AccountGameplayDelegationTokenRegistry registry,
       AccountServiceImpl primary,
+      ObjectProvider<AccountInstalledFixtureScope> installedFixture,
       DSLContext dsl,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
       @Value("${firemud.account.gameplay-login.request-digest-keyring-path:}") String digestKeyring,
@@ -51,6 +54,10 @@ public class CanonicalGameplayRuntimeConfiguration {
         new AccountInitialGameplayLoginDisposalOwner(
             new AccountInitialGameplayLoginDisposalRepository(dsl), registry, transactions);
     return new AccountGameplayAuthenticateReceiver(
-        owner, new AccountGameplayPrimaryCredentialVerifier(primary), namespace, disposal);
+        owner,
+        new AccountGameplayPrimaryCredentialVerifier(primary),
+        namespace,
+        disposal,
+        installedFixture.getIfAvailable());
   }
 }

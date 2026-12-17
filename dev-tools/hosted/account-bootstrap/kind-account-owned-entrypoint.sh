@@ -1,0 +1,85 @@
+#!/bin/bash
+# The isolated installation creates this run's immutable API trust after observing its Pods.
+set -euo pipefail
+export PATH=/opt/java/openjdk/bin:/usr/local/bin:/usr/bin:/bin
+
+fixtures=/pre-v1-fixtures
+trust_source="$fixtures/account-jwt-api"
+trust_root=/etc/firemud/account-jwt-api
+trust_files=(binding.json serving-ca.pem validator-inventory.json)
+
+# Resolve one kubelet atomic-writer generation for all three files.
+deadline=$((SECONDS + 900))
+while :; do
+  generation=$(readlink "$trust_source/..data") || generation=
+  if [[ "$generation" =~ ^\.\.[a-zA-Z0-9._-]+$ ]]; then
+    source="$trust_source/$generation"
+    complete=true
+    for name in "${trust_files[@]}"; do
+      if [[ ! -f "$source/$name" || -L "$source/$name" || ! -s "$source/$name" ]]; then
+        complete=false
+        break
+      fi
+    done
+    if "$complete"; then
+      break
+    fi
+  fi
+  if (( SECONDS >= deadline )); then
+    echo 'Timed out waiting for run-owned Account API trust.' >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+install -d -o root -g root -m 0555 /etc/firemud "$trust_root" \
+  /etc/firemud/account-jwt-materializer /etc/firemud/account-jwt-readiness
+install -o root -g root -m 0444 "$source/binding.json" "$source/serving-ca.pem" "$trust_root/"
+install -o root -g firemud -m 0440 "$source/validator-inventory.json" "$trust_root/validator-inventory.json"
+[[ "$(readlink "$trust_source/..data")" == "$generation" ]]
+
+install -o root -g root -m 0444 "$fixtures/materializer-binding/binding.properties" \
+  /etc/firemud/account-jwt-materializer/binding.properties
+install -o root -g root -m 0444 "$fixtures/readiness-binding/binding.properties" \
+  /etc/firemud/account-jwt-readiness/binding.properties
+for keyring in request-digest response-envelope; do
+  target="/var/run/secrets/firemud/$keyring"
+  install -d -o root -g firemud -m 0750 "$target"
+  install -o root -g firemud -m 0440 "$fixtures/keyrings/$keyring/keyring" "$target/keyring"
+done
+
+# The kubelet token source is mounted read-only. Give Account its fixed root-owned
+# reader path and follow the kubelet's generation rotation without exposing the token.
+projected=/run/firemud-kube-token
+protected=/var/run/secrets/firemud/account-jwt-api-token
+install -d -o root -g firemud -m 0750 "$protected"
+
+refresh_bearer() {
+  local generation current file temporary
+  generation=$(readlink "$projected/..data") || return 1
+  [[ "$generation" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
+  current=$(readlink "$protected/token") || current=
+  [[ "$current" != "$generation/token" ]] || return 0
+  file="$projected/$generation/token"
+  [[ -f "$file" && ! -L "$file" && -s "$file" ]] || return 1
+  [[ "$(stat -c '%u' "$file")" == 0 ]] || return 1
+  install -d -o root -g firemud -m 0750 "$protected/$generation" || return 1
+  if ! install -o root -g firemud -m 0440 "$file" "$protected/$generation/token" ||
+      [[ "$(readlink "$projected/..data")" != "$generation" ]]; then
+    rm -f -- "$protected/$generation/token"
+    rmdir -- "$protected/$generation"
+    return 1
+  fi
+  temporary="$protected/.next-token"
+  ln -s -- "$generation/token" "$temporary" || return 1
+  mv -Tf -- "$temporary" "$protected/token" || return 1
+  if [[ "$current" =~ ^(\.\.[a-zA-Z0-9._-]+)/token$ ]]; then
+    local previous="${BASH_REMATCH[1]}"
+    rm -f -- "$protected/$previous/token"
+    rmdir -- "$protected/$previous"
+  fi
+}
+refresh_bearer
+(while sleep 10; do refresh_bearer || echo 'Account kubelet token refresh pending' >&2; done) &
+
+exec setpriv --reuid=firemud --regid=firemud --init-groups /usr/local/bin/start-service.sh

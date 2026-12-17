@@ -11,7 +11,6 @@ import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.function.BooleanSupplier;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
@@ -38,7 +37,7 @@ public final class AccountGameplayAuthenticateReceiver {
   private final AccountGameplayPrimaryCredentialVerifier verifier;
   private final String expectedWorkload;
   private final AccountInitialGameplayLoginDisposalOwner disposalOwner;
-  private final BooleanSupplier fixtureWebSocketReady;
+  private final AccountInstalledFixtureScope installedFixture;
 
   public AccountGameplayAuthenticateReceiver(
       AccountGameplayCanonicalLoginOwner owner,
@@ -52,7 +51,7 @@ public final class AccountGameplayAuthenticateReceiver {
       AccountGameplayPrimaryCredentialVerifier verifier,
       String expectedNamespace,
       AccountInitialGameplayLoginDisposalOwner disposalOwner) {
-    this(owner, verifier, expectedNamespace, disposalOwner, () -> false);
+    this(owner, verifier, expectedNamespace, disposalOwner, null);
   }
 
   public AccountGameplayAuthenticateReceiver(
@@ -60,14 +59,14 @@ public final class AccountGameplayAuthenticateReceiver {
       AccountGameplayPrimaryCredentialVerifier verifier,
       String expectedNamespace,
       AccountInitialGameplayLoginDisposalOwner disposalOwner,
-      BooleanSupplier fixtureWebSocketReady) {
+      AccountInstalledFixtureScope installedFixture) {
     if (!GrpcPeerIdentity.isValidNamespace(expectedNamespace)) {
       throw new IllegalArgumentException("An exact Account workload namespace is required");
     }
     this.owner = Objects.requireNonNull(owner, "Canonical LOGIN owner is required");
     this.verifier = Objects.requireNonNull(verifier, "Primary credential authority is required");
     this.disposalOwner = disposalOwner;
-    this.fixtureWebSocketReady = Objects.requireNonNull(fixtureWebSocketReady);
+    this.installedFixture = installedFixture;
     expectedWorkload = "spiffe://firemud/ns/" + expectedNamespace + "/sa/game-session-service";
   }
 
@@ -229,7 +228,9 @@ public final class AccountGameplayAuthenticateReceiver {
             == GameplayLoginTransportClass
                 .GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET;
     if (transport != GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_TRUSTED_TCP_PROXY
-        && !(fixtureWebSocket && fixtureWebSocketReady.getAsBoolean())) {
+        && !(fixtureWebSocket
+            && installedFixture != null
+            && installedFixture.permitsGameSessionPeer(peer))) {
       fail(
           responseObserver,
           Status.PERMISSION_DENIED,

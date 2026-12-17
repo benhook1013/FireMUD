@@ -338,8 +338,9 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       for (var item : remaining) {
         var before =
             proof.sql.fetchSingle(
-                "SELECT fence_dispatch_id, fence_readback FROM game_session_region_owner_transfer_item"
-                    + " WHERE transfer_id=? AND target_ordinal=?",
+                "SELECT fence_dispatch_id, fence_readback FROM"
+                    + " game_session_region_owner_transfer_item WHERE transfer_id=? AND"
+                    + " target_ordinal=?",
                 transferId,
                 item.ordinal());
         assertThat(before.get("fence_dispatch_id", UUID.class)).isNull();
@@ -415,6 +416,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         // Only the repository's verification guard before JDBC commit can settle this branch.
         // The retained dispatch receipts still have to be read below.
         if (!isVerificationObservationCommitRefusal(commitFailure)) throw commitFailure;
+      } catch (OperationDeadline.EpochCutoffUnavailable expired) {
+        // The remaining fraction of a millisecond cannot represent a future epoch cutoff,
+        // even before the monotonic deadline expires. Require the same retained dispatch
+        // receipts below; cutoff exhaustion itself is not evidence and must not cause replay.
       } catch (IllegalStateException held) {
         // The ordinary paged hold or an exact freshness refusal during verification leaves the
         // completed dispatches intact. Neither replaces the SQL and Redis receipt checks below.
@@ -439,8 +444,9 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         var receipt =
             proof.sql.fetchSingle(
                 "SELECT execution_digest, fence_dispatch_id, fence_apply_issued, fence_readback,"
-                    + " fence_dispatch_incarnation, incarnation_digest"
-                    + " FROM game_session_region_owner_transfer_item WHERE transfer_id=? AND target_ordinal=?",
+                    + " fence_dispatch_incarnation, incarnation_digest FROM"
+                    + " game_session_region_owner_transfer_item WHERE transfer_id=? AND"
+                    + " target_ordinal=?",
                 transferId,
                 item.ordinal());
         assertThat(receipt.get("execution_digest", String.class))

@@ -38,6 +38,15 @@ public final class AccountJwtReadinessProbeOwnerWorkloadGuard {
    * Reads both protected Account bindings and checks them against local config and peer TLS SAN.
    */
   public AuthenticatedCaller requireGameSessionOwnerReadCaller() {
+    return requirePeer(GAME_SESSION_SERVICE);
+  }
+
+  /** Only the explicitly registered fixture receiver should call this check. */
+  public AuthenticatedCaller requireAccountFixtureReceiverCaller() {
+    return requirePeer("account-service");
+  }
+
+  private AuthenticatedCaller requirePeer(String requiredService) {
     Binding account = materializerBinding.get().orElseThrow(OwnerReadDeniedException::new);
     AccountJwtJwksApiBinding.ParsedBinding api;
     try {
@@ -51,9 +60,9 @@ public final class AccountJwtReadinessProbeOwnerWorkloadGuard {
         || !GrpcPeerIdentity.isValidNamespace(localWorkloadNamespace)
         || !localWorkloadNamespace.equals(account.namespace())
         || peer == null
-        || !GAME_SESSION_SERVICE.equals(peer.service())
+        || !requiredService.equals(peer.service())
         || !account.namespace().equals(peer.namespace())
-        || !("spiffe://firemud/ns/" + account.namespace() + "/sa/" + GAME_SESSION_SERVICE)
+        || !("spiffe://firemud/ns/" + account.namespace() + "/sa/" + requiredService)
             .equals(peer.uri())
         || hasSessionContext()) {
       throw new OwnerReadDeniedException();
