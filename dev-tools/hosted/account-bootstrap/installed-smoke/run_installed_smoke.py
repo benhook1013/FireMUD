@@ -84,6 +84,64 @@ def pods_ready(scope, *objects):
         )
 
 
+def require_installed_world_ready(scope, staged):
+    name = staged["metadata"]["name"]
+    uid = staged["metadata"]["uid"]
+
+    def read_world():
+        current = json.loads(subprocess.check_output(scope.kubectl("get", "pod", name, "-o", "json"), timeout=12))
+        if (
+            current["metadata"]["uid"] != uid
+            or current["metadata"].get("deletionTimestamp")
+            or current["spec"]["nodeName"] != scope.node
+            or current["spec"]["containers"] != staged["spec"]["containers"]
+        ):
+            raise RuntimeError("The staged World Pod changed before readiness")
+        return current
+
+    try:
+        pods_ready(scope, f"pod/{name}")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        world = read_world()
+        status = world["status"]
+        states = [container["state"] for container in status.get("containerStatuses", [])]
+        reasons = [
+            state[condition]["reason"]
+            for state in states
+            for condition in ("waiting", "terminated")
+            if re.fullmatch(r"[A-Za-z]{1,48}", state.get(condition, {}).get("reason", ""))
+        ]
+        print(
+            f"Pinned World Pod phase: {status['phase']}; container states: {[sorted(s) for s in states]}; reasons: {reasons}",
+            file=sys.stderr,
+        )
+        events = json.loads(
+            subprocess.check_output(
+                scope.kubectl("get", "events", "--field-selector", f"involvedObject.uid={uid}", "-o", "json"),
+                timeout=12,
+            )
+        )
+        # Retain standard kubelet reasons and known mount hints without raw event messages.
+        details = (
+            "world-installation-hold",
+            "authored-world-source",
+            "read-only file system",
+            "permission denied",
+            "no such file or directory",
+            "not a directory",
+            "not present",
+            "no space left on device",
+            "context deadline exceeded",
+        )
+        for event in events["items"]:
+            if event["type"] == "Warning" and re.fullmatch(r"[A-Za-z]{1,48}", event["reason"]):
+                matched = [detail for detail in details if detail in event["message"].lower()]
+                print(f"Pinned World Pod warning {event['reason']}: {', '.join(matched)}", file=sys.stderr)
+        raise RuntimeError("The installed World Pod did not become ready") from None
+    read_world()
+    print("The exact installed World Pod is ready.", file=sys.stderr)
+
+
 def stage_script(repo, root, name, *args, receipt=None, seconds=125):
     command = (sys.executable, str(HERE / name), str(repo), str(root), *args)
     if receipt:
@@ -317,8 +375,9 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         45,
         "the authentic authored World receipt",
     )
-    stage_world(repo, root, head)
+    world = stage_world(repo, root, head)
     stage_catalog_observers(repo, root, head)
+    require_installed_world_ready(scope, world)
     install_held_ingress(repo, scope, backing, images)
     stage_script(repo, root, "kind_smoke_receivers.py", "apply")
     for workload in ("account-service", "game-session-service"):
@@ -339,7 +398,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         return bool(json.loads(json.loads(snapshot)["data"]["jwks.json"])["keys"])
 
     wait_for(account_prepublished, 90, "the real Account signer prepublication")
-    stage_script(repo, root, "kind_smoke_receivers.py", "release-game-session", seconds=515)
+    stage_script(repo, root, "kind_smoke_receivers.py", "release-game-session", seconds=575)
     pods_ready(scope, "deployment/game-session-service")
 
     def matured_plan():

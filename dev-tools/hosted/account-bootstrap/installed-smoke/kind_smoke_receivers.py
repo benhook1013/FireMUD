@@ -617,13 +617,16 @@ def release_game_session():
     expected = run(docker + ["exec", node, "stat", "-c", "%d:%i:%u:%a", native]).strip()
     assert expected == run(exec_pod + ["stat", "-c", "%d:%i:%u:%a", "/run/firemud-kind-coordination"]).strip()
     assert expected.split(":")[2:] == [str(os.getuid()), "700"]
-    for _ in range(40):
+    # The API may publish the key before the kubelet refreshes the projected file.
+    deadline = time.monotonic() + 135
+    while time.monotonic() < deadline:
         observed = run(exec_pod + ["cat", "/var/run/secrets/firemud/jwks/jwks.json"])
         if observed == published:
             break
         time.sleep(2)
     else:
         raise RuntimeError("The pinned Game Session Pod has not received Account's prepublication")
+    print("The pinned Game Session Pod observed Account's published JWKS.", file=sys.stderr)
     assert get("-n", ns, "configmap", "jwt-jwks")["data"]["jwks.json"] == published
     assert get("-n", ns, "pod", pod_name)["metadata"]["uid"] == gs["metadata"]["uid"]
     require_game_session_owner_listeners(exec_pod)
