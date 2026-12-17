@@ -18,8 +18,8 @@ permissions:
 # GitHub rejects queue: max together with a cancelling run, so the workflow
 # group never cancels. Typed refresh tuples and protected commits queue every
 # pending request, so a main request cannot replace a pending develop
-# publication of the same commit. Each PR run has its own group here; the PR
-# build jobs below cancel the PR's older build at job level instead.
+# publication of the same commit. Each PR run has its own group here.
+# Only metadata admission queues across runs of the same PR merge.
 concurrency:
   group: runtime-images-${{ github.workflow }}-${{ (github.event_name == 'pull_request' && format('pr-{0}-run-{1}', github.event.pull_request.number, github.run_id)) || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number != '' && github.event.client_payload.base_sha != '' && github.event.client_payload.head_sha != '' && github.event.client_payload.merge_sha != '' && format('pr-{0}-base-{1}-head-{2}-merge-{3}', github.event.client_payload.pr_number, github.event.client_payload.base_sha, github.event.client_payload.head_sha, github.event.client_payload.merge_sha)) || (github.event_name == 'repository_dispatch' && format('repository-dispatch-run-{0}', github.run_id)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' && format('ci-pr-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop') && format('protected-sha-{0}', github.event.workflow_run.head_sha)) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && format('protected-sha-{0}', github.sha)) || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && format('ci-push-run-{0}-attempt-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && format('metadata-{0}', github.run_id) || 'required' }}
   cancel-in-progress: false
@@ -172,6 +172,12 @@ jobs:
 
   image-meta:
     name: Derive Runtime Image Metadata
+    # Finish writing the admission receipt before another run elects an owner.
+    # Keep every pending run so each can report its own result.
+    concurrency:
+      group: runtime-smoke-admission-${{ github.event_name == 'pull_request' && format('pr-{0}-merge-{1}', github.event.pull_request.number, github.sha) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
     needs: [changes]
     if: ${{ !cancelled() && ((github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base.ref != null) && needs.changes.outputs.run_smoke_full == 'true') || (github.event_name == 'repository_dispatch' && github.event.action == 'pr-runtime-base-refresh') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'develop'))) }}
     runs-on: ubuntu-latest
@@ -681,23 +687,24 @@ jobs:
                 Number.isSafeInteger(run.id) && run.id > 0 && validTime(run.created_at);
               if (!Number.isSafeInteger(current?.workflow_id) || !exact(current)) return;
 
-              // Consider in-flight proof only. A terminal owner cannot suppress a new run.
-              const earlier = runs.filter(run => exact(run) && run.status === "in_progress" && run.conclusion === null &&
-                (run.created_at < current.created_at || (run.created_at === current.created_at && run.id < current.id)))
+              // Job arrival can reverse workflow creation order. Only a completed
+              // admission can own proof, so two runs cannot follow each other.
+              const candidates = runs.filter(run => run.id !== current.id && exact(run) &&
+                run.status === "in_progress" && run.conclusion === null)
                 .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id);
-              if (earlier.length > 5) return;
-              for (const candidate of earlier) {
+              if (candidates.length > 5) return;
+              for (const candidate of candidates) {
                 const snapshot = (await github.rest.actions.listJobsForWorkflowRunAttempt({
                   ...lookup, run_id: candidate.id, attempt_number: 1, per_page: 100,
                 })).data;
-                if (!Array.isArray(snapshot.jobs) || snapshot.jobs.length !== snapshot.total_count) return;
+                if (!Array.isArray(snapshot.jobs) || snapshot.jobs.length !== snapshot.total_count) continue;
                 const metadata = snapshot.jobs.filter(job => job.name === "Derive Runtime Image Metadata");
-                if (metadata.length !== 1 || metadata[0].status !== "completed") return;
+                if (metadata.length !== 1 || metadata[0].status !== "completed") continue;
                 if (metadata[0].conclusion !== "success") continue;
                 if (metadata[0].run_id !== candidate.id || metadata[0].run_attempt !== 1 ||
-                    metadata[0].head_sha !== pr.head.sha || !Array.isArray(metadata[0].steps)) return;
+                    metadata[0].head_sha !== pr.head.sha || !Array.isArray(metadata[0].steps)) continue;
                 const receipt = metadata[0].steps.filter(step => step.name === `Admit native Smoke ${digest}`);
-                if (receipt.length !== 1 || receipt[0].status !== "completed" || receipt[0].conclusion !== "success") return;
+                if (receipt.length !== 1 || receipt[0].status !== "completed" || receipt[0].conclusion !== "success") continue;
                 if (snapshot.jobs.some(job => {
                   if (job.name === "Smoke Gate") return job.status === "completed" && job.conclusion !== "success";
                   if (!/^PR (Full-Stack Smoke|Hosted Identity Controller Smoke)/.test(job.name)) return false;
