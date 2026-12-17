@@ -454,20 +454,6 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
 
     root = scope.root
     pods_ready(scope, "pod/account-jwt-materializer")
-    wait_for(
-        lambda: (
-            subprocess.run(
-                (*backing.dock, "test", "-s", "/var/lib/firemud-fixture/dev/runtime-catalog-output/catalogs.json"),
-                check=False,
-                timeout=8,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            == 0
-        ),
-        100,
-        "the five actual runtime owner catalogs",
-    )
     gateway, proxy, gs = (
         RetainedPod.read(scope, selected_pod(scope, workload))
         for workload in ("spring-cloud-gateway", "tcp-proxy-service", "game-session-service")

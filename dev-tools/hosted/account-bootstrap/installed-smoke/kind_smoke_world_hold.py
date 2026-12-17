@@ -12,6 +12,7 @@ import time
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
+from stat import S_ISDIR
 from uuid import UUID, uuid4
 
 import yaml
@@ -24,6 +25,7 @@ from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
 from kind_smoke_fence_http import read_fence_status
 from kind_world_socket_backing import (
     NODE_SOCKET_DIR,
@@ -94,6 +96,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     world_socket = json.loads((root / "world-backing-receipt.json").read_bytes())
     owner_input = json.loads((root / "owner-inputs-receipt.json").read_bytes())
     saved_lineages = json.loads((root / "lineages.json").read_bytes())
+    catalog_mount = json.loads((root / "game-session-catalog-private-mount.json").read_bytes())
     node = scope["node"]
     home = Path(scope["directory"]) / "world-hold"
     owner_lock = (root / "native-first-open-owner.lock").open("a")
@@ -407,41 +410,99 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         slices = json.loads(run(kube + ["get", "--raw", "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices"]))
         return application_endpoint_witness(slices, service_objects, selected_pods, node)
 
-    def catalog(items):
+    def catalog_backing(items, call=run):
         [pod] = [
             obj
             for key, obj in items.items()
             if key[:2] == ("Pod", "dev") and obj["metadata"]["uid"] in saved_lineages["game-session-service"]["pods"]
         ]
         [reference] = pod["metadata"]["ownerReferences"]
-        [status] = pod["status"]["containerStatuses"]
+        pin = saved_lineages["game-session-service"]
+        uid = pod["metadata"]["uid"]
+        pod_ip, container_id = pin["pods"][uid]
         writer = VerifiedGameSessionPod(
-            "dev",
-            pod["metadata"]["name"],
-            pod["metadata"]["uid"],
-            pod["status"]["podIP"],
-            status["containerID"],
-            reference["name"],
-            reference["uid"],
+            "dev", pod["metadata"]["name"], uid, pod_ip, container_id, reference["name"], pin["replica_set_uid"],
         )
-        assert writer.matches(pod)
         pvc = items[("PersistentVolumeClaim", "dev", CATALOG_OUTPUT_CLAIM)]
         pv = items[("PersistentVolume", None, pvc["spec"]["volumeName"])]
-        assert pv["spec"]["claimRef"]["uid"] == pvc["metadata"]["uid"]
+        if (
+            not writer.matches(pod)
+            or pod["spec"]["nodeName"] != node
+            or pod["metadata"].get("deletionTimestamp")
+            or pvc["metadata"].get("deletionTimestamp")
+            or pv["metadata"].get("deletionTimestamp")
+            or pvc["status"]["phase"] != "Bound"
+            or pv["status"]["phase"] != "Bound"
+            or pv["spec"]["claimRef"]["uid"] != pvc["metadata"]["uid"]
+            or catalog_mount["podUid"] != uid
+            or catalog_mount["claimUid"] != pvc["metadata"]["uid"]
+            or catalog_mount["volumeUid"] != pv["metadata"]["uid"]
+        ):
+            raise ValueError("Catalog writer or private mount receipt is no longer current")
         location = pv["spec"]["local"]["path"]
-        assert location == "/var/lib/firemud-fixture/dev/runtime-catalog-output"
+        if location != "/var/lib/firemud-fixture/dev/runtime-catalog-output":
+            raise ValueError("Catalog publication must use the held native mount")
+        directory = Publication.parse(
+            call(node_exec + ["stat", "-c", METADATA_FORMAT, "--", location]).decode("ascii").strip()
+        )
+        if (
+            directory.owner != os.getuid()
+            or directory.mode != 0o700
+            or not S_ISDIR(directory.kind)
+            or catalog_mount["mode"] != "0700"
+            or str(directory.device) != catalog_mount["device"]
+            or str(directory.inode) != catalog_mount["inode"]
+        ):
+            raise ValueError("Catalog publication directory identity or ownership changed")
+        return writer, location, directory.device, directory.inode
+
+    def catalog(items, *, ready=None, retained_backing=None):
+        backing = catalog_backing(items)
+        if retained_backing is not None and backing != retained_backing:
+            raise ValueError("Catalog writer or native backing changed after the publication wait")
+        writer, location, device, _ = backing
         file = location + "/catalogs.json"
 
-        def metadata(path):
-            return run(node_exec + ["stat", "-c", "%d:%i:%u:%a:%h:%s:%Y", path]).decode().strip().split(":")
+        def metadata():
+            return Publication.parse(
+                run(node_exec + ["stat", "-c", METADATA_FORMAT, "--", file]).decode("ascii").strip()
+            )
 
-        directory = metadata(location)
-        before = metadata(file)
-        assert directory[2:4] == [str(os.getuid()), "700"] and before[2:5] == [str(os.getuid()), "600", "1"]
+        before = metadata()
+        before.require_bound_file(writer_uid=os.getuid(), device=device)
+        if before.links != 1 or (ready is not None and before != ready):
+            raise ValueError("Catalog output is not the completed exact writer publication")
         raw = run(node_exec + ["cat", file])
-        assert 0 < len(raw) <= 32 * 1024 * 1024 and len(raw) == int(before[5]) and before == metadata(file)
+        if len(raw) != before.size or before != metadata():
+            raise ValueError("Catalog publication changed during authenticated readback")
         _validate(raw, request)
-        return CatalogOutputReadback(request, writer, (int(before[0]), int(before[1])), raw, digest(raw))
+        return CatalogOutputReadback(request, writer, (before.device, before.inode), raw, digest(raw))
+
+    def initial_catalog_readiness(items):
+        retained_backing = catalog_backing(items)
+        writer, location, device, _ = retained_backing
+        pv_name = items[("PersistentVolumeClaim", "dev", CATALOG_OUTPUT_CLAIM)]["spec"]["volumeName"]
+
+        def observe(deadline):
+            def call(command):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out observing the bound Game Session catalog writer")
+                return subprocess.check_output(command, timeout=min(15, remaining))
+
+            # Query only the exact native writer and backing during the initial wait.
+            pinned = {}
+            for resource, name in (("pod", writer.name), ("pvc", CATALOG_OUTPUT_CLAIM), ("pv", pv_name)):
+                obj = json.loads(call(kube + ["get", resource, name, "-o", "json"]))
+                pinned[oid(obj)] = obj
+            if catalog_backing(pinned, call) != retained_backing:
+                raise ValueError("Catalog writer or native backing changed during initial publication")
+            sample = call(
+                node_exec + ["sh", "-c", PROBE, "catalog-publication", location + "/catalogs.json", METADATA_FORMAT]
+            )
+            return parse_probe(sample, writer_uid=os.getuid(), device=device)
+
+        return wait_for_publication(observe, seconds=100), retained_backing
 
     def observe_world_socket(node_uid, node_path, socket):
         assert (node_uid, node_path, socket) == (world_socket["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
@@ -505,7 +566,11 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     live = actual_objects()
     lineage = installed_identity(live)
     mounted_inputs = observe_materialized_inputs(live, lineage)
-    captured = catalog(live)
+    ready_catalog, retained_catalog_backing = initial_catalog_readiness(live)
+    live = actual_objects()
+    if installed_identity(live) != lineage:
+        raise ValueError("Installed owner identity changed during initial catalog publication")
+    captured = catalog(live, ready=ready_catalog, retained_backing=retained_catalog_backing)
     sources = json.loads(captured.exact_bytes)["sources"]
     for attempt in range(20):
         try:
@@ -727,7 +792,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             verify_installation=verify_installation,
             read_first_open_sql=pg,
             read_game_session_runtime_sql=lambda *args: pg(*args, restricted=True),
-            read_catalog_capture=lambda: catalog(actual_objects()),
+            read_catalog_capture=lambda: catalog(actual_objects(), retained_backing=retained_catalog_backing),
             after_terminal=check_clients,
             coordination_endpoint=coordination_endpoint,
             read_coordination_owner=read_coordination_owner if coordinate is not None else None,

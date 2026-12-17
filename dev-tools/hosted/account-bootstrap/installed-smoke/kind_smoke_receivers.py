@@ -563,6 +563,7 @@ def qualify_lineages():
                 "claimUid": claim["metadata"]["uid"],
                 "volumeUid": volume["metadata"]["uid"],
                 "mode": "0700",
+                "device": private.split(":")[0],
                 "inode": private.split(":")[1],
             }
         )
