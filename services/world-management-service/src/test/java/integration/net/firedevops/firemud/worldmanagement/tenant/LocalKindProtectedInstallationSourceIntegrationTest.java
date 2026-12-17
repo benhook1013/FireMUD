@@ -36,7 +36,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 /** Exercises transport framing and failures with a simulated owner. */
 @EnabledOnOs(OS.LINUX)
 class LocalKindProtectedInstallationSourceIntegrationTest {
-  private static final byte[] ARTIFACT = "{ \"example\": \"é\" }\n".getBytes(UTF_8);
+  private static final byte[] ARTIFACT = "{ \"example\": \"ÃƒÂ©\" }\n".getBytes(UTF_8);
   private static final String PIN = WorldRuntimeFamilyCatalog.sha256(ARTIFACT);
 
   @TempDir(factory = ShortPrivateSocketDirectory.class)
@@ -124,11 +124,15 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             assertThat(input(connection).readLine()).isEqualTo("ACQUIRE");
             send(connection, reply);
           }
+          serveHealthyReplacement(server);
         },
-        path ->
-            assertThatThrownBy(new LocalKindProtectedInstallationSource(path, PIN)::acquireCurrent)
-                .isInstanceOf(RegistryUnavailableException.class)
-                .hasRootCauseMessage(reason));
+        path -> {
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          assertThatThrownBy(source::acquireCurrent)
+              .isInstanceOf(RegistryUnavailableException.class)
+              .hasRootCauseMessage(reason);
+          assertHealthyReplacement(source);
+        });
   }
 
   private static Stream<Arguments> invalidAcquisitionReplies() {
@@ -149,13 +153,16 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             sendArtifact(connection);
             assertThat(input.readLine()).isEqualTo("CURRENT");
           }
+          serveHealthyReplacement(server);
         },
         path -> {
-          try (var held = new LocalKindProtectedInstallationSource(path, PIN).acquireCurrent()) {
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          try (var held = source.acquireCurrent()) {
             assertThatThrownBy(held::requireCurrent)
                 .isInstanceOf(RegistryUnavailableException.class);
             assertThatThrownBy(held::exactArtifactBytes)
                 .isInstanceOf(RegistryUnavailableException.class);
+            assertHealthyReplacement(source);
           }
         });
   }
@@ -172,11 +179,36 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             send(connection, "ERROR\n");
             assertThat(input.readLine()).isNull();
           }
+          serveHealthyReplacement(server);
         },
         path -> {
-          var held = new LocalKindProtectedInstallationSource(path, PIN).acquireCurrent();
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          var held = source.acquireCurrent();
           assertThatThrownBy(held::close).isInstanceOf(RegistryUnavailableException.class);
+          assertThatThrownBy(held::exactArtifactBytes)
+              .isInstanceOf(RegistryUnavailableException.class);
+          assertHealthyReplacement(source);
         });
+  }
+
+  private static void serveHealthyReplacement(ServerSocketChannel server) throws IOException {
+    try (var connection = server.accept()) {
+      var input = input(connection);
+      assertThat(input.readLine()).isEqualTo("ACQUIRE");
+      sendArtifact(connection);
+      assertThat(input.readLine()).isEqualTo("CURRENT");
+      send(connection, "OK\n");
+      assertThat(input.readLine()).isEqualTo("CLOSE");
+      send(connection, "OK\n");
+      assertThat(input.readLine()).isNull();
+    }
+  }
+
+  private static void assertHealthyReplacement(LocalKindProtectedInstallationSource source) {
+    try (var held = source.acquireCurrent()) {
+      assertThat(held.exactArtifactBytes()).isEqualTo(ARTIFACT);
+      held.requireCurrent();
+    }
   }
 
   @Test

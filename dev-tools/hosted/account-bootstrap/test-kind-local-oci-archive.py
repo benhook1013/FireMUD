@@ -112,6 +112,11 @@ class LocalOciArchiveTest(unittest.TestCase):
         ):
             verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
 
+    def test_requires_an_explicit_registry_to_avoid_ambiguous_runtime_aliases(self):
+        for name in ("firemud-world:built", "team/firemud-world:built"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "registry-qualified"):
+                verify_local_oci_archive(self.archive, name, digest(b"platform"))
+
     def test_exact_oci_pins(self):
         files, manifest, config, _ = self.fixture()
         self.write_archive({f"./{path}": raw for path, raw in files.items()})

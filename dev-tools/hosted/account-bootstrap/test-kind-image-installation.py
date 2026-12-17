@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +38,10 @@ class KindImageInstallationTest(unittest.TestCase):
             },
         }
 
+    def cri_status(self):
+        return json.dumps({"status": {"id": self.image.config_digest,
+                                      "repoDigests": [self.image.image_reference]}})
+
     def install(self):
         return install_verified_oci_image(
             self.custody,
@@ -52,18 +57,40 @@ class KindImageInstallationTest(unittest.TestCase):
         images = f"REF TYPE DIGEST\n{self.image.image_reference} image {self.digest}\n"
         with (
             patch("kind_image_installation.verify_local_oci_archive", return_value=self.image) as verify,
-            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images]) as run,
+            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images, inspect, self.cri_status(), inspect]) as run,
         ):
             self.assertEqual(self.install(), self.image)
-        verify.assert_called_once_with(self.archive, "example.test/firemud/world:source", self.digest)
+        snapshot = verify.call_args.args[0]
+        verify.assert_called_once_with(snapshot, "example.test/firemud/world:source", self.digest)
+        self.assertNotEqual(snapshot, self.archive)
+        self.assertFalse(snapshot.exists())
         invocations = [call.args[0] for call in run.call_args_list]
         self.assertEqual(invocations[0], invocations[2])
         self.assertEqual(
             invocations[1],
-            (str(self.kind_binary), "load", "image-archive", str(self.archive),
+            (str(self.kind_binary), "load", "image-archive", str(snapshot),
              "--name", self.node.cluster_name, "--nodes", self.node.node_name),
         )
         self.assertIn(self.node.container_id, invocations[3])
+        self.assertEqual(invocations[5][-4:],
+                         ("inspecti", "--output", "json", self.image.image_reference))
+        self.assertEqual(invocations[4], invocations[6])
+
+    def test_ctr_row_cannot_substitute_for_exact_cri_manifest_lookup(self):
+        inspect = json.dumps([self.claim])
+        images = f"{self.image.image_reference} image {self.digest}\n"
+        for status in (None, {}, {"id": self.image.config_digest, "repoDigests": []},
+                       {"id": self.digest, "repoDigests": [self.image.image_reference]},
+                       {"id": self.image.config_digest, "repoDigests": [self.image.image_reference] * 2},
+                       {"id": self.image.config_digest, "repoDigests": ["other.test/world@" + self.digest]}):
+            with (
+                self.subTest(status=status),
+                patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                patch("kind_image_installation._run",
+                      side_effect=[inspect, "", inspect, images, inspect, json.dumps({"status": status})]),
+                self.assertRaisesRegex(ValueError, "did not resolve"),
+            ):
+                self.install()
 
     def test_replacement_node_is_refused_before_import(self):
         self.claim["Image"] = "sha256:" + "f" * 64
@@ -82,13 +109,99 @@ class KindImageInstallationTest(unittest.TestCase):
         installed = f"{imported}{self.image.image_reference} image {self.digest}\n"
         with (
             patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
-            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, imported, "", inspect, installed])
+            patch("kind_image_installation._run", side_effect=[inspect, "", inspect, imported, "", inspect, installed, inspect, self.cri_status(), inspect])
             as run,
         ):
             self.assertEqual(self.install(), self.image)
         tag = run.call_args_list[4].args[0]
         self.assertEqual(tag[-4:], ("images", "tag", source, self.image.image_reference))
         self.assertEqual(run.call_args_list[6].args[0], run.call_args_list[3].args[0])
+
+    def cri_absent(self, *, reference=None, output="", suffix="\n"):
+        reference = reference or self.image.image_reference
+        message = fr'time="2026-12-17T21:18:36Z" level=fatal msg="no such image \"{reference}\" present"'
+        return subprocess.CalledProcessError(1, "inspecti", output=output, stderr=message + suffix)
+
+    def after_tag(self, *cri_results, needs_tag=True):
+        inspect = json.dumps([self.claim])
+        source = f"example.test/firemud/world:source image {self.digest}\n"
+        installed = f"{source}{self.image.image_reference} image {self.digest}\n"
+        if needs_tag:
+            return [inspect, "", inspect, source, "", inspect, installed, inspect, *cri_results]
+        return [inspect, "", inspect, installed, inspect, *cri_results]
+
+    def test_only_exact_native_absence_after_fallback_tag_retries_read_only(self):
+        inspect = json.dumps([self.claim])
+        with (
+            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+            patch("kind_image_installation._run", side_effect=self.after_tag(
+                self.cri_absent(), inspect, self.cri_status(), inspect,
+            )) as run,
+            patch("kind_image_installation.time.sleep") as pause,
+        ):
+            self.assertEqual(self.install(), self.image)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(sum("tag" in command for command in commands), 1)
+        self.assertEqual(sum("image-archive" in command for command in commands), 1)
+        self.assertEqual(commands[8], commands[10])
+        self.assertEqual(commands[7], commands[9])
+        self.assertEqual(commands[9], commands[11])
+        pause.assert_called_once_with(0.25)
+
+    def test_other_cri_failure_or_unexpected_absence_never_retries(self):
+        cases = (
+            (self.cri_absent(reference="other.test/world@" + self.digest), True),
+            (self.cri_absent(output="partial output"), True),
+            (self.cri_absent(suffix="\nwarning: unexpected output\n"), True),
+            (subprocess.CalledProcessError(1, "inspecti", output="", stderr="dial failure"), True),
+            (subprocess.TimeoutExpired("inspecti", 15), True),
+            (self.cri_absent(), False),
+        )
+        for error, needs_tag in cases:
+            with (
+                self.subTest(error=error, needs_tag=needs_tag),
+                patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                patch("kind_image_installation._run", side_effect=self.after_tag(error, needs_tag=needs_tag)) as run,
+                patch("kind_image_installation.time.sleep") as pause,
+                self.assertRaises(type(error)),
+            ):
+                self.install()
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(sum("inspecti" in command for command in commands), 1)
+            pause.assert_not_called()
+
+    def test_exact_absence_does_not_retry_forever_or_continue_on_replaced_node(self):
+        inspect = json.dumps([self.claim])
+        replaced = json.dumps([{**self.claim, "Id": "9" * 64}])
+        cases = (
+            ((self.cri_absent(), inspect, self.cri_absent(), inspect, self.cri_absent()), 3,
+             subprocess.CalledProcessError),
+            ((self.cri_absent(), replaced), 1, ValueError),
+            ((self.cri_absent(), inspect, '{"status": {"id": "wrong"}}'), 2, ValueError),
+        )
+        for responses, count, error in cases:
+            with (
+                self.subTest(count=count, error=error),
+                patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                patch("kind_image_installation._run", side_effect=self.after_tag(*responses)) as run,
+                patch("kind_image_installation.time.sleep"),
+                self.assertRaises(error),
+            ):
+                self.install()
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(sum("inspecti" in command for command in commands), count)
+
+    def test_cri_visibility_retries_share_the_original_timeout(self):
+        with (
+            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+            patch("kind_image_installation._run", side_effect=self.after_tag(self.cri_absent())) as run,
+            patch("kind_image_installation.time.monotonic", side_effect=[0, 0, 15]),
+            patch("kind_image_installation.time.sleep") as pause,
+            self.assertRaisesRegex(ValueError, "visibility deadline elapsed"),
+        ):
+            self.install()
+        self.assertEqual(run.call_args.args[2], 15)
+        pause.assert_not_called()
 
     def test_tag_alone_cannot_prove_digest_installation(self):
         inspect = json.dumps([self.claim])
@@ -114,26 +227,37 @@ class KindImageInstallationTest(unittest.TestCase):
             with (
                 self.subTest(images=images),
                 patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
-                patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images]) as run,
+                patch("kind_image_installation._run", side_effect=[inspect, "", inspect, images, inspect, self.cri_status(), inspect]) as run,
                 self.assertRaisesRegex(ValueError, "verified source tag|conflicting image reference"),
             ):
                 self.install()
             self.assertEqual(run.call_count, 4)
 
-    def test_archive_replacement_during_import_prevents_positive_readback(self):
+    def test_native_import_only_receives_the_verified_private_copy(self):
+        received = []
+
         def command(args, _environment, _timeout):
             if args[0] == str(self.kind_binary):
-                self.archive.write_bytes(b"replacement")
+                received.append(Path(args[3]).read_bytes())
                 return ""
+            if args[-1] == "list":
+                return f"{self.image.image_reference} image {self.digest}\n"
+            if "inspecti" in args:
+                return self.cri_status()
             return json.dumps([self.claim])
 
+        def verify(snapshot, _reference, _digest):
+            self.assertEqual(snapshot.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(snapshot.read_bytes(), b"controlled archive object")
+            self.archive.write_bytes(b"new producer output")
+            return self.image
+
         with (
-            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
-            patch("kind_image_installation._run", side_effect=command) as run,
-            self.assertRaisesRegex(ValueError, "archive changed during installation"),
+            patch("kind_image_installation.verify_local_oci_archive", side_effect=verify),
+            patch("kind_image_installation._run", side_effect=command),
         ):
-            self.install()
-        self.assertEqual(run.call_count, 2)
+            self.assertEqual(self.install(), self.image)
+        self.assertEqual(received, [b"controlled archive object"])
 
 
 if __name__ == "__main__":

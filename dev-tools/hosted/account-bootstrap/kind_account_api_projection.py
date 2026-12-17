@@ -177,6 +177,8 @@ def _verify_pods(pods, pin, *, pod_uid, staged):
             not observed
             and not metadata.get("deletionTimestamp")
             and not spec.get("ephemeralContainers")
+            and not spec.get("initContainers")
+            and all(spec.get(key, False) is False for key in ("hostPID", "hostIPC", "hostNetwork", "shareProcessNamespace"))
             and spec.get("serviceAccountName") == pin.service_account
             and spec.get("serviceAccount", pin.service_account) == pin.service_account,
             "wrong or ambiguous Account service identity",
@@ -214,7 +216,7 @@ def _verify_pods(pods, pin, *, pod_uid, staged):
         ]
         containers = spec.get("containers", [])
         _require(
-            sum(container.get("name") == ACCOUNT for container in containers) == 1,
+            len(containers) == 1 and containers[0].get("name") == ACCOUNT,
             "wrong Account application container",
         )
         for group in (containers, spec.get("initContainers", [])):

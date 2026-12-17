@@ -3,12 +3,15 @@
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from kind_application_custody import FixtureInstallationCustody
-from kind_local_oci_archive import LocalOciImage, verify_local_oci_archive
+from kind_local_oci_archive import _CHUNK_SIZE, _MAX_ARCHIVE, LocalOciImage, _OpenedArchive, verify_local_oci_archive
 
 _DOCKER_TARGET = "unix:///var/run/docker.sock"
 _CLUSTER = re.compile(r"firemud-[a-z0-9](?:[a-z0-9-]{0,47}[a-z0-9])?")
@@ -57,21 +60,24 @@ def install_verified_oci_image(
     docker = ("docker", "--host", _DOCKER_TARGET)
 
     def load_and_readback():
-        archive_identity = _file_identity(archive)
-        image = verify_local_oci_archive(archive, source_reference, platform_manifest_digest)
-        _require_node(docker, environment, node)
-        _run(
-            (str(kind_binary), "load", "image-archive", str(archive),
-             "--name", node.cluster_name, "--nodes", node.node_name),
-            environment,
-            180,
-        )
-        if _file_identity(archive) != archive_identity:
-            raise ValueError("Fixture OCI archive changed during installation")
+        # Kind reopens its input by pathname. Only pass a snapshot owned
+        # by this invocation, never the producer's original pathname.
+        with tempfile.TemporaryDirectory(prefix="firemud-image-") as directory:
+            snapshot = Path(directory, "verified.oci.tar")
+            _snapshot_archive(archive, snapshot)
+            image = verify_local_oci_archive(snapshot, source_reference, platform_manifest_digest)
+            _require_node(docker, environment, node)
+            _run(
+                (str(kind_binary), "load", "image-archive", str(snapshot),
+                 "--name", node.cluster_name, "--nodes", node.node_name),
+                environment,
+                180,
+            )
         _require_node(docker, environment, node)
         images = (*docker, "exec", node.container_id, "ctr", "--namespace", "k8s.io", "images")
         rows = _run((*images, "list"), environment, 15)
-        if not _image_digest(rows, image.image_reference, platform_manifest_digest):
+        needs_alias = not _image_digest(rows, image.image_reference, platform_manifest_digest)
+        if needs_alias:
             # Kind's native OCI import may provide a digest alias for the outer
             # index only. Bind the missing platform alias to its verified tag.
             if not _image_digest(rows, source_reference, platform_manifest_digest):
@@ -81,9 +87,67 @@ def install_verified_oci_image(
             rows = _run((*images, "list"), environment, 15)
             if not _image_digest(rows, image.image_reference, platform_manifest_digest):
                 raise ValueError("Fixture Kind node did not retain the verified image by manifest digest")
+        _require_node(docker, environment, node)
+        cri = (*docker, "exec", node.container_id, "crictl",
+               "--image-endpoint", "unix:///run/containerd/containerd.sock",
+               "inspecti", "--output", "json", image.image_reference)
+        _read_cri_image(cri, docker, environment, node, image, recently_tagged=needs_alias)
+        _require_node(docker, environment, node)
         return image
 
     return custody.mutate_installation(load_and_readback)
+
+
+def _read_cri_image(command, docker, environment, node, image, *, recently_tagged):
+    deadline = time.monotonic() + 15
+    for attempt in range(3):
+        try:
+            raw = _run(command, environment, _cri_time_left(deadline))
+        except subprocess.CalledProcessError as exc:
+            if not recently_tagged or attempt == 2 or not _cri_image_is_absent(exc, image.image_reference):
+                raise
+            # containerd updates its separate CRI index from image events.
+            # Only the native exact absence can warrant waiting for that index.
+            time.sleep(min(0.25 * (attempt + 1), _cri_time_left(deadline)))
+            _require_node(docker, environment, node, _cri_time_left(deadline))
+            continue
+        _cri_time_left(deadline)
+        _require_cri_image(raw, image)
+        return
+
+
+def _cri_time_left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError("Fixture CRI image visibility deadline elapsed")
+    return remaining
+
+
+def _cri_image_is_absent(error, reference):
+    if error.returncode != 1 or error.stdout != "":
+        return False
+    # Pinned crictl 1.36.0 prints a single fatal log line for a nil image.
+    message = json.dumps(f"no such image {json.dumps(reference)} present")
+    return re.fullmatch(
+        r'time="[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z" level=fatal msg='
+        + re.escape(message) + r"\n", error.stderr or "",
+    ) is not None
+
+
+def _require_cri_image(raw, image):
+    try:
+        observed = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Fixture CRI image identity is unavailable") from exc
+    status = observed.get("status") if isinstance(observed, dict) else None
+    digests = status.get("repoDigests") if isinstance(status, dict) else None
+    if (
+        not isinstance(digests, list)
+        or not all(isinstance(digest, str) for digest in digests)
+        or digests.count(image.image_reference) != 1
+        or status.get("id") != image.config_digest
+    ):
+        raise ValueError("Fixture CRI did not resolve the verified image by exact manifest reference")
 
 
 def _image_digest(rows, reference, expected):
@@ -95,13 +159,24 @@ def _image_digest(rows, reference, expected):
     return True
 
 
-def _file_identity(path):
-    value = path.lstat()
-    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+def _snapshot_archive(archive, snapshot):
+    with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as incoming:
+        initial = os.fstat(incoming.fileno())
+        if not stat.S_ISREG(initial.st_mode) or not 0 < initial.st_size <= _MAX_ARCHIVE:
+            raise ValueError("expected a bounded regular OCI archive")
+        source = _OpenedArchive(incoming, initial.st_size)
+        with snapshot.open("xb") as destination:
+            for chunk in iter(lambda: source.read(_CHUNK_SIZE), b""):
+                destination.write(chunk)
+        final = os.fstat(incoming.fileno())
+        if (initial.st_size, initial.st_mtime_ns, initial.st_ctime_ns) != (
+            final.st_size, final.st_mtime_ns, final.st_ctime_ns
+        ):
+            raise ValueError("OCI archive changed during snapshot")
 
 
-def _require_node(docker, environment, node):
-    raw = _run((*docker, "inspect", "--type", "container", node.container_id), environment, 15)
+def _require_node(docker, environment, node, timeout_seconds=15):
+    raw = _run((*docker, "inspect", "--type", "container", node.container_id), environment, timeout_seconds)
     observed = json.loads(raw)
     if not isinstance(observed, list) or len(observed) != 1 or not isinstance(observed[0], dict):
         raise ValueError("Fixture Kind node identity is unavailable")

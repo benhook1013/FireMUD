@@ -17,7 +17,12 @@ from kind_account_api_projection import (
     account_owned_stage_command,
     verify_account_api_projection_stage,
 )
-from kind_application_manifest import ANNOTATION_PREFIX, RECEIVER_MARKER, build_kind_manifest
+from kind_application_manifest import (
+    ANNOTATION_PREFIX,
+    RECEIVER_MARKER,
+    build_kind_manifest,
+    incompatible_fixture_spring_profile,
+)
 from kind_catalog_output_readback import CatalogOutputReadback, captured_catalog_bindings
 from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
 from kind_serial_hold import serve_late_pinned_installation
@@ -144,6 +149,7 @@ def build_installed_play_manifest(
     account_stage: AccountApiProjectionStage,
     catalog_capture_request_id: UUID | None = None,
     world_socket_owner_uid: int | None = None,
+    catalog_writer_uid: int | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -187,6 +193,8 @@ def build_installed_play_manifest(
         old = retained["Pod", name]["spec"]
         if _uses_catalog_output_claim(old):
             raise ValueError(f"{name} must not reference the exclusive Game Session catalog output claim")
+        if _uses_world_socket_claim(old):
+            raise ValueError(f"{name} must not reference the exclusive World socket claim")
         expected = pods.pop(name)["spec"]["containers"][0]
         if (
             old["restartPolicy"] != "Never"
@@ -205,9 +213,19 @@ def build_installed_play_manifest(
         raise ValueError("Game Session requires its authored, still-unpublished startup marker")
     if account_stage.trust_config_map == marker:
         raise ValueError("Account trust must not share the Game Session startup marker name")
+    if catalog_capture_request_id is not None:
+        source = receiver_inputs["game-session-service"].environment_source
+        for obj in baseline:
+            if obj["kind"] == "Secret" and obj["metadata"]["name"] == source:
+                env = obj.get("stringData", {}) | {
+                    key: b64decode(value, validate=True).decode("utf-8") for key, value in obj.get("data", {}).items()
+                }
+                if any(incompatible_fixture_spring_profile(key, value) for key, value in env.items()):
+                    raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
+        catalog_writer_uid=catalog_writer_uid,
     )
     _stage_account(deployments["account-service"], account_stage)
     verify_account_api_projection_stage(
@@ -255,6 +273,8 @@ def build_installed_play_manifest(
         )
         if _uses_catalog_output_claim(spec) != expects_catalog_output:
             raise ValueError("Only the staged Game Session Deployment may reference the catalog output claim")
+        if _uses_world_socket_claim(spec) != ((workload["kind"], workload["metadata"]["name"]) == ("Pod", WORLD_NAME)):
+            raise ValueError("Only the exact World Pod may reference the World socket claim")
         used.update(_inputs_for(spec))
     if ("PersistentVolumeClaim", CLAIM_NAME) not in used or any(
         kind == "PersistentVolumeClaim" and name not in prebound_claims for kind, name in used
@@ -302,7 +322,7 @@ def _verify_catalog_bindings(installation, request_id, captured):
     }
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
-    for workload, (epoch, digest, captured_family_ids) in captured_catalog_bindings(captured).items():
+    for workload, (epoch, digest, captured_family_ids, _non_payload_ids) in captured_catalog_bindings(captured).items():
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -324,6 +344,10 @@ def _verify_catalog_bindings(installation, request_id, captured):
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
         if any(family["catalogSourceId"] not in captured_source_ids for family in member["families"]):
             raise ValueError(f"Installation {workload} family refers to an uncaptured catalog source")
+        if any(family["replacementClass"] == "UNRESOLVED" for family in member["families"]):
+            raise ValueError("Fixture installation runtime owners are unresolved")
+        # Capture retains the complete World owner frame and digest; the
+        # consumer's resolved artifact roster contains only the World S3 set.
         declared_ids = [family["familyId"] for family in member["families"]]
         if len(declared_ids) != len(set(declared_ids)) or set(declared_ids) != captured_family_ids:
             raise ValueError(f"Installation {workload} families differ from the exact captured family inventory")
@@ -348,11 +372,17 @@ def _configure_world_late_pin(container, environment):
     ):
         raise ValueError("World late registration requires the explicitly enabled protected fixture")
     if any(
-        key in {"SPRING_APPLICATION_JSON", "SPRING_PROFILES_INCLUDE"}
-        or key.replace("_", "").startswith("FIREMUDWORLDKINDINSTALLATION")
+        key.replace("_", "").startswith("FIREMUDWORLDKINDINSTALLATION")
         for key in environment_keys
     ):
         raise ValueError("World late registration settings collide with an installation input")
+    if any(
+        incompatible_fixture_spring_profile(key, value)
+        for key, value in (text | {
+            key: b64decode(value, validate=True).decode("utf-8") for key, value in encoded.items()
+        }).items()
+    ):
+        raise ValueError("World late registration requires fixture-only Spring profiles")
     if container.get("env"):
         (authored,) = container["env"]
         configuration = json.loads(authored["value"])
@@ -494,6 +524,13 @@ def _stage_account(deployment, stage):
             },
         },
     ]
+
+
+def _uses_world_socket_claim(spec):
+    return any(
+        volume.get("persistentVolumeClaim", {}).get("claimName") == CLAIM_NAME
+        for volume in spec.get("volumes", [])
+    )
 
 
 def _uses_catalog_output_claim(spec):

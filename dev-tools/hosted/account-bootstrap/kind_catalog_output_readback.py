@@ -103,11 +103,20 @@ def _catalog_family_ids(owner, catalog):
         raise ValueError(f"Missing runtime catalog family inventory for {owner}")
     seen = set()
     identifiers = set()
+    non_payload = set()
     for family in families:
         identifier = family.get("familyId") if isinstance(family, dict) else None
         if not isinstance(identifier, str) or not identifier or identifier in seen:
             raise ValueError(f"Invalid or duplicate runtime catalog family ID for {owner}")
         seen.add(identifier)
+        # The authenticated owner catalog, not the installation's proposed
+        # replacement labels, decides whether a captured source can qualify.
+        if owner == "game-session-service" and (
+            family.get("stateClass") != "NOT_PAYLOAD" or family.get("freshDisposition") not in {
+                "SOURCE_ONLY", "CONTROL_ONLY", "AUDIT_ONLY", "PROVENANCE_ONLY", "CATALOG_ONLY",
+            }
+        ):
+            raise ValueError("Installed Game Session catalog contains a blocking or unknown FRESH family")
         if owner == "world-management-service":
             # The source digest still covers every record. Private FRESH only
             # consumes the S3 payload roster from this authenticated catalog.
@@ -115,9 +124,10 @@ def _catalog_family_ids(owner, catalog):
             if classification not in ("S3", "NOT_PAYLOAD"):
                 raise ValueError(f"Invalid runtime catalog family class for {owner}")
             if classification == "NOT_PAYLOAD":
+                non_payload.add(identifier)
                 continue
         identifiers.add(identifier)
-    return identifiers
+    return identifiers, non_payload
 
 
 def _validate(exact_bytes, request_id, *, include_bindings=False):
@@ -141,7 +151,8 @@ def _validate(exact_bytes, request_id, *, include_bindings=False):
             raise ValueError(f"Invalid original catalog evidence frame for {owner}")
         catalog = _verify_frame(owner, request_id, source, value)
         if include_bindings:
-            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], _catalog_family_ids(owner, catalog)
+            payload, non_payload = _catalog_family_ids(owner, catalog)
+            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], payload, non_payload
     return bindings
 
 

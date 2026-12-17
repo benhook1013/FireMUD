@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from copy import deepcopy
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 
 from kind_account_api_projection import (
@@ -28,21 +29,24 @@ class AccountProjectionTest(unittest.TestCase):
     def test_refresh_retries_failed_publish_without_reusing_staging(self):
         entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
         refresh = entrypoint.split("refresh_bearer() {", 1)[1].split("\n}\n", 1)[0]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            projected = root / "projected"
-            protected = root / "protected"
-            (projected / "..new").mkdir(parents=True)
-            (projected / "..new" / "token").write_text("new inert fixture", encoding="utf-8")
-            (projected / "..data").symlink_to("..new")
-            (protected / "..old").mkdir(parents=True)
-            (protected / "..old" / "token").write_text("old inert fixture", encoding="utf-8")
-            (protected / "token").symlink_to("..old/token")
-            (protected / ".next-token").symlink_to("foreign-stage")
-            (protected / ".token-publish.foreign").mkdir()
+        for fail_stage, rotated in product(("mktemp", "ln", "mv"), (False, True)):
+            with self.subTest(fail_stage=fail_stage, rotated=rotated), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                projected = root / "projected"
+                protected = root / "protected"
+                (projected / "..failed").mkdir(parents=True)
+                (projected / "..failed" / "token").write_text("failed inert fixture", encoding="utf-8")
+                (projected / "..new").mkdir()
+                (projected / "..new" / "token").write_text("new inert fixture", encoding="utf-8")
+                (projected / "..data").symlink_to("..failed")
+                (protected / "..old").mkdir(parents=True)
+                (protected / "..old" / "token").write_text("old inert fixture", encoding="utf-8")
+                (protected / "token").symlink_to("..old/token")
+                (protected / ".next-token").symlink_to("foreign-stage")
+                (protected / ".token-publish.foreign").mkdir()
 
-            script = (
-                """
+                script = (
+                    """
 set -euo pipefail
 projected=$1
 protected=$2
@@ -54,40 +58,57 @@ install() {
     command install -m "$6" "$7" "$8"
   fi
 }
-fail_publish=true
+fail_stage=$3
+mktemp() {
+  [[ "$fail_stage" != mktemp ]] || return 1
+  command mktemp "$@"
+}
+ln() {
+  [[ "$fail_stage" != ln ]] || return 1
+  command ln "$@"
+}
 mv() {
-  if "$fail_publish"; then
-    return 1
-  fi
+  [[ "$fail_stage" != mv ]] || return 1
   command mv "$@"
 }
 refresh_bearer() {"""
-                + refresh
-                + """
+                    + refresh
+                    + """
 }
 if refresh_bearer; then
   exit 1
 fi
 [[ $(readlink "$protected/token") == "..old/token" ]]
 [[ $(cat "$protected/token") == "old inert fixture" ]]
-fail_publish=false
+[[ ! -e "$protected/..failed/token" ]]
+[[ ! -d "$protected/..failed" ]]
+if [[ "$4" == true ]]; then
+  command ln -sfn -- ..new "$projected/..data"
+fi
+fail_stage=
 refresh_bearer
-"""
-            )
-            completed = subprocess.run(
-                ["bash", "-c", script, "refresh-fixture", str(projected), str(protected)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertEqual((protected / "token").readlink(), Path("..new/token"))
-            self.assertEqual((protected / "token").read_text(encoding="utf-8"), "new inert fixture")
-            self.assertEqual((protected / "..new" / "token").stat().st_mode & 0o777, 0o440)
-            self.assertFalse((protected / "..old").exists())
-            self.assertEqual((protected / ".next-token").readlink(), Path("foreign-stage"))
-            self.assertEqual(list(protected.glob(".token-publish.*")), [protected / ".token-publish.foreign"])
+    """
+                )
+                completed = subprocess.run(
+                    ["bash", "-c", script, "refresh-fixture", str(projected), str(protected), fail_stage, str(rotated).lower()],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(completed.stdout, "")
+                generation = "..new" if rotated else "..failed"
+                self.assertEqual((projected / "..data").readlink(), Path(generation))
+                self.assertEqual((protected / "token").readlink(), Path(generation) / "token")
+                self.assertEqual(
+                    (protected / "token").read_text(encoding="utf-8"),
+                    "new inert fixture" if rotated else "failed inert fixture",
+                )
+                self.assertEqual((protected / generation / "token").stat().st_mode & 0o777, 0o440)
+                self.assertFalse((protected / "..old").exists())
+                self.assertEqual((protected / ".next-token").readlink(), Path("foreign-stage"))
+                self.assertEqual(list(protected.glob(".token-publish.*")), [protected / ".token-publish.foreign"])
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux shell and stat semantics")
     def test_launcher_preserves_image_groups_and_requires_the_exact_backing_group(self):
@@ -361,6 +382,11 @@ if (signer_groups "$1/slot"); then exit 1; fi
                 with self.assertRaisesRegex(ValueError, "unexpected API token projection"):
                     self.check([changed])
 
+    def test_account_requires_isolated_process_namespace(self):
+        self.pod["spec"]["shareProcessNamespace"] = True
+        with self.assertRaisesRegex(ValueError, "wrong or ambiguous Account"):
+            self.check()
+
     def test_additional_fixture_container_must_not_share_api_projection(self):
         self.pod["spec"]["initContainers"] = [
             {
@@ -368,7 +394,7 @@ if (signer_groups "$1/slot"); then exit 1; fi
                 "volumeMounts": [{"name": "api-token", "mountPath": "/tmp", "readOnly": True}],
             }
         ]
-        with self.assertRaisesRegex(ValueError, "not exclusive"):
+        with self.assertRaisesRegex(ValueError, "wrong or ambiguous Account"):
             self.check()
 
 

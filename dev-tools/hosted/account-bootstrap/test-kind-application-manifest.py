@@ -58,6 +58,8 @@ def _profile():
         }
         services[name] = {key: fields[key] for key in plan["composeConfigFields"]}
         environment = services[name].get("environment", {})
+        if "FIREMUD_GRPC_WORKLOAD_NAMESPACE" in environment:
+            environment["FIREMUD_GRPC_WORKLOAD_NAMESPACE"] = "dev"
         if environment:
             inputs["resources"].append(
                 {
@@ -161,21 +163,48 @@ class KindApplicationManifestTest(unittest.TestCase):
             "automation-scripting-service", "entity-management-service",
             "social-groups-service", "world-management-service",
         }
+        observed = set()
         for before, after in zip(baseline, enabled, strict=True):
             if after["kind"] == "Pod" and after["metadata"]["name"] in readers:
+                observed.add(after["metadata"]["name"])
                 environment = after["spec"]["containers"][0].pop("env")
-                self.assertEqual(environment[0]["name"], "SPRING_APPLICATION_JSON")
+                self.assertEqual([entry["name"] for entry in environment], ["SPRING_APPLICATION_JSON"])
                 self.assertEqual(
                     json.loads(environment[0]["value"]),
                     {
                         "spring": {"profiles": {"include": ["run-owned-kind-runtime-catalog"]}},
                         "firemud": {
+                            "auth": {"grpc": {"interceptor-enabled": True}},
                             "grpc": {"workload-namespace": "dev"},
                             "smoke": {"kind-runtime-catalog": {"enabled": True}},
                         },
                     },
                 )
             self.assertEqual(before, after)
+        self.assertEqual(observed, readers)
+
+    def test_catalog_activation_must_not_be_authored_in_any_reader_secret(self):
+        readers = {
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service", "game-session-service",
+        }
+        for name in sorted(readers):
+            with self.subTest(name=name):
+                settings = next(
+                    item["stringData"] for item in self.inputs["resources"]
+                    if item["metadata"]["name"] == self.inputs["environment"][name]
+                )
+                environment = self.rendered["services"][name]["environment"]
+                key = "FIREMUD_SMOKE_KIND_RUNTIME_CATALOG_ENABLED"
+                settings[key] = environment[key] = "false"
+                try:
+                    with self.assertRaisesRegex(ValueError, f"{name} runtime catalog activation.*explicit"):
+                        build_kind_manifest(
+                            NAMESPACE, self.rendered, self.mapping, self.inputs,
+                            repo_root="/fixture/repo", run_root="/fixture/run",
+                        )
+                finally:
+                    del settings[key], environment[key]
 
     def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
@@ -189,13 +218,28 @@ class KindApplicationManifestTest(unittest.TestCase):
             item for item in self.inputs["resources"]
             if item["metadata"]["name"] == self.inputs["environment"]["world-management-service"]
         )
-        settings["stringData"]["SPRING_PROFILES_INCLUDE"] = "other"
-        self.rendered["services"]["world-management-service"]["environment"]["SPRING_PROFILES_INCLUDE"] = "other"
-        with self.assertRaisesRegex(ValueError, "world-management-service runtime catalog settings collide"):
-            build_kind_manifest(
-                "dev", self.rendered, self.mapping, self.inputs,
-                repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
-            )
+        environment = self.rendered["services"]["world-management-service"]["environment"]
+        for key, value in (
+            ("SPRING_PROFILES_INCLUDE", "other"),
+            ("SPRING_PROFILES_ACTIVE_0", "prod"),
+            ("SPRING_PROFILES_DEFAULT_0", "prod"),
+            ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false"),
+            ("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "foreign"),
+        ):
+            with self.subTest(key=key):
+                original = settings["stringData"].get(key)
+                settings["stringData"][key] = environment[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, "world-management-service runtime catalog settings collide"):
+                        build_kind_manifest(
+                            "dev", self.rendered, self.mapping, self.inputs,
+                            repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
+                        )
+                finally:
+                    if original is None:
+                        del settings["stringData"][key], environment[key]
+                    else:
+                        settings["stringData"][key] = environment[key] = original
 
     def test_resolved_file_projection_uses_explicit_item_path(self):
         bindings = {}

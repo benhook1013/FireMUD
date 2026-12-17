@@ -62,7 +62,20 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
                 )
             self.pods[name] = {"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": spec}
             env = [{"name": "FIREMUD_JWT_VERIFIER_CONFIG", "value": "{}"}]
+            if name == "account-service":
+                env.append({"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": "27001"})
             self.inputs[name] = ReceiverDeploymentInput(IMAGE, source, env, pinned_digest(env))
+
+    def test_account_rejects_a_missing_or_invalid_signer_reader_gid(self):
+        pin = self.inputs["account-service"]
+        env = [entry for entry in pin.literal_env if entry["name"] != "FIREMUD_PRE_V1_SIGNER_READER_GID"]
+        for gid in (None, "", "0", "027001", "1000000000"):
+            literals = env if gid is None else [*env, {"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": gid}]
+            inputs = dict(self.inputs, **{"account-service": ReceiverDeploymentInput(
+                pin.image, pin.environment_source, literals, pinned_digest(literals),
+            )})
+            with self.subTest(gid=gid), self.assertRaisesRegex(ValueError, "signer reader GID"):
+                build_receiver_deployments("fixture", self.pods, inputs)
 
     def test_preserves_templates_and_stages_only_game_session_identity(self):
         original = deepcopy(self.pods)
@@ -161,9 +174,20 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         env = [*pin.literal_env, catalog_capture_environment(request)]
         self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
         deployments = build_receiver_deployments(
-            "dev", self.pods, self.inputs, catalog_capture_request_id=request,
+            "dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001,
         )
         writer = deployments[name]["spec"]["template"]["spec"]
+        self.assertEqual(writer["containers"][0]["securityContext"]["runAsUser"], 10001)
+        self.assertTrue(writer["containers"][0]["securityContext"]["runAsNonRoot"])
+        with self.assertRaisesRegex(ValueError, "retained nonroot writer UID"):
+            build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request)
+        original = self.pods[name]["spec"]["containers"][0]
+        original.setdefault("securityContext", {})["runAsUser"] = 10002
+        with self.assertRaisesRegex(ValueError, "differs from its retained catalog writer UID"):
+            build_receiver_deployments(
+                "dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001,
+            )
+        del original["securityContext"]["runAsUser"]
         self.assertIn(
             {"name": CATALOG_OUTPUT_CLAIM, "persistentVolumeClaim": {"claimName": CATALOG_OUTPUT_CLAIM}},
             writer["volumes"],
@@ -179,13 +203,37 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             build_receiver_deployments("dev", self.pods, self.inputs)
         with self.assertRaisesRegex(ValueError, "exact pinned inputs"):
             build_receiver_deployments(
-                "dev", self.pods, self.inputs, catalog_capture_request_id=UUID(int=1),
+                "dev", self.pods, self.inputs, catalog_capture_request_id=UUID(int=1), catalog_writer_uid=10001,
             )
+        for selector in (
+            "SPRING_PROFILES_ACTIVE", "SPRING_PROFILES_INCLUDE",
+            "SPRING_PROFILES_ACTIVE_0", "SPRING_PROFILES_DEFAULT_0",
+        ):
+            with self.subTest(selector=selector):
+                prod = [*env, {"name": selector, "value": "local, prod"}]
+                self.inputs[name] = replace(pin, literal_env=prod, literal_env_sha256=pinned_digest(prod))
+                with self.assertRaisesRegex(ValueError, "requires fixture-only Spring profiles"):
+                    build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
+        allowed = [*env, {"name": "SPRING_PROFILES_ACTIVE_0", "value": "local-fixture"}]
+        self.inputs[name] = replace(pin, literal_env=allowed, literal_env_sha256=pinned_digest(allowed))
+        result = build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
+        self.assertEqual(
+            result[name]["spec"]["template"]["spec"]["containers"][0]["env"],
+            RECEIVER_IDENTITY_ENV + allowed,
+        )
+        ordinary = [*pin.literal_env, {"name": "SPRING_PROFILES_ACTIVE", "value": "prod"}]
+        self.inputs[name] = replace(pin, literal_env=ordinary, literal_env_sha256=pinned_digest(ordinary))
+        result = build_receiver_deployments("dev", self.pods, self.inputs)
+        self.assertEqual(
+            result[name]["spec"]["template"]["spec"]["containers"][0]["env"],
+            RECEIVER_IDENTITY_ENV + ordinary,
+        )
+        self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
         self.pods["account-service"]["spec"]["volumes"].append(
             {"name": "foreign", "persistentVolumeClaim": {"claimName": CATALOG_OUTPUT_CLAIM}}
         )
         with self.assertRaisesRegex(ValueError, "authored fixed Pod template"):
-            build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request)
+            build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
 
 
     def test_catalog_output_requires_canonical_existing_mounts(self):
