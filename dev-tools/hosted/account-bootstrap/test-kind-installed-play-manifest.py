@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 import yaml
-from kind_account_api_projection import AccountApiProjectionStage
+from kind_account_api_projection import AccountApiProjectionStage, verify_account_api_projection_stage
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
 from kind_application_manifest import RECEIVER_COMMAND, RUNTIME_CATALOG_PROFILE, build_kind_manifest
 from kind_catalog_output_readback import CatalogOutputReadback
@@ -145,6 +145,18 @@ class InstalledPlayManifestTest(unittest.TestCase):
         self.assertIs(trust["optional"], True)
         receiver = workloads["game-session-service"]["spec"]["template"]["spec"]
         self.assertEqual(receiver["containers"][0]["command"], RECEIVER_COMMAND)
+
+    def test_account_projection_verifies_the_full_rendered_pod_roster(self):
+        with patch(
+            "kind_installed_play_manifest.verify_account_api_projection_stage", wraps=verify_account_api_projection_stage,
+        ) as verify:
+            build_installed_play_manifest(**self.arguments)
+        roster = verify.call_args.args[0]
+        self.assertEqual(len(roster), 21)
+        self.assertTrue(
+            {"postgres", "redis-coord", "redis-cache", "minio", "minio-setup"}
+            <= {pod["metadata"]["name"] for pod in roster}
+        )
 
     def test_trust_and_receiver_marker_must_have_distinct_names(self):
         from kind_application_manifest import RECEIVER_MARKER

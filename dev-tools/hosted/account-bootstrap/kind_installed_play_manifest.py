@@ -212,6 +212,7 @@ def build_installed_play_manifest(
     _stage_account(deployments["account-service"], account_stage)
     verify_account_api_projection_stage(
         [
+            *(retained["Pod", name] for name in sorted(_DATA)),
             *pods.values(),
             *[
                 {"metadata": {"name": name, "namespace": namespace}, "spec": obj["spec"]["template"]["spec"]}
@@ -403,6 +404,7 @@ def _verify_claim_witnesses(objects, node, node_uid, witnesses):
     ):
         raise ValueError("Retained storage requires a complete, non-aliased prebound witness roster")
     identities = {node_uid}
+    declared_paths = set()
     for name, pin in witnesses.items():
         if (
             type(pin) is not PreboundClaim
@@ -417,6 +419,7 @@ def _verify_claim_witnesses(objects, node, node_uid, witnesses):
         identities.update((pin.volume_uid, pin.claim_uid))
         claim = objects["PersistentVolumeClaim", name]
         pv = objects["PersistentVolume", pin.volume_name]
+        local_path = pv["spec"].get("local", {}).get("path")
         expected_affinity = {
             "required": {
                 "nodeSelectorTerms": [
@@ -428,9 +431,12 @@ def _verify_claim_witnesses(objects, node, node_uid, witnesses):
             claim["spec"].get("volumeName") != pin.volume_name
             or pv["spec"].get("claimRef") != {"namespace": claim["metadata"]["namespace"], "name": name}
             or pv["spec"].get("nodeAffinity") != expected_affinity
-            or not pv["spec"].get("local", {}).get("path")
+            or not local_path
         ):
             raise ValueError(f"{name} does not match the retained static-volume declaration")
+        if local_path in declared_paths:
+            raise ValueError("Retained claims must not share a declared local volume path")
+        declared_paths.add(local_path)
 
 
 def _stage_account(deployment, stage):
