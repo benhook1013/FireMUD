@@ -48,6 +48,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCa
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalStartingInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionFreshTenantAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
+import net.firedevops.firemud.gamesession.repository.HistoricalCatalogReadTestBridge;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialAdmissionWorldVerifier;
 import net.firedevops.firemud.gamesession.service.FreshGameSessionTenantAssociation;
 import net.firedevops.firemud.gamesession.service.GameSessionCanonicalLaunchPreparationService;
@@ -2768,8 +2769,8 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     // Only this historical catalog boundary is controlled; the real CLOSED writer, database
     // catalog constraints, append-only event and original receipt readback remain in use.
     var historicalCatalog = mock(GameSessionCanonicalRealmCatalogRepository.class);
-    when(historicalCatalog.readImmutableByRequest(NAMESPACE, CATALOG_REQUEST))
-        .thenReturn(java.util.Optional.of(prepared.catalog()));
+    HistoricalCatalogReadTestBridge.stubImmutableByRequest(
+        historicalCatalog, NAMESPACE, CATALOG_REQUEST, prepared.catalog());
     when(historicalCatalog.lockExactInitialPublicProduction(
             NAMESPACE,
             TENANT,
