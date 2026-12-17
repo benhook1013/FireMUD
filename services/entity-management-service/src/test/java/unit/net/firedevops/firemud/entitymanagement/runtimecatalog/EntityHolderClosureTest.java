@@ -67,6 +67,28 @@ class EntityHolderClosureTest {
   }
 
   @Test
+  void unchangedItemAndStackInOwnerRemappedContainerAreS2Survivors() {
+    var player = new Player(NAMESPACE, ISOLATED, 21);
+    var backing = new Key(ITEM, 12);
+    var container = new Key(CONTAINER, 12);
+    var item = new Key(ITEM, 13);
+    var stack = new Key(STACK, 14);
+    var inside = new Inside(container);
+    var rows =
+        List.of(
+            new Row(backing, TENANT, player, null, OWNER_APPLIED_REMAP),
+            new Row(container, TENANT, player, backing, OWNER_APPLIED_REMAP),
+            new Row(item, TENANT, inside, null, UNCHANGED),
+            new Row(stack, TENANT, inside, null, UNCHANGED));
+    assertThat(EntityHolderClosure.classify(SOURCE, rows))
+        .containsExactlyInAnyOrder(
+            new EntityHolderClosure.Member(backing, player, S2_SURVIVOR),
+            new EntityHolderClosure.Member(container, player, S2_SURVIVOR),
+            new EntityHolderClosure.Member(item, player, S2_SURVIVOR),
+            new EntityHolderClosure.Member(stack, player, S2_SURVIVOR));
+  }
+
+  @Test
   void qualifiesOnlyExactGroundInstanceIncludingItsClosedContainerMembership() {
     var ground = new Ground("instance-one", "room-one");
     var item = new Key(ITEM, 12);
