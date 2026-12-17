@@ -1,5 +1,6 @@
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -87,9 +88,16 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
         self.assertEqual(identity[1][1], directory.stat().st_ino)
         self.assertEqual(directory.stat().st_uid, writer)
-        with self.assertRaisesRegex(ValueError, "backing policy"), scope.open_catalog_output() as output:
-            self.assertEqual(os.fstat(output).st_ino, identity[1][1])
+        output = scope.open_catalog_output()
+        fd = output.__enter__()
+        try:
+            self.assertEqual(os.fstat(fd).st_ino, identity[1][1])
             os.chmod(directory, 0o750)
+        except BaseException:
+            output.__exit__(*sys.exc_info())
+            raise
+        with self.assertRaisesRegex(ValueError, "backing policy"):
+            output.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

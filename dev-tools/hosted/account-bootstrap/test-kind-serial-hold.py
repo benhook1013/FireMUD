@@ -66,6 +66,23 @@ class SerialHoldTest(unittest.TestCase):
         )
         self.assertTrue(ended.is_set())
 
+    def test_terminal_evidence_requires_plain_strings_for_every_field(self):
+        class StringValue(str):
+            pass
+
+        exact = ("op", "digest", "committed")
+        for index in range(len(exact)):
+            terminal = tuple(StringValue(value) if index == i else value for i, value in enumerate(exact))
+            with (
+                self.subTest(index=index),
+                self.assertRaisesRegex(TerminalHoldUnavailable, "terminal evidence does not match"),
+            ):
+                _serve_serial(Listener(), Hold(), "op", "digest", lambda value=terminal: value, 1, 0.25)
+        self.assertEqual(
+            _serve_serial(Listener(), Hold(), "op", "digest", lambda: exact, 1, 0.25),
+            exact,
+        )
+
     def test_two_legitimate_scopes_then_exact_terminal(self):
         hold = Hold()
         exact = ("op", "digest", "committed")
@@ -139,6 +156,7 @@ class SerialHoldTest(unittest.TestCase):
             def read_terminal():
                 with self.assertRaisesRegex(FixtureCustodyUnavailable, "fixture no longer current"):
                     custody.require_current()
+                self.assertEqual(path.with_name("expected-digest").read_bytes(), (digest + "\n").encode("ascii"))
                 return proof
 
             def serve():

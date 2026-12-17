@@ -1,6 +1,12 @@
 import hashlib
+import subprocess
+import sys
+import tempfile
 import unittest
 from copy import deepcopy
+from dataclasses import replace
+from itertools import product
+from pathlib import Path
 
 from kind_account_api_projection import (
     ACCOUNT,
@@ -19,6 +25,136 @@ from kind_account_api_projection import (
 
 
 class AccountProjectionTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux shell and atomic symlink rename")
+    def test_refresh_retries_failed_publish_without_reusing_staging(self):
+        entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
+        refresh = entrypoint.split("refresh_bearer() {", 1)[1].split("\n}\n", 1)[0]
+        for fail_stage, rotated in product(("mktemp", "ln", "mv"), (False, True)):
+            with self.subTest(fail_stage=fail_stage, rotated=rotated), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                projected = root / "projected"
+                protected = root / "protected"
+                (projected / "..failed").mkdir(parents=True)
+                (projected / "..failed" / "token").write_text("failed inert fixture", encoding="utf-8")
+                (projected / "..new").mkdir()
+                (projected / "..new" / "token").write_text("new inert fixture", encoding="utf-8")
+                (projected / "..data").symlink_to("..failed")
+                (protected / "..old").mkdir(parents=True)
+                (protected / "..old" / "token").write_text("old inert fixture", encoding="utf-8")
+                (protected / "token").symlink_to("..old/token")
+                (protected / ".next-token").symlink_to("foreign-stage")
+                (protected / ".token-publish.foreign").mkdir()
+
+                script = (
+                    """
+set -euo pipefail
+projected=$1
+protected=$2
+stat() { [[ "$1" == "-c" && "$2" == "%u" ]] && echo 0; }
+install() {
+  if [[ "$1" == "-d" ]]; then
+    command install -d -m "$7" "$8"
+  else
+    command install -m "$6" "$7" "$8"
+  fi
+}
+fail_stage=$3
+mktemp() {
+  [[ "$fail_stage" != mktemp ]] || return 1
+  command mktemp "$@"
+}
+ln() {
+  [[ "$fail_stage" != ln ]] || return 1
+  command ln "$@"
+}
+mv() {
+  [[ "$fail_stage" != mv ]] || return 1
+  command mv "$@"
+}
+refresh_bearer() {"""
+                    + refresh
+                    + """
+}
+if refresh_bearer; then
+  exit 1
+fi
+[[ $(readlink "$protected/token") == "..old/token" ]]
+[[ $(cat "$protected/token") == "old inert fixture" ]]
+[[ ! -e "$protected/..failed/token" ]]
+[[ ! -d "$protected/..failed" ]]
+if [[ "$4" == true ]]; then
+  command ln -sfn -- ..new "$projected/..data"
+fi
+fail_stage=
+refresh_bearer
+    """
+                )
+                completed = subprocess.run(
+                    ["bash", "-c", script, "refresh-fixture", str(projected), str(protected), fail_stage, str(rotated).lower()],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(completed.stdout, "")
+                generation = "..new" if rotated else "..failed"
+                self.assertEqual((projected / "..data").readlink(), Path(generation))
+                self.assertEqual((protected / "token").readlink(), Path(generation) / "token")
+                self.assertEqual(
+                    (protected / "token").read_text(encoding="utf-8"),
+                    "new inert fixture" if rotated else "failed inert fixture",
+                )
+                self.assertEqual((protected / generation / "token").stat().st_mode & 0o777, 0o440)
+                self.assertFalse((protected / "..old").exists())
+                self.assertEqual((protected / ".next-token").readlink(), Path("foreign-stage"))
+                self.assertEqual(list(protected.glob(".token-publish.*")), [protected / ".token-publish.foreign"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux shell and stat semantics")
+    def test_launcher_preserves_image_groups_and_requires_the_exact_backing_group(self):
+        entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
+        groups = entrypoint.split("signer_groups() {", 1)[1].split("\n}\n", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "slot").mkdir()
+            (root / "alias").symlink_to("slot")
+            script = (
+                """
+set -euo pipefail
+export FIREMUD_PRE_V1_SIGNER_READER_GID=27001
+metadata=27001:750
+fixture_lookup_status=2
+stat() { printf '%s\n' "$metadata"; }
+getent() { return "$fixture_lookup_status"; }
+id() { printf '%s\n' '1000 1001'; }
+signer_groups() {"""
+                + groups
+                + """
+}
+[[ "$(signer_groups "$1/slot")" == "1000,1001,27001" ]]
+if signer_groups "$1/alias"; then exit 1; fi
+for metadata in 27002:750 27001:770; do
+  if signer_groups "$1/slot"; then exit 1; fi
+done
+metadata=27001:750
+for fixture_lookup_status in 0 1; do
+  if signer_groups "$1/slot"; then exit 1; fi
+done
+fixture_lookup_status=2
+unset FIREMUD_PRE_V1_SIGNER_READER_GID
+if (signer_groups "$1/slot"); then exit 1; fi
+"""
+            )
+            completed = subprocess.run(
+                ["bash", "-c", script, "signer-group-fixture", str(root)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn('exec setpriv --reuid=firemud --regid=firemud --groups="$groups"', entrypoint)
+
     def setUp(self):
         data = {
             name: "inert fixture " + name
@@ -41,7 +177,7 @@ class AccountProjectionTest(unittest.TestCase):
             namespace="dev",
             pod_name="account-fixture",
             pod_uid="pod-uid",
-            service_account="account-reader",
+            service_account=ACCOUNT,
             audience="fixture-api",
             expiration_seconds=600,
             token_volume="api-token",
@@ -54,7 +190,7 @@ class AccountProjectionTest(unittest.TestCase):
             "metadata": {"namespace": "dev", "name": "account-fixture", "uid": "pod-uid"},
             "spec": {
                 "automountServiceAccountToken": False,
-                "serviceAccountName": "account-reader",
+                "serviceAccountName": ACCOUNT,
                 "containers": [
                     {
                         "name": ACCOUNT,
@@ -101,6 +237,30 @@ class AccountProjectionTest(unittest.TestCase):
     def test_exact_projected_readback(self):
         self.assertEqual(self.check(), ("pod-uid", "api-token"))
 
+    def test_mount_paths_must_be_canonical_before_projection_checks(self):
+        mounts = self.pod["spec"]["containers"][0]["volumeMounts"]
+        unrelated = {"name": "cache", "mountPath": "/fixture/cache"}
+        mounts.append(unrelated)
+        self.assertEqual(self.check(), ("pod-uid", "api-token"))
+        for path in ("//fixture-cache", "/fixture//cache", "/fixture/cache/"):
+            with self.subTest(path=path):
+                unrelated["mountPath"] = path
+                with self.assertRaisesRegex(ValueError, "noncanonical absolute mount path"):
+                    self.check()
+
+    def test_plan_and_pin_keep_an_immutable_copy_of_the_trust_digests(self):
+        original = dict(self.pin.trust_sha256)
+        supplied = dict(original)
+        pin = replace(self.pin, trust_sha256=supplied)
+        plan_values = {key: value for key, value in vars(pin).items() if key not in {"pod_uid", "trust_uid"}}
+        plan = AccountApiProjectionPlan(**{**plan_values, "trust_sha256": supplied})
+        supplied.clear()
+        for snapshot in (pin, plan):
+            self.assertEqual(snapshot.trust_sha256, original)
+            with self.assertRaises(TypeError):
+                snapshot.trust_sha256["binding.json"] = "0" * 64
+        self.assertEqual(verify_account_api_projection([self.pod], self.trust, pin=pin), ("pod-uid", "api-token"))
+
     def test_render_identity_is_not_live_identity(self):
         plan_values = {key: value for key, value in vars(self.pin).items() if key not in {"pod_uid", "trust_uid"}}
         plan = AccountApiProjectionPlan(**plan_values)
@@ -137,6 +297,13 @@ class AccountProjectionTest(unittest.TestCase):
                 changed["spec"]["containers"][0] = {**container, name: invalid}
                 with self.assertRaisesRegex(ValueError, "staging command"):
                     verify_account_api_projection_stage([changed], stage=stage)
+
+    def test_stage_rejects_even_matching_non_account_service_identity(self):
+        stage, pod = self.staged_objects()
+        del pod["metadata"]["uid"]
+        pod["spec"]["serviceAccountName"] = "fixture-account"
+        with self.assertRaisesRegex(ValueError, "invalid independent pins"):
+            verify_account_api_projection_stage([pod], stage=replace(stage, service_account="fixture-account"))
 
     def test_stage_requires_the_separate_read_only_token_source(self):
         stage, pod = self.staged_objects()
@@ -215,6 +382,11 @@ class AccountProjectionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unexpected API token projection"):
                     self.check([changed])
 
+    def test_account_requires_isolated_process_namespace(self):
+        self.pod["spec"]["shareProcessNamespace"] = True
+        with self.assertRaisesRegex(ValueError, "wrong or ambiguous Account"):
+            self.check()
+
     def test_additional_fixture_container_must_not_share_api_projection(self):
         self.pod["spec"]["initContainers"] = [
             {
@@ -222,7 +394,7 @@ class AccountProjectionTest(unittest.TestCase):
                 "volumeMounts": [{"name": "api-token", "mountPath": "/tmp", "readOnly": True}],
             }
         ]
-        with self.assertRaisesRegex(ValueError, "not exclusive"):
+        with self.assertRaisesRegex(ValueError, "wrong or ambiguous Account"):
             self.check()
 
 

@@ -39,8 +39,17 @@ SERVICE_FIELDS = {
     "user",
     "volumes",
 }
+# Compose's normalized field census includes image defaults as null. These
+# workloads instead depend on the authored overrides to start correctly.
+REQUIRED_STARTUP_OVERRIDES = {
+    "account-service": {"entrypoint"},
+    "minio-setup": {"entrypoint"},
+    "postgres": {"entrypoint", "command"},
+    "pre-v1-jwt-materializer": {"entrypoint", "command"},
+}
 INPUT_KINDS = {"Secret", "ConfigMap", "PersistentVolumeClaim"}
 VOLUME_SOURCES = {"configMap", "secret", "projected", "persistentVolumeClaim", "emptyDir"}
+INITIAL_ADMISSION_CAPABILITY = "run:initial-admission-capability.json"
 RECEIVER_MARKER = "game-session-receiver-address"
 RECEIVER_MOUNT = "/run/firemud-kind-startup"
 RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
@@ -79,7 +88,7 @@ FILE_REFERENCES = {
     "repo:docker/postgres-data-layout-entrypoint.sh",
     "run:certificates/workloads/game-session-service/client.crt",
     "run:certificates/workloads/world-management-service/client.crt",
-    "run:initial-admission-capability.json",
+    INITIAL_ADMISSION_CAPABILITY,
     "run:signer/account-jwt-api/validator-inventory.json",
 }
 # The Compose default network exposes these listeners to peers without publishing them.
@@ -181,6 +190,8 @@ def build_kind_manifest(
             or (secret is not None and not _matches_environment(secret, environment))
         ):
             raise ValueError(f"{name} requires an immutable environment input")
+        if name in RUNTIME_CATALOG_READERS | {"game-session-service"}:
+            _reject_authored_catalog_activation(name, environment)
         volumes, mounts = _pod_mounts(
             name, service, plan, mapping["volumes"], inputs["podVolumes"][name], roots
         )
@@ -194,11 +205,18 @@ def build_kind_manifest(
         }
         for compose_key, kube_key in (("entrypoint", "command"), ("command", "args")):
             value = service.get(compose_key)
-            if value is not None:
-                if not isinstance(value, list) or not value or any(not isinstance(arg, str) for arg in value):
-                    raise ValueError(f"{name} requires normalized nonempty argv for {compose_key}")
-                # Kubernetes expands $(VAR) and pairs of dollar signs in argv.
-                container[kube_key] = [arg.replace("$", "$$") for arg in value]
+            required_override = compose_key in REQUIRED_STARTUP_OVERRIDES.get(name, ())
+            if value is None and not required_override:
+                continue
+            if (
+                not isinstance(value, list)
+                or not value
+                or any(not isinstance(arg, str) for arg in value)
+                or (required_override and not value[0].strip())
+            ):
+                raise ValueError(f"{name} requires normalized nonempty argv for {compose_key}")
+            # Kubernetes expands $(VAR) and pairs of dollar signs in argv.
+            container[kube_key] = [arg.replace("$", "$$") for arg in value]
         if "user" in service:
             user = re.fullmatch(r"(\d+)(?::(\d+))?", str(service["user"]))
             if not user:
@@ -262,16 +280,65 @@ def build_kind_manifest(
     return manifest + pods
 
 
+def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
+    def uses_catalog_settings(path, value):
+        normalized = re.sub(r"[_.\[\]-]", "", path).upper()
+        if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED":
+            return True
+        if normalized.startswith("SPRINGPROFILES") and isinstance(value, str):
+            return RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in value.split(",")}
+        if isinstance(value, dict):
+            return any(uses_catalog_settings(f"{path}.{key}", item) for key, item in value.items())
+        if isinstance(value, list):
+            return any(uses_catalog_settings(path, item) for item in value)
+        return False
+
+    for key, value in environment.items():
+        if re.sub(r"[_.-]", "", key).upper() == "SPRINGAPPLICATIONJSON":
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} requires a valid Spring application input") from None
+            key = ""
+        if uses_catalog_settings(key, value):
+            raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
+
+
+def incompatible_fixture_spring_profile(key: str, value: str) -> bool:
+    """Accept only the fixture's existing profile selectors, without rewriting them."""
+    normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+    if normalized == "SPRINGAPPLICATIONJSON" or normalized.startswith(
+        ("SPRINGPROFILESINCLUDE", "SPRINGPROFILESGROUP")
+    ):
+        return True
+    if re.fullmatch(r"SPRINGPROFILES(?:ACTIVE|DEFAULT)[0-9]*", normalized):
+        return any(profile.strip() not in {"local-fixture", "default"} for profile in value.split(","))
+    return False
+
+
 def _configure_runtime_catalog_reader(container, name, secret):
-    projected = {} if secret is None else secret.get("stringData", {}) | secret.get("data", {})
-    reserved = {"SPRINGAPPLICATIONJSON", "SPRINGPROFILESINCLUDE",
-                "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"}
-    normalized = {re.sub(r"[_.-]", "", key).upper() for key in projected}
-    if reserved & normalized:
-        raise ValueError(f"{name} runtime catalog settings collide with a declared input")
+    projected = {} if secret is None else (
+        {key: base64.b64decode(value, validate=True).decode("utf-8") for key, value in secret.get("data", {}).items()}
+        | secret.get("stringData", {})
+    )
+    fixed_inputs = {
+        "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
+        "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
+    }
+    observed = set()
+    for key, value in projected.items():
+        normalized = re.sub(r"[_.-]", "", key).upper()
+        if incompatible_fixture_spring_profile(key, value) or (
+            normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
+        ) or (
+            normalized in fixed_inputs and (normalized in observed or value != fixed_inputs[normalized])
+        ):
+            raise ValueError(f"{name} runtime catalog settings collide with a declared input")
+        observed.add(normalized)
     settings = {
         "spring": {"profiles": {"include": [RUNTIME_CATALOG_PROFILE]}},
         "firemud": {
+            "auth": {"grpc": {"interceptor-enabled": True}},
             "grpc": {"workload-namespace": "dev"},
             "smoke": {"kind-runtime-catalog": {"enabled": True}},
         },
@@ -436,6 +503,8 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots):
         if volume is None:
             raise ValueError(f"{name} is missing a resolved volume")
         entry = {"name": identifier, "mountPath": target, "readOnly": mount["readOnly"]}
+        if reference == INITIAL_ADMISSION_CAPABILITY and not mount["readOnly"]:
+            raise ValueError(f"{name} requires a read-only initial-admission capability mount")
         if reference in FILE_REFERENCES:
             entry["subPath"] = _projected_file(name, reference, volume)
         mounts.append(entry)
@@ -488,9 +557,13 @@ def _projected_file(name, reference, volume):
     if len(entries) != 1 or any(not source.get("items") for source in sources):
         raise ValueError(f"{name} requires one explicit projected file item for its file mount")
     entry = entries[0]
-    if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not (
-        entry.get("mode", projection.get("defaultMode", 0o644)) & 0o001
-    ):
+    mode = entry.get("mode", projection.get("defaultMode", 0o644))
+    # Match the native isolated fixture (0444), for both existing
+    # ConfigMap and Secret projections. No fsGroup is assumed here;
+    # image-default firemud is not the owner of the projected file.
+    if reference == INITIAL_ADMISSION_CAPABILITY and (type(mode) is not int or mode != 0o444):
+        raise ValueError(f"{name} requires a projected initial-admission capability file with mode 0444")
+    if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not (mode & 0o001):
         raise ValueError("postgres requires an executable projected entrypoint")
     return entry["path"]
 
