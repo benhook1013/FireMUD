@@ -1,0 +1,10 @@
+# Additional cryptographic dependencies for the installed Smoke on Linux AMD64
+# with the repository-pinned CPython. Use only the pinned wheels.
+cffi==2.1.1 \
+    --hash=sha256:aeae0e330c9f6acd681f647d46cefd30c29f93e3392882e792e82080c9691399
+cryptography==51.0.1 \
+    --hash=sha256:8a16167d118419d8d0e1a1b9121259f29eed950cb850f09842f917f8e1922e04
+pycparser==3.12 \
+    --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8

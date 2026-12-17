@@ -1768,6 +1768,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --disable-pip-version-check --require-hashes -r config/python/yaml-requirements.txt
+          python3 -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r config/python/installed-smoke-requirements.txt
+          python3 -c 'from cryptography import x509'
           mkdir -m 0700 -- "${RUNNER_TEMP:?}/firemud-installed-smoke-tools"
           kind_binary="$RUNNER_TEMP/firemud-installed-smoke-tools/kind"
           curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 30 \

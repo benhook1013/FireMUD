@@ -167,8 +167,8 @@ def prove_held_clients(scope, gateway, proxy, gs):
     import smoke_common as smoke
     import websocket
     from installed_kind_held_edge_proof import PodIdentity, prove_held_edges
-    from installed_smoke_forward import port_forward
     from kind_smoke_ingress import TELNET_HOSTNAME
+    from kind_smoke_scope import port_forward
 
     keys = scope.root / "keys"
     held_edges = prove_held_edges(
@@ -356,11 +356,10 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
 
 
 def finish_installed_smoke(repo, scope, backing, redis_installation):
-    from installed_smoke_forward import RetainedPod, port_forward
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
     from kind_smoke_ingress import selected_pod
-    from kind_smoke_scope import delete_completed_smoke_scope
+    from kind_smoke_scope import RetainedPod, delete_completed_smoke_scope, port_forward
     from kind_smoke_world_hold import hold_installed_world
 
     root = scope.root
