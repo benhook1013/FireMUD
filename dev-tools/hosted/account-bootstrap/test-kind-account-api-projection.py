@@ -1,6 +1,10 @@
 import hashlib
+import subprocess
+import sys
+import tempfile
 import unittest
 from copy import deepcopy
+from pathlib import Path
 
 from kind_account_api_projection import (
     ACCOUNT,
@@ -19,6 +23,71 @@ from kind_account_api_projection import (
 
 
 class AccountProjectionTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux shell and atomic symlink rename")
+    def test_refresh_retries_failed_publish_without_reusing_staging(self):
+        entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
+        refresh = entrypoint.split("refresh_bearer() {", 1)[1].split("\n}\n", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            projected = root / "projected"
+            protected = root / "protected"
+            (projected / "..new").mkdir(parents=True)
+            (projected / "..new" / "token").write_text("new inert fixture", encoding="utf-8")
+            (projected / "..data").symlink_to("..new")
+            (protected / "..old").mkdir(parents=True)
+            (protected / "..old" / "token").write_text("old inert fixture", encoding="utf-8")
+            (protected / "token").symlink_to("..old/token")
+            (protected / ".next-token").symlink_to("foreign-stage")
+            (protected / ".token-publish.foreign").mkdir()
+
+            script = (
+                """
+set -euo pipefail
+projected=$1
+protected=$2
+stat() { [[ "$1" == "-c" && "$2" == "%u" ]] && echo 0; }
+install() {
+  if [[ "$1" == "-d" ]]; then
+    command install -d -m "$7" "$8"
+  else
+    command install -m "$6" "$7" "$8"
+  fi
+}
+fail_publish=true
+mv() {
+  if "$fail_publish"; then
+    return 1
+  fi
+  command mv "$@"
+}
+refresh_bearer() {"""
+                + refresh
+                + """
+}
+if refresh_bearer; then
+  exit 1
+fi
+[[ $(readlink "$protected/token") == "..old/token" ]]
+[[ $(cat "$protected/token") == "old inert fixture" ]]
+fail_publish=false
+refresh_bearer
+"""
+            )
+            completed = subprocess.run(
+                ["bash", "-c", script, "refresh-fixture", str(projected), str(protected)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual((protected / "token").readlink(), Path("..new/token"))
+            self.assertEqual((protected / "token").read_text(encoding="utf-8"), "new inert fixture")
+            self.assertEqual((protected / "..new" / "token").stat().st_mode & 0o777, 0o440)
+            self.assertFalse((protected / "..old").exists())
+            self.assertEqual((protected / ".next-token").readlink(), Path("foreign-stage"))
+            self.assertEqual(list(protected.glob(".token-publish.*")), [protected / ".token-publish.foreign"])
+
     def setUp(self):
         data = {
             name: "inert fixture " + name

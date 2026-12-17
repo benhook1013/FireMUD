@@ -236,10 +236,15 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             ]},
             "members": [
                 {
-                    "workloadName": workload, "containerName": workload, "ownership": "RUNTIME_OWNER",
-                    "catalogSources": [
-                        {"sourceId": "captured", "epoch": "2", "digest": source["catalogDigest"]},
-                    ],
+                    "workloadName": workload, "containerName": workload,
+                    "ownership": "RUNTIME_OWNER", "ownerId": workload,
+                    "catalogSources": [{
+                        "sourceId": "captured",
+                        "epoch": "2",
+                        "digest": source["catalogDigest"],
+                        "contract": "world-runtime-family-catalog/v1" if workload == "world-management-service"
+                        else f"{workload}-catalog/v1",
+                    }],
                     "families": [{"catalogSourceId": "captured"}],
                 } for workload in workloads
             ],
@@ -248,8 +253,23 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match the applied capture request"):
             _verify_catalog_bindings(installation, request, replace(capture, exact_bytes=raw + b" "))
         world_owner = installation["members"][-1]
+        world_source = world_owner["catalogSources"][0]
+        for record, field, wrong_value, diagnostic in (
+            (world_owner, "ownerId", "unrelated-owner", "canonical world-management-service owner"),
+            (world_source, "contract", "unrelated-catalog/v1", "world-management-service catalog"),
+        ):
+            with self.subTest(field=field):
+                original = record[field]
+                record[field] = wrong_value
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    _verify_catalog_bindings(installation, request, capture)
+                record[field] = original
+        _verify_catalog_bindings(installation, request, capture)
         world_owner["catalogSources"].append(
-            {"sourceId": "other", "epoch": "2", "digest": "sha256:" + "c" * 64},
+            {
+                "sourceId": "other", "epoch": "2", "digest": "sha256:" + "c" * 64,
+                "contract": "world-runtime-family-catalog/v1",
+            },
         )
         _verify_catalog_bindings(installation, request, capture)
         world_owner["families"][0]["catalogSourceId"] = "other"
