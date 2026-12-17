@@ -25,6 +25,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifec
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
 import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Value;
@@ -48,7 +49,7 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   private static final Metadata.Key<String> AUTHORIZATION =
       Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
 
-  /** Reject caller credentials on tokenless lifecycle reads; the handlers still check mTLS. */
+  /** Reject caller credentials on tokenless fixture RPCs; the handlers still check mTLS. */
   @Bean
   @GlobalServerInterceptor
   ServerInterceptor lifecycleReadWorkloadOnlyInterceptor() {
@@ -67,11 +68,23 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
                     .equals(method)
                 || RunOwnedFixtureLookWorldServiceGrpc.getReadRunOwnedFixtureLookRoomMethod()
                     .getFullMethodName()
+                    .equals(method)
+                || WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getAcquireCanonicalInitialAdmissionHoldMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getReadCanonicalInitialAdmissionHoldIdentityMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getReadCanonicalInitialAdmissionHoldStateMethod()
+                    .getFullMethodName()
                     .equals(method))
             && headers.containsKey(AUTHORIZATION)) {
           call.close(
               Status.PERMISSION_DENIED.withDescription(
-                  "World lifecycle read accepts only the authenticated workload identity"),
+                  "World fixture RPC accepts only the authenticated workload identity"),
               new Metadata());
           return new ServerCall.Listener<>() {};
         }

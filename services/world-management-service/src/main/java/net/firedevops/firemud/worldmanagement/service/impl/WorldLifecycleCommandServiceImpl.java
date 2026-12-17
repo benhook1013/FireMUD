@@ -63,6 +63,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssoc
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldPreparationStorageFailureStatus;
 import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry;
 import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import org.jooq.DSLContext;
@@ -529,8 +530,19 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     fixtureEvidence.requireMatches(originalGameSessionRequest);
     RunOwnedWorldFixtureOwners owners = requireRunOwnedWorldFixtureOwners();
     var sourceReceipt =
-        fixturePreparationOwnerStage(
-            () -> owners.sourceIntakeService().intakeRunOwnedFixture(fixtureEvidence));
+        fixturePreparationOwnerStage(() -> {
+          try {
+            return owners.sourceIntakeService().intakeRunOwnedFixture(fixtureEvidence);
+          } catch (org.springframework.transaction.CannotCreateTransactionException
+              | org.springframework.transaction.TransactionSystemException
+              | org.jooq.exception.DataAccessException
+              | org.springframework.dao.DataAccessException failure) {
+            if (WorldPreparationStorageFailureStatus.isLockUnavailable(failure)) {
+              throw new FixtureStorageUnavailableException();
+            }
+            throw failure;
+          }
+        });
     var versionIdentity =
         fixturePreparationOwnerStage(() ->
             owners
