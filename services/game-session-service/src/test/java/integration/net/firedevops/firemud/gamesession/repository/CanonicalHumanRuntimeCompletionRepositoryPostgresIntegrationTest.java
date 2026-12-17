@@ -1062,10 +1062,13 @@ class CanonicalHumanRuntimeCompletionRepositoryPostgresIntegrationTest {
                 catalog.targetNamespace(), catalog.tenantId(), catalog.realmId());
     var proof = snapshot.ownerProof();
     long versionId =
-        new GameInstanceRepository(harness.dsl())
-            .findById(prepared.target().gameInstanceId())
-            .orElseThrow()
-            .getVersionId();
+        harness
+            .dsl()
+            .fetchSingle(
+                "SELECT version_id FROM game_instances WHERE tenant_id = ? AND id = ?",
+                prepared.target().gameSessionTenantId(),
+                prepared.target().gameInstanceId())
+            .get(0, Long.class);
     return new CanonicalPlayableTarget(
         catalog.targetNamespace(),
         catalog.tenantSlug(),
