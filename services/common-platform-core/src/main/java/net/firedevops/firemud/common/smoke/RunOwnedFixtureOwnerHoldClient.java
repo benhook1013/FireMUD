@@ -27,23 +27,34 @@ import jdk.net.ExtendedSocketOptions;
 
 /** Private fixture transport for a lease held by an independent installation owner. */
 public final class RunOwnedFixtureOwnerHoldClient {
-  private static final Duration EXCHANGE_TIMEOUT = Duration.ofSeconds(5);
+  private static final Duration DEFAULT_EXCHANGE_TIMEOUT = Duration.ofSeconds(5);
+  private static final Duration MAX_EXCHANGE_TIMEOUT = Duration.ofSeconds(10);
 
   private final Path socket;
   private final Path digestFile;
   private final int maxRecordBytes;
+  private final Duration exchangeTimeout;
   private String expectedDigest;
 
   public RunOwnedFixtureOwnerHoldClient(Path socket, String expectedDigest, int maxRecordBytes) {
-    this(socket, expectedDigest, maxRecordBytes, false);
+    this(socket, expectedDigest, maxRecordBytes, false, DEFAULT_EXCHANGE_TIMEOUT);
   }
 
   public static RunOwnedFixtureOwnerHoldClient withLatePin(Path socket, int maxRecordBytes) {
-    return new RunOwnedFixtureOwnerHoldClient(socket, null, maxRecordBytes, true);
+    return withLatePin(socket, maxRecordBytes, DEFAULT_EXCHANGE_TIMEOUT);
+  }
+
+  public static RunOwnedFixtureOwnerHoldClient withLatePin(
+      Path socket, int maxRecordBytes, Duration exchangeTimeout) {
+    return new RunOwnedFixtureOwnerHoldClient(socket, null, maxRecordBytes, true, exchangeTimeout);
   }
 
   private RunOwnedFixtureOwnerHoldClient(
-      Path socket, String expectedDigest, int maxRecordBytes, boolean latePin) {
+      Path socket,
+      String expectedDigest,
+      int maxRecordBytes,
+      boolean latePin,
+      Duration exchangeTimeout) {
     if (socket == null || !socket.isAbsolute() || !socket.equals(socket.normalize())) {
       throw new IllegalArgumentException(
           "An explicit, normalized absolute owner socket is required");
@@ -54,7 +65,14 @@ public final class RunOwnedFixtureOwnerHoldClient {
     if (maxRecordBytes < 1) {
       throw new IllegalArgumentException("A bounded fixture lease record is required");
     }
+    if (exchangeTimeout == null
+        || exchangeTimeout.isZero()
+        || exchangeTimeout.isNegative()
+        || exchangeTimeout.compareTo(MAX_EXCHANGE_TIMEOUT) > 0) {
+      throw new IllegalArgumentException("A bounded fixture owner exchange timeout is required");
+    }
     this.maxRecordBytes = maxRecordBytes;
+    this.exchangeTimeout = exchangeTimeout;
     this.socket = socket;
     this.digestFile = latePin ? socket.resolveSibling("expected-digest") : null;
     this.expectedDigest = expectedDigest;
@@ -69,7 +87,7 @@ public final class RunOwnedFixtureOwnerHoldClient {
       try {
         channel.configureBlocking(false);
         byte[] artifact;
-        try (var exchange = new Exchange(channel)) {
+        try (var exchange = new Exchange(channel, exchangeTimeout)) {
           if (!channel.connect(UnixDomainSocketAddress.of(socket))) {
             while (!channel.finishConnect()) {
               exchange.await(SelectionKey.OP_CONNECT);
@@ -92,7 +110,7 @@ public final class RunOwnedFixtureOwnerHoldClient {
             throw new IOException("Artifact digest differs from the required pin");
           }
         }
-        var held = new HeldRecord(channel, artifact);
+        var held = new HeldRecord(channel, artifact, exchangeTimeout);
         acquired = true;
         return held;
       } finally {
@@ -168,11 +186,13 @@ public final class RunOwnedFixtureOwnerHoldClient {
   public static final class HeldRecord implements AutoCloseable {
     private final SocketChannel channel;
     private final byte[] exactBytes;
+    private final Duration exchangeTimeout;
     private boolean closed;
 
-    private HeldRecord(SocketChannel channel, byte[] exactBytes) {
+    private HeldRecord(SocketChannel channel, byte[] exactBytes, Duration exchangeTimeout) {
       this.channel = channel;
       this.exactBytes = exactBytes;
+      this.exchangeTimeout = exchangeTimeout;
     }
 
     public synchronized byte[] exactRecordBytes() throws IOException {
@@ -212,8 +232,8 @@ public final class RunOwnedFixtureOwnerHoldClient {
       }
     }
 
-    private static void acknowledge(SocketChannel channel, String command) throws IOException {
-      try (var exchange = new Exchange(channel)) {
+    private void acknowledge(SocketChannel channel, String command) throws IOException {
+      try (var exchange = new Exchange(channel, exchangeTimeout)) {
         exchange.send(command);
         if (!exchange.readLine().equals("OK")) {
           throw new IOException("Invalid hold acknowledgement");
@@ -225,10 +245,11 @@ public final class RunOwnedFixtureOwnerHoldClient {
   private static final class Exchange implements AutoCloseable {
     private final SocketChannel channel;
     private final Selector selector;
-    private final long deadline = System.nanoTime() + EXCHANGE_TIMEOUT.toNanos();
+    private final long deadline;
 
-    private Exchange(SocketChannel channel) throws IOException {
+    private Exchange(SocketChannel channel, Duration exchangeTimeout) throws IOException {
       this.channel = channel;
+      this.deadline = System.nanoTime() + exchangeTimeout.toNanos();
       this.selector = Selector.open();
     }
 
