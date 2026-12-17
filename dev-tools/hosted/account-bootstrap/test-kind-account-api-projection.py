@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from copy import deepcopy
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 
 from kind_account_api_projection import (
@@ -28,8 +29,8 @@ class AccountProjectionTest(unittest.TestCase):
     def test_refresh_retries_failed_publish_without_reusing_staging(self):
         entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
         refresh = entrypoint.split("refresh_bearer() {", 1)[1].split("\n}\n", 1)[0]
-        for fail_stage in ("mktemp", "ln", "mv"):
-            with self.subTest(fail_stage=fail_stage), tempfile.TemporaryDirectory() as directory:
+        for fail_stage, rotated in product(("mktemp", "ln", "mv"), (False, True)):
+            with self.subTest(fail_stage=fail_stage, rotated=rotated), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 projected = root / "projected"
                 protected = root / "protected"
@@ -81,13 +82,15 @@ fi
 [[ $(cat "$protected/token") == "old inert fixture" ]]
 [[ ! -e "$protected/..failed/token" ]]
 [[ ! -d "$protected/..failed" ]]
-command ln -sfn -- ..new "$projected/..data"
+if [[ "$4" == true ]]; then
+  command ln -sfn -- ..new "$projected/..data"
+fi
 fail_stage=
 refresh_bearer
     """
                 )
                 completed = subprocess.run(
-                    ["bash", "-c", script, "refresh-fixture", str(projected), str(protected), fail_stage],
+                    ["bash", "-c", script, "refresh-fixture", str(projected), str(protected), fail_stage, str(rotated).lower()],
                     check=False,
                     capture_output=True,
                     text=True,
@@ -95,9 +98,14 @@ refresh_bearer
                 )
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertEqual(completed.stdout, "")
-                self.assertEqual((protected / "token").readlink(), Path("..new/token"))
-                self.assertEqual((protected / "token").read_text(encoding="utf-8"), "new inert fixture")
-                self.assertEqual((protected / "..new" / "token").stat().st_mode & 0o777, 0o440)
+                generation = "..new" if rotated else "..failed"
+                self.assertEqual((projected / "..data").readlink(), Path(generation))
+                self.assertEqual((protected / "token").readlink(), Path(generation) / "token")
+                self.assertEqual(
+                    (protected / "token").read_text(encoding="utf-8"),
+                    "new inert fixture" if rotated else "failed inert fixture",
+                )
+                self.assertEqual((protected / generation / "token").stat().st_mode & 0o777, 0o440)
                 self.assertFalse((protected / "..old").exists())
                 self.assertEqual((protected / ".next-token").readlink(), Path("foreign-stage"))
                 self.assertEqual(list(protected.glob(".token-publish.*")), [protected / ".token-publish.foreign"])
