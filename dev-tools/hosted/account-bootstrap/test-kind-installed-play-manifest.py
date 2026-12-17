@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -896,6 +897,75 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
         path = self.root / name
         path.write_text(json.dumps(value))
         path.chmod(0o600)
+
+    def test_before_open_diagnostic_is_separate_from_authenticated_owner_lifecycle(self):
+        finish = self.runner["finish_installed_smoke"]
+        smoke = Path(__file__).resolve().parents[2] / "smoke"
+        with patch.object(sys, "path", [str(smoke), *sys.path]):
+            smoke_world = importlib.import_module("kind_smoke_world_hold")
+            coordination = importlib.import_module("kind_login_coordination_hold")
+            ingress = importlib.import_module("kind_smoke_ingress")
+            with (
+                patch.object(ingress, "selected_pod", side_effect=lambda _scope, name: name),
+                patch.object(self.scope_module.RetainedPod, "read", return_value=Mock(uid="retained-game-session")),
+                patch.object(self.scope_module, "port_forward", return_value=nullcontext(Mock(port=6379))),
+                patch.object(coordination, "private_coordination_socket", return_value=nullcontext(Mock())),
+            ):
+                for outcome in ("empty", "visible", "receiver-mismatch"):
+                    with self.subTest(outcome=outcome):
+                        self._check_before_open_diagnostic(finish, smoke_world, outcome)
+
+    def _check_before_open_diagnostic(self, finish, smoke_world, outcome):
+        for name in ("first-open-terminal-receipt.json", "first-open-termination-receipt.json",
+                     "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json"):
+            (self.root / name).unlink(missing_ok=True)
+        self.seal("authored-source-owner-receipt.json", {"sourceEvidence": {
+            "tenantSlug": "fixture", "worldSlug": "exact-world",
+        }})
+        events = []
+
+        def probe(scope, pod, plan, *, timeout):
+            events.append("WORLDS")
+            self.assertIs(scope, self.scope)
+            self.assertEqual(pod.uid, "retained-game-session")
+            self.assertEqual(plan, [("WORLDS", ["OK WORLDS"], "WORLDS")])
+            self.assertEqual(timeout, 10)
+            self.assertFalse((self.root / "first-open-terminal-receipt.json").exists())
+            if outcome == "receiver-mismatch":
+                raise ValueError("Installed Smoke observed a different current Pod")
+            return ["OK WORLDS"] if outcome == "empty" else ["OK WORLDS fixture/exact-world"]
+
+        def hold(_repo, _root, *, after_terminal, **_scope):
+            events.append("OPEN")
+            self.seal("first-open-terminal-receipt.json", self.opened)
+            after_terminal(self.opened)
+            self.seal("first-open-termination-receipt.json", self.terminated)
+
+        def disposed(_scope, _volume):
+            events.append("authenticated-cleanup")
+
+        def log(line, **_kwargs):
+            if line.startswith("Unqualified installed before-first-OPEN diagnostic: "):
+                self.assertTrue((self.root / "smoke-cleanup-receipt.json").exists())
+                self.assertIn('"world": "fixture/exact-world"', line)
+                events.append("diagnostic-success")
+
+        with (
+            patch.dict(finish.__globals__, {
+                "pods_ready": Mock(), "wait_for": Mock(), "fixture_websocket_probe": probe,
+                "prove_held_clients": lambda *_args: events.append("held-clients"), "print": log,
+            }),
+            patch.object(smoke_world, "hold_installed_world", side_effect=hold),
+            patch.object(self.scope_module, "capture_cleanup_volume", return_value=self.volume),
+            patch.object(self.scope_module, "delete_completed_smoke_scope"),
+            patch.object(self.scope_module, "verify_smoke_scope_disposed", side_effect=disposed),
+        ):
+            finish(Path("/fixture"), self.scope, Mock(), Mock())
+
+        expected = ["WORLDS", "OPEN", "held-clients", "authenticated-cleanup"]
+        if outcome == "empty":
+            expected.append("diagnostic-success")
+        self.assertEqual(events, expected)
 
     def test_cleanup_retry_reuses_durable_exact_intent_after_partial_failure(self):
         intent = self.root / "smoke-cleanup-intent.json"
