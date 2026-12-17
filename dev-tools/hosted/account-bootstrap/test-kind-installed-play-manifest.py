@@ -105,6 +105,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             if obj["kind"] == "Secret" and obj["metadata"]["name"] == inputs["environment"]["world-management-service"]
         )
         world_environment["FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"] = "true"
+        rendered["services"]["world-management-service"]["environment"] = world_environment
         self.world_environment = world_environment
         self.arguments = {
             "namespace": namespace,

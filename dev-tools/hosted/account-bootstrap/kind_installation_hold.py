@@ -28,12 +28,17 @@ def private_hold_socket(path: Path):
         raise ValueError("installation hold requires a private run directory")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(path))
+        bound = path.lstat()
         try:
             path.chmod(0o600)
             listener.listen(1)
             yield listener
         finally:
-            path.unlink()
+            try:
+                if os.path.samestat(identity, directory.lstat()) and os.path.samestat(bound, path.lstat()):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def publish_hold_digest(path, digest):
@@ -80,7 +85,10 @@ class KindInstallationHold:
         connection.settimeout(idle_seconds)
         with self._lock, connection, connection.makefile("rb") as requests:
             if self._uncertain:
-                connection.sendall(b"UNAVAILABLE\n")
+                try:
+                    connection.sendall(b"UNAVAILABLE\n")
+                except OSError:
+                    pass
                 return
             issued = False
             closed = False

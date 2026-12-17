@@ -149,6 +149,8 @@ def verify_fence(expected, actual, policy_identity, binding_identity, dry_run_st
     applied_policy, applied_binding = actual
     if type(policy_identity.generation) is not int or policy_identity.generation < 1:
         raise ValueError("policy generation must be a positive API generation")
+    if type(binding_identity.generation) is not int or binding_identity.generation < 1:
+        raise ValueError("binding generation must be a positive API generation")
     _verify_object(policy, applied_policy, policy_identity)
     _verify_object(binding, applied_binding, binding_identity)
     policy_name = policy["metadata"]["name"]

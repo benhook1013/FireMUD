@@ -18,8 +18,15 @@ class HeldNodeDirectories:
     Keep its descriptors and the exclusive node authority alive through use.
     """
 
-    def __init__(self, root_fd, namespace, node, node_uid, require_held_node, *, catalog_writer_uid=None):
-        if catalog_writer_uid is not None and (type(catalog_writer_uid) is not int or catalog_writer_uid <= 0):
+    def __init__(
+        self, root_fd, namespace, node, node_uid, require_held_node, *,
+        signer_reader_gid, catalog_writer_uid=None,
+    ):
+        if type(signer_reader_gid) is not int or not 0 < signer_reader_gid < 2**32 - 1:
+            raise ValueError("exact non-root signer reader group required")
+        if catalog_writer_uid is not None and (
+            type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**32 - 1
+        ):
             raise ValueError("catalog output needs the pinned nonroot Game Session UID")
         paths = declarations(namespace, node, catalog_output=catalog_writer_uid is not None)
         if not node_uid or require_held_node() != node_uid:
@@ -29,6 +36,14 @@ class HeldNodeDirectories:
         self.entries = {}
         self.paths = {
             pv["spec"]["local"]["path"]: claim["metadata"]["name"] for pv, claim in paths
+        }
+        uid = os.geteuid()
+        gid = os.getegid()
+        self.policies = {
+            "authored-world-source": (uid, gid, 0o700),
+            "pre-v1-jwt-secret": (uid, signer_reader_gid, 0o750),
+            "pre-v1-jwks-projection": (uid, gid, 0o755),
+            CATALOG_OUTPUT_CLAIM: (catalog_writer_uid, gid, 0o700),
         }
         self.namespace = namespace
         self.catalog_writer_uid = catalog_writer_uid
@@ -43,21 +58,23 @@ class HeldNodeDirectories:
                 os.mkdir(name, 0o700, dir_fd=self.directory)
                 fd = os.open(name, _FLAGS, dir_fd=self.directory)
                 self.entries[name] = fd
+                owner, group, mode = self.policies[name]
                 self._identity(fd)
-                if name == CATALOG_OUTPUT_CLAIM:
-                    os.fchown(fd, catalog_writer_uid, -1)
-                    self._identity(fd, catalog_writer_uid)
+                os.fchown(fd, owner, group)
+                os.fchmod(fd, mode)
+                self._identity(fd, owner=owner, mode=mode, group=group)
             self._check_authority()
         except BaseException:
             self.close()
             raise
 
     @staticmethod
-    def _identity(fd, uid=None):
+    def _identity(fd, *, owner=None, mode=0o700, group=None):
         info = os.fstat(fd)
-        expected_uid = os.geteuid() if uid is None else uid
-        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != expected_uid:
-            raise ValueError("directory is not private to its pinned owner")
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != mode
+                or info.st_uid != (os.geteuid() if owner is None else owner)
+                or (group is not None and info.st_gid != group)):
+            raise ValueError("directory differs from the node owner's backing policy")
         return info.st_dev, info.st_ino
 
     def _check_authority(self):
@@ -84,10 +101,10 @@ class HeldNodeDirectories:
         if path not in self.paths:
             raise ValueError("path outside the fixture backing roster")
         name = self.paths[path]
-        uid = self.catalog_writer_uid if name == CATALOG_OUTPUT_CLAIM else None
+        owner, group, mode = self.policies[name]
         with self._open_current_backing(name) as backing:
-            identity = self._identity(backing, uid)
-            if identity != self._identity(self.entries[name], uid):
+            identity = self._identity(backing, owner=owner, mode=mode, group=group)
+            if identity != self._identity(self.entries[name], owner=owner, mode=mode, group=group):
                 raise ValueError("fixture backing directory changed")
             self._check_authority()
             return self.node_uid, identity
@@ -103,6 +120,7 @@ class HeldNodeDirectories:
                 or verify_staged_writer() != writer):
             raise ValueError("exact staged Game Session writer unavailable")
         name = CATALOG_OUTPUT_CLAIM
+        owner, group, mode = self.policies[name]
         with self._open_current_backing(name) as backing:
             before = os.fstat(backing)
             retained = os.fstat(self.entries[name])
@@ -120,8 +138,11 @@ class HeldNodeDirectories:
             self._check_authority()
             if verify_staged_writer() != writer:
                 raise ValueError("staged Game Session writer changed")
-            os.fchmod(backing, 0o700)
-            if (self._identity(backing, uid) != identity or observe_mount(writer) != identity
+            if before.st_gid != group:
+                os.fchown(backing, -1, group)
+            os.fchmod(backing, mode)
+            if (self._identity(backing, owner=owner, mode=mode, group=group) != identity
+                    or observe_mount(writer) != identity
                     or verify_staged_writer() != writer):
                 raise ValueError("catalog output or staged writer changed")
             self._check_authority()

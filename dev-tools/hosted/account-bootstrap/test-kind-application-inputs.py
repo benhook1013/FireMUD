@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from kind_application_inputs import resolve_kind_inputs
+from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
 from kind_application_mapping import map_workloads
 
 INVENTORY = Path(__file__).resolve().parents[2] / "deploy" / "held-login-compose-inventory.json"
@@ -93,6 +93,49 @@ class KindApplicationInputsTest(unittest.TestCase):
             self.resolve()
         self.assertIn("account-service", str(error.exception))
         self.assertNotIn("inert-token", str(error.exception))
+
+    def test_generated_environment_requires_valid_secret_data_keys(self):
+        values = self.rendered["services"]["account-service"]["environment"]
+        values["APP_MODE"] = "ordinary"
+        self.resolve()
+        for key in (".", "..", "..flag"):
+            with self.subTest(key=key):
+                values[key] = "ordinary"
+                with self.assertRaisesRegex(ValueError, "Invalid normalized environment for account-service"):
+                    self.resolve()
+                del values[key]
+
+    def test_storage_quantity_decimal_and_binary_suffixes(self):
+        request = next(item for item in self.resources if item["kind"] == "PersistentVolumeClaim")
+        storage = request["spec"]["resources"]["requests"]
+        self.bindings["volume:minio-data"] = {"emptyDir": {}}
+        empty_dir = self.bindings["volume:minio-data"]["emptyDir"]
+        for value in ("1k", "1Ki"):
+            with self.subTest(value=value):
+                storage["storage"] = value
+                empty_dir["sizeLimit"] = value
+                self.resolve()
+        storage["storage"] = "1K"
+        with self.assertRaisesRegex(ValueError, "positive storage request"):
+            self.resolve()
+        storage["storage"] = "1Ki"
+        empty_dir["sizeLimit"] = "1K"
+        with self.assertRaisesRegex(ValueError, "Invalid emptyDir size limit"):
+            self.resolve()
+
+    def test_compose_config_json_is_decoded_once_before_capturing_effective_environment(self):
+        source = self.rendered["services"]["account-service"]["environment"]
+        source["APP_MODE"] = "ordinary$$segment$$$$end"
+        self.rendered = decode_interpolated_compose_json(json.dumps(self.rendered))
+        decoded = self.rendered["services"]["account-service"]["environment"]["APP_MODE"]
+        self.assertEqual(decoded, "ordinary$segment$$end")
+        result = self.resolve()
+        secret = next(
+            item for item in result["resources"] if item["metadata"]["name"] == result["environment"]["account-service"]
+        )
+        self.assertEqual(base64.b64decode(secret["data"]["APP_MODE"]).decode(), decoded)
+        with self.assertRaisesRegex(ValueError, "dollar-escaped"):
+            decode_interpolated_compose_json(json.dumps(self.rendered))
 
     def test_unresolved_or_unsupported_volume_refuses(self):
         ref = "run:authored-world-source"
