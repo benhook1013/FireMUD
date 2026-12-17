@@ -9,6 +9,19 @@ from uuid import UUID
 
 RECEIPT_NAME = "catalog-provenance-receipt.json"
 
+# Keep the existing pre-release absence guard; only a demonstrably accessible directory
+# with neither a target nor a symlink at the leaf earns an evidence checkpoint.
+PRIOR_ABSENCE_PROBE = r"""
+directory=$1
+target=$directory/catalogs.json
+test ! -e "$target" || exit 1
+if test ! -L "$directory" && test -d "$directory" && test -r "$directory" && test -x "$directory" \
+    && test ! -L "$target"; then
+    printf '%s\n' absent-directory-entry
+fi
+"""
+
+
 
 def _exact(text, pattern):
     if not isinstance(text, str) or not re.fullmatch(pattern, text):
@@ -56,7 +69,7 @@ def write_catalog_provenance(root, env, head, operation, terminal, mount, ready,
         "schema": "firemud.installed-runtime-catalog-provenance.v1",
         "runId": _positive_decimal(env["GITHUB_RUN_ID"]),
         "runAttempt": _positive_decimal(env["GITHUB_RUN_ATTEMPT"]),
-        "source": _exact(head, r"[a-f0-9]{40}"),
+        "checkoutSha": _exact(head, r"[a-f0-9]{40}"),
         "fixture": _exact(terminal["fixture"], r"[a-z0-9][a-z0-9-]{0,62}"),
         "firstOpenOperation": _uuid(operation),
         "installationDigest": _exact(terminal["artifactDigest"], r"sha256:[a-f0-9]{64}"),

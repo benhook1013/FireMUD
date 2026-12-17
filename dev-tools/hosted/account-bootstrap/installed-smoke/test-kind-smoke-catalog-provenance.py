@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,7 +12,7 @@ from uuid import uuid4
 
 from kind_catalog_output_readback import CatalogOutputReadback
 from kind_receiver_lineage import VerifiedGameSessionPod
-from kind_smoke_catalog_provenance import RECEIPT_NAME, write_catalog_provenance
+from kind_smoke_catalog_provenance import PRIOR_ABSENCE_PROBE, RECEIPT_NAME, write_catalog_provenance
 from kind_smoke_catalog_publication import Publication
 
 
@@ -53,6 +55,8 @@ class CatalogProvenanceTest(unittest.TestCase):
                 self.assertNotIn(private, raw)
             receipt = json.loads(raw)
             self.assertEqual(("123", "2"), (receipt["runId"], receipt["runAttempt"]))
+            self.assertEqual("b" * 40, receipt["checkoutSha"])
+            self.assertNotIn("source", receipt)
             self.assertTrue(receipt["beforeRelease"]["finalNameAbsent"])
             self.assertEqual(self.mount["volumeUid"], receipt["beforeRelease"]["volumeUid"])
             self.assertEqual({
@@ -82,6 +86,26 @@ class CatalogProvenanceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.write(root)
             self.assertEqual([], list(root.iterdir()))
+
+    @unittest.skipUnless(shutil.which("sh"), "requires a POSIX shell")
+    def test_ordinary_absent_entry_differs_from_unresolved_backing_and_existing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def probe(path):
+                return subprocess.run(
+                    ["sh", "-c", PRIOR_ABSENCE_PROBE, "catalog-absence", str(path)],
+                    capture_output=True, text=True, check=False,
+                )
+
+            absent = probe(root)
+            self.assertEqual((0, "absent-directory-entry\n"), (absent.returncode, absent.stdout))
+            unresolved = probe(root / "not-created")
+            self.assertEqual((0, ""), (unresolved.returncode, unresolved.stdout))
+            (root / "catalogs.json").write_text("existing fixture file", encoding="ascii")
+            existing = probe(root)
+            self.assertNotEqual(0, existing.returncode)
+            self.assertEqual("", existing.stdout)
 
     def test_no_standalone_run_claim(self):
         with tempfile.TemporaryDirectory() as directory:

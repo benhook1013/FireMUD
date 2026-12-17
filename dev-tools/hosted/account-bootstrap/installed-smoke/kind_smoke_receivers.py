@@ -33,6 +33,7 @@ from kind_receiver_deployments import _mount_catalog_output, catalog_capture_env
 from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
+from kind_smoke_catalog_provenance import PRIOR_ABSENCE_PROBE
 
 os.umask(0o077)
 fixture = runpy.run_path(str(repo / "dev-tools/smoke/pre-v1-signer-fixtures.py"))
@@ -549,7 +550,7 @@ def qualify_lineages():
     owner, group, mode, entry_type = original.split(":")[2:]
     assert (owner, group, entry_type) == (str(os.getuid()), "10001", "directory")
     assert mode in {"2770", "2700", "700"}
-    run(node_prefix + ["test", "!", "-e", catalog_native + "/catalogs.json"])
+    absence = run(node_prefix + ["sh", "-c", PRIOR_ABSENCE_PROBE, "catalog-absence", catalog_native])
     run(node_prefix + ["chmod", "00700", catalog_native])
     private = run(node_prefix + stat + [catalog_native]).strip()
     assert private == run(pod_prefix + stat + [catalog_mount]).strip()
@@ -563,7 +564,7 @@ def qualify_lineages():
                 "claimUid": claim["metadata"]["uid"],
                 "volumeUid": volume["metadata"]["uid"],
                 "mode": "0700",
-                "priorAbsenceObserved": True,
+                "priorAbsenceObserved": absence == "absent-directory-entry\n",
                 "fixture": name,
                 "runId": os.environ.get("GITHUB_RUN_ID"),
                 "runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
