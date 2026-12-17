@@ -1122,7 +1122,8 @@ public final class WorldCanonicalInstanceAssociationRepository {
             association, fixture.sourceIntakeReceipt(), association.versionIdentity());
     if (!RunOwnedWorldFixedPresetResources.hasExactActivePreparationReplay(
         dsl, plan, association.worldInstanceId(), fixture.worldPrivateKeys().gameInstanceId())) {
-      throw new IllegalStateException("Retained fixture activation is no longer ACTIVE");
+      throw new IllegalStateException(
+          "RUN_OWNED_WORLD_FIXED_PRESET_ACTIVE_REPLAY_MISMATCH: retained fixture is not ACTIVE");
     }
   }
 

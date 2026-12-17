@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
@@ -59,6 +60,10 @@ public final class RunOwnedRuntimeCatalogOutput {
       if (!dir.owner().equals(owner)) {
         throw new IOException("Fixture directory must be owned by the capture process");
       }
+      // Create-time permissions are masked by umask; restore only this private staging file.
+      Files.getFileAttributeView(partial, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+          .setPermissions(PosixFilePermissions.fromString("rw-------"));
+      requireOutputFile(partial, owner);
       try (var channel =
           FileChannel.open(partial, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
         var pending = ByteBuffer.wrap(bytes);

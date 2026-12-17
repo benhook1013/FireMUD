@@ -7,10 +7,15 @@ from hashlib import sha256
 from ipaddress import ip_address
 
 from kind_application_custody import matches_pinned_runtime_image
-from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, RECEIVER_MOUNT
+from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV
 from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
 from kind_first_open_storage import first_open_database_reference, first_open_storage_environment
-from kind_receiver_deployments import FIRST_OPEN_PROFILE, stage_protected_pod_uid
+from kind_receiver_deployments import (
+    FIRST_OPEN_PROFILE,
+    has_signer_reader_gid,
+    stage_protected_pod_uid,
+    valid_receiver_startup_projection,
+)
 
 _RECEIVERS = frozenset(("account-service", "game-session-service"))
 _OCI = re.compile(r"[^@]+@sha256:[0-9a-f]{64}\Z")
@@ -108,6 +113,7 @@ def _verify_container(spec, workload, pin):
     _require(
         spec.get("restartPolicy") == "Always"
         and spec.get("automountServiceAccountToken") is False
+        and spec.get("enableServiceLinks") is False
         and container.get("restartPolicy") == "Never"
         and not container.get("restartPolicyRules")
         and container.get("name") == workload
@@ -118,7 +124,6 @@ def _verify_container(spec, workload, pin):
     )
     staged = workload == "game-session-service" and container.get("command") == RECEIVER_COMMAND
     if staged:
-        marker_mount = {"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True}
         # Compare the live shape with the renderer's exact projection contract.
         protected = {"containers": [{}]}
         stage_protected_pod_uid(protected)
@@ -136,13 +141,7 @@ def _verify_container(spec, workload, pin):
         _require(
             env[:2] == RECEIVER_IDENTITY_ENV
             and not container.get("args")
-            and marker_mount in container.get("volumeMounts", [])
-            and any(
-                volume.get("name") == RECEIVER_MARKER
-                and volume.get("configMap", {}).get("name") == RECEIVER_MARKER
-                and volume["configMap"].get("optional") is True
-                for volume in spec.get("volumes", [])
-            )
+            and valid_receiver_startup_projection(spec, container)
         )
     _require(all(isinstance(entry, dict) for entry in env))
     _require(len({entry.get("name") for entry in env if isinstance(entry.get("name"), str)}) == len(env))
@@ -186,6 +185,8 @@ def _verify_container(spec, workload, pin):
     _require((FIRST_OPEN_PROFILE in profiles) == pin.first_open_credential)
     if pin.first_open_credential:
         _require(all(environment.get(name) == value for name, value in first_open_storage_environment().items()))
+    if workload == "account-service":
+        _require(has_signer_reader_gid(literals))
     raw = json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()
     _require(sha256(raw).hexdigest() == pin.literal_env_sha256)
     return staged

@@ -8,10 +8,13 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 
-from kind_local_oci_archive import verify_local_oci_archive
+from kind_application_custody import FixtureInstallationCustody
+from kind_image_installation import KindImageNode, install_verified_oci_image
+from kind_local_oci_archive import _members, _OciTarInfo, _OpenedArchive, verify_local_oci_archive
 
 REFERENCE = "docker.io/library/firemud-world:built"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -71,14 +74,78 @@ class LocalOciArchiveTest(unittest.TestCase):
             blob_path(second_layer_descriptor): second_layer,
         }, manifest_descriptor, config_descriptor, layer_descriptor
 
-    def write_archive(self, files, extras=()):
-        with tarfile.open(self.archive, "w") as tar:
+    def write_archive(self, files, extras=(), *, archive_format=tarfile.DEFAULT_FORMAT):
+        with tarfile.open(self.archive, "w", format=archive_format) as tar:
             for name, raw in files.items():
                 member = tarfile.TarInfo(name)
                 member.size = len(raw)
                 tar.addfile(member, io.BytesIO(raw))
             for member in extras:
                 tar.addfile(member)
+
+    def test_opened_archive_bounds_reads_and_refuses_short_reads(self):
+        opened = _OpenedArchive(io.BytesIO(b"abcdefghi"), 6)
+        self.assertEqual(opened.read(100), b"abcdef")
+        self.assertEqual(opened.read(1), b"")
+        self.assertEqual(opened.seek(-2, 2), 4)
+        self.assertEqual(opened.read(100), b"ef")
+        opened = _OpenedArchive(io.BytesIO(b"short"), 6)
+        with self.assertRaisesRegex(ValueError, "shortened"):
+            opened.read(6)
+
+    def test_appended_padding_is_outside_opened_extent_and_rejected(self):
+        files, manifest, _, _ = self.fixture()
+        self.write_archive(files)
+        original_size = self.archive.stat().st_size
+
+        def append_after_members(tar):
+            result = _members(tar)
+            position = tar.fileobj.tell()
+            with self.archive.open("ab") as extra:
+                extra.write(b"\0" * 512)
+            self.assertEqual(tar.fileobj.seek(0, 2), original_size)
+            self.assertEqual(tar.fileobj.read(1), b"")
+            tar.fileobj.seek(position)
+            return result
+
+        with (
+            patch("kind_local_oci_archive._members", side_effect=append_after_members),
+            self.assertRaisesRegex(ValueError, "changed during verification"),
+        ):
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
+    def test_requires_an_explicit_registry_to_avoid_ambiguous_runtime_aliases(self):
+        for name in ("firemud-world:built", "team/firemud-world:built"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "registry-qualified"):
+                verify_local_oci_archive(self.archive, name, digest(b"platform"))
+
+    def test_installer_refuses_normalized_repositories_before_native_dispatch(self):
+        references = ("docker.io/firemud-world:built", "index.docker.io/team/firemud-world:built")
+        for reference in references:
+            files, manifest, _, _ = self.fixture(annotation=reference)
+            self.write_archive(files)
+            with (
+                self.subTest(reference=reference),
+                patch("kind_image_installation._run") as run,
+                self.assertRaisesRegex(ValueError, "canonical source image repository"),
+            ):
+                install_verified_oci_image(
+                    FixtureInstallationCustody("owned-run"),
+                    KindImageNode("firemud-owned-run", "a" * 64, "sha256:" + "b" * 64),
+                    kind_binary=self.archive.parent / "kind",
+                    archive=self.archive,
+                    source_reference=reference,
+                    platform_manifest_digest=manifest["digest"],
+                )
+            run.assert_not_called()
+
+    def test_keeps_canonical_docker_hub_and_private_repository_pins(self):
+        for reference in (REFERENCE, "docker.io/team/world:built", "localhost:5000/world:built"):
+            with self.subTest(reference=reference):
+                files, manifest, _, _ = self.fixture(annotation=reference)
+                self.write_archive(files)
+                result = verify_local_oci_archive(self.archive, reference, manifest["digest"])
+                self.assertEqual(result.image_reference, f"{reference.rsplit(':', 1)[0]}@{manifest['digest']}")
 
     def test_exact_oci_pins(self):
         files, manifest, config, _ = self.fixture()
@@ -87,6 +154,38 @@ class LocalOciArchiveTest(unittest.TestCase):
         self.assertEqual(result.image_reference, f"docker.io/library/firemud-world@{manifest['digest']}")
         self.assertEqual(result.config_digest, config["digest"])
         self.assertEqual(result.archive_digest, digest(self.archive.read_bytes()))
+
+    def test_accepts_fixed_header_archives_with_producer_directories(self):
+        files, manifest, config, _ = self.fixture()
+        directories = []
+        for name in ("blobs/", "blobs/sha256/"):
+            entry = tarfile.TarInfo(name)
+            entry.type = tarfile.DIRTYPE
+            directories.append(entry)
+        for archive_format in (tarfile.USTAR_FORMAT, tarfile.GNU_FORMAT):
+            with self.subTest(archive_format=archive_format):
+                self.write_archive(files, directories, archive_format=archive_format)
+                result = verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+                self.assertEqual(result.config_digest, config["digest"])
+                self.assertEqual(result.archive_digest, digest(self.archive.read_bytes()))
+
+    def test_outer_extensions_stop_before_payload_dispatch(self):
+        # Model only decoded header objects; no extension payload is needed.
+        for header_type in (
+            tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+            tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK, tarfile.GNUTYPE_SPARSE,
+        ):
+            with self.subTest(header_type=header_type):
+                member = _OciTarInfo("metadata")
+                member.type = header_type
+                reader = Mock(spec=tarfile.TarFile)
+                with (
+                    patch.object(tarfile.TarInfo, "_proc_member") as process_payload,
+                    self.assertRaisesRegex(ValueError, "unsupported header type"),
+                ):
+                    member._proc_member(reader)
+                process_payload.assert_not_called()
+                self.assertEqual(reader.mock_calls, [])
 
     def test_unambiguous_full_reference_and_platform_required(self):
         def duplicate(index):

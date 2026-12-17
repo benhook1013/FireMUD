@@ -118,6 +118,22 @@ class WorldSocketManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "read-only mount"):
             self._verify()
 
+    def test_other_mounts_require_an_absolute_canonical_posix_path(self):
+        self.pod["spec"]["volumes"] = [{"name": "unrelated", "emptyDir": {}}]
+        (container,) = self.pod["spec"]["containers"]
+        mount = {"name": "unrelated", "mountPath": "/var/lib/fixture-cache"}
+        container["volumeMounts"] = [mount]
+        self.mounted = with_world_socket_backing(self.pod, self.namespace, enabled=True)
+        self._verify()
+        for path in ("var/lib/fixture-cache", "/var//lib/fixture-cache", "/var/lib/./fixture-cache"):
+            with self.subTest(path=path):
+                mount["mountPath"] = path
+                self.mounted["spec"]["containers"][0]["volumeMounts"][0]["mountPath"] = path
+                with self.assertRaisesRegex(ValueError, "alternate alias"):
+                    with_world_socket_backing(self.pod, self.namespace, enabled=True)
+                with self.assertRaisesRegex(ValueError, "alternate alias"):
+                    self._verify()
+
     def test_refuses_wrong_socket_mode_uid_or_replaced_inode(self):
         with self.assertRaisesRegex(ValueError, "private socket"):
             self._verify(replace(self.witness, socket_mode=0o660))

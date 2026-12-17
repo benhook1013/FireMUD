@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
+from kind_application_custody import verify_immutable_projected_inputs
 from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
 from kind_application_mapping import map_workloads
 
@@ -88,6 +89,53 @@ class KindApplicationInputsTest(unittest.TestCase):
         self.assertNotIn("binaryData", pinned)
         self.assertEqual(configmap["binaryData"], {})
 
+    def test_configmap_binary_data_canonicalizes_for_api_readback(self):
+        provided = resource("ConfigMap", "binary-fixture", immutable=True, binaryData={"fixture": "Zh=="})
+        self.resources.append(provided)
+        pinned = next(item for item in self.resolve()["resources"] if item["metadata"] == provided["metadata"])
+        self.assertEqual(pinned["binaryData"], {"fixture": "Zg=="})
+        self.assertNotIn("data", pinned)
+        self.assertEqual(provided["binaryData"], {"fixture": "Zh=="})
+        live = {**pinned, "metadata": {**pinned["metadata"], "uid": "configmap-uid"}}
+        identity = ("ConfigMap", "binary-fixture")
+        self.assertEqual(
+            verify_immutable_projected_inputs({identity: {"binaryData": pinned["binaryData"]}}, [live], NAMESPACE),
+            {identity: "configmap-uid"},
+        )
+
+    def test_supplied_projected_payload_limit_counts_both_fields_in_raw_bytes(self):
+        half = 512 * 1024
+        text = "é" * (half // 2)
+        binary = b"x" * half
+        for kind, text_field, binary_field in (
+            ("ConfigMap", "data", "binaryData"),
+            ("Secret", "stringData", "data"),
+        ):
+            with self.subTest(kind=kind):
+                provided = resource(kind, "payload-limit", immutable=True)
+                provided[text_field] = {"text": text}
+                provided[binary_field] = {"bytes": base64.b64encode(binary).decode("ascii")}
+                self.resources.append(provided)
+                self.resolve()
+                provided[binary_field]["bytes"] = base64.b64encode(binary + b"!").decode("ascii")
+                with self.assertRaises(ValueError) as raised:
+                    self.resolve()
+                self.assertEqual(str(raised.exception), f"{kind} payload-limit payload exceeds 1 MiB")
+                self.resources.pop()
+
+    def test_generated_environment_payload_limit_counts_utf8_bytes(self):
+        values = self.rendered["services"]["account-service"]["environment"]
+        for key in values:
+            values[key] = ""
+        values["BYTE_BUDGET"] = "é" * (512 * 1024)
+        self.resolve()
+        values["OTHER_FIELD"] = "!"
+        with self.assertRaises(ValueError) as raised:
+            self.resolve()
+        self.assertEqual(
+            str(raised.exception), "Generated environment Secret for account-service payload exceeds 1 MiB"
+        )
+
     def test_cover_requires_both_exact_services_and_declared_environment(self):
         account = self.rendered["services"].pop("account-service")
         with self.assertRaisesRegex(ValueError, "identical keys"):
@@ -120,18 +168,21 @@ class KindApplicationInputsTest(unittest.TestCase):
         storage = request["spec"]["resources"]["requests"]
         self.bindings["volume:minio-data"] = {"emptyDir": {}}
         empty_dir = self.bindings["volume:minio-data"]["emptyDir"]
-        for value in ("1k", "1Ki"):
+        for value in ("1k", "1Ki", "1e6", "1E+0006", "1e-3"):
             with self.subTest(value=value):
                 storage["storage"] = value
                 empty_dir["sizeLimit"] = value
                 self.resolve()
-        storage["storage"] = "1K"
-        with self.assertRaisesRegex(ValueError, "positive storage request"):
-            self.resolve()
-        storage["storage"] = "1Ki"
-        empty_dir["sizeLimit"] = "1K"
-        with self.assertRaisesRegex(ValueError, "Invalid emptyDir size limit"):
-            self.resolve()
+        for invalid in ("1K", "1e9223372036854775808", "1E-9223372036854775809"):
+            with self.subTest(invalid=invalid):
+                empty_dir["sizeLimit"] = "1Ki"
+                storage["storage"] = invalid
+                with self.assertRaisesRegex(ValueError, "positive storage request"):
+                    self.resolve()
+                storage["storage"] = "1Ki"
+                empty_dir["sizeLimit"] = invalid
+                with self.assertRaisesRegex(ValueError, "Invalid emptyDir size limit"):
+                    self.resolve()
 
     def test_compose_config_json_is_decoded_once_before_capturing_effective_environment(self):
         source = self.rendered["services"]["account-service"]["environment"]
@@ -203,6 +254,26 @@ class KindApplicationInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Only named"):
             self.bindings[ref]["projected"]["sources"].append({"serviceAccountToken": {"path": "token"}})
             self.resolve()
+
+    def test_projected_file_conflicts_are_component_based(self):
+        ref = "run:initial-admission-capability.json"
+        fixture = resource("Secret", "fixture-paths", immutable=True, stringData={
+            "first": "inert", "second": "inert", "third": "inert",
+        })
+        self.resources.append(fixture)
+        items = [
+            {"key": "first", "path": "a"},
+            {"key": "second", "path": "a-x"},
+            {"key": "third", "path": "a/b"},
+        ]
+        self.bindings[ref] = {"secret": {"secretName": "fixture-paths", "items": items}}
+        with self.assertRaisesRegex(ValueError, "non-conflicting files"):
+            self.resolve()
+        items[-1]["path"] = "a"
+        with self.assertRaisesRegex(ValueError, "non-conflicting files"):
+            self.resolve()
+        items[-1]["path"] = "ab/c"
+        self.resolve()
 
     def test_projected_resources_require_immutability_and_exact_namespace(self):
         config = next(item for item in self.resources if item["kind"] == "ConfigMap")

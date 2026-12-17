@@ -222,14 +222,50 @@ def capture_signer_plan(scope):
     return json.loads(output) if output else None
 
 
-def prove_held_clients(scope, gateway, proxy, gs):
+def fixture_websocket_probe(scope, gs, plan, *, timeout, **checks):
     import ssl
 
     import smoke_common as smoke
     import websocket
+    from kind_smoke_scope import port_forward
+
+    keys = scope.root / "keys"
+    identity = keys / "firemud-play-websocket-smoke"
+    with port_forward(scope, gs, 8444) as active, redirect_stdout(StringIO()):
+        return smoke.run_websocket_smoke_session(
+            lambda: websocket.create_connection(
+                f"wss://127.0.0.1:{active.port}{_FIXTURE_WS_PATH}",
+                timeout=timeout,
+                http_no_proxy=["127.0.0.1"],
+                sslopt={
+                    "ca_certs": str(keys / "ca.crt"),
+                    "certfile": str(identity / "tls.crt"),
+                    "keyfile": str(identity / "tls.key"),
+                    "cert_reqs": ssl.CERT_REQUIRED,
+                    "server_hostname": "game-session-service",
+                    "check_hostname": True,
+                },
+            ),
+            plan,
+            timeout,
+            **checks,
+        )
+
+
+def diagnose_before_first_open(scope, gs):
+    """Observe the ordinary empty world menu over the run's authenticated transport."""
+    import smoke_common as smoke
+
+    result = fixture_websocket_probe(scope, gs, [("WORLDS", ["OK WORLDS"], "WORLDS")], timeout=10)
+    smoke.require_unopened_worlds_response(result)
+    source = read_json(scope.root / "authored-source-owner-receipt.json")["sourceEvidence"]
+    return {"world": f"{source['tenantSlug']}/{source['worldSlug']}", "websocketPodUid": gs.uid}
+
+
+def prove_held_clients(scope, gateway, proxy, gs):
+    import smoke_common as smoke
     from installed_kind_held_edge_proof import PodIdentity, prove_held_edges
     from kind_smoke_ingress import TELNET_HOSTNAME
-    from kind_smoke_scope import port_forward
 
     keys = scope.root / "keys"
     held_edges = prove_held_edges(
@@ -246,7 +282,6 @@ def prove_held_clients(scope, gateway, proxy, gs):
     )
     source = read_json(scope.root / "authored-source-owner-receipt.json")["sourceEvidence"]
     selector = f"{source['tenantSlug']}/{source['worldSlug']}"
-    identity = keys / "firemud-play-websocket-smoke"
     # The authenticated route reports its canonical hold before the PLAY owner is enabled.
     plan = [
         ("WORLDS", ["OK WORLDS"], "WORLDS"),
@@ -255,27 +290,15 @@ def prove_held_clients(scope, gateway, proxy, gs):
         (f"PLAY {selector}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"),
     ]
     rounds = []
-    with port_forward(scope, gs, 8444) as active, redirect_stdout(StringIO()):
-        smoke.run_websocket_smoke_session(
-            lambda: websocket.create_connection(
-                f"wss://127.0.0.1:{active.port}{_FIXTURE_WS_PATH}",
-                timeout=20,
-                http_no_proxy=["127.0.0.1"],
-                sslopt={
-                    "ca_certs": str(keys / "ca.crt"),
-                    "certfile": str(identity / "tls.crt"),
-                    "keyfile": str(identity / "tls.key"),
-                    "cert_reqs": ssl.CERT_REQUIRED,
-                    "server_hostname": "game-session-service",
-                    "check_hostname": True,
-                },
-            ),
-            plan,
-            20,
-            step_results=rounds,
-            discovery_selector=selector,
-            discovery_response_contains_selector=smoke.fixture_worlds_response_contains_selector,
-        )
+    fixture_websocket_probe(
+        scope,
+        gs,
+        plan,
+        timeout=20,
+        step_results=rounds,
+        discovery_selector=selector,
+        discovery_response_contains_selector=smoke.fixture_worlds_response_contains_selector,
+    )
     if rounds[-1]["response"] != "ERROR ADMISSION_UNAVAILABLE Canonical gameplay admission unavailable":
         raise ValueError("Protected PLAY did not return its exact held admission refusal")
     print(
@@ -431,25 +454,22 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
 
     root = scope.root
     pods_ready(scope, "pod/account-jwt-materializer")
-    wait_for(
-        lambda: (
-            subprocess.run(
-                (*backing.dock, "test", "-s", "/var/lib/firemud-fixture/dev/runtime-catalog-output/catalogs.json"),
-                check=False,
-                timeout=8,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            == 0
-        ),
-        100,
-        "the five actual runtime owner catalogs",
-    )
     gateway, proxy, gs = (
         RetainedPod.read(scope, selected_pod(scope, workload))
         for workload in ("spring-cloud-gateway", "tcp-proxy-service", "game-session-service")
     )
     terminal_receipt = root / "first-open-termination-receipt.json"
+    # No World installation socket/admission is published by this invocation
+    # until hold_installed_world below. The authenticated fixture receiver is
+    # already ready and its current Pod is independently pinned on port-forward.
+    # Optional diagnostics must never interrupt owner hold or cleanup.
+    before_open = None
+    try:
+        if (root / "first-open-terminal-receipt.json").exists() or terminal_receipt.exists():
+            raise ValueError("Installed Smoke was not observed before first OPEN")
+        before_open = diagnose_before_first_open(scope, gs)
+    except Exception as failure:  # noqa: BLE001 - a diagnostic cannot interrupt the owner lifecycle
+        print(f"Unqualified before-first-OPEN diagnostic unavailable: {type(failure).__name__}", file=sys.stderr)
     try:
         with ExitStack() as context:
             primary = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord"), 6379))
@@ -493,6 +513,12 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
     finally:
         if terminal_receipt.is_file():
             complete_cleanup(root, live_scope=scope)
+            if before_open is not None:
+                print(
+                    "Unqualified installed before-first-OPEN diagnostic: "
+                    + json.dumps({**before_open, "fixture": scope.name, "cleanup": "authenticated"}, sort_keys=True),
+                    file=sys.stderr,
+                )
 
 
 def _staged(scope, workload, selected_pod):

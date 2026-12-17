@@ -35,16 +35,20 @@ class FixtureReceiverTest(unittest.TestCase):
             plain = {"app": name}
             hashed = {**plain, "pod-template-hash": "fixture"}
             env = [{"name": "FIREMUD_JWT_VERIFIER_CONFIG", "value": "{}"}, {"name": "OPTIONAL_SETTING", "value": ""}]
+            if name == "account-service":
+                env.insert(1, {"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": "27001"})
             env_digest = sha256(json.dumps(env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             spec = {
                 "restartPolicy": "Always",
                 "automountServiceAccountToken": False,
+                "enableServiceLinks": False,
                 "containers": [{"name": name, "image": image, "env": env, "restartPolicy": "Never"}],
             }
             dep = object_("Deployment", "apps/v1", name, duid, "fixture")
             dep["metadata"]["generation"] = 1
             dep["status"] = {"observedGeneration": 1, "updatedReplicas": 1}
-            rs = object_("ReplicaSet", "apps/v1", "selected", ruid, "fixture")
+            replica_name = f"{name}-selected"
+            rs = object_("ReplicaSet", "apps/v1", replica_name, ruid, "fixture")
             rs["metadata"]["ownerReferences"] = [owner("Deployment", name, duid)]
             for resource, labels in ((dep, plain), (rs, hashed)):
                 resource["spec"] = {
@@ -53,7 +57,7 @@ class FixtureReceiverTest(unittest.TestCase):
                     "template": {"metadata": {"labels": labels}, "spec": deepcopy(spec)},
                 }
             pod = object_("Pod", "v1", name, puid, "fixture")
-            pod["metadata"].update(labels=hashed, ownerReferences=[owner("ReplicaSet", "selected", ruid)])
+            pod["metadata"].update(labels=hashed, ownerReferences=[owner("ReplicaSet", replica_name, ruid)])
             pod["spec"] = {**deepcopy(spec), "nodeName": "kind"}
             pod["status"] = {
                 "phase": "Running",
@@ -63,7 +67,7 @@ class FixtureReceiverTest(unittest.TestCase):
                 ],
             }
             self.pins[name] = ReceiverPin(
-                duid, 1, "selected", ruid, plain, "fixture", 1, image, env_digest, {puid: (ip, cid)}
+                duid, 1, replica_name, ruid, plain, "fixture", 1, image, env_digest, {puid: (ip, cid)}
             )
             self.observed[name] = dep, rs, [pod]
 
@@ -91,6 +95,21 @@ class FixtureReceiverTest(unittest.TestCase):
         self.assertEqual(self.verify(witness).pods, {name: pin.pods for name, pin in self.pins.items()})
         self.assertEqual(calls, [("ns", "node", frozenset(("deployment-1", "deployment-2")))] * 2)
 
+    def test_receiver_cannot_use_the_other_replicaset_name_with_its_own_uid(self):
+        other_rs = self.observed["account-service"][1]["metadata"]
+        _, rs, (pod,) = self.observed["game-session-service"]
+        for identity in (rs["metadata"], pod["metadata"]["ownerReferences"][0]):
+            with self.subTest(uid=identity["uid"]):
+                selected_name = identity["name"]
+                self.assertNotEqual(selected_name, other_rs["name"])
+                identity["name"] = other_rs["name"]
+                try:
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                finally:
+                    identity["name"] = selected_name
+        self.verify(lambda *_: True)
+
     def test_explicit_service_account_token_opt_out_is_required_at_each_level(self):
         dep, rs, (pod,) = self.observed["account-service"]
         specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
@@ -102,6 +121,20 @@ class FixtureReceiverTest(unittest.TestCase):
                         self.verify(lambda *_: True)
                 finally:
                     spec["automountServiceAccountToken"] = token_opt_out
+        self.verify(lambda *_: True)
+
+    def test_explicit_service_link_opt_out_is_required_at_each_level(self):
+        for workload, (dep, rs, (pod,)) in self.observed.items():
+            specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
+            for level, spec in enumerate(specs):
+                with self.subTest(workload=workload, level=level):
+                    del spec["enableServiceLinks"]
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    spec["enableServiceLinks"] = True
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    spec["enableServiceLinks"] = False
         self.verify(lambda *_: True)
 
     def test_kubernetes_omitted_empty_literal_matches_canonical_digest(self):
@@ -173,6 +206,19 @@ class FixtureReceiverTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify(lambda *_: True)
             uid_mount["readOnly"] = True
+        required_items = [{"key": name, "path": name} for name in ("pod-uid", "pod-ip")]
+        for spec in (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"]):
+            marker = spec["volumes"][0]["configMap"]
+            for items in (required_items[:1], [required_items[0], {"key": "pod-ip", "path": "other-ip"}]):
+                marker["items"] = items
+                with self.assertRaises(ValueError):
+                    self.verify(lambda *_: True)
+            marker["items"] = deepcopy(required_items)
+            marker["defaultMode"] = 0
+            with self.assertRaises(ValueError):
+                self.verify(lambda *_: True)
+            marker["defaultMode"] = 0o644
+            self.verify(lambda *_: True)
         lineage = self.verify(lambda *_: True)
         verified = lineage.staged_game_session["pod-2"]
         marker = receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=verified)

@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Event, Timer
 
+from kind_application_owner import is_exact_terminal_evidence
 from kind_installation_hold import hold_digest_identity, private_hold_socket, publish_hold_digest
 
 
@@ -113,12 +114,7 @@ def _observe_terminal(verify_terminal, operation_id, digest, deadline):
     terminal = verify_terminal()
     if time.monotonic() >= deadline or terminal is None:
         return None
-    if (
-        not isinstance(terminal, tuple)
-        or len(terminal) != 3
-        or terminal[:2] != (operation_id, digest)
-        or terminal[2] not in ("committed", "aborted")
-    ):
+    if not is_exact_terminal_evidence(terminal, operation_id, digest):
         raise TerminalHoldUnavailable("terminal evidence does not match the held operation")
     return terminal
 

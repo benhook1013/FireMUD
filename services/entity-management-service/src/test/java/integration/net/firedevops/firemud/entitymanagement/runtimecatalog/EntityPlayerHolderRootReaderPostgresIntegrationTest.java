@@ -10,6 +10,7 @@ import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
+import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
@@ -25,8 +26,7 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
-  @Test
-  void readsExactCanonicalHolderFromMigratedV1003EntityTables() {
+  private static DSLContext migratedEntity(String target) {
     String schema = "entity_holder_" + UUID.randomUUID().toString().replace("-", "");
     String url = postgres.getJdbcUrl();
     var source =
@@ -43,15 +43,19 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
             .schemas(schema)
             .defaultSchema(schema)
             .placeholders(Map.of("serviceSchema", schema))
-            .target("1003");
+            .target(target);
     migrations
         .getConfigurationExtension(PostgreSQLConfigurationExtension.class)
         .setTransactionalLock(false);
     var flyway = migrations.load();
     flyway.migrate();
-    assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1003");
+    assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo(target);
+    return DSL.using(source, SQLDialect.POSTGRES);
+  }
 
-    var dsl = DSL.using(source, SQLDialect.POSTGRES);
+  @Test
+  void readsExactCanonicalHolderFromMigratedV1003EntityTables() {
+    var dsl = migratedEntity("1003");
     var tenant = UUID.randomUUID();
     var account = UUID.randomUUID();
     var actor = UUID.randomUUID();
@@ -66,23 +70,7 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
         tenant,
         namespace,
         scope.name());
-    long holderRowId =
-        dsl.fetchSingle(
-                """
-                INSERT INTO characters
-                  (account_id, name, tenant_id, playable_state_key, character_uuid, account_uuid,
-                   tenant_uuid, playable_state_namespace_id, playable_state_scope,
-                   actor_identity_status, actor_identity_quarantine_reason)
-                VALUES (51, 'Fixture Player', 73, ?, ?, ?, ?, ?, ?, 'OWNER_RESOLVED', NULL)
-                RETURNING id
-                """,
-                namespace.toString(),
-                actor,
-                account,
-                tenant,
-                namespace,
-                scope.name())
-            .get(0, Long.class);
+    long holderRowId = insertActor(dsl, 73, tenant, namespace, scope, 51, account, actor);
 
     long templateId =
         dsl.fetchSingle(
@@ -99,16 +87,39 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
                 holderRowId,
                 templateId)
             .get(0, Long.class);
+    long containerId =
+        dsl.fetchSingle(
+                """
+                INSERT INTO container_instances (tenant_id, character_id, item_id, item_instance_id)
+                VALUES (73, ?, ?, ?)
+                RETURNING id
+                """,
+                holderRowId,
+                templateId,
+                itemId)
+            .get(0, Long.class);
+    long stackId =
+        dsl.fetchSingle(
+                """
+                INSERT INTO item_stacks
+                  (tenant_id, container_instance_id, item_id, compatibility_fingerprint, quantity)
+                VALUES (73, ?, ?, 'fixture-compatible', 2)
+                RETURNING id
+                """,
+                containerId,
+                templateId)
+            .get(0, Long.class);
+    var item = new EntityHolderClosure.Key(EntityHolderClosure.Family.ITEM, itemId);
+    var container = new EntityHolderClosure.Key(EntityHolderClosure.Family.CONTAINER, containerId);
+    var stack = new EntityHolderClosure.Key(EntityHolderClosure.Family.STACK, stackId);
     var census =
         new EntityPlayerHolderCensus(dsl)
             .read(73, holderRowId, tenant, account, actor, namespace, scope);
     assertThat(census.physicalFamiliesOnly())
-        .containsExactly(
-            new EntityPlayerHolderCensus.Member(
-                new EntityHolderClosure.Key(EntityHolderClosure.Family.ITEM, itemId),
-                null,
-                null,
-                templateId));
+        .containsExactlyInAnyOrder(
+            new EntityPlayerHolderCensus.Member(item, null, null, templateId),
+            new EntityPlayerHolderCensus.Member(container, null, item, templateId),
+            new EntityPlayerHolderCensus.Member(stack, container, null, templateId));
     var reader = new EntityPlayerHolderRootReader(dsl);
     assertThat(reader.requireCurrentRoot(73, holderRowId, tenant, account, actor, namespace, scope))
         .isEqualTo(
@@ -130,5 +141,103 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
             reader.requireCurrentRoot(
                 73, holderRowId, tenant, account, actor, UUID.randomUUID(), scope))
         .withMessage("Entity player holder root is not qualified");
+  }
+
+  @Test
+  void observesRetainedChildrenOnlyOnTheirExactActorWithinOneTenant() {
+    var dsl = migratedEntity("1006");
+    var tenant = UUID.randomUUID();
+    var namespace = UUID.randomUUID();
+    var account = UUID.randomUUID();
+    var actor = UUID.randomUUID();
+    var scope = PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED;
+    long tenantRow =
+        dsl.fetchSingle(
+                """
+                INSERT INTO entity_tenant_identities (canonical_tenant_uuid)
+                VALUES (?)
+                RETURNING entity_tenant_row_id
+                """,
+                tenant)
+            .get(0, Long.class);
+    dsl.execute(
+        """
+        INSERT INTO entity_playable_state_namespace_scopes
+          (tenant_uuid, playable_state_namespace_id, playable_state_scope)
+        VALUES (?, ?, ?)
+        """,
+        tenant,
+        namespace,
+        scope.name());
+    long selected = insertActor(dsl, tenantRow, tenant, namespace, scope, 51L, account, actor);
+    long other =
+        insertActor(
+            dsl, tenantRow, tenant, namespace, scope, 52L, UUID.randomUUID(), UUID.randomUUID());
+    attachResource(dsl, tenantRow, other, namespace);
+    attachCondition(dsl, tenantRow, other, namespace);
+    var readback = new EntityCanonicalActorChildReadback(dsl);
+
+    assertThat(readback.read(tenantRow, selected, tenant, account, actor, namespace, scope))
+        .isEqualTo(EntityCanonicalActorChildReadback.Hold.UNPROVEN);
+    attachResource(dsl, tenantRow, selected, namespace);
+    assertThat(readback.read(tenantRow, selected, tenant, account, actor, namespace, scope))
+        .isEqualTo(new EntityCanonicalActorChildReadback.Attached(true, false));
+    attachCondition(dsl, tenantRow, selected, namespace);
+    assertThat(readback.read(tenantRow, selected, tenant, account, actor, namespace, scope))
+        .isEqualTo(new EntityCanonicalActorChildReadback.Attached(true, true));
+  }
+
+  private static long insertActor(
+      DSLContext dsl,
+      long tenantRow,
+      UUID tenant,
+      UUID namespace,
+      PlayableStateScope scope,
+      long accountRow,
+      UUID account,
+      UUID actor) {
+    return dsl.fetchSingle(
+            """
+            INSERT INTO characters
+              (account_id, name, tenant_id, playable_state_key, character_uuid, account_uuid,
+               tenant_uuid, playable_state_namespace_id, playable_state_scope,
+               actor_identity_status, actor_identity_quarantine_reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OWNER_RESOLVED', NULL)
+            RETURNING id
+            """,
+            accountRow,
+            "Fixture Actor " + accountRow,
+            tenantRow,
+            namespace.toString(),
+            actor,
+            account,
+            tenant,
+            namespace,
+            scope.name())
+        .get(0, Long.class);
+  }
+
+  private static void attachResource(DSLContext dsl, long tenant, long actor, UUID namespace) {
+    dsl.execute(
+        """
+        INSERT INTO actor_resource_states
+          (tenant_id, character_id, stat_key, current_value, playable_state_key)
+        VALUES (?, ?, 'fixture-stat', 1, ?)
+        """,
+        tenant,
+        actor,
+        namespace.toString());
+  }
+
+  private static void attachCondition(DSLContext dsl, long tenant, long actor, UUID namespace) {
+    dsl.execute(
+        """
+        INSERT INTO actor_active_conditions
+          (tenant_id, character_id, condition_key, source_type, playable_state_key)
+        VALUES (?, ?, 'fixture-condition', 'FIXTURE', ?)
+        """,
+        tenant,
+        actor,
+        namespace.toString());
   }
 }

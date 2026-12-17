@@ -35,6 +35,21 @@ class EntityPlayerHolderCensusTest {
   }
 
   @Test
+  void retainsAllRowsAndOrdersDeterministicallyAtTheLimit() {
+    var full =
+        LongStream.iterate(512, id -> id - 1)
+            .limit(512)
+            .mapToObj(id ->
+                new PhysicalRow(
+                    new Key(Family.ITEM, id), 73, 11L, null, null, null, null, 99, false))
+            .toList();
+    var result = EntityPlayerHolderCensus.qualify(73, PLAYER, full).physicalFamiliesOnly();
+    assertThat(result).hasSize(512);
+    assertThat(result.stream().map(member -> member.key().id()))
+        .containsExactlyElementsOf(LongStream.rangeClosed(1, 512).boxed().toList());
+  }
+
+  @Test
   void holdsIncompleteOrOversizedPhysicalObservation() {
     var inside =
         new PhysicalRow(new Key(Family.STACK, 1), 73, null, null, null, 1L, null, 89, false);

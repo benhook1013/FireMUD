@@ -5,19 +5,21 @@ import re
 from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import PurePosixPath
 from uuid import UUID
 
+from kind_application_inputs import valid_kind_namespace
 from kind_application_manifest import (
     ANNOTATION_PREFIX,
-    DNS_LABEL,
     RECEIVER_COMMAND,
     RECEIVER_IDENTITY_ENV,
     RECEIVER_MARKER,
+    RECEIVER_MOUNT,
     RUNTIME_CATALOG_PROFILE,
+    incompatible_fixture_spring_profile,
 )
 from kind_application_prototype import valid_image_reference
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_world_socket_backing import is_canonical_mount_path, mount_paths_overlap
 
 _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -44,6 +46,7 @@ def build_receiver_deployments(
     inputs: dict[str, ReceiverDeploymentInput],
     *,
     catalog_capture_request_id: UUID | None = None,
+    catalog_writer_uid: int | None = None,
     first_open_only: bool = False,
 ) -> dict[str, dict]:
     """Render the two authored fixed Pod templates with independently pinned literal settings.
@@ -51,12 +54,18 @@ def build_receiver_deployments(
     Supply only values the run owner authorizes for display in Pod and Deployment specs.
     The owner retains responsibility for admission, live lineage and mutation exclusion.
     """
-    if not DNS_LABEL.fullmatch(namespace) or set(pods) != _RECEIVERS or set(inputs) != _RECEIVERS:
+    if not valid_kind_namespace(namespace) or set(pods) != _RECEIVERS or set(inputs) != _RECEIVERS:
         raise ValueError("Receiver Deployments require the exact namespace and receiver pair")
     if catalog_capture_request_id is not None and namespace != "dev":
         raise ValueError("Game Session catalog capture requires the disposable dev namespace")
     if first_open_only and catalog_capture_request_id is None:
         raise ValueError("First OPEN requires the exact installed catalog capture")
+
+    if catalog_capture_request_id is not None:
+        if type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**32 - 1:
+            raise ValueError("Game Session catalog capture requires the retained nonroot writer UID")
+    elif catalog_writer_uid is not None:
+        raise ValueError("Catalog writer UID requires a capture request")
 
     deployments = {}
     for name, pod in pods.items():
@@ -91,8 +100,13 @@ def build_receiver_deployments(
             name == "game-session-service"
             and annotations.get(ANNOTATION_PREFIX + "receiver-address-marker") == RECEIVER_MARKER
         )
-        if staged and container.get("command") != RECEIVER_COMMAND:
-            raise ValueError("Game Session startup marker requires the authored entrypoint")
+        reserved_command = container.get("command") == RECEIVER_COMMAND
+        if staged != reserved_command or (
+            staged and (container.get("args") or not valid_receiver_startup_projection(spec, container))
+        ):
+            raise ValueError("Game Session startup marker requires the exact authored staged entrypoint and projection")
+        if staged and not _has_authored_readiness_probe(container):
+            raise ValueError("Staged Game Session requires its authored exec readiness probe")
         identity_env = RECEIVER_IDENTITY_ENV if staged else []
         expected_source = [] if pin.environment_source is None else [{"secretRef": {"name": pin.environment_source}}]
         if (
@@ -123,6 +137,12 @@ def build_receiver_deployments(
         if staged:
             stage_protected_pod_uid(template_spec)
         if capture:
+            security = template_container.setdefault("securityContext", {})
+            pod_user = template_spec.get("securityContext", {}).get("runAsUser")
+            current = security.get("runAsUser", pod_user)
+            if current is not None and (type(current) is not int or current != catalog_writer_uid):
+                raise ValueError("Game Session identity differs from its retained catalog writer UID")
+            security.update(runAsUser=catalog_writer_uid, runAsNonRoot=True)
             _mount_catalog_output(template_spec, template_container)
         template_metadata = deepcopy({"labels": labels, "annotations": annotations})
         deployments[name] = {
@@ -137,6 +157,43 @@ def build_receiver_deployments(
             },
         }
     return deployments
+
+
+def _has_authored_readiness_probe(container: dict) -> bool:
+    probe = container.get("readinessProbe")
+    if not isinstance(probe, dict) or any(key in probe for key in ("httpGet", "tcpSocket", "grpc")):
+        return False
+    probe_exec = probe.get("exec")
+    command = probe_exec.get("command") if isinstance(probe_exec, dict) else None
+    return (
+        isinstance(command, list)
+        and bool(command)
+        and all(isinstance(argument, str) for argument in command)
+        and bool(command[0])
+    )
+
+
+def valid_receiver_startup_projection(spec: dict, container: dict) -> bool:
+    mount = {"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True}
+    mounts = [
+        entry for entry in container.get("volumeMounts", [])
+        if entry.get("name") == RECEIVER_MARKER or entry.get("mountPath") == RECEIVER_MOUNT
+    ]
+    volumes = [entry for entry in spec.get("volumes", []) if entry.get("name") == RECEIVER_MARKER]
+    if mounts != [mount] or len(volumes) != 1 or volumes[0].keys() != {"name", "configMap"}:
+        return False
+    config = volumes[0]["configMap"]
+    if not isinstance(config, dict) or config.get("name") != RECEIVER_MARKER or config.get("optional") is not True:
+        return False
+    mode = config.get("defaultMode", 0o644)
+    if type(mode) is not int or mode != 0o644:
+        return False
+    items = config.get("items", [])
+    required = ("pod-ip", "pod-uid")
+    return isinstance(items, list) and (
+        not items
+        or (len(items) == len(required) and all({"key": name, "path": name} in items for name in required))
+    )
 
 
 def catalog_capture_environment(request_id: UUID, *, first_open_only: bool = False) -> tuple[dict[str, str], ...]:
@@ -155,15 +212,15 @@ def catalog_capture_environment(request_id: UUID, *, first_open_only: bool = Fal
 def _mount_catalog_output(spec, container):
     volumes = spec.setdefault("volumes", [])
     mounts = container.setdefault("volumeMounts", [])
-    target = PurePosixPath(CATALOG_OUTPUT_PATH)
+    if not all(is_canonical_mount_path(item.get("mountPath")) for item in mounts):
+        raise ValueError("Game Session catalog output requires canonical absolute mount paths")
     if any(
         item["name"] == CATALOG_OUTPUT_CLAIM
         or item.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM
         for item in volumes
     ) or any(
         item["name"] == CATALOG_OUTPUT_CLAIM
-        or target.is_relative_to(PurePosixPath(item["mountPath"]))
-        or PurePosixPath(item["mountPath"]).is_relative_to(target)
+        or mount_paths_overlap(item["mountPath"], CATALOG_OUTPUT_PATH)
         for item in mounts
     ):
         raise ValueError("Game Session catalog output must have its own exclusive volume mount")
@@ -196,7 +253,15 @@ def stage_protected_pod_uid(spec: dict) -> None:
     mounts.append({"name": volume_name, "mountPath": mount_path, "readOnly": True})
 
 
-def _verify_literal_environment(name, pin, capture):
+def has_signer_reader_gid(env):
+    """Use the launcher's exact numeric syntax; live backing still owns the GID."""
+    return any(
+        entry["name"] == "FIREMUD_PRE_V1_SIGNER_READER_GID" and re.fullmatch(r"[1-9][0-9]{0,8}", entry["value"])
+        for entry in env
+    )
+
+
+def _verify_literal_environment(name, pin, capture=None):
     env = pin.literal_env
     if (
         not isinstance(env, list)
@@ -231,6 +296,12 @@ def _verify_literal_environment(name, pin, capture):
         or not _ENV_DIGEST.fullmatch(pin.literal_env_sha256)
     ):
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
+    if name == "account-service" and not has_signer_reader_gid(env):
+        raise ValueError("Account requires a pinned signer reader GID")
+    if capture and any(
+        entry not in capture and incompatible_fixture_spring_profile(entry["name"], entry["value"]) for entry in env
+    ):
+        raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
     encoded = json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
     if sha256(encoded).hexdigest() != pin.literal_env_sha256:
         raise ValueError(f"{name} literal environment differs from its independent pin")
