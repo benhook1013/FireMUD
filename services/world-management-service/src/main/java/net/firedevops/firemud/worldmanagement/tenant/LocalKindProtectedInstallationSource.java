@@ -19,6 +19,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.time.Duration;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import jdk.net.ExtendedSocketOptions;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
@@ -30,6 +31,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationReg
 final class LocalKindProtectedInstallationSource implements ProtectedInstallationSource {
   private static final Duration EXCHANGE_TIMEOUT = Duration.ofSeconds(5);
 
+  private final Semaphore openScope = new Semaphore(1);
   private final Path socket;
   private final Path digestFile;
   private String expectedDigest;
@@ -58,6 +60,11 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
 
   @Override
   public HeldInstallation acquireCurrent() {
+    // The owner services one scope at a time; a busy read must never enter its socket queue.
+    if (!openScope.tryAcquire()) {
+      throw new RegistryUnavailableException("Local owner hold is busy");
+    }
+    boolean transferred = false;
     try {
       UserPrincipal owner = checkSocket();
       String pin = requireExpectedDigest(owner);
@@ -89,8 +96,9 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
             throw new IOException("Artifact digest differs from the required pin");
           }
         }
-        var held = new SocketHold(channel, artifact);
+        var held = new SocketHold(channel, artifact, openScope);
         acquired = true;
+        transferred = true;
         return held;
       } finally {
         if (!acquired) {
@@ -99,6 +107,10 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
       }
     } catch (IOException | UnsupportedOperationException failure) {
       throw unavailable("acquire", failure);
+    } finally {
+      if (!transferred) {
+        openScope.release();
+      }
     }
   }
 
@@ -161,11 +173,13 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
   private static final class SocketHold implements HeldInstallation {
     private final SocketChannel channel;
     private final byte[] artifact;
+    private final Semaphore openScope;
     private boolean closed;
 
-    private SocketHold(SocketChannel channel, byte[] artifact) {
+    private SocketHold(SocketChannel channel, byte[] artifact, Semaphore openScope) {
       this.channel = channel;
       this.artifact = artifact;
+      this.openScope = openScope;
     }
 
     @Override
@@ -185,6 +199,8 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
           channel.close();
         } catch (IOException closeFailure) {
           failure.addSuppressed(closeFailure);
+        } finally {
+          openScope.release();
         }
         throw unavailable("verify currency", failure);
       }
@@ -200,6 +216,8 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
         acknowledge(connection, "CLOSE\n");
       } catch (IOException failure) {
         throw unavailable("acknowledge close", failure);
+      } finally {
+        openScope.release();
       }
     }
 
