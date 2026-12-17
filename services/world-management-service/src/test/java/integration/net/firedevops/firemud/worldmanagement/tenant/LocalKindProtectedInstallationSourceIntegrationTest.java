@@ -14,10 +14,12 @@ import java.nio.channels.Channels;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
 import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import org.junit.jupiter.api.Test;
@@ -25,7 +27,8 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 /** Exercises transport framing and failures with a simulated owner. */
 @EnabledOnOs(OS.LINUX)
@@ -81,7 +84,8 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
         path -> {
           var source = LocalKindProtectedInstallationSource.withLatePin(path);
           assertThatThrownBy(source::acquireCurrent)
-              .isInstanceOf(RegistryUnavailableException.class);
+              .isInstanceOf(RegistryUnavailableException.class)
+              .hasRootCauseInstanceOf(NoSuchFileException.class);
           Path pin = runDir.resolve("expected-digest");
           Files.writeString(pin, PIN + "\n");
           Files.setPosixFilePermissions(pin, PosixFilePermissions.fromString("rw-------"));
@@ -90,13 +94,14 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
           }
           Files.writeString(pin, "sha256:" + "f".repeat(64) + "\n");
           assertThatThrownBy(source::acquireCurrent)
-              .isInstanceOf(RegistryUnavailableException.class);
+              .isInstanceOf(RegistryUnavailableException.class)
+              .hasRootCauseMessage("Artifact pin changed after acquisition");
         });
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"OK\n", "OK 4194305\n", "OK 2\nx", "OK 1\nx"})
-  void rejectsInvalidLengthTruncationAndWrongDigest(String reply) throws Exception {
+  @MethodSource("invalidAcquisitionReplies")
+  void rejectsInvalidLengthTruncationAndWrongDigest(String reply, String reason) throws Exception {
     runWithOwner(
         server -> {
           try (var connection = server.accept()) {
@@ -106,7 +111,16 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
         },
         path ->
             assertThatThrownBy(new LocalKindProtectedInstallationSource(path, PIN)::acquireCurrent)
-                .isInstanceOf(RegistryUnavailableException.class));
+                .isInstanceOf(RegistryUnavailableException.class)
+                .hasRootCauseMessage(reason));
+  }
+
+  private static Stream<Arguments> invalidAcquisitionReplies() {
+    return Stream.of(
+        Arguments.of("OK\n", "Invalid acquisition acknowledgement"),
+        Arguments.of("OK 4194305\n", "Artifact exceeds the World parser byte limit"),
+        Arguments.of("OK 2\nx", "Owner closed the connection during an exchange"),
+        Arguments.of("OK 1\nx", "Artifact digest differs from the required pin"));
   }
 
   @Test

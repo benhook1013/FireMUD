@@ -8,10 +8,11 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 
-from kind_local_oci_archive import verify_local_oci_archive
+from kind_local_oci_archive import _OciTarInfo, verify_local_oci_archive
 
 REFERENCE = "docker.io/library/firemud-world:built"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -71,8 +72,8 @@ class LocalOciArchiveTest(unittest.TestCase):
             blob_path(second_layer_descriptor): second_layer,
         }, manifest_descriptor, config_descriptor, layer_descriptor
 
-    def write_archive(self, files, extras=()):
-        with tarfile.open(self.archive, "w") as tar:
+    def write_archive(self, files, extras=(), *, archive_format=tarfile.DEFAULT_FORMAT):
+        with tarfile.open(self.archive, "w", format=archive_format) as tar:
             for name, raw in files.items():
                 member = tarfile.TarInfo(name)
                 member.size = len(raw)
@@ -87,6 +88,38 @@ class LocalOciArchiveTest(unittest.TestCase):
         self.assertEqual(result.image_reference, f"docker.io/library/firemud-world@{manifest['digest']}")
         self.assertEqual(result.config_digest, config["digest"])
         self.assertEqual(result.archive_digest, digest(self.archive.read_bytes()))
+
+    def test_accepts_fixed_header_archives_with_producer_directories(self):
+        files, manifest, config, _ = self.fixture()
+        directories = []
+        for name in ("blobs/", "blobs/sha256/"):
+            entry = tarfile.TarInfo(name)
+            entry.type = tarfile.DIRTYPE
+            directories.append(entry)
+        for archive_format in (tarfile.USTAR_FORMAT, tarfile.GNU_FORMAT):
+            with self.subTest(archive_format=archive_format):
+                self.write_archive(files, directories, archive_format=archive_format)
+                result = verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+                self.assertEqual(result.config_digest, config["digest"])
+                self.assertEqual(result.archive_digest, digest(self.archive.read_bytes()))
+
+    def test_outer_extensions_stop_before_payload_dispatch(self):
+        # Model only decoded header objects; no extension payload is needed.
+        for header_type in (
+            tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE,
+            tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK, tarfile.GNUTYPE_SPARSE,
+        ):
+            with self.subTest(header_type=header_type):
+                member = _OciTarInfo("metadata")
+                member.type = header_type
+                reader = Mock(spec=tarfile.TarFile)
+                with (
+                    patch.object(tarfile.TarInfo, "_proc_member") as process_payload,
+                    self.assertRaisesRegex(ValueError, "unsupported header type"),
+                ):
+                    member._proc_member(reader)
+                process_payload.assert_not_called()
+                self.assertEqual(reader.mock_calls, [])
 
     def test_unambiguous_full_reference_and_platform_required(self):
         def duplicate(index):

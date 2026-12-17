@@ -30,6 +30,18 @@ _MAX_ARCHIVE = 16 * 1024**3
 _CHUNK_SIZE = 1024 * 1024
 
 
+class _OciTarInfo(tarfile.TarInfo):
+    """Use only fixed headers in the outer OCI archive, not in its layer blobs."""
+
+    def _proc_member(self, archive):
+        # tarfile invokes this hook after decoding one fixed-size header and
+        # before dispatching to readers that buffer extension payloads.
+        # Reject here rather than in _members(), which sees their results.
+        if self.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+            raise ValueError(f"unexpected or duplicate OCI archive member: {self.name!r} (unsupported header type)")
+        return super()._proc_member(archive)
+
+
 @dataclass(frozen=True)
 class LocalOciImage:
     image_reference: str
@@ -207,8 +219,9 @@ def verify_local_oci_archive(
 
     The export must identify a single tagged image with a full source name on
     its index descriptor and the independently inspected platform manifest
-    digest. An optional Docker compatibility view must match that OCI image
-    exactly. Import and installed runtime readback are separate.
+    digest. Its outer tar must use fixed regular-file and directory headers;
+    extensions and sparse members are unsupported. An optional Docker view
+    must match exactly. Import and installed runtime readback are separate.
     """
     reference = _TAGGED_REFERENCE.fullmatch(source_reference)
     if reference is None:
@@ -221,7 +234,7 @@ def verify_local_oci_archive(
             initial = os.fstat(source.fileno())
             if not stat.S_ISREG(initial.st_mode) or not 0 < initial.st_size <= _MAX_ARCHIVE:
                 raise ValueError("expected a bounded regular OCI archive")
-            with tarfile.open(fileobj=source, mode="r:") as tar:
+            with tarfile.open(fileobj=source, mode="r:", tarinfo=_OciTarInfo) as tar:
                 members = _members(tar)
                 end_offset = tar.offset
                 consumed = {"oci-layout", "index.json"}

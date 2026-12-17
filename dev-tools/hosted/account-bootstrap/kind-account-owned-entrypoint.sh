@@ -55,7 +55,7 @@ protected=/var/run/secrets/firemud/account-jwt-api-token
 install -d -o root -g firemud -m 0750 "$protected"
 
 refresh_bearer() {
-  local generation current file temporary
+  local generation current file staging temporary
   generation=$(readlink "$projected/..data") || return 1
   [[ "$generation" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
   current=$(readlink "$protected/token") || current=
@@ -70,9 +70,17 @@ refresh_bearer() {
     rmdir -- "$protected/$generation"
     return 1
   fi
-  temporary="$protected/.next-token"
-  ln -s -- "$generation/token" "$temporary" || return 1
-  mv -Tf -- "$temporary" "$protected/token" || return 1
+  # Stage on the same filesystem in a directory owned by this refresh.
+  # Do not reuse a path an interrupted or failed refresh may have left behind.
+  staging=$(mktemp -d -- "$protected/.token-publish.XXXXXXXX") || return 1
+  temporary="$staging/token"
+  if ! ln -s -- "$generation/token" "$temporary" ||
+      ! mv -Tf -- "$temporary" "$protected/token"; then
+    rm -f -- "$temporary"
+    rmdir -- "$staging"
+    return 1
+  fi
+  rmdir -- "$staging"
   if [[ "$current" =~ ^(\.\.[a-zA-Z0-9._-]+)/token$ ]]; then
     local previous="${BASH_REMATCH[1]}"
     rm -f -- "$protected/$previous/token"
