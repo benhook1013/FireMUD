@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""Offline shapes for all authored held-LOGIN workloads using inert inputs."""
+
+import json
+import unittest
+from pathlib import Path
+
+from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
+from kind_application_manifest import (
+    FILE_REFERENCES,
+    INITIAL_ADMISSION_CAPABILITY,
+    RECEIVER_MARKER,
+    build_kind_manifest,
+    receiver_address_marker,
+    volume_name,
+)
+from kind_application_mapping import map_workloads
+
+NAMESPACE = "isolated-kind"
+HERE = Path(__file__).resolve().parent
+INVENTORY = HERE.parent.parent / "deploy" / "held-login-compose-inventory.json"
+IMAGE = "example.invalid/fire@sha256:" + "a" * 64
+
+
+def _profile():
+    inventory = json.loads(INVENTORY.read_text())
+    normalized = inventory["renderedInventory"]
+    mapping = map_workloads(inventory, dict.fromkeys(normalized["workloads"], IMAGE))
+    rendered = {"services": {}, "networks": {"default": {}}, "volumes": {name: {} for name in normalized["volumes"]}}
+    inputs = {"resources": [], "environment": {}, "podVolumes": {}}
+    # Replay the authored field and mount census with inert values and payloads.
+    for name, plan in mapping["workloads"].items():
+        services = rendered["services"]
+        fields = {
+            "build": {"context": "/repo", "dockerfile": "docker/pg-dump-cron.Dockerfile"},
+            "command": None,
+            "cpus": "0.5",
+            "depends_on": {"postgres": {"condition": "service_started", "required": True}},
+            "entrypoint": None,
+            "env_file": [{"path": "/repo/.env", "required": True}],
+            "environment": dict.fromkeys(plan["environmentKeys"], "inert"),
+            "healthcheck": {
+                "test": ["CMD-SHELL", "check-health"],
+                "start_period": "1m30s",
+                "interval": "10s",
+                "timeout": "5s",
+                "retries": 5,
+            },
+            "image": "compose-selector:fixture",
+            "mem_limit": "512m",
+            "networks": {"default": None},
+            "ports": [{"target": 8080, "published": "18444", "mode": "ingress", "protocol": "tcp"}],
+            "pull_policy": "never",
+            "restart": "unless-stopped",
+            "tmpfs": ["/tmp"],
+            "user": "0:0",
+            "volumes": [],
+        }
+        services[name] = {key: fields[key] for key in plan["composeConfigFields"]}
+        environment = services[name].get("environment", {})
+        if environment:
+            inputs["resources"].append(
+                {
+                    "apiVersion": "v1",
+                    "kind": "Secret",
+                    "metadata": {"name": f"env-{name}", "namespace": NAMESPACE},
+                    "immutable": True,
+                    "stringData": environment.copy(),
+                }
+            )
+            inputs["environment"][name] = f"env-{name}"
+        else:
+            inputs["environment"][name] = None
+        inputs["podVolumes"][name] = []
+        for mount in plan["mounts"]:
+            reference = mount["volumeRef"]
+            origin, _, source = reference.partition(":")
+            services[name]["volumes"].append(
+                {
+                    "target": mount["target"],
+                    "type": "volume" if origin == "volume" else "bind",
+                    "source": source if origin == "volume" else f"/fixture/{origin}/{source}",
+                    "read_only": mount["readOnly"],
+                }
+            )
+            identifier = volume_name(reference)
+            if reference in FILE_REFERENCES:
+                basename = Path(source).name
+                capability = reference == INITIAL_ADMISSION_CAPABILITY
+                mode = 0o444 if capability else 0o555
+                projection = {"items": [{"key": basename, "path": basename, "mode": mode}]}
+                if capability:
+                    volume = {"name": identifier, "secret": {"secretName": identifier, **projection}}
+                else:
+                    volume = {"name": identifier, "configMap": {"name": identifier, **projection}}
+                if not any(resource["metadata"]["name"] == identifier for resource in inputs["resources"]):
+                    inputs["resources"].append(
+                        {
+                            "apiVersion": "v1",
+                            "kind": "Secret" if capability else "ConfigMap",
+                            "metadata": {"name": identifier, "namespace": NAMESPACE},
+                            "immutable": True,
+                            ("stringData" if capability else "data"): {basename: "inert"},
+                        }
+                    )
+            elif mapping["volumes"][reference]["kind"] == "IsolatedRunStorage":
+                volume = {"name": identifier, "persistentVolumeClaim": {"claimName": identifier}}
+                if not any(resource["metadata"]["name"] == identifier for resource in inputs["resources"]):
+                    inputs["resources"].append(
+                        {
+                            "apiVersion": "v1",
+                            "kind": "PersistentVolumeClaim",
+                            "metadata": {"name": identifier, "namespace": NAMESPACE},
+                            "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}},
+                        }
+                    )
+            else:
+                volume = {"name": identifier, "configMap": {"name": identifier}}
+                if not any(resource["metadata"]["name"] == identifier for resource in inputs["resources"]):
+                    inputs["resources"].append(
+                        {
+                            "apiVersion": "v1",
+                            "kind": "ConfigMap",
+                            "metadata": {"name": identifier, "namespace": NAMESPACE},
+                            "immutable": True,
+                            "data": (
+                                dict.fromkeys(("client.crt", "client.key", "ca.crt"), "inert")
+                                if mount["target"] == "/app/certs" and reference == f"run:certificates/workloads/{name}"
+                                else {"fixture": "inert"}
+                            ),
+                        }
+                    )
+            inputs["podVolumes"][name].append(volume)
+    rendered["services"]["account-service"]["entrypoint"] = ["/bin/bash", "/pre-v1/pre-v1-account-entrypoint.sh"]
+    rendered["services"]["minio-setup"]["entrypoint"] = ["sh", "-c", "echo $ASSET_STORE_BUCKET"]
+    rendered["services"]["postgres"]["entrypoint"] = ["/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh"]
+    rendered["services"]["postgres"]["command"] = ["postgres", "-c", "max_connections=200"]
+    rendered["services"]["pre-v1-jwt-materializer"]["entrypoint"] = ["/bin/sh", "-c"]
+    rendered["services"]["pre-v1-jwt-materializer"]["command"] = ["echo inert"]
+    rendered["services"]["postgres"]["healthcheck"] = {"test": ["CMD", "pg_isready", "-U", "inert"]}
+    rendered["services"]["game-session-service"]["networks"] = {"default": {"ipv4_address": "172.30.0.20"}}
+    rendered["services"]["game-session-service"]["ports"].append({"target": 8444, "published": "18444"})
+    return rendered, mapping, inputs
+
+
+class KindApplicationManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.rendered, self.mapping, self.inputs = _profile()
+
+    def build(self):
+        return build_kind_manifest(NAMESPACE, self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
+
+    def test_resolved_file_projection_uses_explicit_item_path(self):
+        bindings = {}
+        for workload, plan in self.mapping["workloads"].items():
+            by_name = {volume["name"]: volume for volume in self.inputs["podVolumes"][workload]}
+            for mount in plan["mounts"]:
+                reference = mount["volumeRef"]
+                bindings[reference] = {
+                    key: value for key, value in by_name[volume_name(reference)].items() if key != "name"
+                }
+        resources = [resource for resource in self.inputs["resources"] if resource["kind"] != "Secret"]
+        for resource in resources:
+            if resource["kind"] == "PersistentVolumeClaim":
+                resource["spec"]["storageClassName"] = "disposable-local"
+        reference = INITIAL_ADMISSION_CAPABILITY
+        bindings[reference] = {
+            "projected": {
+                "sources": [
+                    {
+                        "secret": {
+                            "name": "fixture-projected",
+                            "items": [
+                                {"key": "token", "path": "capability.json"},
+                            ],
+                        }
+                    }
+                ],
+                "defaultMode": 0o444,
+            }
+        }
+        resources.append(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "fixture-projected", "namespace": NAMESPACE},
+                "immutable": True,
+                "stringData": {"token": "inert"},
+            }
+        )
+        self.inputs = resolve_kind_inputs(NAMESPACE, self.rendered, self.mapping, bindings, resources=resources)
+        mounts = {
+            pod["metadata"]["name"]: (mount["subPath"], mount["mountPath"], mount["readOnly"])
+            for pod in self.build()
+            if pod["kind"] == "Pod"
+            for container in pod["spec"]["containers"]
+            for mount in container.get("volumeMounts", [])
+            if mount["name"] == volume_name(reference)
+        }
+        self.assertEqual(
+            mounts,
+            {
+                name: ("capability.json", "/app/run-owned-initial-admission-capability.json", True)
+                for name in ("game-design-service", "game-session-service", "world-management-service")
+            },
+        )
+
+    def test_capability_projection_checks_item_mode_before_volume_default(self):
+        identifier = volume_name(INITIAL_ADMISSION_CAPABILITY)
+        volume = next(item for item in self.inputs["podVolumes"]["game-design-service"] if item["name"] == identifier)
+        projection = volume["secret"]
+        item = projection["items"][0]
+        projection["defaultMode"] = 0o400
+        self.assertTrue(self.build())  # Explicit 0444 item overrides the volume default.
+        item.pop("mode")
+        with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+            self.build()
+        projection["defaultMode"] = 0o444
+        self.assertTrue(self.build())
+        for mode in (0o000, 0o440, 0o600):
+            with self.subTest(mode=mode):
+                item["mode"] = mode
+                with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+                    self.build()
+        item.pop("mode")
+        projection.pop("defaultMode")
+        with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+            self.build()
+        # The installed fixture also has an immutable ConfigMap projection;
+        # preserve it and perform the same mode check.
+        volume["configMap"] = {"name": projection["secretName"], "items": [item]}
+        del volume["secret"]
+        item["mode"] = 0o444
+        config = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": projection["secretName"], "namespace": NAMESPACE},
+            "immutable": True,
+            "data": {item["key"]: "inert"},
+        }
+        self.inputs["resources"].append(config)
+        manifest = self.build()
+        self.assertIn(config, manifest)
+        pod = next(obj for obj in manifest if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service")
+        self.assertIn(volume, pod["spec"]["volumes"])
+        item["mode"] = 0o644
+        with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+            self.build()
+
+    def test_game_design_certificates_require_effective_read_mode(self):
+        for workload in ("game-session-service", "world-management-service"):
+            with self.subTest(workload=workload):
+                self.setUp()
+                identifier = volume_name(f"run:certificates/workloads/{workload}/client.crt")
+                volume = next(vol for vol in self.inputs["podVolumes"]["game-design-service"] if vol["name"] == identifier)
+                config = volume["configMap"]
+                item = config["items"][0]
+                config["defaultMode"] = 0o000
+                item["mode"] = 0o444
+                self.assertTrue(self.build())
+                item.pop("mode")
+                with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
+                    self.build()
+                config["defaultMode"] = 0o444
+                self.assertTrue(self.build())
+                item["mode"] = 0o400
+                with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
+                    self.build()
+
+    def test_cmd_probe_requires_executable_but_allows_empty_arguments(self):
+        health = self.rendered["services"]["postgres"]["healthcheck"]
+        health["test"] = ["CMD", ""]
+        with self.assertRaisesRegex(ValueError, "unsupported Compose healthcheck command"):
+            self.build()
+        health["test"] = ["CMD", "check-health", ""]
+        pod = next(obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "postgres")
+        self.assertEqual(pod["spec"]["containers"][0]["readinessProbe"]["exec"]["command"], ["check-health", ""])
+
+    def test_required_startup_overrides_cannot_fall_back_to_image_defaults(self):
+        for name, field in (
+            ("postgres", "entrypoint"),
+            ("postgres", "command"),
+            ("account-service", "entrypoint"),
+            ("minio-setup", "entrypoint"),
+            ("pre-v1-jwt-materializer", "entrypoint"),
+            ("pre-v1-jwt-materializer", "command"),
+        ):
+            for missing_value in ("missing", None, [], [""]):
+                with self.subTest(name=name, field=field, missing_value=missing_value):
+                    self.setUp()
+                    service = self.rendered["services"][name]
+                    if missing_value == "missing":
+                        service.pop(field)
+                    else:
+                        service[field] = missing_value
+                    with self.assertRaisesRegex(ValueError, f"{name} requires normalized nonempty argv for {field}"):
+                        self.build()
+
+    def test_empty_shell_probe_requires_explicit_disable(self):
+        health = self.rendered["services"]["postgres"]["healthcheck"]
+        for body in ("", " \t"):
+            health["test"] = ["CMD-SHELL", body]
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "unsupported Compose healthcheck command"):
+                self.build()
+        for disabled in ({"test": ["NONE"]}, {"disable": True, "test": ["CMD-SHELL", ""]}):
+            self.rendered["services"]["postgres"]["healthcheck"] = disabled
+            pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres")
+            self.assertNotIn("readinessProbe", pod["spec"]["containers"][0])
+
+    def test_readiness_preserves_effective_shell_dollar_syntax(self):
+        self.rendered["services"]["postgres"]["healthcheck"]["test"] = ["CMD-SHELL", 'test "$$" -gt 1']
+        pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres")
+        self.assertEqual(
+            pod["spec"]["containers"][0]["readinessProbe"]["exec"]["command"],
+            ["/bin/sh", "-c", 'test "$$$$" -gt 1'],
+        )
+
+    def test_owner_supplied_roots_match_normalized_mounts(self):
+        for service in self.rendered["services"].values():
+            for mount in service.get("volumes", []):
+                if mount["type"] == "bind":
+                    mount["source"] = mount["source"].replace("/fixture/", "/owner-fixture/", 1)
+        manifest = build_kind_manifest(
+            NAMESPACE, self.rendered, self.mapping, self.inputs,
+            repo_root="/owner-fixture/repo", run_root="/owner-fixture/run",
+        )
+        self.assertTrue(manifest)
+
+    def test_startup_marker_binds_the_observed_pod_and_signer_fixture(self):
+        pod = {
+            "metadata": {"name": "game-session-service", "namespace": NAMESPACE, "uid": "owned-pod"},
+            "status": {"podIP": "10.244.0.20"},
+        }
+        marker = receiver_address_marker(NAMESPACE, pod, "owned-pod", "10.244.0.20")
+        self.assertTrue(marker["immutable"])
+        self.assertEqual(marker["data"], {"pod-ip": "10.244.0.20", "pod-uid": "owned-pod"})
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            receiver_address_marker(NAMESPACE, pod, "owned-pod", "10.244.0.21")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            receiver_address_marker(NAMESPACE, pod, "replacement", "10.244.0.20")
+
+    def test_compose_extensions_are_not_resource_kinds(self):
+        expected = self.build()
+        self.rendered["x-service-healthcheck"] = {"test": ["CMD", "inert"]}
+        self.assertEqual(self.build(), expected)
+        self.rendered["configs"] = {}
+        with self.assertRaisesRegex(ValueError, "resource inventory"):
+            self.build()
+
+    def test_namespace_accepts_a_digit_but_service_labels_still_require_letters(self):
+        namespace = "1-fixture"
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = namespace
+        manifest = build_kind_manifest(namespace, self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
+        self.assertTrue(all(item["metadata"]["namespace"] == namespace for item in manifest))
+        pod = {
+            "metadata": {"name": "game-session-service", "namespace": namespace, "uid": "owned-pod"},
+            "status": {"podIP": "10.244.0.20"},
+        }
+        marker = receiver_address_marker(namespace, pod, "owned-pod", "10.244.0.20")
+        self.assertEqual(marker["metadata"]["namespace"], namespace)
+        with self.assertRaises(ValueError):
+            build_kind_manifest("Uppercase", self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
+        for workloads in (
+            self.rendered["services"],
+            self.mapping["workloads"],
+            self.inputs["environment"],
+            self.inputs["podVolumes"],
+        ):
+            workloads["0-invalid"] = workloads.pop("minio-setup")
+        with self.assertRaisesRegex(ValueError, "0-invalid has unsupported"):
+            build_kind_manifest(namespace, self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
+
+    def test_interpolated_compose_argv_is_decoded_before_kubernetes_escaping(self):
+        self.rendered["services"]["minio-setup"]["entrypoint"][-1] = "echo $$ASSET_STORE_BUCKET"
+        self.rendered = decode_interpolated_compose_json(json.dumps(self.rendered))
+        minio_setup = next(
+            item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "minio-setup"
+        )
+        self.assertEqual(minio_setup["spec"]["containers"][0]["command"], ["sh", "-c", "echo $$ASSET_STORE_BUCKET"])
+
+    def test_staged_receiver_marker_is_reserved(self):
+        self.inputs["resources"].append(
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "game-session-receiver-address", "namespace": NAMESPACE},
+                "immutable": True,
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "marker is reserved"):
+            self.build()
+
+    def test_staged_receiver_rejects_colliding_effective_environment(self):
+        name = "game-session-service"
+        env = self.rendered["services"][name]["environment"]
+        secret = next(item for item in self.inputs["resources"]
+                      if item["metadata"]["name"] == self.inputs["environment"][name])
+        for key in ("FIREMUD_KIND_POD_IP", "FIREMUD_KIND_POD_UID"):
+            with self.subTest(key=key):
+                env[key] = secret["stringData"][key] = "not-disclosed-sentinel"
+                with self.assertRaisesRegex(ValueError, "reserved Pod identity") as caught:
+                    self.build()
+                self.assertNotIn(env[key], str(caught.exception))
+                del env[key], secret["stringData"][key]
+        self.build()
+
+    def test_environment_secret_matches_current_render_without_disclosure(self):
+        env = self.rendered["services"]["account-service"]["environment"]
+        key = next(iter(env))
+        env[key] = "inert-current-value"
+        with self.assertRaises(ValueError) as rejected:
+            self.build()
+        self.assertNotIn(env[key], str(rejected.exception))
+
+    def test_digest_pinning_requires_a_complete_image_reference(self):
+        for prefix in ("registry.example:5000/workload:release", "example.invalid/team/workload"):
+            self.mapping["workloads"]["minio-setup"]["image"] = prefix + "@sha256:" + ("a" * 64)
+            self.build()
+        self.mapping["workloads"]["minio-setup"]["image"] = "workload:one:two@sha256:" + ("a" * 64)
+        with self.assertRaisesRegex(ValueError, "digest-pinned image"):
+            self.build()
+
+    def test_resolved_env_file_can_introduce_an_environment_mapping(self):
+        redis = self.rendered["services"]["redis-cache"]
+        redis.pop("env_file")
+        redis["environment"] = {"SOURCE_SETTING": "ordinary"}
+        self.inputs["resources"].append(
+            {
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "env-redis-cache", "namespace": NAMESPACE},
+                "immutable": True,
+                "stringData": redis["environment"],
+            }
+        )
+        self.inputs["environment"]["redis-cache"] = "env-redis-cache"
+        pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "redis-cache")
+        self.assertEqual(pod["spec"]["containers"][0]["envFrom"], [{"secretRef": {"name": "env-redis-cache"}}])
+
+    def test_game_session_projected_mtls_requires_readable_effective_modes(self):
+        name = "game-session-service"
+        identifier = volume_name(f"run:certificates/workloads/{name}")
+        volume = next(vol for vol in self.inputs["podVolumes"][name] if vol["name"] == identifier)
+        config = volume["configMap"]
+        config["defaultMode"] = 0o400
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+        synthetic = next(obj for obj in self.inputs["resources"] if obj["metadata"]["name"] == identifier)
+        paths = ("client.crt", "client.key", "ca.crt")
+        synthetic["data"] = {path: "inert" for path in paths}
+        config["items"] = []
+        config["defaultMode"] = 0o444
+        self.assertTrue(self.build())
+        del synthetic["data"]["client.key"]
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+        synthetic["data"]["client.key"] = "inert"
+        config["defaultMode"] = 0o400
+        config["items"] = [{"key": path, "path": path, "mode": 0o444} for path in paths]
+        self.assertTrue(self.build())
+        config["items"][1]["mode"] = 0o400
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+        config["items"][1]["mode"] = 0o444
+        extra = {**synthetic, "metadata": {**synthetic["metadata"], "name": "extra-inert-projection"},
+                 "data": {"unrelated": "inert"}}
+        self.inputs["resources"].append(extra)
+        self.inputs["podVolumes"][name].remove(volume)
+        self.inputs["podVolumes"][name].append({
+            "name": identifier,
+            "projected": {"defaultMode": 0o400, "sources": [
+                {"configMap": {"name": identifier, "items": config["items"]}},
+                {"configMap": {"name": "extra-inert-projection"}},
+            ]},
+        })
+        self.assertTrue(self.build())
+
+    def test_complete_fixed_pod_manifest(self):
+        manifest = self.build()
+        pods = {resource["metadata"]["name"]: resource for resource in manifest if resource["kind"] == "Pod"}
+        self.assertEqual(pods.keys(), self.mapping["workloads"].keys())
+        self.assertEqual(len(pods), 21)
+        self.assertTrue(all(resource["metadata"]["namespace"] == NAMESPACE for resource in manifest))
+        for name, pod in pods.items():
+            spec = pod["spec"]
+            self.assertEqual(spec["restartPolicy"], "Never")
+            self.assertIs(spec["automountServiceAccountToken"], False)
+            self.assertIs(spec["enableServiceLinks"], False)
+            self.assertEqual(len(spec["containers"]), 1)
+            container = spec["containers"][0]
+            self.assertEqual(container["name"], name)
+            self.assertEqual(container["image"], IMAGE)
+            self.assertEqual(container["imagePullPolicy"], "Never")
+            declared_mounts = {
+                mount["target"]: mount["readOnly"] for mount in self.mapping["workloads"][name]["mounts"]
+            }
+            for path in self.rendered["services"][name].get("tmpfs", []):
+                declared_mounts[path] = False
+            if name == "game-session-service":
+                declared_mounts["/run/firemud-kind-startup"] = True
+            actual_mounts = container.get("volumeMounts", [])
+            self.assertEqual(len(actual_mounts), len(declared_mounts), name)
+            self.assertEqual(
+                {mount["mountPath"]: mount.get("readOnly", False) for mount in actual_mounts},
+                declared_mounts,
+                name,
+            )
+            self.assertIs(container["securityContext"]["allowPrivilegeEscalation"], False)
+            self.assertNotIn("livenessProbe", container)
+            self.assertNotIn("startupProbe", container)
+        encoded = json.dumps(manifest)
+        for unsupported in ("hostPath", "serviceAccountToken", "hostPort", "NodePort", "docker.sock"):
+            self.assertNotIn(unsupported, encoded)
+        account = pods["account-service"]["spec"]["containers"][0]
+        self.assertEqual(account["securityContext"]["runAsUser"], 0)
+        self.assertEqual(account["securityContext"]["runAsGroup"], 0)
+        self.assertEqual(account["command"], self.rendered["services"]["account-service"]["entrypoint"])
+        self.assertEqual(account["resources"]["limits"], {"cpu": "500m", "memory": "512Mi"})
+        self.assertEqual(account["envFrom"], [{"secretRef": {"name": "env-account-service"}}])
+        self.assertEqual(account["readinessProbe"]["initialDelaySeconds"], 90)
+        self.assertEqual(account["readinessProbe"]["exec"]["command"], ["/bin/sh", "-c", "check-health"])
+        self.assertEqual(
+            pods["minio-setup"]["spec"]["containers"][0]["command"], ["sh", "-c", "echo $$ASSET_STORE_BUCKET"]
+        )
+        postgres = pods["postgres"]["spec"]["containers"][0]
+        self.assertEqual(postgres["command"], ["/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh"])
+        self.assertEqual(postgres["args"], ["postgres", "-c", "max_connections=200"])
+        materializer = pods["pre-v1-jwt-materializer"]["spec"]["containers"][0]
+        self.assertEqual(materializer["command"], ["/bin/sh", "-c"])
+        self.assertEqual(materializer["args"], ["echo inert"])
+        self.assertNotIn("args", account)
+        self.assertNotIn("command", pods["game-design-service"]["spec"]["containers"][0])
+        self.assertEqual(postgres["readinessProbe"]["exec"]["command"], ["pg_isready", "-U", "inert"])
+        self.assertIn(
+            {
+                "name": volume_name("repo:docker/postgres-data-layout-entrypoint.sh"),
+                "mountPath": "/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh",
+                "readOnly": True,
+                "subPath": "postgres-data-layout-entrypoint.sh",
+            },
+            postgres["volumeMounts"],
+        )
+        self.assertIn(
+            {"name": "compose-tmp", "emptyDir": {"medium": "Memory"}},
+            pods["pre-v1-jwt-materializer"]["spec"]["volumes"],
+        )
+        receiver = pods["game-session-service"]["spec"]
+        self.assertIn(
+            {"name": RECEIVER_MARKER, "configMap": {"name": RECEIVER_MARKER, "optional": True}},
+            receiver["volumes"],
+        )
+        self.assertEqual(receiver["containers"][0]["env"][0]["valueFrom"]["fieldRef"]["fieldPath"], "status.podIP")
+        self.assertIn("exec /usr/local/bin/start-service.sh", receiver["containers"][0]["command"][-1])
+        services = {
+            resource["metadata"]["name"]: resource["spec"] for resource in manifest if resource["kind"] == "Service"
+        }
+        self.assertTrue(all(service["type"] == "ClusterIP" for service in services.values()))
+        self.assertEqual([item["port"] for item in services["game-session-service"]["ports"]], [6565, 8080, 8444])
+        self.assertEqual([item["port"] for item in services["pre-v1-kube-api"]["ports"]], [6443])
+        self.assertNotIn("minio-setup", services)
+        annotations = pods["game-session-service"]["metadata"]["annotations"]
+        self.assertEqual(annotations["firemud.dev/compose-fixed-ip"], "172.30.0.20")
+        self.assertEqual(
+            json.loads(annotations["firemud.dev/compose-start-dependencies"]), {"postgres": "service_started"}
+        )
+        self.assertIn("firemud.dev/compose-build", pods["pg-dump-cron"]["metadata"]["annotations"])
+
+    def test_refuses_missing_and_unsafe_inputs(self):
+        for name, break_inputs, expected in (
+            ("missing environment", lambda: self.inputs["environment"].pop("account-service"), "21 workloads"),
+            (
+                "unknown environment",
+                lambda: self.inputs["environment"].update({"account-service": "absent"}),
+                "immutable",
+            ),
+            ("missing volume", lambda: self.inputs["podVolumes"]["postgres"].clear(), "missing a resolved volume"),
+            (
+                "hostPath",
+                lambda: self.inputs["podVolumes"]["postgres"][0].update({"hostPath": {"path": "/"}}),
+                "isolated",
+            ),
+            (
+                "file projection",
+                lambda: self.inputs["podVolumes"]["postgres"][0]["configMap"].pop("items"),
+                "file item",
+            ),
+            ("privilege", lambda: self.rendered["services"]["postgres"].update({"privileged": True}), "unsupported"),
+        ):
+            with self.subTest(name=name):
+                self.setUp()
+                break_inputs()
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.build()
+
+
+if __name__ == "__main__":
+    unittest.main()
