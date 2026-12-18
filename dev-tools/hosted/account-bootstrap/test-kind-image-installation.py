@@ -226,32 +226,32 @@ class KindImageInstallationTest(unittest.TestCase):
 
     def test_other_cri_failure_or_unexpected_absence_never_retries(self):
         cases = (
-            (self.cri_absent(reference="other.test/world@" + self.digest), True),
-            (self.cri_absent(output="partial output"), True),
-            (self.cri_absent(suffix="\nwarning: unexpected output\n"), True),
-            (subprocess.CalledProcessError(1, "inspecti", output="", stderr="dial failure"), True),
-            (subprocess.TimeoutExpired("inspecti", 15), True),
+            self.cri_absent(reference="other.test/world@" + self.digest),
+            self.cri_absent(output="partial output"),
+            self.cri_absent(suffix="\nwarning: unexpected output\n"),
+            subprocess.CalledProcessError(1, "inspecti", output="", stderr="dial failure"),
+            subprocess.TimeoutExpired("inspecti", 15),
         )
-        for error, needs_tag in cases:
-            with (
-                self.subTest(error=error, needs_tag=needs_tag),
-                patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
-                patch("kind_image_installation._run", side_effect=self.after_tag(error, needs_tag=needs_tag)) as run,
-                patch("kind_image_installation.time.monotonic", return_value=0),
-                patch("kind_image_installation.time.sleep") as pause,
-                self.assertRaises(type(error)),
-            ):
-                self.install()
-            commands = [call.args[0] for call in run.call_args_list]
-            self.assertEqual(sum("inspecti" in command for command in commands), 1)
-            pause.assert_not_called()
+        for needs_tag in (True, False):
+            for error in cases:
+                with (
+                    self.subTest(error=error, needs_tag=needs_tag),
+                    patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                    patch("kind_image_installation._run", side_effect=self.after_tag(error, needs_tag=needs_tag)) as run,
+                    patch("kind_image_installation.time.monotonic", return_value=0),
+                    patch("kind_image_installation.time.sleep") as pause,
+                    self.assertRaises(type(error)),
+                ):
+                    self.install()
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(sum("inspecti" in command for command in commands), 1)
+                pause.assert_not_called()
 
     def test_exact_absence_does_not_retry_forever_or_continue_on_replaced_node(self):
         inspect = json.dumps([self.claim])
         replaced = json.dumps([{**self.claim, "Id": "9" * 64}])
         cases = (
-            ((self.cri_absent(), inspect, self.cri_absent(), inspect, self.cri_absent()), 3,
-             subprocess.CalledProcessError),
+            ((self.cri_absent(), inspect, self.cri_absent(), inspect, self.cri_absent()), 3, ValueError),
             ((self.cri_absent(), replaced), 1, ValueError),
             ((self.cri_absent(), inspect, '{"status": {"id": "wrong"}}'), 2, ValueError),
         )
@@ -260,7 +260,9 @@ class KindImageInstallationTest(unittest.TestCase):
                 self.subTest(count=count, error=error),
                 patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
                 patch("kind_image_installation._run", side_effect=self.after_tag(*responses)) as run,
-                patch("kind_image_installation.time.monotonic", return_value=0),
+                patch("kind_image_installation.time.monotonic", side_effect=(
+                    [0, 0, 0, 0.25, 0.25, 0.25, 0.75, 0.75, 15] if count == 3 else [0] * 12
+                )),
                 patch("kind_image_installation.time.sleep"),
                 self.assertRaises(error),
             ):

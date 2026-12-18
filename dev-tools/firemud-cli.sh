@@ -3,13 +3,14 @@
 set -e
 
 function usage() {
-  echo "Usage: $0 {up|down|ping}" >&2
+  echo "Usage: $0 {up|status|down|ping}" >&2
   exit 1
 }
 
-case "$1" in
-  up)
-    ./gradlew devUp
+case "${1:-}" in
+  up|status)
+    root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    exec python3 "$root_dir/dev-tools/local-compose-status.py" "$1"
     ;;
   down)
     ./gradlew devDown

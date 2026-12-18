@@ -51,6 +51,34 @@ class LicenseWorkflowEnforcementTest(unittest.TestCase):
         self.assertEqual("read", reporting_permissions.get("pull-requests"))
         self.assertEqual("write", reporting_permissions.get("statuses"))
 
+    def test_candidate_scans_only_read_shared_caches(self) -> None:
+        for job_name in ("ort-gradle", "ort-npm"):
+            with self.subTest(job=job_name):
+                job = self.jobs[job_name]
+                self.assertEqual("ubuntu-latest", job["runs-on"])
+                self.assertEqual("read", job["cache-mode"])
+                self.assertIs(False, step_by_name(job, "Checkout code")["with"]["persist-credentials"])
+                node = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/setup-node@"))
+                gradle = next(step for step in job["steps"] if step.get("uses", "").startswith("gradle/actions/setup-gradle@"))
+                self.assertIs(False, node["with"]["package-manager-cache"])
+                self.assertNotIn("cache", node["with"])
+                self.assertIs(True, gradle["with"]["cache-read-only"])
+
+    def test_reporting_support_is_trusted_and_missing_support_cannot_publish(self) -> None:
+        gate = self.jobs["license-gate"]
+        checkout = step_by_id(gate, "trusted-report-support")
+        self.assertEqual("refs/heads/develop", checkout["with"]["ref"])
+        self.assertIs(False, checkout["with"]["persist-credentials"])
+        self.assertIn("github.event.action == 'edited'", checkout["if"])
+        self.assertIn("github.event.changes.base.ref == null", checkout["if"])
+        for step in ("preserved_gate", "publish-pending-status"):
+            # The implicit success() requirement stops these metadata-only
+            # steps if the preceding trusted checkout did not succeed.
+            report = step_by_id(gate, step)
+            self.assertEqual(checkout["if"], report["if"])
+            self.assertLess(gate["steps"].index(checkout), gate["steps"].index(report))
+        self.assertNotIn("continue-on-error", checkout)
+
     def test_both_scans_use_the_actions_supported_violation_gate(self) -> None:
         for job_name in ("ort-gradle", "ort-npm"):
             with self.subTest(job=job_name):

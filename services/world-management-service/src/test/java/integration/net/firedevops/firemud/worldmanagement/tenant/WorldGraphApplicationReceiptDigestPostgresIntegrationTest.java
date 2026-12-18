@@ -158,9 +158,18 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
     assertThat(graph.publicExecuteGrant()).isFalse();
     assertThat(receipt.publicExecuteGrant()).isFalse();
     assertThat(graphTriggers)
-        .anyMatch(value -> value.contains("trg_world_graph_application_guard"));
+        .anyMatch(value -> isEnabledGuard(value, "trg_world_graph_application_guard", graph.oid()));
     assertThat(receiptTriggers)
-        .anyMatch(value -> value.contains("trg_world_start_location_receipt_guard"));
+        .anyMatch(value ->
+            isEnabledGuard(value, "trg_world_start_location_receipt_guard", receipt.oid()));
+  }
+
+  private static boolean isEnabledGuard(String metadata, String expectedName, long functionOid) {
+    String[] fields = metadata.split(":", 6);
+    return fields.length == 6
+        && fields[0].equals(expectedName)
+        && fields[2].equals(Long.toString(functionOid))
+        && fields[4].equals("O");
   }
 
   private static void assertDigestPredicates(FunctionMetadata graph, FunctionMetadata receipt) {
