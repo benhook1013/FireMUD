@@ -142,6 +142,17 @@ class WorldSocketManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "read-only mount"):
             self._verify()
 
+    def test_runtime_mount_alias_is_compared_without_rewriting(self):
+        mount = {"name": "unrelated", "mountPath": "/var/run/fixture-cache"}
+        self.pod["spec"]["containers"][0]["volumeMounts"] = [mount]
+        candidate = with_world_socket_backing(self.pod, self.namespace, enabled=True)
+        self.assertIn(mount, candidate["spec"]["containers"][0]["volumeMounts"])
+        self.assertEqual(mount["mountPath"], "/var/run/fixture-cache")
+
+        mount["mountPath"] = "/var/run"
+        with self.assertRaisesRegex(ValueError, "no alternate alias"):
+            with_world_socket_backing(self.pod, self.namespace, enabled=True)
+
     def test_other_mounts_require_an_absolute_canonical_posix_path(self):
         self.pod["spec"]["volumes"] = [{"name": "unrelated", "emptyDir": {}}]
         (container,) = self.pod["spec"]["containers"]

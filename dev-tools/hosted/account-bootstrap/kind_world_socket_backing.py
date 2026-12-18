@@ -134,8 +134,16 @@ def _canonical_mount_path(value):
     )
 
 
+def _runtime_mount_alias(path):
+    # Treat the standard Linux runtime directory alias conservatively for
+    # overlap only; never rewrite the declared mount or resolve host paths.
+    if path == "/var/run" or path.startswith("/var/run/"):
+        return path.removeprefix("/var")
+    return path
+
+
 def _paths_overlap(left, right):
-    left, right = left.rstrip("/"), right.rstrip("/")
+    left, right = _runtime_mount_alias(left).rstrip("/"), _runtime_mount_alias(right).rstrip("/")
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
