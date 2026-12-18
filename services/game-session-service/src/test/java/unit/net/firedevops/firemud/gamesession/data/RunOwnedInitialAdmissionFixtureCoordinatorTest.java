@@ -45,6 +45,7 @@ import net.firedevops.firemud.gamesession.service.InitialAdmissionBindOwnerProof
 import net.firedevops.firemud.gamesession.service.InitialAdmissionBindOwnerService;
 import net.firedevops.firemud.gamesession.service.InitialAdmissionBindRequest;
 import net.firedevops.firemud.gamesession.service.RunOwnedInitialLaunchResult;
+import net.firedevops.firemud.gamesession.service.RunOwnedWorldActivationUncertainException;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.InitialAdmissionBindHold;
 import net.firedevops.firemud.worldmanagement.v1.InitialAdmissionBindHoldStatus;
@@ -480,6 +481,70 @@ class RunOwnedInitialAdmissionFixtureCoordinatorTest {
   }
 
   @Test
+  void finalAmbiguousActivationAllowsOneExactScheduledRetry() {
+    assertFinalAmbiguousActivationRetry(true);
+  }
+
+  @Test
+  void persistentAmbiguousActivationStopsAfterTheSingleExtraAttempt() {
+    assertFinalAmbiguousActivationRetry(false);
+  }
+
+  private static void assertFinalAmbiguousActivationRetry(boolean succeeds) {
+    Fixture fixture =
+        fixture(InitialAdmissionBindHoldStatus.INITIAL_ADMISSION_BIND_HOLD_STATUS_PENDING);
+    AtomicInteger launches = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              if (launches.incrementAndGet() == 13 && succeeds) {
+                return fixture.launch;
+              }
+              throw new RunOwnedWorldActivationUncertainException(
+                  io.grpc.Status.UNAVAILABLE.asRuntimeException());
+            })
+        .when(fixture.gameInstanceService)
+        .startRunOwnedInitialLaunch(any(), any());
+
+    try (MockedStatic<RunOwnedInitialAdmissionFixtureCapability> capabilityLoader =
+        mockStatic(RunOwnedInitialAdmissionFixtureCapability.class)) {
+      capabilityLoader
+          .when(() ->
+              RunOwnedInitialAdmissionFixtureCapability.load(
+                  any(Path.class), eq(RUN_ID), eq(PROJECT_NAME), same(fixture.grpcProperties)))
+          .thenReturn(fixture.capability);
+      capabilityLoader
+          .when(() ->
+              RunOwnedInitialAdmissionFixtureCapability.loadSourceReceipt(
+                  any(Path.class),
+                  eq(RUN_ID),
+                  eq(PROJECT_NAME),
+                  same(fixture.capability),
+                  same(fixture.grpcProperties)))
+          .thenReturn(fixture.sourceReceipt);
+
+      for (int attempt = 0; attempt < 12; attempt++) {
+        fixture.coordinator.retryRunOwnedFixtureBootstrap();
+      }
+      assertThat(launches.get()).isEqualTo(12);
+      verifyNoInteractions(fixture.ownerService, fixture.worldClient);
+      fixture.coordinator.retryRunOwnedFixtureBootstrap();
+      fixture.coordinator.retryRunOwnedFixtureBootstrap();
+      fixture.coordinator.retryRunOwnedFixtureBootstrap();
+    }
+
+    assertThat(launches.get()).isEqualTo(13);
+    var requests = ArgumentCaptor.forClass(StartSessionRequest.class);
+    verify(fixture.gameInstanceService, times(13))
+        .startRunOwnedInitialLaunch(requests.capture(), any());
+    assertThat(requests.getAllValues()).containsOnly(requests.getValue());
+    if (succeeds) {
+      verify(fixture.ownerService).beginIntent(any());
+    } else {
+      verifyNoInteractions(fixture.ownerService, fixture.worldClient);
+    }
+  }
+
+  @Test
   void exhaustedRetryBudgetStopsMutationAndFreshCoordinatorReplaysSameClaim() {
     Fixture fixture =
         fixture(InitialAdmissionBindHoldStatus.INITIAL_ADMISSION_BIND_HOLD_STATUS_PENDING);
@@ -685,8 +750,8 @@ class RunOwnedInitialAdmissionFixtureCoordinatorTest {
             null,
             27L,
             "RUNNING");
-    when(gameInstanceService.startRunOwnedInitialLaunch(any(), any()))
-        .thenReturn(new RunOwnedInitialLaunchResult(target, 4L));
+    var launch = new RunOwnedInitialLaunchResult(target, 4L);
+    when(gameInstanceService.startRunOwnedInitialLaunch(any(), any())).thenReturn(launch);
 
     InitialAdmissionBindCatalog catalog =
         new InitialAdmissionBindCatalog(
@@ -770,7 +835,8 @@ class RunOwnedInitialAdmissionFixtureCoordinatorTest {
         gameInstanceService,
         ownerService,
         worldClient,
-        request);
+        request,
+        launch);
   }
 
   private static RunOwnedInitialAdmissionFixtureCoordinator newCoordinator(Fixture fixture) {
@@ -1146,5 +1212,6 @@ class RunOwnedInitialAdmissionFixtureCoordinatorTest {
       GameInstanceService gameInstanceService,
       InitialAdmissionBindOwnerService ownerService,
       WorldManagementClient worldClient,
-      AtomicReference<InitialAdmissionBindRequest> request) {}
+      AtomicReference<InitialAdmissionBindRequest> request,
+      RunOwnedInitialLaunchResult launch) {}
 }
