@@ -7,6 +7,7 @@ import static net.firedevops.firemud.entitymanagement.runtimecatalog.EntityHolde
 import static net.firedevops.firemud.entitymanagement.runtimecatalog.EntityHolderClosure.Family.ITEM;
 import static net.firedevops.firemud.entitymanagement.runtimecatalog.EntityHolderClosure.Family.STACK;
 import static net.firedevops.firemud.entitymanagement.runtimecatalog.EntityHolderClosure.Scope.ISOLATED;
+import static net.firedevops.firemud.entitymanagement.runtimecatalog.EntityHolderClosure.Scope.SHARED;
 import static net.firedevops.firemud.entitymanagement.runtimecatalog.EntityHolderClosure.TemplateDisposition.OWNER_APPLIED_REMAP;
 import static net.firedevops.firemud.entitymanagement.runtimecatalog.EntityHolderClosure.TemplateDisposition.UNCHANGED;
 import static net.firedevops.firemud.entitymanagement.runtimecatalog.EntityHolderClosure.TemplateDisposition.UNRESOLVED;
@@ -103,6 +104,33 @@ class EntityHolderClosureTest {
             new EntityHolderClosure.Member(item, ground, S3_SOURCE_INSTANCE),
             new EntityHolderClosure.Member(container, ground, S3_SOURCE_INSTANCE),
             new EntityHolderClosure.Member(new Key(STACK, 14), ground, S3_SOURCE_INSTANCE));
+  }
+
+  @Test
+  void rejectsGroundInAnotherInstance() {
+    var ground = new Ground("instance-two", "room-one");
+    var row = new Row(new Key(ITEM, 12), TENANT, ground, null, UNRESOLVED);
+    assertThatThrownBy(() -> EntityHolderClosure.classify(SOURCE, List.of(row)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Entity holder closure is not qualified");
+  }
+
+  @Test
+  void rejectsPlayerInAnotherNamespaceWithTheSameScope() {
+    var player = new Player(new UUID(0, 1), ISOLATED, 21);
+    var row = new Row(new Key(ITEM, 12), TENANT, player, null, UNCHANGED);
+    assertThatThrownBy(() -> EntityHolderClosure.classify(SOURCE, List.of(row)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Entity holder closure is not qualified");
+  }
+
+  @Test
+  void rejectsPlayerWithAnotherScopeInTheSameNamespace() {
+    var player = new Player(NAMESPACE, SHARED, 21);
+    var row = new Row(new Key(ITEM, 12), TENANT, player, null, UNCHANGED);
+    assertThatThrownBy(() -> EntityHolderClosure.classify(SOURCE, List.of(row)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Entity holder closure is not qualified");
   }
 
   @Test

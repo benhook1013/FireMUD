@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.service.impl;
 
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +35,7 @@ import net.firedevops.firemud.gamesession.mapper.GameInstanceMapper;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
 import net.firedevops.firemud.gamesession.service.GameInstanceService;
 import net.firedevops.firemud.gamesession.service.RunOwnedInitialLaunchResult;
+import net.firedevops.firemud.gamesession.service.RunOwnedWorldActivationUncertainException;
 import net.firedevops.firemud.gamesession.service.SessionStateService;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.FailPreparedWorldInstanceResponse;
@@ -1205,6 +1208,11 @@ public class GameInstanceServiceImpl implements GameInstanceService {
           worldManagementClient.activatePreparedWorldInstance(
               request.tenantId(), instance.getId(), preparingEpoch);
     } catch (RuntimeException activationFailure) {
+      if (activationFailure instanceof StatusRuntimeException transport
+          && (transport.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED
+              || transport.getStatus().getCode() == Status.Code.UNAVAILABLE)) {
+        throw new RunOwnedWorldActivationUncertainException(transport);
+      }
       throw new IllegalStateException(WORLD_ACTIVATION_AUTHORITY_UNAVAILABLE, activationFailure);
     }
     if (response == null) {
