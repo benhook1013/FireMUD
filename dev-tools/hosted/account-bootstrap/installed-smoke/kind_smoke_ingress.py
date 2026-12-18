@@ -139,7 +139,11 @@ def install_cache(scope, backing, image):
     )
 
 
-def selected_pod(scope, workload):
+class ReceiverNotVisible(ValueError):
+    """The installer has not observed its running receiver yet."""
+
+
+def selected_pod_observation(scope, workload, *, strict=False):
     data = subprocess.check_output(
         scope.kubectl("get", "deployment", workload, "-o", "json"),
         timeout=12,
@@ -148,9 +152,18 @@ def selected_pod(scope, workload):
     match = deployment["spec"]["selector"]["matchLabels"]
     selector = ",".join(f"{key}={value}" for key, value in sorted(match.items()))
     data = subprocess.check_output(scope.kubectl("get", "pods", "-l", selector, "-o", "json"), timeout=12)
-    [pod] = [
-        item
-        for item in json.loads(data)["items"]
-        if item["status"]["phase"] == "Running" and not item["metadata"].get("deletionTimestamp")
-    ]
+    from kind_receiver_staging import receiver_pod_cohort
+
+    candidates = receiver_pod_cohort(json.loads(data)["items"], strict=strict)
+    if strict and (len(candidates) > 1 or any(pod["metadata"].get("deletionTimestamp") for pod in candidates)):
+        raise RuntimeError(f"Multiple or deleting original receiver candidates: {workload}")
+    running = [item for item in candidates if item["status"]["phase"] == "Running"]
+    if not running:
+        raise ReceiverNotVisible(f"Staged receiver is not Running: {workload}")
+    [pod] = running
+    return deployment, pod
+
+
+def selected_pod(scope, workload):
+    _, pod = selected_pod_observation(scope, workload)
     return pod["metadata"]["name"]
