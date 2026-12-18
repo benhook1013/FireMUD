@@ -328,8 +328,8 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         install_world_backing,
         provision_restricted_first_open_role,
     )
-    from kind_smoke_images import install_smoke_image
     from kind_receiver_staging import InitialReceiverStage, receiver_staging_pin
+    from kind_smoke_images import install_smoke_image
     from kind_smoke_ingress import initial_receiver_observation, install_cache, install_held_ingress
     from kind_smoke_scope import create_installed_smoke_scope
     from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners

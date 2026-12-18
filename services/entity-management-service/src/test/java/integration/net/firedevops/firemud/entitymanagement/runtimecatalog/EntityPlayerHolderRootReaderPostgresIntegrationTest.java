@@ -185,6 +185,42 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
     attachCondition(dsl, tenantRow, selected, namespace);
     assertThat(readback.read(tenantRow, selected, tenant, account, actor, namespace, scope))
         .isEqualTo(new EntityCanonicalActorChildReadback.Attached(true, true));
+
+    assertThat(
+            readback.read(tenantRow, selected, tenant, UUID.randomUUID(), actor, namespace, scope))
+        .as("different account")
+        .isEqualTo(EntityCanonicalActorChildReadback.Hold.UNPROVEN);
+    assertThat(
+            readback.read(tenantRow, selected, UUID.randomUUID(), account, actor, namespace, scope))
+        .as("different tenant")
+        .isEqualTo(EntityCanonicalActorChildReadback.Hold.UNPROVEN);
+    assertThat(readback.read(tenantRow, selected, tenant, account, actor, UUID.randomUUID(), scope))
+        .as("different namespace")
+        .isEqualTo(EntityCanonicalActorChildReadback.Hold.UNPROVEN);
+    assertThat(
+            readback.read(
+                tenantRow,
+                selected,
+                tenant,
+                account,
+                actor,
+                namespace,
+                PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED))
+        .as("different scope")
+        .isEqualTo(EntityCanonicalActorChildReadback.Hold.UNPROVEN);
+
+    assertThat(
+            dsl.execute(
+                """
+                UPDATE characters
+                SET actor_identity_status = 'QUARANTINED', actor_identity_quarantine_reason = 'REVOKED'
+                WHERE id = ?
+                """,
+                selected))
+        .isEqualTo(1);
+    assertThat(readback.read(tenantRow, selected, tenant, account, actor, namespace, scope))
+        .as("quarantined player with retained children")
+        .isEqualTo(EntityCanonicalActorChildReadback.Hold.UNPROVEN);
   }
 
   private static long insertActor(
