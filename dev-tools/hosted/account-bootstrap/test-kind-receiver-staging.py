@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -92,22 +93,30 @@ class InitialReceiverStageTest(unittest.TestCase):
         self.stage = InitialReceiverStage(self.workload)
         template = {"metadata": {"labels": {"app": "account"}}, "spec": {"containers": [{"name": "receiver"}]}}
         self.deployment = {
-            "metadata": {"name": self.workload, "uid": "dep", "generation": 1},
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": self.workload, "namespace": "dev", "uid": "dep", "generation": 1},
             "spec": {"replicas": 1, "strategy": {"type": "Recreate"},
                      "selector": {"matchLabels": {"app": "account"}}, "template": template},
         }
         self.replica_set = {
-            "metadata": {"uid": "rs", "labels": {"pod-template-hash": "owned"},
-                         "ownerReferences": [{"controller": True, "kind": "Deployment", "uid": "dep"}]},
-            "spec": {"replicas": 1, "template": {
+            "apiVersion": "apps/v1", "kind": "ReplicaSet",
+            "metadata": {"name": "account-service-owned", "namespace": "dev", "uid": "rs", "generation": 1,
+                         "labels": {"app": "account", "pod-template-hash": "owned"},
+                         "ownerReferences": [{"controller": True, "kind": "Deployment", "uid": "dep",
+                                              "name": self.workload, "apiVersion": "apps/v1"}]},
+            "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "account", "pod-template-hash": "owned"}},
+                     "template": {
                 **template, "metadata": {"labels": {"app": "account", "pod-template-hash": "owned"}},
             }},
         }
 
     def pod(self, uid, controller="rs", *, deleting=False):
         return {
-            "metadata": {"uid": uid, "labels": {"pod-template-hash": "owned"},
-                         "ownerReferences": [{"controller": True, "kind": "ReplicaSet", "uid": controller}],
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": f"account-service-owned-{uid}", "namespace": "dev", "uid": uid,
+                         "labels": {"app": "account", "pod-template-hash": "owned"},
+                         "ownerReferences": [{"controller": True, "kind": "ReplicaSet", "uid": controller,
+                                              "name": "account-service-owned", "apiVersion": "apps/v1"}],
                          **({"deletionTimestamp": "seen"} if deleting else {})},
             "status": {"phase": "Running"},
         }
@@ -133,18 +142,72 @@ class InitialReceiverStageTest(unittest.TestCase):
 
     def test_replica_set_and_template_must_not_change_after_staging(self):
         self.assertIsNone(self.stage.observe(self.deployment, [self.replica_set], []))
-        different = {"metadata": {**self.replica_set["metadata"], "uid": "replaced"},
+        different = {**self.replica_set, "metadata": {**self.replica_set["metadata"], "uid": "replaced"},
                      "spec": self.replica_set["spec"]}
         with self.assertRaisesRegex(ValueError, "ReplicaSet changed"):
             self.stage.observe(self.deployment, [different], [])
 
     def test_mismatched_template_refuses_before_any_receiver_is_selected(self):
-        different = {**self.replica_set, "spec": {"replicas": 1, "template": {
+        different = {**self.replica_set, "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "account", "pod-template-hash": "owned"}},
+                     "template": {
             **self.replica_set["spec"]["template"], "spec": {"containers": [{"name": "other"}]},
         }}}
         with self.assertRaisesRegex(ValueError, "diverges from authored receiver template"):
             self.stage.observe(self.deployment, [different], [])
 
+
+    def test_wrong_terminating_owner_or_workload_refuses(self):
+        for target, value in (("name", "wrong"), ("apiVersion", "v1"), ("kind", "Deployment")):
+            pod = self.pod("old", deleting=True)
+            pod["metadata"]["ownerReferences"][0][target] = value
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Foreign or mismatched Pod"):
+                InitialReceiverStage(self.workload).observe(self.deployment, [self.replica_set], [pod])
+        pod = self.pod("old", deleting=True)
+        pod["metadata"]["labels"]["app"] = "other"
+        with self.assertRaisesRegex(ValueError, "Foreign or mismatched Pod"):
+            self.stage.observe(self.deployment, [self.replica_set], [pod])
+
+    def test_wrong_replica_set_owner_and_complete_selector_refuse_even_with_empty_pods(self):
+        for target, value in (("name", "wrong"), ("apiVersion", "v1")):
+            rs = deepcopy(self.replica_set)
+            rs["metadata"]["ownerReferences"][0][target] = value
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "ReplicaSet authority"):
+                self.stage.observe(self.deployment, [rs], [])
+        rs = deepcopy(self.replica_set)
+        rs["spec"]["selector"]["matchExpressions"] = [{"key": "x", "operator": "Exists"}]
+        with self.assertRaisesRegex(ValueError, "ReplicaSet selector"):
+            self.stage.observe(self.deployment, [rs], [])
+
+    def test_wrong_namespace_and_wrong_replicaset_name_do_not_drain(self):
+        pod = self.pod("old", deleting=True)
+        pod["metadata"]["namespace"] = "different"
+        with self.assertRaisesRegex(ValueError, "Invalid Pod identity"):
+            self.stage.observe(self.deployment, [self.replica_set], [pod])
+        rs = deepcopy(self.replica_set)
+        rs["metadata"]["name"] = "foreign-owned"
+        with self.assertRaisesRegex(ValueError, "ReplicaSet selector or hash"):
+            InitialReceiverStage(self.workload).observe(self.deployment, [rs], [])
+
+    def test_changed_deployment_generation_after_initial_empty_is_not_transitional(self):
+        self.assertIsNone(self.stage.observe(self.deployment, [], []))
+        self.deployment["metadata"]["generation"] = 2
+        with self.assertRaisesRegex(ValueError, "Deployment changed"):
+            self.stage.observe(self.deployment, [self.replica_set], [])
+
+    def test_changed_replica_set_generation_after_empty_pods_is_not_transitional(self):
+        self.assertIsNone(self.stage.observe(self.deployment, [self.replica_set], []))
+        self.replica_set["metadata"]["generation"] = 2
+        with self.assertRaisesRegex(ValueError, "ReplicaSet changed"):
+            self.stage.observe(self.deployment, [self.replica_set], [])
+
+    def test_noncontroller_metadata_change_is_not_normalized(self):
+        rs = deepcopy(self.replica_set)
+        rs["spec"]["template"]["metadata"]["creationTimestamp"] = None
+        self.assertIsNone(self.stage.observe(self.deployment, [rs], []))
+        bad = deepcopy(rs)
+        bad["spec"]["template"]["metadata"]["finalizers"] = ["example.test/not-authored"]
+        with self.assertRaisesRegex(ValueError, "ReplicaSet diverges"):
+            InitialReceiverStage(self.workload).observe(self.deployment, [bad], [])
 
 if __name__ == "__main__":
     unittest.main()
