@@ -1,12 +1,12 @@
 """Exercise the CLI with fake Docker/Gradle responses; start no processes."""
 
-from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(

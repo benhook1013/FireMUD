@@ -2,11 +2,11 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = tuple(ROOT / "docker" / name for name in (
@@ -54,7 +54,7 @@ def profile():
 
 def query(args, env, timeout=READ_TIMEOUT):
     try:
-        result = subprocess.run(args, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+        result = subprocess.run(args, check=False, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 timeout=timeout, text=True, encoding="utf-8", errors="strict")
     except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
@@ -156,7 +156,7 @@ def run(mode):
         else:
             # devUp owns preparation, image builds and the canonical Compose wait.
             try:
-                result = subprocess.run(["./gradlew", "devUp"], cwd=ROOT, env=env,
+                result = subprocess.run(["./gradlew", "devUp"], check=False, cwd=ROOT, env=env,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, timeout=START_TIMEOUT)
                 start_failed = result.returncode != 0

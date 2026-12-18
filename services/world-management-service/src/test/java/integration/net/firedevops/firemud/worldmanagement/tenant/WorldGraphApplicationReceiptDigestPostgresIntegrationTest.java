@@ -160,8 +160,8 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
     assertThat(graphTriggers)
         .anyMatch(value -> isEnabledGuard(value, "trg_world_graph_application_guard", graph.oid()));
     assertThat(receiptTriggers)
-        .anyMatch(
-            value -> isEnabledGuard(value, "trg_world_start_location_receipt_guard", receipt.oid()));
+        .anyMatch(value ->
+            isEnabledGuard(value, "trg_world_start_location_receipt_guard", receipt.oid()));
   }
 
   private static boolean isEnabledGuard(String metadata, String expectedName, long functionOid) {
