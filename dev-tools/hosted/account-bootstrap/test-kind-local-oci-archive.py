@@ -3,10 +3,12 @@
 import hashlib
 import io
 import json
+import stat
 import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -194,6 +196,30 @@ class LocalOciArchiveTest(unittest.TestCase):
                     member._proc_member(reader)
                 process_payload.assert_not_called()
                 self.assertEqual(reader.mock_calls, [])
+
+    def test_public_verifier_selects_guarded_uncompressed_tar_reader(self):
+        opened = Mock(spec=io.BufferedReader)
+        opened.fileno.return_value = 11
+        reader = Mock(spec=tarfile.TarFile, offset=0)
+        fake_os = Mock(O_RDONLY=0, O_NOFOLLOW=1, O_NONBLOCK=2)
+        fake_os.open.return_value = 11
+        fake_os.fdopen.return_value = nullcontext(opened)
+        fake_os.fstat.return_value = Mock(st_mode=stat.S_IFREG | 0o600, st_size=512)
+        with (
+            patch("kind_local_oci_archive.os", fake_os),
+            patch.object(tarfile, "open", return_value=nullcontext(reader)) as open_tar,
+            patch("kind_local_oci_archive._members", return_value={}) as members,
+            self.assertRaisesRegex(ValueError, "missing oci-layout or index.json"),
+        ):
+            verify_local_oci_archive(self.archive, REFERENCE, "sha256:" + "a" * 64)
+        open_tar.assert_called_once()
+        self.assertEqual(open_tar.call_args.args, ())
+        self.assertIs(open_tar.call_args.kwargs["tarinfo"], _OciTarInfo)
+        self.assertEqual(open_tar.call_args.kwargs["mode"], "r:")
+        source = open_tar.call_args.kwargs["fileobj"]
+        self.assertIsInstance(source, _OpenedArchive)
+        self.assertIs(source.source, opened)
+        members.assert_called_once_with(reader)
 
     def test_fixed_object_fields_require_canonical_spelling_not_annotation_keys(self):
         _schema({"schemaVersion": 2}, _INDEX)
