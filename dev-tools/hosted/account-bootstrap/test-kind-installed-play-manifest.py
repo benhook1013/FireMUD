@@ -1431,5 +1431,113 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         ])
 
 
+class NativeCurrentReadDeadlineTest(unittest.TestCase):
+    def test_scoped_kubectl_read_caps_and_refuses_prelaunch_at_expiry(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        kube = ["kubectl", "--request-timeout=8s"]
+
+        def serve(_connection, *, idle_seconds):
+            self.assertEqual(3, idle_seconds)
+            return world._read_current_resource_list(kube, ("pods",))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(7, 10)),
+            patch.object(world.subprocess, "check_output", return_value=b'{"items": []}') as invoke,
+        ):
+            self.assertEqual(
+                world._read_current_resource_list(kube, ("pods",)), {"items": []},
+            )
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 3, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 3, 10)
+            self.assertEqual([c.kwargs["timeout"] for c in invoke.call_args_list], [15, 3])
+            self.assertEqual(invoke.call_args.args[0], [
+                "kubectl", "--request-timeout=3000ms", "get", "pods", "-o", "json",
+            ])
+            self.assertEqual(kind_serial_hold.current_read_seconds(15), 15)
+
+
+    def test_owned_content_and_socket_reads_recompute_remaining_budget(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        commands = (
+            ["docker", "exec", "fixture-node", "ctr", "content", "get", "manifest"],
+            ["docker", "exec", "fixture-node", "stat", "/fixture/socket"],
+            ["kubectl", "exec", "fixture-pod", "--", "id", "-u"],
+        )
+        outputs = []
+
+        def serve(_connection, *, idle_seconds):
+            for command in commands:
+                outputs.append(world._read_owned_content(command))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(7, 9, 10)),
+            patch.object(world.subprocess, "check_output", side_effect=(b"manifest", b"socket", b"preflight")) as run,
+        ):
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            self.assertEqual(outputs, [b"manifest", b"socket"])
+            self.assertEqual(world._read_owned_content(commands[2]), b"preflight")
+            self.assertEqual(run.call_count, 3)
+            for call, command, timeout in zip(run.call_args_list, commands, (3, 1, 15), strict=True):
+                self.assertEqual(call.args, (command,))
+                self.assertEqual(call.kwargs, {"timeout": timeout})
+
+    def test_exact_fence_object_uses_remaining_and_refuses_before_launch(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        kube = ["kubectl", "-n", "dev", "--request-timeout=8s"]
+        selector = ("validatingadmissionpolicy", "exact-fixture-fence")
+
+        def serve(_connection, *, idle_seconds):
+            return world._read_current_resource_list(kube, selector)
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(8, 10)),
+            patch.object(world.subprocess, "check_output", return_value=b'{"kind":"ValidatingAdmissionPolicy"}') as run,
+        ):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            run.assert_called_once_with([
+                "kubectl", "-n", "dev", "--request-timeout=2000ms", "get", *selector, "-o", "json",
+            ], timeout=2)
+
+    def test_scoped_mounted_digest_preserves_input_and_uses_remaining(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        argv = ["docker", "exec", "fixture-node", "sha256sum", "/fixture/config"]
+        expected = b"fixture digest"
+        calls = []
+
+        def serve(_connection, *, idle_seconds):
+            self.assertEqual(2, idle_seconds)
+            calls.append(world._read_owned_content(argv))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(8, 10)),
+            patch.object(world.subprocess, "check_output", return_value=expected) as invoke,
+        ):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            invoke.assert_called_once_with(argv, timeout=2)
+            self.assertEqual(calls, [expected])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import socket
 import unittest
 from contextlib import nullcontext
@@ -7,14 +8,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
+from uuid import UUID
 
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
+from kind_first_open_lifecycle import read_committed_first_open
 from kind_installation_hold import private_hold_socket
 from kind_serial_hold import (
     TerminalHoldUnavailable,
+    _observe_terminal,
     _serve_serial,
     serve_bound_until_terminal,
     serve_late_pinned_installation,
+    terminal_read_seconds,
 )
 
 
@@ -250,6 +255,39 @@ class SerialHoldTest(unittest.TestCase):
             ), exact)
             self.assertGreaterEqual(len(seen), 3)
             self.assertFalse(path.exists())
+
+
+class NativeTerminalDeadlineTest(unittest.TestCase):
+    def test_exact_two_owner_reads_share_one_budget(self):
+        self.qualify((2, 3, 18, 19), [15, 2], expired=False)
+
+    def test_expiry_refuses_before_launching_second_owner_read(self):
+        self.qualify((2, 3, 20), [15], expired=True)
+
+    def qualify(self, ticks, budgets, *, expired):
+        op = UUID("11111111-1111-4111-8111-111111111111")
+        digest = "sha256:" + "1" * 64
+        calls = []
+
+        def verify(deadline):
+            def read(owner, _statement, _bindings):
+                seconds = terminal_read_seconds(deadline, 15)
+                calls.append((owner, seconds))
+                return json.dumps([str(op)] * 5 + [1, 1, 2, digest])
+
+            return read_committed_first_open(read, op, digest)
+
+        with patch("kind_serial_hold.time.monotonic", side_effect=ticks):
+            if expired:
+                with self.assertRaises(TerminalHoldUnavailable):
+                    _observe_terminal(verify, str(op), digest, 20, terminal_deadline=True)
+            else:
+                self.assertEqual(
+                    _observe_terminal(verify, str(op), digest, 20, terminal_deadline=True),
+                    (str(op), digest, "committed"),
+                )
+        self.assertEqual(calls, list(zip(("world-management-service", "game-session-service"), budgets,
+                                         strict=False)))
 
 
 if __name__ == "__main__":

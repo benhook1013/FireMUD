@@ -62,5 +62,32 @@ class FenceHttpTest(unittest.TestCase):
                 self.assertEqual([path.name for path in root.iterdir()], ["kubeconfig"])
 
 
+    def test_current_fence_consumes_bounded_owner_remaining(self):
+        import kind_serial_hold as hold
+
+        config = {
+            "clusters": [{"cluster": {"server": "https://127.0.0.1:12345", "certificate-authority-data": "Y2E="}}],
+            "users": [{"user": {"client-certificate-data": "Y2VydA==", "client-key-data": "a2V5"}}],
+        }
+
+        class Receiver:
+            def serve(self, _, *, idle_seconds):
+                return fence.read_fence_status(root, b"test", remaining=hold.current_read_seconds)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "kubeconfig").write_text(json.dumps(config), encoding="utf-8")
+            with (
+                patch.object(hold.time, "monotonic", side_effect=(1, 8, 9, 10)),
+                patch.object(fence.subprocess, "check_output", return_value=b'{"code":403}') as child,
+            ):
+                hold._serve_current(Receiver(), None, 3, 10)
+                with self.assertRaises(hold.TerminalHoldUnavailable):
+                    hold._serve_current(Receiver(), None, 3, 10)
+                child.assert_called_once()
+                self.assertEqual(child.call_args.kwargs["timeout"], 2)
+                self.assertEqual([path.name for path in root.iterdir()], ["kubeconfig"])
+
+
 if __name__ == "__main__":
     unittest.main()
