@@ -212,6 +212,14 @@ def _password(uri, principal):
     return secret.encode()
 
 
+def _encode_installed_ca(pem: bytes) -> str:
+    encoded = b64encode(pem)
+    # Match the receiving InstalledPlayCoordinationTls input bound.
+    if len(encoded) > 16_384:
+        raise ValueError("Coordination CA exceeds the installed TLS input size limit")
+    return encoded.decode("ascii")
+
+
 def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client_uris: dict[str, str],
            command_timeout_ms: int, acknowledgement_timeout_ms: int,
            owner_probe: OwnerProbeInput | None = None) -> CoordinationTransport:
@@ -249,6 +257,7 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
                 owner_probe.replica_password.encode()}) != 5
     ):
         raise ValueError("Coordination owner observer requires independent scoped credentials")
+    encoded_ca = _encode_installed_ca(files["ca.crt"])
     _verify_tls(files)
 
     acl = ["user default reset off"]
@@ -263,7 +272,7 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
             f"{prefix}REQUIRED_LOCAL_AOF_COUNT": "1",
             f"{prefix}REQUIRED_REPLICA_AOF_COUNT": "1",
             f"{prefix}ACKNOWLEDGEMENT_TIMEOUT_MILLIS": str(acknowledgement_timeout_ms),
-            f"{prefix}INSTALLED_CA_PEM_BASE64": b64encode(files["ca.crt"]).decode("ascii"),
+            f"{prefix}INSTALLED_CA_PEM_BASE64": encoded_ca,
             f"{prefix}INSTALLED_CA_SHA256": pins.sha256_by_name["ca.crt"],
         }
     env["game-session-service"].update({

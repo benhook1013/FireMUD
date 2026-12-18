@@ -68,6 +68,18 @@ def issue_leaf(directory, leaf, san=None, *, ca="ca"):
             f"{ca}.key", "-CAcreateserial", "-out", f"{leaf}.crt", "-days", "1", "-extfile", "leaf.ext")
 
 
+class InstalledCaSizeTest(unittest.TestCase):
+    def test_receiver_encoded_size_bound(self):
+        from kind_coordination_tls import _encode_installed_ca
+
+        # Inert sizing bytes; TLS certificate verification is independent.
+        at_limit = b"x" * 12_288
+        self.assertEqual(b64decode(_encode_installed_ca(at_limit)), at_limit)
+        self.assertEqual(len(_encode_installed_ca(at_limit)), 16_384)
+        with self.assertRaisesRegex(ValueError, "installed TLS input size limit"):
+            _encode_installed_ca(at_limit + b"x")
+
+
 class CoordinationTransportTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

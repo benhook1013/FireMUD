@@ -574,15 +574,14 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots, resour
             # directory-mounted Kubernetes projection publishes symbolic links.
             if target != "/app/certs" or not entry["readOnly"]:
                 raise ValueError("Game Design requires its exact read-only TLS directory")
-            _require_projected_mtls_readability(name, volume, service.get("user"), resources)
+            modes = _require_projected_mtls_readability(name, volume, service.get("user"), resources)
+            if modes is None:
+                raise ValueError(f"{name} requires a read-only projected TLS file")
             for filename in GAME_DESIGN_TLS_FILES:
-                mounts.append(
-                    {
-                        **entry,
-                        "mountPath": f"{target}/{filename}",
-                        "subPath": _projected_file(name, f"{reference}/{filename}", volume, read_only=True),
-                    }
-                )
+                mode = modes[filename]
+                if not mode & 0o400 or mode & 0o222:
+                    raise ValueError(f"{name} requires a read-only projected TLS file")
+                mounts.append({**entry, "mountPath": f"{target}/{filename}", "subPath": filename})
             continue
         if reference == INITIAL_ADMISSION_CAPABILITY and not mount["readOnly"]:
             raise ValueError(f"{name} requires a read-only initial-admission capability mount")
@@ -646,10 +645,10 @@ def _require_projected_mtls_readability(name, volume, compose_user, resources):
     modes = projected_file_modes(volume, resources)
     if any(not modes.get(path, 0) & read_bit for path in ("client.crt", "client.key", "ca.crt")):
         raise ValueError(f"{name} requires readable projected mTLS files for the configured user")
+    return modes
 
 
-def _projected_file(name, reference, volume, *, read_only=False):
-    basename = PurePosixPath(reference.split(":", 1)[1]).name
+def _projected_file(name, reference, volume):
     if "projected" in volume:
         projection = volume["projected"]
         sources = [next(iter(source.values())) for source in projection["sources"]]
@@ -657,8 +656,6 @@ def _projected_file(name, reference, volume, *, read_only=False):
         projection = volume.get("secret", volume.get("configMap", {}))
         sources = [projection]
     entries = [item for source in sources for item in source.get("items", [])]
-    if read_only:
-        entries = [item for item in entries if item["key"] == basename]
     if len(entries) != 1 or any(not source.get("items") for source in sources):
         raise ValueError(f"{name} requires one explicit projected file item for its file mount")
     entry = entries[0]
@@ -675,8 +672,6 @@ def _projected_file(name, reference, volume, *, read_only=False):
         raise ValueError(f"{name} requires a readable projected client certificate: {reference}")
     if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not (mode & 0o001):
         raise ValueError("postgres requires an executable projected entrypoint")
-    if read_only and (not mode & 0o400 or mode & 0o222):
-        raise ValueError(f"{name} requires a read-only projected TLS file")
     return entry["path"]
 
 

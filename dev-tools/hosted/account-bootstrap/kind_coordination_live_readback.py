@@ -170,7 +170,7 @@ class CoordinationOwnerReadback:
                      and pod["spec"].get("nodeName") == self.node_name,
                      "Redis member differs from its retained container or node")
             self._verify_member(readback, pod, member)
-        primary_pin = _pin(self.endpoint_pin, REDIS_PORT)
+        primary_pin = _pin(self.endpoint_pin, {REDIS_PORT})
         primary = next(pod for pod in pods if pod["metadata"]["name"] == PRIMARY_HOST)
         replica = next(pod for pod in pods if pod["metadata"]["name"] == REPLICA_HOST)
         replica_ip = _ipv4(replica["status"].get("podIP"))

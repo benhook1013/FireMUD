@@ -56,13 +56,17 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
               return true;
             }
           });
-      try (var lease = client().acquire(SCOPE, BINDING).orElseThrow()) {
-        assertThat(lease.scope()).isEqualTo(SCOPE);
-        assertThat(lease.protectedBindingId()).isEqualTo(BINDING);
-        assertThat(lease.fence()).isEqualTo(273);
-        lease.requireCurrent();
+      try {
+        try (var lease = client().acquire(SCOPE, BINDING).orElseThrow()) {
+          assertThat(lease.scope()).isEqualTo(SCOPE);
+          assertThat(lease.protectedBindingId()).isEqualTo(BINDING);
+          assertThat(lease.fence()).isEqualTo(273);
+          lease.requireCurrent();
+        }
+        assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
+      } finally {
+        transcript.cancel(true);
       }
-      assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
     }
   }
 
@@ -90,8 +94,12 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
               return true;
             }
           });
-      assertThat(client().acquire(SCOPE, BINDING)).isEmpty();
-      assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
+      try {
+        assertThat(client().acquire(SCOPE, BINDING)).isEmpty();
+        assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
+      } finally {
+        transcript.cancel(true);
+      }
     }
   }
 
@@ -115,10 +123,14 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
               return true;
             }
           });
-      try (var lease = client().acquire(SCOPE, BINDING).orElseThrow()) {
-        assertThatThrownBy(lease::requireCurrent).isInstanceOf(IllegalStateException.class);
+      try {
+        try (var lease = client().acquire(SCOPE, BINDING).orElseThrow()) {
+          assertThatThrownBy(lease::requireCurrent).isInstanceOf(IllegalStateException.class);
+        }
+        assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
+      } finally {
+        transcript.cancel(true);
       }
-      assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
     }
   }
 

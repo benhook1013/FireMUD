@@ -806,13 +806,35 @@ class KindApplicationManifestTest(unittest.TestCase):
         )
 
         volume = next(item for item in self.inputs["podVolumes"]["game-design-service"] if item["name"] == identifier)
-        ca = next(item for item in volume["secret"]["items"] if item["key"] == "ca.crt")
+        source = next(
+            resource for resource in self.inputs["resources"] if resource["metadata"]["name"] == identifier
+        )
+        ca = next(item for item in volume["secret"]["items"] if item["path"] == "ca.crt")
+        source["stringData"]["root-ca"] = source["stringData"].pop("ca.crt")
+        ca["key"] = "root-ca"
+        renamed = next(
+            obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"
+        )
+        self.assertEqual(
+            [mount["subPath"] for mount in renamed["spec"]["containers"][0]["volumeMounts"] if mount["name"] == identifier],
+            list(GAME_DESIGN_TLS_FILES),
+        )
         ca["mode"] = 0o400
         with self.assertRaisesRegex(ValueError, "requires readable projected mTLS files"):
             self.build()
         ca["mode"] = 0o644
         with self.assertRaisesRegex(ValueError, "requires a read-only projected TLS file"):
             self.build()
+        source["stringData"]["ca.crt"] = source["stringData"].pop("root-ca")
+        del volume["secret"]["items"]
+        volume["secret"]["defaultMode"] = 0o444
+        implicit = next(
+            obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"
+        )
+        self.assertEqual(
+            [mount["subPath"] for mount in implicit["spec"]["containers"][0]["volumeMounts"] if mount["name"] == identifier],
+            list(GAME_DESIGN_TLS_FILES),
+        )
 
     def test_refuses_missing_and_unsafe_inputs(self):
         for name, break_inputs, expected in (

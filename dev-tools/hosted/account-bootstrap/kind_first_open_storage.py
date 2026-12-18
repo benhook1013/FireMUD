@@ -38,6 +38,28 @@ GRANT EXECUTE ON FUNCTION {_LOCK_ROUTINE}
 TO game_session_first_open;
 """
 
+_FIRST_OPEN_WRITABLE_TABLES = (
+    'game_instances',
+    'game_session_authored_world_source_intake',
+    'game_session_authored_world_tenant_source_binding',
+    'game_session_canonical_initial_admission_attempt',
+    'game_session_canonical_initial_admission_intent',
+    'game_session_canonical_instance_launch',
+    'game_session_canonical_realm_catalog',
+    'game_session_fresh_tenant_association',
+    'game_session_run_owned_fixture_runtime_completion',
+    'game_session_runtime_family_catalog_snapshot',
+    'game_session_tenant_canonical_claim',
+    'game_session_tenant_scope_reservation',
+    'gameplay_admission_pointer',
+    'gameplay_admission_pointer_event',
+    'gameplay_tenant_shared_playable_state_namespace',
+)
+_FIRST_OPEN_GRANT_TABLES = ",\n".join(
+    f"    game_session_service.{name}" for name in _FIRST_OPEN_WRITABLE_TABLES
+)
+_FIRST_OPEN_WRITABLE_VALUES = ", ".join(f"('{name}')" for name in _FIRST_OPEN_WRITABLE_TABLES)
+
 FIRST_OPEN_ROLE_BOOTSTRAP = rf"""
 BEGIN;
 DO $fixture$
@@ -53,21 +75,7 @@ GRANT CONNECT ON DATABASE game_session_service TO game_session_first_open;
 GRANT USAGE ON SCHEMA game_session_service TO game_session_first_open;
 GRANT SELECT ON ALL TABLES IN SCHEMA game_session_service TO game_session_first_open;
 GRANT INSERT, UPDATE ON
-    game_session_service.game_instances,
-    game_session_service.game_session_authored_world_source_intake,
-    game_session_service.game_session_authored_world_tenant_source_binding,
-    game_session_service.game_session_canonical_initial_admission_attempt,
-    game_session_service.game_session_canonical_initial_admission_intent,
-    game_session_service.game_session_canonical_instance_launch,
-    game_session_service.game_session_canonical_realm_catalog,
-    game_session_service.game_session_fresh_tenant_association,
-    game_session_service.game_session_run_owned_fixture_runtime_completion,
-    game_session_service.game_session_runtime_family_catalog_snapshot,
-    game_session_service.game_session_tenant_canonical_claim,
-    game_session_service.game_session_tenant_scope_reservation,
-    game_session_service.gameplay_admission_pointer,
-    game_session_service.gameplay_admission_pointer_event,
-    game_session_service.gameplay_tenant_shared_playable_state_namespace
+{_FIRST_OPEN_GRANT_TABLES}
 TO game_session_first_open;
 GRANT USAGE ON SEQUENCE
     game_session_service.game_instances_id_seq,
@@ -93,7 +101,7 @@ WITH excluded(name) AS (VALUES
     ('gameplay_command'), ('player_command_history'), ('player_command_history_retention_sweep_state'),
     ('remote_command_coordinator'), ('remote_followup'), ('remote_followup_result'), ('resume_transcript_entry'),
     ('tick_batch'), ('tick_effect')
-)
+), writable(name) AS (VALUES {_FIRST_OPEN_WRITABLE_VALUES})
 SELECT current_user = :'role' AND session_user = current_user
     AND EXISTS (
         SELECT FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
@@ -139,6 +147,22 @@ SELECT current_user = :'role' AND session_user = current_user
             OR c.relowner = r.oid
             OR has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             OR has_any_column_privilege(c.oid, 'INSERT,UPDATE')
+    )
+    AND NOT EXISTS (
+        SELECT FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'game_session_service' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+            AND (
+                c.relowner = r.oid
+                OR has_table_privilege(c.oid, 'DELETE,TRUNCATE,TRIGGER')
+                OR (
+                    NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname)
+                    AND (
+                        has_table_privilege(c.oid, 'INSERT,UPDATE')
+                        OR has_any_column_privilege(c.oid, 'INSERT,UPDATE')
+                    )
+                )
+            )
     )
 FROM pg_roles r WHERE r.rolname = current_user;
 """
