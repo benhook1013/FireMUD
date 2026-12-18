@@ -188,6 +188,31 @@ class InstalledPlayManifestTest(unittest.TestCase):
             self.arguments["mapping"]["workloads"].keys(),
         )
 
+    def test_retained_postgres_claim_requires_witness(self):
+        first, workloads = self.arguments["retained_stages"]
+        objects = list(yaml.safe_load_all(workloads))
+        postgres = next(obj for obj in objects if obj["kind"] == "Pod" and obj["metadata"]["name"] == "postgres")
+        postgres["spec"]["volumes"].append({
+            "name": "fixture-extra-data", "persistentVolumeClaim": {"claimName": "fixture-extra-data"},
+        })
+        changed = yaml.safe_dump_all(objects, explicit_start=True).encode()
+        with self.assertRaisesRegex(ValueError, "postgres retained storage requires an exact prebound claim witness"):
+            build_installed_play_manifest(**dict(self.arguments, retained_stages=(first, changed)))
+
+    def test_world_late_pin_preserves_default_only_without_active_selector(self):
+        flag = {"FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "true"}
+        for overrides, expected in (
+            ({"SPRING_PROFILES_DEFAULT": "local-fixture"}, ["run-owned-kind-world-installation", "local-fixture"]),
+            ({"SPRING_PROFILES_DEFAULT_0": "local-fixture"}, ["run-owned-kind-world-installation", "local-fixture"]),
+            ({"SPRING_PROFILES_DEFAULT": "local-fixture", "SPRING_PROFILES_ACTIVE": "local-fixture"},
+             "run-owned-kind-world-installation"),
+        ):
+            with self.subTest(overrides=overrides):
+                container = {}
+                _configure_world_late_pin(container, {"stringData": flag | overrides})
+                profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+                self.assertEqual(profiles["include"], expected)
+
     def test_trust_and_receiver_marker_must_have_distinct_names(self):
         from kind_application_manifest import RECEIVER_MARKER
 
@@ -369,7 +394,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
-    def captured_installation(self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED"):
+    def captured_installation(self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED", automation_state=None):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
         tags = {
             "automation-scripting-service": b"A",
@@ -429,6 +454,9 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     {**family, "stateClass": entity_state, "freshDisposition": entity_disposition}
                     for family in families
                 ]
+            if workload == "automation-scripting-service" and automation_state is not None:
+                families = [{**family, "stateClass": automation_state,
+                             "freshDisposition": "STATE_CLASS_UNKNOWN_BLOCKING"} for family in families]
             if workload == social:
                 families = [{**family, "freshDisposition": "SAGA_ADOPTER_UNRESOLVED"} for family in families]
             if workload == game_session:
@@ -494,6 +522,15 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, "game-session-service S3 roster conflicts"):
             _verify_catalog_bindings(installation, capture.request_id, capture)
+
+    def test_unknown_automation_cannot_qualify_as_resolved_payload(self):
+        for state in ("UNKNOWN", "UNRESOLVED"):
+            installation, capture = self.captured_installation(automation_state=state)
+            for proposed in ("S1", "S2"):
+                with self.subTest(state=state, proposed=proposed):
+                    installation["members"][0]["families"][0]["replacementClass"] = proposed
+                    with self.assertRaisesRegex(ValueError, "Automation catalog requires owner resolution"):
+                        _verify_catalog_bindings(installation, capture.request_id, capture)
 
     def test_social_catalog_does_not_authorize_s3(self):
         installation, capture = self.captured_installation()
