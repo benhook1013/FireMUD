@@ -144,6 +144,12 @@ def _platform(document: object, *, descriptor: bool = False) -> None:
         raise ValueError("expected the linux/amd64 OCI platform")
 
 
+def _config_platform(raw: bytes) -> None:
+    document = _json_object(raw)
+    _require_canonical_fields(document, _PLATFORM_FIELDS)
+    _platform(document)
+
+
 def _matches_reference(descriptor: dict, reference: str, tag: str) -> None:
     annotations = descriptor.get("annotations")
     if not isinstance(annotations, dict):
@@ -328,7 +334,7 @@ def verify_local_oci_archive(
                 config_digest, raw_config = _read_blob(
                     tar, members, consumed, manifest.get("config"), {_CONFIG}, metadata=True
                 )
-                _platform(_json_object(raw_config))
+                _config_platform(raw_config)
                 layers = manifest.get("layers")
                 if not isinstance(layers, list) or len(layers) > _MAX_MEMBERS:
                     raise ValueError("expected a bounded array of OCI layer descriptors")

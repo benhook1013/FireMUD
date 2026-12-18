@@ -317,6 +317,8 @@ def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
 
 def incompatible_fixture_spring_profile(key: str, value: str) -> bool:
     """Accept only the fixture's existing profile selectors, without rewriting them."""
+    if key in {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"}:
+        return True
     normalized = re.sub(r"[_.\[\]-]", "", key).upper()
     if normalized == "SPRINGAPPLICATIONJSON" or normalized.startswith(
         ("SPRINGPROFILESINCLUDE", "SPRINGPROFILESGROUP")

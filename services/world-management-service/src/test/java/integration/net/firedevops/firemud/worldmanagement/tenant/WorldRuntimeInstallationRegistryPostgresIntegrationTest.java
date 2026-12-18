@@ -601,6 +601,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
             table.endsWith("_snapshot")
                 ? "world_runtime_termination_snapshot_no_truncate"
                 : "world_runtime_termination_ack_no_truncate";
+        assertEnabledBeforeTruncateTrigger(f.dsl, table, trigger);
         assertEnabledBeforeTruncateTrigger(db, table, trigger);
         for (String statement :
             List.of(

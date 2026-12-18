@@ -18,6 +18,7 @@ from kind_application_custody import FixtureInstallationCustody
 from kind_image_installation import KindImageNode, install_verified_oci_image
 from kind_local_oci_archive import (
     _INDEX,
+    _config_platform,
     _descriptor_field_spelling,
     _members,
     _OciTarInfo,
@@ -92,6 +93,18 @@ class LocalOciArchiveTest(unittest.TestCase):
                 tar.addfile(member, io.BytesIO(raw))
             for member in extras:
                 tar.addfile(member)
+
+    def test_config_platform_requires_canonical_fields(self):
+        _config_platform(json_bytes({"os": "linux", "architecture": "amd64"}))
+        _config_platform(json_bytes({
+            "os": "linux", "architecture": "amd64", "variant": "",
+            "config": {"Labels": {"OS": "user-defined"}},
+        }))
+        for field in ("os", "architecture", "variant"):
+            document = {"os": "linux", "architecture": "amd64", "variant": ""}
+            document[field.upper()] = document.pop(field)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "noncanonical field"):
+                _config_platform(json_bytes(document))
 
     def test_opened_archive_bounds_reads_and_refuses_short_reads(self):
         opened = _OpenedArchive(io.BytesIO(b"abcdefghi"), 6)

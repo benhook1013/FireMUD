@@ -57,6 +57,7 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
         )
         for state, disposition in (
             ("UNRESOLVED", "UNSUPPORTED_SOURCE_BLOCKING"),
+            ("UNRESOLVED", "SOURCE_ONLY"),
             ("NOT_PAYLOAD", "RUNTIME_EVIDENCE_BLOCKING"),
             ("UNKNOWN", "STATE_CLASS_UNKNOWN_BLOCKING"),
             ("NOT_PAYLOAD", None),
@@ -78,6 +79,7 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         self.writer = VerifiedGameSessionPod(
             "dev", "game-session-service", "pod-uid", "10.1.1.1",
             "containerd://incarnation", "game-session-replica-set", "replica-set-uid",
+            ("/bin/sh", "-ec", "test -f /run/fixture/readiness"),
         )
         self.request = UUID("1cc58b54-3d53-46bb-8ac2-9b7f618bb224")
         self.document = {

@@ -32,6 +32,7 @@ import org.junit.jupiter.api.io.TempDirFactory;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /** Exercises transport framing and failures with a simulated owner. */
 @EnabledOnOs(OS.LINUX)
@@ -185,6 +186,44 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
           assertThatThrownBy(held::exactArtifactBytes)
               .isInstanceOf(RegistryUnavailableException.class);
           assertHealthyReplacement(source);
+        });
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"CURRENT", "CLOSE"})
+  void rejectsWrongChallengeAcknowledgementAndReleasesTheScope(String command) throws Exception {
+    runWithOwner(
+        server -> {
+          try (var connection = server.accept()) {
+            var input = input(connection);
+            assertThat(input.readLine()).isEqualTo("ACQUIRE");
+            sendArtifact(connection);
+            String challenge = readScopedCommand(input, command);
+            int last = challenge.length() - 1;
+            char otherDigit = challenge.charAt(last) == '0' ? '1' : '0';
+            send(connection, "OK " + challenge.substring(0, last) + otherDigit + "\n");
+            assertThat(input.readLine()).isNull();
+          }
+          serveHealthyReplacement(server);
+        },
+        path -> {
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          try (var held = source.acquireCurrent()) {
+            assertThatThrownBy(
+                    () -> {
+                      if ("CURRENT".equals(command)) {
+                        held.requireCurrent();
+                      } else {
+                        held.close();
+                      }
+                    })
+                .isInstanceOf(RegistryUnavailableException.class)
+                .hasRootCauseMessage("Invalid hold acknowledgement");
+            assertThatThrownBy(held::exactArtifactBytes)
+                .isInstanceOf(RegistryUnavailableException.class)
+                .hasMessage("Local owner hold is closed");
+            assertHealthyReplacement(source);
+          }
         });
   }
 
