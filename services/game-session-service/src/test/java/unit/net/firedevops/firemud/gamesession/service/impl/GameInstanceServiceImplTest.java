@@ -49,6 +49,7 @@ import net.firedevops.firemud.gamesession.dto.StartSessionRequest;
 import net.firedevops.firemud.gamesession.entity.GameInstance;
 import net.firedevops.firemud.gamesession.mapper.GameInstanceMapper;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
+import net.firedevops.firemud.gamesession.service.RunOwnedWorldActivationUncertainException;
 import net.firedevops.firemud.gamesession.service.SessionStateService;
 import net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
@@ -524,6 +525,7 @@ class GameInstanceServiceImplTest {
             () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
 
     assertEquals("world activation authority unavailable", pending.getMessage());
+    assertEquals(RunOwnedWorldActivationUncertainException.class, pending.getClass());
     assertEquals(transportFailure, pending.getCause());
     assertEquals("STARTING", store.get(10L).getStatus());
     assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
@@ -565,6 +567,7 @@ class GameInstanceServiceImplTest {
             IllegalStateException.class,
             () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
 
+    assertEquals(IllegalStateException.class, refused.getClass());
     assertEquals("WORLD_ACTIVATION_REFUSED: activation refused", refused.getMessage());
     assertEquals("STARTING", store.get(10L).getStatus());
     assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
