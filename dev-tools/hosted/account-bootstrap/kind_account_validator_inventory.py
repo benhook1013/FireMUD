@@ -19,6 +19,35 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 _NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _RBAC = "rbac.authorization.k8s.io"
+INSTALLED_VALIDATOR_CACHE_AGE_SECONDS = 60
+_MAX_RUNTIME_CONFIG_BYTES = 8 * 1024
+
+
+def require_installed_game_session_verifier_cache(literal: str) -> None:
+    """Check the inventory's fixed cache policy without changing pinned bytes."""
+    def invalid():
+        return ValueError("Installed Game Session verifier cache must match the inventory policy")
+
+    def unique(pairs):
+        document = dict(pairs)
+        if len(document) != len(pairs):
+            raise invalid()
+        return document
+
+    def refuse_constant(_):
+        raise invalid()
+
+    try:
+        if len(literal) > _MAX_RUNTIME_CONFIG_BYTES or len(literal.encode("utf-8")) > _MAX_RUNTIME_CONFIG_BYTES:
+            raise invalid()
+        document = json.loads(literal, object_pairs_hook=unique, parse_constant=refuse_constant)
+    except (ValueError, RecursionError):
+        raise invalid() from None
+    if not isinstance(document, dict):
+        raise invalid()
+    value = document.get("maxCacheAgeSeconds")
+    if type(value) is not int or value != INSTALLED_VALIDATOR_CACHE_AGE_SECONDS:
+        raise invalid()
 
 
 def render_staged_account_trust(stage, api_binding, serving_ca, **inventory_inputs):
@@ -211,7 +240,7 @@ def _validator(name, pin, jwks_uri, pod_uid, pod_ip, leaf):
         "containerName": name,
         "image": pin.image,
         "jwksUri": jwks_uri,
-        "maxCacheAgeSeconds": 60,
+        "maxCacheAgeSeconds": INSTALLED_VALIDATOR_CACHE_AGE_SECONDS,
         "profiles": profiles,
         "receiverServiceUri": f"spiffe://firemud/ns/dev/sa/{name}",
         "receiverPort": 6565,

@@ -37,6 +37,16 @@ class AccountFixtureSignerInventoryTest {
     assertInvalid(spec);
   }
 
+  @Test
+  void requiresReadOnlyOnTheOwnedClaimSource() {
+    ObjectNode spec = accountPodSpec();
+    ObjectNode claim = (ObjectNode) spec.path("volumes").path(0).path("persistentVolumeClaim");
+    claim.remove("readOnly");
+    assertInvalid(spec);
+    claim.put("readOnly", false);
+    assertInvalid(spec);
+  }
+
   private static void assertInvalid(ObjectNode spec) {
     assertThatThrownBy(
             () -> AccountJwtValidatorInventorySource.rejectSigningMaterialPodSpec(spec, true))
@@ -59,7 +69,7 @@ class AccountFixtureSignerInventoryTest {
               }],
               "volumes": [{
                 "name": "signer",
-                "persistentVolumeClaim": {"claimName": "pre-v1-jwt-secret"}
+                "persistentVolumeClaim": {"claimName": "pre-v1-jwt-secret", "readOnly": true}
               }]
             }
             """);

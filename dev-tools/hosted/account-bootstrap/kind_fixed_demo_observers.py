@@ -41,6 +41,9 @@ def stage_fixed_demo_observers(
             not isinstance(value, str) or not value for value in source.private_files.values()
         ):
             raise ValueError("Fixed Demo requires the exact database and mTLS inputs")
+        # FixedDemoCatalogObserver reads the original ASCII bytes without trimming.
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", source.private_files["password"]):
+            raise ValueError("Fixed Demo database password does not match the observer startup grammar")
         sources.append((name, source))
     inputs = []
     for name, source in sources:

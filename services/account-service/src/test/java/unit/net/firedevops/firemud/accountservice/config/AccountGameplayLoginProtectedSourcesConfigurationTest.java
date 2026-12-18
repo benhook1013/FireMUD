@@ -66,7 +66,10 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
     assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, encoded, pin))
         .isInstanceOf(IllegalArgumentException.class)
         .hasNoCause();
-    assertThat(InstalledPlayCoordinationTls.options(uri, environment, "", "")).isEmpty();
+    assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, "", ""))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Installed PLAY Coordination CA trust is invalid")
+        .hasNoCause();
   }
 
   @Test

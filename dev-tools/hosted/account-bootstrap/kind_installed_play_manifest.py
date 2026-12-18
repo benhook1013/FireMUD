@@ -19,6 +19,7 @@ from kind_account_api_projection import (
     account_owned_stage_command,
     verify_account_api_projection_stage,
 )
+from kind_account_validator_inventory import require_installed_game_session_verifier_cache
 from kind_application_manifest import (
     ANNOTATION_PREFIX,
     RECEIVER_IDENTITY_ENV,
@@ -671,9 +672,19 @@ def _stage_installed_signer(deployments, baseline, capability_bytes, account_lea
     game_session = deployments["game-session-service"]["spec"]["template"]["spec"]
     if type(reader_gid) is not int or not 0 < reader_gid < 2**31:
         raise ValueError("Installed signer requires the Account reader group from its built image")
+    if not any(
+        entry.get("name") == "FIREMUD_PRE_V1_SIGNER_READER_GID" and entry.get("value") == str(reader_gid)
+        for entry in account["containers"][0]["env"]
+    ):
+        raise ValueError("Account signer reader group differs from the pinned launcher environment")
     security = account.setdefault("securityContext", {})
     if security.get("fsGroup", reader_gid) != reader_gid:
         raise ValueError("Account volume group differs from its built signer reader group")
+    verifier_literal = next(
+        entry["value"] for entry in game_session["containers"][0]["env"]
+        if entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG"
+    )
+    require_installed_game_session_verifier_cache(verifier_literal)
     signer_mounts = [
         mount for mount in account["containers"][0]["volumeMounts"]
         if mount["mountPath"] == "/var/run/secrets/firemud/jwt"

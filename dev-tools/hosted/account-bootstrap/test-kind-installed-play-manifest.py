@@ -158,6 +158,13 @@ class InstalledPlayManifestTest(unittest.TestCase):
         pins = self.arguments["receiver_inputs"]
         for workload, fields in environment.items():
             entries = [*pins[workload].literal_env, *({"name": key, "value": value} for key, value in fields.items())]
+            if workload == "game-session-service":
+                config = {
+                    "algorithm": "RS256", "jwksUri": "https://fixture.invalid/jwks",
+                    "maxCacheAgeSeconds": 60,
+                    "profiles": [{"tokenProfile": "game-session-account-delegation", "audience": "account-service"}],
+                }
+                entries[0] = {**entries[0], "value": json.dumps(config, sort_keys=True, separators=(",", ":"))}
             digest = sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             pins[workload] = replace(pins[workload], literal_env=entries, literal_env_sha256=digest)
 
@@ -176,12 +183,25 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Account reader group from its built image"):
             build_installed_play_manifest(**arguments)
         arguments["account_signer_reader_gid"] = 999
+        with self.assertRaisesRegex(ValueError, "differs from the pinned launcher environment"):
+            build_installed_play_manifest(**arguments)
+        arguments["account_signer_reader_gid"] = 27001
+        game_pin = pins["game-session-service"]
+        for value in (game_pin.literal_env[0]["value"].replace('"maxCacheAgeSeconds":60', '"maxCacheAgeSeconds":30'),
+                      "/app/fixture.json"):
+            entries = [{**game_pin.literal_env[0], "value": value}, *game_pin.literal_env[1:]]
+            digest = sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            invalid_receivers = {**pins, "game-session-service": replace(
+                game_pin, literal_env=entries, literal_env_sha256=digest,
+            )}
+            with self.assertRaisesRegex(ValueError, "verifier cache must match the inventory policy"):
+                build_installed_play_manifest(**{**arguments, "receiver_inputs": invalid_receivers})
         manifest = build_installed_play_manifest(**arguments)
         receivers = {
             name: yaml.safe_load(manifest.workload_stages[name])["spec"]["template"]["spec"]
             for name in pins
         }
-        self.assertEqual(receivers["account-service"]["securityContext"]["fsGroup"], 999)
+        self.assertEqual(receivers["account-service"]["securityContext"]["fsGroup"], 27001)
         account = receivers["account-service"]
         signer_mount, = [item for item in account["containers"][0]["volumeMounts"]
                          if item["mountPath"] == "/var/run/secrets/firemud/jwt"]
@@ -454,7 +474,10 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 "schemaOwnerId": 30, "login": "observer", "loginId": 40, "relationIds": {"example": 50},
             }).encode()
             observers[name] = FixedDemoObserverInput(
-                raw, dict.fromkeys(("ca.crt", "client.crt", "client.key", "password"), "unit-test-data"),
+                raw, {
+                    **dict.fromkeys(("ca.crt", "client.crt", "client.key"), "unit-test-data"),
+                    "password": "p" * 32,
+                },
             )
         automation = observers["automation-scripting-service"]
         missing = json.loads(automation.binding)
@@ -462,6 +485,13 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "binding does not match"):
             build_installed_play_manifest(**arguments, fixed_demo_observers={
                 **observers, "automation-scripting-service": replace(automation, binding=json.dumps(missing).encode()),
+            })
+        social = observers["social-groups-service"]
+        with self.assertRaisesRegex(ValueError, "observer startup grammar"):
+            build_installed_play_manifest(**arguments, fixed_demo_observers={
+                **observers, "social-groups-service": replace(
+                    social, private_files={**social.private_files, "password": "p" * 32 + "\n"},
+                ),
             })
         fixed = build_installed_play_manifest(**arguments, fixed_demo_observers=observers)
         self.assertEqual(fixed.workload_stages.keys(), manifest.workload_stages.keys())

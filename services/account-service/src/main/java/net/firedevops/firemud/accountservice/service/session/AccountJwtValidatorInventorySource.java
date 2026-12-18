@@ -825,6 +825,7 @@ public final class AccountJwtValidatorInventorySource {
       if (claim != null && FIXTURE_SIGNER_CLAIM.equals(text(claim.get("claimName")))) {
         if (!allowOwnedSigner
             || ownedSigner != null
+            || !Boolean.TRUE.equals(booleanValue(claim.get("readOnly")))
             || volume.size() != 2
             || name == null
             || !name.equals(dnsLabel(name))) {
