@@ -167,7 +167,7 @@ class WorldSocketManifestTest(unittest.TestCase):
 class PrivateOwnerSocketTest(unittest.TestCase):
     def test_posix_socket_readback_never_follows_a_replaced_entry(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / SOCKET_NAME
+            path = Path(directory).resolve() / SOCKET_NAME
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 with private_hold_socket(path):

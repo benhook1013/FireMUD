@@ -150,8 +150,33 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         deployments = build_receiver_deployments("fixture", self.pods, self.inputs)
         staged = deployments["game-session-service"]["spec"]["template"]["spec"]["containers"][0]
         normal = deployments["account-service"]["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(staged["readinessProbe"], readiness)
+        self.assertEqual(staged["readinessProbe"]["exec"]["command"][4:], readiness["exec"]["command"])
         self.assertNotIn("readinessProbe", normal)
+
+    def test_staged_readiness_gates_authored_argv_without_changing_startup(self):
+        (staged,) = self.pods["game-session-service"]["spec"]["containers"]
+        (normal,) = self.pods["account-service"]["spec"]["containers"]
+        argv = ["/bin/sh", "-c", 'check-ready "$$TOKEN"']
+        staged["readinessProbe"] = {"exec": {"command": argv}, "periodSeconds": 9, "timeoutSeconds": 3}
+        normal["readinessProbe"] = {"exec": {"command": ["/bin/check-ready"]}}
+        deployments = build_receiver_deployments("fixture", self.pods, self.inputs)
+        (rendered,) = deployments["game-session-service"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(rendered["command"], staged["command"])
+        probe = rendered["readinessProbe"]
+        self.assertEqual({k: v for k, v in probe.items() if k != "exec"}, {
+            "periodSeconds": 9, "timeoutSeconds": 3,
+        })
+        self.assertEqual(probe["exec"]["command"][:2], ["/bin/sh", "-ec"])
+        self.assertEqual(probe["exec"]["command"][3:], ["receiver-readiness", *argv])
+        self.assertEqual(probe["exec"]["command"][2].splitlines(), [
+            f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid || exit 1",
+            'test -n "$$FIREMUD_KIND_POD_IP" && test -n "$$FIREMUD_KIND_POD_UID" || exit 1',
+            f'test "$$(cat {RECEIVER_MOUNT}/pod-ip)" = "$$FIREMUD_KIND_POD_IP" || exit 1',
+            f'test "$$(cat {RECEIVER_MOUNT}/pod-uid)" = "$$FIREMUD_KIND_POD_UID" || exit 1',
+            'exec "$$@"',
+        ])
+        (ordinary,) = deployments["account-service"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(ordinary["readinessProbe"], normal["readinessProbe"])
 
     def test_refuses_unpinned_values_and_signing_material(self):
         name = "account-service"
@@ -179,6 +204,9 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         writer = deployments[name]["spec"]["template"]["spec"]
         self.assertEqual(writer["containers"][0]["securityContext"]["runAsUser"], 10001)
         self.assertTrue(writer["containers"][0]["securityContext"]["runAsNonRoot"])
+        authored_probe = self.pods[name]["spec"]["containers"][0]["readinessProbe"]["exec"]["command"]
+        probe = writer["containers"][0]["readinessProbe"]["exec"]["command"]
+        self.assertEqual(probe[3:], ["receiver-readiness", *authored_probe])
         with self.assertRaisesRegex(ValueError, "retained nonroot writer UID"):
             build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request)
         original = self.pods[name]["spec"]["containers"][0]

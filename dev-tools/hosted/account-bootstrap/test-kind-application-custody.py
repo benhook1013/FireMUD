@@ -47,7 +47,8 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
         with self.assertRaises(FixtureCustodyUnavailable):
             custody.cleanup(lambda: ("other", PIN, "committed"), lambda: calls.append("unexpected teardown"))
         with self.assertRaises(FixtureCustodyUnavailable):
-            other_digest = "0" * 64 if PIN != "0" * 64 else "1" * 64
+            other_digest = "sha256:" + PIN[7:-1] + ("0" if PIN[-1] != "0" else "1")
+            self.assertNotEqual(other_digest, PIN)
             custody.cleanup(
                 lambda: ("operation", other_digest, "committed"),
                 lambda: calls.append("unexpected teardown"),

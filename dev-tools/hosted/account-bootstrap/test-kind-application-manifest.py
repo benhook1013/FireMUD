@@ -59,10 +59,19 @@ def _profile():
         }
         services[name] = {key: fields[key] for key in plan["composeConfigFields"]}
         environment = services[name].get("environment", {})
-        if "FIREMUD_GRPC_WORKLOAD_NAMESPACE" in environment:
-            environment["FIREMUD_GRPC_WORKLOAD_NAMESPACE"] = "dev"
-        if "GRPC_SERVER_TLS_ENABLED" in environment:
-            environment["GRPC_SERVER_TLS_ENABLED"] = "true"
+        # Use the ordinary local-mTLS overlay values for declared inputs
+        # whose exact values the catalog reader validates; keep all other
+        # fixture data inert.
+        for key, value in {
+            "FIREMUD_GRPC_WORKLOAD_NAMESPACE": "dev",
+            "GRPC_SERVER_TLS_ENABLED": "true",
+            "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
+            "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+            "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
+            "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
+        }.items():
+            if key in environment:
+                environment[key] = value
         if environment:
             inputs["resources"].append(
                 {
@@ -177,7 +186,16 @@ class KindApplicationManifestTest(unittest.TestCase):
                     {
                         "spring": {
                             "profiles": {"include": ["run-owned-kind-runtime-catalog"]},
-                            "grpc": {"server": {"ssl": {"enabled": True}}},
+                            "grpc": {"server": {"ssl": {
+                                "enabled": True, "secure": True, "bundle": "firemud-grpc", "client-auth": "REQUIRE",
+                            }}},
+                            "ssl": {"bundle": {"pem": {"firemud-grpc": {
+                                "keystore": {
+                                    "certificate": "file:/app/certs/client.crt",
+                                    "private-key": "file:/app/certs/client.key",
+                                },
+                                "truststore": {"certificate": "file:/app/certs/ca.crt"},
+                            }}}},
                         },
                         "firemud": {
                             "auth": {"grpc": {"interceptor-enabled": True}},
@@ -500,6 +518,20 @@ class KindApplicationManifestTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "marker is reserved"):
             self.build()
+
+    def test_staged_receiver_rejects_colliding_effective_environment(self):
+        name = "game-session-service"
+        env = self.rendered["services"][name]["environment"]
+        secret = next(item for item in self.inputs["resources"]
+                      if item["metadata"]["name"] == self.inputs["environment"][name])
+        for key in ("FIREMUD_KIND_POD_IP", "FIREMUD_KIND_POD_UID"):
+            with self.subTest(key=key):
+                env[key] = secret["stringData"][key] = "not-disclosed-sentinel"
+                with self.assertRaisesRegex(ValueError, "reserved Pod identity") as caught:
+                    self.build()
+                self.assertNotIn(env[key], str(caught.exception))
+                del env[key], secret["stringData"][key]
+        self.build()
 
     def test_environment_secret_matches_current_render_without_disclosure(self):
         env = self.rendered["services"]["account-service"]["environment"]

@@ -153,11 +153,12 @@ class FixtureReceiverTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify(lambda *_: True)
 
-    def test_generated_marker_requires_verified_staged_pod(self):
+    def _stage_game_session(self):
         dep, rs, (pod,) = self.observed["game-session-service"]
         for spec in (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"]):
             container = spec["containers"][0]
             container["command"] = RECEIVER_COMMAND.copy()
+            container["readinessProbe"] = {"exec": {"command": ["/bin/check-ready"]}}
             container["env"] = [*deepcopy(RECEIVER_IDENTITY_ENV), *container["env"]]
             container["volumeMounts"] = [
                 {"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True},
@@ -167,6 +168,20 @@ class FixtureReceiverTest(unittest.TestCase):
             ]
             stage_protected_pod_uid(spec)
         pod["metadata"]["name"] = "game-session-service-fixture-abcde"
+        return pod
+
+    def test_authored_exec_probe_remains_bound_through_lineage_and_marker(self):
+        pod = self._stage_game_session()
+        lineage = self.verify(lambda *_: True)
+        proof = lineage.staged_game_session["pod-2"]
+        self.assertEqual(proof.readiness_command, ("/bin/check-ready",))
+        self.assertTrue(proof.matches(pod))
+        marker = receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=proof)
+        self.assertEqual(marker["data"], {"pod-uid": "pod-2", "pod-ip": "10.9.0.2"})
+
+    def test_generated_marker_requires_verified_staged_pod(self):
+        pod = self._stage_game_session()
+        dep, rs, _ = self.observed["game-session-service"]
         with self.assertRaises(ValueError):
             receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2")
         for spec in (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"]):
