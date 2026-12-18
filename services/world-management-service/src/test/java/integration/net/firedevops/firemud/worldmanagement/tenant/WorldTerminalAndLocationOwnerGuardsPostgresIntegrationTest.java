@@ -932,8 +932,8 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
     assertThat(truncate.definition()).contains("BEFORE TRUNCATE");
   }
 
-  private static void exerciseOperationTruncateProbe(
-      DriverManagerDataSource source, String schema) throws SQLException {
+  private static void exerciseOperationTruncateProbe(DriverManagerDataSource source, String schema)
+      throws SQLException {
     // The production table has an incoming character_location foreign key. Copy only
     // the installed trigger binding onto an empty temporary table so neither that FK
     // nor character_location's own guard can explain the observed refusal.
