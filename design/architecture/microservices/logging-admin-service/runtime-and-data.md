@@ -12,7 +12,7 @@ Logging & Admin is the operator-facing policy, audit, and observability coordina
 
 Local receipt/projection storage preparation and authenticated readback are recorded in [Player Access and Session](../../../project-management/implementation-tracking/player-access-and-session.md#logging-account-audit-receiving-preparation). The live Create RPC remains unavailable before storage, Account delivery is not automatically scheduled, and this preparation supplies no retention cleanup, historical provenance upgrade or Account recovery authority.
 
-Migration `V1005` validates its constraints, builds an ordinary unique index, and backfills the audit projection in one Flyway transaction; acquired table locks remain held until commit. The populated-schema backfill proof is historical and used quiescent fixtures; it does not establish an online-rollout guarantee. Current integration tests verify the installed constraints on a freshly migrated schema.
+Migration `V1005` validates its constraints, builds an ordinary unique index, and backfills the audit projection in one Flyway transaction; acquired table locks remain held until commit. The populated-schema backfill proof is historical and used quiescent fixtures; it does not establish an online-rollout guarantee. On a freshly migrated schema, the integration test checks that `chk_log_events_scope_tenant` rejects a tenant audit projection whose tenant key differs from its tenant ID. It also checks the later receipt digest-format and positive audit tenant-ID constraints. V1005 installs the receipt-to-projection foreign key and unique receipt projection reference, but this test does not directly exercise either constraint.
 
 ### Audit envelope and receipt retention
 

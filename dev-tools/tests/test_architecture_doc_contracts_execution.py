@@ -126,6 +126,9 @@ class ArchitectureDocContractsExecutionTest(unittest.TestCase):
             ("--skip-unit-tests",),
             ("--defer-unit-tests", "extra"),
             ("--defer-metrics-cardinality", "--defer-metrics-cardinality"),
+            ("--defer-unit-tests", "--defer-unit-tests"),
+            ("--defer-metrics-cardinality/typo",),
+            ("--defer-unit-tests/typo",),
         ):
             with self.subTest(arguments=arguments):
                 completed, calls = self.run_contract(*arguments)

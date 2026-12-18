@@ -145,6 +145,7 @@ def run(mode):
     names = services(args, env)
     rows = snapshot(env, project, names)
     start_failed = False
+    checked_start = False
     if mode == "up" and not ready(rows):
         if all(state != "failed" or pending for _, state, _, _, pending in rows):
             deadline = time.monotonic() + READY_TIMEOUT
@@ -166,12 +167,27 @@ def run(mode):
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, timeout=START_TIMEOUT)
                 start_failed = result.returncode != 0
+                checked_start = not start_failed
             except (OSError, subprocess.TimeoutExpired):
                 start_failed = True
+            if start_failed:
+                print(
+                    "Local devUp failed or timed out. Confirm the original attempt has ended and "
+                    "verify the same local Docker endpoint, Compose project and checkout before any retry.",
+                    file=sys.stderr,
+                )
             rows = snapshot(env, project, names)
     render(rows)
-    if start_failed:
-        print("Local devUp failed or timed out. For build diagnostics, run ./gradlew devUp in this project.", file=sys.stderr)
+    if mode == "up" and ready(rows) and not checked_start and not start_failed:
+        # Matching Compose labels and liveness do not prove the actual mounts
+        # or retained local mTLS material. Stay read-only rather than blindly
+        # mutating an already-running stack to try to establish that proof.
+        print(
+            "The existing stack is running, but its local mTLS profile was not verified. "
+            "Status is observational only; verify the effective certificate mounts and retained material.",
+            file=sys.stderr,
+        )
+        return 1
     return 0 if ready(rows) and not start_failed else 1
 
 

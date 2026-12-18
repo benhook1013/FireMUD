@@ -4,17 +4,23 @@ set -euo pipefail
 
 defer_unit_tests=false
 defer_metrics_cardinality=false
+invalid_options() {
+  echo "Usage: $0 [--defer-unit-tests] [--defer-metrics-cardinality]" >&2
+  exit 2
+}
+
 for arg in "$@"; do
-  case "$arg/$defer_unit_tests/$defer_metrics_cardinality" in
-    --defer-unit-tests/false/*)
+  case "$arg" in
+    --defer-unit-tests)
+      [[ "$defer_unit_tests" == false ]] || invalid_options
       defer_unit_tests=true
       ;;
-    --defer-metrics-cardinality/*/false)
+    --defer-metrics-cardinality)
+      [[ "$defer_metrics_cardinality" == false ]] || invalid_options
       defer_metrics_cardinality=true
       ;;
     *)
-      echo "Usage: $0 [--defer-unit-tests] [--defer-metrics-cardinality]" >&2
-      exit 2
+      invalid_options
       ;;
   esac
 done

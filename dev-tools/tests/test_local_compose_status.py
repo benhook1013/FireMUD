@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -42,13 +43,14 @@ class LocalComposeStatusTests(unittest.TestCase):
     def response(stdout="", code=0):
         return SimpleNamespace(stdout=stdout, returncode=code)
 
-    def test_ready_project_is_reused_and_only_requested_status_fields_are_read(self):
-        result, out, _, calls = self.fake_cli([
+    def test_ready_project_status_does_not_attest_mtls_or_dispatch(self):
+        result, out, err, calls = self.fake_cli([
             self.response("unix:///run/user/1000/docker.sock\n"),
             self.response("gateway\nredisinsight\nminio-setup\n"),
             self.response(row("gateway") + row("redisinsight", health="")),
         ])
-        self.assertEqual(result, 0)
+        self.assertEqual(result, 1)
+        self.assertIn("mTLS profile was not verified", err)
         self.assertEqual(out.splitlines(), [
             "gateway: healthy (health check passed)",
             "redisinsight: up (running without a health check)",
@@ -105,11 +107,12 @@ class LocalComposeStatusTests(unittest.TestCase):
 
     def test_present_pending_stack_polls_without_rebuild_and_is_bounded(self):
         with patch.object(cli.time, "monotonic", side_effect=[0, 1, 3]), patch.object(cli.time, "sleep") as sleep:
-            result, out, _, calls = self.fake_cli([
+            result, out, err, calls = self.fake_cli([
                 self.response("unix:///var/run/docker.sock\n"), self.response("gateway\n"),
                 self.response(row("gateway", health="starting")), self.response(row("gateway")),
             ])
-        self.assertEqual(result, 0)
+        self.assertEqual(result, 1)
+        self.assertIn("mTLS profile was not verified", err)
         self.assertIn("healthy", out)
         self.assertEqual(len(calls), 4)
         sleep.assert_called_once_with(2)
@@ -121,6 +124,21 @@ class LocalComposeStatusTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertIn("startup still pending", out)
         self.assertEqual(len(calls), 3)
+
+    def test_failed_start_has_no_ambient_retry_and_health_cannot_hide_failure(self):
+        for failure in (self.response(code=1), subprocess.TimeoutExpired("fixture devUp", 1)):
+            with self.subTest(failure=failure):
+                result, out, err, calls = self.fake_cli([
+                    self.response("unix:///var/run/docker.sock\n"), self.response("gateway\n"),
+                    self.response(), failure, self.response(row("gateway")),
+                ])
+                self.assertEqual(result, 1)
+                self.assertIn("healthy", out)
+                self.assertIn("original attempt has ended", err)
+                self.assertIn("same local Docker endpoint, Compose project and checkout", err)
+                self.assertNotIn("./gradlew", err)
+                self.assertNotIn("firemud-cli.sh", err)
+                self.assertEqual([call.args[0] for call in calls].count(["./gradlew", "devUp"]), 1)
 
     def test_status_does_not_start_or_show_diagnostics_for_healthy_services(self):
         result, out, _, calls = self.fake_cli([
