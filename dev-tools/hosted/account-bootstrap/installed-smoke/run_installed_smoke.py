@@ -329,7 +329,8 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         provision_restricted_first_open_role,
     )
     from kind_smoke_images import install_smoke_image
-    from kind_smoke_ingress import install_cache, install_held_ingress, selected_pod
+    from kind_receiver_staging import receiver_staging_pin
+    from kind_smoke_ingress import install_cache, install_held_ingress, selected_pod_observation
     from kind_smoke_scope import create_installed_smoke_scope
     from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners
     from stage_catalog_observers import stage_catalog_observers
@@ -411,13 +412,15 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     require_installed_world_ready(scope, world)
     install_held_ingress(repo, scope, backing, images)
     stage_script(repo, root, "kind_smoke_receivers.py", "apply")
+    staged = {}
     for workload in ("account-service", "game-session-service"):
-        wait_for(
-            lambda workload=workload: _staged(scope, workload, selected_pod),
+        deployment, pod = wait_for(
+            lambda workload=workload: _staged(scope, workload, selected_pod_observation, strict=True),
             _POD_BUDGET,
             f"the staged {workload} receiver",
         )
-    stage_script(repo, root, "kind_smoke_receivers.py", "qualify")
+        staged[workload] = receiver_staging_pin(deployment, pod, workload)
+    stage_script(repo, root, "kind_smoke_receivers.py", "qualify", json.dumps(staged))
     pods_ready(scope, "deployment/account-service")
     stage_script(repo, root, "kind_smoke_receivers.py", "materializer")
 
@@ -521,10 +524,12 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 )
 
 
-def _staged(scope, workload, selected_pod):
+def _staged(scope, workload, selected_pod, **options):
+    from kind_smoke_ingress import ReceiverNotVisible
+
     try:
-        return selected_pod(scope, workload)
-    except ValueError:
+        return selected_pod(scope, workload, **options)
+    except ReceiverNotVisible:
         return None
 
 

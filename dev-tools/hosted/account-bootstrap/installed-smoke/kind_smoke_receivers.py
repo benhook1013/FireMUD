@@ -31,6 +31,7 @@ from kind_installed_play_manifest import (
 from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_PATH, mount_coordination_owner
 from kind_receiver_deployments import _mount_catalog_output, catalog_capture_environment, stage_protected_pod_uid
 from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
+from kind_receiver_staging import exact_staged_receiver, receiver_pod_cohort, wait_for_staged_receivers
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
 from kind_smoke_catalog_provenance import PRIOR_ABSENCE_PROBE
@@ -415,7 +416,9 @@ def apply_receivers():
     print(apply(*objects), end="")
 
 
-def qualify_lineages():
+def qualify_lineages(staged):
+    if set(staged) != set(services):
+        raise ValueError("Exact staged receiver pins are required")
     images = json.loads((home / "images.json").read_text())
     expected_envs = json.loads((home / "env-digests.json").read_text())
     scope = json.loads((home / "account-signer-scope.json").read_text())
@@ -423,25 +426,38 @@ def qualify_lineages():
     node_container = json.loads(run(docker + ["inspect", "--type", "container", node]))[0]
     namespace_uid, node_uid = anchor["metadata"]["uid"], host["metadata"]["uid"]
 
-    def observations():
+    def observations(deadline=None):
+        def observe(*args):
+            if deadline is None:
+                return get(*args)
+            remaining = deadline - time.monotonic()
+            request_ms = int(min(remaining, 25) * 1000)
+            if request_ms <= 0:
+                raise TimeoutError("Staged receiver observation deadline elapsed")
+            command = [arg for arg in kube if not arg.startswith("--request-timeout=")]
+            command += [f"--request-timeout={request_ms}ms", "get", *args, "-o", "json"]
+            return json.loads(subprocess.check_output(command, timeout=min(remaining, 25)))
+
         result = {}
         for workload in services:
-            dep = get("-n", ns, "deployment", workload)
-            label = "firemud.dev/workload=" + workload
+            dep = observe("-n", ns, "deployment", workload)
+            if deadline is None:
+                label = "firemud.dev/workload=" + workload
+            else:
+                match = dep["spec"]["selector"]["matchLabels"]
+                label = ",".join(f"{key}={value}" for key, value in sorted(match.items()))
             (rset,) = [
                 rs
-                for rs in get("-n", ns, "rs", "-l", label)["items"]
+                for rs in observe("-n", ns, "rs", "-l", label)["items"]
                 if rs["spec"]["replicas"] == 1 and not rs["metadata"].get("deletionTimestamp")
             ]
-            pods = [
-                pod
-                for pod in get("-n", ns, "pods", "-l", label)["items"]
-                if pod["status"].get("phase") == "Running" and not pod["metadata"].get("deletionTimestamp")
-            ]
+            pods = receiver_pod_cohort(observe("-n", ns, "pods", "-l", label)["items"], strict=deadline is not None)
             result[workload] = dep, rset, pods
         return result
 
-    found = observations()
+    found = wait_for_staged_receivers(
+        observations, staged, exact_staged_receiver, seconds=15,
+    )
     pins = {}
     for workload, (dep, rset, (pod,)) in found.items():
         (container,) = pod["status"]["containerStatuses"]
@@ -986,7 +1002,7 @@ if __name__ == "__main__":
     elif sys.argv[3] == "apply":
         apply_receivers()
     elif sys.argv[3] == "qualify":
-        qualify_lineages()
+        qualify_lineages(json.loads(sys.argv[4]))
     elif sys.argv[3] == "materializer":
         materializer()
     elif sys.argv[3] == "release-game-session":
