@@ -1637,6 +1637,59 @@ class GameDesignGrpcServiceTest {
   }
 
   @Test
+  void getLaunchDescriptorDistinguishesStorageOutageFromInternalErrors() {
+    var evidence = launchEvidence(launchRequest("cp-read"));
+    UUID requestId = UUID.fromString("32345678-1234-4234-8234-123456789abc");
+    var request =
+        GetLaunchDescriptorRequest.newBuilder()
+            .setRequestId(requestId.toString())
+            .setCanonicalTenantId(CANONICAL_TENANT_ID.toString())
+            .setWorldSlug("silver-march")
+            .setControlPlaneRequestId("cp-read")
+            .setExpectedRequestDigest(evidence.requestDigest())
+            .setExpectedResultDigest(evidence.resultDigest())
+            .build();
+    Mockito.when(
+            launchDescriptorService.getLaunchDescriptor(
+                requestId,
+                CANONICAL_TENANT_ID,
+                "silver-march",
+                "cp-read",
+                evidence.requestDigest(),
+                evidence.resultDigest()))
+        .thenThrow(
+            new org.springframework.transaction.CannotCreateTransactionException(
+                "Cannot open transaction", new java.sql.SQLException("Offline", "08006")))
+        .thenThrow(
+            new org.springframework.transaction.CannotCreateTransactionException(
+                "Cannot open transaction", new java.sql.SQLException("Malformed SQL", "42000")))
+        .thenThrow(
+            new org.springframework.transaction.CannotCreateTransactionException(
+                "Cannot open transaction", new java.sql.SQLException("Offline", "08006")));
+
+    @SuppressWarnings("unchecked")
+    StreamObserver<GetLaunchDescriptorResponse> outage = Mockito.mock(StreamObserver.class);
+    var status = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+    underLaunchPeer("world-management-service", () -> service.getLaunchDescriptor(request, outage));
+    Mockito.verify(outage).onError(status.capture());
+    Mockito.verifyNoMoreInteractions(outage);
+    assertEquals(
+        io.grpc.Status.Code.UNAVAILABLE, io.grpc.Status.fromThrowable(status.getValue()).getCode());
+
+    var internal = new AtomicReference<GetLaunchDescriptorResponse>();
+    underLaunchPeer(
+        "world-management-service",
+        () -> service.getLaunchDescriptor(request, observerFor(internal)));
+    assertEquals("INTERNAL", internal.get().getError().getCode());
+
+    var otherCaller = new AtomicReference<GetLaunchDescriptorResponse>();
+    underLaunchPeer(
+        "game-session-service",
+        () -> service.getLaunchDescriptor(request, observerFor(otherCaller)));
+    assertEquals("INTERNAL", otherCaller.get().getError().getCode());
+  }
+
+  @Test
   void resolveLaunchDescriptorRejectsUnknownFieldsBeforeOwnerRead() {
     var request =
         resolveRequest("cp-unknown").toBuilder()
