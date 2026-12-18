@@ -129,8 +129,11 @@ def _catalog_family_ids(owner, catalog):
         # cannot supply owner resolution for an explicitly unresolved family.
         if owner == "entity-management-service":
             state = family.get("stateClass")
-            if state in {"UNRESOLVED", "CONDITIONAL_HOLDER"}:
+            if state in {"UNRESOLVED", "CONDITIONAL_HOLDER", "CONDITIONAL_S1_S2"}:
                 raise ValueError("Installed Entity catalog requires owner resolution for a FRESH family")
+            if state == "NOT_PAYLOAD":
+                non_payload.add(identifier)
+                continue
             if state in ("S1", "S2", "S3"):
                 resolved_entity_classes[identifier] = state
         if _blocks_s3(owner, family):

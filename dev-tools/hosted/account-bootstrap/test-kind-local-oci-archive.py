@@ -50,6 +50,18 @@ def blob_path(descriptor):
 
 
 class LocalOciArchiveTest(unittest.TestCase):
+    def test_optional_subject_must_be_descriptor_object(self):
+        subject = {"mediaType": _INDEX, "digest": "sha256:" + "a" * 64, "size": 1}
+        for media_type in (_INDEX, "application/vnd.oci.image.manifest.v1+json"):
+            for fields in ({}, {"subject": subject}):
+                _schema({"schemaVersion": 2, **fields}, media_type)
+            for value in (None, "unexpected", []):
+                with self.subTest(media_type=media_type, value=value):
+                    with self.assertRaisesRegex(TypeError, "subject descriptor must be an object"):
+                        _schema({"schemaVersion": 2, "subject": value}, media_type)
+            with self.assertRaisesRegex(ValueError, "noncanonical field"):
+                _schema({"schemaVersion": 2, "subject": {"MediaType": _INDEX}}, media_type)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
