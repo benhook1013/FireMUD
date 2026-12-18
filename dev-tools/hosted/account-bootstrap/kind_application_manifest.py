@@ -480,10 +480,11 @@ def _projected_file(name, reference, volume):
     # image-default firemud is not the owner of the projected file.
     if reference == INITIAL_ADMISSION_CAPABILITY and (type(mode) is not int or mode != 0o444):
         raise ValueError(f"{name} requires a projected initial-admission capability file with mode 0444")
-    if reference == "run:certificates/workloads/game-session-service/client.crt" and (
-        type(mode) is not int or not (mode & 0o004)
-    ):
-        raise ValueError("game-session-service requires a readable projected client certificate")
+    if reference in (
+        "run:certificates/workloads/game-session-service/client.crt",
+        "run:certificates/workloads/world-management-service/client.crt",
+    ) and (type(mode) is not int or not (mode & 0o004)):
+        raise ValueError(f"{name} requires a readable projected client certificate: {reference}")
     if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not (mode & 0o001):
         raise ValueError("postgres requires an executable projected entrypoint")
     return entry["path"]

@@ -127,7 +127,8 @@ class KindApplicationInputsTest(unittest.TestCase):
         values = self.rendered["services"]["account-service"]["environment"]
         for key in values:
             values[key] = ""
-        values["BYTE_BUDGET"] = "é" * (512 * 1024)
+        for number in range(16):
+            values[f"BYTE_BUDGET_{number}"] = "é" * (32 * 1024)
         self.resolve()
         values["OTHER_FIELD"] = "!"
         with self.assertRaises(ValueError) as raised:
@@ -135,6 +136,15 @@ class KindApplicationInputsTest(unittest.TestCase):
         self.assertEqual(
             str(raised.exception), "Generated environment Secret for account-service payload exceeds 1 MiB"
         )
+
+    def test_environment_entry_limit_counts_utf8_name_and_terminator(self):
+        values = self.rendered["services"]["account-service"]["environment"]
+        key = "BUDGET"
+        values[key] = "é" * ((128 * 1024 - len(key) - 2) // 2)
+        self.resolve()
+        values[key] += "x"
+        with self.assertRaisesRegex(ValueError, "entry for account-service exceeds 128 KiB"):
+            self.resolve()
 
     def test_cover_requires_both_exact_services_and_declared_environment(self):
         account = self.rendered["services"].pop("account-service")

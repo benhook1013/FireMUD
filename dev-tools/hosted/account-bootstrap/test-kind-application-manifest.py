@@ -243,22 +243,25 @@ class KindApplicationManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
             self.build()
 
-    def test_game_session_certificate_requires_effective_read_mode(self):
-        identifier = volume_name("run:certificates/workloads/game-session-service/client.crt")
-        volume = next(vol for vol in self.inputs["podVolumes"]["game-design-service"] if vol["name"] == identifier)
-        config = volume["configMap"]
-        item = config["items"][0]
-        config["defaultMode"] = 0o000
-        item["mode"] = 0o444
-        self.assertTrue(self.build())
-        item.pop("mode")
-        with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
-            self.build()
-        config["defaultMode"] = 0o444
-        self.assertTrue(self.build())
-        item["mode"] = 0o400
-        with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
-            self.build()
+    def test_game_design_certificates_require_effective_read_mode(self):
+        for workload in ("game-session-service", "world-management-service"):
+            with self.subTest(workload=workload):
+                self.setUp()
+                identifier = volume_name(f"run:certificates/workloads/{workload}/client.crt")
+                volume = next(vol for vol in self.inputs["podVolumes"]["game-design-service"] if vol["name"] == identifier)
+                config = volume["configMap"]
+                item = config["items"][0]
+                config["defaultMode"] = 0o000
+                item["mode"] = 0o444
+                self.assertTrue(self.build())
+                item.pop("mode")
+                with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
+                    self.build()
+                config["defaultMode"] = 0o444
+                self.assertTrue(self.build())
+                item["mode"] = 0o400
+                with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
+                    self.build()
 
     def test_cmd_probe_requires_executable_but_allows_empty_arguments(self):
         health = self.rendered["services"]["postgres"]["healthcheck"]

@@ -22,6 +22,7 @@ from kind_application_prototype import valid_image_reference
 _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_DIGEST = re.compile(r"[0-9a-f]{64}")
+_SIGNER_READER_GID = "FIREMUD_PRE_V1_SIGNER_READER_GID"
 
 
 @dataclass(frozen=True)
@@ -227,3 +228,10 @@ def _verify_literal_environment(name, pin):
     encoded = json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
     if sha256(encoded).hexdigest() != pin.literal_env_sha256:
         raise ValueError(f"{name} literal environment differs from its independent pin")
+    # The authored Account entrypoint requires a dedicated nonzero numeric
+    # reader group. The installation owner still binds this value to the backing.
+    if name == "account-service" and not any(
+        entry["name"] == _SIGNER_READER_GID and re.fullmatch(r"[1-9][0-9]{0,8}", entry["value"])
+        for entry in env
+    ):
+        raise ValueError("Account signer-reader group must match the authored literal format")
