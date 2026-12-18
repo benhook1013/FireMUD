@@ -59,6 +59,13 @@ def install_verified_oci_image(
     }
     docker = ("docker", "--host", _DOCKER_TARGET)
 
+    def run_mutator(command, timeout):
+        try:
+            return _run(command, environment, timeout)
+        except subprocess.TimeoutExpired:
+            custody.quarantine_uncertain_mutation()
+            raise
+
     def load_and_readback():
         # Kind reopens its input by pathname. Only pass a snapshot owned
         # by this invocation, never the producer's original pathname.
@@ -67,10 +74,9 @@ def install_verified_oci_image(
             _snapshot_archive(archive, snapshot)
             image = verify_local_oci_archive(snapshot, source_reference, platform_manifest_digest)
             _require_node(docker, environment, node)
-            _run(
+            run_mutator(
                 (str(kind_binary), "load", "image-archive", str(snapshot),
                  "--name", node.cluster_name, "--nodes", node.node_name),
-                environment,
                 180,
             )
         _require_node(docker, environment, node)
@@ -82,7 +88,7 @@ def install_verified_oci_image(
             # index only. Bind the missing platform alias to its verified tag.
             if not _image_digest(rows, source_reference, platform_manifest_digest):
                 raise ValueError("Fixture Kind node did not retain the verified source tag")
-            _run((*images, "tag", source_reference, image.image_reference), environment, 15)
+            run_mutator((*images, "tag", source_reference, image.image_reference), 15)
             _require_node(docker, environment, node)
             rows = _run((*images, "list"), environment, 15)
             if not _image_digest(rows, image.image_reference, platform_manifest_digest):

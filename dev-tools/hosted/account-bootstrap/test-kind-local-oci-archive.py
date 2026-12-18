@@ -204,6 +204,23 @@ class LocalOciArchiveTest(unittest.TestCase):
             with self.subTest(descriptor=descriptor), self.assertRaisesRegex(ValueError, "noncanonical field"):
                 _descriptor_field_spelling(descriptor)
 
+    def test_oci_annotations_require_string_maps_at_documents_and_descriptors(self):
+        validators = (
+            lambda document: _schema({"schemaVersion": 2, **document}, _INDEX),
+            lambda document: _schema({"schemaVersion": 2, **document}, MANIFEST),
+            _descriptor_field_spelling,
+            lambda document: _schema({"schemaVersion": 2, "subject": document}, _INDEX),
+        )
+        for validate in validators:
+            validate({})
+            validate({"annotations": {}})
+            annotations = {"example.Name": "", "example.name": "unchanged 雪"}
+            validate({"annotations": annotations})
+            self.assertEqual(annotations, {"example.Name": "", "example.name": "unchanged 雪"})
+            for invalid in (None, [], "annotation", {"example": 7}, {"example": None}, {7: "string"}):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "map strings to strings"):
+                    validate({"annotations": invalid})
+
     def test_unambiguous_full_reference_and_platform_required(self):
         def duplicate(index):
             index["manifests"].append(index["manifests"][0])

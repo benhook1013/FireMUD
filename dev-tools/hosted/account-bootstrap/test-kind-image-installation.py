@@ -137,6 +137,7 @@ class KindImageInstallationTest(unittest.TestCase):
             patch("kind_image_installation._run", side_effect=self.after_tag(
                 self.cri_absent(), inspect, self.cri_status(), inspect,
             )) as run,
+            patch("kind_image_installation.time.monotonic", return_value=0),
             patch("kind_image_installation.time.sleep") as pause,
         ):
             self.assertEqual(self.install(), self.image)
@@ -161,6 +162,7 @@ class KindImageInstallationTest(unittest.TestCase):
                 self.subTest(error=error, needs_tag=needs_tag),
                 patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
                 patch("kind_image_installation._run", side_effect=self.after_tag(error, needs_tag=needs_tag)) as run,
+                patch("kind_image_installation.time.monotonic", return_value=0),
                 patch("kind_image_installation.time.sleep") as pause,
                 self.assertRaises(type(error)),
             ):
@@ -183,6 +185,7 @@ class KindImageInstallationTest(unittest.TestCase):
                 self.subTest(count=count, error=error),
                 patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
                 patch("kind_image_installation._run", side_effect=self.after_tag(*responses)) as run,
+                patch("kind_image_installation.time.monotonic", return_value=0),
                 patch("kind_image_installation.time.sleep"),
                 self.assertRaises(error),
             ):

@@ -324,6 +324,7 @@ def _configure_runtime_catalog_reader(container, name, secret):
     fixed_inputs = {
         "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
         "GRPCSERVERTLSENABLED": "true",
+        "SPRINGGRPCSERVERSSLENABLED": "true",
         "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
     }
     observed = set()
@@ -337,7 +338,10 @@ def _configure_runtime_catalog_reader(container, name, secret):
             raise ValueError(f"{name} runtime catalog settings collide with a declared input")
         observed.add(normalized)
     settings = {
-        "spring": {"profiles": {"include": [RUNTIME_CATALOG_PROFILE]}},
+        "spring": {
+            "profiles": {"include": [RUNTIME_CATALOG_PROFILE]},
+            "grpc": {"server": {"ssl": {"enabled": True}}},
+        },
         "firemud": {
             "auth": {"grpc": {"interceptor-enabled": True}},
             "grpc": {"workload-namespace": "dev"},

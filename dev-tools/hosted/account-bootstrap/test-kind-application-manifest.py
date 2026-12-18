@@ -175,7 +175,10 @@ class KindApplicationManifestTest(unittest.TestCase):
                 self.assertEqual(
                     json.loads(environment[0]["value"]),
                     {
-                        "spring": {"profiles": {"include": ["run-owned-kind-runtime-catalog"]}},
+                        "spring": {
+                            "profiles": {"include": ["run-owned-kind-runtime-catalog"]},
+                            "grpc": {"server": {"ssl": {"enabled": True}}},
+                        },
                         "firemud": {
                             "auth": {"grpc": {"interceptor-enabled": True}},
                             "grpc": {"workload-namespace": "dev"},
@@ -215,14 +218,27 @@ class KindApplicationManifestTest(unittest.TestCase):
             "social-groups-service", "world-management-service",
         ):
             with self.subTest(service=service):
-                for key in ("GRPC_SERVER_TLS_ENABLED", "GRPCSERVERTLSENABLED"):
+                for key in (
+                    "GRPC_SERVER_TLS_ENABLED",
+                    "GRPCSERVERTLSENABLED",
+                    "SPRING_GRPC_SERVER_SSL_ENABLED",
+                    "spring.grpc.server.ssl.enabled",
+                ):
                     with self.assertRaisesRegex(ValueError, "runtime catalog settings collide"):
                         _configure_runtime_catalog_reader({}, service, {"stringData": {key: "false"}})
-                container = {}
-                _configure_runtime_catalog_reader(
-                    container, service, {"stringData": {"GRPC_SERVER_TLS_ENABLED": "true"}},
-                )
-                self.assertEqual(container["env"][0]["name"], "SPRING_APPLICATION_JSON")
+                for secret in (
+                    None,
+                    {"stringData": {
+                        "GRPC_SERVER_TLS_ENABLED": "true",
+                        "SPRING_GRPC_SERVER_SSL_ENABLED": "true",
+                    }},
+                ):
+                    container = {}
+                    _configure_runtime_catalog_reader(container, service, secret)
+                    (override,) = container["env"]
+                    self.assertEqual(override["name"], "SPRING_APPLICATION_JSON")
+                    settings = json.loads(override["value"])
+                    self.assertIs(settings["spring"]["grpc"]["server"]["ssl"]["enabled"], True)
 
     def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):

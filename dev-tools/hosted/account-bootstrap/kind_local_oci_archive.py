@@ -106,14 +106,25 @@ def _require_canonical_fields(document: dict, names: tuple[str, ...]) -> None:
             raise ValueError("noncanonical field in OCI JSON")
 
 
+def _require_annotation_map(document: dict) -> None:
+    # Optional means absent or an empty map, not an explicit null.
+    annotations = document.get("annotations", {})
+    if not isinstance(annotations, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str) for key, value in annotations.items()
+    ):
+        raise ValueError("OCI annotations must map strings to strings")
+
+
 def _descriptor_field_spelling(document: dict) -> None:
     _require_canonical_fields(document, _DESCRIPTOR_FIELDS)
+    _require_annotation_map(document)
     if isinstance(platform := document.get("platform"), dict):
         _require_canonical_fields(platform, _PLATFORM_FIELDS)
 
 
 def _schema(document: dict, media_type: str) -> None:
     _require_canonical_fields(document, _INDEX_FIELDS if media_type == _INDEX else _MANIFEST_FIELDS)
+    _require_annotation_map(document)
     if isinstance(subject := document.get("subject"), dict):
         _descriptor_field_spelling(subject)
     if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 2:

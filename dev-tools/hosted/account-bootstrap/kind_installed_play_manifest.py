@@ -37,7 +37,13 @@ from kind_world_socket_backing import (
     world_socket_backing,
 )
 
-_WORLD_CATALOG_CONTRACT = "world-runtime-family-catalog/v1"
+_CAPTURED_CATALOG_CONTRACTS = {
+    "automation-scripting-service": "automation-runtime-family-catalog/v1",
+    "entity-management-service": "entity-runtime-family-catalog/v1",
+    "game-session-service": "game-session-runtime-family-catalog/v1",
+    "social-groups-service": "social-runtime-family-catalog/v1",
+    WORLD_NAME: "world-runtime-family-catalog/v1",
+}
 _DATA = {"postgres", "redis-coord", "redis-cache", "minio", "minio-setup"}
 _RECEIVERS = {"account-service", "game-session-service"}
 _COMPOSE_ACCOUNT_MOUNTS = {TRUST_ROOT, "/pre-v1-fixtures/api-token", "/pre-v1/pre-v1-account-entrypoint.sh"}
@@ -332,14 +338,14 @@ def _verify_catalog_bindings(installation, request_id, captured):
         if len(owners) != 1:
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
         member = owners[0]
-        if workload == WORLD_NAME and member["ownerId"] != WORLD_NAME:
+        if member["ownerId"] != workload:
             raise ValueError(f"Installation does not bind the canonical {workload} owner")
         captured_source_ids = {
             entry["sourceId"]
             for entry in member["catalogSources"]
             if entry["epoch"] == str(epoch)
             and entry["digest"] == digest
-            and (workload != WORLD_NAME or entry["contract"] == _WORLD_CATALOG_CONTRACT)
+            and entry["contract"] == _CAPTURED_CATALOG_CONTRACTS[workload]
         }
         if not captured_source_ids:
             raise ValueError(f"Installation does not bind the installed {workload} catalog")

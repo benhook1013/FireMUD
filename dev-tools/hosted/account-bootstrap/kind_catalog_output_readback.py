@@ -98,9 +98,9 @@ def captured_catalog_bindings(captured):
 
 
 def _blocks_s3(owner, family):
-    # Automation's owner contract has no S3 disposition. Preserve its
-    # retained facts, but never infer replacement authority from their IDs.
-    if owner == "automation-scripting-service":
+    # Neither owner catalog declares S3. Keep those source facts without
+    # allowing the installation declaration to supply missing S3 authority.
+    if owner in {"automation-scripting-service", "social-groups-service"}:
         return True
     state = family.get("stateClass")
     disposition = family.get("freshDisposition")
@@ -129,7 +129,7 @@ def _catalog_family_ids(owner, catalog):
         # cannot supply owner resolution for an explicitly unresolved family.
         if owner == "entity-management-service":
             state = family.get("stateClass")
-            if state == "UNRESOLVED":
+            if state in {"UNRESOLVED", "CONDITIONAL_HOLDER"}:
                 raise ValueError("Installed Entity catalog requires owner resolution for a FRESH family")
             if state in ("S1", "S2", "S3"):
                 resolved_entity_classes[identifier] = state
