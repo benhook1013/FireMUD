@@ -196,6 +196,16 @@ class InstalledPlayManifestTest(unittest.TestCase):
             )}
             with self.assertRaisesRegex(ValueError, "verifier cache must match the inventory policy"):
                 build_installed_play_manifest(**{**arguments, "receiver_inputs": invalid_receivers})
+        account = pins["account-service"]
+        literals = [*account.literal_env, {"name": "SPRING_PROFILES_INCLUDE_0", "value": "local-fixture"}]
+        alternate = replace(
+            account, literal_env=literals,
+            literal_env_sha256=sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        )
+        with self.assertRaisesRegex(ValueError, "account-service installed signer requires its exact authored"):
+            build_installed_play_manifest(**{
+                **arguments, "receiver_inputs": {**pins, "account-service": alternate},
+            })
         manifest = build_installed_play_manifest(**arguments)
         receivers = {
             name: yaml.safe_load(manifest.workload_stages[name])["spec"]["template"]["spec"]
