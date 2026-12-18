@@ -186,6 +186,12 @@ def _validate(exact_bytes, request_id, *, include_bindings=False):
         catalog = _verify_frame(owner, request_id, source, value)
         if include_bindings:
             payload, non_payload, blocking, resolved = _catalog_family_ids(owner, catalog)
+            if owner == "automation-scripting-service" and any(
+                family.get("stateClass") in ("UNKNOWN", "UNRESOLVED")
+                or family.get("freshDisposition") == "STATE_CLASS_UNKNOWN_BLOCKING"
+                for family in catalog["families"]
+            ):
+                raise ValueError("Installed Automation catalog requires owner resolution for a FRESH family")
             bindings[owner] = source["catalogEpoch"], source["catalogDigest"], payload, non_payload, blocking, resolved
     return bindings
 
