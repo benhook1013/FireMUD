@@ -63,6 +63,30 @@ test('priority label starts full exact-merge scope for an otherwise unchanged st
   assert.deepEqual(await run('synchronize', []), { run_smoke_full: 'false' });
 });
 
+test('stacked preview reconciliation requires a selected merge image refresh', async () => {
+  const marker = '            for (const {tuple, pullRequest} of refreshTargets) {';
+  const start = workflow.indexOf(marker);
+  const end = workflow.indexOf('            if (dispatchFailures.length)', start);
+  assert.ok(start >= 0 && end > start);
+  const run = new (Object.getPrototypeOf(async function () {}).constructor)(
+    'refreshTargets', 'hasRuntimeChange', 'isPreviewEligible', 'dispatch', 'core',
+    workflow.slice(start, end),
+  );
+  for (const [baseRef, labeled, runtimeChanged, expected] of [
+    ['stack/parent', true, false, []],
+    ['stack/parent', true, true, ['pr-runtime-base-refresh', 'preview-deploy']],
+    ['stack/parent', false, true, []],
+    ['develop', false, false, ['preview-deploy']],
+  ]) {
+    const requests = [];
+    const pullRequest = { labels: labeled ? [{ name: 'preview:priority' }] : [] };
+    const tuple = { prNumber: 9, baseRef, baseSha: 'base', headSha: 'head', mergeSha: 'merge' };
+    await run([{ tuple, pullRequest }], async () => runtimeChanged,
+      () => baseRef === 'develop' || labeled, async type => requests.push(type), { info() {} });
+    assert.deepEqual(requests, expected);
+  }
+});
+
 test('Smoke preservation accepts exact current or historical full evidence, not a stacked no-op', () => {
   const filter = assessor.match(/--arg target "Record protected Smoke target \$\{BASE_REF\}" '([\s\S]*?)'\s*<<<"\$\{job_json\}"/)[1];
   const completed = (name, conclusion = 'success') => ({ name, status: 'completed', conclusion });

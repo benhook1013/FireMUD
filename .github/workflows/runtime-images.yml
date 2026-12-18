@@ -75,6 +75,9 @@ jobs:
                   (!native && !sameRepo(live.head?.repo)) ||
                   live.head?.sha !== head || live.base?.ref !== baseRef || live.base?.sha !== base ||
                   live.mergeable !== true || live.merge_commit_sha !== merge) return false;
+              // Cancel typed refreshes only while the live PR still qualifies for refresh.
+              if (!native && !["main", "develop"].includes(baseRef) &&
+                  !(live.labels ?? []).some((label) => label?.name === "preview:priority")) return false;
               const {data: ref} = await github.rest.git.getRef({...context.repo, ref: `heads/${baseRef}`});
               return ref.ref === `refs/heads/${baseRef}` && ref.object?.sha === base;
             }
@@ -1200,9 +1203,11 @@ jobs:
               };
               // Stacked PRs need no Smoke: only main gates on it, and only
               // develop or preview:priority PRs publish images for previews.
-              const smokeNeeded = ["main", "develop"].includes(tuple.baseRef) ||
+              const protectedBase = ["main", "develop"].includes(tuple.baseRef);
+              const smokeNeeded = protectedBase ||
                 (pullRequest.labels ?? []).some((label) => label?.name === "preview:priority");
-              if (smokeNeeded && await hasRuntimeChange(pullRequest)) {
+              const refreshNeeded = smokeNeeded && await hasRuntimeChange(pullRequest);
+              if (refreshNeeded) {
                 // The receiver's concurrency group collapses duplicates and it
                 // skips the build when the pr-merge tags already exist.
                 core.info(`Dispatching PR runtime refresh for #${tuple.prNumber} (${tuple.baseRef} / ${tuple.mergeSha}).`);
@@ -1212,6 +1217,11 @@ jobs:
               }
               if (!isPreviewEligible(pullRequest)) {
                 core.info(`Skipping preview deploy reconciliation for #${tuple.prNumber}: target is not preview-eligible.`);
+                continue;
+              }
+              // Only protected bases can reuse base images for an unchanged runtime.
+              if (!protectedBase && !refreshNeeded) {
+                core.info(`Skipping preview deploy reconciliation for #${tuple.prNumber}: no merge image refresh was selected.`);
                 continue;
               }
               core.info(`Dispatching preview deploy reconciliation for #${tuple.prNumber} (${tuple.baseSha} / ${tuple.headSha} / ${tuple.mergeSha}).`);

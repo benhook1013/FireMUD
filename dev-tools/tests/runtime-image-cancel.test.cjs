@@ -22,6 +22,7 @@ const live = {
   head: { sha: head, repo: repoIdentity },
   base: { sha: base, ref, repo: repoIdentity },
   merge_commit_sha: merge,
+  labels: [{ name: 'preview:priority' }],
 };
 
 async function evaluate({
@@ -67,7 +68,7 @@ async function evaluate({
 
 test('a current tuple keeps same-merge and newer runs, and refresh keeps native runs', async () => {
   assert.deepEqual(await evaluate(), [19]);
-  assert.deepEqual(await evaluate({ native: true }), [19, 12]);
+  assert.deepEqual(await evaluate({ native: true, pulls: [{ ...live, labels: [] }] }), [19, 12]);
 });
 
 test('cancellation requires a current clean PR, current branch ref, and ordered merge parents', async () => {
@@ -87,6 +88,14 @@ test('the PR identity is rechecked after listing runs', async () => {
   assert.deepEqual(await evaluate({
     pulls: [live, { ...live, base: { ...live.base, sha: other } }],
   }), []);
+});
+
+test('typed refresh does not cancel older runs for an unlabeled stacked PR', async () => {
+  assert.deepEqual(await evaluate({ pulls: [{ ...live, labels: [] }] }), []);
+});
+
+test('typed refresh stops cancelling when priority is removed during a recheck', async () => {
+  assert.deepEqual(await evaluate({ pulls: [live, { ...live, labels: [] }] }), []);
 });
 
 test('labels do not own cancellation', () => {
