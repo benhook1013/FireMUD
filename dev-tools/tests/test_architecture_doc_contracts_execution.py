@@ -103,8 +103,30 @@ class ArchitectureDocContractsExecutionTest(unittest.TestCase):
         ]
         self.assertEqual([["-"], *expected_python_calls], calls)
 
+    def test_full_ci_defers_only_discovery_modules_and_the_separately_gated_metrics_scan(
+        self,
+    ) -> None:
+        completed, calls = self.run_contract("--defer-unit-tests", "--defer-metrics-cardinality")
+
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        self.assertEqual(
+            [
+                ["-"],
+                *(
+                    [path]
+                    for path in ARCHITECTURE_ALWAYS_RUN_COMMANDS
+                    if path != "dev-tools/observability/check-metrics-cardinality.py"
+                ),
+            ],
+            calls,
+        )
+
     def test_invalid_modes_fail_before_running_contracts(self) -> None:
-        for arguments in (("--skip-unit-tests",), ("--defer-unit-tests", "extra")):
+        for arguments in (
+            ("--skip-unit-tests",),
+            ("--defer-unit-tests", "extra"),
+            ("--defer-metrics-cardinality", "--defer-metrics-cardinality"),
+        ):
             with self.subTest(arguments=arguments):
                 completed, calls = self.run_contract(*arguments)
 

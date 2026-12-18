@@ -16,8 +16,10 @@ permissions:
 # not even by a manual or scheduled run on the same ref: pushes land faster than a
 # run finishes, and cancelling left develop without a verdict (12 Dec 2026).
 # GitHub keeps the running run and only the newest pending one.
+# PR events may arrive out of order. Only duplicates of the exact event
+# comparison share a cancelling group; incomplete tuples are isolated.
 concurrency:
-  group: security-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && format('metadata-{0}', github.run_id) || 'required' }}
+  group: security-${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.number && github.event.pull_request.base.sha && github.event.pull_request.head.sha && format('pr-{0}-base-{1}-head-{2}', github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.head.sha) || format('unbound-pr-run-{0}', github.run_id)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && format('metadata-{0}', github.run_id) || 'required' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

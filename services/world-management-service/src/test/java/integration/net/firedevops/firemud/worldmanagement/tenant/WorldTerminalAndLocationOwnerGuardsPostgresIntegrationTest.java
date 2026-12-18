@@ -73,6 +73,8 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
       TerminalFunctionMetadata terminal = terminalFunctionMetadata(dsl, schema);
       assertThat(terminal.publicExecuteGrant()).isFalse();
       assertThat(terminal.securityDefiner()).isTrue();
+      assertThat(terminal.triggerEnabled()).isEqualTo("O");
+      assertThat(terminal.triggerFunctionOid()).isEqualTo(terminal.functionOid());
       exerciseTerminalAffectedUnitProbe(source, schema, terminal.functionSource());
 
       LocationFunctionMetadata location = locationFunctionMetadata(dsl, schema);
@@ -88,6 +90,14 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
           source, schema, location.functionSource(), false, true, true, true);
 
       assertLocationRetentionGuards(dsl, schema);
+      TriggerMetadata operationTruncate =
+          triggerMetadata(
+              dsl,
+              schema,
+              "world_canonical_initial_player_location_operation",
+              OPERATION_TRUNCATE_TRIGGER);
+      assertThat(operationTruncate.enabled()).isEqualTo("O");
+      assertThat(operationTruncate.definition()).contains("BEFORE TRUNCATE");
       assertSqlState(
           source,
           "TRUNCATE TABLE \""
