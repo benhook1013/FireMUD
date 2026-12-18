@@ -329,8 +329,8 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         provision_restricted_first_open_role,
     )
     from kind_smoke_images import install_smoke_image
-    from kind_receiver_staging import receiver_staging_pin
-    from kind_smoke_ingress import install_cache, install_held_ingress, selected_pod_observation
+    from kind_receiver_staging import InitialReceiverStage, receiver_staging_pin
+    from kind_smoke_ingress import initial_receiver_observation, install_cache, install_held_ingress
     from kind_smoke_scope import create_installed_smoke_scope
     from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners
     from stage_catalog_observers import stage_catalog_observers
@@ -414,8 +414,12 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     stage_script(repo, root, "kind_smoke_receivers.py", "apply")
     staged = {}
     for workload in ("account-service", "game-session-service"):
+        stage = InitialReceiverStage(workload)
+        stage_deadline = time.monotonic() + _POD_BUDGET
         deployment, pod = wait_for(
-            lambda workload=workload: _staged(scope, workload, selected_pod_observation, strict=True),
+            lambda workload=workload, stage=stage, deadline=stage_deadline: initial_receiver_observation(
+                scope, workload, stage, deadline,
+            ),
             _POD_BUDGET,
             f"the staged {workload} receiver",
         )
@@ -522,15 +526,6 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                     + json.dumps({**before_open, "fixture": scope.name, "cleanup": "authenticated"}, sort_keys=True),
                     file=sys.stderr,
                 )
-
-
-def _staged(scope, workload, selected_pod, **options):
-    from kind_smoke_ingress import ReceiverNotVisible
-
-    try:
-        return selected_pod(scope, workload, **options)
-    except ReceiverNotVisible:
-        return None
 
 
 def read_cleanup_record(path):
