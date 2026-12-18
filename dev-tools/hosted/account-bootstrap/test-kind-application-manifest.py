@@ -227,10 +227,47 @@ class KindApplicationManifestTest(unittest.TestCase):
         volume["configMap"] = {"name": projection["secretName"], "items": [item]}
         del volume["secret"]
         item["mode"] = 0o444
-        self.assertTrue(self.build())
+        config = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": projection["secretName"], "namespace": NAMESPACE},
+            "immutable": True,
+            "data": {item["key"]: "inert"},
+        }
+        self.inputs["resources"].append(config)
+        manifest = self.build()
+        self.assertIn(config, manifest)
+        pod = next(obj for obj in manifest if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service")
+        self.assertIn(volume, pod["spec"]["volumes"])
         item["mode"] = 0o644
         with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
             self.build()
+
+    def test_game_session_certificate_requires_effective_read_mode(self):
+        identifier = volume_name("run:certificates/workloads/game-session-service/client.crt")
+        volume = next(vol for vol in self.inputs["podVolumes"]["game-design-service"] if vol["name"] == identifier)
+        config = volume["configMap"]
+        item = config["items"][0]
+        config["defaultMode"] = 0o000
+        item["mode"] = 0o444
+        self.assertTrue(self.build())
+        item.pop("mode")
+        with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
+            self.build()
+        config["defaultMode"] = 0o444
+        self.assertTrue(self.build())
+        item["mode"] = 0o400
+        with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
+            self.build()
+
+    def test_cmd_probe_requires_executable_but_allows_empty_arguments(self):
+        health = self.rendered["services"]["postgres"]["healthcheck"]
+        health["test"] = ["CMD", ""]
+        with self.assertRaisesRegex(ValueError, "unsupported Compose healthcheck command"):
+            self.build()
+        health["test"] = ["CMD", "check-health", ""]
+        pod = next(obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "postgres")
+        self.assertEqual(pod["spec"]["containers"][0]["readinessProbe"]["exec"]["command"], ["check-health", ""])
 
     def test_required_startup_overrides_cannot_fall_back_to_image_defaults(self):
         for name, field in (

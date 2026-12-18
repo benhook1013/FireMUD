@@ -13,9 +13,13 @@ _ENV_KEY = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
 _ACCESS_MODES = {"ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"}
 _PROJECTED_KINDS = {"configMap": "ConfigMap", "secret": "Secret"}
 _MAX_PROJECTED_PAYLOAD_BYTES = 1024 * 1024
-# Bounds from the pinned kubelet's projected-volume AtomicWriter.
+# The pinned kubelet's AtomicWriter joins each relative file path to
+# an absolute directory under its default root. Deduct 512 bytes from the
+# Linux path budget for the root, Pod UID, volume plugin/name, timestamp
+# directory, separators and terminator. This fixture does not qualify
+# deployments with a custom kubelet root.
 _MAX_PROJECTED_COMPONENT_BYTES = 255
-_MAX_PROJECTED_PATH_BYTES = 4096
+_MAX_PROJECTED_PATH_BYTES = 4096 - 512
 _MAX_STORAGE_BYTES = (1 << 63) - 1
 _NANOS_PER_BYTE = 10**9
 _STORAGE_DECIMAL_POWERS = {"": 0, "n": -9, "u": -6, "m": -3, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
