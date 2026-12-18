@@ -250,7 +250,11 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             result[name]["spec"]["template"]["spec"]["containers"][0]["env"],
             RECEIVER_IDENTITY_ENV + allowed,
         )
-        ordinary = [*pin.literal_env, {"name": "SPRING_PROFILES_ACTIVE", "value": "prod"}]
+        ordinary = [
+            *pin.literal_env,
+            {"name": "SPRING_PROFILES_ACTIVE", "value": "prod"},
+            {"name": "SPRING_PROFILES_INCLUDE", "value": "observability"},
+        ]
         self.inputs[name] = replace(pin, literal_env=ordinary, literal_env_sha256=pinned_digest(ordinary))
         result = build_receiver_deployments("dev", self.pods, self.inputs)
         self.assertEqual(
