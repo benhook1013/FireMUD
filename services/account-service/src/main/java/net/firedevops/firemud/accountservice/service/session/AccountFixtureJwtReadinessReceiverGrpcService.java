@@ -13,6 +13,7 @@ import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwne
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.InventoryUnavailableException;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
+import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
 import org.jooq.exception.DataAccessException;
 import org.springframework.transaction.TransactionSystemException;
 
@@ -88,7 +89,7 @@ final class AccountFixtureJwtReadinessReceiverGrpcService
       response.onError(Status.PERMISSION_DENIED.asRuntimeException());
     } catch (AccountJwtReadinessProbeOwnerProtoMapper.InvalidOwnerReadRequestException invalid) {
       response.onError(Status.INVALID_ARGUMENT.asRuntimeException());
-    } catch (VerificationUnavailableException unavailable) {
+    } catch (VerificationUnavailableException | SourceUnavailableException unavailable) {
       response.onError(
           Status.UNAVAILABLE
               .withDescription("Fixture JWKS source unavailable")
