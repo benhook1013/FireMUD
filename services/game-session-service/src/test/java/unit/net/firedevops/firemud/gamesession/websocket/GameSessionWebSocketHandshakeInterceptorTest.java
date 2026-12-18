@@ -108,7 +108,6 @@ class GameSessionWebSocketHandshakeInterceptorTest {
         .isTrue();
     assertThat(recoveredAttributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
         .isInstanceOf(AuthenticatedDirectTextIngress.class);
-    assertFixtureAccepted(configured, leaf);
 
     assertFixtureRefused(configured, fixtureWebSocketRequest(8444, new byte[] {6}));
     assertFixtureRefused(configured, fixtureWebSocketRequest(8080, leaf));
@@ -120,6 +119,7 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     when(activeCapability.runId()).thenReturn("next-synthetic-run");
     assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
     when(activeCapability.runId()).thenReturn("active");
+    assertFixtureAccepted(configured, leaf);
 
     for (var invalid :
         List.of(

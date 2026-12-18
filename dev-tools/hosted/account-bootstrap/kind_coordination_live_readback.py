@@ -8,7 +8,9 @@ from pathlib import PurePosixPath
 from uuid import UUID, uuid4
 
 from kind_application_custody import OwnerImageIdentity, verify_fixed_pod_incarnations
-from kind_coordination_tls import PRIMARY_HOST, REDIS_IMAGE, REDIS_PORT, REDIS_ROOT, REPLICA_HOST, CoordinationTransport
+from kind_coordination_tls import (
+    GAME_SESSION_PREFIX, PRIMARY_HOST, REDIS_IMAGE, REDIS_PORT, REDIS_ROOT, REPLICA_HOST, CoordinationTransport,
+)
 from kind_endpoint_readback import (
     _complete_items,
     _ipv4,
@@ -134,9 +136,15 @@ class CoordinationOwnerReadback:
 
     def __call__(self) -> CoordinationProtection:
         self.require_exclusion()
+        scope = self.protection.scope
+        _require(
+            self.transport.client_env.get("game-session-service", {}).get(
+                f"{GAME_SESSION_PREFIX}PROTECTED_BINDING_ID"
+            ) == scope.protected_binding_id,
+            "Coordination protection pin differs from the Game Session receiver binding",
+        )
         challenge = uuid4()
         readback = self.read_current(challenge)
-        scope = self.protection.scope
         _require(type(readback) is CoordinationReadback and readback.challenge == challenge
                  and type(self.dispatch_epoch) is UUID and self.dispatch_epoch.int != 0
                  and readback.dispatch_epoch == self.dispatch_epoch
