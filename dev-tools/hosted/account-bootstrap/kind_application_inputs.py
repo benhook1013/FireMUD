@@ -292,6 +292,30 @@ def _selected_paths(kind, source, indexed, *, projected):
     return paths
 
 
+
+def projected_file_modes(volume, indexed):
+    """Resolve names and effective modes using only the retained key inventory."""
+    if "projected" in volume:
+        projection = volume["projected"]
+        sources = [next(iter(entry.items())) for entry in projection["sources"]]
+        projected = True
+    else:
+        kind = "secret" if "secret" in volume else "configMap"
+        projection = volume[kind]
+        sources = [(kind, projection)]
+        projected = False
+    default_mode = projection.get("defaultMode", 0o644)
+    _validate_mode(default_mode)
+    modes = {}
+    for kind, source in sources:
+        paths = _selected_paths(kind, source, indexed, projected=projected)
+        items = {item["path"]: item for item in source.get("items", [])}
+        for path in paths:
+            if path in modes:
+                raise ValueError("Projected file paths must be unique")
+            modes[path] = items.get(path, {}).get("mode", default_mode)
+    return modes
+
 def _has_projected_file_ancestor(paths):
     for path in paths:
         ancestor, _, _ = path.rpartition("/")
