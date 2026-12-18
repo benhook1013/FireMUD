@@ -16,6 +16,7 @@ import java.nio.channels.SocketChannel;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -84,8 +85,9 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
         });
   }
 
-  @Test
-  void permitsDatabaseStartupBeforeOwnerPinAndRefusesReplacement() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"rw-------", "r--------"})
+  void permitsDatabaseStartupBeforeOwnerPinAndRefusesReplacement(String permissions) throws Exception {
     runWithOwner(
         server -> {
           try (var connection = server.accept()) {
@@ -102,11 +104,14 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
               .hasRootCauseInstanceOf(NoSuchFileException.class);
           Path pin = runDir.resolve("expected-digest");
           Files.writeString(pin, PIN + "\n");
-          Files.setPosixFilePermissions(pin, PosixFilePermissions.fromString("rw-------"));
+          Files.setPosixFilePermissions(pin, PosixFilePermissions.fromString(permissions));
           try (var held = source.acquireCurrent()) {
             assertThat(held.exactArtifactBytes()).isEqualTo(ARTIFACT);
           }
-          Files.writeString(pin, "sha256:" + "f".repeat(64) + "\n");
+          Path replacement = runDir.resolve("expected-digest.next");
+          Files.writeString(replacement, "sha256:" + "f".repeat(64) + "\n");
+          Files.setPosixFilePermissions(replacement, PosixFilePermissions.fromString(permissions));
+          Files.move(replacement, pin, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
           assertThatThrownBy(source::acquireCurrent)
               .isInstanceOf(RegistryUnavailableException.class)
               .hasRootCauseMessage("Artifact pin changed after acquisition");

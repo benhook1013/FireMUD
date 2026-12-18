@@ -389,6 +389,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         if (!attemptDeadline.isExpired()) throw expired;
         // Expiry does not prove dispatch. The exact retained SQL and Redis receipts
         // below must still prove it completed; do not retry a potentially issued fence.
+      } catch (
+          CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.OperationCommandBudgetExpired expired) {
+        // Redis command waits require a whole millisecond. This exact refusal still does not
+        // prove dispatch; the same SQL and Redis receipt assertions below remain mandatory.
       } catch (IllegalStateException awaitingAnotherVerificationPage) {
         // Dispatch precedes verification. A single advance can verify only
         // the first retained page; its ordinary hold does not undo dispatch.

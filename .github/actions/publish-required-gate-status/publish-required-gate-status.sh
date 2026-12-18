@@ -180,7 +180,7 @@ if [[ "${ASSESSMENT}" == success ]]; then
   if [[ "${owned}" != true || "$(jq -r '.state' <<<"${latest}")" == success ]]; then unchanged; fi
   assessment_output="$(mktemp)"
   trap 'rm -f "$assessment_output"' EXIT
-  if ! GITHUB_OUTPUT="${assessment_output}" bash "$(dirname "${BASH_SOURCE[0]}")/../preserve-required-gate/assess-required-gate.sh"; then
+  if ! BASE_REF="${base_branch}" GITHUB_OUTPUT="${assessment_output}" bash "$(dirname "${BASH_SOURCE[0]}")/../preserve-required-gate/assess-required-gate.sh"; then
     fail_closed "Refreshed canonical assessment failed; no status is published."
   fi
   ASSESSMENT="$(sed -n 's/^assessment=//p' "${assessment_output}")"

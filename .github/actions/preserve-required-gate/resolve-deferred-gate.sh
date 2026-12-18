@@ -211,7 +211,7 @@ if [[ "${resolution_phase}" == reconcile ]]; then
   # Exclude the historical metadata barrier, not the completion callback's
   # original run. The selector still applies its exact CURRENT base/head tuple.
   if GITHUB_EVENT_NAME=pull_request GITHUB_RUN_ID="${bridge_run_id}" \
-    BASE_SHA="${base_sha}" HEAD_SHA="${head_sha}" PR_NUMBER="${pr_number}" \
+    BASE_REF="${base_branch}" BASE_SHA="${base_sha}" HEAD_SHA="${head_sha}" PR_NUMBER="${pr_number}" \
     REQUIRED_GATE_NAME="${gate_name}" EXPECTED_WORKFLOW_NAME="${workflow_name}" \
     EXPECTED_WORKFLOW_FILE="${workflow_filename}" EXPECTED_WORKFLOW_PATH="${workflow_file}" \
     REQUIRED_GATE_INCLUDE_SOURCE=true GITHUB_OUTPUT="${assessment_output}" \
@@ -604,7 +604,7 @@ for target_run_id in "${candidate_ids[@]}"; do
   # The child assesses an already-validated target pull_request context. It
   # shares the action's exact source selection and cannot write remote state.
   if ! GITHUB_EVENT_NAME=pull_request GITHUB_RUN_ID="${target_run_id}" \
-    BASE_SHA="${base_sha}" HEAD_SHA="${head_sha}" PR_NUMBER="${pr_number}" \
+    BASE_REF="${base_branch}" BASE_SHA="${base_sha}" HEAD_SHA="${head_sha}" PR_NUMBER="${pr_number}" \
     REQUIRED_GATE_NAME="${gate_name}" EXPECTED_WORKFLOW_NAME="${workflow_name}" \
     EXPECTED_WORKFLOW_FILE="${workflow_filename}" EXPECTED_WORKFLOW_PATH="${workflow_file}" \
     GITHUB_OUTPUT="${assessment_output}" \

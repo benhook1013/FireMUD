@@ -56,6 +56,7 @@ RECEIVER_MARKER_PRESENT = f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER
 RECEIVER_IP_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"'
 RECEIVER_UID_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"'
 RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
+RUNTIME_CATALOG_JVM_OPTIONS = {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"}
 # These files are projected from the existing per-run, per-workload mount.
 _CATALOG_TLS_BUNDLE = "firemud-grpc"
 _CATALOG_TLS_CA = "/app/certs/ca.crt"
@@ -307,6 +308,8 @@ def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
         return False
 
     for key, value in environment.items():
+        if name in RUNTIME_CATALOG_READERS and key in RUNTIME_CATALOG_JVM_OPTIONS:
+            raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
         if re.sub(r"[_.-]", "", key).upper() == "SPRINGAPPLICATIONJSON":
             try:
                 value = json.loads(value)
@@ -321,7 +324,7 @@ def incompatible_fixture_spring_profile(key: str, value: str, *, installed_signe
     """Accept only the fixture's existing profile selectors, without rewriting them."""
     if installed_signer and key == "SPRING_PROFILES_ACTIVE" and value == "installed-play-kind":
         return False
-    if key in {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"}:
+    if key in RUNTIME_CATALOG_JVM_OPTIONS:
         return True
     normalized = re.sub(r"[_.\[\]-]", "", key).upper()
     if normalized == "SPRINGAPPLICATIONJSON" or normalized.startswith(
