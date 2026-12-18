@@ -496,7 +496,7 @@ def _configure_world_late_pin(container, environment):
     ):
         raise ValueError("World late registration requires the explicitly enabled protected fixture")
     if any(
-        key.replace("_", "").startswith("FIREMUDWORLDKINDINSTALLATION")
+        re.sub(r"[_.\[\]-]", "", key).upper().startswith("FIREMUDWORLDKINDINSTALLATION")
         for key in environment_keys
     ):
         raise ValueError("World late registration settings collide with an installation input")

@@ -9,7 +9,7 @@ class KindApplicationOwnerUnavailable(RuntimeError):
 
 def is_exact_terminal_evidence(terminal: object, operation_id: str, digest: str) -> bool:
     return (
-        isinstance(terminal, tuple)
+        type(terminal) is tuple
         and len(terminal) == 3
         and all(type(value) is str for value in terminal)
         and terminal[:2] == (operation_id, digest)

@@ -80,6 +80,45 @@ class KindImageInstallationTest(unittest.TestCase):
         )
         self.assertEqual(invocations[4], invocations[6])
 
+    def test_replacement_node_is_refused_after_valid_cri_readback(self):
+        inspect = json.dumps([self.claim])
+        replacement = json.dumps([{**self.claim, "Id": "9" * 64}])
+        with (
+            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+            patch("kind_image_installation._run", side_effect=self.after_tag(
+                self.cri_status(), replacement, needs_tag=False,
+            )) as run,
+            self.assertRaisesRegex(ValueError, "differs from its retained claim"),
+        ):
+            self.install()
+        self.assertEqual(run.call_count, 7)
+        self.assertIn("inspecti", run.call_args_list[-2].args[0])
+        self.assertEqual(run.call_args.args[0], run.call_args_list[0].args[0])
+
+    def test_signalled_mutators_quarantine_but_definitive_nonzero_exit_does_not(self):
+        inspect = json.dumps([self.claim])
+        source = f"example.test/firemud/world:source image {self.digest}\n"
+        for command, preceding in (("image-archive", [inspect]), ("tag", [inspect, "", inspect, source])):
+            for status in (-15, 1):
+                with self.subTest(command=command, status=status):
+                    self.custody = FixtureInstallationCustody("owned-run")
+                    failure = subprocess.CalledProcessError(status, command)
+                    with (
+                        patch("kind_image_installation._snapshot_archive"),
+                        patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+                        patch("kind_image_installation._run", side_effect=[*preceding, failure]) as run,
+                        self.assertRaises(subprocess.CalledProcessError) as raised,
+                    ):
+                        self.install()
+                    self.assertIs(raised.exception, failure)
+                    self.assertEqual(run.call_count, len(preceding) + 1)
+                    self.assertIn(command, run.call_args.args[0])
+                    if status < 0:
+                        with self.assertRaisesRegex(FixtureCustodyUnavailable, "no longer mutable"):
+                            self.custody.mutate_installation(lambda: self.fail("quarantined installation mutated"))
+                    else:
+                        self.assertEqual(self.custody.mutate_installation(lambda: "still mutable"), "still mutable")
+
     def test_interrupted_mutator_quarantines_the_original_custody(self):
         inspect = json.dumps([self.claim])
         source = f"example.test/firemud/world:source image {self.digest}\n"

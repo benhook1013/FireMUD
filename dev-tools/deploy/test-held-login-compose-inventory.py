@@ -120,13 +120,25 @@ def check_kind_healthchecks(config):
     """Check effective values, which the declaration census does not retain."""
     for name, service in config["services"].items():
         try:
-            _readiness(service.get("healthcheck", {}))
+            readiness = _readiness(service.get("healthcheck", {}))
+            if name == "game-session-service" and readiness is None:
+                raise ValueError("Game Session requires a readiness probe")
         except ValueError as exc:
             raise ValueError(f"{name} normalized healthcheck: {exc}") from exc
 
 
 class HeldLoginComposeInventoryTest(unittest.TestCase):
     maxDiff = None
+
+    def test_game_session_requires_a_readiness_probe(self):
+        with self.assertRaisesRegex(ValueError, "Game Session requires a readiness probe"):
+            check_kind_healthchecks({"services": {"game-session-service": {"healthcheck": {"test": ["NONE"]}}}})
+        check_kind_healthchecks({
+            "services": {
+                "game-session-service": {"healthcheck": {"test": ["CMD", "probe"]}},
+                "optional-fixture": {"healthcheck": {"test": ["NONE"]}},
+            },
+        })
 
     def test_isolation_exposes_only_selected_compose_plugin(self):
         for customized in (False, True):

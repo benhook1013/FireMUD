@@ -51,8 +51,16 @@ def render_fence(name, node, persistent_volumes):
     has_namespace = "(has(request.namespace) && request.namespace != '')"
     resource = "request.resource.resource"
     cluster_resource = f"{resource} in ['namespaces', 'nodes', 'persistentvolumes']"
+    # The apiserver supplies the target name as request.namespace on a
+    # named Namespace CREATE. Other namespace-bearing cluster requests
+    # are inconsistent; this exception does not exempt the held Namespace.
+    named_namespace_create = (
+        f"({resource} == 'namespaces' && request.operation == 'CREATE' && "
+        "(!has(request.subResource) || request.subResource == '') && request.namespace == request.name)"
+    )
     scoped = (
-        f"{cluster_resource} ? ({has_namespace} || !has(request.name) || request.name == '' || "
+        f"{cluster_resource} ? (!has(request.name) || request.name == '' || "
+        f"({has_namespace} && !{named_namespace_create}) || "
         f"({resource} == 'namespaces' && request.name == '{NAMESPACE}') || "
         f"({resource} == 'nodes' && request.name == {json.dumps(node)}) || "
         f"({resource} == 'persistentvolumes' && request.name in {json.dumps(volumes)})) : "

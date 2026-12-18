@@ -1,6 +1,7 @@
 import hashlib
 import socket
 import unittest
+from collections import namedtuple
 from contextlib import nullcontext
 from itertools import chain, repeat
 from pathlib import Path
@@ -79,6 +80,16 @@ class SerialHoldTest(unittest.TestCase):
                 self.assertRaisesRegex(TerminalHoldUnavailable, "terminal evidence does not match"),
             ):
                 _serve_serial(Listener(), Hold(), "op", "digest", lambda value=terminal: value, 1, 0.25)
+        self.assertEqual(
+            _serve_serial(Listener(), Hold(), "op", "digest", lambda: exact, 1, 0.25),
+            exact,
+        )
+
+    def test_terminal_evidence_distinguishes_plain_tuple_from_named_tuple(self):
+        Terminal = namedtuple("Terminal", "operation_id digest outcome")
+        exact = ("op", "digest", "committed")
+        with self.assertRaisesRegex(TerminalHoldUnavailable, "terminal evidence does not match"):
+            _serve_serial(Listener(), Hold(), "op", "digest", lambda: Terminal(*exact), 1, 0.25)
         self.assertEqual(
             _serve_serial(Listener(), Hold(), "op", "digest", lambda: exact, 1, 0.25),
             exact,

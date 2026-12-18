@@ -34,6 +34,22 @@ _CAPTURE_REQUEST = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREREQUESTID"
 _CAPTURE_CONTROLS = {_CAPTURE_PROFILE, _CAPTURE_ENABLED, _CAPTURE_REQUEST}
 _SIGNER_READER_GID = "FIREMUD_PRE_V1_SIGNER_READER_GID"
 
+# Exact staged Deployment representation: this prefix is followed by the
+# authored readiness argv as positional parameters, not interpolated shell.
+_STAGED_READINESS_PREFIX = (
+    "/bin/sh",
+    "-ec",
+    "\n".join((
+        RECEIVER_MARKER_PRESENT + " || exit 1",
+        'test -n "$FIREMUD_KIND_POD_IP" && test -n "$FIREMUD_KIND_POD_UID" || exit 1',
+        RECEIVER_IP_MATCH + " || exit 1",
+        RECEIVER_UID_MATCH + " || exit 1",
+        'exec "$@"',
+    )).replace("$", "$$"),
+    "receiver-readiness",
+)
+
+
 
 @dataclass(frozen=True)
 class ReceiverDeploymentInput:
@@ -139,14 +155,7 @@ def build_receiver_deployments(
             probe = template_container["readinessProbe"]["exec"]
             # Preserve the already-escaped authored argv as positional
             # parameters, never as part of the marker-check shell body.
-            guard = "\n".join((
-                RECEIVER_MARKER_PRESENT + " || exit 1",
-                'test -n "$FIREMUD_KIND_POD_IP" && test -n "$FIREMUD_KIND_POD_UID" || exit 1',
-                RECEIVER_IP_MATCH + " || exit 1",
-                RECEIVER_UID_MATCH + " || exit 1",
-                'exec "$@"',
-            )).replace("$", "$$")
-            probe["command"] = ["/bin/sh", "-ec", guard, "receiver-readiness", *probe["command"]]
+            probe["command"] = [*_STAGED_READINESS_PREFIX, *probe["command"]]
         if capture:
             security = template_container.setdefault("securityContext", {})
             pod_user = template_spec.get("securityContext", {}).get("runAsUser")
