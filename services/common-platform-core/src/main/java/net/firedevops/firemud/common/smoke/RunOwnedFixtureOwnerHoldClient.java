@@ -22,6 +22,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import jdk.net.ExtendedSocketOptions;
 
@@ -203,7 +204,7 @@ public final class RunOwnedFixtureOwnerHoldClient {
     public synchronized void requireCurrent() throws IOException {
       checkOpen();
       try {
-        acknowledge(channel, "CURRENT\n");
+        acknowledge(channel, "CURRENT");
       } catch (IOException failure) {
         closed = true;
         try {
@@ -222,7 +223,7 @@ public final class RunOwnedFixtureOwnerHoldClient {
       }
       closed = true;
       try (SocketChannel connection = channel) {
-        acknowledge(connection, "CLOSE\n");
+        acknowledge(connection, "CLOSE");
       }
     }
 
@@ -234,8 +235,10 @@ public final class RunOwnedFixtureOwnerHoldClient {
 
     private void acknowledge(SocketChannel channel, String command) throws IOException {
       try (var exchange = new Exchange(channel, exchangeTimeout)) {
-        exchange.send(command);
-        if (!exchange.readLine().equals("OK")) {
+        String exchangeId = UUID.randomUUID().toString().replace("-", "");
+        String challenge = command + " " + exchangeId;
+        exchange.send(challenge + "\n");
+        if (!exchange.readLine(44).equals("OK " + challenge)) {
           throw new IOException("Invalid hold acknowledgement");
         }
       }
@@ -264,9 +267,13 @@ public final class RunOwnedFixtureOwnerHoldClient {
     }
 
     private String readLine() throws IOException {
+      return readLine(16);
+    }
+
+    private String readLine(int maxBytes) throws IOException {
       var response = new StringBuilder();
       var next = ByteBuffer.allocate(1);
-      while (response.length() < 16) {
+      while (response.length() < maxBytes) {
         fill(next);
         int value = Byte.toUnsignedInt(next.get(0));
         if (value == '\n') {

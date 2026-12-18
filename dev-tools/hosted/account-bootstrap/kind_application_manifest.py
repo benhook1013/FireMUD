@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from kind_application_inputs import valid_kind_namespace
+from kind_application_inputs import projected_file_modes, valid_kind_namespace
 from kind_application_prototype import valid_image_reference
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
@@ -52,7 +52,15 @@ VOLUME_SOURCES = {"configMap", "secret", "projected", "persistentVolumeClaim", "
 INITIAL_ADMISSION_CAPABILITY = "run:initial-admission-capability.json"
 RECEIVER_MARKER = "game-session-receiver-address"
 RECEIVER_MOUNT = "/run/firemud-kind-startup"
+RECEIVER_MARKER_PRESENT = f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid"
+RECEIVER_IP_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"'
+RECEIVER_UID_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"'
 RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
+# These files are projected from the existing per-run, per-workload mount.
+_CATALOG_TLS_BUNDLE = "firemud-grpc"
+_CATALOG_TLS_CA = "/app/certs/ca.crt"
+_CATALOG_TLS_CERT = "/app/certs/client.crt"
+_CATALOG_TLS_KEY = "/app/certs/client.key"
 RUNTIME_CATALOG_READERS = {
     "automation-scripting-service",
     "entity-management-service",
@@ -61,9 +69,9 @@ RUNTIME_CATALOG_READERS = {
 }
 RECEIVER_ENTRYPOINT = f"""attempt=0
 while [ "$attempt" -lt 240 ]; do
-  if test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid &&
-    test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP" &&
-    test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"; then
+  if {RECEIVER_MARKER_PRESENT} &&
+    {RECEIVER_IP_MATCH} &&
+    {RECEIVER_UID_MATCH}; then
     exec /usr/local/bin/start-service.sh
   fi
   attempt=$((attempt + 1))
@@ -185,6 +193,9 @@ def build_kind_manifest(
         metadata = {"name": name, "namespace": namespace, "labels": {"firemud.dev/workload": name}}
         metadata["annotations"] = _owner_annotations(name, service, services)
         environment = service.get("environment", {})
+        staged_receiver = name == "game-session-service" and ANNOTATION_PREFIX + "compose-fixed-ip" in metadata["annotations"]
+        if staged_receiver and any(entry["name"] in environment for entry in RECEIVER_IDENTITY_ENV):
+            raise ValueError("Game Session environment must not define reserved Pod identity variables")
         secret = resources.get(("Secret", inputs["environment"][name]))
         if not set(plan["environmentKeys"]) <= environment.keys() or (
             bool(environment) != (secret is not None)
@@ -195,7 +206,7 @@ def build_kind_manifest(
         if name in RUNTIME_CATALOG_READERS | {"game-session-service"}:
             _reject_authored_catalog_activation(name, environment)
         volumes, mounts = _pod_mounts(
-            name, service, plan, mapping["volumes"], inputs["podVolumes"][name], roots
+            name, service, plan, mapping["volumes"], inputs["podVolumes"][name], roots, resources
         )
         if any(volume.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM for volume in volumes):
             raise ValueError("Only the exact staged Game Session deployment can mount catalog output")
@@ -247,7 +258,7 @@ def build_kind_manifest(
         }
         if volumes:
             pod_spec["volumes"] = volumes
-        if name == "game-session-service" and ANNOTATION_PREFIX + "compose-fixed-ip" in metadata["annotations"]:
+        if staged_receiver:
             if ("ConfigMap", RECEIVER_MARKER) in resources:
                 raise ValueError("Staged receiver marker is reserved for the run owner")
             _stage_receiver_address(pod_spec, container)
@@ -306,8 +317,12 @@ def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
             raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
 
 
-def incompatible_fixture_spring_profile(key: str, value: str) -> bool:
+def incompatible_fixture_spring_profile(key: str, value: str, *, installed_signer: bool = False) -> bool:
     """Accept only the fixture's existing profile selectors, without rewriting them."""
+    if installed_signer and key == "SPRING_PROFILES_ACTIVE" and value == "installed-play-kind":
+        return False
+    if key in {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"}:
+        return True
     normalized = re.sub(r"[_.\[\]-]", "", key).upper()
     if normalized == "SPRINGAPPLICATIONJSON" or normalized.startswith(
         ("SPRINGPROFILESINCLUDE", "SPRINGPROFILESGROUP")
@@ -325,20 +340,69 @@ def _configure_runtime_catalog_reader(container, name, secret):
     )
     fixed_inputs = {
         "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
+        "GRPCSERVERTLSENABLED": "true",
+        "SPRINGGRPCSERVERSSLENABLED": "true",
+        "SPRINGGRPCSERVERSSLSECURE": "true",
+        "SPRINGGRPCSERVERSSLBUNDLE": _CATALOG_TLS_BUNDLE,
         "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
+        "FIREMUDGRPCCACERTPATH": _CATALOG_TLS_CA,
+        "FIREMUDGRPCCERTCHAINPATH": _CATALOG_TLS_CERT,
+        "FIREMUDGRPCPRIVATEKEYPATH": _CATALOG_TLS_KEY,
     }
+    client_auth_inputs = {"GRPCSERVERCLIENTAUTH", "SPRINGGRPCSERVERSSLCLIENTAUTH"}
+    fixed_inputs.update(dict.fromkeys(client_auth_inputs, "REQUIRE"))
+    bundle_input_prefixes = ("SPRINGSSLBUNDLEPEMFIREMUDGRPC", "SPRINGSSLBUNDLEJKSFIREMUDGRPC")
     observed = set()
     for key, value in projected.items():
-        normalized = re.sub(r"[_.-]", "", key).upper()
-        if incompatible_fixture_spring_profile(key, value) or (
-            normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
-        ) or (
-            normalized in fixed_inputs and (normalized in observed or value != fixed_inputs[normalized])
+        normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+        comparable = value.upper() if normalized in client_auth_inputs and isinstance(value, str) else value
+        if (
+            incompatible_fixture_spring_profile(key, value)
+            or normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
+            or normalized.startswith(bundle_input_prefixes)
+            or (normalized.startswith("SPRINGGRPCSERVERSSL") and normalized not in fixed_inputs)
+            or (normalized in fixed_inputs and (normalized in observed or comparable != fixed_inputs[normalized]))
         ):
             raise ValueError(f"{name} runtime catalog settings collide with a declared input")
         observed.add(normalized)
+    profiles = [RUNTIME_CATALOG_PROFILE]
+    # An included profile is active in Spring Boot, so it makes Spring stop
+    # using its defaults. Retain the explicitly selected local fixture only
+    # when no authored active-profile selector was present.
+    if not any(re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", key) for key in observed):
+        scalar = projected.get("SPRING_PROFILES_DEFAULT")
+        indexed = {
+            key: value for key, value in projected.items()
+            if re.fullmatch(r"SPRING_PROFILES_DEFAULT_[0-9]+_?", key)
+        }
+        if scalar is not None and not indexed:
+            defaults = [profile.strip() for profile in scalar.split(",")]
+        elif scalar is None and indexed:
+            # Only trust the contiguous, unambiguous list that Spring binds.
+            defaults = []
+            for index in range(len(indexed)):
+                values = [indexed[key] for key in (
+                    f"SPRING_PROFILES_DEFAULT_{index}", f"SPRING_PROFILES_DEFAULT_{index}_",
+                ) if key in indexed]
+                if len(values) != 1:
+                    defaults = []
+                    break
+                defaults.append(values[0].strip())
+        else:
+            defaults = []
+        if "local-fixture" in defaults:
+            profiles.append("local-fixture")
     settings = {
-        "spring": {"profiles": {"include": [RUNTIME_CATALOG_PROFILE]}},
+        "spring": {
+            "profiles": {"include": profiles},
+            "grpc": {"server": {"ssl": {
+                "enabled": True, "secure": True, "bundle": _CATALOG_TLS_BUNDLE, "client-auth": "REQUIRE",
+            }}},
+            "ssl": {"bundle": {"pem": {_CATALOG_TLS_BUNDLE: {
+                "keystore": {"certificate": f"file:{_CATALOG_TLS_CERT}", "private-key": f"file:{_CATALOG_TLS_KEY}"},
+                "truststore": {"certificate": f"file:{_CATALOG_TLS_CA}"},
+            }}}},
+        },
         "firemud": {
             "auth": {"grpc": {"interceptor-enabled": True}},
             "grpc": {"workload-namespace": "dev"},
@@ -465,7 +529,7 @@ def _owner_annotations(name, service, services):
     return annotations
 
 
-def _pod_mounts(name, service, plan, references, declared_volumes, roots):
+def _pod_mounts(name, service, plan, references, declared_volumes, roots, resources):
     by_name = {}
     for volume in declared_volumes:
         sources = set(volume) - {"name"}
@@ -523,6 +587,8 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots):
             raise ValueError(f"{name} requires a read-only initial-admission capability mount")
         if reference in FILE_REFERENCES:
             entry["subPath"] = _projected_file(name, reference, volume)
+        elif target == "/app/certs" and reference == f"run:certificates/workloads/{name}":
+            _require_projected_mtls_readability(name, volume, service.get("user"), resources)
         mounts.append(entry)
     if (
         len(compose_mounts) != len(plan["mounts"])
@@ -563,6 +629,24 @@ def _matches_mount_source(rendered, source, roots):
     )
 
 
+def _require_projected_mtls_readability(name, volume, compose_user, resources):
+    if not volume.keys() & {"projected", "secret", "configMap"}:
+        # This check qualifies only root-owned Kubernetes projections.
+        return
+    user = re.fullmatch(r"(\d+)(?::(\d+))?", str(compose_user))
+    if user and int(user[1]) == 0:
+        read_bit = 0o400
+    elif user and user[2] is not None and int(user[2]) == 0:
+        read_bit = 0o040
+    else:
+        # Image-default users and supplementary groups are not attested by the
+        # manifest. Do not rely on owner or group permissions for those readers.
+        read_bit = 0o004
+    modes = projected_file_modes(volume, resources)
+    if any(not modes.get(path, 0) & read_bit for path in ("client.crt", "client.key", "ca.crt")):
+        raise ValueError(f"{name} requires readable projected mTLS files for the configured user")
+
+
 def _projected_file(name, reference, volume, *, read_only=False):
     basename = PurePosixPath(reference.split(":", 1)[1]).name
     if "projected" in volume:
@@ -583,6 +667,11 @@ def _projected_file(name, reference, volume, *, read_only=False):
     # image-default firemud is not the owner of the projected file.
     if reference == INITIAL_ADMISSION_CAPABILITY and (type(mode) is not int or mode != 0o444):
         raise ValueError(f"{name} requires a projected initial-admission capability file with mode 0444")
+    if reference in (
+        "run:certificates/workloads/game-session-service/client.crt",
+        "run:certificates/workloads/world-management-service/client.crt",
+    ) and (type(mode) is not int or not (mode & 0o004)):
+        raise ValueError(f"{name} requires a readable projected client certificate: {reference}")
     if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not (mode & 0o001):
         raise ValueError("postgres requires an executable projected entrypoint")
     if read_only and (not mode & 0o400 or mode & 0o222):
@@ -614,9 +703,9 @@ def _readiness(health):
         raise ValueError("unsupported Compose healthcheck fields")
     if not isinstance(test, list) or not test or any(not isinstance(arg, str) for arg in test):
         raise ValueError("expected normalized Compose healthcheck argv")
-    if test[0] == "CMD" and len(test) > 1:
+    if test[0] == "CMD" and len(test) > 1 and test[1]:
         command = test[1:]
-    elif test[0] == "CMD-SHELL" and len(test) == 2:
+    elif test[0] == "CMD-SHELL" and len(test) == 2 and test[1].strip():
         command = ["/bin/sh", "-c", test[1]]
     else:
         raise ValueError("unsupported Compose healthcheck command")

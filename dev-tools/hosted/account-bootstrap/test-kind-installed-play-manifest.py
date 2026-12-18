@@ -24,6 +24,7 @@ from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallat
 from kind_application_manifest import (
     RECEIVER_COMMAND,
     RECEIVER_IDENTITY_ENV,
+    RECEIVER_MARKER,
     RUNTIME_CATALOG_PROFILE,
     build_kind_manifest,
 )
@@ -40,6 +41,7 @@ from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_o
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
+    _configure_world_late_pin,
     _stage_coordination_receivers,
     _uses_catalog_output_claim,
     _verify_catalog_bindings,
@@ -53,7 +55,13 @@ from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInp
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
-from kind_world_socket_backing import CLAIM_NAME, WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
+from kind_world_socket_backing import CLAIM_NAME, SOCKET_NAME, WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
+
+
+def _socket_test_directory():
+    # AF_UNIX limits the encoded path, and CI TMPDIR can be deeply nested.
+    # TemporaryDirectory still creates an exclusive private directory.
+    return tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
 
 
 class InstalledPlayManifestTest(unittest.TestCase):
@@ -69,7 +77,12 @@ class InstalledPlayManifestTest(unittest.TestCase):
         base = build_kind_manifest(namespace, rendered, mapping, inputs, **roots)
         storage = [obj for obj in inputs["resources"] if obj["kind"] == "PersistentVolumeClaim"]
         world_pv, world_claim = world_socket_backing(namespace, "node", enabled=True)
-        retained = [world_pv, world_claim]
+        retained = [
+            world_pv,
+            world_claim,
+            {"apiVersion": "v1", "kind": "ServiceAccount",
+             "metadata": {"name": "account-service", "namespace": namespace}},
+        ]
         for claim in storage:
             name = claim["metadata"]["name"]
             claim["spec"]["volumeName"] = f"dev-{name}"
@@ -156,6 +169,13 @@ class InstalledPlayManifestTest(unittest.TestCase):
         pins = self.arguments["receiver_inputs"]
         for workload, fields in environment.items():
             entries = [*pins[workload].literal_env, *({"name": key, "value": value} for key, value in fields.items())]
+            if workload == "game-session-service":
+                config = {
+                    "algorithm": "RS256", "jwksUri": "https://fixture.invalid/jwks",
+                    "maxCacheAgeSeconds": 60,
+                    "profiles": [{"tokenProfile": "game-session-account-delegation", "audience": "account-service"}],
+                }
+                entries[0] = {**entries[0], "value": json.dumps(config, sort_keys=True, separators=(",", ":"))}
             digest = sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             pins[workload] = replace(pins[workload], literal_env=entries, literal_env_sha256=digest)
 
@@ -174,12 +194,37 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Account reader group from its built image"):
             build_installed_play_manifest(**arguments)
         arguments["account_signer_reader_gid"] = 999
+        with self.assertRaisesRegex(ValueError, "differs from the pinned launcher environment"):
+            build_installed_play_manifest(**arguments)
+        arguments["account_signer_reader_gid"] = 27001
+        game_pin = pins["game-session-service"]
+        for value in (game_pin.literal_env[0]["value"].replace('"maxCacheAgeSeconds":60', '"maxCacheAgeSeconds":30'),
+                      "/app/fixture.json"):
+            entries = [{**game_pin.literal_env[0], "value": value}, *game_pin.literal_env[1:]]
+            digest = sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            invalid_receivers = {**pins, "game-session-service": replace(
+                game_pin, literal_env=entries, literal_env_sha256=digest,
+            )}
+            with self.assertRaisesRegex(ValueError, "verifier cache must match the inventory policy"):
+                build_installed_play_manifest(**{**arguments, "receiver_inputs": invalid_receivers})
         manifest = build_installed_play_manifest(**arguments)
         receivers = {
             name: yaml.safe_load(manifest.workload_stages[name])["spec"]["template"]["spec"]
             for name in pins
         }
-        self.assertEqual(receivers["account-service"]["securityContext"]["fsGroup"], 999)
+        self.assertEqual(receivers["account-service"]["securityContext"]["fsGroup"], 27001)
+        account = receivers["account-service"]
+        signer_mount, = [item for item in account["containers"][0]["volumeMounts"]
+                         if item["mountPath"] == "/var/run/secrets/firemud/jwt"]
+        signer_volume, = [item for item in account["volumes"] if item["name"] == signer_mount["name"]]
+        self.assertIs(signer_mount["readOnly"], True)
+        self.assertIs(signer_volume["persistentVolumeClaim"]["readOnly"], True)
+        source_volume, = [item for item in inputs["podVolumes"]["account-service"]
+                          if item["name"] == signer_mount["name"]]
+        self.assertEqual(
+            signer_volume["persistentVolumeClaim"]["claimName"], source_volume["persistentVolumeClaim"]["claimName"],
+        )
+        self.assertNotIn("readOnly", source_volume["persistentVolumeClaim"])
         for workload, spec in receivers.items():
             (container,) = spec["containers"]
             self.assertEqual(container["env"][:2], RECEIVER_IDENTITY_ENV)
@@ -194,6 +239,36 @@ class InstalledPlayManifestTest(unittest.TestCase):
             ]
             self.assertEqual(next(item for item in spec["volumes"] if item["name"] == public_mount["name"]), {
                 "name": public_mount["name"], "configMap": {"name": "jwt-jwks", "defaultMode": 0o444},
+            })
+
+        request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
+        catalog_pv, catalog_claim = shared_backing_declarations("dev", "node", catalog_output=True)[-1]
+        game = pins["game-session-service"]
+        capture = catalog_capture_environment(request)
+        entries = [*game.literal_env, *(entry for entry in capture if entry not in game.literal_env)]
+        combined = dict(
+            arguments,
+            retained_stages=(*arguments["retained_stages"],
+                            yaml.safe_dump_all((catalog_pv, catalog_claim), explicit_start=True).encode()),
+            prebound_claims={**arguments["prebound_claims"], CATALOG_OUTPUT_CLAIM: PreboundClaim(
+                catalog_pv["metadata"]["name"], "catalog-pv-uid", "catalog-claim-uid", "node-uid",
+            )},
+            receiver_inputs={**pins, "game-session-service": replace(
+                game, literal_env=entries,
+                literal_env_sha256=sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+            )},
+            catalog_capture_request_id=request, world_socket_owner_uid=10001, catalog_writer_uid=10001,
+        )
+        staged = build_installed_play_manifest(**combined)
+        game_spec = yaml.safe_load(staged.workload_stages["game-session-service"])["spec"]["template"]["spec"]
+        game_env = game_spec["containers"][0]["env"]
+        self.assertTrue(all(entry in game_env for entry in capture))
+        self.assertIn({"name": "SPRING_PROFILES_ACTIVE", "value": "installed-play-kind"}, game_env)
+        self.assertTrue(_uses_catalog_output_claim(game_spec))
+        with self.assertRaisesRegex(ValueError, "fixture-only Spring profiles"):
+            build_installed_play_manifest(**{
+                key: value for key, value in combined.items()
+                if key not in {"signer_capability", "account_leaf_spki_sha256", "account_signer_reader_gid"}
             })
 
         source["stringData"][file] = capability.decode() + "\n"
@@ -316,6 +391,23 @@ class InstalledPlayManifestTest(unittest.TestCase):
         receiver = workloads["game-session-service"]["spec"]["template"]["spec"]
         self.assertEqual(receiver["containers"][0]["command"], RECEIVER_COMMAND)
 
+    def test_account_service_account_must_already_be_retained(self):
+        first, *following = self.arguments["retained_stages"]
+        absent = yaml.safe_dump_all(
+            [obj for obj in yaml.safe_load_all(first) if obj["kind"] != "ServiceAccount"], explicit_start=True,
+        ).encode()
+        with self.assertRaisesRegex(ValueError, "ServiceAccount in the already-applied retained stages"):
+            build_installed_play_manifest(**dict(self.arguments, retained_stages=(absent, *following)))
+        manifest = build_installed_play_manifest(**self.arguments)
+        self.assertFalse(any(obj["kind"] == "ServiceAccount" for obj in yaml.safe_load_all(manifest.input_stage)))
+
+    def test_assembly_rejects_duplicate_mapping_keys_in_retained_stages(self):
+        stages = self.arguments["retained_stages"]
+        duplicate = stages[0].replace(b"apiVersion: v1\n", b"apiVersion: v1\napiVersion: v1\n", 1)
+        self.assertNotEqual(stages[0], duplicate)
+        with self.assertRaisesRegex(ValueError, "duplicate YAML mapping key: apiVersion"):
+            build_installed_play_manifest(**{**self.arguments, "retained_stages": (duplicate, *stages[1:])})
+
     def test_account_projection_verifies_the_full_rendered_pod_roster(self):
         with patch(
             "kind_installed_play_manifest.verify_account_api_projection_stage", wraps=verify_account_api_projection_stage,
@@ -342,6 +434,47 @@ class InstalledPlayManifestTest(unittest.TestCase):
         manifest = build_installed_play_manifest(**self.arguments)
         with self.assertRaisesRegex(ValueError, "each assembled input and workload stage"):
             manifest.rendered_bytes((manifest.input_stage,))
+
+    def test_seal_requires_both_late_config_maps_without_changing_initial_render(self):
+        manifest = build_installed_play_manifest(**self.arguments)
+        self.assertEqual(manifest.late_config_maps, (("dev", RECEIVER_MARKER), ("dev", "api-trust")))
+        order = (manifest.input_stage, *manifest.workload_stages.values())
+        self.assertEqual(manifest.rendered_bytes(order), b"".join((*manifest.retained_stages, *order)))
+
+        inventory = runpy.run_path(str(Path(__file__).resolve().parents[2] / "deploy/runtime-installation-inventory.py"))
+
+        def check(*stages):
+            return manifest.sealing_bytes(
+                stages, loader=inventory["ClosedLoader"], limit=inventory["MAX_MANIFEST_BYTES"],
+            )
+
+        def config_map(name, namespace="dev"):
+            return (
+                f"---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: {name}, namespace: {namespace}}}\n"
+                "# owner-published bytes\nimmutable: true\ndata: {value: unchanged}\n"
+            ).encode()
+
+        startup = config_map(RECEIVER_MARKER)
+        trust = config_map("api-trust")
+        for stages, missing in (
+            (order, RECEIVER_MARKER),
+            ((*order, startup), "api-trust"),
+            ((*order, trust), RECEIVER_MARKER),
+        ):
+            with (
+                self.subTest(missing=missing),
+                self.assertRaisesRegex(ValueError, f"missing required late.*{missing}"),
+            ):
+                check(*stages)
+        with self.assertRaisesRegex(ValueError, "repeats required late ConfigMap.*api-trust"):
+            check(*order, startup, trust, trust)
+        with self.assertRaisesRegex(ValueError, "outside the declared roster"):
+            check(*order, startup, config_map("api-trust", "other"))
+        unrelated = b"---\napiVersion: v1\nkind: Pod\nmetadata: {name: inert, namespace: dev}\n"
+        with self.assertRaisesRegex(ValueError, "Only declared owner ConfigMaps"):
+            check(*order, startup, trust + unrelated)
+        applied = (*order, trust, startup)
+        self.assertEqual(check(*applied), b"".join((*manifest.retained_stages, *applied)))
 
     def test_catalog_reader_and_protected_installation_use_the_same_world_pod(self):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
@@ -377,6 +510,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
         self.assertEqual(world["spec"]["containers"][0]["securityContext"]["runAsUser"], 10001)
         self.assertTrue(world["spec"]["containers"][0]["securityContext"]["runAsNonRoot"])
         world_config = json.loads(world["spec"]["containers"][0]["env"][0]["value"])
+        self.assertIs(world_config["spring"]["grpc"]["server"]["ssl"]["enabled"], True)
         self.assertEqual(
             world_config["spring"]["profiles"]["include"],
             [RUNTIME_CATALOG_PROFILE, "run-owned-kind-world-installation"],
@@ -395,6 +529,12 @@ class InstalledPlayManifestTest(unittest.TestCase):
             receiver_spec["containers"][0]["volumeMounts"],
         )
         self.assertTrue(_uses_catalog_output_claim(receiver_spec))
+        competing = self.retained_postgres_with_claim(CATALOG_OUTPUT_CLAIM, retained)
+        with self.assertRaisesRegex(ValueError, "postgres.*exclusive Game Session catalog output claim"):
+            build_installed_play_manifest(
+                **dict(competing, prebound_claims=claims, receiver_inputs=receivers),
+                catalog_capture_request_id=request, world_socket_owner_uid=10001, catalog_writer_uid=10001,
+            )
         config = self.arguments["rendered"]["services"]["game-session-service"]["environment"]
         source = next(
             obj["stringData"] for obj in self.arguments["inputs"]["resources"]
@@ -420,10 +560,29 @@ class InstalledPlayManifestTest(unittest.TestCase):
             raw = json.dumps({
                 "schema": "firemud-fixed-demo-catalog-observer/v1", "workload": name, "namespace": "dev",
                 "runId": "fixed-demo", "catalogRequestId": str(request),
+                "database": "firemud", "databaseId": 10, "sqlSchema": "public", "schemaId": 20,
+                "schemaOwnerId": 30, "login": "observer", "loginId": 40, "relationIds": {"example": 50},
             }).encode()
             observers[name] = FixedDemoObserverInput(
-                raw, dict.fromkeys(("ca.crt", "client.crt", "client.key", "password"), "unit-test-data"),
+                raw, {
+                    **dict.fromkeys(("ca.crt", "client.crt", "client.key"), "unit-test-data"),
+                    "password": "p" * 32,
+                },
             )
+        automation = observers["automation-scripting-service"]
+        missing = json.loads(automation.binding)
+        del missing["databaseId"]
+        with self.assertRaisesRegex(ValueError, "binding does not match"):
+            build_installed_play_manifest(**arguments, fixed_demo_observers={
+                **observers, "automation-scripting-service": replace(automation, binding=json.dumps(missing).encode()),
+            })
+        social = observers["social-groups-service"]
+        with self.assertRaisesRegex(ValueError, "observer startup grammar"):
+            build_installed_play_manifest(**arguments, fixed_demo_observers={
+                **observers, "social-groups-service": replace(
+                    social, private_files={**social.private_files, "password": "p" * 32 + "\n"},
+                ),
+            })
         fixed = build_installed_play_manifest(**arguments, fixed_demo_observers=observers)
         self.assertEqual(fixed.workload_stages.keys(), manifest.workload_stages.keys())
         staged_inputs = {
@@ -490,8 +649,8 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "postgres.*exclusive Game Session catalog output claim"):
             build_installed_play_manifest(**self.retained_postgres_with_claim(CATALOG_OUTPUT_CLAIM))
 
-    def retained_postgres_with_claim(self, claim_name):
-        stages = list(self.arguments["retained_stages"])
+    def retained_postgres_with_claim(self, claim_name, retained=None):
+        stages = list(self.arguments["retained_stages"] if retained is None else retained)
         backing = list(yaml.safe_load_all(stages[1]))
         postgres = next(
             item["spec"] for item in backing
@@ -520,9 +679,21 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "World late registration requires fixture-only Spring profiles"):
             build_installed_play_manifest(**self.arguments)
 
+    def test_declines_conflicting_world_installation_input(self):
+        settings = {
+            "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "true",
+            "SPRING_PROFILES_ACTIVE": "local-fixture",
+        }
+        container = {}
+        _configure_world_late_pin(container, {"stringData": settings})
+        self.assertEqual(container["env"][0]["name"], "SPRING_APPLICATION_JSON")
+        settings["firemud.world.kind-installation.artifact-digest"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "World late registration settings collide"):
+            _configure_world_late_pin({}, {"stringData": settings})
+
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
-    def captured_installation(self):
+    def captured_installation(self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED"):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
         tags = {
             "automation-scripting-service": b"A",
@@ -536,13 +707,27 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             for workload in tags
         }
         world = "world-management-service"
+        entity = "entity-management-service"
+        game_session = "game-session-service"
+        social = "social-groups-service"
+        contracts = {
+            "automation-scripting-service": "automation-runtime-family-catalog/v1",
+            entity: "entity-runtime-family-catalog/v1",
+            game_session: "game-session-runtime-family-catalog/v1",
+            social: "social-runtime-family-catalog/v1",
+            world: "world-runtime-family-catalog/v1",
+        }
+        allocation = "game_session_private_fresh_runtime_allocations"
         family_ids[world] = ["region_instance", "zone_instance"]
+        family_ids[entity] = ["inventory", "character_equipment"]
+        family_ids[game_session] = []
 
         def field(value):
             return struct.pack(">I", len(value)) + value
 
         def encode_source(workload, tag, families):
             catalog = json.dumps({
+                "schema": contracts[workload],
                 "owner": workload,
                 "catalogEpoch": "2",
                 "families": families,
@@ -563,11 +748,17 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     *[{**family, "stateClass": "S3"} for family in families],
                     {"familyId": "termination_ledger", "stateClass": "NOT_PAYLOAD"},
                 ]
-            if workload == "game-session-service":
+            if workload == entity:
                 families = [
-                    {**family, "stateClass": "NOT_PAYLOAD", "freshDisposition": "SOURCE_ONLY"}
+                    {**family, "stateClass": entity_state, "freshDisposition": entity_disposition}
                     for family in families
                 ]
+            if workload == social:
+                families = [{**family, "freshDisposition": "SAGA_ADOPTER_UNRESOLVED"} for family in families]
+            if workload == game_session:
+                families = [{
+                    "familyId": allocation, "stateClass": "NOT_PAYLOAD", "freshDisposition": "CONTROL_ONLY",
+                }]
             sources[workload] = encode_source(workload, tag, families)
         raw = json.dumps({
             "schema": "firemud-run-owned-runtime-catalog-capture/v1",
@@ -576,7 +767,10 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             "sources": sources,
         }).encode()
         digest = "sha256:" + sha256(raw).hexdigest()
-        writer = VerifiedGameSessionPod("dev", "writer", "writer-uid", "10.1.2.3", "runtime", "rs", "rs-uid")
+        writer = VerifiedGameSessionPod(
+            "dev", "writer", "writer-uid", "10.1.2.3", "runtime", "rs", "rs-uid",
+            ("/bin/sh", "-ec", "test -f /run/fixture/readiness"),
+        )
         capture = CatalogOutputReadback(request, writer, (2, 4), raw, digest)
         installation = {
             "inputBindings": {"configurations": [
@@ -590,13 +784,13 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                         "sourceId": "captured",
                         "epoch": "2",
                         "digest": sources[workload]["catalogDigest"],
-                        "contract": "world-runtime-family-catalog/v1" if workload == "world-management-service"
-                        else f"{workload}-catalog/v1",
+                        "contract": contracts[workload],
                     }],
                     "families": [
                         {
                             "familyId": identifier, "catalogSourceId": "captured",
-                            "replacementClass": "S2" if workload == "automation-scripting-service" else "S3",
+                            # A synthetic installation proposal, not a Social owner classification.
+                            "replacementClass": "S3" if workload == world else "S2",
                         }
                         for identifier in family_ids[workload]
                     ],
@@ -605,12 +799,78 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         }
         return installation, capture
 
+    def test_replacement_roster_respects_owner_payload_and_inventory_class(self):
+        installation, capture = self.captured_installation()
+        _verify_catalog_bindings(installation, capture.request_id, capture)
+        entity, game_session = installation["members"][1:3]
+        inventory = next(family for family in entity["families"] if family["familyId"] == "inventory")
+        self.assertEqual(inventory["replacementClass"], "S2")
+        inventory["replacementClass"] = "S3"
+        with self.assertRaisesRegex(ValueError, "entity-management-service family class conflicts"):
+            _verify_catalog_bindings(installation, capture.request_id, capture)
+        inventory["replacementClass"] = "S2"
+        self.assertTrue(game_session["catalogSources"])
+        self.assertEqual(game_session["families"], [])
+        game_session["families"].append({
+            "familyId": "game_session_private_fresh_runtime_allocations",
+            "catalogSourceId": "captured",
+            "replacementClass": "S3",
+        })
+        with self.assertRaisesRegex(ValueError, "game-session-service S3 roster conflicts"):
+            _verify_catalog_bindings(installation, capture.request_id, capture)
+
+    def test_social_catalog_does_not_authorize_s3(self):
+        installation, capture = self.captured_installation()
+        social = next(member for member in installation["members"]
+                      if member["workloadName"] == "social-groups-service")
+        social["families"][0]["replacementClass"] = "S3"
+        with self.assertRaisesRegex(ValueError, "social-groups-service S3 roster conflicts"):
+            _verify_catalog_bindings(installation, capture.request_id, capture)
+
+    def test_conditional_entity_requires_owner_resolution_before_installation_binding(self):
+        installation, capture = self.captured_installation(
+            entity_state="CONDITIONAL_HOLDER", entity_disposition="BLOCKING_HOLDER_CLOSURE",
+        )
+        entity = next(member for member in installation["members"]
+                      if member["workloadName"] == "entity-management-service")
+        for replacement in ("S1", "S2", "S3"):
+            with self.subTest(replacement=replacement):
+                for family in entity["families"]:
+                    family["replacementClass"] = replacement
+                with self.assertRaisesRegex(ValueError, "Installed Entity catalog requires owner resolution"):
+                    _verify_catalog_bindings(installation, capture.request_id, capture)
+
+    def test_captured_bindings_require_each_canonical_owner_and_contract(self):
+        installation, capture = self.captured_installation()
+        for member in installation["members"]:
+            workload = member["workloadName"]
+            for record, field, unrelated, diagnostic in (
+                (member, "ownerId", "unrelated-owner", f"canonical {workload} owner"),
+                (member["catalogSources"][0], "contract", "unrelated-catalog/v1", f"{workload} catalog"),
+            ):
+                with self.subTest(workload=workload, field=field):
+                    original = record[field]
+                    record[field] = unrelated
+                    try:
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            _verify_catalog_bindings(installation, capture.request_id, capture)
+                    finally:
+                        record[field] = original
+        _verify_catalog_bindings(installation, capture.request_id, capture)
+
     def test_owner_binding_requires_publication_digest_and_each_workload_source(self):
         installation, capture = self.captured_installation()
         request, raw = capture.request_id, capture.exact_bytes
         _verify_catalog_bindings(installation, request, capture)
         with self.assertRaisesRegex(ValueError, "does not match the applied capture request"):
             _verify_catalog_bindings(installation, request, replace(capture, exact_bytes=raw + b" "))
+        publication, = installation["inputBindings"]["configurations"]
+        published_digest = publication["digest"]
+        publication["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(ValueError, "Installation must bind the exact catalog publication"):
+            _verify_catalog_bindings(installation, request, capture)
+        publication["digest"] = published_digest
+        _verify_catalog_bindings(installation, request, capture)
         entity_owner = installation["members"][1]
         second_family = entity_owner["families"].pop()
         with self.assertRaisesRegex(ValueError, "entity-management-service.*exact captured family inventory"):
@@ -710,10 +970,10 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         committed = Event()
         abort_test = Event()
         observed = []
-        with tempfile.TemporaryDirectory() as temp, ThreadPoolExecutor() as worker, ExitStack() as cleanup:
+        with _socket_test_directory() as temp, ThreadPoolExecutor() as worker, ExitStack() as cleanup:
             # Signal the test-only abort before the executor starts joining its worker.
             cleanup.callback(abort_test.set)
-            path = Path(temp) / "world-installation.sock"
+            path = Path(temp).resolve() / SOCKET_NAME
             pin = path.with_name("expected-digest")
 
             def verify(artifact, mounted_socket):
@@ -752,11 +1012,11 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertEqual(status, b"OK")
                 artifact = reader.read(int(size))
                 self.assertEqual(pin.read_text(), "sha256:" + sha256(artifact).hexdigest() + "\n")
-                client.sendall(b"CURRENT\n")
-                self.assertEqual(reader.readline(), b"OK\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000001\n")
+                self.assertEqual(reader.readline(), b"OK CURRENT 00000000000000000000000000000001\n")
                 committed.set()
-                client.sendall(b"CLOSE\n")
-                self.assertEqual(reader.readline(), b"OK\n")
+                client.sendall(b"CLOSE 00000000000000000000000000000002\n")
+                self.assertEqual(reader.readline(), b"OK CLOSE 00000000000000000000000000000002\n")
             self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))
             self.assertFalse(path.exists())
             self.assertTrue(pin.exists())
@@ -784,15 +1044,15 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             return raw_artifact
 
         with (
-            tempfile.TemporaryDirectory() as temp,
+            _socket_test_directory() as temp,
             patch("kind_installed_play_manifest.runpy.run_path", return_value={"produce": produce}),
             ExitStack() as owner,
             ThreadPoolExecutor() as worker,
             ExitStack() as cleanup,
         ):
             cleanup.callback(abort_test.set)
-            root = Path(temp)
-            path = root / "world-installation.sock"
+            root = Path(temp).resolve()
+            path = root / SOCKET_NAME
             pin = root / "expected-digest"
             publication = root / "catalogs.json"
             publication.write_bytes(fixture.exact_bytes)
@@ -833,8 +1093,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 status, size = reader.readline().split()
                 self.assertEqual(status, b"OK")
                 self.assertEqual(reader.read(int(size)), raw_artifact)
-                client.sendall(b"CURRENT\n")
-                self.assertEqual(reader.readline(), b"OK\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000001\n")
+                self.assertEqual(reader.readline(), b"OK CURRENT 00000000000000000000000000000001\n")
 
                 replacement = root / "new-ordinary-publication"
                 replacement.write_bytes(fixture.exact_bytes)
@@ -844,7 +1104,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertNotEqual(initial.file_identity, changed.file_identity)
                 self.assertEqual(replace(changed, file_identity=initial.file_identity), initial)
 
-                client.sendall(b"CURRENT\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000001\n")
                 self.assertEqual(reader.readline(), b"UNAVAILABLE\n")
             committed.set()
             self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))
@@ -852,8 +1112,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
     def test_does_not_publish_a_pin_for_unresolved_owner_or_failed_custody(self):
         for replacement, expected in (("UNRESOLVED", "runtime owners are unresolved"), ("S1", "owner_changed")):
             manifest, stages, declarations = self.installed_inputs(replacement)
-            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as temp:
-                path = Path(temp) / "world-installation.sock"
+            with self.subTest(replacement=replacement), _socket_test_directory() as temp:
+                path = Path(temp).resolve() / SOCKET_NAME
                 verify = Mock(side_effect=ValueError("owner_changed"))
                 with self.assertRaisesRegex(ValueError, expected):
                     serve_installed_play_fixture(

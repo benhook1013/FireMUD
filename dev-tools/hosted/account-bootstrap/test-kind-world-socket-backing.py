@@ -78,6 +78,30 @@ class WorldSocketManifestTest(unittest.TestCase):
             world_pod=self.mounted, retained_witness=self.witness, read_held_socket=read_held_socket,
         )
 
+    def test_long_names_retain_exact_manifest_identity(self):
+        for length in (40, 63):
+            with self.subTest(length=length):
+                namespace = "w" * length
+                pv, claim = world_socket_backing(namespace, "fixture-node", enabled=True)
+                expected = f"{namespace}-{CLAIM_NAME}"
+                self.assertEqual(expected, pv["metadata"]["name"])
+                self.assertEqual(expected, claim["spec"]["volumeName"])
+                self.assertEqual(namespace, pv["spec"]["claimRef"]["namespace"])
+                self.assertEqual(namespace, claim["metadata"]["namespace"])
+
+    def test_namespace_and_node_remain_single_dns_labels(self):
+        for namespace, node in (
+            ("w" * 64, "fixture-node"),
+            ("world.example", "fixture-node"),
+            ("world", "fixture.node"),
+            ("world", "n" * 64),
+        ):
+            with (
+                self.subTest(namespace=namespace, node=node),
+                self.assertRaisesRegex(ValueError, "exact fixture namespace and node required"),
+            ):
+                world_socket_backing(namespace, node, enabled=True)
+
     def test_default_off_and_exact_opt_in_static_mount(self):
         self.assertEqual(world_socket_backing(self.namespace, self.node), ())
         self.assertEqual(with_world_socket_backing(self.pod, self.namespace), self.pod)
@@ -117,6 +141,17 @@ class WorldSocketManifestTest(unittest.TestCase):
         self.mounted["spec"]["containers"][0]["volumeMounts"][0]["readOnly"] = False
         with self.assertRaisesRegex(ValueError, "read-only mount"):
             self._verify()
+
+    def test_runtime_mount_alias_is_compared_without_rewriting(self):
+        mount = {"name": "unrelated", "mountPath": "/var/run/fixture-cache"}
+        self.pod["spec"]["containers"][0]["volumeMounts"] = [mount]
+        candidate = with_world_socket_backing(self.pod, self.namespace, enabled=True)
+        self.assertIn(mount, candidate["spec"]["containers"][0]["volumeMounts"])
+        self.assertEqual(mount["mountPath"], "/var/run/fixture-cache")
+
+        mount["mountPath"] = "/var/run"
+        with self.assertRaisesRegex(ValueError, "no alternate alias"):
+            with_world_socket_backing(self.pod, self.namespace, enabled=True)
 
     def test_other_mounts_require_an_absolute_canonical_posix_path(self):
         self.pod["spec"]["volumes"] = [{"name": "unrelated", "emptyDir": {}}]
@@ -167,7 +202,7 @@ class WorldSocketManifestTest(unittest.TestCase):
 class PrivateOwnerSocketTest(unittest.TestCase):
     def test_posix_socket_readback_never_follows_a_replaced_entry(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / SOCKET_NAME
+            path = Path(directory).resolve() / SOCKET_NAME
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 with private_hold_socket(path):

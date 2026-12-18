@@ -3,10 +3,12 @@
 import hashlib
 import io
 import json
+import stat
 import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -14,7 +16,16 @@ sys.dont_write_bytecode = True
 
 from kind_application_custody import FixtureInstallationCustody
 from kind_image_installation import KindImageNode, install_verified_oci_image
-from kind_local_oci_archive import _members, _OciTarInfo, _OpenedArchive, verify_local_oci_archive
+from kind_local_oci_archive import (
+    _INDEX,
+    _config_platform,
+    _descriptor_field_spelling,
+    _members,
+    _OciTarInfo,
+    _OpenedArchive,
+    _schema,
+    verify_local_oci_archive,
+)
 
 REFERENCE = "docker.io/library/firemud-world:built"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -39,6 +50,20 @@ def blob_path(descriptor):
 
 
 class LocalOciArchiveTest(unittest.TestCase):
+    def test_optional_subject_must_be_descriptor_object(self):
+        subject = {"mediaType": _INDEX, "digest": "sha256:" + "a" * 64, "size": 1}
+        for media_type in (_INDEX, "application/vnd.oci.image.manifest.v1+json"):
+            for fields in ({}, {"subject": subject}):
+                _schema({"schemaVersion": 2, **fields}, media_type)
+            for value in (None, "unexpected", []):
+                with (
+                    self.subTest(media_type=media_type, value=value),
+                    self.assertRaisesRegex(TypeError, "subject descriptor must be an object"),
+                ):
+                    _schema({"schemaVersion": 2, "subject": value}, media_type)
+            with self.assertRaisesRegex(ValueError, "noncanonical field"):
+                _schema({"schemaVersion": 2, "subject": {"MediaType": _INDEX}}, media_type)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -82,6 +107,18 @@ class LocalOciArchiveTest(unittest.TestCase):
                 tar.addfile(member, io.BytesIO(raw))
             for member in extras:
                 tar.addfile(member)
+
+    def test_config_platform_requires_canonical_fields(self):
+        _config_platform(json_bytes({"os": "linux", "architecture": "amd64"}))
+        _config_platform(json_bytes({
+            "os": "linux", "architecture": "amd64", "variant": "",
+            "config": {"Labels": {"OS": "user-defined"}},
+        }))
+        for field in ("os", "architecture", "variant"):
+            document = {"os": "linux", "architecture": "amd64", "variant": ""}
+            document[field.upper()] = document.pop(field)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "noncanonical field"):
+                _config_platform(json_bytes(document))
 
     def test_opened_archive_bounds_reads_and_refuses_short_reads(self):
         opened = _OpenedArchive(io.BytesIO(b"abcdefghi"), 6)
@@ -187,6 +224,56 @@ class LocalOciArchiveTest(unittest.TestCase):
                 process_payload.assert_not_called()
                 self.assertEqual(reader.mock_calls, [])
 
+    def test_public_verifier_selects_guarded_uncompressed_tar_reader(self):
+        opened = Mock(spec=io.BufferedReader)
+        opened.fileno.return_value = 11
+        reader = Mock(spec=tarfile.TarFile, offset=0)
+        fake_os = Mock(O_RDONLY=0, O_NOFOLLOW=1, O_NONBLOCK=2)
+        fake_os.open.return_value = 11
+        fake_os.fdopen.return_value = nullcontext(opened)
+        fake_os.fstat.return_value = Mock(st_mode=stat.S_IFREG | 0o600, st_size=512)
+        with (
+            patch("kind_local_oci_archive.os", fake_os),
+            patch.object(tarfile, "open", return_value=nullcontext(reader)) as open_tar,
+            patch("kind_local_oci_archive._members", return_value={}) as members,
+            self.assertRaisesRegex(ValueError, "missing oci-layout or index.json"),
+        ):
+            verify_local_oci_archive(self.archive, REFERENCE, "sha256:" + "a" * 64)
+        open_tar.assert_called_once()
+        self.assertEqual(open_tar.call_args.args, ())
+        self.assertIs(open_tar.call_args.kwargs["tarinfo"], _OciTarInfo)
+        self.assertEqual(open_tar.call_args.kwargs["mode"], "r:")
+        source = open_tar.call_args.kwargs["fileobj"]
+        self.assertIsInstance(source, _OpenedArchive)
+        self.assertIs(source.source, opened)
+        members.assert_called_once_with(reader)
+
+    def test_fixed_object_fields_require_canonical_spelling_not_annotation_keys(self):
+        _schema({"schemaVersion": 2}, _INDEX)
+        _descriptor_field_spelling({"annotations": {"MediaType": "opaque"}, "platform": {"os": "linux"}})
+        with self.assertRaisesRegex(ValueError, "noncanonical field"):
+            _schema({"schemaVersion": 2, "MediaType": _INDEX}, _INDEX)
+        for descriptor in ({"MediaType": MANIFEST}, {"platform": {"Architecture": "amd64"}}):
+            with self.subTest(descriptor=descriptor), self.assertRaisesRegex(ValueError, "noncanonical field"):
+                _descriptor_field_spelling(descriptor)
+
+    def test_oci_annotations_require_string_maps_at_documents_and_descriptors(self):
+        validators = (
+            lambda document: _schema({"schemaVersion": 2, **document}, _INDEX),
+            lambda document: _schema({"schemaVersion": 2, **document}, MANIFEST),
+            _descriptor_field_spelling,
+            lambda document: _schema({"schemaVersion": 2, "subject": document}, _INDEX),
+        )
+        for validate in validators:
+            validate({})
+            validate({"annotations": {}})
+            annotations = {"example.Name": "", "example.name": "unchanged 雪"}
+            validate({"annotations": annotations})
+            self.assertEqual(annotations, {"example.Name": "", "example.name": "unchanged 雪"})
+            for invalid in (None, [], "annotation", {"example": 7}, {"example": None}, {7: "string"}):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "map strings to strings"):
+                    validate({"annotations": invalid})
+
     def test_unambiguous_full_reference_and_platform_required(self):
         def duplicate(index):
             index["manifests"].append(index["manifests"][0])
@@ -250,6 +337,10 @@ class LocalOciArchiveTest(unittest.TestCase):
 
     def test_manifest_config_and_layer_require_exact_bytes_and_size(self):
         baseline, manifest, config, layer = self.fixture()
+        self.write_archive(baseline)
+        self.assertEqual(
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"]).config_digest, config["digest"]
+        )
         for entry in (manifest, config, layer):
             name = blob_path(entry)
             for failure in ("missing", "size", "digest"):
@@ -259,10 +350,16 @@ class LocalOciArchiveTest(unittest.TestCase):
                         del files[name]
                     elif failure == "size":
                         files[name] += b"x"
-                    else:
+                    elif entry == layer:
                         files[name] = b"x" + files[name][1:]
+                    else:
+                        files[name] = files[name].replace(b": ", b":\t", 1)
+                        self.assertNotEqual(files[name], baseline[name])
+                        self.assertEqual(len(files[name]), len(baseline[name]))
+                        self.assertEqual(json.loads(files[name]), json.loads(baseline[name]))
                     self.write_archive(files)
-                    with self.assertRaises(ValueError):
+                    message = "OCI blob digest mismatch" if failure == "digest" else "missing or incorrectly sized"
+                    with self.assertRaisesRegex(ValueError, message):
                         verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
 
     def test_tar_requires_closed_safe_membership(self):

@@ -368,7 +368,9 @@ public final class AccountInstalledFixtureReadiness {
   /** Authenticates the current selected Pod behind a workload RPC on this listener. */
   public void requireReceiverPeer(String validatorId, int listenerPort, PeerIdentity peer) {
     requireServing();
-    if (listenerPort != pod.port()) {
+    if (listenerPort != pod.port()
+        || peer == null
+        || !("spiffe://firemud/ns/" + pod.namespace() + "/sa/" + validatorId).equals(peer.uri())) {
       throw unavailable();
     }
     var operation = currentOperation();

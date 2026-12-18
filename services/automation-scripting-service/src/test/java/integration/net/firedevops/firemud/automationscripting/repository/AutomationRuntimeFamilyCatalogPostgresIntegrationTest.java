@@ -7,10 +7,12 @@ import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TimeZone;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -498,15 +500,28 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void flywayUpgradeSealsTheSameCatalogInNewZealandAndUtcSessions() throws Exception {
-    String newZealand = "Pacific/Auckland";
-    TimeZone originalTimeZone = TimeZone.getDefault();
+  void flywayUpgradeSealsTheSameCatalogAcrossTimeZonesAndDateStyles() {
     try (Fixture f = fixture("1003")) {
-      // pgJDBC uses the JVM default for each new PostgreSQL session.
-      TimeZone.setDefault(TimeZone.getTimeZone(newZealand));
-      assertThat(f.dsl.fetchSingle("SHOW TimeZone").get(0, String.class)).isEqualTo(newZealand);
-      migration(f.source, f.schema, f.history, "1005").migrate();
-      var previous = f.owner().read(request());
+      var auckland = catalogSession(f.schema, "Pacific/Auckland", "SQL, DMY");
+      var utc = catalogSession(f.schema, "UTC", "ISO, YMD");
+      var aucklandDsl =
+          DSL.using(new TransactionAwareDataSourceProxy(auckland), SQLDialect.POSTGRES);
+      var utcDsl = DSL.using(new TransactionAwareDataSourceProxy(utc), SQLDialect.POSTGRES);
+      var aucklandOwner =
+          new AutomationRuntimeFamilyCatalogRepository(
+              aucklandDsl, new DataSourceTransactionManager(auckland), f.schema, "test");
+      var utcOwner =
+          new AutomationRuntimeFamilyCatalogRepository(
+              utcDsl, new DataSourceTransactionManager(utc), f.schema, "test");
+      assertThat(aucklandDsl.fetchSingle("SHOW TimeZone").get(0, String.class))
+          .isEqualTo("Pacific/Auckland");
+      assertThat(aucklandDsl.fetchSingle("SHOW DateStyle").get(0, String.class))
+          .isEqualTo("SQL, DMY");
+      assertThat(utcDsl.fetchSingle("SHOW TimeZone").get(0, String.class)).isEqualTo("UTC");
+      assertThat(utcDsl.fetchSingle("SHOW DateStyle").get(0, String.class)).isEqualTo("ISO, YMD");
+
+      migration(auckland, f.schema, f.history, "1005").migrate();
+      var previous = aucklandOwner.read(request());
       assertThat(previous.catalog().catalogEpoch()).isEqualTo(2);
       String epochTable = "automation_runtime_family_catalog_epoch";
       String snapshotTable = "automation_runtime_family_catalog_snapshot";
@@ -514,31 +529,60 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       String previousSnapshots = f.catalogRows(snapshotTable);
       List<String> previousHistory = f.historyRows(false);
 
-      TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-      assertThatThrownBy(() -> f.owner().readExact(previous.request()))
+      assertThatThrownBy(() -> utcOwner.readExact(previous.request()))
           .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class)
           .hasMessageContaining("schema/classification drift");
 
-      TimeZone.setDefault(TimeZone.getTimeZone(newZealand));
-      migration(f.source, f.schema, f.history, "1006").migrate();
+      migration(auckland, f.schema, f.history, "1006").migrate();
       assertThat(f.catalogRows("(SELECT * FROM " + epochTable + " WHERE catalog_epoch<3) epochs"))
           .isEqualTo(previousEpochs);
       assertThat(f.catalogRows(snapshotTable)).isEqualTo(previousSnapshots);
       assertThat(f.historyRows(false))
           .hasSize(previousHistory.size() + 1)
           .containsSubsequence(previousHistory);
-      assertThatThrownBy(() -> f.owner().readExact(previous.request()))
+      assertThatThrownBy(() -> aucklandOwner.readExact(previous.request()))
           .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class);
 
-      var current = f.owner().read(request());
+      var current = aucklandOwner.read(request());
       assertThat(current.catalog().catalogEpoch()).isEqualTo(3);
-      TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
-      assertThat(f.dsl.fetchSingle("SHOW TimeZone").get(0, String.class)).isEqualTo("UTC");
-      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
-      assertThat(f.owner().read(request()).catalog()).isEqualTo(current.catalog());
-    } finally {
-      TimeZone.setDefault(originalTimeZone);
+      assertThat(utcOwner.readExact(current.request())).isEqualTo(current);
+      assertThat(utcOwner.read(request()).catalog()).isEqualTo(current.catalog());
+
+      migration(utc, f.schema, f.history, "1007").migrate();
+      var replacement = utcOwner.read(request());
+      assertThat(replacement.catalog().catalogEpoch()).isEqualTo(4);
+      assertThat(aucklandOwner.readExact(replacement.request())).isEqualTo(replacement);
+      assertThat(aucklandOwner.read(request()).catalog()).isEqualTo(replacement.catalog());
     }
+  }
+
+  // Apply the test GUCs to each physical connection after pgJDBC chooses its defaults.
+  private static DriverManagerDataSource catalogSession(String schema, String zone, String style) {
+    var source =
+        new DriverManagerDataSource(
+            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()) {
+          @Override
+          protected Connection getConnectionFromDriver(Properties properties) throws SQLException {
+            Connection connection = super.getConnectionFromDriver(properties);
+            try (var apply =
+                connection.prepareStatement(
+                    "SELECT set_config('TimeZone', ?, false), set_config('DateStyle', ?, false)")) {
+              apply.setString(1, zone);
+              apply.setString(2, style);
+              apply.execute();
+            } catch (SQLException failure) {
+              try {
+                connection.close();
+              } catch (SQLException closeFailure) {
+                failure.addSuppressed(closeFailure);
+              }
+              throw failure;
+            }
+            return connection;
+          }
+        };
+    source.setSchema(schema);
+    return source;
   }
 
   @Test

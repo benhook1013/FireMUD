@@ -13,6 +13,20 @@ _ENV_KEY = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
 _ACCESS_MODES = {"ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"}
 _PROJECTED_KINDS = {"configMap": "ConfigMap", "secret": "Secret"}
 _MAX_PROJECTED_PAYLOAD_BYTES = 1024 * 1024
+# Conservative execve per-string limit for Linux with 4 KiB pages (32 pages).
+# It includes NAME, the separator, and the terminating NUL.
+_MAX_PROCESS_ENV_ENTRY_BYTES = 128 * 1024
+# The pinned kubelet's AtomicWriter joins each relative file path to
+# an absolute directory under its default root. Deduct 512 bytes from the
+# Linux path budget for the root, Pod UID, volume plugin/name, timestamp
+# directory, separators and terminator. This fixture does not qualify
+# deployments with a custom kubelet root.
+_MAX_PROJECTED_COMPONENT_BYTES = 255
+_MAX_PROJECTED_PATH_BYTES = 4096 - 512
+_MAX_STORAGE_BYTES = (1 << 63) - 1
+_NANOS_PER_BYTE = 10**9
+_STORAGE_DECIMAL_POWERS = {"": 0, "n": -9, "u": -6, "m": -3, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
+_STORAGE_BINARY_POWERS = {suffix + "i": 10 * power for power, suffix in enumerate("KMGTPE", start=1)}
 
 
 def decode_interpolated_compose_json(serialized):
@@ -40,6 +54,11 @@ def _resource_name(value):
 
 def valid_kind_namespace(value):
     return isinstance(value, str) and _DNS_LABEL.fullmatch(value) is not None
+
+
+def valid_kind_node_name(value):
+    """The exact single DNS label used by both local backing renderers."""
+    return type(value) is str and _DNS_LABEL.fullmatch(value) is not None
 
 
 def _valid_data_key(key):
@@ -167,23 +186,58 @@ def _validate_claim(spec):
 
 
 def _quantity(value):
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value > 0
+    if type(value) is int:
+        return 0 < value <= _MAX_STORAGE_BYTES
     if not isinstance(value, str):
         return False
     match = re.fullmatch(
-        r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+)|[numkMGTPE]|[KMGTPE]i)?", value
+        r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+)|([numkMGTPE]|[KMGTPE]i))?", value
     )
-    if not match or not any(digit in "123456789" for digit in match[1]):
+    if not match:
         return False
-    exponent = match[2]
-    if exponent is None:
-        return True
-    # The Kubernetes decimal exponent suffix is parsed as signed int64.
-    # Compare at most 19 significant digits without converting unbounded input.
-    digits = exponent.lstrip("+-").lstrip("0")
-    bound = "9223372036854775808" if exponent.startswith("-") else "9223372036854775807"
-    return len(digits) < len(bound) or (len(digits) == len(bound) and digits <= bound)
+
+    exponent, suffix = match[2], match[3] or ""
+    decimal_power = _STORAGE_DECIMAL_POWERS.get(suffix, 0)
+    binary_power = _STORAGE_BINARY_POWERS.get(suffix, 0)
+    if exponent is not None:
+        # Keep explicit exponents in the ordinary storage range, before any
+        # conversion or exponentiation of caller-controlled numbers.
+        digits = exponent.lstrip("+-").lstrip("0")
+        if len(digits) > 2:
+            return False
+        decimal_power = int(digits or "0") * (-1 if exponent.startswith("-") else 1)
+        if not -9 <= decimal_power <= 18:
+            return False
+
+    whole, _, fraction = match[1].partition(".")
+    mantissa = (whole + fraction).lstrip("0")
+    significant = mantissa.rstrip("0")
+    if not significant:
+        return False
+    nano_power = decimal_power + 9 - len(fraction) + len(mantissa) - len(significant)
+    # More than 28 decimal digits of nanobytes exceeds the byte limit. A
+    # normalized mantissa cannot gain more factors of ten than the binary
+    # suffix's power of two. These checks also bound all integer operations.
+    if len(significant) + nano_power > 28 or nano_power < -binary_power:
+        return False
+    nanos = int(significant) << binary_power
+    if nano_power < 0:
+        nanos, remainder = divmod(nanos, 10 ** (-nano_power))
+        if remainder:
+            return False
+    else:
+        nanos *= 10**nano_power
+    return 0 < nanos <= _MAX_STORAGE_BYTES * _NANOS_PER_BYTE
+
+
+def _projected_path_within_writer_limits(path):
+    try:
+        encoded = path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return len(encoded) <= _MAX_PROJECTED_PATH_BYTES and all(
+        len(part) <= _MAX_PROJECTED_COMPONENT_BYTES for part in encoded.split(b"/")
+    )
 
 
 def _validate_mode(mode):
@@ -229,6 +283,7 @@ def _selected_paths(kind, source, indexed, *, projected):
             or any(part in {"", ".", ".."} or part.startswith("..") for part in path.split("/"))
             or "\0" in path
             or "\\" in path
+            or not _projected_path_within_writer_limits(path)
         ):
             raise ValueError("Input volume item requires a confined relative file path")
         if "mode" in item:
@@ -236,6 +291,30 @@ def _selected_paths(kind, source, indexed, *, projected):
         paths.append(path)
     return paths
 
+
+
+def projected_file_modes(volume, indexed):
+    """Resolve names and effective modes using only the retained key inventory."""
+    if "projected" in volume:
+        projection = volume["projected"]
+        sources = [next(iter(entry.items())) for entry in projection["sources"]]
+        projected = True
+    else:
+        kind = "secret" if "secret" in volume else "configMap"
+        projection = volume[kind]
+        sources = [(kind, projection)]
+        projected = False
+    default_mode = projection.get("defaultMode", 0o644)
+    _validate_mode(default_mode)
+    modes = {}
+    for kind, source in sources:
+        paths = _selected_paths(kind, source, indexed, projected=projected)
+        items = {item["path"]: item for item in source.get("items", [])}
+        for path in paths:
+            if path in modes:
+                raise ValueError("Projected file paths must be unique")
+            modes[path] = items.get(path, {}).get("mode", default_mode)
+    return modes
 
 def _has_projected_file_ancestor(paths):
     for path in paths:
@@ -344,6 +423,9 @@ def resolve_kind_inputs(namespace, rendered, mapping, volume_bindings, *, resour
                 decoded = {key: values[key].encode("utf-8") for key in sorted(values)}
             except UnicodeEncodeError:
                 raise ValueError(f"Invalid normalized environment encoding for {name}") from None
+            if any(len(key.encode("ascii")) + len(value) + 2 > _MAX_PROCESS_ENV_ENTRY_BYTES
+                   for key, value in decoded.items()):
+                raise ValueError(f"Normalized environment entry for {name} exceeds 128 KiB")
             _require_payload_size((decoded,), f"Generated environment Secret for {name}")
             data = {key: base64.b64encode(value).decode("ascii") for key, value in decoded.items()}
             effective_resources.append(

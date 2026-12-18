@@ -18,36 +18,48 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
                   "freshDisposition": "STATE_CLASS_UNKNOWN_BLOCKING"}
         self.assertEqual(
             _catalog_family_ids("automation-scripting-service", {"families": [family]}),
-            ({"owner_fact"}, set(), {"owner_fact"}),
+            ({"owner_fact"}, set(), {"owner_fact"}, {}),
         )
         self.assertEqual(
             _catalog_family_ids("entity-management-service", {"families": [family]})[2],
             {"owner_fact"},
         )
 
-    def test_entity_owner_retains_resolved_and_conditional_classes(self):
+    def test_entity_owner_binds_only_resolved_classes(self):
         families = [
             {"familyId": "owner_namespace", "stateClass": "S1", "freshDisposition": "PROVISIONAL_NAMESPACE"},
             {"familyId": "owner_template", "stateClass": "S2", "freshDisposition": "TEMPLATE_MAPPING_REQUIRED"},
-            {"familyId": "holder", "stateClass": "CONDITIONAL_HOLDER", "freshDisposition": "BLOCKING_HOLDER_CLOSURE"},
+            {"familyId": "owner_audit", "stateClass": "NOT_PAYLOAD", "freshDisposition": "AUDIT_ONLY"},
         ]
         self.assertEqual(
             _catalog_family_ids("entity-management-service", {"families": families}),
-            ({"owner_namespace", "owner_template", "holder"}, set(), {"holder"}),
+            (
+                {"owner_namespace", "owner_template"}, {"owner_audit"}, set(),
+                {"owner_namespace": "S1", "owner_template": "S2"},
+            ),
         )
 
     def test_entity_owner_resolution_is_required_for_binding(self):
-        for disposition in ("BLOCKING_MIXED_NPC", "BLOCKING_ALLOCATOR_CLASS"):
-            with self.subTest(disposition=disposition):
-                owner_fact = {"familyId": "owner_fact", "stateClass": "UNRESOLVED", "freshDisposition": disposition}
+        for state, disposition in (
+            ("UNRESOLVED", "BLOCKING_MIXED_NPC"),
+            ("UNRESOLVED", "BLOCKING_ALLOCATOR_CLASS"),
+            ("CONDITIONAL_HOLDER", "BLOCKING_HOLDER_CLOSURE"),
+            ("CONDITIONAL_S1_S2", "BLOCKING_NAMESPACE_REMAP"),
+        ):
+            with self.subTest(state=state, disposition=disposition):
+                owner_fact = {"familyId": "owner_fact", "stateClass": state, "freshDisposition": disposition}
                 with self.assertRaisesRegex(ValueError, "requires owner resolution"):
                     _catalog_family_ids("entity-management-service", {"families": [owner_fact]})
 
     def test_owner_catalog_qualifies_only_a_supported_disposition(self):
         eligible = {"familyId": "owned_source", "stateClass": "NOT_PAYLOAD", "freshDisposition": "SOURCE_ONLY"}
-        self.assertEqual(_catalog_family_ids("game-session-service", {"families": [eligible]}), ({"owned_source"}, set(), set()))
+        self.assertEqual(
+            _catalog_family_ids("game-session-service", {"families": [eligible]}),
+            (set(), {"owned_source"}, {"owned_source"}, {}),
+        )
         for state, disposition in (
             ("UNRESOLVED", "UNSUPPORTED_SOURCE_BLOCKING"),
+            ("UNRESOLVED", "SOURCE_ONLY"),
             ("NOT_PAYLOAD", "RUNTIME_EVIDENCE_BLOCKING"),
             ("UNKNOWN", "STATE_CLASS_UNKNOWN_BLOCKING"),
             ("NOT_PAYLOAD", None),
@@ -69,6 +81,7 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         self.writer = VerifiedGameSessionPod(
             "dev", "game-session-service", "pod-uid", "10.1.1.1",
             "containerd://incarnation", "game-session-replica-set", "replica-set-uid",
+            ("/bin/sh", "-ec", "test -f /run/fixture/readiness"),
         )
         self.request = UUID("1cc58b54-3d53-46bb-8ac2-9b7f618bb224")
         self.document = {
@@ -85,11 +98,11 @@ class CatalogOutputReadbackTest(unittest.TestCase):
             },
         }
 
-    def source(self, owner, tag):
+    def source(self, owner, tag, request_id=None):
         def field(data):
             return struct.pack(">I", len(data)) + data
 
-        request = tag + b"CR1" + self.request.bytes + field(b"dev")
+        request = tag + b"CR1" + (request_id or self.request).bytes + field(b"dev")
         payload = json.dumps({"owner": owner, "catalogEpoch": "1"}).encode()
         digest = "sha256:" + hashlib.sha256(payload).hexdigest()
         exact = tag + b"CE1" + field(request) + UUID(int=1).bytes + field(digest.encode()) + field(payload)
@@ -135,6 +148,17 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         self.document["sources"][owner] = dict(original, catalogEpoch=2)
         self.publish()
         with self.assertRaisesRegex(ValueError, "owner or epoch differs"):
+            self.read()
+
+    def test_refuses_a_frame_for_another_request_with_same_owner_epoch_and_digest(self):
+        owner = "world-management-service"
+        original = self.document["sources"][owner]
+        different_request = self.source(owner, b"W", request_id=UUID(int=1))
+        self.assertEqual(different_request["catalogDigest"], original["catalogDigest"])
+        self.assertEqual(different_request["catalogEpoch"], original["catalogEpoch"])
+        self.document["sources"][owner] = different_request
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "exact world-management-service request"):
             self.read()
 
     def test_foreign_mode_and_symlink_never_supply_an_observation(self):

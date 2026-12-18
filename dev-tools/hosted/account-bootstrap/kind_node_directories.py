@@ -25,7 +25,7 @@ class HeldNodeDirectories:
         if type(signer_reader_gid) is not int or not 0 < signer_reader_gid < 2**32 - 1:
             raise ValueError("exact non-root signer reader group required")
         if catalog_writer_uid is not None and (
-            type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**32 - 1
+            type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**31
         ):
             raise ValueError("catalog output needs the pinned nonroot Game Session UID")
         paths = declarations(namespace, node, catalog_output=catalog_writer_uid is not None)

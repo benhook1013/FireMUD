@@ -120,9 +120,9 @@ public final class FixedDemoAutomationSqlCoverage {
     var installedBlocking =
         tx.fetch(
                 """
-                SELECT relation_name
+                SELECT DISTINCT relation_name
                 FROM {0}
-                WHERE component_name='' AND fresh_disposition IN (
+                WHERE fresh_disposition IN (
                   'STATE_CLASS_UNKNOWN_BLOCKING','NAMESPACE_MAPPING_BLOCKING',
                   'OWNERSHIP_DRIFT_BLOCKING','RUNTIME_EVIDENCE_BLOCKING'
                 )

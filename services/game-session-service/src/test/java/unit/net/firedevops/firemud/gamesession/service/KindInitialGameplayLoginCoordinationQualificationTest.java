@@ -47,14 +47,12 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
                 var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, OWNER_JSON);
-              assertThat(input.readLine()).isEqualTo("CURRENT");
-              answer(output, "OK");
-              assertThat(input.readLine()).isEqualTo("CURRENT");
-              answer(output, "OK");
-              assertThat(input.readLine()).isEqualTo("CLOSE");
+              answer(output, "OK " + readScopedCommand(input, "CURRENT"));
+              answer(output, "OK " + readScopedCommand(input, "CURRENT"));
+              String close = readScopedCommand(input, "CLOSE");
               // The two-CPU installed owner took over five seconds for this last readback.
               TimeUnit.MILLISECONDS.sleep(5_300);
-              answer(output, "OK");
+              answer(output, "OK " + close);
               return true;
             }
           });
@@ -88,8 +86,7 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
                 var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, other);
-              assertThat(input.readLine()).isEqualTo("CLOSE");
-              answer(output, "OK");
+              answer(output, "OK " + readScopedCommand(input, "CLOSE"));
               return true;
             }
           });
@@ -111,9 +108,8 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
                 var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, OWNER_JSON);
-              assertThat(input.readLine()).isEqualTo("CURRENT");
-              answer(output, "OK");
-              assertThat(input.readLine()).isEqualTo("CURRENT");
+              answer(output, "OK " + readScopedCommand(input, "CURRENT"));
+              readScopedCommand(input, "CURRENT");
               answer(output, "UNAVAILABLE");
               assertThat(input.readLine()).isNull();
               return true;
@@ -148,6 +144,12 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
     answer(output, "OK " + exact.length);
     output.write(exact);
     output.flush();
+  }
+
+  private static String readScopedCommand(BufferedReader input, String command) throws Exception {
+    String line = input.readLine();
+    assertThat(line).matches(command + " [0-9a-f]{32}");
+    return line;
   }
 
   private static void answer(OutputStream output, String line) throws Exception {

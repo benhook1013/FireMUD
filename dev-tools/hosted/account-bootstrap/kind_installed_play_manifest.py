@@ -19,6 +19,7 @@ from kind_account_api_projection import (
     account_owned_stage_command,
     verify_account_api_projection_stage,
 )
+from kind_account_validator_inventory import require_installed_game_session_verifier_cache
 from kind_application_manifest import (
     ANNOTATION_PREFIX,
     RECEIVER_IDENTITY_ENV,
@@ -54,7 +55,13 @@ from kind_world_socket_backing import (
     world_socket_backing,
 )
 
-_WORLD_CATALOG_CONTRACT = "world-runtime-family-catalog/v1"
+_CAPTURED_CATALOG_CONTRACTS = {
+    "automation-scripting-service": "automation-runtime-family-catalog/v1",
+    "entity-management-service": "entity-runtime-family-catalog/v1",
+    "game-session-service": "game-session-runtime-family-catalog/v1",
+    "social-groups-service": "social-runtime-family-catalog/v1",
+    WORLD_NAME: "world-runtime-family-catalog/v1",
+}
 _DATA = {"postgres", "redis-coord", "redis-cache", "minio", "minio-setup"}
 _RECEIVERS = {"account-service", "game-session-service"}
 _SIGNER_CAPABILITY_PATH = "/app/run-owned-initial-admission-capability.json"
@@ -128,6 +135,7 @@ class InstalledPlayManifest:
     input_stage: bytes
     workload_stages: dict[str, bytes]
     catalog_capture_request_id: UUID | None = None
+    late_config_maps: tuple[tuple[str, str], ...] = ()
 
     def rendered_bytes(self, applied_stages: tuple[bytes, ...]) -> bytes:
         """Retain exact stage bytes in actual apply order, including late owner inputs."""
@@ -138,6 +146,34 @@ class InstalledPlayManifest:
         ):
             raise ValueError("Applied stream must contain each assembled input and workload stage exactly once")
         return b"".join((*self.retained_stages, *applied_stages))
+
+    def sealing_bytes(self, applied_stages: tuple[bytes, ...], *, loader, limit: int) -> bytes:
+        raw = self.rendered_bytes(applied_stages)
+        if len(raw) > limit:
+            raise ValueError("rendered manifest too large")
+        assembled = (self.input_stage, *self.workload_stages.values())
+        expected = set(self.late_config_maps)
+        seen = set()
+        for stage in applied_stages:
+            if stage in assembled:
+                continue
+            for obj in yaml.load_all(stage, Loader=loader):
+                if not isinstance(obj, dict) or (obj.get("apiVersion"), obj.get("kind")) != ("v1", "ConfigMap"):
+                    raise ValueError("Only declared owner ConfigMaps may be added to the assembled stages")
+                metadata = obj.get("metadata")
+                if not isinstance(metadata, dict):
+                    # This validates manifest content, not the type of a Python argument.
+                    raise ValueError("Late owner ConfigMap requires an exact namespace and name")  # noqa: TRY004
+                namespace, name = metadata.get("namespace"), metadata.get("name")
+                if not isinstance(namespace, str) or not isinstance(name, str) or (namespace, name) not in expected:
+                    raise ValueError("Late owner ConfigMap is outside the declared roster")
+                if (namespace, name) in seen:
+                    raise ValueError(f"Applied stream repeats required late ConfigMap {namespace}/{name}")
+                seen.add((namespace, name))
+        if missing := expected - seen:
+            names = ", ".join(f"{namespace}/{name}" for namespace, name in sorted(missing))
+            raise ValueError(f"Applied stream is missing required late ConfigMap(s): {names}")
+        return raw
 
 
 def serve_installed_play_fixture(
@@ -168,10 +204,16 @@ def serve_installed_play_fixture(
     ):
         raise ValueError("Protected PLAY requires the live Coordination endpoint, owner and player checks")
 
-    producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
-    artifact = runpy.run_path(str(producer))["produce"](
-        manifest.rendered_bytes(applied_stages), declarations_bytes,
-    )
+    inventory = _inventory_producer()
+    if manifest.late_config_maps:
+        raw = manifest.sealing_bytes(
+            applied_stages, loader=inventory["ClosedLoader"], limit=inventory["MAX_MANIFEST_BYTES"],
+        )
+    else:
+        if len(applied_stages) != 1 + len(manifest.workload_stages):
+            raise ValueError("Only assembled stages may be sealed without declared late ConfigMaps")
+        raw = manifest.rendered_bytes(applied_stages)
+    artifact = inventory["produce"](raw, declarations_bytes)
     installation = json.loads(artifact)
     if installation["environment"] != "local-dev" or installation["namespace"] != "dev":
         raise ValueError("Invalid fixture installation scope")
@@ -253,6 +295,8 @@ def build_installed_play_manifest(
     ):
         raise ValueError("Installed PLAY requires the exact isolated dev Account stage")
     retained = _index_retained(namespace, retained_stages, coordination_transport is not None)
+    if ("ServiceAccount", account_stage.service_account) not in retained:
+        raise ValueError("Account staging requires its exact ServiceAccount in the already-applied retained stages")
     _verify_claim_witnesses(retained, node, node_uid, prebound_claims)
     for expected in world_socket_backing(namespace, node, enabled=True):
         if retained.get((expected["kind"], expected["metadata"]["name"])) != expected:
@@ -319,6 +363,7 @@ def build_installed_play_manifest(
         raise ValueError("Game Session requires its authored, still-unpublished startup marker")
     if account_stage.trust_config_map == marker:
         raise ValueError("Account trust must not share the Game Session startup marker name")
+    installed_signer = any(value is not None for value in (signer_capability, account_leaf_spki_sha256, account_signer_reader_gid))
     if catalog_capture_request_id is not None:
         source = receiver_inputs["game-session-service"].environment_source
         for obj in baseline:
@@ -326,12 +371,13 @@ def build_installed_play_manifest(
                 env = obj.get("stringData", {}) | {
                     key: b64decode(value, validate=True).decode("utf-8") for key, value in obj.get("data", {}).items()
                 }
-                if any(incompatible_fixture_spring_profile(key, value) for key, value in env.items()):
+                if any(incompatible_fixture_spring_profile(key, value, installed_signer=installed_signer) for key, value in env.items()):
                     raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
         catalog_writer_uid=catalog_writer_uid,
+        installed_signer=installed_signer,
     )
     if coordination_socket_owner_uid is not None:
         mount_coordination_owner(deployments["game-session-service"], coordination_socket_owner_uid)
@@ -340,7 +386,7 @@ def build_installed_play_manifest(
     ):
         raise ValueError("Coordination hold opt-in requires the retained socket backing")
     _stage_account(deployments["account-service"], account_stage)
-    if any(value is not None for value in (signer_capability, account_leaf_spki_sha256, account_signer_reader_gid)):
+    if installed_signer:
         if retained.get(("ConfigMap", _PUBLIC_JWKS_NAME)) != {
             "apiVersion": "v1",
             "kind": "ConfigMap",
@@ -442,6 +488,7 @@ def build_installed_play_manifest(
         b"".join(_document(obj) for obj in inputs_to_apply),
         {obj["metadata"]["name"]: _document(obj) for obj in workloads},
         catalog_capture_request_id,
+        late_config_maps=((namespace, marker), (namespace, account_stage.trust_config_map)),
     )
 
 
@@ -459,7 +506,8 @@ def _verify_catalog_bindings(installation, request_id, captured):
     }
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
-    for workload, (epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3) in captured_catalog_bindings(captured).items():
+    for workload, binding in captured_catalog_bindings(captured).items():
+        epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3, resolved_entity_classes = binding
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -468,14 +516,14 @@ def _verify_catalog_bindings(installation, request_id, captured):
         if len(owners) != 1:
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
         member = owners[0]
-        if workload == WORLD_NAME and member["ownerId"] != WORLD_NAME:
+        if member["ownerId"] != workload:
             raise ValueError(f"Installation does not bind the canonical {workload} owner")
         captured_source_ids = {
             entry["sourceId"]
             for entry in member["catalogSources"]
             if entry["epoch"] == str(epoch)
             and entry["digest"] == digest
-            and (workload != WORLD_NAME or entry["contract"] == _WORLD_CATALOG_CONTRACT)
+            and entry["contract"] == _CAPTURED_CATALOG_CONTRACTS[workload]
         }
         if not captured_source_ids:
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
@@ -488,8 +536,14 @@ def _verify_catalog_bindings(installation, request_id, captured):
             for family in member["families"]
         ):
             raise ValueError(f"Installation {workload} S3 roster conflicts with its owner catalog")
-        # Capture retains the complete World owner frame and digest; the
-        # consumer's resolved artifact roster contains only the World S3 set.
+        if any(
+            family["familyId"] in resolved_entity_classes
+            and family["replacementClass"] != resolved_entity_classes[family["familyId"]]
+            for family in member["families"]
+        ):
+            raise ValueError(f"Installation {workload} family class conflicts with its owner catalog")
+        # The original owner frames/digests retain non-payload records even
+        # where those records are excluded from the replacement roster.
         declared_ids = [family["familyId"] for family in member["families"]]
         if len(declared_ids) != len(set(declared_ids)) or set(declared_ids) != captured_family_ids:
             raise ValueError(f"Installation {workload} families differ from the exact captured family inventory")
@@ -564,7 +618,7 @@ def _configure_world_late_pin(container, environment):
     ):
         raise ValueError("World late registration requires the explicitly enabled protected fixture")
     if any(
-        key.replace("_", "").startswith("FIREMUDWORLDKINDINSTALLATION")
+        re.sub(r"[_.\[\]-]", "", key).upper().startswith("FIREMUDWORLDKINDINSTALLATION")
         for key in environment_keys
     ):
         raise ValueError("World late registration settings collide with an installation input")
@@ -592,6 +646,11 @@ def _document(obj):
     return b"---\n" + json.dumps(obj, sort_keys=True).encode() + b"\n"
 
 
+def _inventory_producer():
+    producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
+    return runpy.run_path(str(producer))
+
+
 def _index_retained(namespace, stages, protected_coordination):
     if (
         type(stages) is not tuple
@@ -601,9 +660,12 @@ def _index_retained(namespace, stages, protected_coordination):
         )
     ):
         raise ValueError("Original explicit retained-stage bytes are required")
+    inventory = _inventory_producer()
+    if sum(map(len, stages)) > inventory["MAX_MANIFEST_BYTES"]:
+        raise ValueError("retained manifest too large")
     objects = {}
     for stage in stages:
-        for obj in yaml.safe_load_all(stage):
+        for obj in yaml.load_all(stage, Loader=inventory["ClosedLoader"]):
             kind, metadata = obj["kind"], obj["metadata"]
             identity = kind, metadata["name"]
             expected_namespace = None if kind == "PersistentVolume" else namespace
@@ -725,9 +787,30 @@ def _stage_installed_signer(deployments, baseline, capability_bytes, account_lea
     game_session = deployments["game-session-service"]["spec"]["template"]["spec"]
     if type(reader_gid) is not int or not 0 < reader_gid < 2**31:
         raise ValueError("Installed signer requires the Account reader group from its built image")
+    if not any(
+        entry.get("name") == "FIREMUD_PRE_V1_SIGNER_READER_GID" and entry.get("value") == str(reader_gid)
+        for entry in account["containers"][0]["env"]
+    ):
+        raise ValueError("Account signer reader group differs from the pinned launcher environment")
     security = account.setdefault("securityContext", {})
     if security.get("fsGroup", reader_gid) != reader_gid:
         raise ValueError("Account volume group differs from its built signer reader group")
+    verifier_literal = next(
+        entry["value"] for entry in game_session["containers"][0]["env"]
+        if entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG"
+    )
+    require_installed_game_session_verifier_cache(verifier_literal)
+    signer_mounts = [
+        mount for mount in account["containers"][0]["volumeMounts"]
+        if mount["mountPath"] == "/var/run/secrets/firemud/jwt"
+    ]
+    if len(signer_mounts) != 1 or signer_mounts[0].get("readOnly") is not True or signer_mounts[0].get("subPath"):
+        raise ValueError("Account requires its exact read-only signer directory mount")
+    signer_volumes = [volume for volume in account["volumes"] if volume["name"] == signer_mounts[0]["name"]]
+    if len(signer_volumes) != 1 or not signer_volumes[0].get("persistentVolumeClaim", {}).get("claimName"):
+        raise ValueError("Account signer directory requires its prebound claim")
+    # Kubelet's local-volume ownership step uses PVC-source readOnly, not the container mount flag.
+    signer_volumes[0]["persistentVolumeClaim"]["readOnly"] = True
     security["fsGroup"] = reader_gid
     for service, spec in (("account-service", account), ("game-session-service", game_session)):
         literals = {entry["name"]: entry["value"] for entry in spec["containers"][0]["env"] if "value" in entry}
