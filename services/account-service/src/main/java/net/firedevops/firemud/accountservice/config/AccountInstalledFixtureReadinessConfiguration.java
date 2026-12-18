@@ -194,7 +194,17 @@ class AccountInstalledFixtureReadinessConfiguration {
             var tls = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
             if (tls != null) {
               var peer = AccountJwtReadinessTrustBinding.identifyPeer(tls.getPeerCertificates());
-              fixture.requireReceiverPeer(service, listener.getPort(), peer);
+              try {
+                fixture.requireReceiverPeer(service, listener.getPort(), peer);
+              } catch (RuntimeException failure) {
+                if (AccountInstalledFixtureReadiness.isStorageUnavailable(failure)) {
+                  call.close(
+                      Status.UNAVAILABLE.withDescription("Fixture owner storage unavailable"),
+                      new Metadata());
+                  return new ServerCall.Listener<>() {};
+                }
+                throw failure;
+              }
               return next.startCall(call, headers);
             }
           }
