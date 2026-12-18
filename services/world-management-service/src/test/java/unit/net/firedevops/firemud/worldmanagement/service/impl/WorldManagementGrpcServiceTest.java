@@ -760,6 +760,7 @@ class WorldManagementGrpcServiceTest {
   @Test
   void fixtureInstallationDependencyFailuresUseTransportUnavailable() {
     var activation = Mockito.mock(WorldInstanceActivationService.class);
+    var meterRegistry = new SimpleMeterRegistry();
     var service =
         new WorldManagementGrpcService(
             Mockito.mock(PingService.class),
@@ -769,7 +770,7 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(WorldDesignMutationService.class),
             Mockito.mock(WorldUpgradeValidationService.class),
             Mockito.mock(GameplaySessionAttestationService.class),
-            new SimpleMeterRegistry(),
+            meterRegistry,
             new ObjectMapper(),
             (PublicationReadGuard) null);
     Mockito.when(activation.prepareWorldInstance(Mockito.any()))
@@ -794,6 +795,7 @@ class WorldManagementGrpcServiceTest {
             .build(),
         prepare);
     assertOnlyTransportUnavailable(prepare);
+    assertFixtureTransportCounts(meterRegistry, 1, 0);
 
     var activate = unavailableObserver(ActivatePreparedWorldInstanceResponse.class);
     service.activatePreparedWorldInstance(
@@ -804,11 +806,13 @@ class WorldManagementGrpcServiceTest {
             .build(),
         activate);
     assertOnlyTransportUnavailable(activate);
+    assertFixtureTransportCounts(meterRegistry, 2, 0);
   }
 
   @Test
   void fixtureOwnerReadDependencyFailuresPreserveTransportStatus() {
     var activation = Mockito.mock(WorldInstanceActivationService.class);
+    var meterRegistry = new SimpleMeterRegistry();
     var service =
         new WorldManagementGrpcService(
             Mockito.mock(PingService.class),
@@ -818,7 +822,7 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(WorldDesignMutationService.class),
             Mockito.mock(WorldUpgradeValidationService.class),
             Mockito.mock(GameplaySessionAttestationService.class),
-            new SimpleMeterRegistry(),
+            meterRegistry,
             new ObjectMapper(),
             (PublicationReadGuard) null);
     var unavailable = Mockito.mock(RetryableFixtureOwnerReadException.class);
@@ -845,6 +849,7 @@ class WorldManagementGrpcServiceTest {
             .build(),
         prepare);
     assertOnlyTransportUnavailable(prepare);
+    assertFixtureTransportCounts(meterRegistry, 1, 0);
 
     var activate = unavailableObserver(ActivatePreparedWorldInstanceResponse.class);
     service.activatePreparedWorldInstance(
@@ -860,6 +865,20 @@ class WorldManagementGrpcServiceTest {
     assertEquals(io.grpc.Status.Code.DEADLINE_EXCEEDED, status.getCode());
     assertEquals("World fixture owner read temporarily unavailable", status.getDescription());
     Mockito.verifyNoMoreInteractions(activate);
+    assertFixtureTransportCounts(meterRegistry, 1, 1);
+  }
+
+  private static void assertFixtureTransportCounts(
+      MeterRegistry meterRegistry, int unavailable, int deadline) {
+    assertEquals(
+        unavailable,
+        meterRegistry.get("grpc.app_error").tag("code", "UNAVAILABLE").counter().count());
+    if (deadline > 0) {
+      assertEquals(
+          deadline,
+          meterRegistry.get("grpc.app_error").tag("code", "DEADLINE_EXCEEDED").counter().count());
+    }
+    assertEquals(deadline > 0 ? 2 : 1, meterRegistry.find("grpc.app_error").counters().size());
   }
 
   @SuppressWarnings("unchecked")

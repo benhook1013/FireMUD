@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamedesign.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -1046,10 +1047,11 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               ex.getMessage()));
     } catch (Exception ex) {
       if (isWorldLaunchDescriptorRead() && isLaunchDescriptorConnectionFailure(ex)) {
-        responseObserver.onError(
-            io.grpc.Status.UNAVAILABLE
-                .withDescription("Launch descriptor storage is temporarily unavailable")
-                .asRuntimeException());
+        Status status =
+            Status.UNAVAILABLE.withDescription(
+                "Launch descriptor storage is temporarily unavailable");
+        GrpcAppErrors.error(meterRegistry, status.getCode().name(), status.getDescription());
+        responseObserver.onError(status.asRuntimeException());
         return;
       }
       builder.setError(GrpcAppErrors.internal(meterRegistry, logger, "GetLaunchDescriptor", ex));
