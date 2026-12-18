@@ -96,9 +96,11 @@ class WorldSocketManifestTest(unittest.TestCase):
             ("world", "fixture.node"),
             ("world", "n" * 64),
         ):
-            with self.subTest(namespace=namespace, node=node):
-                with self.assertRaisesRegex(ValueError, "exact fixture namespace and node required"):
-                    world_socket_backing(namespace, node, enabled=True)
+            with (
+                self.subTest(namespace=namespace, node=node),
+                self.assertRaisesRegex(ValueError, "exact fixture namespace and node required"),
+            ):
+                world_socket_backing(namespace, node, enabled=True)
 
     def test_default_off_and_exact_opt_in_static_mount(self):
         self.assertEqual(world_socket_backing(self.namespace, self.node), ())
