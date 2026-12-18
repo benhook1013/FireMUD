@@ -424,6 +424,8 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots):
             raise ValueError(f"{name} requires a read-only initial-admission capability mount")
         if reference in FILE_REFERENCES:
             entry["subPath"] = _projected_file(name, reference, volume)
+        elif target == "/app/certs" and reference == f"run:certificates/workloads/{name}":
+            _require_projected_mtls_readability(name, volume, service.get("user"))
         mounts.append(entry)
     if (
         len(compose_mounts) != len(mounts)
@@ -461,6 +463,45 @@ def _matches_mount_source(rendered, source, roots):
         and str(suffix) == relative
         and rendered == str(root / suffix)
     )
+
+
+def _require_projected_mtls_readability(name, volume, compose_user):
+    if "projected" in volume:
+        projection = volume["projected"]
+        sources = [next(iter(source.values())) for source in projection["sources"]]
+    elif "secret" in volume or "configMap" in volume:
+        projection = volume.get("secret", volume.get("configMap"))
+        sources = [projection]
+    else:
+        # This check qualifies only root-owned Kubernetes projections.
+        return
+    user = re.fullmatch(r"(\d+)(?::(\d+))?", str(compose_user))
+    if user and int(user[1]) == 0:
+        read_bit = 0o400
+    elif user and user[2] is not None and int(user[2]) == 0:
+        read_bit = 0o040
+    else:
+        # Image-default users and supplementary groups are not attested by the
+        # manifest. Do not rely on owner or group permissions for those readers.
+        read_bit = 0o004
+    expected = {"client.crt", "client.key", "ca.crt"}
+    default_mode = projection.get("defaultMode", 0o644)
+    modes = []
+    explicit_paths = set()
+    has_implicit_source = False
+    for source in sources:
+        items = source.get("items")
+        if not items:
+            has_implicit_source = True
+            modes.append(default_mode)
+            continue
+        for item in items:
+            if item["path"] in expected:
+                explicit_paths.add(item["path"])
+                modes.append(item.get("mode", default_mode))
+    if ((not has_implicit_source and explicit_paths != expected)
+            or any(type(mode) is not int or not (mode & read_bit) for mode in modes)):
+        raise ValueError(f"{name} requires readable projected mTLS files for the configured user")
 
 
 def _projected_file(name, reference, volume):

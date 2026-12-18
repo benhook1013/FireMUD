@@ -10,11 +10,9 @@ from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import (
     RECEIVER_COMMAND,
     RECEIVER_IDENTITY_ENV,
-    RECEIVER_IP_MATCH,
-    RECEIVER_MARKER_PRESENT,
-    RECEIVER_UID_MATCH,
 )
 from kind_receiver_deployments import (
+    _STAGED_READINESS_PREFIX,
     _has_authored_readiness_probe,
     stage_protected_pod_uid,
     valid_receiver_startup_projection,
@@ -22,21 +20,6 @@ from kind_receiver_deployments import (
 
 _RECEIVERS = frozenset(("account-service", "game-session-service"))
 _OCI = re.compile(r"[^@]+@sha256:[0-9a-f]{64}\Z")
-
-# Exact staged Deployment representation: this prefix is followed by the
-# authored readiness argv as positional parameters, not interpolated shell.
-_STAGED_READINESS_PREFIX = (
-    "/bin/sh",
-    "-ec",
-    "\n".join((
-        RECEIVER_MARKER_PRESENT + " || exit 1",
-        'test -n "$FIREMUD_KIND_POD_IP" && test -n "$FIREMUD_KIND_POD_UID" || exit 1',
-        RECEIVER_IP_MATCH + " || exit 1",
-        RECEIVER_UID_MATCH + " || exit 1",
-        'exec "$@"',
-    )).replace("$", "$$"),
-    "receiver-readiness",
-)
 
 
 @dataclass(frozen=True)

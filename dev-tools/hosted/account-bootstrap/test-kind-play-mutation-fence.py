@@ -90,6 +90,18 @@ class KindPlayMutationFenceTest(unittest.TestCase):
         self.assertEqual(spec["failurePolicy"], "Fail")
         self.assertEqual(binding["spec"], {"policyName": "world-hold-run", "validationActions": ["Deny"]})
 
+    def test_only_matching_top_level_namespace_create_uses_api_namespace_identity(self):
+        expression = self.expected[0]["spec"]["matchConditions"][0]["expression"]
+        self.assertIn(
+            "? (!has(request.name) || request.name == '' || "
+            "((has(request.namespace) && request.namespace != '') && "
+            "!(request.resource.resource == 'namespaces' && request.operation == 'CREATE' && "
+            "(!has(request.subResource) || request.subResource == '') && "
+            "request.namespace == request.name)) || "
+            "(request.resource.resource == 'namespaces' && request.name == 'dev')",
+            expression,
+        )
+
     def test_invalid_pins_refuse(self):
         for name, node, volumes in (
             ("hold*run", "run-control-plane", []),
