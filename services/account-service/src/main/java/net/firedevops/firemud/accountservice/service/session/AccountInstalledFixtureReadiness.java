@@ -238,6 +238,7 @@ public final class AccountInstalledFixtureReadiness {
   }
 
   private void deliver(StringValue request, StreamObserver<Empty> response) {
+    boolean claimTransactionStarted = false;
     try {
       if (!request.getUnknownFields().asMap().isEmpty()
           || !request
@@ -256,6 +257,7 @@ public final class AccountInstalledFixtureReadiness {
       router.requireAvailable();
       var peer = HARNESS.get();
       var harness = requireHarness(peer);
+      claimTransactionStarted = true;
       var claim =
           transaction.execute(ignored ->
               repository.claimSingleDelivery(
@@ -277,8 +279,16 @@ public final class AccountInstalledFixtureReadiness {
     } catch (RuntimeException unavailable) {
       org.slf4j.LoggerFactory.getLogger(AccountInstalledFixtureReadiness.class)
           .warn("Installed readiness delivery failed: {}", unavailable.getClass().getName());
-      response.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+      response.onError(
+          deliveryFailureStatus(claimTransactionStarted, unavailable).asRuntimeException());
     }
+  }
+
+  static Status deliveryFailureStatus(boolean claimTransactionStarted, RuntimeException failure) {
+    // Once the claim transaction is entered, even a storage failure can be ambiguous.
+    return !claimTransactionStarted && isStorageUnavailable(failure)
+        ? Status.UNAVAILABLE
+        : Status.FAILED_PRECONDITION;
   }
 
   private Operation currentOperation() {
