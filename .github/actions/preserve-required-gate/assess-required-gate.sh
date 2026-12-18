@@ -562,6 +562,29 @@ while IFS=$'\t' read -r app_slug check_name details_url check_run_id check_statu
     esac
   fi
 
+  # Historical stacked no-op runs used the protected gate name too. A
+  # matching commit tuple alone cannot distinguish branches sharing a tip.
+  # Preserve an older successful substantive run only if it did full smoke;
+  # current no-op successes carry an exact protected-target witness.
+  if [[ "${EXPECTED_WORKFLOW_PATH}" == ".github/workflows/runtime-images.yml" &&
+    "${REQUIRED_GATE_NAME}" == "Smoke Gate" && "${conclusion}" == success ]]; then
+    if [[ "${BASE_REF:-}" != main && "${BASE_REF:-}" != develop ]]; then
+      continue
+    fi
+    if ! jq -e --arg target "Record protected Smoke target ${BASE_REF}" '
+      [.steps[]? | select((.name // "") | startswith("Record protected Smoke target "))] as $targets
+      | if ($targets | length) == 0 then
+          [.steps[]? | select(.name == "Require this run\u0027s runtime smoke" and
+            .status == "completed" and .conclusion == "success")] | length == 1
+        else
+          ($targets | length) == 1 and $targets[0].name == $target and
+            $targets[0].status == "completed" and $targets[0].conclusion == "success"
+        end
+    ' <<<"${job_json}" >/dev/null 2>>"${api_error_file}"; then
+      continue
+    fi
+  fi
+
   # Failed cancelled aggregates require complete proof before being treated as
   # missing validation. Unavailable or different evidence retains failure.
   if [[ "${EXPECTED_WORKFLOW_PATH}" == ".github/workflows/ci.yml" &&
