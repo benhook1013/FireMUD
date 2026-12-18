@@ -121,6 +121,7 @@ class GameDesignGrpcServiceTest {
       Mockito.mock(GameAuthoredHelpTopicService.class);
   private final TemporalVersionPublishWorkflowMetadataResolver publishWorkflowMetadataResolver =
       new TemporalVersionPublishWorkflowMetadataResolver(Optional.empty(), Optional.empty());
+  private final SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
   private final GameDesignGrpcService service =
       new GameDesignGrpcService(
           pingService,
@@ -133,7 +134,7 @@ class GameDesignGrpcServiceTest {
           settingsAuthorityService,
           gameAuthoredHelpTopicService,
           publishWorkflowMetadataResolver,
-          new SimpleMeterRegistry());
+          meterRegistry);
 
   @Test
   void saveRevisionReturnsAppliedWorldMutation() {
@@ -1755,8 +1756,13 @@ class GameDesignGrpcServiceTest {
     underLaunchPeer("world-management-service", () -> service.getLaunchDescriptor(request, outage));
     Mockito.verify(outage).onError(status.capture());
     Mockito.verifyNoMoreInteractions(outage);
+    var transportStatus = io.grpc.Status.fromThrowable(status.getValue());
+    assertEquals(io.grpc.Status.Code.UNAVAILABLE, transportStatus.getCode());
     assertEquals(
-        io.grpc.Status.Code.UNAVAILABLE, io.grpc.Status.fromThrowable(status.getValue()).getCode());
+        "Launch descriptor storage is unavailable", transportStatus.getDescription());
+    assertEquals(
+        1.0, meterRegistry.get("grpc.app_error").tag("code", "UNAVAILABLE").counter().count());
+    assertEquals(1, meterRegistry.find("grpc.app_error").counters().size());
 
     var internal = new AtomicReference<GetLaunchDescriptorResponse>();
     underLaunchPeer(
@@ -1769,6 +1775,11 @@ class GameDesignGrpcServiceTest {
         "game-session-service",
         () -> service.getLaunchDescriptor(request, observerFor(otherCaller)));
     assertEquals("INTERNAL", otherCaller.get().getError().getCode());
+    assertEquals(
+        1.0, meterRegistry.get("grpc.app_error").tag("code", "UNAVAILABLE").counter().count());
+    assertEquals(
+        2.0, meterRegistry.get("grpc.app_error").tag("code", "INTERNAL").counter().count());
+    assertEquals(2, meterRegistry.find("grpc.app_error").counters().size());
   }
 
   @Test
