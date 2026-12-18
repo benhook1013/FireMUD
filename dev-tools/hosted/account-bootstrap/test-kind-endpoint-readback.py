@@ -118,6 +118,7 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         ]
         pod["spec"]["restartPolicy"] = "Always"
         pod["spec"]["containers"][0]["restartPolicy"] = "Never"
+        pod["spec"]["containers"][0]["readinessProbe"] = {"exec": {"command": ["/bin/check-ready"]}}
         pod["status"]["conditions"][0]["status"] = "False"
         pod["status"]["containerStatuses"] = [
             {"name": "game-session-service", "containerID": container_id, "state": {"running": {}}}
@@ -126,7 +127,7 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         endpoint["conditions"] = {"ready": False, "serving": False, "terminating": False}
         held = VerifiedGameSessionPod(
             self.namespace, pod["metadata"]["name"], pod["metadata"]["uid"], pod["status"]["podIP"],
-            container_id, replica, replica_uid,
+            container_id, replica, replica_uid, ("/bin/check-ready",),
         )
         historical = deepcopy(pod)
         historical["metadata"]["name"] = replica + "-expired"
@@ -143,6 +144,11 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         pod["status"]["containerStatuses"][0]["containerID"] = "containerd://" + "b" * 64
         with self.assertRaisesRegex(ValueError, "independently pinned held receiver"):
             self._read(held)
+
+    def test_ready_endpoint_allows_omitted_serving(self):
+        for resource in self.slices["items"]:
+            resource["endpoints"][0]["conditions"].pop("serving")
+        self.assertEqual(set(self._read()), set(REQUIRED_PORTS))
 
     def test_exact_ready_api_views_yield_all_required_internal_pins(self):
         result = self._read()

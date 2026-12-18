@@ -19,6 +19,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 import java.time.Duration;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import jdk.net.ExtendedSocketOptions;
@@ -192,7 +193,7 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
     public synchronized void requireCurrent() {
       checkOpen();
       try {
-        acknowledge(channel, "CURRENT\n");
+        acknowledge(channel, "CURRENT");
       } catch (IOException failure) {
         closed = true;
         try {
@@ -213,7 +214,7 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
       }
       closed = true;
       try (SocketChannel connection = channel) {
-        acknowledge(connection, "CLOSE\n");
+        acknowledge(connection, "CLOSE");
       } catch (IOException failure) {
         throw unavailable("acknowledge close", failure);
       } finally {
@@ -229,8 +230,10 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
 
     private static void acknowledge(SocketChannel channel, String command) throws IOException {
       try (var exchange = new Exchange(channel)) {
-        exchange.send(command);
-        if (!exchange.readLine().equals("OK")) {
+        String exchangeId = UUID.randomUUID().toString().replace("-", "");
+        String challenge = command + " " + exchangeId;
+        exchange.send(challenge + "\n");
+        if (!exchange.readLine(44).equals("OK " + challenge)) {
           throw new IOException("Invalid hold acknowledgement");
         }
       }
@@ -258,9 +261,13 @@ final class LocalKindProtectedInstallationSource implements ProtectedInstallatio
     }
 
     private String readLine() throws IOException {
+      return readLine(16);
+    }
+
+    private String readLine(int maxBytes) throws IOException {
       var response = new StringBuilder();
       var next = ByteBuffer.allocate(1);
-      while (response.length() < 16) {
+      while (response.length() < maxBytes) {
         fill(next);
         int value = Byte.toUnsignedInt(next.get(0));
         if (value == '\n') {

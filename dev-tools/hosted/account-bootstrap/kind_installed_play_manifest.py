@@ -41,7 +41,13 @@ from kind_world_socket_backing import (
     world_socket_backing,
 )
 
-_WORLD_CATALOG_CONTRACT = "world-runtime-family-catalog/v1"
+_CAPTURED_CATALOG_CONTRACTS = {
+    "automation-scripting-service": "automation-runtime-family-catalog/v1",
+    "entity-management-service": "entity-runtime-family-catalog/v1",
+    "game-session-service": "game-session-runtime-family-catalog/v1",
+    "social-groups-service": "social-runtime-family-catalog/v1",
+    WORLD_NAME: "world-runtime-family-catalog/v1",
+}
 _DATA = {"postgres", "redis-coord", "redis-cache", "minio", "minio-setup"}
 _RECEIVERS = {"account-service", "game-session-service"}
 _SIGNER_CAPABILITY_PATH = "/app/run-owned-initial-admission-capability.json"
@@ -115,6 +121,7 @@ class InstalledPlayManifest:
     input_stage: bytes
     workload_stages: dict[str, bytes]
     catalog_capture_request_id: UUID | None = None
+    late_config_maps: tuple[tuple[str, str], ...] = ()
 
     def rendered_bytes(self, applied_stages: tuple[bytes, ...]) -> bytes:
         """Retain exact stage bytes in actual apply order, including late owner inputs."""
@@ -125,6 +132,32 @@ class InstalledPlayManifest:
         ):
             raise ValueError("Applied stream must contain each assembled input and workload stage exactly once")
         return b"".join((*self.retained_stages, *applied_stages))
+
+    def sealing_bytes(self, applied_stages: tuple[bytes, ...], *, loader, limit: int) -> bytes:
+        raw = self.rendered_bytes(applied_stages)
+        if len(raw) > limit:
+            raise ValueError("rendered manifest too large")
+        expected = set(self.late_config_maps)
+        seen = set()
+        for stage in applied_stages:
+            for obj in yaml.load_all(stage, Loader=loader):
+                if not isinstance(obj, dict) or (obj.get("apiVersion"), obj.get("kind")) != ("v1", "ConfigMap"):
+                    continue
+                metadata = obj.get("metadata")
+                if not isinstance(metadata, dict):
+                    continue
+                namespace, name = metadata.get("namespace"), metadata.get("name")
+                if not isinstance(namespace, str) or not isinstance(name, str):
+                    continue
+                identity = namespace, name
+                if identity in expected:
+                    if identity in seen:
+                        raise ValueError(f"Applied stream repeats required late ConfigMap {namespace}/{name}")
+                    seen.add(identity)
+        if missing := expected - seen:
+            names = ", ".join(f"{namespace}/{name}" for namespace, name in sorted(missing))
+            raise ValueError(f"Applied stream is missing required late ConfigMap(s): {names}")
+        return raw
 
 
 def serve_installed_play_fixture(
@@ -147,10 +180,15 @@ def serve_installed_play_fixture(
     if socket_path.name != SOCKET_NAME:
         raise ValueError("Invalid fixture installation socket")
 
-    producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
-    artifact = runpy.run_path(str(producer))["produce"](
-        manifest.rendered_bytes(applied_stages), declarations_bytes,
+    inventory = _inventory_producer()
+    raw = (
+        manifest.sealing_bytes(
+            applied_stages, loader=inventory["ClosedLoader"], limit=inventory["MAX_MANIFEST_BYTES"],
+        )
+        if manifest.late_config_maps
+        else manifest.rendered_bytes(applied_stages)
     )
+    artifact = inventory["produce"](raw, declarations_bytes)
     installation = json.loads(artifact)
     if installation["environment"] != "local-dev" or installation["namespace"] != "dev":
         raise ValueError("Invalid fixture installation scope")
@@ -378,6 +416,7 @@ def build_installed_play_manifest(
         b"".join(_document(obj) for obj in inputs_to_apply),
         {obj["metadata"]["name"]: _document(obj) for obj in workloads},
         catalog_capture_request_id,
+        late_config_maps=((namespace, marker), (namespace, account_stage.trust_config_map)),
     )
 
 
@@ -395,7 +434,8 @@ def _verify_catalog_bindings(installation, request_id, captured):
     }
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
-    for workload, (epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3) in captured_catalog_bindings(captured).items():
+    for workload, binding in captured_catalog_bindings(captured).items():
+        epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3, resolved_entity_classes = binding
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -404,14 +444,14 @@ def _verify_catalog_bindings(installation, request_id, captured):
         if len(owners) != 1:
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
         member = owners[0]
-        if workload == WORLD_NAME and member["ownerId"] != WORLD_NAME:
+        if member["ownerId"] != workload:
             raise ValueError(f"Installation does not bind the canonical {workload} owner")
         captured_source_ids = {
             entry["sourceId"]
             for entry in member["catalogSources"]
             if entry["epoch"] == str(epoch)
             and entry["digest"] == digest
-            and (workload != WORLD_NAME or entry["contract"] == _WORLD_CATALOG_CONTRACT)
+            and entry["contract"] == _CAPTURED_CATALOG_CONTRACTS[workload]
         }
         if not captured_source_ids:
             raise ValueError(f"Installation does not bind the installed {workload} catalog")
@@ -424,8 +464,14 @@ def _verify_catalog_bindings(installation, request_id, captured):
             for family in member["families"]
         ):
             raise ValueError(f"Installation {workload} S3 roster conflicts with its owner catalog")
-        # Capture retains the complete World owner frame and digest; the
-        # consumer's resolved artifact roster contains only the World S3 set.
+        if any(
+            family["familyId"] in resolved_entity_classes
+            and family["replacementClass"] != resolved_entity_classes[family["familyId"]]
+            for family in member["families"]
+        ):
+            raise ValueError(f"Installation {workload} family class conflicts with its owner catalog")
+        # The original owner frames/digests retain non-payload records even
+        # where those records are excluded from the replacement roster.
         declared_ids = [family["familyId"] for family in member["families"]]
         if len(declared_ids) != len(set(declared_ids)) or set(declared_ids) != captured_family_ids:
             raise ValueError(f"Installation {workload} families differ from the exact captured family inventory")
@@ -478,6 +524,11 @@ def _document(obj):
     return b"---\n" + json.dumps(obj, sort_keys=True).encode() + b"\n"
 
 
+def _inventory_producer():
+    producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
+    return runpy.run_path(str(producer))
+
+
 def _index_retained(namespace, stages):
     if (
         type(stages) is not tuple
@@ -487,9 +538,12 @@ def _index_retained(namespace, stages):
         )
     ):
         raise ValueError("Original explicit retained-stage bytes are required")
+    inventory = _inventory_producer()
+    if sum(map(len, stages)) > inventory["MAX_MANIFEST_BYTES"]:
+        raise ValueError("retained manifest too large")
     objects = {}
     for stage in stages:
-        for obj in yaml.safe_load_all(stage):
+        for obj in yaml.load_all(stage, Loader=inventory["ClosedLoader"]):
             kind, metadata = obj["kind"], obj["metadata"]
             identity = kind, metadata["name"]
             expected_namespace = None if kind == "PersistentVolume" else namespace

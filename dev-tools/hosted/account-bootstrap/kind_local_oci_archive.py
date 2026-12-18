@@ -24,6 +24,10 @@ _LAYER_TYPES = {
     "application/vnd.oci.image.layer.v1.tar+zstd",
 }
 _PLATFORM = ("linux", "amd64")
+_INDEX_FIELDS = ("schemaVersion", "mediaType", "artifactType", "manifests", "subject", "annotations")
+_MANIFEST_FIELDS = ("schemaVersion", "mediaType", "artifactType", "config", "layers", "subject", "annotations")
+_DESCRIPTOR_FIELDS = ("mediaType", "digest", "size", "urls", "annotations", "data", "platform", "artifactType")
+_PLATFORM_FIELDS = ("architecture", "os", "os.version", "os.features", "variant")
 _MAX_JSON = 4 * 1024 * 1024
 _MAX_MEMBERS = 4096
 _MAX_ARCHIVE = 16 * 1024**3
@@ -93,7 +97,36 @@ def _members(tar: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
     return members
 
 
+def _require_canonical_fields(document: dict, names: tuple[str, ...]) -> None:
+    # Containerd decodes these fixed objects with Go's case-insensitive
+    # struct-field matching. Do not apply that grammar to annotation maps.
+    canonical = {name.casefold(): name for name in names}
+    for key in document:
+        if canonical.get(key.casefold(), key) != key:
+            raise ValueError("noncanonical field in OCI JSON")
+
+
+def _require_annotation_map(document: dict) -> None:
+    # Optional means absent or an empty map, not an explicit null.
+    annotations = document.get("annotations", {})
+    if not isinstance(annotations, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str) for key, value in annotations.items()
+    ):
+        raise ValueError("OCI annotations must map strings to strings")
+
+
+def _descriptor_field_spelling(document: dict) -> None:
+    _require_canonical_fields(document, _DESCRIPTOR_FIELDS)
+    _require_annotation_map(document)
+    if isinstance(platform := document.get("platform"), dict):
+        _require_canonical_fields(platform, _PLATFORM_FIELDS)
+
+
 def _schema(document: dict, media_type: str) -> None:
+    _require_canonical_fields(document, _INDEX_FIELDS if media_type == _INDEX else _MANIFEST_FIELDS)
+    _require_annotation_map(document)
+    if isinstance(subject := document.get("subject"), dict):
+        _descriptor_field_spelling(subject)
     if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 2:
         raise ValueError("unsupported OCI schema version")
     if document.get("mediaType", media_type) != media_type:
@@ -154,6 +187,7 @@ def _read_blob(
 ) -> tuple[str, bytes | None]:
     if not isinstance(descriptor, dict):
         raise TypeError("OCI descriptor must be an object")
+    _descriptor_field_spelling(descriptor)
     digest = descriptor.get("digest")
     if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
         raise ValueError("OCI descriptor must use an exact SHA-256 digest")
@@ -280,6 +314,7 @@ def verify_local_oci_archive(
                 if not isinstance(manifests, list) or len(manifests) != 1 or not isinstance(manifests[0], dict):
                     raise ValueError("OCI index must identify exactly one image manifest")
                 descriptor = manifests[0]
+                _descriptor_field_spelling(descriptor)
                 _matches_reference(descriptor, source_reference, reference["tag"])
                 if "platform" in descriptor:
                     _platform(descriptor["platform"], descriptor=True)

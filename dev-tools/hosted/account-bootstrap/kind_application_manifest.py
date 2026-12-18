@@ -52,7 +52,15 @@ VOLUME_SOURCES = {"configMap", "secret", "projected", "persistentVolumeClaim", "
 INITIAL_ADMISSION_CAPABILITY = "run:initial-admission-capability.json"
 RECEIVER_MARKER = "game-session-receiver-address"
 RECEIVER_MOUNT = "/run/firemud-kind-startup"
+RECEIVER_MARKER_PRESENT = f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid"
+RECEIVER_IP_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"'
+RECEIVER_UID_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"'
 RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
+# These files are projected from the existing per-run, per-workload mount.
+_CATALOG_TLS_BUNDLE = "firemud-grpc"
+_CATALOG_TLS_CA = "/app/certs/ca.crt"
+_CATALOG_TLS_CERT = "/app/certs/client.crt"
+_CATALOG_TLS_KEY = "/app/certs/client.key"
 RUNTIME_CATALOG_READERS = {
     "automation-scripting-service",
     "entity-management-service",
@@ -61,9 +69,9 @@ RUNTIME_CATALOG_READERS = {
 }
 RECEIVER_ENTRYPOINT = f"""attempt=0
 while [ "$attempt" -lt 240 ]; do
-  if test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid &&
-    test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP" &&
-    test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"; then
+  if {RECEIVER_MARKER_PRESENT} &&
+    {RECEIVER_IP_MATCH} &&
+    {RECEIVER_UID_MATCH}; then
     exec /usr/local/bin/start-service.sh
   fi
   attempt=$((attempt + 1))
@@ -183,6 +191,9 @@ def build_kind_manifest(
         metadata = {"name": name, "namespace": namespace, "labels": {"firemud.dev/workload": name}}
         metadata["annotations"] = _owner_annotations(name, service, services)
         environment = service.get("environment", {})
+        staged_receiver = name == "game-session-service" and ANNOTATION_PREFIX + "compose-fixed-ip" in metadata["annotations"]
+        if staged_receiver and any(entry["name"] in environment for entry in RECEIVER_IDENTITY_ENV):
+            raise ValueError("Game Session environment must not define reserved Pod identity variables")
         secret = resources.get(("Secret", inputs["environment"][name]))
         if not set(plan["environmentKeys"]) <= environment.keys() or (
             bool(environment) != (secret is not None)
@@ -245,7 +256,7 @@ def build_kind_manifest(
         }
         if volumes:
             pod_spec["volumes"] = volumes
-        if name == "game-session-service" and ANNOTATION_PREFIX + "compose-fixed-ip" in metadata["annotations"]:
+        if staged_receiver:
             if ("ConfigMap", RECEIVER_MARKER) in resources:
                 raise ValueError("Staged receiver marker is reserved for the run owner")
             _stage_receiver_address(pod_spec, container)
@@ -323,20 +334,42 @@ def _configure_runtime_catalog_reader(container, name, secret):
     )
     fixed_inputs = {
         "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
+        "GRPCSERVERTLSENABLED": "true",
+        "SPRINGGRPCSERVERSSLENABLED": "true",
+        "SPRINGGRPCSERVERSSLSECURE": "true",
+        "SPRINGGRPCSERVERSSLBUNDLE": _CATALOG_TLS_BUNDLE,
         "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
+        "FIREMUDGRPCCACERTPATH": _CATALOG_TLS_CA,
+        "FIREMUDGRPCCERTCHAINPATH": _CATALOG_TLS_CERT,
+        "FIREMUDGRPCPRIVATEKEYPATH": _CATALOG_TLS_KEY,
     }
+    client_auth_inputs = {"GRPCSERVERCLIENTAUTH", "SPRINGGRPCSERVERSSLCLIENTAUTH"}
+    fixed_inputs.update(dict.fromkeys(client_auth_inputs, "REQUIRE"))
+    bundle_input_prefixes = ("SPRINGSSLBUNDLEPEMFIREMUDGRPC", "SPRINGSSLBUNDLEJKSFIREMUDGRPC")
     observed = set()
     for key, value in projected.items():
-        normalized = re.sub(r"[_.-]", "", key).upper()
-        if incompatible_fixture_spring_profile(key, value) or (
-            normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
-        ) or (
-            normalized in fixed_inputs and (normalized in observed or value != fixed_inputs[normalized])
+        normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+        comparable = value.upper() if normalized in client_auth_inputs and isinstance(value, str) else value
+        if (
+            incompatible_fixture_spring_profile(key, value)
+            or normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
+            or normalized.startswith(bundle_input_prefixes)
+            or (normalized.startswith("SPRINGGRPCSERVERSSL") and normalized not in fixed_inputs)
+            or (normalized in fixed_inputs and (normalized in observed or comparable != fixed_inputs[normalized]))
         ):
             raise ValueError(f"{name} runtime catalog settings collide with a declared input")
         observed.add(normalized)
     settings = {
-        "spring": {"profiles": {"include": [RUNTIME_CATALOG_PROFILE]}},
+        "spring": {
+            "profiles": {"include": [RUNTIME_CATALOG_PROFILE]},
+            "grpc": {"server": {"ssl": {
+                "enabled": True, "secure": True, "bundle": _CATALOG_TLS_BUNDLE, "client-auth": "REQUIRE",
+            }}},
+            "ssl": {"bundle": {"pem": {_CATALOG_TLS_BUNDLE: {
+                "keystore": {"certificate": f"file:{_CATALOG_TLS_CERT}", "private-key": f"file:{_CATALOG_TLS_KEY}"},
+                "truststore": {"certificate": f"file:{_CATALOG_TLS_CA}"},
+            }}}},
+        },
         "firemud": {
             "auth": {"grpc": {"interceptor-enabled": True}},
             "grpc": {"workload-namespace": "dev"},

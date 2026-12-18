@@ -4,6 +4,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 FIXTURE = Path("/run/firemud-inventory-fixture")
+KIND_COMPILER = HERE.parent / "hosted" / "account-bootstrap"
+sys.path.insert(0, str(KIND_COMPILER))
+
+from kind_application_manifest import _readiness
 
 
 def isolated_compose_config(home, environ):
@@ -106,6 +111,15 @@ def config_census(config):
     }
 
 
+def check_kind_healthchecks(config):
+    """Check effective values, which the declaration census does not retain."""
+    for name, service in config["services"].items():
+        try:
+            _readiness(service.get("healthcheck", {}))
+        except ValueError as exc:
+            raise ValueError(f"{name} normalized healthcheck: {exc}") from exc
+
+
 class HeldLoginComposeInventoryTest(unittest.TestCase):
     maxDiff = None
 
@@ -145,6 +159,7 @@ class HeldLoginComposeInventoryTest(unittest.TestCase):
         inventory = json.loads((HERE / "held-login-compose-inventory.json").read_text())
         config = render(inventory["composeFiles"])
         self.assertEqual(config_census(config), inventory["renderedInventory"])
+        check_kind_healthchecks(config)
         self.assertEqual(set(config["services"]), set(inventory["workloadDeclarations"]))
         for declaration in inventory["workloadDeclarations"].values():
             self.assertTrue(declaration["responsibility"])
