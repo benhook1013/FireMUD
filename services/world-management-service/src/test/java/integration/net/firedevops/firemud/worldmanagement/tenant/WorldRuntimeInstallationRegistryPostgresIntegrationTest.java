@@ -266,10 +266,14 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
           List.of(
               "world_runtime_installation_registration", "world_runtime_required_owner_snapshot")) {
         var retained = f.retainedRows(table);
-        String column =
-            table.equals("world_runtime_installation_registration")
-                ? "artifact_digest"
-                : "required_owners";
+        boolean registration = table.equals("world_runtime_installation_registration");
+        assertEnabledBeforeTruncateTrigger(
+            f.dsl,
+            table,
+            registration
+                ? "world_runtime_installation_no_truncate"
+                : "world_runtime_required_owners_no_truncate");
+        String column = registration ? "artifact_digest" : "required_owners";
         // Ask PostgreSQL to reach the immutability trigger on either FK-referenced table.
         String truncate = "TRUNCATE " + table + " CASCADE";
         for (String statement :
@@ -612,18 +616,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
             table.endsWith("_snapshot")
                 ? "world_runtime_termination_snapshot_no_truncate"
                 : "world_runtime_termination_ack_no_truncate";
-        assertThat(
-                db.fetchSingle(
-                        """
-                        SELECT count(*) FROM pg_trigger
-                        WHERE tgrelid = to_regclass(?) AND tgname = ? AND NOT tgisinternal
-                          AND tgenabled IN ('O', 'A') AND tgtype = 34
-                        """,
-                        table,
-                        trigger)
-                    .get(0, Long.class))
-            .as("%s has its own enabled statement-level BEFORE TRUNCATE trigger", table)
-            .isEqualTo(1L);
+        assertEnabledBeforeTruncateTrigger(db, table, trigger);
         for (String statement :
             List.of(
                 "UPDATE " + table + " SET termination_request_id=" + "termination_request_id",
@@ -837,6 +830,22 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       if (current instanceof SQLException sqlException) return sqlException.getSQLState();
     }
     return null;
+  }
+
+  private static void assertEnabledBeforeTruncateTrigger(
+      DSLContext dsl, String table, String trigger) {
+    assertThat(
+            dsl.fetchSingle(
+                    """
+                    SELECT count(*) FROM pg_trigger
+                    WHERE tgrelid = to_regclass(?) AND tgname = ? AND NOT tgisinternal
+                      AND tgenabled IN ('O', 'A') AND tgtype = 34
+                    """,
+                    table,
+                    trigger)
+                .get(0, Long.class))
+        .as("%s has its own enabled statement-level BEFORE TRUNCATE trigger %s", table, trigger)
+        .isEqualTo(1L);
   }
 
   private static List<String> retainedRows(DSLContext dsl, String table) {

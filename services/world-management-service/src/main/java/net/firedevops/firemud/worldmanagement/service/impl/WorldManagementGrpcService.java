@@ -197,22 +197,20 @@ public class WorldManagementGrpcService
                   request.getRemapSetId().isBlank() ? null : request.getRemapSetId()));
       builder.setWorldInstance(toProto(snapshot));
     } catch (RetryableFixtureOwnerReadException unavailable) {
-      responseObserver.onError(
+      reportFixtureTransportError(
+          responseObserver,
           Status.fromCode(unavailable.code())
-              .withDescription("World fixture owner read temporarily unavailable")
-              .asRuntimeException());
+              .withDescription("World fixture owner read temporarily unavailable"));
       return;
     } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
-      responseObserver.onError(
-          Status.UNAVAILABLE
-              .withDescription("World fixture storage temporarily unavailable")
-              .asRuntimeException());
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World fixture storage temporarily unavailable"));
       return;
     } catch (RegistryUnavailableException unavailable) {
-      responseObserver.onError(
-          Status.UNAVAILABLE
-              .withDescription("World runtime installation registry unavailable")
-              .asRuntimeException());
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable"));
       return;
     } catch (IllegalArgumentException ex) {
       builder.setError(
@@ -241,22 +239,20 @@ public class WorldManagementGrpcService
               request.getExpectedLifecycleEpoch());
       builder.setWorldInstance(toProto(snapshot));
     } catch (RetryableFixtureOwnerReadException unavailable) {
-      responseObserver.onError(
+      reportFixtureTransportError(
+          responseObserver,
           Status.fromCode(unavailable.code())
-              .withDescription("World fixture owner read temporarily unavailable")
-              .asRuntimeException());
+              .withDescription("World fixture owner read temporarily unavailable"));
       return;
     } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
-      responseObserver.onError(
-          Status.UNAVAILABLE
-              .withDescription("World fixture storage temporarily unavailable")
-              .asRuntimeException());
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World fixture storage temporarily unavailable"));
       return;
     } catch (RegistryUnavailableException unavailable) {
-      responseObserver.onError(
-          Status.UNAVAILABLE
-              .withDescription("World runtime installation registry unavailable")
-              .asRuntimeException());
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable"));
       return;
     } catch (IllegalArgumentException ex) {
       builder.setError(
@@ -272,6 +268,11 @@ public class WorldManagementGrpcService
     }
     responseObserver.onNext(builder.build());
     responseObserver.onCompleted();
+  }
+
+  private void reportFixtureTransportError(StreamObserver<?> observer, Status status) {
+    GrpcAppErrors.error(meterRegistry, status.getCode().name(), status.getDescription());
+    observer.onError(status.asRuntimeException());
   }
 
   @Override
