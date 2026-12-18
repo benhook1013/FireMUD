@@ -1058,10 +1058,10 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               ex.getMessage()));
     } catch (Exception ex) {
       if (isWorldLaunchDescriptorRead() && launchDescriptorStorageUnavailable(ex)) {
-        responseObserver.onError(
-            Status.UNAVAILABLE
-                .withDescription("Launch descriptor storage is unavailable")
-                .asRuntimeException());
+        Status status =
+            Status.UNAVAILABLE.withDescription("Launch descriptor storage is unavailable");
+        GrpcAppErrors.error(meterRegistry, status.getCode().name(), status.getDescription());
+        responseObserver.onError(status.asRuntimeException());
         return;
       }
       builder.setError(GrpcAppErrors.internal(meterRegistry, logger, "GetLaunchDescriptor", ex));
