@@ -102,6 +102,7 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
       assertThat(operationTruncate.functionOid())
           .isEqualTo(functionOid(dsl, schema, OPERATION_TRUNCATE_FUNCTION));
       assertThat(operationTruncate.definition()).contains("BEFORE TRUNCATE");
+      exerciseOperationTruncateProbe(source, schema);
       assertSqlState(
           source,
           "TRUNCATE TABLE \""
@@ -929,6 +930,37 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
     assertThat(truncate.enabled()).isEqualTo("O");
     assertThat(truncate.functionOid()).isEqualTo(sharedFunctionOid);
     assertThat(truncate.definition()).contains("BEFORE TRUNCATE");
+  }
+
+  private static void exerciseOperationTruncateProbe(
+      DriverManagerDataSource source, String schema) throws SQLException {
+    // The production table has an incoming character_location foreign key. Copy only
+    // the installed trigger binding onto an empty temporary table so neither that FK
+    // nor character_location's own guard can explain the observed refusal.
+    try (Connection connection = source.getConnection();
+        Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        statement.execute("CREATE TEMP TABLE operation_truncate_probe (id INTEGER) ON COMMIT DROP");
+        statement.execute(
+            "CREATE TRIGGER operation_probe_guard BEFORE TRUNCATE ON operation_truncate_probe "
+                + "FOR EACH STATEMENT EXECUTE FUNCTION \""
+                + schema
+                + "\"."
+                + OPERATION_TRUNCATE_FUNCTION
+                + "()");
+        try {
+          statement.execute("TRUNCATE TABLE operation_truncate_probe");
+          throw new AssertionError("Expected the installed operation TRUNCATE guard to refuse");
+        } catch (SQLException failure) {
+          assertThat(failure.getSQLState()).isEqualTo("55000");
+          assertThat(failure.getMessage())
+              .contains("World initial-location operation evidence cannot be truncated");
+        }
+      } finally {
+        connection.rollback();
+      }
+    }
   }
 
   private static void assertSqlState(

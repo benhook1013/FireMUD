@@ -72,6 +72,37 @@ class LocalComposeStatusTests(unittest.TestCase):
         self.assertEqual(calls[3].kwargs["stdout"], cli.subprocess.DEVNULL)
         self.assertEqual(calls[3].kwargs["stderr"], cli.subprocess.DEVNULL)
 
+    def test_context_switch_cannot_redirect_compose_or_devup(self):
+        local = "unix:///run/user/1000/docker.sock"
+        remote = "tcp://other.example:2376"
+        responses = iter([
+            self.response("gateway\n"), self.response(), self.response(),
+            self.response(row("gateway")),
+        ])
+        children = []
+
+        def runner(args, *, env, **_kwargs):
+            if args[:3] == ["docker", "context", "inspect"]:
+                self.assertEqual(env["DOCKER_CONTEXT"], "selected")
+                # Simulate a changed context after inspect, before the next child.
+                cli.os.environ["DOCKER_CONTEXT"] = "switched"
+                cli.os.environ["DOCKER_HOST"] = remote
+                return self.response(local + "\n")
+            self.assertNotIn("DOCKER_CONTEXT", env)
+            self.assertEqual(env["DOCKER_HOST"], local)
+            children.append(args)
+            return next(responses)
+
+        with (
+            patch.dict(cli.os.environ, {"DOCKER_CONTEXT": "selected", "DOCKER_HOST": remote}, clear=True),
+            patch.object(cli.subprocess, "run", side_effect=runner),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(cli.run("up"), 0)
+
+        self.assertEqual(len(children), 4)
+        self.assertEqual(children[2], ["./gradlew", "devUp"])
+
     def test_present_pending_stack_polls_without_rebuild_and_is_bounded(self):
         with patch.object(cli.time, "monotonic", side_effect=[0, 1, 3]), patch.object(cli.time, "sleep") as sleep:
             result, out, _, calls = self.fake_cli([

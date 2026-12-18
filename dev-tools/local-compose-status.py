@@ -64,12 +64,18 @@ def query(args, env, timeout=READ_TIMEOUT):
     return result.stdout
 
 
-def require_local_docker(env):
+def local_docker_environment(env):
     endpoint = env.get("DOCKER_HOST") if not env.get("DOCKER_CONTEXT") else None
     if not endpoint:
         endpoint = query(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], env).strip()
     if not endpoint.startswith(("unix:///", "npipe:////./pipe/")):
         raise StatusError("select a local Docker socket before using FireMUD local commands")
+    # A context name (including the ambient default) is mutable. Pin the
+    # resolved endpoint for Compose and the devUp child, not the name.
+    pinned = env.copy()
+    pinned.pop("DOCKER_CONTEXT", None)
+    pinned["DOCKER_HOST"] = endpoint
+    return pinned
 
 
 def services(args, env):
@@ -135,7 +141,7 @@ def ready(rows):
 
 def run(mode):
     project, env, args = profile()
-    require_local_docker(env)
+    env = local_docker_environment(env)
     names = services(args, env)
     rows = snapshot(env, project, names)
     start_failed = False
