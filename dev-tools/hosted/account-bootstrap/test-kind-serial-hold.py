@@ -119,7 +119,7 @@ class SerialHoldTest(unittest.TestCase):
                 pass
 
             def makefile(self, mode):
-                return BytesIO(b"ACQUIRE\nCLOSE " + self.challenge + b"\n")
+                return BytesIO(b"ACQUIRE\nCURRENT " + self.challenge + b"\nCLOSE " + self.challenge + b"\n")
 
             def sendall(self, reply):
                 self.replies.append(reply)
@@ -144,7 +144,11 @@ class SerialHoldTest(unittest.TestCase):
         for scope in (register, launch):
             self.assertEqual(
                 scope.replies,
-                [f"OK {len(artifact)}\n".encode() + artifact, b"OK CLOSE " + scope.challenge + b"\n"],
+                [
+                    f"OK {len(artifact)}\n".encode() + artifact,
+                    b"OK CURRENT " + scope.challenge + b"\n",
+                    b"OK CLOSE " + scope.challenge + b"\n",
+                ],
             )
 
     def test_uses_the_open_listener_after_the_owner_seals_its_inode(self):
@@ -282,10 +286,12 @@ class SerialHoldTest(unittest.TestCase):
                         receiver.sendall(b"ACQUIRE\n")
                         self.assertEqual(stream.readline(), f"OK {len(artifact)}\n".encode())
                         self.assertEqual(stream.read(len(artifact)), artifact)
-                        receiver.sendall(b"CURRENT\n")
-                        self.assertEqual(stream.readline(), b"OK\n")
-                        receiver.sendall(b"CLOSE\n")
-                        self.assertEqual(stream.readline(), b"OK\n")
+                        current = b"0" * 31 + b"1"
+                        close = b"0" * 31 + b"2"
+                        receiver.sendall(b"CURRENT " + current + b"\n")
+                        self.assertEqual(stream.readline(), b"OK CURRENT " + current + b"\n")
+                        receiver.sendall(b"CLOSE " + close + b"\n")
+                        self.assertEqual(stream.readline(), b"OK CLOSE " + close + b"\n")
 
             self.assertEqual(serve_late_pinned_installation(
                 path, custody, artifact, operation_id="op", digest=digest,

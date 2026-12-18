@@ -574,6 +574,7 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots, resour
             # directory-mounted Kubernetes projection publishes symbolic links.
             if target != "/app/certs" or not entry["readOnly"]:
                 raise ValueError("Game Design requires its exact read-only TLS directory")
+            _require_projected_mtls_readability(name, volume, service.get("user"), resources)
             for filename in GAME_DESIGN_TLS_FILES:
                 mounts.append(
                     {

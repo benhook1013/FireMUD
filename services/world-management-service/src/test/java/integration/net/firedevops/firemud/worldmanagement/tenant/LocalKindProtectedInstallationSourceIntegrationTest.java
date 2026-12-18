@@ -222,7 +222,14 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             assertThatThrownBy(held::exactArtifactBytes)
                 .isInstanceOf(RegistryUnavailableException.class)
                 .hasRootCauseMessage("Local owner hold is closed");
-            assertHealthyReplacement(source);
+            try (var replacement = source.acquireCurrent()) {
+              held.close();
+              assertThatThrownBy(source::acquireCurrent)
+                  .isInstanceOf(RegistryUnavailableException.class)
+                  .hasMessage("Local owner hold is busy");
+              assertThat(replacement.exactArtifactBytes()).isEqualTo(ARTIFACT);
+              replacement.requireCurrent();
+            }
           }
         });
   }

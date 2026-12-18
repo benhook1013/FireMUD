@@ -807,6 +807,9 @@ class KindApplicationManifestTest(unittest.TestCase):
 
         volume = next(item for item in self.inputs["podVolumes"]["game-design-service"] if item["name"] == identifier)
         ca = next(item for item in volume["secret"]["items"] if item["key"] == "ca.crt")
+        ca["mode"] = 0o400
+        with self.assertRaisesRegex(ValueError, "requires readable projected mTLS files"):
+            self.build()
         ca["mode"] = 0o644
         with self.assertRaisesRegex(ValueError, "requires a read-only projected TLS file"):
             self.build()
