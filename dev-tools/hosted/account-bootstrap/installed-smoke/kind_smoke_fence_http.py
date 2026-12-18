@@ -16,9 +16,11 @@ _RESULT_LIMIT = 64 * 1024
 _FENCE_SECONDS = 5
 
 
-def read_fence_status(root, payload):
+def read_fence_status(root, payload, *, remaining=None):
     # The sole child is a trusted writer with bounded stdout and no descendants.
     # check_output kills and reaps it on timeout before returning to the owner.
+    if remaining is not None:
+        remaining(_FENCE_SECONDS)
     config = yaml.safe_load((root / "kubeconfig").read_bytes())
     (cluster,) = config["clusters"]
     (user,) = config["users"]
@@ -33,12 +35,13 @@ def read_fence_status(root, payload):
             base64.b64decode(user["user"]["client-certificate-data"])
             + base64.b64decode(user["user"]["client-key-data"])
         )
+        timeout = _FENCE_SECONDS if remaining is None else min(_FENCE_SECONDS, remaining(_FENCE_SECONDS))
         try:
             raw = subprocess.check_output(
                 [sys.executable, str(Path(__file__).resolve()), endpoint, str(trust), str(credential)],
                 input=payload,
                 stderr=subprocess.DEVNULL,
-                timeout=_FENCE_SECONDS,
+                timeout=timeout,
             )
         except (OSError, subprocess.SubprocessError):
             raise ValueError("Installed fence readback was unavailable") from None
