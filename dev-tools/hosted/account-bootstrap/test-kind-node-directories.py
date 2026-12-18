@@ -77,9 +77,36 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.create()
 
+    @unittest.skipIf(os.geteuid() == 0, "this test needs an ordinary nonroot fixture writer")
+    def test_catalog_output_is_a_separate_directory_private_to_the_pinned_writer(self):
+        writer = os.geteuid()
+        with self.assertRaises(ValueError):
+            HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1",
+                                lambda: self.held, signer_reader_gid=self.signer_gid, catalog_writer_uid=writer)
+        scope = HeldNodeDirectories(self.fd, "dev", "kind-node", "node-1",
+                                    lambda: self.held, signer_reader_gid=self.signer_gid, catalog_writer_uid=writer)
+        self.addCleanup(scope.close)
+        catalog_path = next(path for path in scope.paths if path.endswith(f"/{CATALOG_OUTPUT_CLAIM}"))
+        identity = scope.owned_backing(catalog_path)
+        directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
+        self.assertEqual(identity[1][1], directory.stat().st_ino)
+        self.assertEqual(directory.stat().st_uid, writer)
+        output = scope.open_catalog_output()
+        fd = output.__enter__()
+        try:
+            self.assertEqual(os.fstat(fd).st_ino, identity[1][1])
+            os.chmod(directory, 0o750)
+        except BaseException:
+            output.__exit__(*sys.exc_info())
+            raise
+        with self.assertRaisesRegex(ValueError, "backing policy"):
+            output.__exit__(None, None, None)
+
+
+class HeldNodeDirectoriesMockTest(unittest.TestCase):
     def test_catalog_writer_range_and_distinct_ownership_are_applied_to_the_catalog_only(self):
         writer, installer = 2**31 - 1, 11000
-        arguments = (self.fd, "dev", "kind-node", "node-1", lambda: self.held)
+        arguments = (9, "dev", "kind-node", "node-1", lambda: "node-1")
         with patch("kind_node_directories.os.dup") as duplicate:
             for uid in (True, 0, 2**31):
                 with self.subTest(uid=uid), self.assertRaisesRegex(ValueError, "pinned nonroot"):
@@ -111,31 +138,6 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
                 )
             finally:
                 scope.close()
-
-    @unittest.skipIf(os.geteuid() == 0, "this test needs an ordinary nonroot fixture writer")
-    def test_catalog_output_is_a_separate_directory_private_to_the_pinned_writer(self):
-        writer = os.geteuid()
-        with self.assertRaises(ValueError):
-            HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1",
-                                lambda: self.held, signer_reader_gid=self.signer_gid, catalog_writer_uid=writer)
-        scope = HeldNodeDirectories(self.fd, "dev", "kind-node", "node-1",
-                                    lambda: self.held, signer_reader_gid=self.signer_gid, catalog_writer_uid=writer)
-        self.addCleanup(scope.close)
-        catalog_path = next(path for path in scope.paths if path.endswith(f"/{CATALOG_OUTPUT_CLAIM}"))
-        identity = scope.owned_backing(catalog_path)
-        directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
-        self.assertEqual(identity[1][1], directory.stat().st_ino)
-        self.assertEqual(directory.stat().st_uid, writer)
-        output = scope.open_catalog_output()
-        fd = output.__enter__()
-        try:
-            self.assertEqual(os.fstat(fd).st_ino, identity[1][1])
-            os.chmod(directory, 0o750)
-        except BaseException:
-            output.__exit__(*sys.exc_info())
-            raise
-        with self.assertRaisesRegex(ValueError, "backing policy"):
-            output.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

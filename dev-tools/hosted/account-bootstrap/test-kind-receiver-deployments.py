@@ -66,17 +66,6 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
                 env.append({"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": "27001"})
             self.inputs[name] = ReceiverDeploymentInput(IMAGE, source, env, pinned_digest(env))
 
-    def test_account_rejects_a_missing_or_invalid_signer_reader_gid(self):
-        pin = self.inputs["account-service"]
-        env = [entry for entry in pin.literal_env if entry["name"] != "FIREMUD_PRE_V1_SIGNER_READER_GID"]
-        for gid in (None, "", "0", "027001", "1000000000"):
-            literals = env if gid is None else [*env, {"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": gid}]
-            inputs = dict(self.inputs, **{"account-service": ReceiverDeploymentInput(
-                pin.image, pin.environment_source, literals, pinned_digest(literals),
-            )})
-            with self.subTest(gid=gid), self.assertRaisesRegex(ValueError, "signer reader GID"):
-                build_receiver_deployments("fixture", self.pods, inputs)
-
     def test_preserves_templates_and_stages_only_game_session_identity(self):
         original = deepcopy(self.pods)
         result = build_receiver_deployments("fixture", self.pods, self.inputs)
@@ -181,7 +170,7 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
     def test_refuses_invalid_or_missing_account_signer_reader_group(self):
         name = "account-service"
         pin = self.inputs[name]
-        for value in (None, "0", "023456", "1234567890"):
+        for value in (None, "", "0", "023456", "1234567890"):
             with self.subTest(value=value):
                 env = [entry for entry in pin.literal_env if entry["name"] != "FIREMUD_PRE_V1_SIGNER_READER_GID"]
                 if value is not None:

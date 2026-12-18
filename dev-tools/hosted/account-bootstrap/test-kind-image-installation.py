@@ -95,25 +95,28 @@ class KindImageInstallationTest(unittest.TestCase):
         self.assertIn("inspecti", run.call_args_list[-2].args[0])
         self.assertEqual(run.call_args.args[0], run.call_args_list[0].args[0])
 
-    def test_signalled_mutators_quarantine_but_definitive_nonzero_exit_does_not(self):
+    def test_mutator_failures_quarantine_unless_the_child_never_launched(self):
         inspect = json.dumps([self.claim])
         source = f"example.test/firemud/world:source image {self.digest}\n"
         for command, preceding in (("image-archive", [inspect]), ("tag", [inspect, "", inspect, source])):
-            for status in (-15, 1):
-                with self.subTest(command=command, status=status):
+            for failure in (
+                subprocess.CalledProcessError(-15, command),
+                subprocess.CalledProcessError(1, command, stderr="connection lost"),
+                FileNotFoundError(command),
+            ):
+                with self.subTest(command=command, failure=failure):
                     self.custody = FixtureInstallationCustody("owned-run")
-                    failure = subprocess.CalledProcessError(status, command)
                     with (
                         patch("kind_image_installation._snapshot_archive"),
                         patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
                         patch("kind_image_installation._run", side_effect=[*preceding, failure]) as run,
-                        self.assertRaises(subprocess.CalledProcessError) as raised,
+                        self.assertRaises(type(failure)) as raised,
                     ):
                         self.install()
                     self.assertIs(raised.exception, failure)
                     self.assertEqual(run.call_count, len(preceding) + 1)
                     self.assertIn(command, run.call_args.args[0])
-                    if status < 0:
+                    if isinstance(failure, subprocess.CalledProcessError):
                         with self.assertRaisesRegex(FixtureCustodyUnavailable, "no longer mutable"):
                             self.custody.mutate_installation(lambda: self.fail("quarantined installation mutated"))
                     else:
@@ -171,6 +174,7 @@ class KindImageInstallationTest(unittest.TestCase):
         ):
             self.install()
         self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.custody.mutate_installation(lambda: "still mutable"), "still mutable")
 
     def test_index_alias_is_not_a_platform_alias_and_exact_source_can_supply_it(self):
         inspect = json.dumps([self.claim])

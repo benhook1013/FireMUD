@@ -3,6 +3,7 @@ import socket
 import unittest
 from collections import namedtuple
 from contextlib import nullcontext
+from io import BytesIO
 from itertools import chain, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ from threading import Event
 from unittest.mock import patch
 
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
-from kind_installation_hold import private_hold_socket
+from kind_installation_hold import KindInstallationHold, private_hold_socket
 from kind_serial_hold import (
     TerminalHoldUnavailable,
     _serve_serial,
@@ -95,25 +96,55 @@ class SerialHoldTest(unittest.TestCase):
             exact,
         )
 
-    def test_two_legitimate_scopes_then_exact_terminal(self):
-        hold = Hold()
-        exact = ("op", "digest", "committed")
-        def observe():
-            return exact if hold.scopes == ["register", "launch"] else None
+    def test_two_clean_scopes_on_one_listener_then_exact_terminal(self):
+        artifact = b"exact inert fixture bytes"
+        digest = "sha256:" + hashlib.sha256(artifact).hexdigest()
+        exact = ("op", digest, "committed")
+        committed = Event()
 
+        class ScriptedConnection:
+            def __init__(self, challenge, on_close=None):
+                self.challenge = challenge
+                self.on_close = on_close
+                self.replies = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def settimeout(self, value):
+                pass
+
+            def makefile(self, mode):
+                return BytesIO(b"ACQUIRE\nCLOSE " + self.challenge + b"\n")
+
+            def sendall(self, reply):
+                self.replies.append(reply)
+                if reply.startswith(b"OK CLOSE ") and self.on_close is not None:
+                    self.on_close()
+
+        register = ScriptedConnection(b"0" * 31 + b"1")
+        launch = ScriptedConnection(b"0" * 31 + b"2", committed.set)
+        hold = KindInstallationHold(artifact, digest, lambda: None)
         self.assertEqual(
             _serve_serial(
-                Listener(nullcontext("register"), nullcontext("launch")),
+                Listener(register, launch),
                 hold,
                 "op",
-                "digest",
-                observe,
+                digest,
+                lambda: exact if committed.is_set() else None,
                 3,
                 1,
             ),
             exact,
         )
-        self.assertEqual(hold.scopes, ["register", "launch"])
+        for scope in (register, launch):
+            self.assertEqual(
+                scope.replies,
+                [f"OK {len(artifact)}\n".encode() + artifact, b"OK CLOSE " + scope.challenge + b"\n"],
+            )
 
     def test_uses_the_open_listener_after_the_owner_seals_its_inode(self):
         exact = ("op", "digest", "committed")
