@@ -267,7 +267,7 @@ class SerialHoldTest(unittest.TestCase):
         exact = ("op", digest, "committed")
         custody = FixtureInstallationCustody("run")
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "installation.sock"
+            path = Path(directory).resolve() / "installation.sock"
             seen = []
 
             def verify_installation(observed, socket_path):

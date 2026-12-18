@@ -1710,6 +1710,42 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void stopCompensationRetainsTheCurrentScriptPinInSqlAndProjection() {
+    persistExisting(10L, 1L, "v1", "old-patch", 42L, "RUNNING", 100L, 7L, "old-pin");
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenAnswer(
+            invocation -> {
+              var current = store.get(10L);
+              current.setScriptPatchVersion("new-patch");
+              current.setScriptPinEpoch(8L);
+              current.setScriptPatchPinnedControlPlaneRequestId("new-pin");
+              return net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse
+                  .newBuilder()
+                  .setError(
+                      net.firedevops.firemud.shared.v1.ErrorDetail.newBuilder()
+                          .setCode("WORLD_LIFECYCLE_UNAVAILABLE")
+                          .setMessage("lifecycle read failed"))
+                  .build();
+            });
+
+    assertThrows(IllegalStateException.class, () -> service.stopSession(10L));
+
+    var restored = store.get(10L);
+    assertEquals("RUNNING", restored.getStatus());
+    assertEquals("new-patch", restored.getScriptPatchVersion());
+    assertEquals(8L, restored.getScriptPinEpoch());
+    assertEquals("new-pin", restored.getScriptPatchPinnedControlPlaneRequestId());
+    ArgumentCaptor<GameInstanceDto> states = ArgumentCaptor.forClass(GameInstanceDto.class);
+    verify(stateService).saveState(states.capture());
+    assertEquals("RUNNING", states.getValue().status());
+    assertEquals("new-patch", states.getValue().scriptPatchVersion());
+    assertEquals(8L, states.getValue().scriptPinEpoch());
+    assertEquals("new-pin", states.getValue().scriptPinControlPlaneRequestId());
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
   void stopSessionUsesLifecycleAuthorityConstantWhenLifecycleReadTransportFails() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
     when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))

@@ -735,9 +735,12 @@ public class GameInstanceServiceImpl implements GameInstanceService {
                     GameInstance instance = lockStopAttempt(attempt);
                     if (STATUS_STOPPING.equals(instance.getStatus())
                         && instance.getStopExpectedActiveEpoch() == null) {
-                      sessionStateService.saveState(attempt.snapshot());
+                      // Restore only the fields owned by this undispatched stop.
+                      String restoredStatus = attempt.snapshot().status();
+                      sessionStateService.saveState(withStatus(snapshot(instance), restoredStatus));
+                      instance.setStatus(restoredStatus);
                       instance.setStopRequestId(null);
-                      restoreSessionSnapshot(instance, attempt.snapshot());
+                      repository.save(instance);
                     }
                     return null;
                   },

@@ -223,6 +223,12 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
                 .isInstanceOf(RegistryUnavailableException.class)
                 .hasRootCauseMessage("Local owner hold is closed");
             try (var replacement = source.acquireCurrent()) {
+              assertThatThrownBy(held::requireCurrent)
+                  .isInstanceOf(RegistryUnavailableException.class)
+                  .hasRootCauseMessage("Local owner hold is closed");
+              assertThatThrownBy(source::acquireCurrent)
+                  .isInstanceOf(RegistryUnavailableException.class)
+                  .hasMessage("Local owner hold is busy");
               held.close();
               assertThatThrownBy(source::acquireCurrent)
                   .isInstanceOf(RegistryUnavailableException.class)

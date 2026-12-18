@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import socket
 import tempfile
 import unittest
@@ -35,8 +36,10 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
     def setUp(self):
         self.contexts = ExitStack()
         self.addCleanup(self.contexts.close)
-        directory = self.contexts.enter_context(tempfile.TemporaryDirectory())
-        self.path = Path(directory) / "coordination.sock"
+        directory = self.contexts.enter_context(
+            tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
+        )
+        self.path = Path(directory).resolve() / "coordination.sock"
         self.endpoint = self.contexts.enter_context(private_coordination_socket(self.path))
         self.custody = FixtureInstallationCustody(SCOPE.run_id)
         self.redis = PROTECTION

@@ -38,6 +38,7 @@ def owner(kind, name, uid):
 
 class FixtureReceiverTest(unittest.TestCase):
     def setUp(self):
+        self.namespace = "fixture"
         self.pins, self.observed = {}, {}
         for n, name in enumerate(("account-service", "game-session-service"), 1):
             duid, ruid, puid = f"deployment-{n}", f"replica-{n}", f"pod-{n}"
@@ -81,11 +82,17 @@ class FixtureReceiverTest(unittest.TestCase):
             )
             self.observed[name] = dep, rs, [pod]
 
+    def use_installed_namespace(self):
+        self.namespace = "dev"
+        for deployment, replica_set, pods in self.observed.values():
+            for resource in (deployment, replica_set, *pods):
+                resource["metadata"]["namespace"] = self.namespace
+
     def verify(self, witness, owner_images=None):
         return verify_receiver_lineages(
-            "fixture",
+            self.namespace,
             "ns",
-            object_("Namespace", "v1", "fixture", "ns"),
+            object_("Namespace", "v1", self.namespace, "ns"),
             "kind",
             "node",
             object_("Node", "v1", "kind", "node"),
@@ -167,6 +174,7 @@ class FixtureReceiverTest(unittest.TestCase):
             self.verify(lambda *_: True)
 
     def test_protected_coordination_requires_the_exact_pinned_credential_reference(self):
+        self.use_installed_namespace()
         name = "account-service"
         dep, rs, (pod,) = self.observed[name]
         prefix = receiver_coordination_prefix(name)
@@ -243,7 +251,7 @@ class FixtureReceiverTest(unittest.TestCase):
         self.assertEqual(proof.readiness_command[-2:], ("/bin/check-ready", "inert argument"))
         self.assertEqual(proof.readiness_command, tuple(pod["spec"]["containers"][0]["readinessProbe"]["exec"]["command"]))
         self.assertTrue(proof.matches(pod))
-        marker = receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=proof)
+        marker = receiver_address_marker(self.namespace, pod, "pod-2", "10.9.0.2", verified_receiver=proof)
         self.assertEqual(marker["data"], {"pod-uid": "pod-2", "pod-ip": "10.9.0.2"})
 
     def test_agreement_without_the_owned_readiness_guard_is_rejected(self):
@@ -307,6 +315,7 @@ class FixtureReceiverTest(unittest.TestCase):
             self.verify(lambda *_: True)
 
     def test_first_open_lineage_requires_the_pinned_storage_reference_and_profile(self):
+        self.use_installed_namespace()
         name = "game-session-service"
         deployment, replica_set, (pod,) = self.observed[name]
         specs = (deployment["spec"]["template"]["spec"], replica_set["spec"]["template"]["spec"], pod["spec"])
@@ -343,7 +352,7 @@ class FixtureReceiverTest(unittest.TestCase):
         self.pins[name] = replace(self.pins[name], literal_env_sha256=digest, first_open_credential=True)
         proof = self.verify(lambda *_: True).staged_game_session["pod-2"]
         self.assertEqual(proof.readiness_command, tuple(command))
-        marker = receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=proof)
+        marker = receiver_address_marker(self.namespace, pod, "pod-2", "10.9.0.2", verified_receiver=proof)
         self.assertEqual(marker["data"], {"pod-uid": "pod-2", "pod-ip": "10.9.0.2"})
         specs[2]["containers"][0]["env"][-1]["valueFrom"]["secretKeyRef"]["name"] = "ordinary-game-session-database"
         with self.assertRaises(ValueError):

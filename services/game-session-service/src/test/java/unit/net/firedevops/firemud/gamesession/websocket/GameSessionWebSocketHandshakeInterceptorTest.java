@@ -91,17 +91,35 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     }
     assertFixtureAccepted(configured, leaf);
 
+    var preparation = fixture.getObject();
+    var activeEvidence = preparation.loadFixedVerifiedEvidence();
+
+    when(preparation.loadFixedVerifiedEvidence())
+        .thenThrow(new IllegalStateException("synthetic evidence unavailable"))
+        .thenReturn(activeEvidence);
+    assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
+    var recoveredAttributes = new HashMap<String, Object>();
+    assertThat(
+            fixtureHandshake(
+                configured,
+                fixtureWebSocketRequest(8444, leaf),
+                recoveredAttributes,
+                new MockHttpServletResponse()))
+        .isTrue();
+    assertThat(recoveredAttributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
+        .isInstanceOf(AuthenticatedDirectTextIngress.class);
+    assertFixtureAccepted(configured, leaf);
+
     assertFixtureRefused(configured, fixtureWebSocketRequest(8444, new byte[] {6}));
     assertFixtureRefused(configured, fixtureWebSocketRequest(8080, leaf));
     var noClientCertificate = fixtureWebSocketRequest(8444, leaf);
     noClientCertificate.removeAttribute("jakarta.servlet.request.X509Certificate");
     assertFixtureRefused(configured, noClientCertificate);
 
-    var activeCapability = fixture.getObject().loadFixedVerifiedEvidence().fixtureCapability();
+    var activeCapability = activeEvidence.fixtureCapability();
     when(activeCapability.runId()).thenReturn("next-synthetic-run");
     assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
     when(activeCapability.runId()).thenReturn("active");
-    assertFixtureAccepted(configured, leaf);
 
     for (var invalid :
         List.of(

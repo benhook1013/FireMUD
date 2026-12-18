@@ -270,6 +270,9 @@ def verify_receiver_lineages(
     """
     _require(bool(namespace_uid) and bool(node_uid) and set(pins) == _RECEIVERS and set(observed) == _RECEIVERS)
     pins = {name: _snapshot_pin(pin) for name, pin in pins.items()}
+    _require(namespace == "dev" or not any(
+        pin.coordination_credential or pin.first_open_credential for pin in pins.values()
+    ))
     deployments = frozenset(pin.deployment_uid for pin in pins.values())
     _require(len(deployments) == 2 and all(deployments))
 
