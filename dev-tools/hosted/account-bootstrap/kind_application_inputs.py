@@ -13,9 +13,16 @@ _ENV_KEY = re.compile(r"[-._a-zA-Z][-._a-zA-Z0-9]*")
 _ACCESS_MODES = {"ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOncePod"}
 _PROJECTED_KINDS = {"configMap": "ConfigMap", "secret": "Secret"}
 _MAX_PROJECTED_PAYLOAD_BYTES = 1024 * 1024
-# Bounds from the pinned kubelet's projected-volume AtomicWriter.
+# Conservative execve per-string limit for Linux with 4 KiB pages (32 pages).
+# It includes NAME, the separator, and the terminating NUL.
+_MAX_PROCESS_ENV_ENTRY_BYTES = 128 * 1024
+# The pinned kubelet's AtomicWriter joins each relative file path to
+# an absolute directory under its default root. Deduct 512 bytes from the
+# Linux path budget for the root, Pod UID, volume plugin/name, timestamp
+# directory, separators and terminator. This fixture does not qualify
+# deployments with a custom kubelet root.
 _MAX_PROJECTED_COMPONENT_BYTES = 255
-_MAX_PROJECTED_PATH_BYTES = 4096
+_MAX_PROJECTED_PATH_BYTES = 4096 - 512
 _MAX_STORAGE_BYTES = (1 << 63) - 1
 _NANOS_PER_BYTE = 10**9
 _STORAGE_DECIMAL_POWERS = {"": 0, "n": -9, "u": -6, "m": -3, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
@@ -392,6 +399,9 @@ def resolve_kind_inputs(namespace, rendered, mapping, volume_bindings, *, resour
                 decoded = {key: values[key].encode("utf-8") for key in sorted(values)}
             except UnicodeEncodeError:
                 raise ValueError(f"Invalid normalized environment encoding for {name}") from None
+            if any(len(key.encode("ascii")) + len(value) + 2 > _MAX_PROCESS_ENV_ENTRY_BYTES
+                   for key, value in decoded.items()):
+                raise ValueError(f"Normalized environment entry for {name} exceeds 128 KiB")
             _require_payload_size((decoded,), f"Generated environment Secret for {name}")
             data = {key: base64.b64encode(value).decode("ascii") for key, value in decoded.items()}
             effective_resources.append(

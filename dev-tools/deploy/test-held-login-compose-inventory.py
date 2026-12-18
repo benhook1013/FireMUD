@@ -35,7 +35,12 @@ def isolated_compose_config(home, environ):
     directories = [Path(path) for path in extra if isinstance(path, str) and path] if isinstance(extra, list) else []
     for directory in [*directories, source / "cli-plugins"]:
         plugin = directory / "docker-compose"
-        if plugin.is_file() and os.access(plugin, os.X_OK):
+        # The pinned CLI validates the first candidate, not the first
+        # executable candidate. An invalid higher-priority file must not
+        # silently fall back to a different Compose binary.
+        if plugin.is_file() or (plugin.is_symlink() and plugin.exists()):
+            if not plugin.is_file() or not os.access(plugin, os.X_OK):
+                raise PermissionError(f"Selected Compose plugin is not executable: {plugin}")
             destination = isolated / "cli-plugins"
             destination.mkdir()
             (destination / "docker-compose").symlink_to(plugin.resolve())
@@ -154,6 +159,26 @@ class HeldLoginComposeInventoryTest(unittest.TestCase):
                 selected = config / "cli-plugins" / "docker-compose"
                 self.assertTrue(selected.is_symlink())
                 self.assertEqual(selected.resolve(), (extra if customized else usual) / "docker-compose")
+
+    def test_isolation_rejects_unusable_higher_priority_compose_plugin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "configured"
+            usual = source / "cli-plugins"
+            usual.mkdir(parents=True)
+            extra = root / "extra"
+            extra.mkdir()
+            (source / "config.json").write_text(json.dumps({"cliPluginsExtraDirs": [str(extra)]}))
+            for directory, mode in ((extra, 0o600), (usual, 0o700)):
+                candidate = directory / "docker-compose"
+                candidate.write_text("test candidate; never invoked")
+                candidate.chmod(mode)
+            isolated_home = root / "isolated"
+            isolated_home.mkdir()
+            with self.assertRaisesRegex(PermissionError, "Selected Compose plugin is not executable") as denied:
+                isolated_compose_config(isolated_home, {"DOCKER_CONFIG": str(source)})
+            self.assertIn(str(extra / "docker-compose"), str(denied.exception))
+            self.assertFalse((isolated_home / "docker-config" / "cli-plugins").exists())
 
     def test_authored_inputs_cover_the_normalized_compose_profile(self):
         inventory = json.loads((HERE / "held-login-compose-inventory.json").read_text())

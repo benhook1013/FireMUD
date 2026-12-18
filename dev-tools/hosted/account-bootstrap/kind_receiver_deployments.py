@@ -28,6 +28,7 @@ _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_DIGEST = re.compile(r"[0-9a-f]{64}")
 CATALOG_OUTPUT_PATH = "/run/firemud-kind-runtime-catalog"
+_SIGNER_READER_GID = "FIREMUD_PRE_V1_SIGNER_READER_GID"
 
 
 @dataclass(frozen=True)
@@ -266,7 +267,7 @@ def stage_protected_pod_uid(spec: dict) -> None:
 def has_signer_reader_gid(env):
     """Use the launcher's exact numeric syntax; live backing still owns the GID."""
     return any(
-        entry["name"] == "FIREMUD_PRE_V1_SIGNER_READER_GID" and re.fullmatch(r"[1-9][0-9]{0,8}", entry["value"])
+        entry["name"] == _SIGNER_READER_GID and re.fullmatch(r"[1-9][0-9]{0,8}", entry["value"])
         for entry in env
     )
 
@@ -317,8 +318,6 @@ def _verify_literal_environment(name, pin, capture=None):
         or not _ENV_DIGEST.fullmatch(pin.literal_env_sha256)
     ):
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
-    if name == "account-service" and not has_signer_reader_gid(env):
-        raise ValueError("Account requires a pinned signer reader GID")
     if any(entry != capture and _authored_catalog_activation(entry) for entry in env):
         raise ValueError(f"{name} runtime catalog activation requires the explicit fixture opt-in")
     if capture is not None and any(
@@ -328,3 +327,7 @@ def _verify_literal_environment(name, pin, capture=None):
     encoded = json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
     if sha256(encoded).hexdigest() != pin.literal_env_sha256:
         raise ValueError(f"{name} literal environment differs from its independent pin")
+    # The authored Account entrypoint requires a dedicated nonzero numeric
+    # reader group. The installation owner still binds this value to the backing.
+    if name == "account-service" and not has_signer_reader_gid(env):
+        raise ValueError("Account signer-reader group requires a pinned signer reader GID")

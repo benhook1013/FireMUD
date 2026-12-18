@@ -2,6 +2,7 @@ import hashlib
 import socket
 import unittest
 from contextlib import nullcontext
+from itertools import chain, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -207,9 +208,10 @@ class SerialHoldTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(TerminalHoldUnavailable):
                 _serve_serial(Listener(), Hold(), "op", "digest", lambda value=invalid: value, 3, 1)
         with (
-            patch("kind_serial_hold.time.monotonic", side_effect=[0, 0, 0, 0, 4]),
+            patch("kind_serial_hold.time") as clock,
             self.assertRaises(TerminalHoldUnavailable),
         ):
+            clock.monotonic.side_effect = chain((0, 0, 0, 0), repeat(4))
             _serve_serial(Listener(), Hold(), "op", "digest", lambda: None, 3, 1)
 
 
