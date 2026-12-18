@@ -10,8 +10,18 @@ import net.firedevops.firemud.account.v1.ReceiveOwnPodReadinessProbeRequest;
 import net.firedevops.firemud.account.v1.ReceiveOwnPodReadinessProbeResponse;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard.OwnerReadDeniedException;
+import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository.InventoryPlanConflictException;
+import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository.MissingPlanException;
+import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository.MissingPublicationEvidenceException;
+import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository.StaleOperationException;
+import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.BindingMismatchException;
+import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.MissingDesiredStateException;
+import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.MissingGenerationObservationException;
+import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.MissingGenerationOperationException;
+import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.InventoryUnavailableException;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationException;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceUnavailableException;
 import org.jooq.exception.DataAccessException;
@@ -107,11 +117,26 @@ final class AccountFixtureJwtReadinessReceiverGrpcService
               ? Status.UNAVAILABLE.withDescription("Fixture owner storage unavailable")
               : Status.INTERNAL.withDescription("Fixture owner storage read failed");
       response.onError(status.asRuntimeException());
+    } catch (ReceiverUnavailableException
+        | VerificationException
+        | MissingPlanException
+        | MissingPublicationEvidenceException
+        | InventoryPlanConflictException
+        | StaleOperationException
+        | BindingMismatchException
+        | MissingDesiredStateException
+        | MissingGenerationObservationException
+        | MissingGenerationOperationException rejected) {
+      response.onError(Status.FAILED_PRECONDITION.asRuntimeException());
     } catch (RuntimeException failure) {
-      Status status =
-          AccountInstalledFixtureReadiness.isStorageUnavailable(failure)
-              ? Status.UNAVAILABLE.withDescription("Fixture owner storage unavailable")
-              : Status.FAILED_PRECONDITION;
+      Status status;
+      if (AccountInstalledFixtureReadiness.isStorageUnavailable(failure)) {
+        status = Status.UNAVAILABLE.withDescription("Fixture owner storage unavailable");
+      } else if (AccountJwtJwksTrustedSource.isSourceRejected(failure)) {
+        status = Status.FAILED_PRECONDITION;
+      } else {
+        status = Status.INTERNAL.withDescription("Fixture readiness probe failed");
+      }
       response.onError(status.asRuntimeException());
     }
   }
