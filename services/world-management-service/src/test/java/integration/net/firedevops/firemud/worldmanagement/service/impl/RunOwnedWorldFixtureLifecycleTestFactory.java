@@ -26,6 +26,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentit
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociationRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -43,6 +44,26 @@ public final class RunOwnedWorldFixtureLifecycleTestFactory {
       AuthoredWorldVersionStateClient versionClient,
       GameDesignClient gameDesign,
       EntityManagementClient entityManagement) {
+    return create(
+        dsl,
+        transactions,
+        provider,
+        sourceClient,
+        versionClient,
+        gameDesign,
+        entityManagement,
+        new WorldInstanceRepository(dsl));
+  }
+
+  public static WorldLifecycleCommandServiceImpl create(
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      RunOwnedCanonicalWorldLaunchEvidenceProvider provider,
+      AuthoredWorldSourceClient sourceClient,
+      AuthoredWorldVersionStateClient versionClient,
+      GameDesignClient gameDesign,
+      EntityManagementClient entityManagement,
+      WorldInstanceRepository worldInstances) {
     var sources = new WorldAuthoredSourceIntakeRepository(dsl);
     var versions = new WorldAuthoredVersionIdentityRepository(dsl);
     var association =
@@ -60,7 +81,7 @@ public final class RunOwnedWorldFixtureLifecycleTestFactory {
     properties.setLocalShardId(7);
     var service =
         new WorldLifecycleCommandServiceImpl(
-            new WorldInstanceRepository(dsl),
+            worldInstances,
             new RegionInstanceRepository(dsl),
             new ZoneRepository(dsl),
             new ZoneInstanceRepository(dsl),
@@ -92,5 +113,26 @@ public final class RunOwnedWorldFixtureLifecycleTestFactory {
       WorldLifecycleCommandServiceImpl service, RunOwnedCanonicalWorldLaunchEvidence evidence) {
     return service.prepareRunOwnedFixture(
         RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence), evidence);
+  }
+
+  /** Invokes ordinary registered preparation with an explicit fixture installation. */
+  public static WorldInstanceLifecycleSnapshotDto prepareRegistered(
+      WorldLifecycleCommandServiceImpl service,
+      RunOwnedCanonicalWorldLaunchEvidence evidence,
+      WorldRuntimeInstallationRegistry installation) {
+    service.setRuntimeInstallationRegistry(installation);
+    return service.prepareWorldInstance(RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence));
+  }
+
+  /** Canonical fixture activation through the owner path with an explicit installation. */
+  public static WorldInstanceLifecycleSnapshotDto activate(
+      WorldLifecycleCommandServiceImpl service,
+      RunOwnedCanonicalWorldLaunchEvidence evidence,
+      WorldRuntimeInstallationRegistry installation,
+      long expectedLifecycleEpoch) {
+    service.setRuntimeInstallationRegistry(installation);
+    var request = RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence);
+    return service.activateRunOwnedFixture(
+        request.tenantId(), request.gameInstanceId(), expectedLifecycleEpoch, evidence);
   }
 }

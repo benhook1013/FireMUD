@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamedesign.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -1045,10 +1046,39 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               launchDescriptorErrorCode(ex.getMessage(), true),
               ex.getMessage()));
     } catch (Exception ex) {
+      if (isWorldLaunchDescriptorRead() && isLaunchDescriptorConnectionFailure(ex)) {
+        Status status =
+            Status.UNAVAILABLE.withDescription(
+                "Launch descriptor storage is temporarily unavailable");
+        GrpcAppErrors.error(meterRegistry, status.getCode().name(), status.getDescription());
+        responseObserver.onError(status.asRuntimeException());
+        return;
+      }
       builder.setError(GrpcAppErrors.internal(meterRegistry, logger, "GetLaunchDescriptor", ex));
     }
     responseObserver.onNext(builder.build());
     responseObserver.onCompleted();
+  }
+
+  private static boolean isWorldLaunchDescriptorRead() {
+    GrpcPeerIdentity peer = GrpcPeerIdentity.current();
+    return peer != null && peer.isService("world-management-service");
+  }
+
+  private static boolean isLaunchDescriptorConnectionFailure(Throwable failure) {
+    for (int depth = 0; failure != null && depth < 32; depth++, failure = failure.getCause()) {
+      if (failure instanceof org.springframework.jdbc.CannotGetJdbcConnectionException
+          || failure instanceof java.sql.SQLTransientConnectionException
+          || failure instanceof java.sql.SQLNonTransientConnectionException) {
+        return true;
+      }
+      if (failure instanceof java.sql.SQLException sqlFailure
+          && sqlFailure.getSQLState() != null
+          && sqlFailure.getSQLState().startsWith("08")) {
+        return true;
+      }
+    }
+    return false;
   }
 
   @Override

@@ -3,6 +3,7 @@ package net.firedevops.firemud.worldmanagement.service.impl;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -17,7 +18,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Status;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -33,6 +36,9 @@ import net.firedevops.firemud.gamedesign.v1.VersionStateSnapshot;
 import net.firedevops.firemud.worldmanagement.client.EntityManagementClient;
 import net.firedevops.firemud.worldmanagement.client.GameDesignClient;
 import net.firedevops.firemud.worldmanagement.config.WorldProperties;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidence;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException;
 import net.firedevops.firemud.worldmanagement.data.RunOwnedWorldLaunchEvidence;
 import net.firedevops.firemud.worldmanagement.data.RunOwnedWorldLaunchEvidenceProvider;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
@@ -52,6 +58,11 @@ import net.firedevops.firemud.worldmanagement.repository.WorldEventRepository;
 import net.firedevops.firemud.worldmanagement.repository.WorldInstanceRepository;
 import net.firedevops.firemud.worldmanagement.repository.ZoneInstanceRepository;
 import net.firedevops.firemud.worldmanagement.repository.ZoneRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeReceipt;
+import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociationRepository;
+import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -80,6 +91,94 @@ class WorldLifecycleCommandServiceImplTest {
   private AtomicBoolean worldInstanceReadInLocalTransaction;
   private TransactionOperations lifecycleTransactionOperations;
   private WorldLifecycleCommandServiceImpl service;
+
+  @Test
+  void fixtureSourceAndVersionPreparationPreserveOnlyBoundedDependencyFailures() {
+    for (boolean sourceStage : new boolean[] {true, false}) {
+      var provider = mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class);
+      when(provider.isEnabled()).thenReturn(true);
+      var source = mock(WorldAuthoredSourceIntakeService.class);
+      var version = mock(WorldAuthoredVersionIdentityService.class);
+      var association = mock(WorldCanonicalInstanceAssociationRepository.class);
+      var evidence = mock(RunOwnedCanonicalWorldLaunchEvidence.class);
+      var receipt = mock(WorldAuthoredSourceIntakeReceipt.class);
+      var fixtureService =
+          new WorldLifecycleCommandServiceImpl(
+              worldInstanceRepository,
+              regionInstanceRepository,
+              zoneRepository,
+              zoneInstanceRepository,
+              roomRepository,
+              roomExitRepository,
+              roomInstanceRepository,
+              roomInstanceExitRepository,
+              worldEventRepository,
+              new WorldProperties(),
+              gameDesignClient,
+              entityManagementClient,
+              new SimpleMeterRegistry(),
+              lifecycleTransactionOperations,
+              provider,
+              null,
+              new WorldLifecycleCommandServiceImpl.RunOwnedWorldFixtureOwners(
+                  null, null, source, version, association, null));
+      var request = mock(PreparedWorldInstanceRequest.class);
+      var upstream =
+          Status.DEADLINE_EXCEEDED
+              .withDescription("synthetic upstream detail")
+              .asRuntimeException();
+      var disconnected =
+          new DataAccessException("synthetic storage detail", new SQLException("test", "08006"));
+      var nonconnection =
+          new DataAccessException("unclassified storage", new SQLException("test", "22000"));
+      var lockTimeout =
+          new DataAccessException("synthetic lock detail", new SQLException("test", "55P03"));
+      var integrity =
+          new DataAccessException("synthetic integrity detail", new SQLException("test", "23503"));
+      if (sourceStage) {
+        when(source.intakeRunOwnedFixture(evidence))
+            .thenThrow(upstream, disconnected, lockTimeout, integrity, nonconnection);
+      } else {
+        when(source.intakeRunOwnedFixture(evidence)).thenReturn(receipt);
+        when(version.associateRunOwnedFixture(evidence, receipt))
+            .thenThrow(upstream, disconnected, nonconnection);
+      }
+
+      var retryable =
+          assertThrows(
+              RetryableFixtureOwnerReadException.class,
+              () -> fixtureService.prepareRunOwnedFixture(request, evidence));
+      assertEquals(Status.Code.DEADLINE_EXCEEDED, retryable.code());
+      assertEquals("World fixture owner read temporarily unavailable", retryable.getMessage());
+      assertNull(retryable.getCause());
+      var storage =
+          assertThrows(
+              WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException.class,
+              () -> fixtureService.prepareRunOwnedFixture(request, evidence));
+      assertEquals("World fixture storage temporarily unavailable", storage.getMessage());
+      assertNull(storage.getCause());
+      if (sourceStage) {
+        var unavailable =
+            assertThrows(
+                WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException.class,
+                () -> fixtureService.prepareRunOwnedFixture(request, evidence));
+        assertEquals("World fixture storage temporarily unavailable", unavailable.getMessage());
+        assertNull(unavailable.getCause());
+        assertEquals(
+            integrity,
+            assertThrows(
+                DataAccessException.class,
+                () -> fixtureService.prepareRunOwnedFixture(request, evidence)));
+      }
+      assertEquals(
+          nonconnection,
+          assertThrows(
+              DataAccessException.class,
+              () -> fixtureService.prepareRunOwnedFixture(request, evidence)));
+      verifyNoInteractions(association);
+      if (sourceStage) verifyNoInteractions(version);
+    }
+  }
 
   @BeforeEach
   void setUp() {

@@ -5,9 +5,13 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProofCodec;
@@ -17,6 +21,8 @@ import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.Re
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldState;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldState.HoldStatus;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
@@ -68,14 +74,11 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
               .orElseThrow(() ->
                   new InvalidHoldEvidenceException("Canonical World association is unavailable"));
       requireAssociationTarget(request, association);
-      if (association.isRunOwnedFixture()) {
-        throw new InvalidHoldEvidenceException(
-            "Run-owned fixture rows cannot acquire canonical initial-admission holds");
-      }
       requireLifecycleRequestAssociation(lifecycleRequest, association);
       LockedWorldLifecycle lockedLifecycle = lockWorldLifecycleRow(request, association);
+      PrivateKeys keys = privateKeys(association);
 
-      long localTenantKey = association.worldPrepareFields().privateTenantKey();
+      long localTenantKey = keys.tenantKey();
       Record existing =
           dsl.fetchOne(
               "SELECT * FROM initial_admission_bind_hold "
@@ -103,16 +106,18 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
             "Canonical World hold requires the exact current ACTIVE lifecycle epoch");
       }
 
-      WorldCanonicalInstanceLifecycleEvidence lifecycle =
-          lifecycleRepository
-              .readForActivationInOwnerTransaction(lifecycleRequest)
-              .orElseThrow(() ->
-                  new InvalidHoldEvidenceException(
-                      "Exact canonical World lifecycle evidence is unavailable"));
-      if (!"ACTIVE".equals(lifecycle.lifecycleStatus())
-          || lifecycle.lifecycleEpoch() != request.activeLifecycleEpoch()) {
-        throw new InvalidHoldEvidenceException(
-            "Canonical World hold requires the exact current ACTIVE lifecycle evidence");
+      if (!association.isRunOwnedFixture()) {
+        WorldCanonicalInstanceLifecycleEvidence lifecycle =
+            lifecycleRepository
+                .readForActivationInOwnerTransaction(lifecycleRequest)
+                .orElseThrow(() ->
+                    new InvalidHoldEvidenceException(
+                        "Exact canonical World lifecycle evidence is unavailable"));
+        if (!"ACTIVE".equals(lifecycle.lifecycleStatus())
+            || lifecycle.lifecycleEpoch() != request.activeLifecycleEpoch()) {
+          throw new InvalidHoldEvidenceException(
+              "Canonical World hold requires the exact current ACTIVE lifecycle evidence");
+        }
       }
 
       Record activeForRealm =
@@ -146,8 +151,8 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
           request.realmId(),
           request.playableStateNamespaceId(),
           request.playableStateScope(),
-          association.worldPrepareFields().privateGameInstanceKey(),
-          association.worldPrepareFields().localVersionKey(),
+          keys.gameInstanceKey(),
+          keys.versionKey(),
           request.activeLifecycleEpoch(),
           request.initialAdmissionRequestId(),
           request.initialAdmissionRequestDigest(),
@@ -189,6 +194,70 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
     });
   }
 
+  public record FixturePendingPage(List<HoldIdentity> holds, UUID nextAfter, Set<UUID> overdue) {
+    public FixturePendingPage(List<HoldIdentity> holds, UUID nextAfter) {
+      this(holds, nextAfter, Set.of());
+    }
+
+    public FixturePendingPage {
+      holds = List.copyOf(holds);
+      overdue = Set.copyOf(overdue);
+    }
+  }
+
+  /** Reads one bounded page; only exact retained fixture rows can become reconciliation work. */
+  public FixturePendingPage readFixturePendingPage(String namespace, UUID after) {
+    requireNoAmbientTransaction("Fixture World hold restart scan");
+    return readTransaction.execute(status -> {
+      requireReadOnlyRepeatableReadOwnerTransaction();
+      String eligible =
+          "SELECT *, diagnostic_expires_at <= CURRENT_TIMESTAMP AS diagnostic_overdue "
+              + "FROM initial_admission_bind_hold WHERE status='PENDING' "
+              + "AND canonical_target_namespace=? AND octet_length(canonical_request_bytes) <= 65536 ";
+      var rows =
+          after == null
+              ? dsl.fetch(eligible + "ORDER BY hold_id LIMIT 8", namespace)
+              : dsl.fetch(eligible + "AND hold_id>? ORDER BY hold_id LIMIT 8", namespace, after);
+      var holds = new ArrayList<HoldIdentity>();
+      var overdue = new HashSet<UUID>();
+      UUID next = null;
+      for (Record row : rows) {
+        next = required(row, "hold_id", UUID.class);
+        try {
+          var request = Request.fromStored(required(row, "canonical_request_bytes", byte[].class));
+          var identity = requireStoredIdentity(row, request);
+          var association =
+              associationRepository.readOwnerAssociationInOwnerTransaction(
+                  request.canonicalGameInstanceId());
+          if (association.isEmpty() || !association.get().isRunOwnedFixture()) continue;
+          requireAssociationTarget(request, association.get());
+          var keys = privateKeys(association.get());
+          if (required(row, "tenant_id", Long.class) == keys.tenantKey()
+              && required(row, "game_instance_id", Long.class) == keys.gameInstanceKey()
+              && required(row, "version_id", Long.class) == keys.versionKey()) {
+            holds.add(identity);
+            if (Boolean.TRUE.equals(row.get("diagnostic_overdue", Boolean.class))) {
+              overdue.add(identity.holdId());
+            }
+          }
+        } catch (InvalidAssociationEvidenceException invalid) {
+          // Association reconstruction also wraps failures from its dependent owner reads.
+          // A storage outage must abort the page rather than silently advancing past a hold.
+          for (Throwable cause = invalid.getCause(); cause != null; cause = cause.getCause()) {
+            if (cause instanceof DataAccessException storageFailure) throw storageFailure;
+            if (cause instanceof org.springframework.dao.DataAccessException storageFailure) {
+              throw storageFailure;
+            }
+          }
+          // Invalid association evidence is local to this row.
+        } catch (IllegalArgumentException | InvalidHoldEvidenceException invalid) {
+          // An unverifiable row remains untouched and does not block later exact holds.
+        }
+      }
+      return new FixturePendingPage(holds, next, overdue);
+    });
+  }
+
   /** Read-only same-snapshot observation of durable hold status and current World lifecycle. */
   public Optional<WorldCanonicalInitialAdmissionHoldState> readState(
       HoldIdentity identity, WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
@@ -212,6 +281,14 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
                   new InvalidHoldEvidenceException(
                       "Canonical World association is unavailable in the hold snapshot"));
       requireAssociationTarget(identity.request(), association);
+      if (association.isRunOwnedFixture()) {
+        requireLifecycleRequestAssociation(lifecycleRequest, association);
+        return Optional.of(
+            WorldCanonicalInitialAdmissionHoldState.runOwnedFixture(
+                identity,
+                parseStatus(required(row, "status", String.class)),
+                fixtureLifecycle(lifecycleRequest, association)));
+      }
       WorldCanonicalInstanceLifecycleEvidence lifecycle =
           lifecycleRepository
               .readForCurrentLocationInOwnerTransaction(lifecycleRequest)
@@ -397,9 +474,50 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
     }
   }
 
+  private record PrivateKeys(long tenantKey, long gameInstanceKey, long versionKey) {}
+
+  private static PrivateKeys privateKeys(WorldCanonicalInstanceAssociation association) {
+    if (association.isRunOwnedFixture()) {
+      var keys = association.runOwnedFixture().worldPrivateKeys();
+      return new PrivateKeys(keys.tenantId(), keys.gameInstanceId(), keys.versionId());
+    }
+    var fields = association.worldPrepareFields();
+    return new PrivateKeys(
+        fields.privateTenantKey(), fields.privateGameInstanceKey(), fields.localVersionKey());
+  }
+
+  /** Current fixture World lifecycle, read in the caller's owner snapshot. */
+  private WorldRunOwnedFixtureLifecycleEvidence fixtureLifecycle(
+      WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
+      WorldCanonicalInstanceAssociation association) {
+    var evidence = lifecycleRepository.readFixtureLifecycleEvidence(lifecycleRequest, association);
+    if (evidence == null) {
+      throw new InvalidHoldEvidenceException(
+          "Canonical World fixture lifecycle row is unavailable");
+    }
+    return evidence;
+  }
+
+  /**
+   * A fixture has no Human release attestation: its lifecycle request carries the retained fixture
+   * descriptor digests and the fixture provenance digest in place of the release attestation.
+   */
+  private void requireFixtureLifecycleRequest(
+      WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
+      WorldCanonicalInstanceAssociation association) {
+    if (!lifecycleRepository.matchesFixtureRequest(lifecycleRequest, association)) {
+      throw new InvalidHoldEvidenceException(
+          "Lifecycle read request differs from the exact immutable World fixture association");
+    }
+  }
+
   private void requireLifecycleRequestAssociation(
       WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
       WorldCanonicalInstanceAssociation association) {
+    if (association.isRunOwnedFixture()) {
+      requireFixtureLifecycleRequest(lifecycleRequest, association);
+      return;
+    }
     var identity = association.identity();
     var launch = association.completeLaunchBinding().evidence();
     var descriptor = launch.descriptor();
@@ -436,10 +554,10 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
       throw new InvalidHoldEvidenceException("Canonical World lifecycle row is unavailable");
     }
     var identity = association.identity();
-    var prepareFields = association.worldPrepareFields();
-    if (required(row, "tenant_id", Long.class) != prepareFields.privateTenantKey()
-        || required(row, "game_instance_id", Long.class) != prepareFields.privateGameInstanceKey()
-        || required(row, "version_id", Long.class) != prepareFields.localVersionKey()
+    PrivateKeys keys = privateKeys(association);
+    if (required(row, "tenant_id", Long.class) != keys.tenantKey()
+        || required(row, "game_instance_id", Long.class) != keys.gameInstanceKey()
+        || required(row, "version_id", Long.class) != keys.versionKey()
         || !required(row, "canonical_game_instance_id", UUID.class)
             .equals(identity.canonicalGameInstanceId())
         || !required(row, "canonical_target_namespace", String.class)
@@ -453,8 +571,9 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
         || !required(row, "public_production", Boolean.class).equals(identity.publicProduction())
         || !required(row, "canonical_realm_id", UUID.class).equals(identity.canonicalRealmId())
         || required(row, "catalog_revision", Long.class) != identity.catalogRevision()
-        || !required(row, "canonical_launch_binding_operation_id", UUID.class)
-            .equals(association.launchBindingOperationId())
+        || (!association.isRunOwnedFixture()
+            && !required(row, "canonical_launch_binding_operation_id", UUID.class)
+                .equals(association.launchBindingOperationId()))
         || !request.canonicalGameInstanceId().equals(identity.canonicalGameInstanceId())) {
       throw new InvalidHoldEvidenceException(
           "Locked World lifecycle row differs from the immutable canonical association");

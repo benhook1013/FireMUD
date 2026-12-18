@@ -382,7 +382,8 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
         new Status.Code[] {Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED}) {
       ProviderFixture fixture = providerFixture();
       GameDesignClient gameDesignClient = mock(GameDesignClient.class);
-      StatusRuntimeException failure = Status.fromCode(code).asRuntimeException();
+      StatusRuntimeException failure =
+          Status.fromCode(code).withDescription("synthetic owner detail").asRuntimeException();
       when(gameDesignClient.getLaunchDescriptor(any())).thenThrow(failure);
       RunOwnedCanonicalWorldLaunchEvidenceProvider.GameSessionFixtureClientFactory factory = mock();
       RunOwnedCanonicalWorldLaunchEvidenceProvider provider =
@@ -395,7 +396,16 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
               factory);
 
       try (PeerContext ignored = fixture.attachGameSessionPeer()) {
-        assertThatThrownBy(provider::requireAuthenticatedEvidence).isSameAs(failure);
+        assertThatThrownBy(provider::requireAuthenticatedEvidence)
+            .isInstanceOfSatisfying(
+                RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException
+                    .class,
+                unavailable -> {
+                  assertThat(unavailable.code()).isEqualTo(code);
+                  assertThat(unavailable.getCause()).isNull();
+                  assertThat(unavailable.getMessage())
+                      .isEqualTo("World fixture owner read temporarily unavailable");
+                });
       }
 
       verify(gameDesignClient).getLaunchDescriptor(any());
@@ -410,7 +420,8 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
       ProviderFixture fixture = providerFixture();
       GameDesignClient gameDesignClient = mockDescriptorReader(fixture.evidence());
       CanonicalGameInstanceLaunchAssociationClient fixtureClient = mock();
-      StatusRuntimeException failure = Status.fromCode(code).asRuntimeException();
+      StatusRuntimeException failure =
+          Status.fromCode(code).withDescription("synthetic owner detail").asRuntimeException();
       when(fixtureClient.readFixture(any(), anyString())).thenThrow(failure);
       RunOwnedCanonicalWorldLaunchEvidenceProvider.GameSessionFixtureClientFactory factory = mock();
       when(factory.create(any(), any(), any(), anyString())).thenReturn(fixtureClient);
@@ -424,7 +435,16 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
               factory);
 
       try (PeerContext ignored = fixture.attachGameSessionPeer()) {
-        assertThatThrownBy(provider::requireAuthenticatedEvidence).isSameAs(failure);
+        assertThatThrownBy(provider::requireAuthenticatedEvidence)
+            .isInstanceOfSatisfying(
+                RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException
+                    .class,
+                unavailable -> {
+                  assertThat(unavailable.code()).isEqualTo(code);
+                  assertThat(unavailable.getCause()).isNull();
+                  assertThat(unavailable.getMessage())
+                      .isEqualTo("World fixture owner read temporarily unavailable");
+                });
       } finally {
         provider.closeGameSessionFixtureClient();
       }

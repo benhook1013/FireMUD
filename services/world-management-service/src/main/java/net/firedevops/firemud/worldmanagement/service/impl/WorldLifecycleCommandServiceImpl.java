@@ -1,6 +1,7 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.StatusRuntimeException;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -13,6 +14,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.LoggingUtil;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -49,8 +52,10 @@ import net.firedevops.firemud.worldmanagement.repository.WorldInstanceRepository
 import net.firedevops.firemud.worldmanagement.repository.ZoneInstanceRepository;
 import net.firedevops.firemud.worldmanagement.repository.ZoneRepository;
 import net.firedevops.firemud.worldmanagement.service.WorldLifecycleCommandService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeReceipt;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityReceipt;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociation;
@@ -58,6 +63,9 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssoc
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceEvidence.OwnerBinding;
 import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFenceRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldPreparationStorageFailureStatus;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import org.jooq.DSLContext;
 import org.slf4j.Logger;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -108,6 +116,7 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
   private final String workloadNamespace;
 
   private volatile RunOwnedWorldFixtureOwners runOwnedWorldFixtureOwners;
+  private volatile WorldRuntimeInstallationRegistry runtimeInstallationRegistry;
 
   private final TransactionOperations fixtureTransactionOperations;
   private final TransactionOperations prepareTransactionOperations;
@@ -480,6 +489,27 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     return transaction;
   }
 
+  /** Present only where a runtime installation source is configured (Compose pre-v1 waiver). */
+  @Autowired(required = false)
+  void setRuntimeInstallationRegistry(WorldRuntimeInstallationRegistry registry) {
+    this.runtimeInstallationRegistry = registry;
+  }
+
+  /**
+   * Freezes the current installation's required owners for the canonical fixture instance and holds
+   * the installation through the owner's synchronous commit.
+   */
+  private <T> T withFixtureLaunchOwners(
+      RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence, Supplier<T> owner) {
+    WorldRuntimeInstallationRegistry registry = runtimeInstallationRegistry;
+    if (registry == null) {
+      throw new RegistryUnavailableException("Fixture installation registry is unavailable");
+    }
+    registry.register();
+    return registry.withLaunchOwners(
+        fixtureEvidence.gameSessionAssociation().gameInstanceUuid(), owner);
+  }
+
   @PostConstruct
   void initMetrics() {
     prepareCounter = meterRegistry.counter("world_instance_prepare_total");
@@ -499,9 +529,25 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
     if (!canonicalFixtureModeEnabled()) throw fixtureWritesUnavailable();
     fixtureEvidence.requireMatches(originalGameSessionRequest);
     RunOwnedWorldFixtureOwners owners = requireRunOwnedWorldFixtureOwners();
-    var sourceReceipt = owners.sourceIntakeService().intakeRunOwnedFixture(fixtureEvidence);
+    var sourceReceipt =
+        fixturePreparationOwnerStage(() -> {
+          try {
+            return owners.sourceIntakeService().intakeRunOwnedFixture(fixtureEvidence);
+          } catch (org.springframework.transaction.CannotCreateTransactionException
+              | org.springframework.transaction.TransactionSystemException
+              | org.jooq.exception.DataAccessException
+              | org.springframework.dao.DataAccessException failure) {
+            if (WorldPreparationStorageFailureStatus.isLockUnavailable(failure)) {
+              throw new FixtureStorageUnavailableException();
+            }
+            throw failure;
+          }
+        });
     var versionIdentity =
-        owners.versionIdentityService().associateRunOwnedFixture(fixtureEvidence, sourceReceipt);
+        fixturePreparationOwnerStage(() ->
+            owners
+                .versionIdentityService()
+                .associateRunOwnedFixture(fixtureEvidence, sourceReceipt));
     // Check the current owner observation before resource writes. Allocation retains the original
     // GS response bytes; that retained response, rather than a fresh read nonce, seals the plan.
     RunOwnedWorldFixedPresetResources.plan(fixtureEvidence, sourceReceipt, versionIdentity);
@@ -512,19 +558,7 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
               .lockRunOwnedFixtureInOwnerTransaction(fixtureEvidence, originalGameSessionRequest);
           owners
               .publicationFenceRepository()
-              .lockOpen(
-                  new OwnerBinding(
-                      sourceReceipt.targetNamespace(),
-                      sourceReceipt.canonicalTenantId(),
-                      versionIdentity.canonicalVersionId(),
-                      versionIdentity.operationId(),
-                      versionIdentity.gameDesignVersionId(),
-                      sourceReceipt.intakeRequestId(),
-                      sourceReceipt.operationId(),
-                      sourceReceipt.requestDigest(),
-                      sourceReceipt.sourceOperationId(),
-                      sourceReceipt.sourceEvidenceDigest(),
-                      sourceReceipt.receiptDigest()));
+              .lockOpen(fixturePublicationOwnerBinding(sourceReceipt, versionIdentity));
           WorldCanonicalInstanceAssociation association =
               owners
                   .associationRepository()
@@ -532,31 +566,63 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
                       fixtureEvidence, originalGameSessionRequest, sourceReceipt, versionIdentity);
           var retainedPlan =
               RunOwnedWorldFixedPresetResources.plan(association, sourceReceipt, versionIdentity);
-          RunOwnedWorldFixedPresetResources.materialize(
+          if (!RunOwnedWorldFixedPresetResources.hasExactActivePreparationReplay(
               dsl,
-              fixtureEvidence,
               retainedPlan,
               association.worldInstanceId(),
-              association.worldPrivateKeys().gameInstanceId());
+              association.worldPrivateKeys().gameInstanceId())) {
+            RunOwnedWorldFixedPresetResources.materialize(
+                dsl,
+                fixtureEvidence,
+                retainedPlan,
+                association.worldInstanceId(),
+                association.worldPrivateKeys().gameInstanceId());
+          }
           return association;
         });
-    WorldCanonicalInstanceAssociation committed =
-        owners
-            .associationRepository()
-            .readRunOwnedFixtureAssociation(fixtureEvidence, originalGameSessionRequest);
-    requireSameFixtureAllocation(allocated, committed);
-    RunOwnedWorldFixedPresetResources.readCommitted(
-        dsl,
-        committed,
-        committed.runOwnedFixture().sourceIntakeReceipt(),
-        committed.versionIdentity());
-    WorldInstance materialized =
-        worldInstanceRepository
-            .findById(committed.worldInstanceId())
-            .orElseThrow(() ->
-                new IllegalStateException(
-                    "RUN_OWNED_WORLD_INSTANCE_MISSING: committed fixture World row is missing"));
+    var readback =
+        executeFixtureOwnerTransaction(() -> {
+          // Preserve the separate committed read, but hold the same association -> World order
+          // as activation while choosing and validating the lifecycle snapshot.
+          var committed =
+              owners
+                  .associationRepository()
+                  .readRunOwnedFixtureAssociationInActivationTransaction(
+                      fixtureEvidence, originalGameSessionRequest);
+          requireSameFixtureAllocation(allocated, committed);
+          var retainedPlan =
+              RunOwnedWorldFixedPresetResources.plan(
+                  committed,
+                  committed.runOwnedFixture().sourceIntakeReceipt(),
+                  committed.versionIdentity());
+          long gameInstanceKey = committed.worldPrivateKeys().gameInstanceId();
+          boolean activeReplay =
+              RunOwnedWorldFixedPresetResources.hasExactActivePreparationReplay(
+                  dsl, retainedPlan, committed.worldInstanceId(), gameInstanceKey);
+          if (!activeReplay) {
+            RunOwnedWorldFixedPresetResources.readCommitted(
+                dsl, retainedPlan, committed.worldInstanceId(), gameInstanceKey);
+          }
+          var materialized =
+              worldInstanceRepository
+                  .findById(committed.worldInstanceId())
+                  .orElseThrow(() ->
+                      new IllegalStateException(
+                          "RUN_OWNED_WORLD_INSTANCE_MISSING: committed fixture World row is missing"));
+          return new CommittedFixturePreparation(committed, materialized, activeReplay);
+        });
+    return verifiedFixturePreparationSnapshot(
+        originalGameSessionRequest, fixtureEvidence, readback);
+  }
+
+  private WorldInstanceLifecycleSnapshotDto verifiedFixturePreparationSnapshot(
+      PreparedWorldInstanceRequest originalGameSessionRequest,
+      RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence,
+      CommittedFixturePreparation readback) {
+    var committed = readback.association();
+    var materialized = readback.instance();
     var keys = committed.worldPrivateKeys();
+    boolean activeReplay = readback.activeReplay();
     PreparedWorldInstanceRequest worldRequest =
         new PreparedWorldInstanceRequest(
             keys.tenantId(),
@@ -576,9 +642,9 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
         || !Objects.equals(materialized.getTenantId(), keys.tenantId())
         || !Objects.equals(materialized.getGameInstanceId(), keys.gameInstanceId())
         || !Objects.equals(materialized.getVersionId(), keys.versionId())
-        || !STATUS_PREPARING.equals(materialized.getStatus())
-        || !Long.valueOf(1L).equals(materialized.getLifecycleEpoch())
-        || !Long.valueOf(0L).equals(materialized.getRowVersion())
+        || (!activeReplay && !STATUS_PREPARING.equals(materialized.getStatus()))
+        || !Long.valueOf(activeReplay ? 2L : 1L).equals(materialized.getLifecycleEpoch())
+        || !Long.valueOf(activeReplay ? 1L : 0L).equals(materialized.getRowVersion())
         || !Long.valueOf(1L).equals(materialized.getRunOwnedFixturePreparingLifecycleEpoch())
         || !committed
             .runOwnedFixture()
@@ -593,32 +659,47 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
         || materialized.getTerminatedAt() != null) {
       throw fixtureEvidenceMismatch();
     }
-    prepareCounter.increment();
-    WorldInstanceLifecycleSnapshotDto materializedSnapshot = snapshot(materialized);
-    return new WorldInstanceLifecycleSnapshotDto(
-        originalGameSessionRequest.tenantId(),
-        originalGameSessionRequest.gameInstanceId(),
-        materializedSnapshot.gameTemplateId(),
-        materializedSnapshot.controlPlaneRequestId(),
-        materializedSnapshot.launchDescriptorId(),
-        originalGameSessionRequest.versionId(),
-        materializedSnapshot.releaseBundleId(),
-        materializedSnapshot.generationConfigRevision(),
-        materializedSnapshot.publishedReleaseBundleRef(),
-        materializedSnapshot.versionStateEpoch(),
-        materializedSnapshot.lifecycleEpoch(),
-        materializedSnapshot.status(),
-        materializedSnapshot.remapSetId(),
-        materializedSnapshot.workflowId(),
-        materializedSnapshot.workflowFamily(),
-        materializedSnapshot.workflowRunId(),
-        materializedSnapshot.workflowStatus());
+    if (!activeReplay) prepareCounter.increment();
+    return gameSessionSnapshot(originalGameSessionRequest, snapshot(materialized));
+  }
+
+  private record CommittedFixturePreparation(
+      WorldCanonicalInstanceAssociation association,
+      WorldInstance instance,
+      boolean activeReplay) {}
+
+  static final class FixtureStorageUnavailableException extends RuntimeException {
+    FixtureStorageUnavailableException() {
+      super("World fixture storage temporarily unavailable");
+    }
+  }
+
+  private static <T> T fixtureStorage(Supplier<T> read) {
+    try {
+      return read.get();
+    } catch (org.springframework.transaction.CannotCreateTransactionException
+        | org.springframework.transaction.TransactionSystemException
+        | org.jooq.exception.DataAccessException
+        | org.springframework.dao.DataAccessException failure) {
+      if (WorldRuntimeInstallationRegistry.isStorageConnectionUnavailable(failure)) {
+        throw new FixtureStorageUnavailableException();
+      }
+      throw failure;
+    }
+  }
+
+  private static <T> T fixturePreparationOwnerStage(Supplier<T> operation) {
+    try {
+      return fixtureStorage(operation);
+    } catch (StatusRuntimeException failure) {
+      throw RunOwnedCanonicalWorldLaunchEvidenceProvider.sanitizeRetryableOwnerRead(failure);
+    }
   }
 
   private <T> T executeFixtureOwnerTransaction(Supplier<T> operation) {
     if (fixtureTransactionOperations == null) throw fixtureEvidenceUnavailable();
     return Objects.requireNonNull(
-        fixtureTransactionOperations.execute(status -> operation.get()),
+        fixtureStorage(() -> fixtureTransactionOperations.execute(status -> operation.get())),
         "Fixture owner transaction returned no retained allocation");
   }
 
@@ -626,10 +707,111 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
   @Timed(value = "world.prepareInstance")
   public WorldInstanceLifecycleSnapshotDto prepareWorldInstance(
       PreparedWorldInstanceRequest request) {
+    if (canonicalFixtureModeEnabled()) {
+      validatePrepareRequest(request);
+      RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence =
+          runOwnedCanonicalWorldLaunchEvidenceProvider.requireAuthenticatedEvidence();
+      // Verify the exact authenticated allocation before freezing its launch owners.
+      fixtureEvidence.requireFixedGameSessionPeer();
+      fixtureEvidence.requireMatches(request);
+      var retained = readRetainedActiveFixturePreparation(request, fixtureEvidence);
+      if (retained.isPresent()) return retained.get();
+      AtomicBoolean ownerEntered = new AtomicBoolean();
+      try {
+        return withFixtureLaunchOwners(
+            fixtureEvidence,
+            () -> {
+              ownerEntered.set(true);
+              return prepareRunOwnedFixture(request, fixtureEvidence);
+            });
+      } catch (RegistryUnavailableException unavailable) {
+        if (ownerEntered.get()) throw unavailable;
+        try {
+          return readRetainedActiveFixturePreparation(request, fixtureEvidence)
+              .orElseThrow(() -> unavailable);
+        } catch (FixtureStorageUnavailableException unconfirmed) {
+          unavailable.addSuppressed(unconfirmed);
+          throw unavailable;
+        }
+      }
+    }
     if (prepareTransactionOperations == null) return preparePublishedWorldInstance(request);
     return Objects.requireNonNull(
         prepareTransactionOperations.execute(status -> preparePublishedWorldInstance(request)),
         "Ordinary preparation transaction returned no World snapshot");
+  }
+
+  /**
+   * Replays only previously committed ACTIVE preparation under the same owner locks. The outside
+   * committed observations select this branch but do not authorize returning a response.
+   */
+  private Optional<WorldInstanceLifecycleSnapshotDto> readRetainedActiveFixturePreparation(
+      PreparedWorldInstanceRequest request, RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence) {
+    requireNoAmbientFixtureReadTransaction();
+    var owners = requireRunOwnedWorldFixtureOwners();
+    var associations = owners.associationRepository();
+    var observed =
+        fixtureStorage(() ->
+            associations.readOwnerAssociation(
+                fixtureEvidence.gameSessionAssociation().gameInstanceUuid()));
+    if (observed.isEmpty() || !observed.get().isRunOwnedFixture()) return Optional.empty();
+    var expected = observed.get();
+    if (fixtureStorage(() -> worldInstanceRepository.findById(expected.worldInstanceId()))
+        .filter(instance -> STATUS_ACTIVE.equals(instance.getStatus()))
+        .isEmpty()) {
+      return Optional.empty();
+    }
+
+    return Optional.of(
+        executeFixtureOwnerTransaction(() -> {
+          // Match Prepare's operation/instance -> publication owner -> association -> World order.
+          associations.lockRunOwnedFixtureInOwnerTransaction(fixtureEvidence, request);
+          owners
+              .publicationFenceRepository()
+              .requireExistingOpen(
+                  fixturePublicationOwnerBinding(
+                      expected.runOwnedFixture().sourceIntakeReceipt(),
+                      expected.versionIdentity()));
+          var committed =
+              associations.readRunOwnedFixtureAssociationInActivationTransaction(
+                  fixtureEvidence, request);
+          requireSameFixtureAllocation(expected, committed);
+          var plan =
+              RunOwnedWorldFixedPresetResources.plan(
+                  committed,
+                  committed.runOwnedFixture().sourceIntakeReceipt(),
+                  committed.versionIdentity());
+          if (!RunOwnedWorldFixedPresetResources.hasExactActivePreparationReplay(
+              dsl,
+              plan,
+              committed.worldInstanceId(),
+              committed.worldPrivateKeys().gameInstanceId())) {
+            throw fixtureEvidenceMismatch();
+          }
+          var current =
+              worldInstanceRepository
+                  .findById(committed.worldInstanceId())
+                  .orElseThrow(WorldLifecycleCommandServiceImpl::fixtureEvidenceMismatch);
+          return verifiedFixturePreparationSnapshot(
+              request, fixtureEvidence, new CommittedFixturePreparation(committed, current, true));
+        }));
+  }
+
+  private static OwnerBinding fixturePublicationOwnerBinding(
+      WorldAuthoredSourceIntakeReceipt sourceReceipt,
+      WorldAuthoredVersionIdentityReceipt versionIdentity) {
+    return new OwnerBinding(
+        sourceReceipt.targetNamespace(),
+        sourceReceipt.canonicalTenantId(),
+        versionIdentity.canonicalVersionId(),
+        versionIdentity.operationId(),
+        versionIdentity.gameDesignVersionId(),
+        sourceReceipt.intakeRequestId(),
+        sourceReceipt.operationId(),
+        sourceReceipt.requestDigest(),
+        sourceReceipt.sourceOperationId(),
+        sourceReceipt.sourceEvidenceDigest(),
+        sourceReceipt.receiptDigest());
   }
 
   private WorldInstanceLifecycleSnapshotDto preparePublishedWorldInstance(
@@ -723,9 +905,192 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
   }
 
   @Override
-  @Transactional
   @Timed(value = "world.activateInstance")
   public WorldInstanceLifecycleSnapshotDto activatePreparedWorldInstance(
+      long tenantId, long gameInstanceId, long expectedLifecycleEpoch) {
+    if (canonicalFixtureModeEnabled()) {
+      return activateRunOwnedFixture(tenantId, gameInstanceId, expectedLifecycleEpoch);
+    }
+    if (prepareTransactionOperations == null) {
+      return activatePublishedWorldInstance(tenantId, gameInstanceId, expectedLifecycleEpoch);
+    }
+    return Objects.requireNonNull(
+        prepareTransactionOperations.execute(status ->
+            activatePublishedWorldInstance(tenantId, gameInstanceId, expectedLifecycleEpoch)),
+        "Activation transaction returned no World snapshot");
+  }
+
+  /**
+   * Activates the canonical fixture World row addressed by the authenticated Game Session
+   * allocation. The Game Session keys only select the retained association; the World-private keys,
+   * original request and preparation binding come from the owner's committed evidence.
+   */
+  WorldInstanceLifecycleSnapshotDto activateRunOwnedFixture(
+      long tenantId, long gameInstanceId, long expectedLifecycleEpoch) {
+    requireNoAmbientFixtureReadTransaction();
+    return activateRunOwnedFixture(
+        tenantId,
+        gameInstanceId,
+        expectedLifecycleEpoch,
+        runOwnedCanonicalWorldLaunchEvidenceProvider.requireAuthenticatedEvidence());
+  }
+
+  WorldInstanceLifecycleSnapshotDto activateRunOwnedFixture(
+      long tenantId,
+      long gameInstanceId,
+      long expectedLifecycleEpoch,
+      RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence) {
+    requireNoAmbientFixtureReadTransaction();
+    if (!canonicalFixtureModeEnabled()) throw fixtureWritesUnavailable();
+    fixtureEvidence.requireFixedGameSessionPeer();
+    fixtureEvidence.requireGameSessionAllocation(tenantId, gameInstanceId);
+    RunOwnedWorldFixtureOwners owners = requireRunOwnedWorldFixtureOwners();
+    WorldCanonicalInstanceAssociation retained =
+        fixtureStorage(() ->
+                owners
+                    .associationRepository()
+                    .readOwnerAssociation(
+                        fixtureEvidence.gameSessionAssociation().gameInstanceUuid()))
+            .orElseThrow(() ->
+                new IllegalArgumentException(
+                    "WORLD_INSTANCE_NOT_FOUND: run-owned fixture World association is not prepared"));
+    WorldInstance prepared =
+        fixtureStorage(() -> worldInstanceRepository.findById(retained.worldInstanceId()))
+            .orElseThrow(() ->
+                new IllegalStateException(
+                    "RUN_OWNED_WORLD_INSTANCE_MISSING: fixture World row is missing"));
+    PreparedWorldInstanceRequest originalGameSessionRequest =
+        new PreparedWorldInstanceRequest(
+            tenantId,
+            gameInstanceId,
+            prepared.getGameTemplateId(),
+            prepared.getControlPlaneRequestId(),
+            prepared.getLaunchDescriptorId(),
+            fixtureEvidence.launchDescriptor().versionId(),
+            prepared.getScriptPatchVersion(),
+            prepared.getRuntimeFlagsJson(),
+            prepared.getGenerationConfigRevision(),
+            prepared.getReleaseBundleId(),
+            prepared.getPublishedReleaseBundleRef(),
+            prepared.getVersionStateEpoch(),
+            prepared.getRemapSetId());
+    long expectedRowVersion = prepared.getRowVersion();
+    boolean transitioned;
+    AtomicBoolean ownerEntered = new AtomicBoolean();
+    try {
+      if (STATUS_ACTIVE.equals(prepared.getStatus())) {
+        return readRetainedFixtureActivation(
+                owners, fixtureEvidence, originalGameSessionRequest, expectedLifecycleEpoch)
+            .orElseThrow(WorldLifecycleCommandServiceImpl::lifecycleEpochMismatch);
+      }
+      transitioned =
+          withFixtureLaunchOwners(
+              fixtureEvidence,
+              () -> {
+                ownerEntered.set(true);
+                return executeFixtureOwnerTransaction(() -> {
+                  WorldCanonicalInstanceAssociation association =
+                      owners
+                          .associationRepository()
+                          .readRunOwnedFixtureAssociationInActivationTransaction(
+                              fixtureEvidence, originalGameSessionRequest);
+                  return owners
+                      .associationRepository()
+                      .activateRunOwnedFixtureInOwnerTransaction(
+                          association, expectedLifecycleEpoch, expectedRowVersion);
+                });
+              });
+    } catch (RegistryUnavailableException unavailable) {
+      // Recover only a concurrently committed exact result when installation
+      // qualification failed before this call could enter the mutation owner.
+      if (ownerEntered.get()) throw unavailable;
+      try {
+        return readRetainedFixtureActivation(
+                owners, fixtureEvidence, originalGameSessionRequest, expectedLifecycleEpoch)
+            .orElseThrow(() -> unavailable);
+      } catch (WorldCanonicalInstanceAssociationRepository.FixtureActivationPreconditionException
+          | WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException
+          | WorldCanonicalInstanceAssociationRepository.RegistrationConflictException unconfirmed) {
+        throw unavailable;
+      } catch (org.springframework.transaction.CannotCreateTransactionException
+          | org.jooq.exception.DataAccessException
+          | org.springframework.dao.DataAccessException readbackFailure) {
+        if (!WorldRuntimeInstallationRegistry.isStorageConnectionUnavailable(readbackFailure)) {
+          throw readbackFailure;
+        }
+        unavailable.addSuppressed(readbackFailure);
+        throw unavailable;
+      }
+    } catch (
+        WorldCanonicalInstanceAssociationRepository.FixtureActivationPreconditionException stale) {
+      throw lifecycleEpochMismatch();
+    }
+    WorldInstance activated =
+        fixtureStorage(() -> worldInstanceRepository.findById(retained.worldInstanceId()))
+            .orElseThrow(() ->
+                new IllegalStateException(
+                    "RUN_OWNED_WORLD_INSTANCE_MISSING: fixture World row is missing"));
+    if (!STATUS_ACTIVE.equals(activated.getStatus())) throw lifecycleEpochMismatch();
+    if (transitioned) {
+      activateCounter.increment();
+      logger.info(
+          "Activated run-owned fixture world instance worldInstanceId={} lifecycleEpoch={}",
+          activated.getId(),
+          activated.getLifecycleEpoch());
+    }
+    return gameSessionSnapshot(originalGameSessionRequest, snapshot(activated));
+  }
+
+  private Optional<WorldInstanceLifecycleSnapshotDto> readRetainedFixtureActivation(
+      RunOwnedWorldFixtureOwners owners,
+      RunOwnedCanonicalWorldLaunchEvidence fixtureEvidence,
+      PreparedWorldInstanceRequest originalGameSessionRequest,
+      long expectedLifecycleEpoch) {
+    return executeFixtureOwnerTransaction(() -> {
+      var association =
+          owners
+              .associationRepository()
+              .readRunOwnedFixtureAssociationInActivationTransaction(
+                  fixtureEvidence, originalGameSessionRequest);
+      if (!owners
+          .associationRepository()
+          .hasRetainedFixtureActivationInOwnerTransaction(association, expectedLifecycleEpoch)) {
+        return Optional.empty();
+      }
+      var current =
+          worldInstanceRepository
+              .findById(association.worldInstanceId())
+              .orElseThrow(() ->
+                  new IllegalStateException(
+                      "RUN_OWNED_WORLD_INSTANCE_MISSING: fixture World row is missing"));
+      return Optional.of(gameSessionSnapshot(originalGameSessionRequest, snapshot(current)));
+    });
+  }
+
+  private static WorldInstanceLifecycleSnapshotDto gameSessionSnapshot(
+      PreparedWorldInstanceRequest originalGameSessionRequest,
+      WorldInstanceLifecycleSnapshotDto worldSnapshot) {
+    return new WorldInstanceLifecycleSnapshotDto(
+        originalGameSessionRequest.tenantId(),
+        originalGameSessionRequest.gameInstanceId(),
+        worldSnapshot.gameTemplateId(),
+        worldSnapshot.controlPlaneRequestId(),
+        worldSnapshot.launchDescriptorId(),
+        originalGameSessionRequest.versionId(),
+        worldSnapshot.releaseBundleId(),
+        worldSnapshot.generationConfigRevision(),
+        worldSnapshot.publishedReleaseBundleRef(),
+        worldSnapshot.versionStateEpoch(),
+        worldSnapshot.lifecycleEpoch(),
+        worldSnapshot.status(),
+        worldSnapshot.remapSetId(),
+        worldSnapshot.workflowId(),
+        worldSnapshot.workflowFamily(),
+        worldSnapshot.workflowRunId(),
+        worldSnapshot.workflowStatus());
+  }
+
+  private WorldInstanceLifecycleSnapshotDto activatePublishedWorldInstance(
       long tenantId, long gameInstanceId, long expectedLifecycleEpoch) {
     WorldInstance worldInstance = requireWorldInstance(tenantId, gameInstanceId);
     if (worldInstance.getRunOwnedFixtureBindingSha256() != null) {

@@ -93,23 +93,29 @@ for label, command, response, prior, expected_type in [
 held_branch_source = (root / "dev-tools/verify-smoke-images.sh").read_text().split(
     '  run_held_admission_qualification "${COMPOSE_FILES[@]}"', 1
 )[1]
-held_branch, closing_marker, trailing = held_branch_source.rpartition("\nfi\n")
-assert closing_marker and not trailing.strip(), "Held smoke branch closing marker changed"
-assert held_branch.strip() and "WS_SMOKE_SCRIPT" in held_branch
+assert "WS_SMOKE_SCRIPT" in held_branch_source
 with tempfile.TemporaryDirectory() as directory:
     probe = Path(directory) / "probe.sh"
     output = Path(directory) / "output"
-    for qualification_status, probe_status in [(0, 86), (1, 86), (0, 1), (0, 0)]:
+    for phase, qualification_status, probe_status, expected_output in [
+        ("", 0, 86, "known_play_failure=direct-backend-play-entitlement-unavailable-after-login\n"),
+        ("", 1, 86, ""),
+        ("", 0, 1, ""),
+        ("", 0, 0, "preview_artifact_qualified=true\n"),
+        ("login", 0, 0, "held_play_phase=login\n"),
+        ("login", 0, 86, ""),
+    ]:
         probe.write_text(f"exit {probe_status}\n")
         output.write_text("")
         code = (
             f"WS_SMOKE_SCRIPT={probe}; GITHUB_OUTPUT={output}; "
+            f"FIREMUD_SMOKE_HELD_PLAY_PHASE={phase}; "
             f"run_held_admission_qualification() {{ return {qualification_status}; }}; "
-            'run_held_admission_qualification;\n' + held_branch
+            'if false; then :; else\nrun_held_admission_qualification;\n' + held_branch_source
         )
         result = subprocess.run(["bash", "-e", "-c", code], capture_output=True, text=True, check=False)
         assert result.returncode == (qualification_status or probe_status), result
-        assert bool(output.read_text()) == (qualification_status == 0 and probe_status == 86)
+        assert output.read_text() == expected_output, result
 
 
 assert held_admission.format_success_message() == (
@@ -2052,6 +2058,55 @@ for initial, drained in (
     else:
         raise AssertionError("Mixed successful PLAY and denial incorrectly passed the proof")
 
+smoke_common.require_unopened_worlds_response(["OK WORLDS\r\n"])
+for unexpected in ([], ["OK WORLDS\nDemo World (demo)"], ["OK WORLDS", "OK LOGIN"]):
+    try:
+        smoke_common.require_unopened_worlds_response(unexpected)
+    except smoke_common.ProbeOperationalFailure:
+        pass
+    else:
+        raise AssertionError(f"Expected the first-OPEN guard to reject {unexpected!r}")
+
+held_steps = smoke_common.held_login_steps("demo@example.com", "swordfish", "demo")
+held_worlds = "OK WORLDS\nDemo World (demo)"
+held_login = "OK LOGIN account=demo"
+held_play = "ERROR ENTITLEMENT_UNAVAILABLE"
+for reply in (
+    held_play,
+    held_play + " Gameplay entitlement is temporarily unavailable. Retry PLAY shortly.\r\n",
+):
+    session = CommandResponseSession([held_worlds, held_login, reply])
+    with contextlib.redirect_stdout(io.StringIO()):
+        smoke_common.run_websocket_smoke_session(
+            lambda: session, held_steps, 1, step_results=[], discovery_selector="demo"
+        )
+    assert session.sent == ["WORLDS", "LOGIN demo@example.com swordfish", "PLAY demo"]
+    assert session.closed
+
+for responses, expected_commands in (
+    ([held_worlds, "ERROR LOGIN_FAILED", held_play], ["WORLDS", "LOGIN"]),
+    ([held_worlds, "OK LOGIN_PENDING", held_play], ["WORLDS", "LOGIN"]),
+    ([held_worlds, "INFO Waiting for OK LOGIN", held_play], ["WORLDS", "LOGIN"]),
+    ([held_worlds, held_login, "ERROR ADMISSION_UNAVAILABLE"], ["WORLDS", "LOGIN", "PLAY"]),
+    ([held_worlds, held_login, held_play + "_OTHER"], ["WORLDS", "LOGIN", "PLAY"]),
+    ([held_worlds, held_login, held_play + " unexpected detail"], ["WORLDS", "LOGIN", "PLAY"]),
+    ([held_worlds, held_login, [held_play, "OK PLAY"]], ["WORLDS", "LOGIN", "PLAY"]),
+    ([held_worlds, held_login, "OK PLAY"], ["WORLDS", "LOGIN", "PLAY"]),
+):
+    session = CommandResponseSession(responses)
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            smoke_common.run_websocket_smoke_session(
+                lambda: session, held_steps, 0.1, step_results=[], discovery_selector="demo"
+            )
+        except (smoke_common.ExplicitProtocolFailure, smoke_common.ProbeCommandTimeout):
+            pass
+        else:
+            raise AssertionError(f"Invalid held PLAY qualification passed for {responses!r}")
+    assert [command.split()[0] for command in session.sent] == expected_commands
+    assert session.closed
+
+
 fixture_steps = smoke_common.canonical_fixture_play_steps(
     "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK"
 )
@@ -2195,8 +2250,10 @@ for script in \
     grep -Fq 'steps = login_play_look_steps(' "$script" ||
       { echo "$script baseline must require successful Telnet PLAY and LOOK" >&2; exit 1; }
   else
-    grep -Fq 'discovery_selector=world' "$script" ||
+    grep -Fq 'discovery_selector=None if before_first_open else world' "$script" ||
       { echo "$script must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
+    grep -Fq 'require_unopened_worlds_response(responses)' "$script" ||
+      { echo "$script must require the empty catalog before first OPEN" >&2; exit 1; }
   fi
   assert_command_rejects \
     "SMOKE_MUTATION_EXTENSION must be boolean" \
@@ -2285,7 +2342,12 @@ for script in \
     "independent transport identities/state are not proven" \
     env SMOKE_MUTATION_EXTENSION=true bash "$script"
   grep -q 'independent transport identities/state are not proven' "$script"
-  grep -q 'LOOK baseline proofs' "$script"
+  if [[ "$script" == */verify-smoke-images.sh ]]; then
+    grep -q 'the selected admission qualification' "$script"
+    grep -q 'both transports must complete LOGIN -> PLAY -> LOOK' "$script"
+  else
+    grep -q 'LOOK baseline proofs' "$script"
+  fi
 done
 
 for script in "$ROOT_DIR/dev-tools/verify-fresh-bootstrap.sh" "$ROOT_DIR/dev-tools/verify-smoke-images.sh"; do
@@ -2315,6 +2377,17 @@ for script in "$ROOT_DIR/dev-tools/verify-fresh-bootstrap.sh" "$ROOT_DIR/dev-too
   grep -Fq 'bash "$WS_SMOKE_SCRIPT"' "$script"
   grep -Fq 'public successful admission remains unproved' "$script"
 done
+phase_wrapper="$ROOT_DIR/dev-tools/verify-smoke-images.sh"
+assert_command_rejects \
+  "FIREMUD_SMOKE_HELD_PLAY_PHASE must be before-first-open, login, or unset" \
+  env FIREMUD_SMOKE_HELD_PLAY_PHASE=unknown bash "$phase_wrapper"
+for mode in baseline held; do
+  assert_command_rejects \
+    "requires the current PR's held local-image smoke fixture" \
+    env GITHUB_ACTIONS=false FIREMUD_SMOKE_ADMISSION_QUALIFICATION="$mode" \
+    FIREMUD_SMOKE_HELD_PLAY_PHASE=login bash "$phase_wrapper"
+done
+
 grep -Fq 'FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held' "$ROOT_DIR/.github/workflows/runtime-images.yml"
 grep -Fq 'does not prove host-published ingress' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
 grep -Fq 'docker' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"

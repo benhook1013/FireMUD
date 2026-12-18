@@ -1810,7 +1810,7 @@ jobs:
       # A recomputed retarget merge differs from the run title's merge, so the
       # publisher could never select its archive; the typed refresh publishes it.
       - name: Export fixed-tag preview image artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         run: |
           service_manifest=/tmp/pr-runtime-services.txt
           provenance=/tmp/pr-runtime-provenance.json
@@ -1877,7 +1877,7 @@ jobs:
 
       - name: Upload preview image artifact
         id: runtime-artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}
@@ -1889,7 +1889,7 @@ jobs:
           retention-days: 1
 
       - name: Summarize secure PR runtime artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || steps.runtime-smoke.outcome == 'success') && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         env:
           PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
           BASE_SHA: ${{ needs.image-meta.outputs.base_sha }}
@@ -1979,6 +1979,7 @@ jobs:
         env:
           RUNTIME_SMOKE_REQUIRED: ${{ needs.image-meta.outputs.runtime_smoke_required }}
           RUNTIME_SMOKE_OUTCOME: ${{ steps.runtime-smoke.outcome }}
+          RUNTIME_HELD_PLAY_PHASE: ${{ steps.runtime-smoke.outputs.held_play_phase }}
           RUNTIME_CLEANUP_OUTCOME: ${{ steps.runtime-cleanup.outcome }}
           KNOWN_PLAY_EXCEPTION_OUTCOME: ${{ steps.canonical-play-transition.outcome }}
           PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
@@ -1993,6 +1994,10 @@ jobs:
             if (required === "false") return;
             if (env.RUNTIME_CLEANUP_OUTCOME !== "success") {
               core.setFailed("Required runtime smoke needs successful authenticated cleanup.");
+              return;
+            }
+            if (env.RUNTIME_HELD_PLAY_PHASE) {
+              core.setFailed("A staged held PLAY milestone does not qualify the required runtime Smoke Gate.");
               return;
             }
             if (env.RUNTIME_SMOKE_OUTCOME === "success") return;

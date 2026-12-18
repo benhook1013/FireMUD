@@ -247,9 +247,11 @@ import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.ssl.SslBundle;
 import org.springframework.boot.ssl.SslBundles;
 import org.springframework.boot.ssl.SslManagerBundle;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -1979,6 +1981,44 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         null);
   }
 
+  // A fresh fixture starts discovery without being given a hold identity.
+  private static java.util.Optional<GameSessionCanonicalInitialAdmissionOwnerProof>
+      reconcileOnWorldFixtureStartup(
+          Database world,
+          WorldCanonicalInstanceAssociationRepository associations,
+          WorldOriginalStartSessionPreparationProofPki pki,
+          GrpcChannelFactory factory,
+          ServiceEndpointsProperties gameSessionEndpoints,
+          WorldCanonicalInitialAdmissionHold.HoldIdentity humanHold)
+          throws Exception {
+    try (var client =
+            new GrpcGameSessionCanonicalInitialAdmissionOwnerClient(
+                gameSessionEndpoints, pki.client("world-management-service"), factory, NAMESPACE);
+        var context = new GenericApplicationContext()) {
+      client.init();
+      var lifecycle =
+          new WorldCanonicalInstanceLifecycleReadRepository(
+              world.dsl(), world.manager(), associations);
+      var holds =
+          new WorldCanonicalInitialAdmissionHoldRepository(
+              world.dsl(), world.manager(), associations, lifecycle);
+      var owner = new WorldCanonicalInitialAdmissionHoldOwner(holds, client);
+      var settled = new AtomicReference<GameSessionCanonicalInitialAdmissionOwnerProof>();
+      var visited = new java.util.ArrayList<WorldCanonicalInitialAdmissionHold.HoldIdentity>();
+      var reconciler =
+          new RunOwnedFixturePendingHoldReconciler(
+              after -> holds.readFixturePendingPage(NAMESPACE, after),
+              identity -> {
+                visited.add(identity);
+                settled.set(owner.settleFromAuthenticatedOwnerRead(identity));
+              });
+      context.registerBean(SmartInitializingSingleton.class, () -> reconciler::reconcile);
+      context.refresh();
+      assertThat(visited).doesNotContain(humanHold);
+      return java.util.Optional.ofNullable(settled.get());
+    }
+  }
+
   private static void assertCommittedHoldStored(
       DSLContext world,
       WorldCanonicalInitialAdmissionHold.HoldIdentity identity,
@@ -2847,6 +2887,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   .get(0, Long.class))
           .isEqualTo(1L);
 
+      assertThat(worldHoldClient.readState(identity, lifecycleRequest).holdStatus().name())
+          .isEqualTo("PENDING");
+      assertThat(
+              reconcileOnWorldFixtureStartup(
+                  world, associationRepository, pki, factory, gsEndpoints, identity))
+          .isEmpty();
+      assertThat(worldHoldClient.readState(identity, lifecycleRequest).holdStatus().name())
+          .isEqualTo("PENDING");
       GameSessionCanonicalInitialAdmissionOwnerProof worldTerminal =
           worldHoldOwner.settleFromAuthenticatedOwnerRead(identity);
       assertThat(worldTerminal.outcome())

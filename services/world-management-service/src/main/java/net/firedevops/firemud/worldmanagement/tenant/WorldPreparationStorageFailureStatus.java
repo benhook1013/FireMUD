@@ -7,11 +7,11 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.TransientDataAccessException;
 
-/** Narrow SQL failure classification for the standalone canonical preparation owner adapters. */
-final class WorldPreparationStorageFailureStatus {
+/** Narrow SQL failure classification for canonical World owner storage operations. */
+public final class WorldPreparationStorageFailureStatus {
   private WorldPreparationStorageFailureStatus() {}
 
-  static Status.Code from(Throwable failure) {
+  public static Status.Code from(Throwable failure) {
     Objects.requireNonNull(failure, "failure");
     for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
       if (cause instanceof SQLException sqlException) {
@@ -31,6 +31,20 @@ final class WorldPreparationStorageFailureStatus {
     return Status.Code.INTERNAL;
   }
 
+  public static boolean isLockUnavailable(Throwable failure) {
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof SQLException sqlException
+          && isLockUnavailable(sqlException.getSQLState())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean isLockUnavailable(String sqlState) {
+    return "55P03".equals(sqlState);
+  }
+
   private static Status.Code fromSqlState(String sqlState) {
     if (sqlState == null || sqlState.length() < 2) return null;
     if (sqlState.startsWith("23") || sqlState.startsWith("P0") || "55000".equals(sqlState)) {
@@ -39,7 +53,7 @@ final class WorldPreparationStorageFailureStatus {
     if ("40001".equals(sqlState) || "40P01".equals(sqlState)) {
       return Status.Code.ABORTED;
     }
-    if (sqlState.startsWith("08") || sqlState.startsWith("57") || "55P03".equals(sqlState)) {
+    if (sqlState.startsWith("08") || sqlState.startsWith("57") || isLockUnavailable(sqlState)) {
       return Status.Code.UNAVAILABLE;
     }
     if (sqlState.startsWith("22") || sqlState.startsWith("42") || sqlState.startsWith("XX")) {

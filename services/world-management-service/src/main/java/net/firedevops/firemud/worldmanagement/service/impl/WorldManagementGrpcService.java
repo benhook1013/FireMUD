@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -14,6 +15,7 @@ import net.firedevops.firemud.common.security.RequestIdValidation;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException;
 import net.firedevops.firemud.worldmanagement.dto.InitialAdmissionBindHoldDto;
 import net.firedevops.firemud.worldmanagement.dto.InitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
@@ -27,6 +29,7 @@ import net.firedevops.firemud.worldmanagement.service.WorldDesignMutationService
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 import net.firedevops.firemud.worldmanagement.service.WorldInstanceActivationService;
 import net.firedevops.firemud.worldmanagement.service.WorldUpgradeValidationService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceRequest;
@@ -193,6 +196,22 @@ public class WorldManagementGrpcService
                   request.getVersionStateEpoch(),
                   request.getRemapSetId().isBlank() ? null : request.getRemapSetId()));
       builder.setWorldInstance(toProto(snapshot));
+    } catch (RetryableFixtureOwnerReadException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.fromCode(unavailable.code())
+              .withDescription("World fixture owner read temporarily unavailable"));
+      return;
+    } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World fixture storage temporarily unavailable"));
+      return;
+    } catch (RegistryUnavailableException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable"));
+      return;
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -219,6 +238,22 @@ public class WorldManagementGrpcService
                   request.getGameInstanceId(), "gameInstanceId"),
               request.getExpectedLifecycleEpoch());
       builder.setWorldInstance(toProto(snapshot));
+    } catch (RetryableFixtureOwnerReadException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.fromCode(unavailable.code())
+              .withDescription("World fixture owner read temporarily unavailable"));
+      return;
+    } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World fixture storage temporarily unavailable"));
+      return;
+    } catch (RegistryUnavailableException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable"));
+      return;
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -233,6 +268,11 @@ public class WorldManagementGrpcService
     }
     responseObserver.onNext(builder.build());
     responseObserver.onCompleted();
+  }
+
+  private void reportFixtureTransportError(StreamObserver<?> observer, Status status) {
+    GrpcAppErrors.error(meterRegistry, status.getCode().name(), status.getDescription());
+    observer.onError(status.asRuntimeException());
   }
 
   @Override
@@ -671,18 +711,28 @@ public class WorldManagementGrpcService
   }
 
   private RoomSnapshot toProto(RoomSnapshotDto snapshot) {
+    return projectRoomSnapshot(
+        snapshot,
+        snapshot.tenantId().toString(),
+        snapshot.gameInstanceId().toString(),
+        readFence(
+            snapshot.tenantId(),
+            snapshot.gameInstanceId(),
+            RuntimeRoomInstanceIds.canonical(snapshot.roomInstanceRowId())));
+  }
+
+  static RoomSnapshot projectRoomSnapshot(
+      RoomSnapshotDto snapshot, String tenantId, String gameInstanceId, String scopeMarker) {
     RoomSnapshot.Builder builder = RoomSnapshot.newBuilder();
-    String runtimeRoomInstanceId = RuntimeRoomInstanceIds.canonical(snapshot.roomInstanceRowId());
     builder
-        .setRoomInstanceId(runtimeRoomInstanceId)
-        .setTenantId(snapshot.tenantId().toString())
-        .setGameInstanceId(snapshot.gameInstanceId().toString())
-        .setWorldSnapshotId(
-            readFence(snapshot.tenantId(), snapshot.gameInstanceId(), runtimeRoomInstanceId))
+        .setRoomInstanceId(RuntimeRoomInstanceIds.canonical(snapshot.roomInstanceRowId()))
+        .setTenantId(tenantId)
+        .setGameInstanceId(gameInstanceId)
+        .setWorldSnapshotId(scopeMarker)
         .setRoomName(snapshot.roomName())
         .setShortDescription(snapshot.shortDescription())
         .setLongDescription(snapshot.longDescription());
-    snapshot.exits().forEach(exit -> builder.addExits(toProto(exit)));
+    snapshot.exits().forEach(exit -> builder.addExits(projectRoomExit(exit)));
     if (snapshot.ambientState() != null) {
       applyAmbientState(builder, snapshot);
     }
@@ -779,7 +829,7 @@ public class WorldManagementGrpcService
     };
   }
 
-  private void applyAmbientState(RoomSnapshot.Builder builder, RoomSnapshotDto snapshot) {
+  private static void applyAmbientState(RoomSnapshot.Builder builder, RoomSnapshotDto snapshot) {
     String weather = snapshot.ambientState().get("weather");
     if (weather == null || weather.isBlank()) {
       return;
@@ -791,7 +841,7 @@ public class WorldManagementGrpcService
             .build());
   }
 
-  private RoomExitSnapshot toProto(RoomExitSnapshotDto exit) {
+  private static RoomExitSnapshot projectRoomExit(RoomExitSnapshotDto exit) {
     RoomExitSnapshot.Builder builder = RoomExitSnapshot.newBuilder();
     String targetRuntimeRoomInstanceId =
         RuntimeRoomInstanceIds.canonical(exit.targetRoomInstanceRowId());
