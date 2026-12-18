@@ -18,7 +18,7 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
                   "freshDisposition": "STATE_CLASS_UNKNOWN_BLOCKING"}
         self.assertEqual(
             _catalog_family_ids("automation-scripting-service", {"families": [family]}),
-            ({"owner_fact"}, set(), {"owner_fact"}),
+            ({"owner_fact"}, set(), {"owner_fact"}, {}),
         )
         self.assertEqual(
             _catalog_family_ids("entity-management-service", {"families": [family]})[2],
@@ -33,7 +33,10 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
         ]
         self.assertEqual(
             _catalog_family_ids("entity-management-service", {"families": families}),
-            ({"owner_namespace", "owner_template", "holder"}, set(), {"holder"}),
+            (
+                {"owner_namespace", "owner_template", "holder"}, set(), {"holder"},
+                {"owner_namespace": "S1", "owner_template": "S2"},
+            ),
         )
 
     def test_entity_owner_resolution_is_required_for_binding(self):
@@ -45,7 +48,10 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
 
     def test_owner_catalog_qualifies_only_a_supported_disposition(self):
         eligible = {"familyId": "owned_source", "stateClass": "NOT_PAYLOAD", "freshDisposition": "SOURCE_ONLY"}
-        self.assertEqual(_catalog_family_ids("game-session-service", {"families": [eligible]}), ({"owned_source"}, set(), set()))
+        self.assertEqual(
+            _catalog_family_ids("game-session-service", {"families": [eligible]}),
+            (set(), {"owned_source"}, {"owned_source"}, {}),
+        )
         for state, disposition in (
             ("UNRESOLVED", "UNSUPPORTED_SOURCE_BLOCKING"),
             ("NOT_PAYLOAD", "RUNTIME_EVIDENCE_BLOCKING"),

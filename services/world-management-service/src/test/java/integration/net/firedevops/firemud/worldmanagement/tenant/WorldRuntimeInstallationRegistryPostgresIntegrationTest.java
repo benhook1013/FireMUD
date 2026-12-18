@@ -823,11 +823,14 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
             dsl.fetchSingle(
                     """
                     SELECT count(*) FROM pg_trigger
+                    JOIN pg_class c ON c.oid = tgrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
                     WHERE tgrelid = to_regclass(?) AND tgname = ? AND NOT tgisinternal
                       AND tgenabled IN ('O', 'A') AND tgtype = 34
+                      AND tgfoid = to_regprocedure(
+                          format('%I.world_runtime_registry_immutable()', n.nspname))
                     """,
-                    table,
-                    trigger)
+                    table, trigger)
                 .get(0, Long.class))
         .as("%s has its own enabled statement-level BEFORE TRUNCATE trigger %s", table, trigger)
         .isEqualTo(1L);
@@ -923,6 +926,27 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
               .getValues(0, String.class)) {
         receiver.execute(definition.replace(schema, probe));
       }
+      assertThat(
+              dsl.fetchSingle(
+                      """
+                      SELECT count(*) FROM pg_trigger t
+                      JOIN pg_class c ON c.oid=t.tgrelid
+                      WHERE c.relnamespace=?::regnamespace AND NOT t.tgisinternal
+                          AND t.tgenabled='O'
+                          AND (c.relname, t.tgname) IN (
+                              ('world_runtime_termination_owner_snapshot',
+                               'world_runtime_termination_snapshot_exact'),
+                              ('world_runtime_termination_owner_snapshot',
+                               'world_runtime_termination_snapshot_immutable'),
+                              ('world_runtime_termination_owner_ack',
+                               'world_runtime_termination_ack_exact'),
+                              ('world_runtime_termination_owner_ack',
+                               'world_runtime_termination_ack_immutable'))
+                      """,
+                      schema)
+                  .get(0, Long.class))
+          .as("Installed termination ledger row guards fire in ordinary sessions")
+          .isEqualTo(4L);
       for (String definition :
           dsl.fetch(
                   """

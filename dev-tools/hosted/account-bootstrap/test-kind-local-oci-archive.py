@@ -14,7 +14,15 @@ sys.dont_write_bytecode = True
 
 from kind_application_custody import FixtureInstallationCustody
 from kind_image_installation import KindImageNode, install_verified_oci_image
-from kind_local_oci_archive import _members, _OciTarInfo, _OpenedArchive, verify_local_oci_archive
+from kind_local_oci_archive import (
+    _descriptor_field_spelling,
+    _INDEX,
+    _members,
+    _OciTarInfo,
+    _OpenedArchive,
+    _schema,
+    verify_local_oci_archive,
+)
 
 REFERENCE = "docker.io/library/firemud-world:built"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
@@ -187,6 +195,15 @@ class LocalOciArchiveTest(unittest.TestCase):
                 process_payload.assert_not_called()
                 self.assertEqual(reader.mock_calls, [])
 
+    def test_fixed_object_fields_require_canonical_spelling_not_annotation_keys(self):
+        _schema({"schemaVersion": 2}, _INDEX)
+        _descriptor_field_spelling({"annotations": {"MediaType": "opaque"}, "platform": {"os": "linux"}})
+        with self.assertRaisesRegex(ValueError, "noncanonical field"):
+            _schema({"schemaVersion": 2, "MediaType": _INDEX}, _INDEX)
+        for descriptor in ({"MediaType": MANIFEST}, {"platform": {"Architecture": "amd64"}}):
+            with self.subTest(descriptor=descriptor), self.assertRaisesRegex(ValueError, "noncanonical field"):
+                _descriptor_field_spelling(descriptor)
+
     def test_unambiguous_full_reference_and_platform_required(self):
         def duplicate(index):
             index["manifests"].append(index["manifests"][0])
@@ -250,6 +267,10 @@ class LocalOciArchiveTest(unittest.TestCase):
 
     def test_manifest_config_and_layer_require_exact_bytes_and_size(self):
         baseline, manifest, config, layer = self.fixture()
+        self.write_archive(baseline)
+        self.assertEqual(
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"]).config_digest, config["digest"]
+        )
         for entry in (manifest, config, layer):
             name = blob_path(entry)
             for failure in ("missing", "size", "digest"):
@@ -259,10 +280,16 @@ class LocalOciArchiveTest(unittest.TestCase):
                         del files[name]
                     elif failure == "size":
                         files[name] += b"x"
-                    else:
+                    elif entry == layer:
                         files[name] = b"x" + files[name][1:]
+                    else:
+                        files[name] = files[name].replace(b": ", b":\t", 1)
+                        self.assertNotEqual(files[name], baseline[name])
+                        self.assertEqual(len(files[name]), len(baseline[name]))
+                        self.assertEqual(json.loads(files[name]), json.loads(baseline[name]))
                     self.write_archive(files)
-                    with self.assertRaises(ValueError):
+                    message = "OCI blob digest mismatch" if failure == "digest" else "missing or incorrectly sized"
+                    with self.assertRaisesRegex(ValueError, message):
                         verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
 
     def test_tar_requires_closed_safe_membership(self):

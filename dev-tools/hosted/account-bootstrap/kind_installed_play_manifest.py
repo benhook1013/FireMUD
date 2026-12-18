@@ -322,7 +322,8 @@ def _verify_catalog_bindings(installation, request_id, captured):
     }
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
-    for workload, (epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3) in captured_catalog_bindings(captured).items():
+    for workload, binding in captured_catalog_bindings(captured).items():
+        epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3, resolved_entity_classes = binding
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -351,8 +352,14 @@ def _verify_catalog_bindings(installation, request_id, captured):
             for family in member["families"]
         ):
             raise ValueError(f"Installation {workload} S3 roster conflicts with its owner catalog")
-        # Capture retains the complete World owner frame and digest; the
-        # consumer's resolved artifact roster contains only the World S3 set.
+        if any(
+            family["familyId"] in resolved_entity_classes
+            and family["replacementClass"] != resolved_entity_classes[family["familyId"]]
+            for family in member["families"]
+        ):
+            raise ValueError(f"Installation {workload} family class conflicts with its owner catalog")
+        # The original owner frames/digests retain non-payload records even
+        # where those records are excluded from the replacement roster.
         declared_ids = [family["familyId"] for family in member["families"]]
         if len(declared_ids) != len(set(declared_ids)) or set(declared_ids) != captured_family_ids:
             raise ValueError(f"Installation {workload} families differ from the exact captured family inventory")

@@ -323,6 +323,7 @@ def _configure_runtime_catalog_reader(container, name, secret):
     )
     fixed_inputs = {
         "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
+        "GRPCSERVERTLSENABLED": "true",
         "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
     }
     observed = set()

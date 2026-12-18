@@ -155,7 +155,6 @@ class KindImageInstallationTest(unittest.TestCase):
             (self.cri_absent(suffix="\nwarning: unexpected output\n"), True),
             (subprocess.CalledProcessError(1, "inspecti", output="", stderr="dial failure"), True),
             (subprocess.TimeoutExpired("inspecti", 15), True),
-            (self.cri_absent(), False),
         )
         for error, needs_tag in cases:
             with (
@@ -190,6 +189,25 @@ class KindImageInstallationTest(unittest.TestCase):
                 self.install()
             commands = [call.args[0] for call in run.call_args_list]
             self.assertEqual(sum("inspecti" in command for command in commands), count)
+
+    def test_native_alias_retry_uses_the_remaining_visibility_budget(self):
+        inspect = json.dumps([self.claim])
+        with (
+            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+            patch("kind_image_installation._run", side_effect=self.after_tag(
+                self.cri_absent(), inspect, self.cri_status(), inspect, needs_tag=False,
+            )) as run,
+            patch("kind_image_installation.time.monotonic", side_effect=[0, 0, 3, 3.25, 3.5, 4]),
+            patch("kind_image_installation.time.sleep") as pause,
+        ):
+            self.assertEqual(self.install(), self.image)
+        calls = run.call_args_list
+        self.assertEqual([call.args[2] for call in calls if "inspecti" in call.args[0]], [15, 11.5])
+        self.assertEqual(calls[6].args[2], 11.75)
+        self.assertEqual(calls[5].args[0], calls[7].args[0])
+        self.assertFalse(any("tag" in call.args[0] for call in calls))
+        self.assertEqual(sum("image-archive" in call.args[0] for call in calls), 1)
+        pause.assert_called_once_with(0.25)
 
     def test_cri_visibility_retries_share_the_original_timeout(self):
         with (

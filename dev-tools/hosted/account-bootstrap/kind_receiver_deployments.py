@@ -54,7 +54,7 @@ def build_receiver_deployments(
         raise ValueError("Game Session catalog capture requires the disposable dev namespace")
 
     if catalog_capture_request_id is not None:
-        if type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**32 - 1:
+        if type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**31:
             raise ValueError("Game Session catalog capture requires the retained nonroot writer UID")
     elif catalog_writer_uid is not None:
         raise ValueError("Catalog writer UID requires a capture request")
@@ -257,6 +257,18 @@ def has_signer_reader_gid(env):
     )
 
 
+def _authored_catalog_activation(entry):
+    name = re.sub(r"[_.-]", "", entry["name"]).upper()
+    return name in {
+        "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED",
+        "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREENABLED",
+        "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREREQUESTID",
+    } or (
+        name.startswith("SPRINGPROFILES")
+        and RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in entry["value"].split(",")}
+    )
+
+
 def _verify_literal_environment(name, pin, capture=None):
     env = pin.literal_env
     if (
@@ -293,6 +305,8 @@ def _verify_literal_environment(name, pin, capture=None):
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
     if name == "account-service" and not has_signer_reader_gid(env):
         raise ValueError("Account requires a pinned signer reader GID")
+    if any(entry != capture and _authored_catalog_activation(entry) for entry in env):
+        raise ValueError(f"{name} runtime catalog activation requires the explicit fixture opt-in")
     if capture is not None and any(
         entry != capture and incompatible_fixture_spring_profile(entry["name"], entry["value"]) for entry in env
     ):

@@ -295,7 +295,12 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             for workload in tags
         }
         world = "world-management-service"
+        entity = "entity-management-service"
+        game_session = "game-session-service"
+        allocation = "game_session_private_fresh_runtime_allocations"
         family_ids[world] = ["region_instance", "zone_instance"]
+        family_ids[entity] = ["inventory", "character_equipment"]
+        family_ids[game_session] = []
 
         def field(value):
             return struct.pack(">I", len(value)) + value
@@ -322,11 +327,15 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     *[{**family, "stateClass": "S3"} for family in families],
                     {"familyId": "termination_ledger", "stateClass": "NOT_PAYLOAD"},
                 ]
-            if workload == "game-session-service":
+            if workload == entity:
                 families = [
-                    {**family, "stateClass": "NOT_PAYLOAD", "freshDisposition": "SOURCE_ONLY"}
+                    {**family, "stateClass": "S2", "freshDisposition": "TEMPLATE_MAPPING_REQUIRED"}
                     for family in families
                 ]
+            if workload == game_session:
+                families = [{
+                    "familyId": allocation, "stateClass": "NOT_PAYLOAD", "freshDisposition": "CONTROL_ONLY",
+                }]
             sources[workload] = encode_source(workload, tag, families)
         raw = json.dumps({
             "schema": "firemud-run-owned-runtime-catalog-capture/v1",
@@ -355,7 +364,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     "families": [
                         {
                             "familyId": identifier, "catalogSourceId": "captured",
-                            "replacementClass": "S2" if workload == "automation-scripting-service" else "S3",
+                            "replacementClass": "S2" if workload in ("automation-scripting-service", entity) else "S3",
                         }
                         for identifier in family_ids[workload]
                     ],
@@ -363,6 +372,26 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             ],
         }
         return installation, capture
+
+    def test_replacement_roster_respects_owner_payload_and_inventory_class(self):
+        installation, capture = self.captured_installation()
+        _verify_catalog_bindings(installation, capture.request_id, capture)
+        entity, game_session = installation["members"][1:3]
+        inventory = next(family for family in entity["families"] if family["familyId"] == "inventory")
+        self.assertEqual(inventory["replacementClass"], "S2")
+        inventory["replacementClass"] = "S3"
+        with self.assertRaisesRegex(ValueError, "entity-management-service family class conflicts"):
+            _verify_catalog_bindings(installation, capture.request_id, capture)
+        inventory["replacementClass"] = "S2"
+        self.assertTrue(game_session["catalogSources"])
+        self.assertEqual(game_session["families"], [])
+        game_session["families"].append({
+            "familyId": "game_session_private_fresh_runtime_allocations",
+            "catalogSourceId": "captured",
+            "replacementClass": "S3",
+        })
+        with self.assertRaisesRegex(ValueError, "game-session-service S3 roster conflicts"):
+            _verify_catalog_bindings(installation, capture.request_id, capture)
 
     def test_owner_binding_requires_publication_digest_and_each_workload_source(self):
         installation, capture = self.captured_installation()

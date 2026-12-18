@@ -10,6 +10,7 @@ from kind_application_manifest import (
     FILE_REFERENCES,
     INITIAL_ADMISSION_CAPABILITY,
     RECEIVER_MARKER,
+    _configure_runtime_catalog_reader,
     build_kind_manifest,
     receiver_address_marker,
     volume_name,
@@ -60,6 +61,8 @@ def _profile():
         environment = services[name].get("environment", {})
         if "FIREMUD_GRPC_WORKLOAD_NAMESPACE" in environment:
             environment["FIREMUD_GRPC_WORKLOAD_NAMESPACE"] = "dev"
+        if "GRPC_SERVER_TLS_ENABLED" in environment:
+            environment["GRPC_SERVER_TLS_ENABLED"] = "true"
         if environment:
             inputs["resources"].append(
                 {
@@ -205,6 +208,21 @@ class KindApplicationManifestTest(unittest.TestCase):
                         )
                 finally:
                     del settings[key], environment[key]
+
+    def test_catalog_reader_rejects_explicit_plaintext_listener_input(self):
+        for service in (
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        ):
+            with self.subTest(service=service):
+                for key in ("GRPC_SERVER_TLS_ENABLED", "GRPCSERVERTLSENABLED"):
+                    with self.assertRaisesRegex(ValueError, "runtime catalog settings collide"):
+                        _configure_runtime_catalog_reader({}, service, {"stringData": {key: "false"}})
+                container = {}
+                _configure_runtime_catalog_reader(
+                    container, service, {"stringData": {"GRPC_SERVER_TLS_ENABLED": "true"}},
+                )
+                self.assertEqual(container["env"][0]["name"], "SPRING_APPLICATION_JSON")
 
     def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):

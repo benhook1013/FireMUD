@@ -91,20 +91,20 @@ def install_verified_oci_image(
         cri = (*docker, "exec", node.container_id, "crictl",
                "--image-endpoint", "unix:///run/containerd/containerd.sock",
                "inspecti", "--output", "json", image.image_reference)
-        _read_cri_image(cri, docker, environment, node, image, recently_tagged=needs_alias)
+        _read_cri_image(cri, docker, environment, node, image)
         _require_node(docker, environment, node)
         return image
 
     return custody.mutate_installation(load_and_readback)
 
 
-def _read_cri_image(command, docker, environment, node, image, *, recently_tagged):
+def _read_cri_image(command, docker, environment, node, image):
     deadline = time.monotonic() + 15
     for attempt in range(3):
         try:
             raw = _run(command, environment, _cri_time_left(deadline))
         except subprocess.CalledProcessError as exc:
-            if not recently_tagged or attempt == 2 or not _cri_image_is_absent(exc, image.image_reference):
+            if attempt == 2 or not _cri_image_is_absent(exc, image.image_reference):
                 raise
             # containerd updates its separate CRI index from image events.
             # Only the native exact absence can warrant waiting for that index.

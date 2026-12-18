@@ -236,21 +236,66 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
 
 
+    def test_catalog_writer_uses_kubernetes_uid_bound(self):
+        for pod in self.pods.values():
+            pod["metadata"]["namespace"] = "dev"
+        name = "game-session-service"
+        request = UUID(int=1)
+        pin = self.inputs[name]
+        env = [*pin.literal_env, catalog_capture_environment(request)]
+        self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+        for uid in (True, 0, 2**31):
+            with self.subTest(uid=uid), self.assertRaisesRegex(ValueError, "retained nonroot writer UID"):
+                build_receiver_deployments("dev", self.pods, self.inputs,
+                                           catalog_capture_request_id=request, catalog_writer_uid=uid)
+        rendered = build_receiver_deployments("dev", self.pods, self.inputs,
+                                              catalog_capture_request_id=request, catalog_writer_uid=2**31 - 1)
+        self.assertEqual(
+            rendered[name]["spec"]["template"]["spec"]["containers"][0]["securityContext"]["runAsUser"],
+            2**31 - 1,
+        )
+
+    def test_receiver_literals_cannot_activate_capture(self):
+        for pod in self.pods.values():
+            pod["metadata"]["namespace"] = "dev"
+        name = "game-session-service"
+        pin = self.inputs[name]
+        request = UUID(int=1)
+        for capture in (False, True):
+            args = {"catalog_capture_request_id": request, "catalog_writer_uid": 10001} if capture else {}
+            base = [*pin.literal_env, catalog_capture_environment(request)] if capture else pin.literal_env
+            for key, value in (
+                ("SPRING_PROFILES_ACTIVE", "local-fixture, run-owned-kind-runtime-catalog"),
+                ("SPRING_PROFILES_INCLUDE_0", "run-owned-kind-runtime-catalog"),
+                ("FIREMUD_SMOKE_KIND_RUNTIME_CATALOG_ENABLED", "true"),
+                ("FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED", "true"),
+                ("FIREMUD_SMOKE_KIND_RUNTIME_CATALOG_CAPTURE_REQUEST_ID", str(request)),
+            ):
+                with self.subTest(capture=capture, key=key):
+                    env = [*base, {"name": key, "value": value}]
+                    self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+                    with self.assertRaisesRegex(ValueError, "explicit fixture opt-in"):
+                        build_receiver_deployments("dev", self.pods, self.inputs, **args)
+
     def test_catalog_output_requires_canonical_existing_mounts(self):
         for path in ("//fixture-cache", "/fixture//cache", "fixture-cache"):
             with self.subTest(path=path):
                 spec = {"volumes": []}
                 container = {"volumeMounts": [{"name": "cache", "mountPath": path}]}
+                before = deepcopy(container["volumeMounts"])
                 with self.assertRaisesRegex(ValueError, "canonical absolute mount paths"):
                     _mount_catalog_output(spec, container)
                 self.assertEqual(spec["volumes"], [])
-                self.assertEqual(len(container["volumeMounts"]), 1)
+                self.assertEqual(container["volumeMounts"], before)
         spec = {"volumes": []}
         unrelated = {"name": "cache", "mountPath": "/fixture/cache"}
         container = {"volumeMounts": [unrelated]}
+        before = deepcopy(container["volumeMounts"])
         _mount_catalog_output(spec, container)
-        self.assertEqual(container["volumeMounts"][0], unrelated)
-        self.assertEqual(container["volumeMounts"][1]["mountPath"], CATALOG_OUTPUT_PATH)
+        self.assertEqual(container["volumeMounts"][:-1], before)
+        self.assertEqual(container["volumeMounts"][-1], {
+            "name": CATALOG_OUTPUT_CLAIM, "mountPath": CATALOG_OUTPUT_PATH, "readOnly": False,
+        })
 
 
 if __name__ == "__main__":
