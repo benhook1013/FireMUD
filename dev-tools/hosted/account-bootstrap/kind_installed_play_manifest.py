@@ -74,6 +74,7 @@ class InstalledPlayManifest:
     input_stage: bytes
     workload_stages: dict[str, bytes]
     catalog_capture_request_id: UUID | None = None
+    late_config_maps: tuple[tuple[str, str], ...] = ()
 
     def rendered_bytes(self, applied_stages: tuple[bytes, ...]) -> bytes:
         """Retain exact stage bytes in actual apply order, including late owner inputs."""
@@ -84,6 +85,32 @@ class InstalledPlayManifest:
         ):
             raise ValueError("Applied stream must contain each assembled input and workload stage exactly once")
         return b"".join((*self.retained_stages, *applied_stages))
+
+    def sealing_bytes(self, applied_stages: tuple[bytes, ...], *, loader, limit: int) -> bytes:
+        raw = self.rendered_bytes(applied_stages)
+        if len(raw) > limit:
+            raise ValueError("rendered manifest too large")
+        expected = set(self.late_config_maps)
+        seen = set()
+        for stage in applied_stages:
+            for obj in yaml.load_all(stage, Loader=loader):
+                if not isinstance(obj, dict) or (obj.get("apiVersion"), obj.get("kind")) != ("v1", "ConfigMap"):
+                    continue
+                metadata = obj.get("metadata")
+                if not isinstance(metadata, dict):
+                    continue
+                namespace, name = metadata.get("namespace"), metadata.get("name")
+                if not isinstance(namespace, str) or not isinstance(name, str):
+                    continue
+                identity = namespace, name
+                if identity in expected:
+                    if identity in seen:
+                        raise ValueError(f"Applied stream repeats required late ConfigMap {namespace}/{name}")
+                    seen.add(identity)
+        if missing := expected - seen:
+            names = ", ".join(f"{namespace}/{name}" for namespace, name in sorted(missing))
+            raise ValueError(f"Applied stream is missing required late ConfigMap(s): {names}")
+        return raw
 
 
 def serve_installed_play_fixture(
@@ -107,9 +134,15 @@ def serve_installed_play_fixture(
         raise ValueError("Invalid fixture installation socket")
 
     producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
-    artifact = runpy.run_path(str(producer))["produce"](
-        manifest.rendered_bytes(applied_stages), declarations_bytes,
+    inventory = runpy.run_path(str(producer))
+    raw = (
+        manifest.sealing_bytes(
+            applied_stages, loader=inventory["ClosedLoader"], limit=inventory["MAX_MANIFEST_BYTES"],
+        )
+        if manifest.late_config_maps
+        else manifest.rendered_bytes(applied_stages)
     )
+    artifact = inventory["produce"](raw, declarations_bytes)
     installation = json.loads(artifact)
     if installation["environment"] != "local-dev" or installation["namespace"] != "dev":
         raise ValueError("Invalid fixture installation scope")
@@ -311,6 +344,7 @@ def build_installed_play_manifest(
         b"".join(_document(obj) for obj in inputs_to_apply),
         {obj["metadata"]["name"]: _document(obj) for obj in workloads},
         catalog_capture_request_id,
+        late_config_maps=((namespace, marker), (namespace, account_stage.trust_config_map)),
     )
 
 

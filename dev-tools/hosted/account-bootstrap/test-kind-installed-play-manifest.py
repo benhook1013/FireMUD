@@ -21,7 +21,7 @@ from uuid import UUID
 import yaml
 from kind_account_api_projection import AccountApiProjectionStage, verify_account_api_projection_stage
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
-from kind_application_manifest import RECEIVER_COMMAND, RUNTIME_CATALOG_PROFILE, build_kind_manifest
+from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_MARKER, RUNTIME_CATALOG_PROFILE, build_kind_manifest
 from kind_catalog_output_readback import CatalogOutputReadback, read_catalog_output
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
@@ -174,6 +174,43 @@ class InstalledPlayManifestTest(unittest.TestCase):
         manifest = build_installed_play_manifest(**self.arguments)
         with self.assertRaisesRegex(ValueError, "each assembled input and workload stage"):
             manifest.rendered_bytes((manifest.input_stage,))
+
+    def test_seal_requires_both_late_config_maps_without_changing_initial_render(self):
+        manifest = build_installed_play_manifest(**self.arguments)
+        self.assertEqual(manifest.late_config_maps, (("dev", RECEIVER_MARKER), ("dev", "api-trust")))
+        order = (manifest.input_stage, *manifest.workload_stages.values())
+        self.assertEqual(manifest.rendered_bytes(order), b"".join((*manifest.retained_stages, *order)))
+
+        inventory = runpy.run_path(str(Path(__file__).resolve().parents[2] / "deploy/runtime-installation-inventory.py"))
+
+        def check(*stages):
+            return manifest.sealing_bytes(
+                stages, loader=inventory["ClosedLoader"], limit=inventory["MAX_MANIFEST_BYTES"],
+            )
+
+        def config_map(name, namespace="dev"):
+            return (
+                f"---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: {name}, namespace: {namespace}}}\n"
+                "# owner-published bytes\nimmutable: true\ndata: {value: unchanged}\n"
+            ).encode()
+
+        startup = config_map(RECEIVER_MARKER)
+        trust = config_map("api-trust")
+        for stages, missing in (
+            (order, RECEIVER_MARKER),
+            ((*order, startup), "api-trust"),
+            ((*order, trust), RECEIVER_MARKER),
+            ((*order, startup, config_map("api-trust", "other")), "api-trust"),
+        ):
+            with (
+                self.subTest(missing=missing),
+                self.assertRaisesRegex(ValueError, f"missing required late.*{missing}"),
+            ):
+                check(*stages)
+        with self.assertRaisesRegex(ValueError, "repeats required late ConfigMap.*api-trust"):
+            check(*order, startup, trust, trust)
+        applied = (*order, trust, startup)
+        self.assertEqual(check(*applied), b"".join((*manifest.retained_stages, *applied)))
 
     def test_catalog_reader_and_protected_installation_use_the_same_world_pod(self):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
