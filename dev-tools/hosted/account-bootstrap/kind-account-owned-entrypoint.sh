@@ -79,26 +79,40 @@ projected=/run/firemud-kube-token
 protected=/var/run/secrets/firemud/account-jwt-api-token
 install -d -o root -g firemud -m 0750 "$protected"
 
-# Only the sole refresh loop owns this exact predecessor after a successful swap.
+# Only the sole refresh loop owns these exact unpublished and predecessor generations.
 pending_retirement=
-retire_previous_bearer() {
-  local active previous="$pending_retirement"
-  [[ -n "$previous" ]] || return 0
-  [[ "$previous" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
-  active=$(readlink "$protected/token") || return 1
-  [[ "$active" =~ ^\.\.[a-zA-Z0-9._-]+/token$ && "$active" != "$previous/token" ]] || return 1
-  [[ ! -L "$protected/$previous" ]] || return 1
-  if [[ -d "$protected/$previous" ]]; then
-    rm -f -- "$protected/$previous/token" || return 1
-    rmdir -- "$protected/$previous" || return 1
-  elif [[ -e "$protected/$previous" ]]; then
+pending_unpublished=
+retire_bearer_generation() {
+  local active generation="$1" allow_missing_link="$2"
+  [[ -n "$generation" ]] || return 0
+  [[ "$generation" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
+  if active=$(readlink "$protected/token"); then
+    [[ "$active" =~ ^\.\.[a-zA-Z0-9._-]+/token$ && "$active" != "$generation/token" ]] || return 1
+  else
+    [[ "$allow_missing_link" == true && ! -e "$protected/token" && ! -L "$protected/token" ]] || return 1
+  fi
+  [[ ! -L "$protected/$generation" ]] || return 1
+  if [[ -d "$protected/$generation" ]]; then
+    rm -f -- "$protected/$generation/token" || return 1
+    rmdir -- "$protected/$generation" || return 1
+  elif [[ -e "$protected/$generation" ]]; then
     return 1
   fi
+}
+
+retire_previous_bearer() {
+  retire_bearer_generation "$pending_retirement" false || return 1
   pending_retirement=
+}
+
+retire_unpublished_bearer() {
+  retire_bearer_generation "$pending_unpublished" true || return 1
+  pending_unpublished=
 }
 
 refresh_bearer() {
   local generation current file staging temporary published
+  retire_unpublished_bearer || return 1
   retire_previous_bearer || return 1
   generation=$(readlink "$projected/..data") || return 1
   [[ "$generation" =~ ^\.\.[a-zA-Z0-9._-]+$ ]] || return 1
@@ -126,8 +140,8 @@ refresh_bearer() {
     elif [[ -e "$protected/token" || -L "$protected/token" ]]; then
       return 1
     fi
-    rm -f -- "$protected/$generation/token"
-    rmdir -- "$protected/$generation"
+    pending_unpublished="$generation"
+    retire_unpublished_bearer || return 1
     return 1
   fi
   if [[ "$current" =~ ^(\.\.[a-zA-Z0-9._-]+)/token$ ]]; then

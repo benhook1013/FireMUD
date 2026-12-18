@@ -333,6 +333,37 @@ def incompatible_fixture_spring_profile(key: str, value: str, *, installed_signe
     return False
 
 
+def preserve_local_fixture_default(projected):
+    """Whether adding a fixture include would otherwise hide the authored default."""
+    # An included profile is active in Spring Boot, so it makes Spring stop
+    # using its defaults. Retain the explicitly selected local fixture only
+    # when no authored active-profile selector was present.
+    normalized_keys = (re.sub(r"[_.\[\]-]", "", key).upper() for key in projected)
+    if not any(re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", key) for key in normalized_keys):
+        scalar = projected.get("SPRING_PROFILES_DEFAULT")
+        indexed = {
+            key: value for key, value in projected.items()
+            if re.fullmatch(r"SPRING_PROFILES_DEFAULT_[0-9]+_?", key)
+        }
+        if scalar is not None and not indexed:
+            defaults = [profile.strip() for profile in scalar.split(",")]
+        elif scalar is None and indexed:
+            # Only trust the contiguous, unambiguous list that Spring binds.
+            defaults = []
+            for index in range(len(indexed)):
+                values = [indexed[key] for key in (
+                    f"SPRING_PROFILES_DEFAULT_{index}", f"SPRING_PROFILES_DEFAULT_{index}_",
+                ) if key in indexed]
+                if len(values) != 1:
+                    defaults = []
+                    break
+                defaults.append(values[0].strip())
+        else:
+            defaults = []
+        return "local-fixture" in defaults
+    return False
+
+
 def _configure_runtime_catalog_reader(container, name, secret):
     projected = {} if secret is None else (
         {key: base64.b64decode(value, validate=True).decode("utf-8") for key, value in secret.get("data", {}).items()}
@@ -366,32 +397,8 @@ def _configure_runtime_catalog_reader(container, name, secret):
             raise ValueError(f"{name} runtime catalog settings collide with a declared input")
         observed.add(normalized)
     profiles = [RUNTIME_CATALOG_PROFILE]
-    # An included profile is active in Spring Boot, so it makes Spring stop
-    # using its defaults. Retain the explicitly selected local fixture only
-    # when no authored active-profile selector was present.
-    if not any(re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", key) for key in observed):
-        scalar = projected.get("SPRING_PROFILES_DEFAULT")
-        indexed = {
-            key: value for key, value in projected.items()
-            if re.fullmatch(r"SPRING_PROFILES_DEFAULT_[0-9]+_?", key)
-        }
-        if scalar is not None and not indexed:
-            defaults = [profile.strip() for profile in scalar.split(",")]
-        elif scalar is None and indexed:
-            # Only trust the contiguous, unambiguous list that Spring binds.
-            defaults = []
-            for index in range(len(indexed)):
-                values = [indexed[key] for key in (
-                    f"SPRING_PROFILES_DEFAULT_{index}", f"SPRING_PROFILES_DEFAULT_{index}_",
-                ) if key in indexed]
-                if len(values) != 1:
-                    defaults = []
-                    break
-                defaults.append(values[0].strip())
-        else:
-            defaults = []
-        if "local-fixture" in defaults:
-            profiles.append("local-fixture")
+    if preserve_local_fixture_default(projected):
+        profiles.append("local-fixture")
     settings = {
         "spring": {
             "profiles": {"include": profiles},

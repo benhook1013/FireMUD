@@ -93,6 +93,13 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     assertThat(attributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
         .isInstanceOf(AuthenticatedDirectTextIngress.class);
 
+    setBindingReadOnly(binding, false);
+    try {
+      assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
+    } finally {
+      setBindingReadOnly(binding, true);
+    }
+
     assertFixtureRefused(configured, fixtureWebSocketRequest(8444, new byte[] {6}));
     assertFixtureRefused(configured, fixtureWebSocketRequest(8080, leaf));
     var noClientCertificate = fixtureWebSocketRequest(8444, leaf);
@@ -178,16 +185,23 @@ class GameSessionWebSocketHandshakeInterceptorTest {
         {"runId":"%s","composeProjectName":"%s","claimDigest":"%s","fixtureWebSocketCertificateSha256":"%s"}%n\
         """
             .formatted(run, project, claim, pin));
+    var dos = Files.getFileAttributeView(binding, DosFileAttributeView.class);
+    if (Files.getFileAttributeView(binding, PosixFileAttributeView.class) == null && dos != null) {
+      readOnlyDosBindings.add(dos);
+    }
+    setBindingReadOnly(binding, true);
+    return binding;
+  }
+
+  private static void setBindingReadOnly(Path binding, boolean readOnly) throws Exception {
     var posix = Files.getFileAttributeView(binding, PosixFileAttributeView.class);
     if (posix != null) {
-      posix.setPermissions(PosixFilePermissions.fromString("r--r--r--"));
+      posix.setPermissions(PosixFilePermissions.fromString(readOnly ? "r--r--r--" : "rw-r--r--"));
     } else {
       var dos = Files.getFileAttributeView(binding, DosFileAttributeView.class);
       assumeTrue(dos != null, "The binding fixture needs a read-only file attribute view");
-      readOnlyDosBindings.add(dos);
-      dos.setReadOnly(true);
+      dos.setReadOnly(readOnly);
     }
-    return binding;
   }
 
   private static void assertFixtureRefused(

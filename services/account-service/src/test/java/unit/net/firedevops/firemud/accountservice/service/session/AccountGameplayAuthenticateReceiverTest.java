@@ -111,7 +111,14 @@ class AccountGameplayAuthenticateReceiverTest {
 
   @ParameterizedTest
   @ValueSource(
-      strings = {"missing-leaf", "wrong-leaf", "wrong-workload", "stale-owner", "matching"})
+      strings = {
+        "missing-leaf",
+        "wrong-leaf",
+        "wrong-workload",
+        "stale-owner",
+        "wrong-pin",
+        "matching"
+      })
   void installedFixtureRequiresCurrentCapabilityAndExactTlsPeer(String evidence, @TempDir Path dir)
       throws Exception {
     String workload = RunOwnedInitialAdmissionFixtureWireCodec.GAME_SESSION_URI_SAN;
@@ -148,6 +155,9 @@ class AccountGameplayAuthenticateReceiverTest {
     Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("r--------"));
     String capabilitySha =
         HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(capability));
+    if (evidence.equals("wrong-pin")) {
+      capabilitySha = (capabilitySha.charAt(0) == '0' ? "1" : "0") + capabilitySha.substring(1);
+    }
 
     var api = mock(AccountJwtJwksApiBinding.class);
     var materializer = mock(AccountJwtSignerMaterializerTrustBinding.class);

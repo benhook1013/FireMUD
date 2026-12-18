@@ -10,7 +10,11 @@ from types import MappingProxyType
 from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV
 from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
-from kind_first_open_storage import first_open_database_reference, first_open_storage_environment
+from kind_first_open_storage import (
+    FIRST_OPEN_READINESS_COMMAND,
+    first_open_database_reference,
+    first_open_storage_environment,
+)
 from kind_receiver_deployments import (
     FIRST_OPEN_CAPTURE_SELECTOR,
     selects_first_open_profile,
@@ -211,7 +215,7 @@ def _verify_container(spec, workload, pin):
     if pin.coordination_credential:
         expected_references.append(receiver_coordination_reference(workload))
     if pin.first_open_credential:
-        _require(staged)
+        _require(staged and _readiness_command(container) == FIRST_OPEN_READINESS_COMMAND)
         expected_references.append(first_open_database_reference())
     if expected_references:
         count = len(expected_references)

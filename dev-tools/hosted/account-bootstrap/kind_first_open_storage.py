@@ -190,6 +190,12 @@ def first_open_database_reference():
     }
 
 
+FIRST_OPEN_READINESS_COMMAND = (
+    *_STAGED_READINESS_PREFIX,
+    "/bin/sh", "-ec", "curl -fsS http://localhost:8080/actuator/health/firstopen >/dev/null",
+)
+
+
 def stage_first_open_game_session_storage(deployment, password):
     """Use the dedicated runtime role after the migration owner installs the schema."""
     if type(password) is not bytes or not 16 <= len(password) <= 256 or b"\0" in password:
@@ -207,9 +213,7 @@ def stage_first_open_game_session_storage(deployment, password):
     command = container["readinessProbe"]["exec"]["command"]
     if tuple(command[:prefix_length]) != _STAGED_READINESS_PREFIX or len(command) <= prefix_length:
         raise ValueError("First OPEN requires the staged Game Session exec readiness guard")
-    command[prefix_length:] = [
-        "/bin/sh", "-ec", "curl -fsS http://localhost:8080/actuator/health/firstopen >/dev/null",
-    ]
+    command[:] = FIRST_OPEN_READINESS_COMMAND
     container["env"].append(first_open_database_reference())
     return {
         "apiVersion": "v1", "kind": "Secret", "metadata": {"name": _CREDENTIAL, "namespace": namespace},
