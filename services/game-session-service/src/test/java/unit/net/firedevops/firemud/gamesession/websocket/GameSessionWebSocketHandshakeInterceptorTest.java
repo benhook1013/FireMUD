@@ -81,17 +81,7 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     var configured =
         new GameSessionWebSocketHandshakeInterceptor(
             true, 8444, "dev", pin, installedEnvironment(), fixture, binding);
-    var attributes = new HashMap<String, Object>();
-
-    assertThat(
-            fixtureHandshake(
-                configured,
-                fixtureWebSocketRequest(8444, leaf),
-                attributes,
-                new MockHttpServletResponse()))
-        .isTrue();
-    assertThat(attributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
-        .isInstanceOf(AuthenticatedDirectTextIngress.class);
+    assertFixtureAccepted(configured, leaf);
 
     setBindingReadOnly(binding, false);
     try {
@@ -99,6 +89,7 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     } finally {
       setBindingReadOnly(binding, true);
     }
+    assertFixtureAccepted(configured, leaf);
 
     assertFixtureRefused(configured, fixtureWebSocketRequest(8444, new byte[] {6}));
     assertFixtureRefused(configured, fixtureWebSocketRequest(8080, leaf));
@@ -110,6 +101,7 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     when(activeCapability.runId()).thenReturn("next-synthetic-run");
     assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
     when(activeCapability.runId()).thenReturn("active");
+    assertFixtureAccepted(configured, leaf);
 
     for (var invalid :
         List.of(
@@ -154,6 +146,20 @@ class GameSessionWebSocketHandshakeInterceptorTest {
       assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
     }
     verifyNoInteractions(fixture);
+  }
+
+  private static void assertFixtureAccepted(
+      GameSessionWebSocketHandshakeInterceptor configured, byte[] leaf) throws Exception {
+    var attributes = new HashMap<String, Object>();
+    assertThat(
+            fixtureHandshake(
+                configured,
+                fixtureWebSocketRequest(8444, leaf),
+                attributes,
+                new MockHttpServletResponse()))
+        .isTrue();
+    assertThat(attributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
+        .isInstanceOf(AuthenticatedDirectTextIngress.class);
   }
 
   private static MockEnvironment installedEnvironment() {

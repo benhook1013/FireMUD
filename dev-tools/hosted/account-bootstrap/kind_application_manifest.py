@@ -587,7 +587,10 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots, resour
             for filename in GAME_DESIGN_TLS_FILES:
                 mode = modes[filename]
                 if not mode & 0o400 or mode & 0o222:
-                    raise ValueError(f"{name} requires a read-only projected TLS file")
+                    raise ValueError(
+                        f"{name} requires a read-only projected TLS file; "
+                        "set the projection defaultMode or item mode to 0444"
+                    )
                 mounts.append({**entry, "mountPath": f"{target}/{filename}", "subPath": filename})
             continue
         if reference == INITIAL_ADMISSION_CAPABILITY and not mount["readOnly"]:

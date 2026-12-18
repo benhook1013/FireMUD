@@ -176,6 +176,22 @@ class CommonSecurityAutoConfigurationTest {
         });
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "installed-play-kind,run-owned-kind-runtime-catalog",
+        "installed-play-kind,run-owned-kind-runtime-catalog,installed-play-first-open-only"
+      })
+  void installedGameSessionStartsWithoutASharedJwtSecret(String profiles) {
+    kindReceiverContext()
+        .withPropertyValues(
+            "spring.application.name=game-session-service", "spring.profiles.active=" + profiles)
+        .run(gameSession -> {
+          assertThat(gameSession).hasSingleBean(JwtUtil.class);
+          assertThat(gameSession.getBean(JwtAuthProperties.class).getJwtSecret()).isNull();
+        });
+  }
+
   @Test
   void kindReceiversUseDistinctInMemoryLegacyKeys() {
     kindReceiverContext()

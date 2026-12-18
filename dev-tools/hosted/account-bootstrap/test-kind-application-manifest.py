@@ -827,6 +827,8 @@ class KindApplicationManifestTest(unittest.TestCase):
             self.build()
         source["stringData"]["ca.crt"] = source["stringData"].pop("root-ca")
         del volume["secret"]["items"]
+        with self.assertRaisesRegex(ValueError, "set the projection defaultMode or item mode to 0444"):
+            self.build()
         volume["secret"]["defaultMode"] = 0o444
         implicit = next(
             obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"

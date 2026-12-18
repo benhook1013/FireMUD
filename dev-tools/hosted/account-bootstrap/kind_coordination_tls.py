@@ -181,7 +181,7 @@ def _verify_tls(files):
         constraints = _openssl(directory, "x509", "-in", "ca.crt", "-noout", "-ext", "basicConstraints")
         if not constraints or re.fullmatch(rb"CA:TRUE(?:, pathlen:\d+)?", constraints.splitlines()[-1].strip()) is None:
             raise ValueError("Coordination trust input must be a dedicated CA")
-        public_keys = set()
+        public_keys = {_openssl(directory, "x509", "-in", "ca.crt", "-noout", "-pubkey")}
         for stem, host in identities:
             cert = f"{stem}.crt"
             _openssl(directory, *verify, "-purpose", "sslserver", "-verify_hostname", host, cert)

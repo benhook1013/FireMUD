@@ -7,6 +7,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from uuid import UUID
 
 from kind_coordination_tls import (
@@ -17,9 +18,11 @@ from kind_coordination_tls import (
     REPLICA_HOST,
     REPLICA_PRINCIPAL,
     OwnerProbeInput,
+    PRIMARY_HOST,
     PinnedInputs,
     ReplicaInput,
     RunScope,
+    _verify_tls,
     render,
 )
 
@@ -267,6 +270,38 @@ class CoordinationTransportTest(unittest.TestCase):
             self.assertIsNone(failure.exception.__cause__)
         with self.assertRaisesRegex(ValueError, "bounded"):
             self.render(command_timeout=1500)
+
+
+class CoordinationPublicKeyIdentityTest(unittest.TestCase):
+    def test_derived_public_key_identities_must_be_distinct_from_the_ca(self):
+        files = {
+            name: b"-----BEGIN CERTIFICATE-----\n" + label + b"\n-----END CERTIFICATE-----\n"
+            for name, label in (("ca.crt", b"CA"), ("tls.crt", b"PRIMARY"), ("replica.crt", b"REPLICA"))
+        }
+        files.update({"tls.key": b"inert primary fixture", "replica.key": b"inert replica fixture"})
+        for duplicate in (None, "tls", "replica"):
+            with self.subTest(duplicate=duplicate):
+                identities = {"ca": b"root identity", "tls": b"primary identity", "replica": b"replica identity"}
+                if duplicate:
+                    identities[duplicate] = identities["ca"]
+
+                def checked_metadata(_directory, *args):
+                    if args[0] == "verify":
+                        return b""
+                    if args[-1] == "basicConstraints":
+                        return b"CA:TRUE"
+                    if args[-1] == "subjectAltName":
+                        host = PRIMARY_HOST if args[2] == "tls.crt" else REPLICA_HOST
+                        return ("DNS:" + host).encode("ascii")
+                    self.assertIn(args[-1], ("-pubkey", "-pubout"))
+                    return identities[Path(args[2]).stem]
+
+                with patch("kind_coordination_tls._openssl", side_effect=checked_metadata):
+                    if duplicate:
+                        with self.assertRaisesRegex(ValueError, "requires its own matching private key"):
+                            _verify_tls(files)
+                    else:
+                        _verify_tls(files)
 
 
 if __name__ == "__main__":
