@@ -5,6 +5,8 @@ import json
 import runpy
 import secrets
 import subprocess
+import sys
+import time
 
 from installed_kind_ingress_spec import SecretKey, TlsSecret, render_ingress
 
@@ -163,6 +165,29 @@ def selected_pod_observation(scope, workload, *, strict=False):
     [pod] = running
     return deployment, pod
 
+
+
+def initial_receiver_observation(scope, workload, stage, deadline):
+    def read(kind, resource, *arguments):
+        remaining = min(12, deadline - time.monotonic())
+        request_ms = int(remaining * 1000)
+        if request_ms <= 0:
+            raise TimeoutError(f"Installed receiver staging observation timed out: {workload}")
+        command = scope.kubectl("get", kind, resource, *arguments, "-o", "json", f"--request-timeout={request_ms}ms")
+        return json.loads(subprocess.check_output(command, timeout=remaining))
+
+    deployment = read("deployment", workload)
+    match = deployment["spec"]["selector"]["matchLabels"]
+    selector = ",".join(f"{key}={value}" for key, value in sorted(match.items()))
+    replica_sets = read("rs", "-l", selector)["items"]
+    pods = read("pods", "-l", selector)["items"]
+    previous = stage.wait_reason
+    if deadline <= time.monotonic():
+        raise TimeoutError(f"Installed receiver staging observation timed out: {workload}")
+    result = stage.observe(deployment, replica_sets, pods)
+    if result is None and stage.wait_reason != previous:
+        print(f"Installed receiver staging {workload}: {stage.wait_reason}", file=sys.stderr)
+    return result
 
 def selected_pod(scope, workload):
     _, pod = selected_pod_observation(scope, workload)
