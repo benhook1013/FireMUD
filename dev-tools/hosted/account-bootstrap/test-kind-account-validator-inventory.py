@@ -24,7 +24,6 @@ class KindAccountValidatorInventoryTest(unittest.TestCase):
             )
             for index, name in enumerate(owners, start=1)
         }
-        self.current = VerifiedReceiverLineages({name: pin.pods for name, pin in self.pins.items()}, {})
         self.api = {
             "version": "account-jwt-jwks-api-binding/v1",
             "enabled": "true",
@@ -35,6 +34,10 @@ class KindAccountValidatorInventoryTest(unittest.TestCase):
             "expectedClusterIncarnationUid": str(uuid4()),
             "expectedNamespaceUid": str(uuid4()),
         }
+        self.current = VerifiedReceiverLineages(
+            {name: pin.pods for name, pin in self.pins.items()}, {},
+            "dev", self.api["expectedNamespaceUid"], "fixture-node", str(uuid4()), self.pins,
+        )
         self.api["bindingDigest"] = self.digest(self.api)
         self.args = {
             "protected_api_digest": self.api["bindingDigest"],
@@ -79,6 +82,19 @@ class KindAccountValidatorInventoryTest(unittest.TestCase):
         observations = iter([self.current, replace(self.current, pods={})])
         with self.assertRaisesRegex(ValueError, "changed during inventory rendering"):
             self.render(verify_current_receivers=lambda: next(observations))
+
+    def test_rejects_different_receiver_parent_identity_with_unchanged_pods(self):
+        name = "game-session-service"
+        stage = AccountApiProjectionStage(
+            "dev", "account-service", "account-service", "test-api", 600, "token", "trust", "account-trust",
+        )
+        for change in ({"replica_set": "other-fixture-replica"}, {"deployment_uid": str(uuid4())}):
+            pins = {**self.pins, name: replace(self.pins[name], **change)}
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(ValueError, "exact observed ReplicaSets"):
+                    kind_account_receiver_access(stage, pins, lambda: self.current)
+                with self.assertRaisesRegex(ValueError, "current Account and Game Session"):
+                    self.render(receiver_pins=pins)
 
     def test_trust_projection_material_pins_the_original_ca_and_exact_inventory(self):
         serving_ca = b"test API CA bytes"

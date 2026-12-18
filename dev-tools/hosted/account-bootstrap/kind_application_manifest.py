@@ -315,8 +315,10 @@ def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
             raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
 
 
-def incompatible_fixture_spring_profile(key: str, value: str) -> bool:
+def incompatible_fixture_spring_profile(key: str, value: str, *, installed_signer: bool = False) -> bool:
     """Accept only the fixture's existing profile selectors, without rewriting them."""
+    if installed_signer and key == "SPRING_PROFILES_ACTIVE" and value == "installed-play-kind":
+        return False
     if key in {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"}:
         return True
     normalized = re.sub(r"[_.\[\]-]", "", key).upper()

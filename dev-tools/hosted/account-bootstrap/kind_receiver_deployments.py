@@ -66,6 +66,7 @@ def build_receiver_deployments(
     *,
     catalog_capture_request_id: UUID | None = None,
     catalog_writer_uid: int | None = None,
+    installed_signer: bool = False,
 ) -> dict[str, dict]:
     """Render the two authored fixed Pod templates with independently pinned literal settings.
 
@@ -142,7 +143,7 @@ def build_receiver_deployments(
         )
         if capture and (not staged or any(entry not in pin.literal_env for entry in capture)):
             raise ValueError("Game Session capture requires the staged receiver and its exact pinned inputs")
-        _verify_literal_environment(name, pin, capture)
+        _verify_literal_environment(name, pin, capture, installed_signer=installed_signer)
 
         template_spec = deepcopy(spec)
         template_spec["restartPolicy"] = "Always"
@@ -292,7 +293,7 @@ def _authored_catalog_activation(entry):
     )
 
 
-def _verify_literal_environment(name, pin, capture=()):
+def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False):
     env = pin.literal_env
     if (
         not isinstance(env, list)
@@ -330,7 +331,9 @@ def _verify_literal_environment(name, pin, capture=()):
     if any(entry not in capture and _authored_catalog_activation(entry) for entry in env):
         raise ValueError(f"{name} runtime catalog activation requires the explicit fixture opt-in")
     if capture and any(
-        entry not in capture and incompatible_fixture_spring_profile(entry["name"], entry["value"]) for entry in env
+        entry not in capture and incompatible_fixture_spring_profile(
+            entry["name"], entry["value"], installed_signer=installed_signer,
+        ) for entry in env
     ):
         raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
     encoded = json.dumps(env, sort_keys=True, separators=(",", ":")).encode()

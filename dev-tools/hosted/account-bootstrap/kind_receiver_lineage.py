@@ -2,9 +2,10 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from ipaddress import ip_address
+from types import MappingProxyType
 
 from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import (
@@ -78,6 +79,28 @@ class VerifiedGameSessionPod:
 class VerifiedReceiverLineages:
     pods: dict[str, dict[str, tuple[str, str]]]
     staged_game_session: dict[str, VerifiedGameSessionPod]
+    namespace: str
+    namespace_uid: str
+    node: str
+    node_uid: str
+    pins: dict[str, ReceiverPin]
+
+    def __post_init__(self):
+        object.__setattr__(self, "pods", MappingProxyType({
+            name: MappingProxyType(dict(pods)) for name, pods in self.pods.items()
+        }))
+        object.__setattr__(self, "staged_game_session", MappingProxyType(dict(self.staged_game_session)))
+        object.__setattr__(self, "pins", MappingProxyType({
+            name: _snapshot_pin(pin) for name, pin in self.pins.items()
+        }))
+
+
+def _snapshot_pin(pin):
+    _require(type(pin) is ReceiverPin)
+    return replace(
+        pin, selector=MappingProxyType(dict(pin.selector)),
+        pods=MappingProxyType({uid: tuple(identity) for uid, identity in pin.pods.items()}),
+    )
 
 
 def _require(ok):
@@ -216,6 +239,7 @@ def verify_receiver_lineages(
     Its owner must continue holding that authority through World commit.
     """
     _require(bool(namespace_uid) and bool(node_uid) and set(pins) == _RECEIVERS and set(observed) == _RECEIVERS)
+    pins = {name: _snapshot_pin(pin) for name, pin in pins.items()}
     deployments = frozenset(pin.deployment_uid for pin in pins.values())
     _require(len(deployments) == 2 and all(deployments))
 
@@ -333,4 +357,4 @@ def verify_receiver_lineages(
         _require(found == pin.pods)
         result[workload] = found
     held()
-    return VerifiedReceiverLineages(result, staged_game_session)
+    return VerifiedReceiverLineages(result, staged_game_session, namespace, namespace_uid, node, node_uid, pins)

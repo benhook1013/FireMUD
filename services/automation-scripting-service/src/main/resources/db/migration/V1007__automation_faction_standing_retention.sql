@@ -40,7 +40,8 @@ $$;
 
 CREATE OR REPLACE FUNCTION automation_runtime_family_catalog_bytes(p_epoch BIGINT) RETURNS BYTEA
 LANGUAGE plpgsql STABLE SET search_path = "${serviceSchema}", pg_catalog
-SET TimeZone = 'UTC' AS $$
+SET TimeZone = 'UTC'
+SET quote_all_identifiers = off AS $$
 DECLARE v_families JSONB; v_facts JSONB; v_gaps JSONB;
 BEGIN
     IF p_epoch IS NULL OR p_epoch<=0 THEN

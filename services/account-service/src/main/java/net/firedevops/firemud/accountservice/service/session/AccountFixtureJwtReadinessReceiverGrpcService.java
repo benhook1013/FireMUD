@@ -11,6 +11,7 @@ import net.firedevops.firemud.account.v1.ReceiveOwnPodReadinessProbeResponse;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard.OwnerReadDeniedException;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
 
 /** Explicit fixture binding, never a scanned gRPC service. */
 final class AccountFixtureJwtReadinessReceiverGrpcService
@@ -84,6 +85,11 @@ final class AccountFixtureJwtReadinessReceiverGrpcService
       response.onError(Status.PERMISSION_DENIED.asRuntimeException());
     } catch (AccountJwtReadinessProbeOwnerProtoMapper.InvalidOwnerReadRequestException invalid) {
       response.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+    } catch (VerificationUnavailableException unavailable) {
+      response.onError(
+          Status.UNAVAILABLE
+              .withDescription("Fixture JWKS source unavailable")
+              .asRuntimeException());
     } catch (RuntimeException unavailable) {
       response.onError(Status.FAILED_PRECONDITION.asRuntimeException());
     }

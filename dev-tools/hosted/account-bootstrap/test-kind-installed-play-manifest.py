@@ -182,6 +182,18 @@ class InstalledPlayManifestTest(unittest.TestCase):
             for name in pins
         }
         self.assertEqual(receivers["account-service"]["securityContext"]["fsGroup"], 999)
+        account = receivers["account-service"]
+        signer_mount, = [item for item in account["containers"][0]["volumeMounts"]
+                         if item["mountPath"] == "/var/run/secrets/firemud/jwt"]
+        signer_volume, = [item for item in account["volumes"] if item["name"] == signer_mount["name"]]
+        self.assertIs(signer_mount["readOnly"], True)
+        self.assertIs(signer_volume["persistentVolumeClaim"]["readOnly"], True)
+        source_volume, = [item for item in inputs["podVolumes"]["account-service"]
+                          if item["name"] == signer_mount["name"]]
+        self.assertEqual(
+            signer_volume["persistentVolumeClaim"]["claimName"], source_volume["persistentVolumeClaim"]["claimName"],
+        )
+        self.assertNotIn("readOnly", source_volume["persistentVolumeClaim"])
         for workload, spec in receivers.items():
             (container,) = spec["containers"]
             self.assertEqual(container["env"][:2], RECEIVER_IDENTITY_ENV)
@@ -196,6 +208,36 @@ class InstalledPlayManifestTest(unittest.TestCase):
             ]
             self.assertEqual(next(item for item in spec["volumes"] if item["name"] == public_mount["name"]), {
                 "name": public_mount["name"], "configMap": {"name": "jwt-jwks", "defaultMode": 0o444},
+            })
+
+        request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
+        catalog_pv, catalog_claim = shared_backing_declarations("dev", "node", catalog_output=True)[-1]
+        game = pins["game-session-service"]
+        capture = catalog_capture_environment(request)
+        entries = [*game.literal_env, *(entry for entry in capture if entry not in game.literal_env)]
+        combined = dict(
+            arguments,
+            retained_stages=(*arguments["retained_stages"],
+                            yaml.safe_dump_all((catalog_pv, catalog_claim), explicit_start=True).encode()),
+            prebound_claims={**arguments["prebound_claims"], CATALOG_OUTPUT_CLAIM: PreboundClaim(
+                catalog_pv["metadata"]["name"], "catalog-pv-uid", "catalog-claim-uid", "node-uid",
+            )},
+            receiver_inputs={**pins, "game-session-service": replace(
+                game, literal_env=entries,
+                literal_env_sha256=sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+            )},
+            catalog_capture_request_id=request, world_socket_owner_uid=10001, catalog_writer_uid=10001,
+        )
+        staged = build_installed_play_manifest(**combined)
+        game_spec = yaml.safe_load(staged.workload_stages["game-session-service"])["spec"]["template"]["spec"]
+        game_env = game_spec["containers"][0]["env"]
+        self.assertTrue(all(entry in game_env for entry in capture))
+        self.assertIn({"name": "SPRING_PROFILES_ACTIVE", "value": "installed-play-kind"}, game_env)
+        self.assertTrue(_uses_catalog_output_claim(game_spec))
+        with self.assertRaisesRegex(ValueError, "fixture-only Spring profiles"):
+            build_installed_play_manifest(**{
+                key: value for key, value in combined.items()
+                if key not in {"signer_capability", "account_leaf_spki_sha256", "account_signer_reader_gid"}
             })
 
         source["stringData"][file] = capability.decode() + "\n"
@@ -408,10 +450,19 @@ class InstalledPlayManifestTest(unittest.TestCase):
             raw = json.dumps({
                 "schema": "firemud-fixed-demo-catalog-observer/v1", "workload": name, "namespace": "dev",
                 "runId": "fixed-demo", "catalogRequestId": str(request),
+                "database": "firemud", "databaseId": 10, "sqlSchema": "public", "schemaId": 20,
+                "schemaOwnerId": 30, "login": "observer", "loginId": 40, "relationIds": {"example": 50},
             }).encode()
             observers[name] = FixedDemoObserverInput(
                 raw, dict.fromkeys(("ca.crt", "client.crt", "client.key", "password"), "unit-test-data"),
             )
+        automation = observers["automation-scripting-service"]
+        missing = json.loads(automation.binding)
+        del missing["databaseId"]
+        with self.assertRaisesRegex(ValueError, "binding does not match"):
+            build_installed_play_manifest(**arguments, fixed_demo_observers={
+                **observers, "automation-scripting-service": replace(automation, binding=json.dumps(missing).encode()),
+            })
         fixed = build_installed_play_manifest(**arguments, fixed_demo_observers=observers)
         self.assertEqual(fixed.workload_stages.keys(), manifest.workload_stages.keys())
         staged_inputs = {

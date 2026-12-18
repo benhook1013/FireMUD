@@ -306,6 +306,7 @@ def build_installed_play_manifest(
         raise ValueError("Game Session requires its authored, still-unpublished startup marker")
     if account_stage.trust_config_map == marker:
         raise ValueError("Account trust must not share the Game Session startup marker name")
+    installed_signer = any(value is not None for value in (signer_capability, account_leaf_spki_sha256, account_signer_reader_gid))
     if catalog_capture_request_id is not None:
         source = receiver_inputs["game-session-service"].environment_source
         for obj in baseline:
@@ -313,15 +314,16 @@ def build_installed_play_manifest(
                 env = obj.get("stringData", {}) | {
                     key: b64decode(value, validate=True).decode("utf-8") for key, value in obj.get("data", {}).items()
                 }
-                if any(incompatible_fixture_spring_profile(key, value) for key, value in env.items()):
+                if any(incompatible_fixture_spring_profile(key, value, installed_signer=installed_signer) for key, value in env.items()):
                     raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
         catalog_writer_uid=catalog_writer_uid,
+        installed_signer=installed_signer,
     )
     _stage_account(deployments["account-service"], account_stage)
-    if any(value is not None for value in (signer_capability, account_leaf_spki_sha256, account_signer_reader_gid)):
+    if installed_signer:
         if retained.get(("ConfigMap", _PUBLIC_JWKS_NAME)) != {
             "apiVersion": "v1",
             "kind": "ConfigMap",
@@ -671,6 +673,17 @@ def _stage_installed_signer(deployments, baseline, capability_bytes, account_lea
     security = account.setdefault("securityContext", {})
     if security.get("fsGroup", reader_gid) != reader_gid:
         raise ValueError("Account volume group differs from its built signer reader group")
+    signer_mounts = [
+        mount for mount in account["containers"][0]["volumeMounts"]
+        if mount["mountPath"] == "/var/run/secrets/firemud/jwt"
+    ]
+    if len(signer_mounts) != 1 or signer_mounts[0].get("readOnly") is not True or signer_mounts[0].get("subPath"):
+        raise ValueError("Account requires its exact read-only signer directory mount")
+    signer_volumes = [volume for volume in account["volumes"] if volume["name"] == signer_mounts[0]["name"]]
+    if len(signer_volumes) != 1 or not signer_volumes[0].get("persistentVolumeClaim", {}).get("claimName"):
+        raise ValueError("Account signer directory requires its prebound claim")
+    # Kubelet's local-volume ownership step uses PVC-source readOnly, not the container mount flag.
+    signer_volumes[0]["persistentVolumeClaim"]["readOnly"] = True
     security["fsGroup"] = reader_gid
     for service, spec in (("account-service", account), ("game-session-service", game_session)):
         literals = {entry["name"]: entry["value"] for entry in spec["containers"][0]["env"] if "value" in entry}

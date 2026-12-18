@@ -30,29 +30,21 @@ def stage_fixed_demo_observers(
 ) -> tuple[dict, ...]:
     if set(observers) != _OBSERVERS.keys() or not isinstance(request, UUID) or request.int == 0:
         raise ValueError("Fixed Demo catalog staging requires both observers and one nonnil request")
-    inputs = []
+    sources = []
     run = None
-    for name, (package, service) in _OBSERVERS.items():
+    for name in _OBSERVERS:
         source = observers[name]
         if type(source) is not FixedDemoObserverInput or type(source.binding) is not bytes:
             raise ValueError("Expected an immutable fixed Demo owner binding")
-        binding = json.loads(source.binding)
-        if (
-            not isinstance(binding, dict)
-            or binding.get("schema") != "firemud-fixed-demo-catalog-observer/v1"
-            or binding.get("workload") != name
-            or binding.get("namespace") != "dev"
-            or binding.get("catalogRequestId") != str(request)
-            or not isinstance(binding.get("runId"), str)
-            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", binding["runId"])
-            or (run is not None and binding["runId"] != run)
-        ):
-            raise ValueError("Fixed Demo catalog binding does not match the installation")
-        run = binding["runId"]
+        run = _observer_binding_run(source.binding, name, request, run)
         if source.private_files.keys() != set(_PRIVATE_FILES) or any(
             not isinstance(value, str) or not value for value in source.private_files.values()
         ):
             raise ValueError("Fixed Demo requires the exact database and mTLS inputs")
+        sources.append((name, source))
+    inputs = []
+    for name, source in sources:
+        package, service = _OBSERVERS[name]
         pod = pods[name]
         if pod["metadata"]["namespace"] != "dev":
             raise ValueError("Fixed Demo observers require the isolated dev namespace")
@@ -112,6 +104,55 @@ def stage_fixed_demo_observers(
             ],
         }
     return tuple(inputs)
+
+
+
+_BINDING_FIELDS = {
+    "schema", "runId", "workload", "namespace", "catalogRequestId", "database",
+    "databaseId", "sqlSchema", "schemaId", "schemaOwnerId", "login", "loginId", "relationIds",
+}
+
+
+def _observer_binding_run(raw, name, request, run):
+    def refuse():
+        return ValueError("Fixed Demo catalog binding does not match the installation")
+
+    def unique(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise refuse()
+        return fields
+
+    def identifier(value):
+        return isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,62}", value)
+
+    def oid(value):
+        return type(value) is int and 1 <= value <= 0xffffffff
+
+    if not 0 < len(raw) <= 8192:
+        raise refuse()
+    try:
+        binding = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise refuse() from None
+    if (
+        not isinstance(binding, dict)
+        or binding.keys() != _BINDING_FIELDS
+        or binding["schema"] != "firemud-fixed-demo-catalog-observer/v1"
+        or binding["workload"] != name
+        or binding["namespace"] != "dev"
+        or binding["catalogRequestId"] != str(request)
+        or not isinstance(binding["runId"], str)
+        or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", binding["runId"])
+        or (run is not None and binding["runId"] != run)
+        or not all(identifier(binding[key]) for key in ("database", "sqlSchema", "login"))
+        or not all(oid(binding[key]) for key in ("databaseId", "schemaId", "schemaOwnerId", "loginId"))
+        or not isinstance(binding["relationIds"], dict)
+        or not 0 < len(binding["relationIds"]) <= 64
+        or not all(identifier(key) and oid(value) for key, value in binding["relationIds"].items())
+    ):
+        raise refuse()
+    return binding["runId"]
 
 
 def _file_mount(volume: str, filename: str) -> dict:
