@@ -102,7 +102,8 @@ class InstalledPlayManifest:
                     raise ValueError("Only declared owner ConfigMaps may be added to the assembled stages")
                 metadata = obj.get("metadata")
                 if not isinstance(metadata, dict):
-                    raise ValueError("Late owner ConfigMap requires an exact namespace and name")
+                    # This validates manifest content, not the type of a Python argument.
+                    raise ValueError("Late owner ConfigMap requires an exact namespace and name")  # noqa: TRY004
                 namespace, name = metadata.get("namespace"), metadata.get("name")
                 if not isinstance(namespace, str) or not isinstance(name, str) or (namespace, name) not in expected:
                     raise ValueError("Late owner ConfigMap is outside the declared roster")
