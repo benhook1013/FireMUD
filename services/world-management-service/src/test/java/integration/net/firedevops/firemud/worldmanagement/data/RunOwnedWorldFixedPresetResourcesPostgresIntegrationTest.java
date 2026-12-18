@@ -968,6 +968,21 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertRegisteredPrepareUnavailable(grpc, request);
     assertThat(allRows(dsl)).isEqualTo(preparingRows);
 
+    var preparingId =
+        associationRepository().readRunOwnedFixtureAssociation(evidence, fixture).worldInstanceId();
+    var preparing = instances.findById(preparingId);
+    org.mockito.Mockito.doReturn(preparing)
+        .doThrow(
+            new org.jooq.exception.DataAccessException(
+                "fixture recovery read failed", new java.sql.SQLException("fixture data", "22000")))
+        .when(instances)
+        .findById(preparingId);
+    var failedRecovery = registeredPrepareResponse(grpc, request);
+    assertThat(failedRecovery.getError().getCode()).isEqualTo("INTERNAL");
+    assertThat(failedRecovery.hasWorldInstance()).isFalse();
+    assertThat(allRows(dsl)).isEqualTo(preparingRows);
+    org.mockito.Mockito.doCallRealMethod().when(instances).findById(preparingId);
+
     var committed =
         RunOwnedWorldFixtureLifecycleTestFactory.activate(
             nativeService(evidence), evidence, controlledInstallation, 1L);
@@ -993,6 +1008,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         request.toBuilder().setVersionStateEpoch(request.getVersionStateEpoch() + 1).build();
     var refused = registeredPrepareResponse(grpc, differentVersion);
     assertThat(refused.hasError()).isTrue();
+    assertThat(refused.getError().getCode()).isEqualTo("RUN_OWNED_WORLD_LAUNCH_EVIDENCE_MISMATCH");
     assertThat(refused.hasWorldInstance()).isFalse();
     assertThat(allRows(dsl)).isEqualTo(activeRows);
 
