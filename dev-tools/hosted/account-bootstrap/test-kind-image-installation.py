@@ -102,6 +102,8 @@ class KindImageInstallationTest(unittest.TestCase):
             for failure in (
                 subprocess.CalledProcessError(-15, command),
                 subprocess.CalledProcessError(1, command, stderr="connection lost"),
+                subprocess.TimeoutExpired(command, 1),
+                UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte"),
                 FileNotFoundError(command),
             ):
                 with self.subTest(command=command, failure=failure):
@@ -116,7 +118,7 @@ class KindImageInstallationTest(unittest.TestCase):
                     self.assertIs(raised.exception, failure)
                     self.assertEqual(run.call_count, len(preceding) + 1)
                     self.assertIn(command, run.call_args.args[0])
-                    if isinstance(failure, subprocess.CalledProcessError):
+                    if not isinstance(failure, FileNotFoundError):
                         with self.assertRaisesRegex(FixtureCustodyUnavailable, "no longer mutable"):
                             self.custody.mutate_installation(lambda: self.fail("quarantined installation mutated"))
                     else:

@@ -137,23 +137,24 @@ class InstalledPlayManifest:
         raw = self.rendered_bytes(applied_stages)
         if len(raw) > limit:
             raise ValueError("rendered manifest too large")
+        assembled = (self.input_stage, *self.workload_stages.values())
         expected = set(self.late_config_maps)
         seen = set()
         for stage in applied_stages:
+            if stage in assembled:
+                continue
             for obj in yaml.load_all(stage, Loader=loader):
                 if not isinstance(obj, dict) or (obj.get("apiVersion"), obj.get("kind")) != ("v1", "ConfigMap"):
-                    continue
+                    raise ValueError("Only declared owner ConfigMaps may be added to the assembled stages")
                 metadata = obj.get("metadata")
                 if not isinstance(metadata, dict):
-                    continue
+                    raise ValueError("Late owner ConfigMap requires an exact namespace and name")
                 namespace, name = metadata.get("namespace"), metadata.get("name")
-                if not isinstance(namespace, str) or not isinstance(name, str):
-                    continue
-                identity = namespace, name
-                if identity in expected:
-                    if identity in seen:
-                        raise ValueError(f"Applied stream repeats required late ConfigMap {namespace}/{name}")
-                    seen.add(identity)
+                if not isinstance(namespace, str) or not isinstance(name, str) or (namespace, name) not in expected:
+                    raise ValueError("Late owner ConfigMap is outside the declared roster")
+                if (namespace, name) in seen:
+                    raise ValueError(f"Applied stream repeats required late ConfigMap {namespace}/{name}")
+                seen.add((namespace, name))
         if missing := expected - seen:
             names = ", ".join(f"{namespace}/{name}" for namespace, name in sorted(missing))
             raise ValueError(f"Applied stream is missing required late ConfigMap(s): {names}")
@@ -181,13 +182,14 @@ def serve_installed_play_fixture(
         raise ValueError("Invalid fixture installation socket")
 
     inventory = _inventory_producer()
-    raw = (
-        manifest.sealing_bytes(
+    if manifest.late_config_maps:
+        raw = manifest.sealing_bytes(
             applied_stages, loader=inventory["ClosedLoader"], limit=inventory["MAX_MANIFEST_BYTES"],
         )
-        if manifest.late_config_maps
-        else manifest.rendered_bytes(applied_stages)
-    )
+    else:
+        if len(applied_stages) != 1 + len(manifest.workload_stages):
+            raise ValueError("Only assembled stages may be sealed without declared late ConfigMaps")
+        raw = manifest.rendered_bytes(applied_stages)
     artifact = inventory["produce"](raw, declarations_bytes)
     installation = json.loads(artifact)
     if installation["environment"] != "local-dev" or installation["namespace"] != "dev":
@@ -254,6 +256,8 @@ def build_installed_play_manifest(
     ):
         raise ValueError("Installed PLAY requires the exact isolated dev Account stage")
     retained = _index_retained(namespace, retained_stages)
+    if ("ServiceAccount", account_stage.service_account) not in retained:
+        raise ValueError("Account staging requires its exact ServiceAccount in the already-applied retained stages")
     _verify_claim_witnesses(retained, node, node_uid, prebound_claims)
     for expected in world_socket_backing(namespace, node, enabled=True):
         if retained.get((expected["kind"], expected["metadata"]["name"])) != expected:

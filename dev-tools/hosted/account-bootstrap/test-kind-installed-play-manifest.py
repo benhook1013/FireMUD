@@ -66,7 +66,12 @@ class InstalledPlayManifestTest(unittest.TestCase):
         base = build_kind_manifest(namespace, rendered, mapping, inputs, **roots)
         storage = [obj for obj in inputs["resources"] if obj["kind"] == "PersistentVolumeClaim"]
         world_pv, world_claim = world_socket_backing(namespace, "node", enabled=True)
-        retained = [world_pv, world_claim]
+        retained = [
+            world_pv,
+            world_claim,
+            {"apiVersion": "v1", "kind": "ServiceAccount",
+             "metadata": {"name": "account-service", "namespace": namespace}},
+        ]
         for claim in storage:
             name = claim["metadata"]["name"]
             claim["spec"]["volumeName"] = f"dev-{name}"
@@ -234,6 +239,16 @@ class InstalledPlayManifestTest(unittest.TestCase):
         receiver = workloads["game-session-service"]["spec"]["template"]["spec"]
         self.assertEqual(receiver["containers"][0]["command"], RECEIVER_COMMAND)
 
+    def test_account_service_account_must_already_be_retained(self):
+        first, *following = self.arguments["retained_stages"]
+        absent = yaml.safe_dump_all(
+            [obj for obj in yaml.safe_load_all(first) if obj["kind"] != "ServiceAccount"], explicit_start=True,
+        ).encode()
+        with self.assertRaisesRegex(ValueError, "ServiceAccount in the already-applied retained stages"):
+            build_installed_play_manifest(**dict(self.arguments, retained_stages=(absent, *following)))
+        manifest = build_installed_play_manifest(**self.arguments)
+        self.assertFalse(any(obj["kind"] == "ServiceAccount" for obj in yaml.safe_load_all(manifest.input_stage)))
+
     def test_assembly_rejects_duplicate_mapping_keys_in_retained_stages(self):
         stages = self.arguments["retained_stages"]
         duplicate = stages[0].replace(b"apiVersion: v1\n", b"apiVersion: v1\napiVersion: v1\n", 1)
@@ -293,7 +308,6 @@ class InstalledPlayManifestTest(unittest.TestCase):
             (order, RECEIVER_MARKER),
             ((*order, startup), "api-trust"),
             ((*order, trust), RECEIVER_MARKER),
-            ((*order, startup, config_map("api-trust", "other")), "api-trust"),
         ):
             with (
                 self.subTest(missing=missing),
@@ -302,6 +316,11 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 check(*stages)
         with self.assertRaisesRegex(ValueError, "repeats required late ConfigMap.*api-trust"):
             check(*order, startup, trust, trust)
+        with self.assertRaisesRegex(ValueError, "outside the declared roster"):
+            check(*order, startup, config_map("api-trust", "other"))
+        unrelated = b"---\napiVersion: v1\nkind: Pod\nmetadata: {name: inert, namespace: dev}\n"
+        with self.assertRaisesRegex(ValueError, "Only declared owner ConfigMaps"):
+            check(*order, startup, trust + unrelated)
         applied = (*order, trust, startup)
         self.assertEqual(check(*applied), b"".join((*manifest.retained_stages, *applied)))
 
@@ -652,6 +671,13 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         _verify_catalog_bindings(installation, request, capture)
         with self.assertRaisesRegex(ValueError, "does not match the applied capture request"):
             _verify_catalog_bindings(installation, request, replace(capture, exact_bytes=raw + b" "))
+        publication, = installation["inputBindings"]["configurations"]
+        published_digest = publication["digest"]
+        publication["digest"] = "sha256:" + "0" * 64
+        with self.assertRaisesRegex(ValueError, "Installation must bind the exact catalog publication"):
+            _verify_catalog_bindings(installation, request, capture)
+        publication["digest"] = published_digest
+        _verify_catalog_bindings(installation, request, capture)
         entity_owner = installation["members"][1]
         second_family = entity_owner["families"].pop()
         with self.assertRaisesRegex(ValueError, "entity-management-service.*exact captured family inventory"):

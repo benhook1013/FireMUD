@@ -29,11 +29,12 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
         families = [
             {"familyId": "owner_namespace", "stateClass": "S1", "freshDisposition": "PROVISIONAL_NAMESPACE"},
             {"familyId": "owner_template", "stateClass": "S2", "freshDisposition": "TEMPLATE_MAPPING_REQUIRED"},
+            {"familyId": "owner_audit", "stateClass": "NOT_PAYLOAD", "freshDisposition": "AUDIT_ONLY"},
         ]
         self.assertEqual(
             _catalog_family_ids("entity-management-service", {"families": families}),
             (
-                {"owner_namespace", "owner_template"}, set(), set(),
+                {"owner_namespace", "owner_template"}, {"owner_audit"}, set(),
                 {"owner_namespace": "S1", "owner_template": "S2"},
             ),
         )
@@ -43,6 +44,7 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
             ("UNRESOLVED", "BLOCKING_MIXED_NPC"),
             ("UNRESOLVED", "BLOCKING_ALLOCATOR_CLASS"),
             ("CONDITIONAL_HOLDER", "BLOCKING_HOLDER_CLOSURE"),
+            ("CONDITIONAL_S1_S2", "BLOCKING_NAMESPACE_REMAP"),
         ):
             with self.subTest(state=state, disposition=disposition):
                 owner_fact = {"familyId": "owner_fact", "stateClass": state, "freshDisposition": disposition}
@@ -96,11 +98,11 @@ class CatalogOutputReadbackTest(unittest.TestCase):
             },
         }
 
-    def source(self, owner, tag):
+    def source(self, owner, tag, request_id=None):
         def field(data):
             return struct.pack(">I", len(data)) + data
 
-        request = tag + b"CR1" + self.request.bytes + field(b"dev")
+        request = tag + b"CR1" + (request_id or self.request).bytes + field(b"dev")
         payload = json.dumps({"owner": owner, "catalogEpoch": "1"}).encode()
         digest = "sha256:" + hashlib.sha256(payload).hexdigest()
         exact = tag + b"CE1" + field(request) + UUID(int=1).bytes + field(digest.encode()) + field(payload)
@@ -146,6 +148,17 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         self.document["sources"][owner] = dict(original, catalogEpoch=2)
         self.publish()
         with self.assertRaisesRegex(ValueError, "owner or epoch differs"):
+            self.read()
+
+    def test_refuses_a_frame_for_another_request_with_same_owner_epoch_and_digest(self):
+        owner = "world-management-service"
+        original = self.document["sources"][owner]
+        different_request = self.source(owner, b"W", request_id=UUID(int=1))
+        self.assertEqual(different_request["catalogDigest"], original["catalogDigest"])
+        self.assertEqual(different_request["catalogEpoch"], original["catalogEpoch"])
+        self.document["sources"][owner] = different_request
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "exact world-management-service request"):
             self.read()
 
     def test_foreign_mode_and_symlink_never_supply_an_observation(self):
