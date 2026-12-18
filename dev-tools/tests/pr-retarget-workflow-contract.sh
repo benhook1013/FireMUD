@@ -324,11 +324,11 @@ preview_reconciler_path="$ROOT_DIR/.github/workflows/preview-reconciler.yml"
 preview_comment_publisher_path="$ROOT_DIR/dev-tools/hosted/preview/publish-preview-comment.js"
 preview_comment_test_path="$ROOT_DIR/dev-tools/tests/publish-preview-comment.test.cjs"
 
-node --test "$preview_comment_test_path"
+node --test "$preview_comment_test_path" "$ROOT_DIR/dev-tools/tests/runtime-smoke-event-contract.test.cjs"
 
 security_path="$ROOT_DIR/.github/workflows/security.yml"
 
-for path in "$ci_path" "$security_path" "$runtime_images_path"; do
+for path in "$ci_path" "$security_path"; do
   require_contains "$path" 'types: [opened, synchronize, reopened, edited]'
 done
 
@@ -596,10 +596,10 @@ for job in \
   assert_job_condition ci.yml "$job" "$required_condition"
 done
 
-assert_job_condition runtime-images.yml changes "$required_condition"
+assert_job_condition runtime-images.yml changes '${{ github.event_name != '\''pull_request'\'' || (!(github.event.action == '\''edited'\'' && github.event.changes.base.ref == null) && !(github.event.action == '\''labeled'\'' && !(github.event.label.name == '\''preview:priority'\'' && !(github.event.pull_request.base.ref == '\''main'\'' || github.event.pull_request.base.ref == '\''develop'\'') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}'
 
-# Every PR base runs the Smoke Gate. Only verified in-flight duplicates use
-# the follower name. Change detection skips builds inside the workflow.
+# Protected bases retain the required Smoke Gate. Stacked/label-only runs have
+# an optional context; verified in-flight duplicates use the follower name.
 python3 - "$runtime_images_path" <<'PYTHON'
 import sys
 from pathlib import Path
@@ -609,7 +609,7 @@ runtime = yaml.load(Path(sys.argv[1]).read_text(), Loader=yaml.BaseLoader)
 assert set(runtime["on"]["pull_request"]) == {"types"}
 assert "branches" not in runtime["on"]["workflow_run"]
 gate = runtime["jobs"]["smoke-gate"]
-assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || 'Smoke Gate' }}"
+assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || (github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
 assert gate["if"] == "${{ always() && github.event_name == 'pull_request' }}"
 assert set(gate["needs"]) == {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}
 assert "needs.changes.outputs.run_smoke_full == 'true'" in runtime["jobs"]["image-meta"]["if"]
@@ -1035,12 +1035,18 @@ async function runDispatcher({
   const runtimeDispatches = (result) => result.dispatches.filter((item) => item.event_type === "pr-runtime-base-refresh");
   const previewDispatches = (result) => result.dispatches.filter((item) => item.event_type === "preview-deploy");
   const source = { ...tuple, headRef: "feature/parent" };
-  const child = { ...tupleFor(102, "d", "e", source.headSha), baseRef: source.headRef };
+  // Stacked PRs need no Smoke unless preview:priority asks for a preview, so
+  // the feature-base child carries the label to keep its refresh path.
+  const plainChild = { ...tupleFor(102, "d", "e", source.headSha), baseRef: source.headRef };
+  const child = { ...plainChild, labels: [{ name: "preview:priority" }] };
   const prCallback = { event: "pull_request", head_branch: source.headRef, head_sha: source.headSha };
+  const plain = await runDispatcher({ tuples: [plainChild], sourceTuples: [source], callback: prCallback });
+  assert.deepEqual(runtimeDispatches(plain).map((item) => item.client_payload.pr_number),
+    [source.prNumber], "a stacked child without preview:priority needs no Smoke refresh");
+  assert.equal(previewDispatches(plain).length, 1, "ordinary feature child has no preview eligibility");
   const reconcile = await runDispatcher({ tuples: [child], sourceTuples: [source], callback: prCallback });
   assert.deepEqual(runtimeDispatches(reconcile).map((item) => item.client_payload.pr_number).sort(),
     [source.prNumber, child.prNumber].sort(), "parent PR CI completion must refresh its own exact tuple and dependent feature-base child");
-  assert.equal(previewDispatches(reconcile).length, 1, "ordinary feature child has runtime proof without preview eligibility");
   for (const candidate of [source, child]) {
     const payload = runtimeDispatches(reconcile).find((item) => item.client_payload.pr_number === candidate.prNumber).client_payload;
     assert.deepEqual(payload, {
@@ -1078,7 +1084,7 @@ async function runDispatcher({
     }
   }
   for (const baseRef of ["feature/topic+fix", "feature/@/parent", "feature/世界", "feature/#fragment", "feature/%encoded", "feature/$(literal)"]) {
-    const refSource = { ...source, baseRef, headRef: `${baseRef}/child` };
+    const refSource = { ...source, baseRef, headRef: `${baseRef}/child`, labels: [{ name: "preview:priority" }] };
     const refChild = { ...child, baseRef: refSource.headRef };
     const refCallback = { ...prCallback, head_branch: refSource.headRef };
     const args = { tuples: [refChild], sourceTuples: [refSource], callback: refCallback };
@@ -1174,7 +1180,8 @@ async function runDispatcher({
     const feature = { ...child, labels, author };
     // Use the dependent path alone to isolate preview admission from source reconciliation.
     const featureResult = await runDispatcher({ tuples: [feature], callback: prCallback });
-    assert.equal(runtimeDispatches(featureResult).length, 1, "feature and dependency-bot artifact refresh is independent of preview eligibility");
+    assert.equal(runtimeDispatches(featureResult).length, labels?.length ? 1 : 0,
+      "a stacked PR refreshes its Smoke artifacts only under preview:priority, whoever the author");
     assert.equal(previewDispatches(featureResult).length, expectedPreviews, "preview reconciliation retains canonical priority/bot/label policy");
   }
   // Duplicate refreshes queue behind each other in the receiver's group (they
@@ -1186,7 +1193,7 @@ async function runDispatcher({
 });
 NODE
 
-require_contains "$runtime_images_path" 'types: [opened, synchronize, reopened, edited]'
+require_contains "$runtime_images_path" 'types: [opened, synchronize, reopened, edited, labeled]'
 require_contains "$runtime_images_path" 'types: [pr-runtime-base-refresh]'
 require_contains "$runtime_images_path" 'repository_dispatch:'
 require_contains "$runtime_images_path" "&& format('metadata-{0}', github.run_id) || 'required' }}"

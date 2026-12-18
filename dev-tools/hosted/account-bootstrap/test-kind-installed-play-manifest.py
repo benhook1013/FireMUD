@@ -284,8 +284,11 @@ class InstalledPlayManifestTest(unittest.TestCase):
         raw = manifest.rendered_bytes(order)
         self.assertEqual(raw, b"".join((*self.arguments["retained_stages"], *order)))
         objects = tuple(yaml.safe_load_all(raw))
-        workloads = {obj["metadata"]["name"]: obj for obj in objects if obj["kind"] in {"Deployment", "Pod"}}
-        self.assertEqual(len(workloads), 21)
+        workload_documents = [obj for obj in objects if obj["kind"] in {"Deployment", "Pod"}]
+        self.assertCountEqual(
+            [obj["metadata"]["name"] for obj in workload_documents], self.arguments["mapping"]["workloads"].keys(),
+        )
+        workloads = {obj["metadata"]["name"]: obj for obj in workload_documents}
         self.assertNotIn("postgres", manifest.workload_stages)
         world = workloads["world-management-service"]["spec"]
         container, = world["containers"]
