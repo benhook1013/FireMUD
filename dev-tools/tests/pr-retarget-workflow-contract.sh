@@ -324,11 +324,11 @@ preview_reconciler_path="$ROOT_DIR/.github/workflows/preview-reconciler.yml"
 preview_comment_publisher_path="$ROOT_DIR/dev-tools/hosted/preview/publish-preview-comment.js"
 preview_comment_test_path="$ROOT_DIR/dev-tools/tests/publish-preview-comment.test.cjs"
 
-node --test "$preview_comment_test_path"
+node --test "$preview_comment_test_path" "$ROOT_DIR/dev-tools/tests/runtime-smoke-event-contract.test.cjs"
 
 security_path="$ROOT_DIR/.github/workflows/security.yml"
 
-for path in "$ci_path" "$security_path" "$runtime_images_path"; do
+for path in "$ci_path" "$security_path"; do
   require_contains "$path" 'types: [opened, synchronize, reopened, edited]'
 done
 
@@ -596,10 +596,10 @@ for job in \
   assert_job_condition ci.yml "$job" "$required_condition"
 done
 
-assert_job_condition runtime-images.yml changes "$required_condition"
+assert_job_condition runtime-images.yml changes '${{ github.event_name != '\''pull_request'\'' || (!(github.event.action == '\''edited'\'' && github.event.changes.base.ref == null) && !(github.event.action == '\''labeled'\'' && !(github.event.label.name == '\''preview:priority'\'' && !(github.event.pull_request.base.ref == '\''main'\'' || github.event.pull_request.base.ref == '\''develop'\'') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}'
 
-# Every PR base runs the Smoke Gate. Only verified in-flight duplicates use
-# the follower name. Change detection skips builds inside the workflow.
+# Protected bases retain the required Smoke Gate. Stacked/label-only runs have
+# an optional context; verified in-flight duplicates use the follower name.
 python3 - "$runtime_images_path" <<'PYTHON'
 import sys
 from pathlib import Path
@@ -609,7 +609,7 @@ runtime = yaml.load(Path(sys.argv[1]).read_text(), Loader=yaml.BaseLoader)
 assert set(runtime["on"]["pull_request"]) == {"types"}
 assert "branches" not in runtime["on"]["workflow_run"]
 gate = runtime["jobs"]["smoke-gate"]
-assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || 'Smoke Gate' }}"
+assert gate["name"] == "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || (github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
 assert gate["if"] == "${{ always() && github.event_name == 'pull_request' }}"
 assert set(gate["needs"]) == {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}
 assert "needs.changes.outputs.run_smoke_full == 'true'" in runtime["jobs"]["image-meta"]["if"]
@@ -1193,7 +1193,7 @@ async function runDispatcher({
 });
 NODE
 
-require_contains "$runtime_images_path" 'types: [opened, synchronize, reopened, edited]'
+require_contains "$runtime_images_path" 'types: [opened, synchronize, reopened, edited, labeled]'
 require_contains "$runtime_images_path" 'types: [pr-runtime-base-refresh]'
 require_contains "$runtime_images_path" 'repository_dispatch:'
 require_contains "$runtime_images_path" "&& format('metadata-{0}', github.run_id) || 'required' }}"

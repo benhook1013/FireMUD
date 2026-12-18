@@ -132,7 +132,7 @@ while IFS='|' read -r workflow gate_job_id gate workflow_name workflow_file work
   if [[ "$workflow" == runtime-images.yml ]]; then
     # The runtime title appends the built merge and a mode the publisher matches
     # (mode-required for substantive PRs and refreshes, mode-metadata for edits).
-    expected_run_name="run-name: ${workflow_name} \${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}"
+    expected_run_name="run-name: ${workflow_name} \${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && ((github.event.action == 'edited' && github.event.changes.base.ref == null) || (github.event.action == 'labeled' && !(github.event.label.name == 'preview:priority' && !(github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}"
   fi
   grep -Fxq "$expected_run_name" "$path" || {
     echo "$workflow must publish its canonical pull-request run title" >&2
@@ -903,9 +903,10 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     if data.get("name") != workflow_name:
         raise SystemExit(f"{workflow} must keep workflow name {workflow_name!r}")
     pr_trigger = data["on"]["pull_request"]
-    if not isinstance(pr_trigger, dict) or set(pr_trigger) != {"types"} or set(pr_trigger["types"]) != {
-        "opened", "synchronize", "reopened", "edited"
-    }:
+    expected_pr_types = {"opened", "synchronize", "reopened", "edited"}
+    if workflow == "runtime-images.yml":
+        expected_pr_types.add("labeled")
+    if not isinstance(pr_trigger, dict) or set(pr_trigger) != {"types"} or set(pr_trigger["types"]) != expected_pr_types:
         raise SystemExit(f"{workflow} must trigger on all supported PR comparisons, including base retargets")
     expected_title = (
         f"{workflow_name} ${{{{ github.event_name == 'pull_request' && format('pr-{{0}} base-{{1}} head-{{2}}', "
@@ -913,8 +914,7 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     )
     if workflow == "runtime-images.yml":
         # Pinned in full by the run-name check above; here only the mode switch.
-        title_matches = ("github.event_name == 'pull_request' && github.event.action == 'edited' && "
-                         "github.event.changes.base.ref == null && 'metadata' || 'required')") in str(data.get("run-name", ""))
+        title_matches = "{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && ((github.event.action == 'edited' && github.event.changes.base.ref == null) || (github.event.action == 'labeled' && !(github.event.label.name == 'preview:priority' && !(github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) && 'metadata' || 'required')" in str(data.get("run-name", ""))
     else:
         title_matches = data.get("run-name") == expected_title
     if not title_matches:
@@ -923,7 +923,7 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
         raise SystemExit(f"{workflow} change detection job must stay {change_job!r}")
 
     gate = data["jobs"][gate_job]
-    expected_gate_name = "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || 'Smoke Gate' }}" if workflow == "runtime-images.yml" else gate_name
+    expected_gate_name = "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || (github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) && 'Smoke Gate' || 'Optional stacked Smoke' }}" if workflow == "runtime-images.yml" else gate_name
     if gate.get("name") != expected_gate_name:
         raise SystemExit(f"{workflow} {gate_name} must retain its required context for metadata edits")
     expected_if = "${{ always() && github.event_name == 'pull_request' }}" if pr_only else "${{ always() }}"
@@ -947,7 +947,7 @@ for workflow, (workflow_name, gate_job, gate_name, change_job, result_step, pr_o
     if result_steps[0].get("continue-on-error", "false") != "false":
         raise SystemExit(f"{workflow} {gate_name} result step cannot ignore failures")
     if workflow == "runtime-images.yml":
-        if result_steps[0].get("if") != "${{ steps.smoke_follower.outcome == 'skipped' }}" or result_steps[0]["env"].get("SMOKE_GATE_REQUIRED") != (
+        if result_steps[0].get("if") != "${{ steps.smoke_follower.outcome == 'skipped' && !(github.event.action == 'labeled' && needs.changes.result == 'skipped') && (!(github.event.action == 'edited' && github.event.changes.base.ref == null) || (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) }}" or result_steps[0]["env"].get("SMOKE_GATE_REQUIRED") != (
             "${{ github.event.action != 'edited' || github.event.changes.base.ref != null }}"
         ):
             raise SystemExit("Smoke classification must distinguish metadata edits from substantive proof")
