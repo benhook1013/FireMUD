@@ -40,6 +40,8 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
             service, pod, endpoint = _uid(100 + i), _uid(200 + i), _uid(300 + i)
             # Test a second authored listener on the Gateway; it must not be silently ignored.
             ports = {f"tcp-{port}": port}
+            if name == "game-session-service":
+                ports["tcp-6565"] = 6565
             if name == "gateway":
                 ports["tcp-8080"] = 8080
             self.pins[name] = {
@@ -96,6 +98,11 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
                     "conditions": {"ready": True, "serving": True, "terminating": False},
                 }],
             })
+
+    def test_game_session_pin_must_include_authored_grpc_listener(self):
+        self.pins["game-session-service"]["ports"].pop("tcp-6565")
+        with self.assertRaisesRegex(ValueError, "required internal TCP listener"):
+            self._read()
 
     def _read(self, held_receiver=None):
         return verify_kind_internal_endpoint_readback(
