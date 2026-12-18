@@ -320,7 +320,11 @@ def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False
                 "FIREMUD_AUTH_JWT_SECRET",
                 "FIREMUD_AUTH_JWT_SECRET_PATH",
             }
-            or (entry["name"] in _CAPTURE_CONTROLS and entry not in capture)
+            or (
+                entry["name"] in _CAPTURE_CONTROLS
+                and entry not in capture
+                and (entry["name"] != _CAPTURE_PROFILE or capture or installed_signer)
+            )
             or "JWT_HMAC" in entry["name"]
             or "JWT_SIGNING_KEY" in entry["name"]
             for entry in env

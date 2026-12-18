@@ -240,7 +240,10 @@ public final class AccountInstalledFixtureReadiness {
   private void deliver(StringValue request, StreamObserver<Empty> response) {
     try {
       if (!request.getUnknownFields().asMap().isEmpty()
-          || !request.getValue().matches("[0-9a-f-]{36}:[0-9a-f]{64}")) {
+          || !request
+              .getValue()
+              .matches(
+                  "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[0-9a-f]{64}")) {
         response.onError(Status.INVALID_ARGUMENT.asRuntimeException());
         return;
       }
