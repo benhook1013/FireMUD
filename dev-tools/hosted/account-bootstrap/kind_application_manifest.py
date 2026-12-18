@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from kind_application_inputs import valid_kind_namespace
+from kind_application_inputs import projected_file_modes, valid_kind_namespace
 from kind_application_prototype import valid_image_reference
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
@@ -204,7 +204,7 @@ def build_kind_manifest(
         if name in RUNTIME_CATALOG_READERS | {"game-session-service"}:
             _reject_authored_catalog_activation(name, environment)
         volumes, mounts = _pod_mounts(
-            name, service, plan, mapping["volumes"], inputs["podVolumes"][name], roots
+            name, service, plan, mapping["volumes"], inputs["podVolumes"][name], roots, resources
         )
         if any(volume.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM for volume in volumes):
             raise ValueError("Only the exact staged Game Session deployment can mount catalog output")
@@ -527,7 +527,7 @@ def _owner_annotations(name, service, services):
     return annotations
 
 
-def _pod_mounts(name, service, plan, references, declared_volumes, roots):
+def _pod_mounts(name, service, plan, references, declared_volumes, roots, resources):
     by_name = {}
     for volume in declared_volumes:
         sources = set(volume) - {"name"}
@@ -572,7 +572,7 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots):
         if reference in FILE_REFERENCES:
             entry["subPath"] = _projected_file(name, reference, volume)
         elif target == "/app/certs" and reference == f"run:certificates/workloads/{name}":
-            _require_projected_mtls_readability(name, volume, service.get("user"))
+            _require_projected_mtls_readability(name, volume, service.get("user"), resources)
         mounts.append(entry)
     if (
         len(compose_mounts) != len(mounts)
@@ -612,14 +612,8 @@ def _matches_mount_source(rendered, source, roots):
     )
 
 
-def _require_projected_mtls_readability(name, volume, compose_user):
-    if "projected" in volume:
-        projection = volume["projected"]
-        sources = [next(iter(source.values())) for source in projection["sources"]]
-    elif "secret" in volume or "configMap" in volume:
-        projection = volume.get("secret", volume.get("configMap"))
-        sources = [projection]
-    else:
+def _require_projected_mtls_readability(name, volume, compose_user, resources):
+    if not volume.keys() & {"projected", "secret", "configMap"}:
         # This check qualifies only root-owned Kubernetes projections.
         return
     user = re.fullmatch(r"(\d+)(?::(\d+))?", str(compose_user))
@@ -631,23 +625,8 @@ def _require_projected_mtls_readability(name, volume, compose_user):
         # Image-default users and supplementary groups are not attested by the
         # manifest. Do not rely on owner or group permissions for those readers.
         read_bit = 0o004
-    expected = {"client.crt", "client.key", "ca.crt"}
-    default_mode = projection.get("defaultMode", 0o644)
-    modes = []
-    explicit_paths = set()
-    has_implicit_source = False
-    for source in sources:
-        items = source.get("items")
-        if not items:
-            has_implicit_source = True
-            modes.append(default_mode)
-            continue
-        for item in items:
-            if item["path"] in expected:
-                explicit_paths.add(item["path"])
-                modes.append(item.get("mode", default_mode))
-    if ((not has_implicit_source and explicit_paths != expected)
-            or any(type(mode) is not int or not (mode & read_bit) for mode in modes)):
+    modes = projected_file_modes(volume, resources)
+    if any(not modes.get(path, 0) & read_bit for path in ("client.crt", "client.key", "ca.crt")):
         raise ValueError(f"{name} requires readable projected mTLS files for the configured user")
 
 
@@ -704,7 +683,7 @@ def _readiness(health):
         raise ValueError("expected normalized Compose healthcheck argv")
     if test[0] == "CMD" and len(test) > 1 and test[1]:
         command = test[1:]
-    elif test[0] == "CMD-SHELL" and len(test) == 2:
+    elif test[0] == "CMD-SHELL" and len(test) == 2 and test[1].strip():
         command = ["/bin/sh", "-c", test[1]]
     else:
         raise ValueError("unsupported Compose healthcheck command")

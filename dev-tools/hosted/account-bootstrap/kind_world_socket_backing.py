@@ -140,6 +140,18 @@ def mount_paths_overlap(left, right):
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+def _runtime_mount_alias(path):
+    # Treat the standard Linux runtime directory alias conservatively for
+    # overlap only; never rewrite the declared mount or resolve host paths.
+    if path == "/var/run" or path.startswith("/var/run/"):
+        return path.removeprefix("/var")
+    return path
+
+
+def _world_mount_paths_overlap(left, right):
+    return mount_paths_overlap(_runtime_mount_alias(left), _runtime_mount_alias(right))
+
+
 def _pod_parts(pod, namespace):
     meta, spec = pod["metadata"], pod["spec"]
     _require(
@@ -166,7 +178,7 @@ def _require_isolated_mount(spec, world, *, attached):
         (actual == [_volume()] and exposed == [_mount()] if attached else not actual and not exposed)
         and not any("hostPath" in entry for entry in volumes)
         and all(
-            is_canonical_mount_path(item.get("mountPath")) and not mount_paths_overlap(item["mountPath"], WORLD_SOCKET_DIR)
+            is_canonical_mount_path(item.get("mountPath")) and not _world_mount_paths_overlap(item["mountPath"], WORLD_SOCKET_DIR)
             for item in mounts if item.get("name") != CLAIM_NAME
         )
         and not any(
