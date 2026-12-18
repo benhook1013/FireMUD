@@ -62,15 +62,10 @@ def install_verified_oci_image(
     def run_mutator(command, timeout):
         try:
             return _run(command, environment, timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            # Losing the local waiter does not prove that the node stopped mutating.
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyboardInterrupt):
+            # A local CLI exit or interruption does not establish that the
+            # node operation was never dispatched or has stopped.
             custody.quarantine_uncertain_mutation()
-            raise
-        except subprocess.CalledProcessError as exc:
-            # A negative return code means the local child was signalled,
-            # which does not establish that the submitted mutation stopped.
-            if exc.returncode < 0:
-                custody.quarantine_uncertain_mutation()
             raise
 
     def load_and_readback():
