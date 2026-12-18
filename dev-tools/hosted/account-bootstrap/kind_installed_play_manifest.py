@@ -442,6 +442,20 @@ def build_installed_play_manifest(
     pods[WORLD_NAME] = world
 
     workloads = [*pods.values(), *deployments.values()]
+    for workload in (*workloads, *(obj for (kind, _), obj in retained.items() if kind == "Pod")):
+        kind, name = workload["kind"], workload["metadata"]["name"]
+        spec = workload["spec"]["template"]["spec"] if kind == "Deployment" else workload["spec"]
+        expected_claims = (
+            [{"claimName": COORDINATION_HOLD_CLAIM, "readOnly": True}]
+            if coordination_socket_owner_uid is not None and (kind, name) == ("Deployment", "game-session-service")
+            else []
+        )
+        claims = [
+            volume["persistentVolumeClaim"] for volume in spec.get("volumes", [])
+            if volume.get("persistentVolumeClaim", {}).get("claimName") == COORDINATION_HOLD_CLAIM
+        ]
+        if claims != expected_claims:
+            raise ValueError("Only the staged Game Session Deployment may reference the read-only Coordination socket claim")
     used = set()
     for workload in workloads:
         spec = workload["spec"]

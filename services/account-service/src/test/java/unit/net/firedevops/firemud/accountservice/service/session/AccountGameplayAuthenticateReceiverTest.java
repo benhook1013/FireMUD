@@ -202,6 +202,14 @@ class AccountGameplayAuthenticateReceiverTest {
       context.run(() -> adapter.authenticate(matching, observed));
       assertThat(observed.failure).isNull();
       assertThat(observed.completed).isTrue();
+      assertThat(observed.responses.size()).isEqualTo(1);
+      var response = observed.responses.getFirst();
+      assertThat(response.hasError()).isFalse();
+      assertThat(
+              response
+                  .getAuthToken()
+                  .equals(new String(authenticated.compactJwtBytes(), StandardCharsets.US_ASCII)))
+          .isTrue();
       var captured = ArgumentCaptor.forClass(CanonicalGameplayLoginRequest.class);
       verify(owner).authenticate(captured.capture(), eq(workload), eq(verifier));
       assertThat(captured.getValue().sourceContext().transportClass())

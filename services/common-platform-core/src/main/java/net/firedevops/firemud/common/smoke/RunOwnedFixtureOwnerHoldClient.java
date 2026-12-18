@@ -305,6 +305,7 @@ public final class RunOwnedFixtureOwnerHoldClient {
           await(SelectionKey.OP_READ);
         }
       }
+      remainingNanos();
     }
 
     private void await(int interest) throws IOException {

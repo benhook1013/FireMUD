@@ -14,9 +14,13 @@ from kind_application_manifest import (
     receiver_address_marker,
 )
 from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
-from kind_first_open_storage import first_open_database_reference, first_open_storage_environment
+from kind_first_open_storage import (
+    first_open_database_reference,
+    first_open_storage_environment,
+    stage_first_open_game_session_storage,
+)
 from kind_receiver_deployments import (
-    FIRST_OPEN_PROFILE,
+    FIRST_OPEN_CAPTURE_SELECTOR,
     ReceiverDeploymentInput,
     build_receiver_deployments,
     stage_protected_pod_uid,
@@ -307,8 +311,21 @@ class FixtureReceiverTest(unittest.TestCase):
         deployment, replica_set, (pod,) = self.observed[name]
         specs = (deployment["spec"]["template"]["spec"], replica_set["spec"]["template"]["spec"], pod["spec"])
         environment = first_open_storage_environment()
-        environment["SPRING_PROFILES_INCLUDE"] = FIRST_OPEN_PROFILE
-        readiness = self._rendered_readiness()
+        environment["SPRING_PROFILES_INCLUDE"] = FIRST_OPEN_CAPTURE_SELECTOR
+        ordinary = self._rendered_readiness()
+        staged = deepcopy(deployment)
+        staged["metadata"]["namespace"] = "dev"
+        (staged_container,) = staged["spec"]["template"]["spec"]["containers"]
+        staged_container["readinessProbe"] = deepcopy(ordinary)
+        staged_container["env"] = [{"name": key, "value": value} for key, value in environment.items()]
+        stage_first_open_game_session_storage(staged, b"ordinary synthetic fixture value")
+        readiness = staged_container["readinessProbe"]
+        command = readiness["exec"]["command"]
+        self.assertEqual(command[:-3], ordinary["exec"]["command"][:-2])
+        self.assertEqual(command[-2:], [
+            "-ec", "curl -fsS http://localhost:8080/actuator/health/firstopen >/dev/null",
+        ])
+        self.assertEqual(ordinary["exec"]["command"][-2:], ["/bin/check-ready", "inert argument"])
         for spec in specs:
             container, = spec["containers"]
             container["command"] = RECEIVER_COMMAND
@@ -324,8 +341,25 @@ class FixtureReceiverTest(unittest.TestCase):
         literals = specs[0]["containers"][0]["env"][2:-1]
         digest = sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         self.pins[name] = replace(self.pins[name], literal_env_sha256=digest, first_open_credential=True)
-        self.assertIn("pod-2", self.verify(lambda *_: True).staged_game_session)
+        proof = self.verify(lambda *_: True).staged_game_session["pod-2"]
+        self.assertEqual(proof.readiness_command, tuple(command))
+        marker = receiver_address_marker("fixture", pod, "pod-2", "10.9.0.2", verified_receiver=proof)
+        self.assertEqual(marker["data"], {"pod-uid": "pod-2", "pod-ip": "10.9.0.2"})
         specs[2]["containers"][0]["env"][-1]["valueFrom"]["secretKeyRef"]["name"] = "ordinary-game-session-database"
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+
+    def test_first_open_lineage_rejects_unqualified_secondary_selector(self):
+        name = "game-session-service"
+        deployment, replica_set, (pod,) = self.observed[name]
+        specs = (deployment["spec"]["template"]["spec"], replica_set["spec"]["template"]["spec"], pod["spec"])
+        for spec in specs:
+            spec["containers"][0]["env"].append({
+                "name": "SPRING_PROFILES_ACTIVE", "value": FIRST_OPEN_CAPTURE_SELECTOR.split(",")[1],
+            })
+        literals = specs[0]["containers"][0]["env"]
+        digest = sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.pins[name] = replace(self.pins[name], literal_env_sha256=digest)
         with self.assertRaises(ValueError):
             self.verify(lambda *_: True)
 

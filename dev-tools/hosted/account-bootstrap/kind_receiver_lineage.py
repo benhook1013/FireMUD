@@ -12,7 +12,8 @@ from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV
 from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
 from kind_first_open_storage import first_open_database_reference, first_open_storage_environment
 from kind_receiver_deployments import (
-    FIRST_OPEN_PROFILE,
+    FIRST_OPEN_CAPTURE_SELECTOR,
+    selects_first_open_profile,
     _STAGED_READINESS_PREFIX,
     _has_authored_readiness_probe,
     has_signer_reader_gid,
@@ -232,8 +233,9 @@ def _verify_container(spec, workload, pin):
     literals = [{"name": entry["name"], "value": entry.get("value", "")} for entry in literals]
     _require(any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in literals))
     environment = {entry["name"]: entry["value"] for entry in literals}
-    profiles = environment.get("SPRING_PROFILES_INCLUDE", "").split(",")
-    _require((FIRST_OPEN_PROFILE in profiles) == pin.first_open_credential)
+    first_open_selectors = [entry for entry in literals if selects_first_open_profile(entry)]
+    expected_selector = {"name": "SPRING_PROFILES_INCLUDE", "value": FIRST_OPEN_CAPTURE_SELECTOR}
+    _require(first_open_selectors == ([expected_selector] if pin.first_open_credential else []))
     if pin.first_open_credential:
         _require(all(environment.get(name) == value for name, value in first_open_storage_environment().items()))
     if workload == "account-service":

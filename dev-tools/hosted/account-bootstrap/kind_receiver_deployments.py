@@ -33,6 +33,7 @@ _CAPTURE_ENABLED = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED"
 _CAPTURE_REQUEST = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREREQUESTID"
 _CAPTURE_CONTROLS = {_CAPTURE_PROFILE, _CAPTURE_ENABLED, _CAPTURE_REQUEST}
 FIRST_OPEN_PROFILE = "installed-play-first-open-only"
+FIRST_OPEN_CAPTURE_SELECTOR = f"{RUNTIME_CATALOG_PROFILE},{FIRST_OPEN_PROFILE}"
 _SIGNER_READER_GID = "FIREMUD_PRE_V1_SIGNER_READER_GID"
 
 # Exact staged Deployment representation: this prefix is followed by the
@@ -225,7 +226,7 @@ def catalog_capture_environment(request_id: UUID, *, first_open_only: bool = Fal
     """Render narrow capture properties compatible with the signer inventory's closed env."""
     if not isinstance(request_id, UUID) or request_id.int == 0:
         raise ValueError("Game Session catalog capture requires a nonnil UUID")
-    profile = f"{RUNTIME_CATALOG_PROFILE},{FIRST_OPEN_PROFILE}" if first_open_only else RUNTIME_CATALOG_PROFILE
+    profile = FIRST_OPEN_CAPTURE_SELECTOR if first_open_only else RUNTIME_CATALOG_PROFILE
     return (
         {"name": _CAPTURE_PROFILE, "value": profile},
         {"name": "FIREMUD_GRPC_WORKLOAD_NAMESPACE", "value": "dev"},
@@ -286,6 +287,13 @@ def has_signer_reader_gid(env):
     )
 
 
+def selects_first_open_profile(entry):
+    normalized = re.sub(r"[_.-]", "", entry["name"]).upper()
+    return normalized.startswith("SPRINGPROFILES") and FIRST_OPEN_PROFILE in {
+        profile.strip() for profile in entry["value"].split(",")
+    }
+
+
 def _authored_catalog_activation(entry):
     name = re.sub(r"[_.-]", "", entry["name"]).upper()
     return name in {
@@ -337,6 +345,8 @@ def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False
         or not _ENV_DIGEST.fullmatch(pin.literal_env_sha256)
     ):
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
+    if any(entry not in capture and selects_first_open_profile(entry) for entry in env):
+        raise ValueError(f"{name} first-OPEN profile requires the exact generated capture selector")
     if any(entry not in capture and _authored_catalog_activation(entry) for entry in env):
         raise ValueError(f"{name} runtime catalog activation requires the explicit fixture opt-in")
     # The signer stage independently validates the exact authored ACTIVE value.

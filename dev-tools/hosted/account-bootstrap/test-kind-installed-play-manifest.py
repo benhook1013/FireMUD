@@ -323,6 +323,17 @@ class InstalledPlayManifestTest(unittest.TestCase):
             "name": COORDINATION_HOLD_CLAIM, "mountPath": SOCKET_DIRECTORY, "readOnly": True,
         }, container["volumeMounts"])
 
+        competing = self.retained_postgres_with_claim(COORDINATION_HOLD_CLAIM, arguments["retained_stages"])
+        with self.assertRaisesRegex(ValueError, "Only the staged Game Session"):
+            build_installed_play_manifest(
+                **dict(arguments, retained_stages=competing["retained_stages"]), coordination_socket_owner_uid=999,
+            )
+
+    def test_coordination_claim_requires_its_enabled_receiver(self):
+        competing = self.retained_postgres_with_claim(COORDINATION_HOLD_CLAIM)
+        with self.assertRaisesRegex(ValueError, "Only the staged Game Session"):
+            build_installed_play_manifest(**competing)
+
     def test_coordination_data_pair_requires_distinct_exact_retained_stages(self):
         transport = _coordination_transport()
         namespace = self.arguments["namespace"]

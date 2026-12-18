@@ -2,6 +2,8 @@
 
 from base64 import b64encode
 
+from kind_receiver_deployments import _STAGED_READINESS_PREFIX, _has_authored_readiness_probe
+
 FIRST_OPEN_DATABASE_ROLE = "game_session_first_open"
 _FIXTURE_SCHEMA = "game_session_first_open_fixture"
 _LOCK_ROUTINE = f"{_FIXTURE_SCHEMA}.lock_run_owned_first_open_admission_representations()"
@@ -199,11 +201,16 @@ def stage_first_open_game_session_storage(deployment, password):
         env.get(name) != value for name, value in _FIRST_OPEN_ENVIRONMENT.items()
     ):
         raise ValueError("First OPEN requires the exact pinned Game Session storage environment")
+    prefix_length = len(_STAGED_READINESS_PREFIX)
+    if not _has_authored_readiness_probe(container):
+        raise ValueError("First OPEN requires the staged Game Session exec readiness guard")
+    command = container["readinessProbe"]["exec"]["command"]
+    if tuple(command[:prefix_length]) != _STAGED_READINESS_PREFIX or len(command) <= prefix_length:
+        raise ValueError("First OPEN requires the staged Game Session exec readiness guard")
+    command[prefix_length:] = [
+        "/bin/sh", "-ec", "curl -fsS http://localhost:8080/actuator/health/firstopen >/dev/null",
+    ]
     container["env"].append(first_open_database_reference())
-    probe = container["readinessProbe"]
-    for action in ("exec", "tcpSocket", "grpc", "httpGet"):
-        probe.pop(action, None)
-    probe["httpGet"] = {"path": "/actuator/health/firstopen", "port": 8080}
     return {
         "apiVersion": "v1", "kind": "Secret", "metadata": {"name": _CREDENTIAL, "namespace": namespace},
         "immutable": True, "data": {"password": b64encode(password).decode("ascii")},
