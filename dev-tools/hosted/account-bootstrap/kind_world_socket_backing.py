@@ -7,11 +7,12 @@ Docker resources or creates a Kubernetes hostPath, grants, or installations.
 
 import os
 import posixpath
-import re
 import stat
 from copy import deepcopy
 from dataclasses import dataclass
 from uuid import UUID
+
+from kind_application_inputs import valid_kind_namespace, valid_kind_node_name
 
 NODE_SOCKET_DIR = "/firemud-owner-hold"
 WORLD_SOCKET_DIR = "/run/firemud-world-installation"
@@ -20,7 +21,6 @@ WORLD_SOCKET_PATH = WORLD_SOCKET_DIR + "/" + SOCKET_NAME
 CLAIM_NAME = "world-installation-hold"
 WORLD_NAME = "world-management-service"
 _STORAGE_CLASS = "firemud-fixture-static"
-_DNS = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 @dataclass(frozen=True)
@@ -57,8 +57,8 @@ def _uid(value):
 
 def _names(namespace, node):
     _require(
-        all(type(value) is str and _DNS.fullmatch(value) for value in (namespace, node))
-        and len(namespace) <= 39,
+        type(namespace) is str and valid_kind_namespace(namespace) and len(namespace) <= 39
+        and valid_kind_node_name(node),
         "exact fixture namespace and node required",
     )
 
@@ -304,9 +304,12 @@ def verify_world_socket_backing(
     observed = read_held_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
     _witness(observed, pins["nodeUid"])
     _require(observed == retained_witness, "held World directory or socket identity changed")
-    for security in (world_spec.get("securityContext", {}), world.get("securityContext", {})):
+    pod_security = world_spec.get("securityContext", {})
+    container_security = world.get("securityContext", {})
+    if "runAsUser" in container_security or "runAsUser" in pod_security:
+        effective_uid = container_security.get("runAsUser", pod_security.get("runAsUser"))
         _require(
-            "runAsUser" not in security or security["runAsUser"] == observed.world_effective_uid,
+            effective_uid == observed.world_effective_uid,
             "World UID changed from the independently verified socket consumer",
         )
     return {

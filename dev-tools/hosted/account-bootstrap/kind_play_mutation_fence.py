@@ -45,17 +45,18 @@ def render_fence(name, node, persistent_volumes):
     ):
         raise ValueError("node and persistent volume pins must be DNS subdomains")
 
-    # The request namespace comes from the API context independently of labels.
-    cluster_name = (
-        "(request.name != '' ? request.name : "
-        "object != null ? object.metadata.name : oldObject != null ? oldObject.metadata.name : '')"
-    )
+    # Kubernetes omits empty optional AdmissionRequest fields. Only a known
+    # namespace or an API-supplied cluster object name can prove the request
+    # out of scope; an unknown or inconsistent request identity stays held.
+    has_namespace = "(has(request.namespace) && request.namespace != '')"
+    resource = "request.resource.resource"
+    cluster_resource = f"{resource} in ['namespaces', 'nodes', 'persistentvolumes']"
     scoped = (
-        f"request.namespace == '{NAMESPACE}' || (request.namespace == '' && ("
-        f"(request.resource.resource == 'namespaces' && {cluster_name} == '{NAMESPACE}') || "
-        f"(request.resource.resource == 'nodes' && {cluster_name} == {json.dumps(node)}) || "
-        f"(request.resource.resource == 'persistentvolumes' && {cluster_name} in "
-        f"{json.dumps(volumes)})))"
+        f"{cluster_resource} ? ({has_namespace} || !has(request.name) || request.name == '' || "
+        f"({resource} == 'namespaces' && request.name == '{NAMESPACE}') || "
+        f"({resource} == 'nodes' && request.name == {json.dumps(node)}) || "
+        f"({resource} == 'persistentvolumes' && request.name in {json.dumps(volumes)})) : "
+        f"(!{has_namespace} || request.namespace == '{NAMESPACE}')"
     )
     policy = {
         "apiVersion": API,

@@ -63,10 +63,8 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
               var input = input(connection);
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               sendArtifact(connection);
-              assertThat(input.readLine()).isEqualTo("CURRENT");
-              send(connection, "OK\n");
-              assertThat(input.readLine()).isEqualTo("CLOSE");
-              send(connection, "OK\n");
+              acknowledge(connection, input, "CURRENT");
+              acknowledge(connection, input, "CLOSE");
               assertThat(input.readLine()).isNull();
             }
           }
@@ -93,8 +91,7 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             var input = input(connection);
             assertThat(input.readLine()).isEqualTo("ACQUIRE");
             sendArtifact(connection);
-            assertThat(input.readLine()).isEqualTo("CLOSE");
-            send(connection, "OK\n");
+            acknowledge(connection, input, "CLOSE");
           }
         },
         path -> {
@@ -151,7 +148,7 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             var input = input(connection);
             assertThat(input.readLine()).isEqualTo("ACQUIRE");
             sendArtifact(connection);
-            assertThat(input.readLine()).isEqualTo("CURRENT");
+            readScopedCommand(input, "CURRENT");
           }
           serveHealthyReplacement(server);
         },
@@ -175,7 +172,7 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
             var input = input(connection);
             assertThat(input.readLine()).isEqualTo("ACQUIRE");
             sendArtifact(connection);
-            assertThat(input.readLine()).isEqualTo("CLOSE");
+            readScopedCommand(input, "CLOSE");
             send(connection, "ERROR\n");
             assertThat(input.readLine()).isNull();
           }
@@ -191,15 +188,24 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
         });
   }
 
+  private static String readScopedCommand(BufferedReader input, String command) throws IOException {
+    String line = input.readLine();
+    assertThat(line).matches(command + " [0-9a-f]{32}");
+    return line;
+  }
+
+  private static void acknowledge(SocketChannel connection, BufferedReader input, String command)
+      throws IOException {
+    send(connection, "OK " + readScopedCommand(input, command) + "\n");
+  }
+
   private static void serveHealthyReplacement(ServerSocketChannel server) throws IOException {
     try (var connection = server.accept()) {
       var input = input(connection);
       assertThat(input.readLine()).isEqualTo("ACQUIRE");
       sendArtifact(connection);
-      assertThat(input.readLine()).isEqualTo("CURRENT");
-      send(connection, "OK\n");
-      assertThat(input.readLine()).isEqualTo("CLOSE");
-      send(connection, "OK\n");
+      acknowledge(connection, input, "CURRENT");
+      acknowledge(connection, input, "CLOSE");
       assertThat(input.readLine()).isNull();
     }
   }

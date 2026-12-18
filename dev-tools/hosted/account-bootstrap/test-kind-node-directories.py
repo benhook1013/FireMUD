@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kind_node_directories import HeldNodeDirectories
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
@@ -21,6 +22,8 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         if os.geteuid() == 0:
             self.signer_gid = 27001 if owner_gid != 27001 else 27002
         else:
+            if not other_groups and owner_gid == 0:
+                self.skipTest("no usable non-root signer GID")
             self.signer_gid = (other_groups or [owner_gid])[0]
 
     def create(self):
@@ -73,6 +76,41 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         Path(self.temp.name, "fixture-one").mkdir(mode=0o700)
         with self.assertRaises(FileExistsError):
             self.create()
+
+    def test_catalog_writer_range_and_distinct_ownership_are_applied_to_the_catalog_only(self):
+        writer, installer = 2**31 - 1, 11000
+        arguments = (self.fd, "dev", "kind-node", "node-1", lambda: self.held)
+        with patch("kind_node_directories.os.dup") as duplicate:
+            for uid in (True, 0, 2**31):
+                with self.subTest(uid=uid), self.assertRaisesRegex(ValueError, "pinned nonroot"):
+                    HeldNodeDirectories(*arguments, signer_reader_gid=27001, catalog_writer_uid=uid)
+            duplicate.assert_not_called()
+
+        with (
+            patch("kind_node_directories.os.geteuid", return_value=installer),
+            patch("kind_node_directories.os.getegid", return_value=installer),
+            patch("kind_node_directories.os.dup", return_value=10),
+            patch("kind_node_directories.os.open", side_effect=range(11, 16)),
+            patch("kind_node_directories.os.mkdir"),
+            patch("kind_node_directories.os.close"),
+            patch("kind_node_directories.os.fchmod"),
+            patch("kind_node_directories.os.fchown") as chown,
+            patch.object(HeldNodeDirectories, "_identity"),
+        ):
+            scope = HeldNodeDirectories(*arguments, signer_reader_gid=27001, catalog_writer_uid=writer)
+            try:
+                expected = {
+                    "authored-world-source": (installer, installer),
+                    "pre-v1-jwt-secret": (installer, 27001),
+                    "pre-v1-jwks-projection": (installer, installer),
+                    CATALOG_OUTPUT_CLAIM: (writer, installer),
+                }
+                self.assertCountEqual(
+                    chown.call_args_list,
+                    [((scope.entries[name], *owner), {}) for name, owner in expected.items()],
+                )
+            finally:
+                scope.close()
 
     @unittest.skipIf(os.geteuid() == 0, "this test needs an ordinary nonroot fixture writer")
     def test_catalog_output_is_a_separate_directory_private_to_the_pinned_writer(self):

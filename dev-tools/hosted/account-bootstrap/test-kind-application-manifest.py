@@ -10,6 +10,7 @@ from kind_application_manifest import (
     FILE_REFERENCES,
     INITIAL_ADMISSION_CAPABILITY,
     RECEIVER_MARKER,
+    _configure_runtime_catalog_reader,
     build_kind_manifest,
     receiver_address_marker,
     volume_name,
@@ -58,8 +59,19 @@ def _profile():
         }
         services[name] = {key: fields[key] for key in plan["composeConfigFields"]}
         environment = services[name].get("environment", {})
-        if "FIREMUD_GRPC_WORKLOAD_NAMESPACE" in environment:
-            environment["FIREMUD_GRPC_WORKLOAD_NAMESPACE"] = "dev"
+        # Use the ordinary local-mTLS overlay values for declared inputs
+        # whose exact values the catalog reader validates; keep all other
+        # fixture data inert.
+        for key, value in {
+            "FIREMUD_GRPC_WORKLOAD_NAMESPACE": "dev",
+            "GRPC_SERVER_TLS_ENABLED": "true",
+            "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
+            "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+            "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
+            "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
+        }.items():
+            if key in environment:
+                environment[key] = value
         if environment:
             inputs["resources"].append(
                 {
@@ -172,7 +184,19 @@ class KindApplicationManifestTest(unittest.TestCase):
                 self.assertEqual(
                     json.loads(environment[0]["value"]),
                     {
-                        "spring": {"profiles": {"include": ["run-owned-kind-runtime-catalog"]}},
+                        "spring": {
+                            "profiles": {"include": ["run-owned-kind-runtime-catalog"]},
+                            "grpc": {"server": {"ssl": {
+                                "enabled": True, "secure": True, "bundle": "firemud-grpc", "client-auth": "REQUIRE",
+                            }}},
+                            "ssl": {"bundle": {"pem": {"firemud-grpc": {
+                                "keystore": {
+                                    "certificate": "file:/app/certs/client.crt",
+                                    "private-key": "file:/app/certs/client.key",
+                                },
+                                "truststore": {"certificate": "file:/app/certs/ca.crt"},
+                            }}}},
+                        },
                         "firemud": {
                             "auth": {"grpc": {"interceptor-enabled": True}},
                             "grpc": {"workload-namespace": "dev"},
@@ -205,6 +229,70 @@ class KindApplicationManifestTest(unittest.TestCase):
                         )
                 finally:
                     del settings[key], environment[key]
+
+    def test_catalog_reader_rejects_explicit_plaintext_listener_input(self):
+        for service in (
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        ):
+            with self.subTest(service=service):
+                for key in (
+                    "GRPC_SERVER_TLS_ENABLED",
+                    "GRPCSERVERTLSENABLED",
+                    "SPRING_GRPC_SERVER_SSL_ENABLED",
+                    "spring.grpc.server.ssl.enabled",
+                ):
+                    with self.assertRaisesRegex(ValueError, "runtime catalog settings collide"):
+                        _configure_runtime_catalog_reader({}, service, {"stringData": {key: "false"}})
+                for secret in (
+                    None,
+                    {"stringData": {
+                        "GRPC_SERVER_TLS_ENABLED": "true",
+                        "SPRING_GRPC_SERVER_SSL_ENABLED": "true",
+                    }},
+                ):
+                    container = {}
+                    _configure_runtime_catalog_reader(container, service, secret)
+                    (override,) = container["env"]
+                    self.assertEqual(override["name"], "SPRING_APPLICATION_JSON")
+                    settings = json.loads(override["value"])
+                    self.assertIs(settings["spring"]["grpc"]["server"]["ssl"]["enabled"], True)
+
+    def test_catalog_reader_requires_the_owned_verified_mtls_settings(self):
+        for service in (
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        ):
+            allowed = {
+                "SPRING_GRPC_SERVER_SSL_SECURE": "true",
+                "SPRING_GRPC_SERVER_SSL_BUNDLE": "firemud-grpc",
+                "SPRING_GRPC_SERVER_SSL_CLIENTAUTH": "require",
+                "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
+                "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+                "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
+                "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
+            }
+            for key, value in (
+                ("SPRING_GRPC_SERVER_SSL_SECURE", "false"),
+                ("SPRING_GRPC_SERVER_SSL_BUNDLE", "other-bundle"),
+                ("SPRING_GRPC_SERVER_SSL_CLIENTAUTH", "none"),
+                ("spring.grpc.server.ssl.client-auth", "optional"),
+                ("FIREMUD_GRPC_CA_CERT_PATH", "/fixture/other-ca.crt"),
+                ("spring.ssl.bundle.pem[firemud-grpc].truststore.certificate", "/fixture/other-ca.crt"),
+            ):
+                with self.subTest(service=service, key=key), self.assertRaisesRegex(ValueError, "settings collide"):
+                    _configure_runtime_catalog_reader({}, service, {"stringData": {key: value}})
+            container = {}
+            _configure_runtime_catalog_reader(container, service, {"stringData": allowed})
+            settings = json.loads(container["env"][0]["value"])["spring"]
+            self.assertEqual(settings["grpc"]["server"]["ssl"], {
+                "enabled": True, "secure": True, "bundle": "firemud-grpc", "client-auth": "REQUIRE",
+            })
+            pem = settings["ssl"]["bundle"]["pem"]["firemud-grpc"]
+            self.assertEqual(pem["truststore"], {"certificate": "file:/app/certs/ca.crt"})
+            self.assertEqual(pem["keystore"], {
+                "certificate": "file:/app/certs/client.crt", "private-key": "file:/app/certs/client.key",
+            })
 
     def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
@@ -430,6 +518,20 @@ class KindApplicationManifestTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "marker is reserved"):
             self.build()
+
+    def test_staged_receiver_rejects_colliding_effective_environment(self):
+        name = "game-session-service"
+        env = self.rendered["services"][name]["environment"]
+        secret = next(item for item in self.inputs["resources"]
+                      if item["metadata"]["name"] == self.inputs["environment"][name])
+        for key in ("FIREMUD_KIND_POD_IP", "FIREMUD_KIND_POD_UID"):
+            with self.subTest(key=key):
+                env[key] = secret["stringData"][key] = "not-disclosed-sentinel"
+                with self.assertRaisesRegex(ValueError, "reserved Pod identity") as caught:
+                    self.build()
+                self.assertNotIn(env[key], str(caught.exception))
+                del env[key], secret["stringData"][key]
+        self.build()
 
     def test_environment_secret_matches_current_render_without_disclosure(self):
         env = self.rendered["services"]["account-service"]["environment"]
