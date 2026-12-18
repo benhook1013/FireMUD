@@ -729,8 +729,8 @@ public class WorldLifecycleCommandServiceImpl implements WorldLifecycleCommandSe
         try {
           return readRetainedActiveFixturePreparation(request, fixtureEvidence)
               .orElseThrow(() -> unavailable);
-        } catch (RuntimeException unconfirmed) {
-          if (unconfirmed != unavailable) unavailable.addSuppressed(unconfirmed);
+        } catch (FixtureStorageUnavailableException unconfirmed) {
+          unavailable.addSuppressed(unconfirmed);
           throw unavailable;
         }
       }
