@@ -53,6 +53,11 @@ INITIAL_ADMISSION_CAPABILITY = "run:initial-admission-capability.json"
 RECEIVER_MARKER = "game-session-receiver-address"
 RECEIVER_MOUNT = "/run/firemud-kind-startup"
 RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
+# These files are projected from the existing per-run, per-workload mount.
+_CATALOG_TLS_BUNDLE = "firemud-grpc"
+_CATALOG_TLS_CA = "/app/certs/ca.crt"
+_CATALOG_TLS_CERT = "/app/certs/client.crt"
+_CATALOG_TLS_KEY = "/app/certs/client.key"
 RUNTIME_CATALOG_READERS = {
     "automation-scripting-service",
     "entity-management-service",
@@ -325,22 +330,39 @@ def _configure_runtime_catalog_reader(container, name, secret):
         "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
         "GRPCSERVERTLSENABLED": "true",
         "SPRINGGRPCSERVERSSLENABLED": "true",
+        "SPRINGGRPCSERVERSSLSECURE": "true",
+        "SPRINGGRPCSERVERSSLBUNDLE": _CATALOG_TLS_BUNDLE,
         "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
+        "FIREMUDGRPCCACERTPATH": _CATALOG_TLS_CA,
+        "FIREMUDGRPCCERTCHAINPATH": _CATALOG_TLS_CERT,
+        "FIREMUDGRPCPRIVATEKEYPATH": _CATALOG_TLS_KEY,
     }
+    client_auth_inputs = {"GRPCSERVERCLIENTAUTH", "SPRINGGRPCSERVERSSLCLIENTAUTH"}
+    fixed_inputs.update(dict.fromkeys(client_auth_inputs, "REQUIRE"))
+    bundle_input_prefixes = ("SPRINGSSLBUNDLEPEMFIREMUDGRPC", "SPRINGSSLBUNDLEJKSFIREMUDGRPC")
     observed = set()
     for key, value in projected.items():
-        normalized = re.sub(r"[_.-]", "", key).upper()
-        if incompatible_fixture_spring_profile(key, value) or (
-            normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
-        ) or (
-            normalized in fixed_inputs and (normalized in observed or value != fixed_inputs[normalized])
+        normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+        comparable = value.upper() if normalized in client_auth_inputs and isinstance(value, str) else value
+        if (
+            incompatible_fixture_spring_profile(key, value)
+            or normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
+            or normalized.startswith(bundle_input_prefixes)
+            or (normalized.startswith("SPRINGGRPCSERVERSSL") and normalized not in fixed_inputs)
+            or (normalized in fixed_inputs and (normalized in observed or comparable != fixed_inputs[normalized]))
         ):
             raise ValueError(f"{name} runtime catalog settings collide with a declared input")
         observed.add(normalized)
     settings = {
         "spring": {
             "profiles": {"include": [RUNTIME_CATALOG_PROFILE]},
-            "grpc": {"server": {"ssl": {"enabled": True}}},
+            "grpc": {"server": {"ssl": {
+                "enabled": True, "secure": True, "bundle": _CATALOG_TLS_BUNDLE, "client-auth": "REQUIRE",
+            }}},
+            "ssl": {"bundle": {"pem": {_CATALOG_TLS_BUNDLE: {
+                "keystore": {"certificate": f"file:{_CATALOG_TLS_CERT}", "private-key": f"file:{_CATALOG_TLS_KEY}"},
+                "truststore": {"certificate": f"file:{_CATALOG_TLS_CA}"},
+            }}}},
         },
         "firemud": {
             "auth": {"grpc": {"interceptor-enabled": True}},

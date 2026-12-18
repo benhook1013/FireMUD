@@ -35,7 +35,13 @@ from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInp
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
-from kind_world_socket_backing import CLAIM_NAME, WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
+from kind_world_socket_backing import CLAIM_NAME, SOCKET_NAME, WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
+
+
+def _socket_test_directory():
+    # AF_UNIX limits the encoded path, and CI TMPDIR can be deeply nested.
+    # TemporaryDirectory still creates an exclusive private directory.
+    return tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
 
 
 class InstalledPlayManifestTest(unittest.TestCase):
@@ -147,6 +153,13 @@ class InstalledPlayManifestTest(unittest.TestCase):
         self.assertIs(trust["optional"], True)
         receiver = workloads["game-session-service"]["spec"]["template"]["spec"]
         self.assertEqual(receiver["containers"][0]["command"], RECEIVER_COMMAND)
+
+    def test_assembly_rejects_duplicate_mapping_keys_in_retained_stages(self):
+        stages = self.arguments["retained_stages"]
+        duplicate = stages[0].replace(b"apiVersion: v1\n", b"apiVersion: v1\napiVersion: v1\n", 1)
+        self.assertNotEqual(stages[0], duplicate)
+        with self.assertRaisesRegex(ValueError, "duplicate YAML mapping key: apiVersion"):
+            build_installed_play_manifest(**{**self.arguments, "retained_stages": (duplicate, *stages[1:])})
 
     def test_account_projection_verifies_the_full_rendered_pod_roster(self):
         with patch(
@@ -592,10 +605,10 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         committed = Event()
         abort_test = Event()
         observed = []
-        with tempfile.TemporaryDirectory() as temp, ThreadPoolExecutor() as worker, ExitStack() as cleanup:
+        with _socket_test_directory() as temp, ThreadPoolExecutor() as worker, ExitStack() as cleanup:
             # Signal the test-only abort before the executor starts joining its worker.
             cleanup.callback(abort_test.set)
-            path = Path(temp).resolve() / "world-installation.sock"
+            path = Path(temp).resolve() / SOCKET_NAME
             pin = path.with_name("expected-digest")
 
             def verify(artifact, mounted_socket):
@@ -634,11 +647,11 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertEqual(status, b"OK")
                 artifact = reader.read(int(size))
                 self.assertEqual(pin.read_text(), "sha256:" + sha256(artifact).hexdigest() + "\n")
-                client.sendall(b"CURRENT\n")
-                self.assertEqual(reader.readline(), b"OK\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000001\n")
+                self.assertEqual(reader.readline(), b"OK CURRENT 00000000000000000000000000000001\n")
                 committed.set()
-                client.sendall(b"CLOSE\n")
-                self.assertEqual(reader.readline(), b"OK\n")
+                client.sendall(b"CLOSE 00000000000000000000000000000002\n")
+                self.assertEqual(reader.readline(), b"OK CLOSE 00000000000000000000000000000002\n")
             self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))
             self.assertFalse(path.exists())
             self.assertTrue(pin.exists())
@@ -666,7 +679,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             return raw_artifact
 
         with (
-            tempfile.TemporaryDirectory() as temp,
+            _socket_test_directory() as temp,
             patch("kind_installed_play_manifest.runpy.run_path", return_value={"produce": produce}),
             ExitStack() as owner,
             ThreadPoolExecutor() as worker,
@@ -674,7 +687,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         ):
             cleanup.callback(abort_test.set)
             root = Path(temp).resolve()
-            path = root / "world-installation.sock"
+            path = root / SOCKET_NAME
             pin = root / "expected-digest"
             publication = root / "catalogs.json"
             publication.write_bytes(fixture.exact_bytes)
@@ -715,8 +728,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 status, size = reader.readline().split()
                 self.assertEqual(status, b"OK")
                 self.assertEqual(reader.read(int(size)), raw_artifact)
-                client.sendall(b"CURRENT\n")
-                self.assertEqual(reader.readline(), b"OK\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000001\n")
+                self.assertEqual(reader.readline(), b"OK CURRENT 00000000000000000000000000000001\n")
 
                 replacement = root / "new-ordinary-publication"
                 replacement.write_bytes(fixture.exact_bytes)
@@ -726,7 +739,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertNotEqual(initial.file_identity, changed.file_identity)
                 self.assertEqual(replace(changed, file_identity=initial.file_identity), initial)
 
-                client.sendall(b"CURRENT\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000001\n")
                 self.assertEqual(reader.readline(), b"UNAVAILABLE\n")
             committed.set()
             self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))
@@ -734,8 +747,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
     def test_does_not_publish_a_pin_for_unresolved_owner_or_failed_custody(self):
         for replacement, expected in (("UNRESOLVED", "runtime owners are unresolved"), ("S1", "owner_changed")):
             manifest, stages, declarations = self.installed_inputs(replacement)
-            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as temp:
-                path = Path(temp).resolve() / "world-installation.sock"
+            with self.subTest(replacement=replacement), _socket_test_directory() as temp:
+                path = Path(temp).resolve() / SOCKET_NAME
                 verify = Mock(side_effect=ValueError("owner_changed"))
                 with self.assertRaisesRegex(ValueError, expected):
                     serve_installed_play_fixture(

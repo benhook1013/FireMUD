@@ -62,7 +62,8 @@ def install_verified_oci_image(
     def run_mutator(command, timeout):
         try:
             return _run(command, environment, timeout)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            # Losing the local waiter does not prove that the node stopped mutating.
             custody.quarantine_uncertain_mutation()
             raise
 

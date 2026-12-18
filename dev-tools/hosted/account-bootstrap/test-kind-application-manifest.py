@@ -240,6 +240,42 @@ class KindApplicationManifestTest(unittest.TestCase):
                     settings = json.loads(override["value"])
                     self.assertIs(settings["spring"]["grpc"]["server"]["ssl"]["enabled"], True)
 
+    def test_catalog_reader_requires_the_owned_verified_mtls_settings(self):
+        for service in (
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        ):
+            allowed = {
+                "SPRING_GRPC_SERVER_SSL_SECURE": "true",
+                "SPRING_GRPC_SERVER_SSL_BUNDLE": "firemud-grpc",
+                "SPRING_GRPC_SERVER_SSL_CLIENTAUTH": "require",
+                "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
+                "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+                "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
+                "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
+            }
+            for key, value in (
+                ("SPRING_GRPC_SERVER_SSL_SECURE", "false"),
+                ("SPRING_GRPC_SERVER_SSL_BUNDLE", "other-bundle"),
+                ("SPRING_GRPC_SERVER_SSL_CLIENTAUTH", "none"),
+                ("spring.grpc.server.ssl.client-auth", "optional"),
+                ("FIREMUD_GRPC_CA_CERT_PATH", "/fixture/other-ca.crt"),
+                ("spring.ssl.bundle.pem[firemud-grpc].truststore.certificate", "/fixture/other-ca.crt"),
+            ):
+                with self.subTest(service=service, key=key), self.assertRaisesRegex(ValueError, "settings collide"):
+                    _configure_runtime_catalog_reader({}, service, {"stringData": {key: value}})
+            container = {}
+            _configure_runtime_catalog_reader(container, service, {"stringData": allowed})
+            settings = json.loads(container["env"][0]["value"])["spring"]
+            self.assertEqual(settings["grpc"]["server"]["ssl"], {
+                "enabled": True, "secure": True, "bundle": "firemud-grpc", "client-auth": "REQUIRE",
+            })
+            pem = settings["ssl"]["bundle"]["pem"]["firemud-grpc"]
+            self.assertEqual(pem["truststore"], {"certificate": "file:/app/certs/ca.crt"})
+            self.assertEqual(pem["keystore"], {
+                "certificate": "file:/app/certs/client.crt", "private-key": "file:/app/certs/client.key",
+            })
+
     def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
             build_kind_manifest(

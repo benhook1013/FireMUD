@@ -133,8 +133,7 @@ def serve_installed_play_fixture(
     if socket_path.name != SOCKET_NAME:
         raise ValueError("Invalid fixture installation socket")
 
-    producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
-    inventory = runpy.run_path(str(producer))
+    inventory = _inventory_producer()
     raw = (
         manifest.sealing_bytes(
             applied_stages, loader=inventory["ClosedLoader"], limit=inventory["MAX_MANIFEST_BYTES"],
@@ -452,6 +451,11 @@ def _document(obj):
     return b"---\n" + json.dumps(obj, sort_keys=True).encode() + b"\n"
 
 
+def _inventory_producer():
+    producer = Path(__file__).resolve().parents[2] / "deploy" / "runtime-installation-inventory.py"
+    return runpy.run_path(str(producer))
+
+
 def _index_retained(namespace, stages):
     if (
         type(stages) is not tuple
@@ -461,9 +465,12 @@ def _index_retained(namespace, stages):
         )
     ):
         raise ValueError("Original explicit retained-stage bytes are required")
+    inventory = _inventory_producer()
+    if sum(map(len, stages)) > inventory["MAX_MANIFEST_BYTES"]:
+        raise ValueError("retained manifest too large")
     objects = {}
     for stage in stages:
-        for obj in yaml.safe_load_all(stage):
+        for obj in yaml.load_all(stage, Loader=inventory["ClosedLoader"]):
             kind, metadata = obj["kind"], obj["metadata"]
             identity = kind, metadata["name"]
             expected_namespace = None if kind == "PersistentVolume" else namespace
