@@ -334,10 +334,9 @@ class InstalledPlayManifestTest(unittest.TestCase):
         ) as verify:
             build_installed_play_manifest(**self.arguments)
         roster = verify.call_args.args[0]
-        self.assertEqual(len(roster), 21)
-        self.assertTrue(
-            {"postgres", "redis-coord", "redis-cache", "minio", "minio-setup"}
-            <= {pod["metadata"]["name"] for pod in roster}
+        self.assertCountEqual(
+            [pod["metadata"]["name"] for pod in roster],
+            self.arguments["mapping"]["workloads"].keys(),
         )
 
     def test_trust_and_receiver_marker_must_have_distinct_names(self):
@@ -923,27 +922,61 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         with self.assertRaises(FixtureCustodyUnavailable):
             custody.mutate_installation(lambda: None)
 
+    def captured_inventory_inputs(self, installation, fixture):
+        base, _, encoded = self.installed_inputs()
+        declarations = json.loads(encoded)
+        declarations["inputBindings"] = {
+            **declarations["inputBindings"], **installation["inputBindings"],
+        }
+        declarations["members"] = installation["members"]
+        workloads = {}
+        for member in declarations["members"]:
+            name = member["workloadName"]
+            member.update(workloadApiVersion="apps/v1", workloadKind="Deployment",
+                          workloadNamespace="dev", containerKind="APPLICATION")
+            for family in member["families"]:
+                family["cleanupContract"] = {
+                    key: f"fixture/{key}/v1"
+                    for key in ("operation", "requestIdentity", "acknowledgement", "retention")
+                }
+            workloads[name] = yaml.safe_dump({
+                "apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": name, "namespace": "dev"},
+                "spec": {"template": {"spec": {"containers": [{
+                    "name": member["containerName"],
+                    "image": "example.invalid/fixture@sha256:" + "a" * 64,
+                }]}}},
+            }, explicit_start=True).encode()
+        manifest = replace(base, workload_stages=workloads, catalog_capture_request_id=fixture.request_id)
+        stages = (manifest.input_stage, *workloads.values())
+        return manifest, stages, json.dumps(declarations).encode()
+
+    def produce_captured_inventory(self, stages, declarations):
+        producer = Path(__file__).resolve().parents[2] / "deploy/runtime-installation-inventory.py"
+        return runpy.run_path(str(producer))["produce"](b"".join(stages), declarations)
+
+    def test_real_inventory_producer_binds_all_captured_owners(self):
+        installation, fixture = self.captured_installation()
+        _, stages, declarations = self.captured_inventory_inputs(installation, fixture)
+        artifact = json.loads(self.produce_captured_inventory(stages, declarations))
+        self.assertCountEqual(
+            [item["workloadName"] for item in artifact["members"]],
+            [item["workloadName"] for item in installation["members"]],
+        )
+        _verify_catalog_bindings(artifact, fixture.request_id, fixture)
+
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() != 0, "requires a nonroot POSIX fixture writer")
     def test_capture_current_rejects_only_changed_publication_identity(self):
         installation, fixture = self.captured_installation()
-        installation.update(environment="local-dev", namespace="dev")
-        raw_artifact = json.dumps(installation).encode()
-        manifest, stages, declarations = self.installed_inputs()
-        manifest = replace(manifest, catalog_capture_request_id=fixture.request_id)
+        manifest, stages, declarations = self.captured_inventory_inputs(installation, fixture)
+        raw_artifact = self.produce_captured_inventory(stages, declarations)
         custody = FixtureInstallationCustody("controlled-catalog-currentness")
         installed = custody.mutate_installation(lambda: stages)
         listening, committed, abort_test = Event(), Event(), Event()
 
-        # Existing tests cover parsing the installation inventory. Here only the
-        # producer's inert bytes are supplied; digest binding, readback and socket are real.
-        def produce(rendered, declared):
-            self.assertEqual(rendered, b"".join(stages))
-            self.assertEqual(declared, declarations)
-            return raw_artifact
-
+        served_file_identities = []
         with (
             _socket_test_directory() as temp,
-            patch("kind_installed_play_manifest.runpy.run_path", return_value={"produce": produce}),
             ExitStack() as owner,
             ThreadPoolExecutor() as worker,
             ExitStack() as cleanup,
@@ -965,6 +998,11 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     writer_uid=os.geteuid(), verify_current_writer=lambda: fixture.writer,
                 )
 
+            def read_served_capture():
+                result = read_capture()
+                served_file_identities.append(result.file_identity)
+                return result
+
             def verify_installation(artifact, mounted_socket):
                 self.assertEqual(artifact, raw_artifact)
                 self.assertEqual(mounted_socket, path)
@@ -981,7 +1019,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             future = worker.submit(
                 serve_installed_play_fixture, custody, manifest, installed, declarations,
                 socket_path=path, operation_id="operation", verify_installation=verify_installation,
-                verify_terminal=read_terminal, read_catalog_capture=read_capture,
+                verify_terminal=read_terminal, read_catalog_capture=read_served_capture,
             )
             self.assertTrue(listening.wait(5), "Capture-enabled listener never published its pin")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client, client.makefile("rb") as reader:
@@ -1002,8 +1040,9 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertNotEqual(initial.file_identity, changed.file_identity)
                 self.assertEqual(replace(changed, file_identity=initial.file_identity), initial)
 
-                client.sendall(b"CURRENT 00000000000000000000000000000001\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000003\n")
                 self.assertEqual(reader.readline(), b"UNAVAILABLE\n")
+                self.assertIn(changed.file_identity, served_file_identities)
             committed.set()
             self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))
 
