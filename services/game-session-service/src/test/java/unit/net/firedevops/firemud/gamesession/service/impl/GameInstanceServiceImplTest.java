@@ -508,7 +508,13 @@ class GameInstanceServiceImplTest {
         new StartSessionRequest(
             1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
     AtomicReference<WorldInstanceLifecycleSnapshot> worldState = configureRunOwnedWorld(request);
-    doThrow(Status.DEADLINE_EXCEEDED.asRuntimeException())
+    var transportFailure = Status.DEADLINE_EXCEEDED.asRuntimeException();
+    doThrow(transportFailure)
+        .doAnswer(invocation ->
+            net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse
+                .newBuilder()
+                .setWorldInstance(worldState.get())
+                .build())
         .when(worldManagementClient)
         .activatePreparedWorldInstance(1L, 10L, 1L);
 
@@ -518,6 +524,7 @@ class GameInstanceServiceImplTest {
             () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
 
     assertEquals("world activation authority unavailable", pending.getMessage());
+    assertEquals(transportFailure, pending.getCause());
     assertEquals("STARTING", store.get(10L).getStatus());
     assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
     assertNull(store.get(10L).getRunOwnedStartActiveEpoch());
@@ -531,8 +538,41 @@ class GameInstanceServiceImplTest {
     assertEquals(2L, resumed.activeLifecycleEpoch());
     assertEquals(1, store.size());
     assertEquals("RUNNING", store.get(10L).getStatus());
-    verify(worldManagementClient, times(1)).activatePreparedWorldInstance(1L, 10L, 1L);
+    verify(worldManagementClient, times(2)).activatePreparedWorldInstance(1L, 10L, 1L);
     verify(repository, never()).deleteById(10L);
+  }
+
+  @Test
+  void runOwnedInitialLaunchKeepsStartingAfterExplicitActivationRefusal() {
+    StartSessionRequest request =
+        new StartSessionRequest(
+            1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
+    configureRunOwnedWorld(request);
+    doReturn(
+            net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse
+                .newBuilder()
+                .setError(
+                    net.firedevops.firemud.shared.v1.ErrorDetail.newBuilder()
+                        .setCode("WORLD_ACTIVATION_REFUSED")
+                        .setMessage("activation refused")
+                        .build())
+                .build())
+        .when(worldManagementClient)
+        .activatePreparedWorldInstance(1L, 10L, 1L);
+
+    IllegalStateException refused =
+        assertThrows(
+            IllegalStateException.class,
+            () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
+
+    assertEquals("WORLD_ACTIVATION_REFUSED: activation refused", refused.getMessage());
+    assertEquals("STARTING", store.get(10L).getStatus());
+    assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
+    assertNull(store.get(10L).getRunOwnedStartActiveEpoch());
+    verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
+    var states = ArgumentCaptor.forClass(GameInstanceDto.class);
+    verify(stateService).saveState(states.capture());
+    assertEquals("STARTING", states.getValue().status());
   }
 
   @Test
