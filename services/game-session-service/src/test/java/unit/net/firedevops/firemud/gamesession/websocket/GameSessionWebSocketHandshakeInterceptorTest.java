@@ -127,6 +127,7 @@ class GameSessionWebSocketHandshakeInterceptorTest {
             writeBinding("stale", "project", "claim", pin),
             writeBinding("active", "stale", "claim", pin),
             writeBinding("active", "project", "stale", pin),
+            writeBinding("active", "project", "claim", pin, "{}\n"),
             writeBinding("active", "project", "claim", certificateDigest(new byte[] {6})))) {
       assertFixtureRefused(
           new GameSessionWebSocketHandshakeInterceptor(
@@ -202,13 +203,19 @@ class GameSessionWebSocketHandshakeInterceptorTest {
   }
 
   private Path writeBinding(String run, String project, String claim, String pin) throws Exception {
+    return writeBinding(run, project, claim, pin, "");
+  }
+
+  private Path writeBinding(String run, String project, String claim, String pin, String trailing)
+      throws Exception {
     var binding = Files.createTempFile(bindingDirectory, "binding-", ".json");
     Files.writeString(
         binding,
         """
         {"runId":"%s","composeProjectName":"%s","claimDigest":"%s","fixtureWebSocketCertificateSha256":"%s"}%n\
         """
-            .formatted(run, project, claim, pin));
+                .formatted(run, project, claim, pin)
+            + trailing);
     var dos = Files.getFileAttributeView(binding, DosFileAttributeView.class);
     if (Files.getFileAttributeView(binding, PosixFileAttributeView.class) == null && dos != null) {
       readOnlyDosBindings.add(dos);

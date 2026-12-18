@@ -16,11 +16,11 @@ from kind_first_open_storage import (
     first_open_storage_environment,
 )
 from kind_receiver_deployments import (
-    FIRST_OPEN_CAPTURE_SELECTOR,
-    selects_first_open_profile,
     _STAGED_READINESS_PREFIX,
+    FIRST_OPEN_CAPTURE_SELECTOR,
     _has_authored_readiness_probe,
     has_signer_reader_gid,
+    selects_first_open_profile,
     stage_protected_pod_uid,
     valid_receiver_startup_projection,
 )

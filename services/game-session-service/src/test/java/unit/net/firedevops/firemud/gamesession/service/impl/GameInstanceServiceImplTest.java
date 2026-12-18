@@ -1713,20 +1713,19 @@ class GameInstanceServiceImplTest {
   void stopCompensationRetainsTheCurrentScriptPinInSqlAndProjection() {
     persistExisting(10L, 1L, "v1", "old-patch", 42L, "RUNNING", 100L, 7L, "old-pin");
     when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
-        .thenAnswer(
-            invocation -> {
-              var current = store.get(10L);
-              current.setScriptPatchVersion("new-patch");
-              current.setScriptPinEpoch(8L);
-              current.setScriptPatchPinnedControlPlaneRequestId("new-pin");
-              return net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse
-                  .newBuilder()
-                  .setError(
-                      net.firedevops.firemud.shared.v1.ErrorDetail.newBuilder()
-                          .setCode("WORLD_LIFECYCLE_UNAVAILABLE")
-                          .setMessage("lifecycle read failed"))
-                  .build();
-            });
+        .thenAnswer(invocation -> {
+          var current = store.get(10L);
+          current.setScriptPatchVersion("new-patch");
+          current.setScriptPinEpoch(8L);
+          current.setScriptPatchPinnedControlPlaneRequestId("new-pin");
+          return net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse
+              .newBuilder()
+              .setError(
+                  net.firedevops.firemud.shared.v1.ErrorDetail.newBuilder()
+                      .setCode("WORLD_LIFECYCLE_UNAVAILABLE")
+                      .setMessage("lifecycle read failed"))
+              .build();
+        });
 
     assertThrows(IllegalStateException.class, () -> service.stopSession(10L));
 
@@ -1757,6 +1756,57 @@ class GameInstanceServiceImplTest {
     assertEquals("world lifecycle authority unavailable", error.getMessage());
     assertEquals("lifecycle read timed out", error.getCause().getMessage());
     assertEquals("RUNNING", store.get(10L).getStatus());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void stopRereadsOnlyTheSameRetainedRequestWhenWorldIsTerminating(boolean sameRequest) {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    UUID requestId = UUID.randomUUID();
+    store.get(10L).setStopRequestId(requestId);
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenAnswer(invocation -> {
+          // Model a durable update between the initial snapshot and the World response.
+          store.get(10L).setStopExpectedActiveEpoch(7L);
+          if (!sameRequest) {
+            store.get(10L).setStopRequestId(UUID.randomUUID());
+          }
+          return GetWorldInstanceLifecycleResponse.newBuilder()
+              .setWorldInstance(
+                  WorldInstanceLifecycleSnapshot.newBuilder()
+                      .setTenantId("1")
+                      .setGameInstanceId("10")
+                      .setLifecycleEpoch(8L)
+                      .setStatus(
+                          WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATING))
+              .build();
+        });
+
+    if (sameRequest) {
+      when(worldManagementClient.terminateWorldInstance(
+              1L, 10L, 7L, "session-stop-" + requestId, "session stop requested"))
+          .thenReturn(
+              TerminateWorldInstanceResponse.newBuilder()
+                  .setWorldInstance(
+                      WorldInstanceLifecycleSnapshot.newBuilder()
+                          .setTenantId("1")
+                          .setGameInstanceId("10")
+                          .setLifecycleEpoch(9L)
+                          .setStatus(
+                              WorldInstanceLifecycleStatus
+                                  .WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED))
+                  .build());
+      assertEquals("STOPPED", service.stopSession(10L).status());
+      verify(worldManagementClient)
+          .terminateWorldInstance(
+              1L, 10L, 7L, "session-stop-" + requestId, "session stop requested");
+    } else {
+      LifecycleOutcomeException changed =
+          assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+      assertEquals("SESSION_STOP_CHANGED", changed.code());
+      verify(worldManagementClient, never())
+          .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+    }
   }
 
   @Test

@@ -9,7 +9,13 @@ from uuid import UUID, uuid4
 
 from kind_application_custody import OwnerImageIdentity, verify_fixed_pod_incarnations
 from kind_coordination_tls import (
-    GAME_SESSION_PREFIX, PRIMARY_HOST, REDIS_IMAGE, REDIS_PORT, REDIS_ROOT, REPLICA_HOST, CoordinationTransport,
+    GAME_SESSION_PREFIX,
+    PRIMARY_HOST,
+    REDIS_IMAGE,
+    REDIS_PORT,
+    REDIS_ROOT,
+    REPLICA_HOST,
+    CoordinationTransport,
 )
 from kind_endpoint_readback import (
     _complete_items,

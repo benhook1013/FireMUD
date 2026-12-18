@@ -14,11 +14,11 @@ from kind_coordination_tls import (
     ACCOUNT_PREFIX,
     ENDPOINT,
     GAME_SESSION_PREFIX,
+    PRIMARY_HOST,
     REDIS_ROOT,
     REPLICA_HOST,
     REPLICA_PRINCIPAL,
     OwnerProbeInput,
-    PRIMARY_HOST,
     PinnedInputs,
     ReplicaInput,
     RunScope,
@@ -285,7 +285,7 @@ class CoordinationPublicKeyIdentityTest(unittest.TestCase):
                 if duplicate:
                     identities[duplicate] = identities["ca"]
 
-                def checked_metadata(_directory, *args):
+                def checked_metadata(_directory, *args, identities=identities):
                     if args[0] == "verify":
                         return b""
                     if args[-1] == "basicConstraints":

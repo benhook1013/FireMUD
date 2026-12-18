@@ -220,6 +220,13 @@ class AccountGameplayAuthenticateReceiverTest {
                   .getAuthToken()
                   .equals(new String(authenticated.compactJwtBytes(), StandardCharsets.US_ASCII)))
           .isTrue();
+      when(materializerOwner.expectedNamespaceUid()).thenReturn(REQUEST_ID.toString());
+      var stale = new Observed();
+      context.run(() -> adapter.authenticate(request, stale));
+      assertFailure(stale, Status.Code.PERMISSION_DENIED, "PERMISSION_DENIED");
+      verify(request, never()).getEmail();
+      verify(request, never()).getPassword();
+
       var captured = ArgumentCaptor.forClass(CanonicalGameplayLoginRequest.class);
       verify(owner).authenticate(captured.capture(), eq(workload), eq(verifier));
       assertThat(captured.getValue().sourceContext().transportClass())
