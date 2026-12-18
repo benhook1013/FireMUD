@@ -52,7 +52,8 @@ def _read_current_resource_list(kube, resources):
     return json.loads(subprocess.check_output(command, timeout=timeout))
 
 
-def _read_current_mounted_digest(command):
+def _read_owned_content(command):
+    # Outside the serial CURRENT scope this retains the preflight timeout.
     return subprocess.check_output(command, timeout=current_read_seconds(15))
 
 
@@ -215,13 +216,13 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         current = root_digest
         for _ in range(5):
             assert re.fullmatch(r"sha256:[0-9a-f]{64}", current) and current not in seen
-            data = run(command + [current])
+            data = _read_owned_content(command + [current])
             assert digest(data) == current
             seen.add(current)
             document = json.loads(data)
             if "config" in document:
                 config = document["config"]["digest"]
-                raw_config = run(command + [config])
+                raw_config = _read_owned_content(command + [config])
                 assert digest(raw_config) == config
                 config_document = json.loads(raw_config)
                 assert (config_document["os"], config_document["architecture"]) == ("linux", "amd64")
@@ -331,7 +332,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         return roster
 
     def mounted_file_digests(command, paths, *, current_scope=False):
-        invoke = _read_current_mounted_digest if current_scope else run
+        invoke = _read_owned_content if current_scope else run
         rows = invoke(command + ["sha256sum", *paths]).decode().splitlines()
         columns = (row.split("  ", 1) for row in rows)
         values = {path: fingerprint for fingerprint, path in columns}
@@ -529,7 +530,8 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
 
         return wait_for_publication(observe, seconds=100), retained_backing
 
-    def observe_world_socket(node_uid, node_path, socket):
+    def observe_world_socket(node_uid, node_path, socket, *, current_scope=False):
+        invoke = _read_owned_content if current_scope else run
         assert (node_uid, node_path, socket) == (world_socket["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
         native = home / SOCKET_NAME
         local = (home.stat(), native.lstat())
@@ -542,13 +544,13 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             strict=True,
         ):
             args = ["stat", "-c", "%d:%i:%u:%a"]
-            row = run(node_exec + args + [host_path])
-            assert row == run(kube + ["exec", "world-management-service", "--"] + args + [pod_path])
+            row = invoke(node_exec + args + [host_path])
+            assert row == invoke(kube + ["exec", "world-management-service", "--"] + args + [pod_path])
             dev, ino, uid, mode = row.decode().strip().split(":")
             assert (int(ino), int(uid)) == (original.st_ino, os.getuid())
             quantities.append(((int(dev), int(ino)), int(mode, 8)))
         [(directory, directory_mode), (socket_identity, socket_mode)] = quantities
-        uid = int(run(kube + ["exec", "world-management-service", "--", "id", "-u"]).strip())
+        uid = int(invoke(kube + ["exec", "world-management-service", "--", "id", "-u"]).strip())
         return OwnerSocketWitness(node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, uid)
 
     def pg(owner, statement, fields, *, restricted=False, read_only=True, deadline=None):
@@ -761,7 +763,10 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             assert mounted_file_digests(node_exec, files, current_scope=True) == files, (
                 "Installed materialized inputs changed under the hold"
             )
-            witness = observe_world_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
+            def read_current_socket(node_uid, node_path, socket):
+                return observe_world_socket(node_uid, node_path, socket, current_scope=True)
+
+            witness = read_current_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
             retained.setdefault("witness", witness)
             verify_world_socket_backing(
                 namespace="dev",
@@ -773,7 +778,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 claim_read=observed[("PersistentVolumeClaim", "dev", "world-installation-hold")],
                 world_pod=observed[("Pod", "dev", "world-management-service")],
                 retained_witness=retained["witness"],
-                read_held_socket=observe_world_socket,
+                read_held_socket=read_current_socket,
             )
             if not (root / "consumed-installation.json").exists():
                 (root / "consumed-installation.json").write_bytes(artifact)
