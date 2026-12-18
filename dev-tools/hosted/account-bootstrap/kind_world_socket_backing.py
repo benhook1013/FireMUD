@@ -57,7 +57,7 @@ def _uid(value):
 
 def _names(namespace, node):
     _require(
-        type(namespace) is str and valid_kind_namespace(namespace) and len(namespace) <= 39
+        type(namespace) is str and valid_kind_namespace(namespace)
         and valid_kind_node_name(node),
         "exact fixture namespace and node required",
     )

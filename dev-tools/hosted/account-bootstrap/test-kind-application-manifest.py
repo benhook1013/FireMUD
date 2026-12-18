@@ -606,6 +606,27 @@ class KindApplicationManifestTest(unittest.TestCase):
         pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "redis-cache")
         self.assertEqual(pod["spec"]["containers"][0]["envFrom"], [{"secretRef": {"name": "env-redis-cache"}}])
 
+    def test_game_session_projected_mtls_requires_readable_effective_modes(self):
+        name = "game-session-service"
+        identifier = volume_name(f"run:certificates/workloads/{name}")
+        volume = next(vol for vol in self.inputs["podVolumes"][name] if vol["name"] == identifier)
+        config = volume["configMap"]
+        config["defaultMode"] = 0o400
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+        synthetic = next(obj for obj in self.inputs["resources"] if obj["metadata"]["name"] == identifier)
+        paths = ("client.crt", "client.key", "ca.crt")
+        synthetic["data"] = {path: "inert" for path in paths}
+        config["items"] = []
+        config["defaultMode"] = 0o444
+        self.assertTrue(self.build())
+        config["defaultMode"] = 0o400
+        config["items"] = [{"key": path, "path": path, "mode": 0o444} for path in paths]
+        self.assertTrue(self.build())
+        config["items"][1]["mode"] = 0o400
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+
     def test_complete_fixed_pod_manifest(self):
         manifest = self.build()
         pods = {resource["metadata"]["name"]: resource for resource in manifest if resource["kind"] == "Pod"}
@@ -629,8 +650,10 @@ class KindApplicationManifestTest(unittest.TestCase):
                 declared_mounts[path] = False
             if name == "game-session-service":
                 declared_mounts["/run/firemud-kind-startup"] = True
+            actual_mounts = container.get("volumeMounts", [])
+            self.assertEqual(len(actual_mounts), len(declared_mounts), name)
             self.assertEqual(
-                {mount["mountPath"]: mount.get("readOnly", False) for mount in container.get("volumeMounts", [])},
+                {mount["mountPath"]: mount.get("readOnly", False) for mount in actual_mounts},
                 declared_mounts,
                 name,
             )

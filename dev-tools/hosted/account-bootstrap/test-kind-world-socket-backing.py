@@ -78,6 +78,28 @@ class WorldSocketManifestTest(unittest.TestCase):
             world_pod=self.mounted, retained_witness=self.witness, read_held_socket=read_held_socket,
         )
 
+    def test_long_names_retain_exact_manifest_identity(self):
+        for length in (40, 63):
+            with self.subTest(length=length):
+                namespace = "w" * length
+                pv, claim = world_socket_backing(namespace, "fixture-node", enabled=True)
+                expected = f"{namespace}-{CLAIM_NAME}"
+                self.assertEqual(expected, pv["metadata"]["name"])
+                self.assertEqual(expected, claim["spec"]["volumeName"])
+                self.assertEqual(namespace, pv["spec"]["claimRef"]["namespace"])
+                self.assertEqual(namespace, claim["metadata"]["namespace"])
+
+    def test_namespace_and_node_remain_single_dns_labels(self):
+        for namespace, node in (
+            ("w" * 64, "fixture-node"),
+            ("world.example", "fixture-node"),
+            ("world", "fixture.node"),
+            ("world", "n" * 64),
+        ):
+            with self.subTest(namespace=namespace, node=node):
+                with self.assertRaisesRegex(ValueError, "exact fixture namespace and node required"):
+                    world_socket_backing(namespace, node, enabled=True)
+
     def test_default_off_and_exact_opt_in_static_mount(self):
         self.assertEqual(world_socket_backing(self.namespace, self.node), ())
         self.assertEqual(with_world_socket_backing(self.pod, self.namespace), self.pod)
