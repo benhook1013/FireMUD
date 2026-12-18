@@ -12,7 +12,6 @@ from kind_endpoint_readback import (
 )
 from kind_receiver_lineage import VerifiedGameSessionPod
 
-
 EXPECTED_ENDPOINT_PORTS = {
     "postgres": 5432,
     "redis-coord": 6379,
