@@ -241,6 +241,7 @@ def serve_installed_play_fixture(
     operation_id: UUID,
     verify_installation,
     read_first_open_sql,
+    read_first_open_sql_until=None,
     read_game_session_runtime_sql=None,
     read_catalog_capture=None,
     after_terminal=None,
@@ -308,6 +309,11 @@ def serve_installed_play_fixture(
     def verify_terminal():
         return read_committed_first_open(read_first_open_sql, operation_id, digest)
 
+    def verify_terminal_until(deadline):
+        return read_committed_first_open(
+            lambda *args: read_first_open_sql_until(deadline, *args), operation_id, digest,
+        )
+
     def check_players(terminal):
         if terminal[2] != "committed":
             raise ValueError("Protected PLAY requires an independently committed first OPEN")
@@ -345,7 +351,8 @@ def serve_installed_play_fixture(
         operation_id=str(operation_id),
         digest=digest,
         verify_installation=verify_current,
-        verify_terminal=verify_terminal,
+        verify_terminal=verify_terminal if read_first_open_sql_until is None else verify_terminal_until,
+        terminal_deadline=read_first_open_sql_until is not None,
         # First OPEN runs separate, bounded World preparation and activation calls under this owner.
         total_seconds=180 if manifest.first_open_only else 120,
         idle_seconds=15 if manifest.first_open_only else 5,

@@ -24,6 +24,7 @@ from kind_first_open_lifecycle import first_open_owner_families
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
+from kind_serial_hold import current_read_seconds, terminal_read_seconds
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
@@ -38,6 +39,23 @@ from kind_world_socket_backing import (
 from native_owner_migrations import first_open_migration_bindings
 
 _HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
+
+
+def _read_current_resource_list(kube, resources):
+    timeout = current_read_seconds(15)
+    request_ms = min(8_000, int(timeout * 1_000))
+    if request_ms <= 0:
+        raise TimeoutError("native CURRENT resource-list budget exhausted")
+    command = [
+        f"--request-timeout={request_ms}ms" if arg == "--request-timeout=8s" and request_ms < 8_000 else arg
+        for arg in kube
+    ] + ["get", *resources, "-o", "json"]
+    return json.loads(subprocess.check_output(command, timeout=timeout))
+
+
+def _read_owned_content(command):
+    # Outside the serial CURRENT scope this retains the preflight timeout.
+    return subprocess.check_output(command, timeout=current_read_seconds(15))
 
 
 def application_endpoint_witness(resource, services, pods, node):
@@ -174,7 +192,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             )
         return expected == live
 
-    def actual_objects():
+    def actual_objects(*, current_scope=False):
         # The fixture administrator owns this one cluster. No returned payload is printed.
         items = {}
         for resources in (
@@ -183,7 +201,13 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             ),
             ("nodes,persistentvolumes,namespaces,clusterroles,clusterrolebindings",),
         ):
-            items.update({oid(x): x for x in read(*resources)["items"]})
+            if current_scope:
+                # These existing GETs never mutate. Preserve the kube API cap
+                # and reap the local child when the owner has less time left.
+                observed = _read_current_resource_list(kube, resources)
+            else:
+                observed = read(*resources)
+            items.update({oid(x): x for x in observed["items"]})
         return items
 
     @lru_cache(maxsize=32)
@@ -193,13 +217,13 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         current = root_digest
         for _ in range(5):
             assert re.fullmatch(r"sha256:[0-9a-f]{64}", current) and current not in seen
-            data = run(command + [current])
+            data = _read_owned_content(command + [current])
             assert digest(data) == current
             seen.add(current)
             document = json.loads(data)
             if "config" in document:
                 config = document["config"]["digest"]
-                raw_config = run(command + [config])
+                raw_config = _read_owned_content(command + [config])
                 assert digest(raw_config) == config
                 config_document = json.loads(raw_config)
                 assert (config_document["os"], config_document["architecture"]) == ("linux", "amd64")
@@ -308,8 +332,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             )
         return roster
 
-    def mounted_file_digests(command, paths):
-        rows = run(command + ["sha256sum", *paths]).decode().splitlines()
+    def mounted_file_digests(command, paths, *, current_scope=False):
+        invoke = _read_owned_content if current_scope else run
+        rows = invoke(command + ["sha256sum", *paths]).decode().splitlines()
         columns = (row.split("  ", 1) for row in rows)
         values = {path: fingerprint for fingerprint, path in columns}
         assert set(values) == set(paths) and len(rows) == len(paths)
@@ -506,7 +531,8 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
 
         return wait_for_publication(observe, seconds=100), retained_backing
 
-    def observe_world_socket(node_uid, node_path, socket):
+    def observe_world_socket(node_uid, node_path, socket, *, current_scope=False):
+        invoke = _read_owned_content if current_scope else run
         assert (node_uid, node_path, socket) == (world_socket["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
         native = home / SOCKET_NAME
         local = (home.stat(), native.lstat())
@@ -519,16 +545,18 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             strict=True,
         ):
             args = ["stat", "-c", "%d:%i:%u:%a"]
-            row = run(node_exec + args + [host_path])
-            assert row == run(kube + ["exec", "world-management-service", "--"] + args + [pod_path])
+            row = invoke(node_exec + args + [host_path])
+            assert row == invoke(kube + ["exec", "world-management-service", "--"] + args + [pod_path])
             dev, ino, uid, mode = row.decode().strip().split(":")
             assert (int(ino), int(uid)) == (original.st_ino, os.getuid())
             quantities.append(((int(dev), int(ino)), int(mode, 8)))
         [(directory, directory_mode), (socket_identity, socket_mode)] = quantities
-        uid = int(run(kube + ["exec", "world-management-service", "--", "id", "-u"]).strip())
+        uid = int(invoke(kube + ["exec", "world-management-service", "--", "id", "-u"]).strip())
         return OwnerSocketWitness(node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, uid)
 
-    def pg(owner, statement, fields, *, restricted=False, read_only=True):
+    def pg(owner, statement, fields, *, restricted=False, read_only=True, deadline=None):
+        if deadline is not None and not read_only:
+            raise ValueError("terminal deadline applies only to native read-only SQL")
         schema = owner.replace("-", "_")
         role = "game_session_first_open" if restricted else schema
         password = (
@@ -557,11 +585,23 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         ]
         bindings = [f"--set={key}={value}" for key, value in fields.items()]
         opening = "BEGIN READ ONLY;" if read_only else "BEGIN;"
-        payload = f"{password}\n{opening}\n{statement}\nCOMMIT;\n".encode()
-        return run(args + bindings, payload).decode().strip()
+        if deadline is None:
+            payload = f"{password}\n{opening}\n{statement}\nCOMMIT;\n".encode()
+            return run(args + bindings, payload).decode().strip()
+        timeout = terminal_read_seconds(deadline, 15)
+        # Bound the read on the PostgreSQL side as well as reaping local kubectl.
+        statement_ms = int(timeout * 1_000)
+        if statement_ms <= 0:
+            raise TimeoutError("native terminal SQL budget exhausted")
+        payload = (f"{password}\n{opening}\nSET LOCAL statement_timeout = {statement_ms};\n"
+                   f"{statement}\nCOMMIT;\n").encode()
+        return subprocess.check_output(args + bindings, input=payload, timeout=timeout).decode().strip()
 
-    def fence_probe(policy):
-        return read_fence_status(root, encoded(denial_probe(policy)))
+    def fence_probe(policy, *, current_scope=False):
+        args = root, encoded(denial_probe(policy))
+        if current_scope:
+            return read_fence_status(*args, remaining=current_read_seconds)
+        return read_fence_status(*args)
 
     request = UUID((root / "catalog-request").read_text().strip())
     operation = UUID(json.loads((root / "capability.json").read_bytes())["operationId"])
@@ -599,9 +639,15 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 break
             time.sleep(0.25)
 
-        def check_fence():
-            observed = tuple(read(f["kind"].lower(), f["metadata"]["name"]) for f in fence)
-            verify_fence(fence, observed, *fence_identities, fence_probe(fence[0]))
+        def check_fence(*, current_scope=False):
+            def read_fence_object(item):
+                resources = item["kind"].lower(), item["metadata"]["name"]
+                if current_scope:
+                    return _read_current_resource_list(kube, resources)
+                return read(*resources)
+
+            observed = tuple(read_fence_object(item) for item in fence)
+            verify_fence(fence, observed, *fence_identities, fence_probe(fence[0], current_scope=current_scope))
 
         check_fence()
         observed = actual_objects()
@@ -701,17 +747,20 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
 
         def verify_installation(artifact, path):
             assert path == home / SOCKET_NAME
-            check_fence()
-            observed = actual_objects()
+            check_fence(current_scope=True)
+            observed = actual_objects(current_scope=True)
             assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
             assert observe_application_endpoints(observed, lineage) == application_routes, (
                 "Installed application endpoints changed under the hold"
             )
             files = mounted_inputs["files"]
-            assert mounted_file_digests(node_exec, files) == files, (
+            assert mounted_file_digests(node_exec, files, current_scope=True) == files, (
                 "Installed materialized inputs changed under the hold"
             )
-            witness = observe_world_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
+            def read_current_socket(node_uid, node_path, socket):
+                return observe_world_socket(node_uid, node_path, socket, current_scope=True)
+
+            witness = read_current_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
             retained.setdefault("witness", witness)
             verify_world_socket_backing(
                 namespace="dev",
@@ -723,7 +772,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 claim_read=observed[("PersistentVolumeClaim", "dev", "world-installation-hold")],
                 world_pod=observed[("Pod", "dev", "world-management-service")],
                 retained_witness=retained["witness"],
-                read_held_socket=observe_world_socket,
+                read_held_socket=read_current_socket,
             )
             if not (root / "consumed-installation.json").exists():
                 (root / "consumed-installation.json").write_bytes(artifact)
@@ -795,6 +844,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             operation_id=operation,
             verify_installation=verify_installation,
             read_first_open_sql=pg,
+            read_first_open_sql_until=lambda deadline, *args: pg(*args, deadline=deadline),
             read_game_session_runtime_sql=lambda *args: pg(*args, restricted=True),
             read_catalog_capture=lambda: catalog(actual_objects(), retained_backing=retained_catalog_backing),
             after_terminal=check_clients,
