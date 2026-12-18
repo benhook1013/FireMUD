@@ -62,9 +62,11 @@ def install_verified_oci_image(
     def run_mutator(command, timeout):
         try:
             return _run(command, environment, timeout)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyboardInterrupt):
-            # A local CLI exit or interruption does not establish that the
-            # node operation was never dispatched or has stopped.
+        except (
+            subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyboardInterrupt, UnicodeDecodeError,
+        ):
+            # Text decoding can fail after launch and before checking exit
+            # status. None of these errors prove the node operation stopped.
             custody.quarantine_uncertain_mutation()
             raise
 

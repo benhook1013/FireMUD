@@ -125,7 +125,10 @@ def _descriptor_field_spelling(document: dict) -> None:
 def _schema(document: dict, media_type: str) -> None:
     _require_canonical_fields(document, _INDEX_FIELDS if media_type == _INDEX else _MANIFEST_FIELDS)
     _require_annotation_map(document)
-    if isinstance(subject := document.get("subject"), dict):
+    if "subject" in document:
+        subject = document["subject"]
+        if not isinstance(subject, dict):
+            raise TypeError("OCI subject descriptor must be an object")
         _descriptor_field_spelling(subject)
     if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 2:
         raise ValueError("unsupported OCI schema version")

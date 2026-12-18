@@ -258,6 +258,26 @@ class KindApplicationManifestTest(unittest.TestCase):
                     settings = json.loads(override["value"])
                     self.assertIs(settings["spring"]["grpc"]["server"]["ssl"]["enabled"], True)
 
+    def test_catalog_reader_preserves_explicit_default_only_fixture_profile(self):
+        for profiles, included in (
+            ({}, ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_DEFAULT": "default"}, ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_DEFAULT": "local-fixture"},
+             ["run-owned-kind-runtime-catalog", "local-fixture"]),
+            ({"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_1_": "local-fixture"},
+             ["run-owned-kind-runtime-catalog", "local-fixture"]),
+            ({"SPRING_PROFILES_DEFAULT_1": "local-fixture"}, ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_DEFAULT": "local-fixture", "SPRING_PROFILES_ACTIVE": "default"},
+             ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_ACTIVE_0": "local-fixture"}, ["run-owned-kind-runtime-catalog"]),
+        ):
+            with self.subTest(profiles=profiles):
+                container = {}
+                _configure_runtime_catalog_reader(container, "world-management-service", {"stringData": profiles})
+                settings = json.loads(container["env"][0]["value"])
+                self.assertEqual(settings["spring"]["profiles"]["include"], included)
+                self.assertEqual(settings["spring"]["grpc"]["server"]["ssl"]["client-auth"], "REQUIRE")
+
     def test_catalog_reader_requires_the_owned_verified_mtls_settings(self):
         for service in (
             "automation-scripting-service", "entity-management-service",
