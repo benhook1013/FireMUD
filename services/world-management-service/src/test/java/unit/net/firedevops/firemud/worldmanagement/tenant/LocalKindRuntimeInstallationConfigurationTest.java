@@ -10,6 +10,7 @@ import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.worldmanagement.v1.WorldRuntimeFamilyCatalogReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.Banner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.WebApplicationType;
@@ -21,12 +22,21 @@ import org.springframework.transaction.PlatformTransactionManager;
 class LocalKindRuntimeInstallationConfigurationTest {
   private static final String PROFILE = "run-owned-kind-world-installation";
   private static final String FIXTURE = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true";
-  private static final String SOCKET =
-      Path.of("/run/firemud-world-installation/world-installation.sock")
-          .toAbsolutePath()
-          .normalize()
-          .toString()
-          .replace(java.io.File.separatorChar, '/');
+  @TempDir Path fixtureDirectory;
+
+  private String socket() {
+    return fixtureDirectory
+        .resolve("world-installation.sock")
+        .toAbsolutePath()
+        .normalize()
+        .toString()
+        .replace(java.io.File.separatorChar, '/');
+  }
+
+  private String socketInJson() {
+    return socket().replace("\"", "\\\"");
+  }
+
   private final ApplicationContextRunner contextRunner =
       new ApplicationContextRunner()
           .withUserConfiguration(LocalKindRuntimeInstallationConfiguration.class)
@@ -53,7 +63,7 @@ class LocalKindRuntimeInstallationConfigurationTest {
   void composesOneRegistryForAnExplicitSocketAndExactDigest() {
     enabledInDev()
         .withPropertyValues(
-            "firemud.world.kind-installation.socket=" + SOCKET,
+            "firemud.world.kind-installation.socket=" + socket(),
             "firemud.world.kind-installation.artifact-digest=sha256:" + "f".repeat(64))
         .run(context -> assertThat(context).hasSingleBean(WorldRuntimeInstallationRegistry.class));
   }
@@ -61,7 +71,7 @@ class LocalKindRuntimeInstallationConfigurationTest {
   @Test
   void refusesAnIncompleteOrNonDevInstallation() {
     enabledInDev()
-        .withPropertyValues("firemud.world.kind-installation.socket=" + SOCKET)
+        .withPropertyValues("firemud.world.kind-installation.socket=" + socket())
         .run(context ->
             assertThat(context.getStartupFailure())
                 .hasRootCauseMessage("An exact SHA-256 artifact pin is required"));
@@ -90,11 +100,11 @@ class LocalKindRuntimeInstallationConfigurationTest {
             --SPRING_APPLICATION_JSON={
               "spring":{"profiles":{"include":"run-owned-kind-world-installation"}},
               "firemud":{"world":{"kind-installation":{
-                "socket":"%s","late-pin":true
+                "socket":"@SOCKET@","late-pin":true
               }}}
             }
             """
-                .formatted(SOCKET)
+                .replace("@SOCKET@", socketInJson())
                 .strip())) {
       assertThat(context.getEnvironment().getActiveProfiles()).contains(PROFILE);
       assertThat(context.getBeansOfType(WorldRuntimeInstallationRegistry.class)).hasSize(1);
@@ -126,12 +136,12 @@ class LocalKindRuntimeInstallationConfigurationTest {
                 "grpc":{"workload-namespace":"dev"},
                 "smoke":{"kind-runtime-catalog":{"enabled":true}},
                 "world":{"kind-installation":{
-                  "socket":"%s","late-pin":true
+                  "socket":"@SOCKET@","late-pin":true
                 }}
               }
             }
             """
-                .formatted(SOCKET)
+                .replace("@SOCKET@", socketInJson())
                 .strip())) {
       assertThat(context.getEnvironment().getActiveProfiles())
           .contains(PROFILE, "run-owned-kind-runtime-catalog");

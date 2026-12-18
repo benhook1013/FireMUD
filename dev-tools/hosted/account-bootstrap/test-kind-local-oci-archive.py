@@ -17,8 +17,8 @@ sys.dont_write_bytecode = True
 from kind_application_custody import FixtureInstallationCustody
 from kind_image_installation import KindImageNode, install_verified_oci_image
 from kind_local_oci_archive import (
-    _descriptor_field_spelling,
     _INDEX,
+    _descriptor_field_spelling,
     _members,
     _OciTarInfo,
     _OpenedArchive,
