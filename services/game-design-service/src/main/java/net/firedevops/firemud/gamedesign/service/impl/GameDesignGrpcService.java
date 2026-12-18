@@ -1078,7 +1078,9 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
   private static boolean launchDescriptorStorageUnavailable(Exception failure) {
     boolean resourceFailure = false;
     int depth = 0;
-    for (Throwable cause = failure; cause != null && depth < 32; cause = cause.getCause(), depth++) {
+    for (Throwable cause = failure;
+        cause != null && depth < 32;
+        cause = cause.getCause(), depth++) {
       if (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
         String state = sql.getSQLState();
         return state.startsWith("08")
@@ -1086,9 +1088,10 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
             || "57P02".equals(state)
             || "57P03".equals(state);
       }
-      resourceFailure |= cause instanceof DataAccessResourceFailureException
-          || cause instanceof java.sql.SQLTransientConnectionException
-          || cause instanceof java.sql.SQLNonTransientConnectionException;
+      resourceFailure |=
+          cause instanceof DataAccessResourceFailureException
+              || cause instanceof java.sql.SQLTransientConnectionException
+              || cause instanceof java.sql.SQLNonTransientConnectionException;
     }
     return resourceFailure;
   }
