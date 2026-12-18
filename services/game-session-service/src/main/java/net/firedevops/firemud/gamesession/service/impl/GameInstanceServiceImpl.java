@@ -310,6 +310,7 @@ public class GameInstanceServiceImpl implements GameInstanceService {
       reserved =
           reloadRunOwnedInitialLaunch(
               request, requestDigest, resolvedLaunchDescriptor, gameInstanceId);
+      requireRunOwnedTargetCanResume(reserved);
     }
 
     WorldInstanceLifecycleSnapshot current =
@@ -346,6 +347,12 @@ public class GameInstanceServiceImpl implements GameInstanceService {
             "WORLD_LIFECYCLE_EPOCH_MISMATCH: ACTIVE epoch differs from the durable activation result");
       }
       requireRunOwnedActiveEpoch(current, activeEpoch);
+      if (STATUS_STARTING.equals(reserved.getStatus())) {
+        // A lifecycle read is not an activation receipt for a still-STARTING local owner.
+        // Reuse the exact preparation fence so World must return its retained activation result.
+        activateAndReadBackRunOwnedWorld(
+            reserved, request, resolvedLaunchDescriptor, preparingEpoch, activeEpoch);
+      }
     } else {
       throw runOwnedWorldStatusFailure(current.getStatus());
     }
@@ -1172,22 +1179,16 @@ public class GameInstanceServiceImpl implements GameInstanceService {
           worldManagementClient.activatePreparedWorldInstance(
               request.tenantId(), instance.getId(), preparingEpoch);
     } catch (RuntimeException activationFailure) {
-      return reconcileRunOwnedActivationFailure(
-          instance, request, descriptor, preparingEpoch, activeEpoch, activationFailure);
+      throw new IllegalStateException(WORLD_ACTIVATION_AUTHORITY_UNAVAILABLE, activationFailure);
     }
     if (response == null) {
       throw new IllegalStateException(WORLD_AUTHORITY_MALFORMED_RESPONSE_NULL);
     }
     if (response.hasError()) {
-      return reconcileRunOwnedActivationFailure(
-          instance,
-          request,
-          descriptor,
-          preparingEpoch,
-          activeEpoch,
-          new IllegalStateException(
-              response.getError().getCode() + ": " + response.getError().getMessage()));
+      throw new IllegalStateException(
+          response.getError().getCode() + ": " + response.getError().getMessage());
     }
+
     WorldInstanceLifecycleSnapshot activated =
         requireWorldSnapshot(
             response.hasWorldInstance(),
@@ -1206,32 +1207,6 @@ public class GameInstanceServiceImpl implements GameInstanceService {
     }
     requireRunOwnedActiveEpoch(readback, activeEpoch);
     return readback;
-  }
-
-  private WorldInstanceLifecycleSnapshot reconcileRunOwnedActivationFailure(
-      GameInstance instance,
-      StartSessionRequest request,
-      ResolvedLaunchDescriptor descriptor,
-      long preparingEpoch,
-      long activeEpoch,
-      RuntimeException activationFailure) {
-    WorldInstanceLifecycleSnapshot current =
-        readRunOwnedWorldLifecycle(instance, request, descriptor);
-    if (current.getStatus()
-        == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE) {
-      requireRunOwnedActiveEpoch(current, activeEpoch);
-      return current;
-    }
-    if (current.getStatus()
-        == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING) {
-      if (current.getLifecycleEpoch() != preparingEpoch) {
-        throw new IllegalStateException(
-            "WORLD_LIFECYCLE_EPOCH_MISMATCH: PREPARING epoch differs from the durable launch fence",
-            activationFailure);
-      }
-      throw new IllegalStateException(WORLD_ACTIVATION_AUTHORITY_UNAVAILABLE, activationFailure);
-    }
-    throw runOwnedWorldStatusFailure(current.getStatus());
   }
 
   private void requireRunOwnedWorldDescriptor(
