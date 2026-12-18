@@ -1758,8 +1758,7 @@ class GameDesignGrpcServiceTest {
     Mockito.verifyNoMoreInteractions(outage);
     var transportStatus = io.grpc.Status.fromThrowable(status.getValue());
     assertEquals(io.grpc.Status.Code.UNAVAILABLE, transportStatus.getCode());
-    assertEquals(
-        "Launch descriptor storage is unavailable", transportStatus.getDescription());
+    assertEquals("Launch descriptor storage is unavailable", transportStatus.getDescription());
     assertEquals(
         1.0, meterRegistry.get("grpc.app_error").tag("code", "UNAVAILABLE").counter().count());
     assertEquals(1, meterRegistry.find("grpc.app_error").counters().size());

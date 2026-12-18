@@ -1,6 +1,7 @@
 """Keep the first qualified receiver identity across the installer subprocess boundary."""
 
 import time
+from copy import deepcopy
 
 
 def _controller_uid(obj, kind):
@@ -30,6 +31,110 @@ def receiver_pod_cohort(pods, *, strict):
         pod for pod in pods
         if pod["status"].get("phase") == "Running" and not pod["metadata"].get("deletionTimestamp")
     ]
+
+
+def _object_identity(obj, api, kind, namespace, *, deleting=False):
+    meta = obj["metadata"]
+    if (obj.get("apiVersion") != api or obj.get("kind") != kind or meta.get("namespace") != namespace
+            or not all(isinstance(meta.get(key), str) and meta[key] for key in ("uid", "name"))
+            or (not deleting and meta.get("deletionTimestamp"))):
+        raise ValueError(f"Invalid {kind} identity at receiver staging")
+    return meta
+
+
+def _has_exact_controller(meta, kind, name, uid):
+    owners = meta.get("ownerReferences")
+    if not isinstance(owners, list) or len(owners) != 1:
+        return False
+    owner = owners[0]
+    return (owner.get("apiVersion") == "apps/v1" and owner.get("kind") == kind
+            and owner.get("name") == name and owner.get("uid") == uid and owner.get("controller") is True)
+
+
+class InitialReceiverStage:
+    """Resolve the one exact fresh receiver, before a Pod has been pinned."""
+
+    def __init__(self, workload, namespace="dev"):
+        self.workload = workload
+        self.namespace = namespace
+        self.deployment = None
+        self.replica_set = None
+        self.wait_reason = "Deployment not observed"
+
+    def observe(self, deployment, replica_sets, pods):
+        workload = self.workload
+        metadata = _object_identity(deployment, "apps/v1", "Deployment", self.namespace)
+        spec = deployment["spec"]
+        labels = spec["selector"]["matchLabels"]
+        label = "pod-template-hash"
+        if (metadata["name"] != workload or metadata.get("ownerReferences")
+                or type(metadata.get("generation")) is not int or metadata["generation"] < 1
+                or type(spec.get("replicas")) is not int or spec["replicas"] != 1
+                or spec["strategy"]["type"] != "Recreate" or not labels or label in labels
+                or spec["selector"] != {"matchLabels": labels}):
+            raise ValueError(f"Invalid fresh receiver Deployment: {workload}")
+        pin = (metadata["uid"], metadata["generation"], spec["selector"], spec["template"])
+        if self.deployment is None:
+            self.deployment = deepcopy(pin)
+        elif self.deployment != pin:
+            raise ValueError(f"Fresh receiver Deployment changed before Pod selection: {workload}")
+
+        if not replica_sets:
+            if self.replica_set is not None or pods:
+                raise ValueError(f"Receiver ReplicaSet disappeared or is unproven: {workload}")
+            self.wait_reason = "exact ReplicaSet not visible"
+            return None
+        if len(replica_sets) != 1:
+            raise ValueError(f"Multiple ReplicaSets at fresh receiver staging: {workload}")
+
+        [replica_set] = replica_sets
+        rs = _object_identity(replica_set, "apps/v1", "ReplicaSet", self.namespace)
+        rs_spec = replica_set["spec"]
+        hash_value = rs.get("labels", {}).get(label)
+        rs_pin = (rs["name"], rs["uid"], rs.get("generation"), rs_spec["selector"], rs_spec["template"])
+        if self.replica_set is not None and self.replica_set != rs_pin:
+            raise ValueError(f"Receiver ReplicaSet changed before Pod selection: {workload}")
+        if (not _has_exact_controller(rs, "Deployment", workload, pin[0])
+                or type(rs.get("generation")) is not int or rs["generation"] < 1
+                or type(rs_spec.get("replicas")) is not int or rs_spec["replicas"] != 1):
+            raise ValueError(f"Invalid receiver ReplicaSet authority: {workload}")
+        if (not isinstance(hash_value, str) or not hash_value or rs["name"] != f"{workload}-{hash_value}"
+                or rs_spec["selector"] != {"matchLabels": {**labels, label: hash_value}}
+                or any(rs.get("labels", {}).get(key) != value for key, value in labels.items())):
+            raise ValueError(f"Invalid exact receiver ReplicaSet selector or hash: {workload}")
+        template = deepcopy(rs_spec["template"])
+        expected_template = deepcopy(pin[3])
+        expected_template["metadata"]["labels"][label] = hash_value
+        # Kubernetes serializes an unset embedded ObjectMeta creation timestamp as null.
+        for value in (template, expected_template):
+            if value["metadata"].get("creationTimestamp") is None:
+                value["metadata"].pop("creationTimestamp", None)
+        if template != expected_template:
+            raise ValueError(f"ReplicaSet diverges from authored receiver template: {workload}")
+        self.replica_set = deepcopy(rs_pin)
+
+        observed_names, observed_uids = set(), set()
+        for pod in pods:
+            pod_meta = _object_identity(pod, "v1", "Pod", self.namespace, deleting=True)
+            if (not _has_exact_controller(pod_meta, "ReplicaSet", rs["name"], rs["uid"])
+                    or any(pod_meta.get("labels", {}).get(key) != value
+                           for key, value in rs_spec["selector"]["matchLabels"].items())
+                    or pod_meta["name"] in observed_names or pod_meta["uid"] in observed_uids):
+                raise ValueError(f"Foreign or mismatched Pod at receiver staging: {workload}")
+            observed_names.add(pod_meta["name"])
+            observed_uids.add(pod_meta["uid"])
+        running_cohort = [pod for pod in pods if not pod["metadata"].get("deletionTimestamp")]
+        terminating = len(pods) - len(running_cohort)
+        if len(running_cohort) > 1:
+            raise ValueError(f"Multiple nondeleting exact receiver Pods: {workload}")
+        if terminating:
+            self.wait_reason = f"waiting for {terminating} same-ReplicaSet terminating receiver(s)"
+            return None
+        if not running_cohort or running_cohort[0]["status"].get("phase") != "Running":
+            self.wait_reason = "exact receiver Pod is not Running"
+            return None
+        [pod] = running_cohort
+        return deployment, pod
 
 
 def exact_staged_receiver(workload, row, expected):
