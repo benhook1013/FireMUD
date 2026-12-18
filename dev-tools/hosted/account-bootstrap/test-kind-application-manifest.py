@@ -309,6 +309,8 @@ class KindApplicationManifestTest(unittest.TestCase):
         environment = self.rendered["services"]["world-management-service"]["environment"]
         for key, value in (
             ("SPRING_PROFILES_INCLUDE", "other"),
+            ("JDK_JAVA_OPTIONS", "-Duser.timezone=UTC"),
+            ("JAVA_TOOL_OPTIONS", "-Duser.timezone=UTC"),
             ("SPRING_PROFILES_ACTIVE_0", "prod"),
             ("SPRING_PROFILES_DEFAULT_0", "prod"),
             ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false"),

@@ -66,6 +66,12 @@ def install_verified_oci_image(
             # Losing the local waiter does not prove that the node stopped mutating.
             custody.quarantine_uncertain_mutation()
             raise
+        except subprocess.CalledProcessError as exc:
+            # A negative return code means the local child was signalled,
+            # which does not establish that the submitted mutation stopped.
+            if exc.returncode < 0:
+                custody.quarantine_uncertain_mutation()
+            raise
 
     def load_and_readback():
         # Kind reopens its input by pathname. Only pass a snapshot owned

@@ -104,6 +104,22 @@ class RunOwnedRuntimeCatalogOutputTest {
             () -> RunOwnedRuntimeCatalogOutput.publish(directory, new UUID(0, 9), captured))
         .isInstanceOf(IOException.class)
         .hasMessageContaining("Conflicting retained catalog capture");
+    var changedFrame =
+        new SourceSnapshot<>(
+            captured.gameSession().evidence(),
+            ByteString.copyFrom(new byte[] {56}),
+            captured.gameSession().catalogEpoch(),
+            captured.gameSession().catalogDigest());
+    var changed =
+        new Capture(
+            captured.world(),
+            captured.entity(),
+            captured.automation(),
+            captured.social(),
+            changedFrame);
+    assertThatThrownBy(() -> RunOwnedRuntimeCatalogOutput.publish(directory, REQUEST_ID, changed))
+        .isInstanceOf(IOException.class)
+        .hasMessageContaining("Conflicting retained catalog capture");
     assertThat(Files.readAllBytes(path)).isEqualTo(original);
     assertEntries("catalogs.json");
   }

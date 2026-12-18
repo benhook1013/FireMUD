@@ -26,6 +26,7 @@ from kind_catalog_output_readback import CatalogOutputReadback, read_catalog_out
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
+    _configure_world_late_pin,
     _uses_catalog_output_claim,
     _verify_catalog_bindings,
     build_installed_play_manifest,
@@ -336,6 +337,18 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "World late registration requires fixture-only Spring profiles"):
             build_installed_play_manifest(**self.arguments)
 
+    def test_declines_conflicting_world_installation_input(self):
+        settings = {
+            "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "true",
+            "SPRING_PROFILES_ACTIVE": "local-fixture",
+        }
+        container = {}
+        _configure_world_late_pin(container, {"stringData": settings})
+        self.assertEqual(container["env"][0]["name"], "SPRING_APPLICATION_JSON")
+        settings["firemud.world.kind-installation.artifact-digest"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "World late registration settings collide"):
+            _configure_world_late_pin({}, {"stringData": settings})
+
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
     def captured_installation(self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED"):
@@ -412,7 +425,10 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             "sources": sources,
         }).encode()
         digest = "sha256:" + sha256(raw).hexdigest()
-        writer = VerifiedGameSessionPod("dev", "writer", "writer-uid", "10.1.2.3", "runtime", "rs", "rs-uid")
+        writer = VerifiedGameSessionPod(
+            "dev", "writer", "writer-uid", "10.1.2.3", "runtime", "rs", "rs-uid",
+            ("/bin/sh", "-ec", "test -f /run/fixture/readiness"),
+        )
         capture = CatalogOutputReadback(request, writer, (2, 4), raw, digest)
         installation = {
             "inputBindings": {"configurations": [
