@@ -239,7 +239,9 @@ def _verify_endpoint_slice(resource, namespace, name, pin, node_name, pod_name, 
             }.items()
         )
         and condition.get("ready") is ready
-        and condition.get("serving", ready) is ready
+        # Discovery v1 treats omitted serving as true; held proof requires
+        # the controller to have explicitly reported serving=false.
+        and condition.get("serving", True) is ready
         and condition.get("terminating", False) is False,
         f"{name} endpoint address, Pod ownership or readiness differs",
     )

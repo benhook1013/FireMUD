@@ -145,6 +145,11 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independently pinned held receiver"):
             self._read(held)
 
+    def test_ready_endpoint_allows_omitted_serving(self):
+        for resource in self.slices["items"]:
+            resource["endpoints"][0]["conditions"].pop("serving")
+        self.assertEqual(set(self._read()), set(REQUIRED_PORTS))
+
     def test_exact_ready_api_views_yield_all_required_internal_pins(self):
         result = self._read()
         self.assertEqual(set(result), set(REQUIRED_PORTS))

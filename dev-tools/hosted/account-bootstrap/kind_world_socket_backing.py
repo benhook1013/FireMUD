@@ -7,11 +7,12 @@ Docker resources or creates a Kubernetes hostPath, grants, or installations.
 
 import os
 import posixpath
-import re
 import stat
 from copy import deepcopy
 from dataclasses import dataclass
 from uuid import UUID
+
+from kind_application_inputs import valid_kind_namespace, valid_kind_node_name
 
 NODE_SOCKET_DIR = "/firemud-owner-hold"
 WORLD_SOCKET_DIR = "/run/firemud-world-installation"
@@ -20,7 +21,6 @@ WORLD_SOCKET_PATH = WORLD_SOCKET_DIR + "/" + SOCKET_NAME
 CLAIM_NAME = "world-installation-hold"
 WORLD_NAME = "world-management-service"
 _STORAGE_CLASS = "firemud-fixture-static"
-_DNS = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 @dataclass(frozen=True)
@@ -57,8 +57,8 @@ def _uid(value):
 
 def _names(namespace, node):
     _require(
-        all(type(value) is str and _DNS.fullmatch(value) for value in (namespace, node))
-        and len(namespace) <= 39,
+        type(namespace) is str and valid_kind_namespace(namespace) and len(namespace) <= 39
+        and valid_kind_node_name(node),
         "exact fixture namespace and node required",
     )
 
