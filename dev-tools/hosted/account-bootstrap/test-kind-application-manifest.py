@@ -137,7 +137,11 @@ def _profile():
                             "kind": "ConfigMap",
                             "metadata": {"name": identifier, "namespace": NAMESPACE},
                             "immutable": True,
-                            "data": {"fixture": "inert"},
+                            "data": (
+                                dict.fromkeys(("client.crt", "client.key", "ca.crt"), "inert")
+                                if mount["target"] == "/app/certs" and reference == f"run:certificates/workloads/{name}"
+                                else {"fixture": "inert"}
+                            ),
                         }
                     )
             inputs["podVolumes"][name].append(volume)
@@ -497,6 +501,17 @@ class KindApplicationManifestTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"{name} requires normalized nonempty argv for {field}"):
                         self.build()
 
+    def test_empty_shell_probe_requires_explicit_disable(self):
+        health = self.rendered["services"]["postgres"]["healthcheck"]
+        for body in ("", " \t"):
+            health["test"] = ["CMD-SHELL", body]
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "unsupported Compose healthcheck command"):
+                self.build()
+        for disabled in ({"test": ["NONE"]}, {"disable": True, "test": ["CMD-SHELL", ""]}):
+            self.rendered["services"]["postgres"]["healthcheck"] = disabled
+            pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres")
+            self.assertNotIn("readinessProbe", pod["spec"]["containers"][0])
+
     def test_readiness_preserves_effective_shell_dollar_syntax(self):
         self.rendered["services"]["postgres"]["healthcheck"]["test"] = ["CMD-SHELL", 'test "$$" -gt 1']
         pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres")
@@ -642,12 +657,29 @@ class KindApplicationManifestTest(unittest.TestCase):
         config["items"] = []
         config["defaultMode"] = 0o444
         self.assertTrue(self.build())
+        del synthetic["data"]["client.key"]
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+        synthetic["data"]["client.key"] = "inert"
         config["defaultMode"] = 0o400
         config["items"] = [{"key": path, "path": path, "mode": 0o444} for path in paths]
         self.assertTrue(self.build())
         config["items"][1]["mode"] = 0o400
         with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
             self.build()
+        config["items"][1]["mode"] = 0o444
+        extra = {**synthetic, "metadata": {**synthetic["metadata"], "name": "extra-inert-projection"},
+                 "data": {"unrelated": "inert"}}
+        self.inputs["resources"].append(extra)
+        self.inputs["podVolumes"][name].remove(volume)
+        self.inputs["podVolumes"][name].append({
+            "name": identifier,
+            "projected": {"defaultMode": 0o400, "sources": [
+                {"configMap": {"name": identifier, "items": config["items"]}},
+                {"configMap": {"name": "extra-inert-projection"}},
+            ]},
+        })
+        self.assertTrue(self.build())
 
     def test_complete_fixed_pod_manifest(self):
         manifest = self.build()
