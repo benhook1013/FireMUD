@@ -226,11 +226,18 @@ while IFS='|' read -r workflow gate_job_id gate workflow_name workflow_file work
       print
     }
   ' <<<"$gate_block")"
-  # shellcheck disable=SC2016 # Assert literal trusted pull request base expression.
-  grep -Fq '          ref: ${{ github.event.pull_request.base.sha }}' <<<"$checkout_block" || {
-    echo "$workflow $gate must load the shared action from the trusted pull request base SHA" >&2
-    exit 1
-  }
+  if [[ "$workflow" == "license-scan.yml" ]]; then
+    grep -Fxq '          ref: refs/heads/develop' <<<"$checkout_block" || {
+      echo "$workflow $gate must load reporting code from protected develop" >&2
+      exit 1
+    }
+  else
+    # shellcheck disable=SC2016 # Assert literal trusted pull request base expression.
+    grep -Fq '          ref: ${{ github.event.pull_request.base.sha }}' <<<"$checkout_block" || {
+      echo "$workflow $gate must load the shared action from the trusted pull request base SHA" >&2
+      exit 1
+    }
+  fi
   # shellcheck disable=SC2016 # Assert literal polling syntax is absent from gate callers.
   if grep -Fq 'gh api' <<<"$gate_block" ||
     grep -Eq 'for[[:space:]]+(attempt|poll_attempt|retry_attempt)[[:space:]]+in|while[[:space:]]+.*(attempt|poll|retry)' <<<"$gate_block"; then
