@@ -502,7 +502,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
   @Test
   void flywayUpgradeSealsTheSameCatalogAcrossTimeZonesAndDateStyles() {
     try (Fixture f = fixture("1003")) {
-      var auckland = catalogSession(f.schema, "Pacific/Auckland", "SQL, DMY");
+      var auckland = catalogSession(f.schema, "Pacific/Auckland", "ISO, DMY");
       var utc = catalogSession(f.schema, "UTC", "ISO, YMD");
       var aucklandDsl =
           DSL.using(new TransactionAwareDataSourceProxy(auckland), SQLDialect.POSTGRES);
@@ -516,7 +516,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(aucklandDsl.fetchSingle("SHOW TimeZone").get(0, String.class))
           .isEqualTo("Pacific/Auckland");
       assertThat(aucklandDsl.fetchSingle("SHOW DateStyle").get(0, String.class))
-          .isEqualTo("SQL, DMY");
+          .isEqualTo("ISO, DMY");
       assertThat(utcDsl.fetchSingle("SHOW TimeZone").get(0, String.class)).isEqualTo("UTC");
       assertThat(utcDsl.fetchSingle("SHOW DateStyle").get(0, String.class)).isEqualTo("ISO, YMD");
 

@@ -26,6 +26,7 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -40,12 +41,15 @@ import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBind
 import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
 import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository.ReadinessProbePlan;
+import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.StorageUnavailableException;
 import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.TrustFence;
 import net.firedevops.firemud.accountservice.service.session.AccountFixtureJwtReadinessProbeEngine.ProtectedObservation;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeOwnerSelector.LocalIdentity;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** Installed one-shot fixture delivery through the actual Account and Game Session listeners. */
@@ -390,6 +394,22 @@ public final class AccountInstalledFixtureReadiness {
                     && peer.spkiSha256().equals(candidate.leafSpkiSha256()))) {
       throw unavailable();
     }
+  }
+
+  /** Classifies only recognized storage outages, never a fixture identity mismatch. */
+  public static boolean isStorageUnavailable(Throwable failure) {
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
+      if (cause instanceof StorageUnavailableException
+          || cause instanceof CannotCreateTransactionException
+          || cause instanceof DataAccessResourceFailureException
+          || (cause instanceof SQLException sql
+              && sql.getSQLState() != null
+              && sql.getSQLState().startsWith("08"))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static String sha256(byte[] bytes) {

@@ -4,18 +4,16 @@ import io.grpc.ServerInterceptors;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
-import java.sql.SQLException;
 import java.util.Objects;
 import net.firedevops.firemud.account.v1.AccountFixtureJwtReadinessReceiverServiceGrpc;
 import net.firedevops.firemud.account.v1.ReceiveOwnPodReadinessProbeRequest;
 import net.firedevops.firemud.account.v1.ReceiveOwnPodReadinessProbeResponse;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard.OwnerReadDeniedException;
+import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.InventoryUnavailableException;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier.VerificationUnavailableException;
 import org.jooq.exception.DataAccessException;
-import org.springframework.dao.DataAccessResourceFailureException;
-import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.TransactionSystemException;
 
 /** Explicit fixture binding, never a scanned gRPC service. */
@@ -95,32 +93,25 @@ final class AccountFixtureJwtReadinessReceiverGrpcService
           Status.UNAVAILABLE
               .withDescription("Fixture JWKS source unavailable")
               .asRuntimeException());
-    } catch (CannotCreateTransactionException | DataAccessResourceFailureException unavailable) {
+    } catch (InventoryUnavailableException unavailable) {
       response.onError(
           Status.UNAVAILABLE
-              .withDescription("Fixture owner storage unavailable")
+              .withDescription("Fixture validator inventory unavailable")
               .asRuntimeException());
     } catch (DataAccessException
         | org.springframework.dao.DataAccessException
         | TransactionSystemException failure) {
       Status status =
-          hasStorageConnectionFailure(failure)
+          AccountInstalledFixtureReadiness.isStorageUnavailable(failure)
               ? Status.UNAVAILABLE.withDescription("Fixture owner storage unavailable")
               : Status.INTERNAL.withDescription("Fixture owner storage read failed");
       response.onError(status.asRuntimeException());
-    } catch (RuntimeException unavailable) {
-      response.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+    } catch (RuntimeException failure) {
+      Status status =
+          AccountInstalledFixtureReadiness.isStorageUnavailable(failure)
+              ? Status.UNAVAILABLE.withDescription("Fixture owner storage unavailable")
+              : Status.FAILED_PRECONDITION;
+      response.onError(status.asRuntimeException());
     }
-  }
-
-  private static boolean hasStorageConnectionFailure(Throwable failure) {
-    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-      if (cause instanceof SQLException sql
-          && sql.getSQLState() != null
-          && sql.getSQLState().startsWith("08")) {
-        return true;
-      }
-    }
-    return false;
   }
 }

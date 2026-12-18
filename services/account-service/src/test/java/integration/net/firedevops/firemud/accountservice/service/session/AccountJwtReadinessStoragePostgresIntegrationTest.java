@@ -6,6 +6,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
+import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
@@ -860,9 +861,16 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     issued.plannedIssuedAtEpochSecond(),
                     issued.expiresAtEpochSecond(),
                     pod.target());
-            var result =
-                new AccountFixtureOwnPodInvocationPort(client, () -> {}, ignored -> identityWire)
-                    .invoke(invocation);
+            AuthenticatedAcceptance result;
+            try {
+              result =
+                  new AccountFixtureOwnPodInvocationPort(client, () -> {}, ignored -> identityWire)
+                      .invoke(invocation);
+            } catch (StatusRuntimeException deliveryFailure) {
+              throw new AssertionError(
+                  "Account readiness canary delivery failed: "
+                      + deliveryFailure.getStatus().getCode());
+            }
             assertThat(result.verifiedKid()).isEqualTo(issued.targetKid());
             assertThat(result.podUid()).isEqualTo(pod.target().podUid());
             reader.recordPodAcceptance(BINDING, owner.trust(), issued, pod, result);
