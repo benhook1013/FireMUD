@@ -19,6 +19,8 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         if os.geteuid() == 0:
             self.signer_gid = 27001 if owner_gid != 27001 else 27002
         else:
+            if not other_groups and owner_gid == 0:
+                self.skipTest("no usable non-root signer GID")
             self.signer_gid = (other_groups or [owner_gid])[0]
 
     def create(self):

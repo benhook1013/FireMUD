@@ -336,6 +336,20 @@ class KindApplicationManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "marker is reserved"):
             self.build()
 
+    def test_staged_receiver_rejects_colliding_effective_environment(self):
+        name = "game-session-service"
+        env = self.rendered["services"][name]["environment"]
+        secret = next(item for item in self.inputs["resources"]
+                      if item["metadata"]["name"] == self.inputs["environment"][name])
+        for key in ("FIREMUD_KIND_POD_IP", "FIREMUD_KIND_POD_UID"):
+            with self.subTest(key=key):
+                env[key] = secret["stringData"][key] = "not-disclosed-sentinel"
+                with self.assertRaisesRegex(ValueError, "reserved Pod identity") as caught:
+                    self.build()
+                self.assertNotIn(env[key], str(caught.exception))
+                del env[key], secret["stringData"][key]
+        self.build()
+
     def test_environment_secret_matches_current_render_without_disclosure(self):
         env = self.rendered["services"]["account-service"]["environment"]
         key = next(iter(env))

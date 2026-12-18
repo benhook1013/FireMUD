@@ -11,8 +11,11 @@ from kind_application_manifest import (
     ANNOTATION_PREFIX,
     RECEIVER_COMMAND,
     RECEIVER_IDENTITY_ENV,
+    RECEIVER_IP_MATCH,
     RECEIVER_MARKER,
+    RECEIVER_MARKER_PRESENT,
     RECEIVER_MOUNT,
+    RECEIVER_UID_MATCH,
 )
 from kind_application_prototype import valid_image_reference
 
@@ -100,6 +103,17 @@ def build_receiver_deployments(
         template_container["env"] = deepcopy([*identity_env, *pin.literal_env])
         if staged:
             stage_protected_pod_uid(template_spec)
+            probe = template_container["readinessProbe"]["exec"]
+            # Preserve the already-escaped authored argv as positional
+            # parameters, never as part of the marker-check shell body.
+            guard = "\n".join((
+                RECEIVER_MARKER_PRESENT + " || exit 1",
+                'test -n "$FIREMUD_KIND_POD_IP" && test -n "$FIREMUD_KIND_POD_UID" || exit 1',
+                RECEIVER_IP_MATCH + " || exit 1",
+                RECEIVER_UID_MATCH + " || exit 1",
+                'exec "$@"',
+            )).replace("$", "$$")
+            probe["command"] = ["/bin/sh", "-ec", guard, "receiver-readiness", *probe["command"]]
         template_metadata = deepcopy({"labels": labels, "annotations": annotations})
         deployments[name] = {
             "apiVersion": "apps/v1",

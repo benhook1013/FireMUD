@@ -20,6 +20,16 @@ class SharedBackingTest(unittest.TestCase):
     def test_exact_distinct_prebound_claims(self):
         self.assertEqual(len(self.proof()), 3)
 
+    def test_namespace_matches_manifest_and_node_remains_separately_validated(self):
+        for namespace in ("a", "1-fixture", "n" * 63):
+            with self.subTest(namespace=namespace):
+                for pv, claim in declarations(namespace, "kind-node"):
+                    self.assertEqual(pv["spec"]["claimRef"]["namespace"], namespace)
+                    self.assertEqual(claim["metadata"]["namespace"], namespace)
+        for namespace, node in (("long/escape", "kind-node"), ("a", "node/escape"), ("a", "x"), ("n" * 64, "kind-node")):
+            with self.subTest(namespace=namespace, node=node), self.assertRaises(ValueError):
+                declarations(namespace, node)
+
     def test_refuses_unowned_or_shared_directory(self):
         for reader in (lambda path: ("other", path), lambda path: ("node-1", "same")):
             with self.assertRaises(ValueError):

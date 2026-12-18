@@ -303,9 +303,12 @@ def verify_world_socket_backing(
     observed = read_held_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
     _witness(observed, pins["nodeUid"])
     _require(observed == retained_witness, "held World directory or socket identity changed")
-    for security in (world_spec.get("securityContext", {}), world.get("securityContext", {})):
+    pod_security = world_spec.get("securityContext", {})
+    container_security = world.get("securityContext", {})
+    if "runAsUser" in container_security or "runAsUser" in pod_security:
+        effective_uid = container_security.get("runAsUser", pod_security.get("runAsUser"))
         _require(
-            "runAsUser" not in security or security["runAsUser"] == observed.world_effective_uid,
+            effective_uid == observed.world_effective_uid,
             "World UID changed from the independently verified socket consumer",
         )
     return {

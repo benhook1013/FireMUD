@@ -70,7 +70,12 @@ class KindPlayMutationFenceTest(unittest.TestCase):
             self.assertTrue(all("*" not in r and not r.endswith("/status") for r in rule["resources"]))
         condition, = spec["matchConditions"]
         expression = condition["expression"]
-        self.assertTrue(expression.startswith("request.namespace == 'dev' || (request.namespace == ''"))
+        self.assertTrue(expression.startswith("request.resource.resource in ['namespaces', 'nodes', 'persistentvolumes'] ? "))
+        self.assertIn("has(request.namespace) && request.namespace != ''", expression)
+        self.assertIn("!has(request.name) || request.name == ''", expression)
+        self.assertTrue(expression.endswith(": (!(has(request.namespace) && request.namespace != '') || request.namespace == 'dev')"))
+        self.assertNotIn("object.metadata", expression)
+        self.assertNotIn("oldObject", expression)
         for fragment in (
             "request.resource.resource == 'namespaces'",
             "request.resource.resource == 'nodes'",

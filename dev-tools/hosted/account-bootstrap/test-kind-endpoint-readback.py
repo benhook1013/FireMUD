@@ -118,6 +118,7 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         ]
         pod["spec"]["restartPolicy"] = "Always"
         pod["spec"]["containers"][0]["restartPolicy"] = "Never"
+        pod["spec"]["containers"][0]["readinessProbe"] = {"exec": {"command": ["/bin/check-ready"]}}
         pod["status"]["conditions"][0]["status"] = "False"
         pod["status"]["containerStatuses"] = [
             {"name": "game-session-service", "containerID": container_id, "state": {"running": {}}}
@@ -126,7 +127,7 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         endpoint["conditions"] = {"ready": False, "serving": False, "terminating": False}
         held = VerifiedGameSessionPod(
             self.namespace, pod["metadata"]["name"], pod["metadata"]["uid"], pod["status"]["podIP"],
-            container_id, replica, replica_uid,
+            container_id, replica, replica_uid, ("/bin/check-ready",),
         )
         historical = deepcopy(pod)
         historical["metadata"]["name"] = replica + "-expired"

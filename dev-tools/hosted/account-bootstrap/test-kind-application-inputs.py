@@ -168,12 +168,16 @@ class KindApplicationInputsTest(unittest.TestCase):
         storage = request["spec"]["resources"]["requests"]
         self.bindings["volume:minio-data"] = {"emptyDir": {}}
         empty_dir = self.bindings["volume:minio-data"]["emptyDir"]
-        for value in ("1k", "1Ki", "1e6", "1E+0006", "1e-3"):
+        for value in ("1k", "1Ki", "1Gi", "1e6", "1e9", "1E+0006", "1e-3", "1.0e-9", "9223372036854775807e0"):
             with self.subTest(value=value):
                 storage["storage"] = value
                 empty_dir["sizeLimit"] = value
                 self.resolve()
-        for invalid in ("1K", "1e9223372036854775808", "1E-9223372036854775809"):
+        for invalid in (
+            "1K", "1e9223372036854775808", "1E-9223372036854775809",
+            "1e4294967297", "1E-4294967295", "1e2147483647", "1e-2147483648",
+            "1.1e-9", "1e19", "9.3e18", "9223372036854775807.01e0",
+        ):
             with self.subTest(invalid=invalid):
                 empty_dir["sizeLimit"] = "1Ki"
                 storage["storage"] = invalid

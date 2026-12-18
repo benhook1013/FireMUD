@@ -179,11 +179,29 @@ def _quantity(value):
     exponent = match[2]
     if exponent is None:
         return True
-    # The Kubernetes decimal exponent suffix is parsed as signed int64.
-    # Compare at most 19 significant digits without converting unbounded input.
+    # Kubernetes narrows the parsed suffix to int32 and rounds scales finer
+    # than nanos. Accept decimal exponents only within the ordinary storage
+    # range; do not feed the parser huge powers or a lossy byte quantity.
     digits = exponent.lstrip("+-").lstrip("0")
-    bound = "9223372036854775808" if exponent.startswith("-") else "9223372036854775807"
-    return len(digits) < len(bound) or (len(digits) == len(bound) and digits <= bound)
+    if len(digits) > 2:
+        return False
+    power = int(digits or "0") * (-1 if exponent.startswith("-") else 1)
+    if not -9 <= power <= 18:
+        return False
+    whole, _, fraction = match[1].partition(".")
+    fraction = fraction.rstrip("0")
+    scale = power - len(fraction)
+    if scale < -9:
+        return False
+    significant = (whole + fraction).lstrip("0")
+    point = len(significant) + scale
+    if point < 19:
+        return True
+    if point > 19:
+        return False
+    byte_limit = "9223372036854775807"
+    integer = significant[:point].ljust(point, "0")
+    return integer < byte_limit or (integer == byte_limit and len(significant) <= point)
 
 
 def _validate_mode(mode):

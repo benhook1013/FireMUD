@@ -8,7 +8,11 @@ from ipaddress import ip_address
 
 from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV
-from kind_receiver_deployments import stage_protected_pod_uid, valid_receiver_startup_projection
+from kind_receiver_deployments import (
+    _has_authored_readiness_probe,
+    stage_protected_pod_uid,
+    valid_receiver_startup_projection,
+)
 
 _RECEIVERS = frozenset(("account-service", "game-session-service"))
 _OCI = re.compile(r"[^@]+@sha256:[0-9a-f]{64}\Z")
@@ -37,14 +41,22 @@ class VerifiedGameSessionPod:
     container_id: str
     replica_set: str
     replica_set_uid: str
+    readiness_command: tuple[str, ...]
 
     def matches(self, pod):
         try:
             metadata = _object(pod, "v1", "Pod", self.namespace, self.name, self.uid)
             _controller(metadata, "ReplicaSet", self.replica_set, self.replica_set_uid)
             status = pod["status"]
+            containers = pod["spec"]["containers"]
             return (
-                status.get("phase") == "Running"
+                isinstance(containers, list)
+                and len(containers) == 1
+                and isinstance(containers[0], dict)
+                and containers[0].get("name") == "game-session-service"
+                and bool(self.readiness_command)
+                and _readiness_command(containers[0]) == self.readiness_command
+                and status.get("phase") == "Running"
                 and status.get("podIP") == self.ip
                 and any(
                     row.get("name") == "game-session-service"
@@ -95,6 +107,12 @@ def _controller(metadata, kind, name, uid):
     )
 
 
+def _readiness_command(container):
+    if not _has_authored_readiness_probe(container):
+        return None
+    return tuple(container["readinessProbe"]["exec"]["command"])
+
+
 def _verify_container(spec, workload, pin):
     _require(not spec.get("initContainers") and not spec.get("ephemeralContainers"))
     containers = spec.get("containers")
@@ -133,6 +151,7 @@ def _verify_container(spec, workload, pin):
             env[:2] == RECEIVER_IDENTITY_ENV
             and not container.get("args")
             and valid_receiver_startup_projection(spec, container)
+            and _readiness_command(container) is not None
         )
     _require(all(isinstance(entry, dict) for entry in env))
     _require(len({entry.get("name") for entry in env if isinstance(entry.get("name"), str)}) == len(env))
@@ -206,6 +225,7 @@ def verify_receiver_lineages(
         )
         _controller(rs, "Deployment", workload, pin.deployment_uid)
         staged = None
+        readiness_command = None
         for obj, labels in (
             (deployment, pin.selector),
             (
@@ -228,6 +248,10 @@ def verify_receiver_lineages(
             template_staged = _verify_container(template["spec"], workload, pin)
             _require(staged is None or template_staged == staged)
             staged = template_staged
+            if staged:
+                command = _readiness_command(template["spec"]["containers"][0])
+                _require(readiness_command is None or command == readiness_command)
+                readiness_command = command
         found = {}
         for pod in pods:
             metadata, spec, status = pod["metadata"], pod["spec"], pod["status"]
@@ -244,6 +268,8 @@ def verify_receiver_lineages(
             )
             _controller(metadata, "ReplicaSet", pin.replica_set, pin.replica_set_uid)
             _require(_verify_container(spec, workload, pin) == staged)
+            if staged:
+                _require(_readiness_command(spec["containers"][0]) == readiness_command)
             ip = str(ip_address(status["podIP"]))
             statuses = status["containerStatuses"]
             _require(
@@ -277,6 +303,7 @@ def verify_receiver_lineages(
                     container,
                     pin.replica_set,
                     pin.replica_set_uid,
+                    readiness_command,
                 )
         _require(found == pin.pods)
         result[workload] = found

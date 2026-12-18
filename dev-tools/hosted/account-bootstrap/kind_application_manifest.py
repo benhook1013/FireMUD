@@ -51,11 +51,14 @@ VOLUME_SOURCES = {"configMap", "secret", "projected", "persistentVolumeClaim", "
 INITIAL_ADMISSION_CAPABILITY = "run:initial-admission-capability.json"
 RECEIVER_MARKER = "game-session-receiver-address"
 RECEIVER_MOUNT = "/run/firemud-kind-startup"
+RECEIVER_MARKER_PRESENT = f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid"
+RECEIVER_IP_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"'
+RECEIVER_UID_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"'
 RECEIVER_ENTRYPOINT = f"""attempt=0
 while [ "$attempt" -lt 240 ]; do
-  if test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid; then
-    test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"
-    test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"
+  if {RECEIVER_MARKER_PRESENT}; then
+    {RECEIVER_IP_MATCH}
+    {RECEIVER_UID_MATCH}
     exec /usr/local/bin/start-service.sh
   fi
   attempt=$((attempt + 1))
@@ -166,6 +169,9 @@ def build_kind_manifest(
         metadata = {"name": name, "namespace": namespace, "labels": {"firemud.dev/workload": name}}
         metadata["annotations"] = _owner_annotations(name, service, services)
         environment = service.get("environment", {})
+        staged_receiver = name == "game-session-service" and ANNOTATION_PREFIX + "compose-fixed-ip" in metadata["annotations"]
+        if staged_receiver and any(entry["name"] in environment for entry in RECEIVER_IDENTITY_ENV):
+            raise ValueError("Game Session environment must not define reserved Pod identity variables")
         secret = resources.get(("Secret", inputs["environment"][name]))
         if not set(plan["environmentKeys"]) <= environment.keys() or (
             bool(environment) != (secret is not None)
@@ -222,7 +228,7 @@ def build_kind_manifest(
         }
         if volumes:
             pod_spec["volumes"] = volumes
-        if name == "game-session-service" and ANNOTATION_PREFIX + "compose-fixed-ip" in metadata["annotations"]:
+        if staged_receiver:
             if ("ConfigMap", RECEIVER_MARKER) in resources:
                 raise ValueError("Staged receiver marker is reserved for the run owner")
             _stage_receiver_address(pod_spec, container)

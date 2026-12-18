@@ -107,7 +107,10 @@ class FixtureInstallationCustody:
         with self._scope_lock, self._lock:
             _require(self._phase in ("sealed", "quarantined", "removing") and self._owner is not None,
                      "installation cannot be cleaned")
-            operation_id, digest, outcome = verify_terminal()
+            terminal = verify_terminal()
+            _require(type(terminal) is tuple and len(terminal) == 3,
+                     "exact terminal evidence is required")
+            operation_id, digest, outcome = terminal
             try:
                 self._owner.record_terminal(operation_id, digest, outcome)
                 if self._phase != "removing":
