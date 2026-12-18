@@ -335,6 +335,15 @@ def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
     if any(entry not in capture and _authored_catalog_activation(entry) for entry in env):
         raise ValueError(f"{name} runtime catalog activation requires the explicit fixture opt-in")
+    # The signer stage independently validates the exact authored ACTIVE value.
+    # Do not let another Spring alias add a profile around that pinned value.
+    if installed_signer and any(
+        entry not in capture
+        and entry["name"] != "SPRING_PROFILES_ACTIVE"
+        and re.sub(r"[_.-]", "", entry["name"]).upper().startswith("SPRINGPROFILES")
+        for entry in env
+    ):
+        raise ValueError(f"{name} installed signer requires its exact authored Spring profile selectors")
     if capture and any(
         entry not in capture and incompatible_fixture_spring_profile(
             entry["name"], entry["value"], installed_signer=installed_signer,
