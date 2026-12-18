@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.lettuce.core.RedisURI;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Base64;
@@ -23,6 +24,7 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinati
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding;
 import net.firedevops.firemud.gamesession.service.LettuceInitialGameplayLoginConnectionProvider;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -40,11 +42,11 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
 
   @Test
   void installedCoordinationTrustUsesPinnedCaOnlyInTheHeldKindScope() throws Exception {
-    byte[] pem;
-    try (var resource = getClass().getResourceAsStream("/certs/dev-ca.pem")) {
-      assertThat(resource).isNotNull();
-      pem = resource.readAllBytes();
-    }
+    var ca = LoopbackMtlsTestPki.createInProcess("Coordination Test CA").caCertificate();
+    String derBase64 = Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(ca.getEncoded());
+    byte[] pem =
+        ("-----BEGIN CERTIFICATE-----\n" + derBase64 + "\n-----END CERTIFICATE-----\n")
+            .getBytes(StandardCharsets.US_ASCII);
     var environment = new MockEnvironment().withProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "dev");
     environment.setActiveProfiles("installed-play-kind");
     var uri =

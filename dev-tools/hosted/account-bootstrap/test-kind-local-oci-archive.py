@@ -56,9 +56,11 @@ class LocalOciArchiveTest(unittest.TestCase):
             for fields in ({}, {"subject": subject}):
                 _schema({"schemaVersion": 2, **fields}, media_type)
             for value in (None, "unexpected", []):
-                with self.subTest(media_type=media_type, value=value):
-                    with self.assertRaisesRegex(TypeError, "subject descriptor must be an object"):
-                        _schema({"schemaVersion": 2, "subject": value}, media_type)
+                with (
+                    self.subTest(media_type=media_type, value=value),
+                    self.assertRaisesRegex(TypeError, "subject descriptor must be an object"),
+                ):
+                    _schema({"schemaVersion": 2, "subject": value}, media_type)
             with self.assertRaisesRegex(ValueError, "noncanonical field"):
                 _schema({"schemaVersion": 2, "subject": {"MediaType": _INDEX}}, media_type)
 

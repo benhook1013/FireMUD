@@ -33,10 +33,13 @@ public final class InstalledPlayCoordinationTls {
 
   public static Optional<SslOptions> options(
       RedisURI uri, Environment environment, String caPemBase64, String expectedSha256) {
+    Set<String> activeProfiles = Set.copyOf(Arrays.asList(environment.getActiveProfiles()));
     if (caPemBase64.isEmpty() && expectedSha256.isEmpty()) {
+      if (activeProfiles.contains("installed-play-kind")) {
+        throw rejected();
+      }
       return Optional.empty();
     }
-    Set<String> activeProfiles = Set.copyOf(Arrays.asList(environment.getActiveProfiles()));
     if (!activeProfiles.contains("installed-play-kind")
         || !PROFILES.containsAll(activeProfiles)
         || !"dev".equals(environment.getProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE"))

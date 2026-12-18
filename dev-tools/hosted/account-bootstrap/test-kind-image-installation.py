@@ -81,7 +81,6 @@ class KindImageInstallationTest(unittest.TestCase):
         self.assertEqual(invocations[4], invocations[6])
 
     def test_replacement_node_is_refused_after_valid_cri_readback(self):
-        inspect = json.dumps([self.claim])
         replacement = json.dumps([{**self.claim, "Id": "9" * 64}])
         with (
             patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
