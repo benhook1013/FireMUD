@@ -596,6 +596,11 @@ def _projected_file(name, reference, volume):
     # image-default firemud is not the owner of the projected file.
     if reference == INITIAL_ADMISSION_CAPABILITY and (type(mode) is not int or mode != 0o444):
         raise ValueError(f"{name} requires a projected initial-admission capability file with mode 0444")
+    if reference in (
+        "run:certificates/workloads/game-session-service/client.crt",
+        "run:certificates/workloads/world-management-service/client.crt",
+    ) and (type(mode) is not int or not (mode & 0o004)):
+        raise ValueError(f"{name} requires a readable projected client certificate: {reference}")
     if reference == "repo:docker/postgres-data-layout-entrypoint.sh" and not (mode & 0o001):
         raise ValueError("postgres requires an executable projected entrypoint")
     return entry["path"]
@@ -625,7 +630,7 @@ def _readiness(health):
         raise ValueError("unsupported Compose healthcheck fields")
     if not isinstance(test, list) or not test or any(not isinstance(arg, str) for arg in test):
         raise ValueError("expected normalized Compose healthcheck argv")
-    if test[0] == "CMD" and len(test) > 1:
+    if test[0] == "CMD" and len(test) > 1 and test[1]:
         command = test[1:]
     elif test[0] == "CMD-SHELL" and len(test) == 2:
         command = ["/bin/sh", "-c", test[1]]

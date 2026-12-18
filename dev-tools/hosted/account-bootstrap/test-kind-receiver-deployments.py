@@ -178,6 +178,18 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         (ordinary,) = deployments["account-service"]["spec"]["template"]["spec"]["containers"]
         self.assertEqual(ordinary["readinessProbe"], normal["readinessProbe"])
 
+    def test_refuses_invalid_or_missing_account_signer_reader_group(self):
+        name = "account-service"
+        pin = self.inputs[name]
+        for value in (None, "0", "023456", "1234567890"):
+            with self.subTest(value=value):
+                env = [entry for entry in pin.literal_env if entry["name"] != "FIREMUD_PRE_V1_SIGNER_READER_GID"]
+                if value is not None:
+                    env.append({"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": value})
+                self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+                with self.assertRaisesRegex(ValueError, "Account signer-reader group"):
+                    build_receiver_deployments("fixture", self.pods, self.inputs)
+
     def test_refuses_unpinned_values_and_signing_material(self):
         name = "account-service"
         pin = self.inputs[name]
