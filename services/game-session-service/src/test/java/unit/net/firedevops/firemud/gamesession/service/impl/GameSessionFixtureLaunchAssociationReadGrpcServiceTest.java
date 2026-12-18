@@ -117,6 +117,27 @@ class GameSessionFixtureLaunchAssociationReadGrpcServiceTest {
   }
 
   @Test
+  void reportsTypedStorageOutageWithoutRelabelingOtherOwnerFailures() {
+    Fixture fixture = fixture(true, true);
+    when(fixture.coordinator.readFixedFixtureLaunch(same(fixture.evidence)))
+        .thenThrow(
+            new org.springframework.transaction.CannotCreateTransactionException(
+                "private storage detail",
+                new java.sql.SQLTransientConnectionException("private connection detail", "08006")))
+        .thenThrow(new IllegalStateException("invalid retained ownership"))
+        .thenThrow(new UnsupportedOperationException("unrelated runtime failure"));
+
+    var request = request(fixture.evidence);
+    for (var expected :
+        java.util.List.of(
+            Status.Code.UNAVAILABLE, Status.Code.FAILED_PRECONDITION, Status.Code.INTERNAL)) {
+      var result = invoke(fixture, request, exactWorldContext(fixture.evidence));
+      assertEquals(expected, status(result.failure));
+      assertNull(result.response);
+    }
+  }
+
+  @Test
   void loadsFixedWorldEvidenceBeforeRejectingUnknownRequestFieldsWithoutReadingLaunchOwner() {
     Fixture fixture = fixture(true, true);
     var malformed =
