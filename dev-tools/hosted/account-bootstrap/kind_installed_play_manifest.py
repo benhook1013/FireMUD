@@ -26,6 +26,7 @@ from kind_application_manifest import (
     RECEIVER_MARKER,
     build_kind_manifest,
     incompatible_fixture_spring_profile,
+    preserve_local_fixture_default,
 )
 from kind_catalog_output_readback import CatalogOutputReadback, captured_catalog_bindings
 from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
@@ -290,6 +291,9 @@ def build_installed_play_manifest(
             raise ValueError(f"{name} must not reference the exclusive Game Session catalog output claim")
         if _uses_world_socket_claim(old):
             raise ValueError(f"{name} must not reference the exclusive World socket claim")
+        if any(kind == "PersistentVolumeClaim" and claim not in prebound_claims
+               for kind, claim in _inputs_for(old)):
+            raise ValueError(f"{name} retained storage requires an exact prebound claim witness")
         expected = pods.pop(name)["spec"]["containers"][0]
         if (
             old["restartPolicy"] != "Never"
@@ -508,20 +512,21 @@ def _configure_world_late_pin(container, environment):
         for key in environment_keys
     ):
         raise ValueError("World late registration settings collide with an installation input")
-    if any(
-        incompatible_fixture_spring_profile(key, value)
-        for key, value in (text | {
-            key: b64decode(value, validate=True).decode("utf-8") for key, value in encoded.items()
-        }).items()
-    ):
+    projected = text | {
+        key: b64decode(value, validate=True).decode("utf-8") for key, value in encoded.items()
+    }
+    if any(incompatible_fixture_spring_profile(key, value) for key, value in projected.items()):
         raise ValueError("World late registration requires fixture-only Spring profiles")
     if container.get("env"):
         (authored,) = container["env"]
         configuration = json.loads(authored["value"])
         configuration["spring"]["profiles"]["include"].append("run-owned-kind-world-installation")
     else:
+        include = "run-owned-kind-world-installation"
+        if preserve_local_fixture_default(projected):
+            include = [include, "local-fixture"]
         configuration = {
-            "spring": {"profiles": {"include": "run-owned-kind-world-installation"}},
+            "spring": {"profiles": {"include": include}},
             "firemud": {"grpc": {"workload-namespace": "dev"}},
         }
     configuration["firemud"]["world"] = {"kind-installation": {"socket": WORLD_SOCKET_PATH, "late-pin": True}}
