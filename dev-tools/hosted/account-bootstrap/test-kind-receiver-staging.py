@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 from kind_receiver_staging import (
+    InitialReceiverStage,
     exact_staged_receiver,
     receiver_pod_cohort,
     receiver_staging_pin,
@@ -83,6 +84,66 @@ class ReceiverStagingTest(unittest.TestCase):
                 Mock(return_value=self.observation([])), self.expected, exact_staged_receiver,
                 seconds=1, clock=Mock(side_effect=[0, 1]),
             )
+
+
+class InitialReceiverStageTest(unittest.TestCase):
+    def setUp(self):
+        self.workload = "account-service"
+        self.stage = InitialReceiverStage(self.workload)
+        template = {"metadata": {"labels": {"app": "account"}}, "spec": {"containers": [{"name": "receiver"}]}}
+        self.deployment = {
+            "metadata": {"name": self.workload, "uid": "dep", "generation": 1},
+            "spec": {"replicas": 1, "strategy": {"type": "Recreate"},
+                     "selector": {"matchLabels": {"app": "account"}}, "template": template},
+        }
+        self.replica_set = {
+            "metadata": {"uid": "rs", "labels": {"pod-template-hash": "owned"},
+                         "ownerReferences": [{"controller": True, "kind": "Deployment", "uid": "dep"}]},
+            "spec": {"replicas": 1, "template": {
+                **template, "metadata": {"labels": {"app": "account", "pod-template-hash": "owned"}},
+            }},
+        }
+
+    def pod(self, uid, controller="rs", *, deleting=False):
+        return {
+            "metadata": {"uid": uid, "labels": {"pod-template-hash": "owned"},
+                         "ownerReferences": [{"controller": True, "kind": "ReplicaSet", "uid": controller}],
+                         **({"deletionTimestamp": "seen"} if deleting else {})},
+            "status": {"phase": "Running"},
+        }
+
+    def test_drains_verified_terminating_pod_only_before_receiver_pin(self):
+        old, new = self.pod("old", deleting=True), self.pod("new")
+        self.assertIsNone(self.stage.observe(self.deployment, [], []))
+        self.assertIsNone(self.stage.observe(self.deployment, [self.replica_set], [old, new]))
+        self.assertIn("same-ReplicaSet terminating", self.stage.wait_reason)
+        self.assertEqual(self.stage.observe(self.deployment, [self.replica_set], [new]), (self.deployment, new))
+        pin = receiver_staging_pin(self.deployment, new, self.workload)
+        with self.assertRaisesRegex(ValueError, "not the original Running receiver"):
+            exact_staged_receiver(self.workload,
+                                  (self.deployment, self.replica_set, [self.pod("new", deleting=True)]), pin)
+
+    def test_foreign_terminating_and_multiple_live_are_not_transitional(self):
+        for pods, message in (
+            ([self.pod("foreign", "other", deleting=True)], "Foreign or mismatched Pod"),
+            ([self.pod("one"), self.pod("two")], "Multiple nondeleting"),
+        ):
+            with self.subTest(pods=pods), self.assertRaisesRegex(ValueError, message):
+                self.stage.observe(self.deployment, [self.replica_set], pods)
+
+    def test_replica_set_and_template_must_not_change_after_staging(self):
+        self.assertIsNone(self.stage.observe(self.deployment, [self.replica_set], []))
+        different = {"metadata": {**self.replica_set["metadata"], "uid": "replaced"},
+                     "spec": self.replica_set["spec"]}
+        with self.assertRaisesRegex(ValueError, "ReplicaSet changed"):
+            self.stage.observe(self.deployment, [different], [])
+
+    def test_mismatched_template_refuses_before_any_receiver_is_selected(self):
+        different = {**self.replica_set, "spec": {"replicas": 1, "template": {
+            **self.replica_set["spec"]["template"], "spec": {"containers": [{"name": "other"}]},
+        }}}
+        with self.assertRaisesRegex(ValueError, "diverges from authored receiver template"):
+            self.stage.observe(self.deployment, [different], [])
 
 
 if __name__ == "__main__":
