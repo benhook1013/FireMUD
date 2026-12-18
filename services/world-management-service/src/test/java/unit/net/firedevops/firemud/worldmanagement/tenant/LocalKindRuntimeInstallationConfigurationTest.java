@@ -18,6 +18,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.transaction.PlatformTransactionManager;
+import tools.jackson.databind.json.JsonMapper;
 
 class LocalKindRuntimeInstallationConfigurationTest {
   private static final String PROFILE = "run-owned-kind-world-installation";
@@ -34,7 +35,7 @@ class LocalKindRuntimeInstallationConfigurationTest {
   }
 
   private String socketInJson() {
-    return socket().replace("\"", "\\\"");
+    return JsonMapper.builder().build().writeValueAsString(socket());
   }
 
   private final ApplicationContextRunner contextRunner =
@@ -100,7 +101,7 @@ class LocalKindRuntimeInstallationConfigurationTest {
             --SPRING_APPLICATION_JSON={
               "spring":{"profiles":{"include":"run-owned-kind-world-installation"}},
               "firemud":{"world":{"kind-installation":{
-                "socket":"@SOCKET@","late-pin":true
+                "socket":@SOCKET@,"late-pin":true
               }}}
             }
             """
@@ -136,7 +137,7 @@ class LocalKindRuntimeInstallationConfigurationTest {
                 "grpc":{"workload-namespace":"dev"},
                 "smoke":{"kind-runtime-catalog":{"enabled":true}},
                 "world":{"kind-installation":{
-                  "socket":"@SOCKET@","late-pin":true
+                  "socket":@SOCKET@,"late-pin":true
                 }}
               }
             }

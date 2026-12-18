@@ -22,7 +22,9 @@ class ScopedCommandTest(unittest.TestCase):
             self.assertEqual(_scoped_command(command + b" " + token + b"\n"), (command, token))
 
     def test_invalid_command_format_is_not_accepted(self):
-        for line in (b"", b"CURRENT invalid\n", b"STATUS 0123456789abcdef0123456789abcdef\n"):
+        for line in (
+            b"", b"CURRENT\n", b"CLOSE\n", b"CURRENT invalid\n", b"STATUS 0123456789abcdef0123456789abcdef\n",
+        ):
             self.assertIsNone(_scoped_command(line))
 
 

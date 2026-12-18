@@ -110,15 +110,17 @@ def install_verified_oci_image(
 
 def _read_cri_image(command, docker, environment, node, image):
     deadline = time.monotonic() + 15
-    for attempt in range(3):
+    delay = 0.25
+    while True:
         try:
             raw = _run(command, environment, _cri_time_left(deadline))
         except subprocess.CalledProcessError as exc:
-            if attempt == 2 or not _cri_image_is_absent(exc, image.image_reference):
+            if not _cri_image_is_absent(exc, image.image_reference):
                 raise
             # containerd updates its separate CRI index from image events.
             # Only the native exact absence can warrant waiting for that index.
-            time.sleep(min(0.25 * (attempt + 1), _cri_time_left(deadline)))
+            time.sleep(min(delay, _cri_time_left(deadline)))
+            delay = min(delay + 0.25, 1.0)
             _require_node(docker, environment, node, _cri_time_left(deadline))
             continue
         _cri_time_left(deadline)
