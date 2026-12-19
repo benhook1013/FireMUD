@@ -233,6 +233,8 @@ class RunOwnedRuntimeCatalogCaptureTest {
             failure ->
                 assertThat(failure.getStatus().getCode())
                     .isEqualTo(Status.Code.FAILED_PRECONDITION));
+    verify(entity, times(2)).read(entityRequest);
+    verifyNoMoreInteractions(entity);
     verify(automation).read(automationRequest);
     verify(social).read(socialRequest);
     verify(gameSession).capture(gameSessionRequest);

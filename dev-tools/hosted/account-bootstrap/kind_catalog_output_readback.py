@@ -61,7 +61,12 @@ def read_catalog_output(directory_fd, *, request_id, writer, writer_uid, verify_
         raise ValueError("Catalog output directory is not private to the held writer")
     name = "catalogs.json"
     descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory_fd)
-    with os.fdopen(descriptor, "rb") as stream:
+    try:
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
         before = os.fstat(stream.fileno())
         if (not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o600
                 or before.st_uid != writer_uid or before.st_nlink != 1

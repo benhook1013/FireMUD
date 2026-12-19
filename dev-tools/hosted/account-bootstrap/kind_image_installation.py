@@ -172,7 +172,13 @@ def _image_digest(rows, reference, expected):
 
 
 def _snapshot_archive(archive, snapshot):
-    with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as incoming:
+    descriptor = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        incoming = os.fdopen(descriptor, "rb", buffering=0)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with incoming:
         initial = os.fstat(incoming.fileno())
         if not stat.S_ISREG(initial.st_mode) or not 0 < initial.st_size <= _MAX_ARCHIVE:
             raise ValueError("expected a bounded regular OCI archive")
