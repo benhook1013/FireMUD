@@ -55,7 +55,7 @@ The current live moderation seam is the synchronous `EvaluateModerationPolicy` r
 - Target `chat_restriction` and `chat_restriction_revision` tables store owner-local `chat_mute`/`chat_ban` state and immutable revisions.
 - **Target state:** Social owns durable player faction reputation/standing under the stable playable-state namespace. Automation and Game Logic consume that owner-read contract to evaluate NPC behavior; owning behavior evaluation or local faction behavior definitions does not make Automation the authority for player standing truth.
 
-V1007 prepares Social storage for tenant-qualified faction definitions and the stable standing identity. Its catalog keeps ownership adoption unproven until the authoritative faction mapping, retained standing disposition, and consumer cutover are established.
+V1007 prepares Social storage for tenant-qualified faction definitions and the stable standing identity. Its catalog does not prove ownership adoption; the authoritative faction mapping and consumer cutover are still required. Under [ADR 0185](../../decisions/adr-0185-no-data-carry-over-before-v1.md), pre-v1 standing rows are disposable and the target disposition is an environment reset, not migration of retained standing rows. A reset requires separate rollout authorization and the ADR’s reset safety gate. This is not proof that dev-demo has been reset or that the cutover is implemented.
 
 ## Owner-Local Runtime-Family Catalog
 

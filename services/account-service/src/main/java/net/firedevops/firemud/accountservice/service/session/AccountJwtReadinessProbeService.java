@@ -250,7 +250,35 @@ public final class AccountJwtReadinessProbeService {
       UUID operationId,
       DeliveryClaim claim,
       AccountFixtureReadinessReceiverRouter receiver) {
-    Objects.requireNonNull(receiver).requireAvailable();
+    Objects.requireNonNull(receiver);
+    try {
+      receiver.requireAvailable();
+    } catch (AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException unavailable) {
+      try {
+        inTransaction(() -> {
+          var current = repository.readCurrentPlan(binding, trust, operationId);
+          var now = Instant.ofEpochSecond(nowEpochSecond());
+          var persisted =
+              repository.requireCurrentDeliveryClaim(binding, trust, current, claim, now);
+          if (claim.equals(persisted)
+              && !current.entries().isEmpty()
+              && current.entries().stream()
+                  .allMatch(
+                      entry ->
+                          entry.state() == ProbeState.PLANNED
+                              && entry.compactTokenSha256().isEmpty()
+                              && entry.verificationReceipt().isEmpty())) {
+            repository.abortCurrent(binding, trust, operationId, now);
+          }
+          return null;
+        });
+      } catch (RuntimeException cleanupFailure) {
+        if (cleanupFailure != unavailable) {
+          unavailable.addSuppressed(cleanupFailure);
+        }
+      }
+      throw unavailable;
+    }
     var plan = inTransaction(() -> repository.readCurrentPlan(binding, trust, operationId));
     if (!plan.validatorInventoryComplete()
         || plan.planVersion() != AccountJwtReadinessProbeRepository.INVENTORY_PLAN_VERSION) {
