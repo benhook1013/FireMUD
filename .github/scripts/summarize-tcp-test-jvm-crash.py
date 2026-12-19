@@ -1,0 +1,85 @@
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+LIMIT = 32768
+DIRECTORY = Path("services/tcp-proxy-service")
+FILENAME = re.compile(r"hs_err_pid[1-9][0-9]{0,9}\.log", re.ASCII)
+VERSION = re.compile(
+    rb"^# JRE version: OpenJDK Runtime Environment(?: Temurin-[0-9.+]{1,35})? "
+    rb"\(([0-9]{1,3}(?:\.[0-9]{1,4}){0,3}\+[0-9]{1,5})\)(?: |$)", re.M
+)
+FRAME = re.compile(
+    rb"^# Problematic frame:\n# C  \[((?:libc|libjvm|libpthread|libnet|libnio)"
+    rb"\.so(?:\.[0-9]{1,3})?)(?:\+0x[0-9a-fA-F]{1,16})?\]"
+    rb"(?: (malloc|free|realloc|calloc|pthread_join|pthread_mutex_lock|"
+    rb"pthread_mutex_unlock)(?:\+0x[0-9a-fA-F]{1,16})?)?[ \t]*$", re.M
+)
+THREAD = re.compile(
+    rb'^Current thread \([^\n]{1,64}\): JavaThread "(Gradle Test Executor [0-9]{1,4}|'
+    rb'Common-Cleaner|Reference Handler|Finalizer|Signal Dispatcher|DestroyJavaVM|'
+    rb'SpringApplicationShutdownHook)" \[(_thread_in_native|_thread_in_Java|'
+    rb'_thread_in_vm|_thread_blocked)(?=[,\]])', re.M
+)
+
+
+def summarize(header):
+    matches = [pattern.findall(header) for pattern in (VERSION, FRAME, THREAD)]
+    if not all(len(values) == 1 for values in matches):
+        return None
+    (version,), ((library, symbol),), ((name, state),) = matches
+    result = dict(jre_version=version.decode(), native_library=library.decode(),
+                  thread_name=name.decode(), thread_state=state.decode())
+    if symbol:
+        result["native_symbol"] = symbol.decode()
+    return result
+
+
+def main():
+    with os.scandir(DIRECTORY) as entries:
+        matches = []
+        for entry in entries:
+            if FILENAME.fullmatch(entry.name):
+                matches.append(entry.name)
+                if len(matches) != 1:
+                    return
+    if not matches:
+        return
+    fd = os.open(DIRECTORY / matches[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return
+        if info.st_mtime_ns < int(sys.argv[1]):
+            return
+        # Inspect only the header and Java-thread preamble, not memory or process sections.
+        lines = []
+        left = LIMIT
+        while left:
+            line = f.readline(left)
+            if not line or not line.endswith(b"\n"):
+                break
+            if line.startswith((b"Stack:", b"Native frames:", b"Java frames:",
+                                b"Registers:", b"siginfo:", b"---------------  P R O C E S S")):
+                break
+            lines.append(line)
+            left -= len(line)
+    result = summarize(b"".join(lines))
+    if result is None:
+        return
+    out = DIRECTORY / "build/reports/tests"
+    if not out.is_dir() or out.resolve() != out.absolute():
+        return
+    with (out / "tcp-jvm-crash-summary.json").open("x", encoding="ascii") as f:
+        json.dump(result, f, sort_keys=True)
+        f.write("\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError):
+        pass  # Missing or unreadable diagnostics must not change the original result.

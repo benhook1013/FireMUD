@@ -48,6 +48,9 @@ runs:
         if [[ "$MODULE" == game-design-service ]]; then
           check_command=(timeout --kill-after=10s 30m "${check_command[@]}")
         fi
+        if [[ "$MODULE" == tcp-proxy-service ]]; then
+          echo "tcp-check-start-ns=$(date +%s%N)" >> "$GITHUB_OUTPUT" || true
+        fi
         "${check_command[@]}"
         echo "::endgroup::"
 
@@ -94,6 +97,14 @@ runs:
       with:
         name: jacoco-${{ inputs.module }}-${{ inputs.partition }}-report-${{ github.sha }}-attempt-${{ github.run_attempt }}
         path: ${{ inputs.module == 'load-testing' && 'dev-tools/load-testing/build/reports/jacoco/test/' || format('services/{0}/build/reports/jacoco/test/', inputs.module) }}
+
+    - name: Summarize TCP test JVM crash
+      if: ${{ !cancelled() && inputs.module == 'tcp-proxy-service' && steps.checks.outcome == 'failure' && steps.checks.outputs.tcp-check-start-ns != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        TCP_CHECK_START_NS: ${{ steps.checks.outputs.tcp-check-start-ns }}
+      run: timeout 5s python3 .github/scripts/summarize-tcp-test-jvm-crash.py "$TCP_CHECK_START_NS"
 
     - name: 📤 Upload Test Logs if Failed
       if: ${{ failure() || cancelled() }}
