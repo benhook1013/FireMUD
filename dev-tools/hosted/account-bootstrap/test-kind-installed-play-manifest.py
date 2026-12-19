@@ -259,15 +259,17 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 self.assertEqual(profiles["include"], expected)
 
     def test_game_session_capture_requires_authored_active_fixture_profile_in_pin(self):
-        entry = {"name": "SPRING_PROFILES_ACTIVE", "value": "local-fixture"}
+        fallback = {"name": "SPRING_PROFILES_DEFAULT", "value": "local-fixture"}
         for key in ("SPRING_PROFILES_ACTIVE", "spring.profiles.active"):
-            authored = {key: "local-fixture"}
-            with self.subTest(key=key):
-                _require_retained_fixture_active_profile(authored, [entry])
-                with self.assertRaisesRegex(ValueError, "active selector in its pin"):
-                    _require_retained_fixture_active_profile(authored, [])
-                with self.assertRaisesRegex(ValueError, "active selector in its pin"):
-                    _require_retained_fixture_active_profile(authored, [entry | {"value": "default"}])
+            for selected, wrong in (("local-fixture", "default"), ("default", "local-fixture")):
+                authored = {key: selected, fallback["name"]: fallback["value"]}
+                entry = {"name": "SPRING_PROFILES_ACTIVE", "value": selected}
+                with self.subTest(key=key, selected=selected):
+                    _require_retained_fixture_active_profile(authored, [entry, fallback])
+                    with self.assertRaisesRegex(ValueError, "active selector in its pin"):
+                        _require_retained_fixture_active_profile(authored, [fallback])
+                    with self.assertRaisesRegex(ValueError, "active selector in its pin"):
+                        _require_retained_fixture_active_profile(authored, [entry | {"value": wrong}, fallback])
 
     def test_trust_and_receiver_marker_must_have_distinct_names(self):
         from kind_application_manifest import RECEIVER_MARKER
@@ -991,6 +993,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertEqual(reader.read(int(size)), raw_artifact)
                 client.sendall(b"CURRENT 00000000000000000000000000000001\n")
                 self.assertEqual(reader.readline(), b"OK CURRENT 00000000000000000000000000000001\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000002\n")
+                self.assertEqual(reader.readline(), b"OK CURRENT 00000000000000000000000000000002\n")
 
                 replacement = root / "new-ordinary-publication"
                 replacement.write_bytes(fixture.exact_bytes)

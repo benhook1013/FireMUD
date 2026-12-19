@@ -206,6 +206,19 @@ class LocalOciArchiveTest(unittest.TestCase):
                 self.assertEqual(result.config_digest, config["digest"])
                 self.assertEqual(result.archive_digest, digest(self.archive.read_bytes()))
 
+    def test_public_verifier_rejects_pax_timestamp_metadata(self):
+        files, manifest, _, _ = self.fixture()
+        with tarfile.open(self.archive, "w", format=tarfile.PAX_FORMAT) as tar:
+            for name, raw in files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(raw)
+                if name == "oci-layout":
+                    member.pax_headers = {"mtime": "1.25"}
+                tar.addfile(member, io.BytesIO(raw))
+
+        with self.assertRaisesRegex(ValueError, "unsupported header type"):
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
     def test_outer_extensions_stop_before_payload_dispatch(self):
         # Model only decoded header objects; no extension payload is needed.
         for header_type in (

@@ -469,7 +469,7 @@ def _require_retained_fixture_active_profile(projected, literal_env):
         return selected
 
     authored = active_selectors(projected.items())
-    if not any("local-fixture" in {item.strip() for item in value.split(",")} for value in authored.values()):
+    if not authored:
         return
     pinned = active_selectors(
         (entry["name"], entry["value"])
@@ -479,7 +479,7 @@ def _require_retained_fixture_active_profile(projected, literal_env):
         and isinstance(entry.get("value"), str)
     )
     if pinned != authored:
-        raise ValueError("Game Session catalog capture requires the authored local-fixture active selector in its pin")
+        raise ValueError("Game Session catalog capture requires the authored active selector in its pin")
 
 
 def _configure_world_late_pin(container, environment):
