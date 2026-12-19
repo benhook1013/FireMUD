@@ -562,8 +562,9 @@ jobs:
                 .filter(run => run.id !== context.runId && run.display_title === title &&
                   run.path === ".github/workflows/runtime-images.yml" && run.status === "completed" &&
                   run.repository?.full_name === `${context.repo.owner}/${context.repo.repo}`)
-                .sort((a, b) => b.created_at.localeCompare(a.created_at));
-              for (const run of prior.slice(0, 5)) {
+                .sort((a, b) => a.created_at.localeCompare(b.created_at));
+              // Oldest first: later matches are often refreshes this step skipped.
+              for (const run of prior.slice(0, 20)) {
                 const {data} = await github.rest.actions.listJobsForWorkflowRun({
                   ...context.repo, run_id: run.id, filter: "latest", per_page: 100,
                   request: {signal: AbortSignal.timeout(10000)},
