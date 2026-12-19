@@ -169,7 +169,7 @@ def serve_coordination_during_play(endpoint, hold, *, exchange_seconds=20):
                     timer.daemon = True
                     timer.start()
                     try:
-                        hold.serve(connection, idle_seconds=exchange_seconds)
+                        hold.serve(connection, idle_seconds=exchange_seconds, stop_admission=stop)
                     finally:
                         timer.cancel()
         except (OSError, RuntimeError, ValueError):

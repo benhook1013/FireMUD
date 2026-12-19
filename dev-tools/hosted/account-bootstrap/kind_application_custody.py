@@ -40,10 +40,10 @@ class _GuardedHold:
     def uncertain(self) -> bool:
         return self._hold.uncertain
 
-    def serve(self, connection: socket.socket, *, idle_seconds: float = 120) -> None:
+    def serve(self, connection: socket.socket, *, idle_seconds: float = 120, stop_admission=None) -> None:
         # Exclude authenticated terminal teardown even between CURRENT queries.
         with self._scope_lock:
-            self._hold.serve(connection, idle_seconds=idle_seconds)
+            self._hold.serve(connection, idle_seconds=idle_seconds, stop_admission=stop_admission)
 
 
 class FixtureInstallationCustody:
