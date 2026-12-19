@@ -1,13 +1,17 @@
 package net.firedevops.firemud.worldmanagement.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Attributes;
 import io.grpc.BindableService;
 import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
+import io.grpc.Status;
 import java.util.List;
 import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.runtimecatalog.RunOwnedRuntimeCatalogTransport;
@@ -20,6 +24,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldRuntimeFamilyCatalogReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.grpc.server.GlobalServerInterceptor;
@@ -107,6 +112,37 @@ class RunOwnedWorldCatalogConfigurationTest {
           returned.onHalfClose();
           verify(listener).onHalfClose();
         });
+  }
+
+  @Test
+  void fixtureAuthenticatorRejectsItsCatalogMethodWithoutATlsPeer() {
+    contextRunner
+        .withPropertyValues(FIXTURE, "spring.profiles.active=" + PROFILE, NAMESPACE + "dev")
+        .run(context ->
+            assertMissingPeerRefused(
+                context.getBean(RunOwnedRuntimeCatalogTransport.class),
+                WorldRuntimeFamilyCatalogReadServiceGrpc.getReadWorldRuntimeFamilyCatalogMethod()));
+  }
+
+  @SuppressWarnings("unchecked") // Mockito cannot receive a parameterized class literal.
+  private static <ReqT, RespT> void assertMissingPeerRefused(
+      RunOwnedRuntimeCatalogTransport interceptor, MethodDescriptor<ReqT, RespT> method) {
+    ServerCall<ReqT, RespT> call = mock(ServerCall.class);
+    when(call.getMethodDescriptor()).thenReturn(method);
+    when(call.getAttributes()).thenReturn(Attributes.EMPTY);
+
+    interceptor.interceptCall(
+        call,
+        new Metadata(),
+        (forwardedCall, forwardedHeaders) -> {
+          throw new AssertionError("Catalog call reached the handler without a TLS peer");
+        });
+
+    var status = ArgumentCaptor.forClass(Status.class);
+    verify(call).close(status.capture(), any(Metadata.class));
+    assertThat(status.getValue().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(status.getValue().getDescription())
+        .isEqualTo("Exact fixture Game Session workload required without caller context");
   }
 
   @Test
