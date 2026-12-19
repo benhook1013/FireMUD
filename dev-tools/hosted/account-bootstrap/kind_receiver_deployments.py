@@ -23,7 +23,7 @@ from kind_application_manifest import (
 )
 from kind_application_prototype import valid_image_reference
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
-from kind_world_socket_backing import is_canonical_mount_path, mount_paths_overlap
+from kind_world_socket_backing import is_canonical_mount_path, runtime_mount_paths_overlap
 
 _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -258,7 +258,7 @@ def _mount_catalog_output(spec, container):
         for item in volumes
     ) or any(
         item["name"] == CATALOG_OUTPUT_CLAIM
-        or mount_paths_overlap(item["mountPath"], CATALOG_OUTPUT_PATH)
+        or runtime_mount_paths_overlap(item["mountPath"], CATALOG_OUTPUT_PATH)
         for item in mounts
     ):
         raise ValueError("Game Session catalog output must have its own exclusive volume mount")
