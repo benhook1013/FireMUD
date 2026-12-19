@@ -165,7 +165,12 @@ jobs:
               const isPullRequest = context.eventName === "pull_request";
               const eventFiles = isPullRequest ? await readEventFiles() : null;
               const scope = isPullRequest
-                ? (eventFiles && typeof classifyChangeScope === "function" ? classifyChangeScope(eventFiles) : null)
+                ? (eventFiles && typeof classifyChangeScope === "function"
+                  ? classifyChangeScope(eventFiles, {
+                    // Develop and main PRs keep the full shared-path scope; stacked PRs check direct changes.
+                    stacked: !["main", "develop"].includes(context.payload.pull_request.base.ref),
+                  })
+                  : null)
                 : await classifyGithubChangeScope(github, context);
               if (scope) {
                 const moduleScopeAvailable =
