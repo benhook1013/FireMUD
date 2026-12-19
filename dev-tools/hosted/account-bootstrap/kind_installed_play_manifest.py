@@ -22,6 +22,7 @@ from kind_application_manifest import (
     ANNOTATION_PREFIX,
     RECEIVER_MARKER,
     build_kind_manifest,
+    fixture_profile_selector,
     incompatible_fixture_spring_profile,
     preserve_local_fixture_default,
 )
@@ -461,11 +462,16 @@ def _require_retained_fixture_active_profile(projected, literal_env):
     def active_selectors(entries):
         selected = {}
         for key, value in entries:
-            normalized = re.sub(r"[_.\[\]-]", "", key).upper()
-            if re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", normalized):
-                if normalized in selected:
-                    raise ValueError("Multiple fixture active-profile selectors")
-                selected[normalized] = value
+            selector = fixture_profile_selector(key, "active")
+            if selector is None:
+                # Keep ambiguous active-like spellings fail-closed; they cannot prove this pin.
+                normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+                if re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", normalized):
+                    raise ValueError("Game Session catalog capture requires an effective active selector in its pin")
+                continue
+            if selector in selected:
+                raise ValueError("Multiple fixture active-profile selectors")
+            selected[selector] = value
         return selected
 
     authored = active_selectors(projected.items())

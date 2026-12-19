@@ -400,12 +400,22 @@ class KindApplicationManifestTest(unittest.TestCase):
 
     def test_catalog_reader_preserves_equivalent_fixture_default_selectors(self):
         service = "world-management-service"
-        for key in ("SPRING_PROFILES_DEFAULT", "spring.profiles.default", "SPRING_PROFILES_DEFAULT_0"):
+        for key in (
+            "SPRING_PROFILES_DEFAULT", "spring.profiles.default", "spring_profiles_default",
+            "SPRING_PROFILES_DEFAULT_0", "spring_profiles_default_0_",
+        ):
             with self.subTest(key=key):
                 container = {}
                 _configure_runtime_catalog_reader(container, service, {"stringData": {key: "local-fixture"}})
                 profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
                 self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog", "local-fixture"])
+        for alias in ("SPRINGPROFILES_ACTIVE", "SPRINGPROFILESACTIVE"):
+            container = {}
+            _configure_runtime_catalog_reader(container, service, {"stringData": {
+                "spring_profiles_default": "local-fixture", alias: "default",
+            }})
+            profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+            self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog", "local-fixture"])
         container = {}
         _configure_runtime_catalog_reader(container, service, {"stringData": {
             "spring.profiles.default": "local-fixture",

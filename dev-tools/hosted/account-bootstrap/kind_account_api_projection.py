@@ -133,6 +133,27 @@ def verify_account_api_projection_stage(pods, *, stage: AccountApiProjectionStag
     return stage.pod_name, stage.token_volume
 
 
+def _references_trust_config_map(spec, trust_name):
+    for volume in spec.get("volumes", []):
+        if volume.get("configMap", {}).get("name") == trust_name:
+            return True
+        if any(
+            source.get("configMap", {}).get("name") == trust_name
+            for source in volume.get("projected", {}).get("sources", [])
+        ):
+            return True
+    for group in ("containers", "initContainers", "ephemeralContainers"):
+        for container in spec.get(group, []):
+            if any(ref.get("configMapRef", {}).get("name") == trust_name for ref in container.get("envFrom", [])):
+                return True
+            if any(
+                env.get("valueFrom", {}).get("configMapKeyRef", {}).get("name") == trust_name
+                for env in container.get("env", [])
+            ):
+                return True
+    return False
+
+
 def _verify_pods(pods, pin, *, pod_uid, staged):
     _require(
         all(
@@ -178,6 +199,10 @@ def _verify_pods(pods, pin, *, pod_uid, staged):
             _require(
                 not token_volumes and metadata.get("name") != pin.pod_name,
                 "unexpected projected API token or replaced Account Pod",
+            )
+            _require(
+                not _references_trust_config_map(spec, pin.trust_config_map),
+                "Account trust ConfigMap reference outside the pinned Pod",
             )
             continue
         _require(

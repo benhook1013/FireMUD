@@ -100,6 +100,7 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
         self.assertEqual(identity[1][1], directory.stat().st_ino)
         self.assertEqual(directory.stat().st_uid, writer)
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
         output = scope.open_catalog_output()
         fd = output.__enter__()
         try:

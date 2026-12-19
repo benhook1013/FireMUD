@@ -373,12 +373,13 @@ class LocalOciArchiveTest(unittest.TestCase):
             verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
 
     def test_manifest_config_and_layer_require_exact_bytes_and_size(self):
-        baseline, manifest, config, layer = self.fixture()
+        baseline, manifest, config, _ = self.fixture()
+        layers = json.loads(baseline[blob_path(manifest)])["layers"]
         self.write_archive(baseline)
         self.assertEqual(
             verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"]).config_digest, config["digest"]
         )
-        for entry in (manifest, config, layer):
+        for entry in (manifest, config, *layers):
             name = blob_path(entry)
             for failure in ("missing", "size", "digest"):
                 with self.subTest(name=name, failure=failure):
@@ -387,7 +388,7 @@ class LocalOciArchiveTest(unittest.TestCase):
                         del files[name]
                     elif failure == "size":
                         files[name] += b"x"
-                    elif entry == layer:
+                    elif entry in layers:
                         files[name] = b"x" + files[name][1:]
                     else:
                         files[name] = files[name].replace(b": ", b":\t", 1)
