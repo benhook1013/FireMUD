@@ -19,11 +19,11 @@ class EntityPlayerHolderCensusTest {
   @Test
   void readsPlayerItemBackedContainerAndStoredContentsInDeterministicOrder() {
     var exterior =
-        new PhysicalRow(new Key(Family.ITEM, 1), 73, 11L, null, null, null, null, 99, false);
+        new PhysicalRow(new Key(Family.ITEM, 1), 73, 11L, null, null, null, null, 99, true, false);
     var container =
-        new PhysicalRow(new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, false);
+        new PhysicalRow(new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, true, false);
     var inside =
-        new PhysicalRow(new Key(Family.STACK, 1), 73, null, null, null, 1L, null, 89, false);
+        new PhysicalRow(new Key(Family.STACK, 1), 73, null, null, null, 1L, null, 89, false, false);
     var first = EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(container, inside, exterior));
     var second = EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(exterior, inside, container));
     assertThat(first).isEqualTo(second);
@@ -35,13 +35,36 @@ class EntityPlayerHolderCensusTest {
   }
 
   @Test
+  void holdsUnqualifiedContainerDefinitionsAndMissingBackingLinks() {
+    var ordinary =
+        new PhysicalRow(new Key(Family.ITEM, 1), 73, 11L, null, null, null, null, 99, false, false);
+    var falseContainer =
+        new PhysicalRow(new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, false, false);
+    var trueContainer =
+        new PhysicalRow(new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, true, false);
+    var containerItem =
+        new PhysicalRow(new Key(Family.ITEM, 1), 73, 11L, null, null, null, null, 99, true, false);
+
+    assertThat(EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary)).physicalFamiliesOnly())
+        .hasSize(1);
+    assertThatIllegalStateException()
+        .isThrownBy(() ->
+            EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary, falseContainer)));
+    assertThatIllegalStateException()
+        .isThrownBy(() ->
+            EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary, trueContainer)));
+    assertThatIllegalStateException()
+        .isThrownBy(() -> EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(containerItem)));
+  }
+
+  @Test
   void retainsAllRowsAndOrdersDeterministicallyAtTheLimit() {
     var full =
         LongStream.iterate(512, id -> id - 1)
             .limit(512)
             .mapToObj(id ->
                 new PhysicalRow(
-                    new Key(Family.ITEM, id), 73, 11L, null, null, null, null, 99, false))
+                    new Key(Family.ITEM, id), 73, 11L, null, null, null, null, 99, false, false))
             .toList();
     var result = EntityPlayerHolderCensus.qualify(73, PLAYER, full).physicalFamiliesOnly();
     assertThat(result).hasSize(512);
@@ -52,14 +75,14 @@ class EntityPlayerHolderCensusTest {
   @Test
   void holdsIncompleteOrOversizedPhysicalObservation() {
     var inside =
-        new PhysicalRow(new Key(Family.STACK, 1), 73, null, null, null, 1L, null, 89, false);
+        new PhysicalRow(new Key(Family.STACK, 1), 73, null, null, null, 1L, null, 89, false, false);
     assertThatIllegalStateException()
         .isThrownBy(() -> EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(inside)));
     var oversized =
         LongStream.rangeClosed(1, 513)
             .mapToObj(id ->
                 new PhysicalRow(
-                    new Key(Family.ITEM, id), 73, 11L, null, null, null, null, 99, false))
+                    new Key(Family.ITEM, id), 73, 11L, null, null, null, null, 99, false, false))
             .toList();
     assertThatIllegalStateException()
         .isThrownBy(() -> EntityPlayerHolderCensus.qualify(73, PLAYER, oversized));
