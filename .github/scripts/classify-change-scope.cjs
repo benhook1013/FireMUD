@@ -171,9 +171,30 @@ function isServiceSourceMarkdown(file) {
     /^services\/[^/]+\/src\/.*\.md$/.test(file);
 }
 
+// A stacked PR (base is another PR branch) checks only what it directly changes:
+// a common module or service protos select that one module, and workflow files
+// select none. Its dependents are checked once the PR reaches develop, where
+// these paths select every module again.
+function stackedDirectModule(file) {
+  if (file.startsWith(".github/workflows/") || file.startsWith(".github/actions/") ||
+      file.startsWith(".github/scripts/")) {
+    return "";
+  }
+  const proto = /^protos\/([a-z-]+)\//.exec(file);
+  if (proto !== null && ALL_SERVICES.includes(`${proto[1]}-service`)) {
+    return `${proto[1]}-service`;
+  }
+  if (file.startsWith("protos/spring-cloud-gateway/")) {
+    return "spring-cloud-gateway";
+  }
+  const module = moduleForFile(file);
+  return module !== null && module.startsWith("common-") ? module : null;
+}
+
 function classifyChangeScope(inputFiles, options = {}) {
   const files = [...new Set(inputFiles)].sort();
   const forceAll = options.forceAll === true;
+  const stacked = options.stacked === true && !forceAll;
   // Known service documentation outside source sets retains docs proof without
   // selecting runtime modules, including README files under shared common-* paths.
   // Unknown services, source resources and non-lightweight inputs remain fail closed.
@@ -186,7 +207,8 @@ function classifyChangeScope(inputFiles, options = {}) {
       (file) =>
         SHARED_FILES.has(file) ||
         (SHARED_PREFIXES.some((prefix) => file.startsWith(prefix)) &&
-          !isValidationTooling(file)) ||
+          !isValidationTooling(file) &&
+          !(stacked && stackedDirectModule(file) !== null)) ||
         isUnknownServicePath(file),
     );
 
@@ -197,7 +219,9 @@ function classifyChangeScope(inputFiles, options = {}) {
     ALL_MODULES.forEach((module) => affectedModules.add(module));
   } else {
     for (const file of moduleInputFiles) {
-      const module = moduleForFile(file);
+      const module = stacked && stackedDirectModule(file) !== null
+        ? stackedDirectModule(file) || null
+        : moduleForFile(file);
       if (module !== null) {
         affectedModules.add(module);
         if (ALL_SERVICES.includes(module)) {

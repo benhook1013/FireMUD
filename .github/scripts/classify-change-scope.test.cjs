@@ -109,6 +109,27 @@ test("service docs never suppress shared runtime, toolchain, or workflow inputs"
   }
 });
 
+test("stacked PRs check only directly changed modules for shared paths", () => {
+  for (const [paths, modules] of [
+    [["services/common-platform-core/src/main/java/example/Shared.java"], ["common-platform-core"]],
+    [["protos/world-management/v1/world.proto", "services/game-session-service/src/main/java/A.java"],
+      ["world-management-service", "game-session-service", "account-service"]],
+    [["protos/spring-cloud-gateway/v1/gateway.proto"], ["spring-cloud-gateway"]],
+    [[".github/workflows/ci.yml"], []],
+  ]) {
+    const result = classifyChangeScope(paths, { stacked: true });
+    assert.equal(result.runAll, false, paths[0]);
+    assert.deepEqual(result.affectedModules, modules, paths[0]);
+    // The same paths keep complete proof once the PR targets develop or main.
+    assert.equal(classifyChangeScope(paths).runAll, true, paths[0]);
+  }
+  for (const path of ["gradle/libs.versions.toml", "protos/shared/v1/common.proto", "build.gradle.kts",
+    "services/common-library/x.java"]) {
+    assert.equal(classifyChangeScope([path], { stacked: true }).runAll, true, path);
+  }
+  assert.equal(classifyChangeScope(["protos/world-management/v1/world.proto"], { stacked: true, forceAll: true }).runAll, true);
+});
+
 test("forced and incomplete service-documentation inventories retain complete proof", async () => {
   const path = "services/common-platform-core/README.md";
   const forced = classifyChangeScope([path], { forceAll: true });
