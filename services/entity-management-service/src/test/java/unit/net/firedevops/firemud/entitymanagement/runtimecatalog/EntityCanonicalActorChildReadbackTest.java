@@ -68,7 +68,8 @@ class EntityCanonicalActorChildReadbackTest {
                       "actor_active_conditions",
                       "entity_tenant_identities",
                       "entity_playable_state_namespace_scopes",
-                      "actor_identity_quarantine_reason");
+                      "actor_identity_quarantine_reason")
+                  .doesNotContain("playable_state_key");
               assertThat(context.bindings())
                   .contains(
                       73L,
