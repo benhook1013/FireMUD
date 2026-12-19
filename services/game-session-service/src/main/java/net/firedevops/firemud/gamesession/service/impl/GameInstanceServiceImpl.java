@@ -279,7 +279,6 @@ public class GameInstanceServiceImpl implements GameInstanceService {
         throw runOwnedWorldStatusFailure(current.getStatus());
       }
       requireRunOwnedActiveEpoch(current, activeEpoch);
-      sessionStateService.saveState(withStatus(snapshot(reserved), STATUS_RUNNING));
       GameInstance completed =
           inTransaction(
               () ->
@@ -364,8 +363,6 @@ public class GameInstanceServiceImpl implements GameInstanceService {
       throw runOwnedWorldStatusFailure(current.getStatus());
     }
 
-    GameInstanceDto runningState = withStatus(snapshot(reserved), STATUS_RUNNING);
-    sessionStateService.saveState(runningState);
     GameInstance completed =
         inTransaction(
             () ->
@@ -581,6 +578,8 @@ public class GameInstanceServiceImpl implements GameInstanceService {
     }
     Long retainedEpoch = instance.getStopExpectedActiveEpoch();
     if (retainedEpoch == null) {
+      // An undispatched compensation can have restored Redis without committing its SQL row.
+      sessionStateService.deleteState(instance.getTenantId(), instance.getId());
       instance.setStopExpectedActiveEpoch(worldEpoch);
       repository.save(instance);
     } else if (retainedEpoch != worldEpoch) {
@@ -603,7 +602,8 @@ public class GameInstanceServiceImpl implements GameInstanceService {
     if (STATUS_STOPPED.equals(instance.getStatus())) {
       return mapper.toDto(instance);
     }
-    if (attempt.requestId() == null) {
+    if (instance.getStopExpectedActiveEpoch() == null) {
+      // A terminal read did not establish a dispatch fence against earlier compensation.
       sessionStateService.deleteState(instance.getTenantId(), instance.getId());
     }
     instance.setStatus(STATUS_STOPPED);
@@ -1124,6 +1124,8 @@ public class GameInstanceServiceImpl implements GameInstanceService {
       throw new IllegalStateException(
           "RUN_OWNED_INITIAL_LAUNCH_TARGET_NOT_RESUMABLE: existing instance is not starting or running");
     }
+    // Publish only from the locked row after rechecking launch ownership and lifecycle state.
+    sessionStateService.saveState(withStatus(snapshot(instance), STATUS_RUNNING));
     instance.setRunOwnedStartActiveEpoch(activeEpoch);
     instance.setStatus(STATUS_RUNNING);
     return repository.save(instance);

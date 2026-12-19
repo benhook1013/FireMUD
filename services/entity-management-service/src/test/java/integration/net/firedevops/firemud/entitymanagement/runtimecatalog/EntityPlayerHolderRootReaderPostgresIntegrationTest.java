@@ -72,9 +72,21 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
         scope.name());
     long holderRowId = insertActor(dsl, 73, tenant, namespace, scope, 51, account, actor);
 
-    long templateId =
+    long containerTemplateId =
         dsl.fetchSingle(
-                "INSERT INTO items (tenant_id, name) VALUES (73, 'Fixture Tool') RETURNING id")
+                """
+                INSERT INTO items (tenant_id, name, is_container)
+                VALUES (73, 'Fixture Container', true)
+                RETURNING id
+                """)
+            .get(0, Long.class);
+    long stackTemplateId =
+        dsl.fetchSingle(
+                """
+                INSERT INTO items (tenant_id, name, is_stackable)
+                VALUES (73, 'Fixture Contents', true)
+                RETURNING id
+                """)
             .get(0, Long.class);
     long itemId =
         dsl.fetchSingle(
@@ -85,7 +97,7 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
                 RETURNING id
                 """,
                 holderRowId,
-                templateId)
+                containerTemplateId)
             .get(0, Long.class);
     long containerId =
         dsl.fetchSingle(
@@ -107,7 +119,7 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
                 RETURNING id
                 """,
                 containerId,
-                templateId)
+                stackTemplateId)
             .get(0, Long.class);
     var item = new EntityHolderClosure.Key(EntityHolderClosure.Family.ITEM, itemId);
     var container = new EntityHolderClosure.Key(EntityHolderClosure.Family.CONTAINER, containerId);
@@ -117,9 +129,9 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
             .read(73, holderRowId, tenant, account, actor, namespace, scope);
     assertThat(census.physicalFamiliesOnly())
         .containsExactlyInAnyOrder(
-            new EntityPlayerHolderCensus.Member(item, null, null, templateId),
-            new EntityPlayerHolderCensus.Member(container, null, item, templateId),
-            new EntityPlayerHolderCensus.Member(stack, container, null, templateId));
+            new EntityPlayerHolderCensus.Member(item, null, null, containerTemplateId),
+            new EntityPlayerHolderCensus.Member(container, null, item, containerTemplateId),
+            new EntityPlayerHolderCensus.Member(stack, container, null, stackTemplateId));
     var reader = new EntityPlayerHolderRootReader(dsl);
     assertThat(reader.requireCurrentRoot(73, holderRowId, tenant, account, actor, namespace, scope))
         .isEqualTo(
@@ -173,16 +185,16 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
     long other =
         insertActor(
             dsl, tenantRow, tenant, namespace, scope, 52L, UUID.randomUUID(), UUID.randomUUID());
-    attachResource(dsl, tenantRow, other, namespace);
-    attachCondition(dsl, tenantRow, other, namespace);
+    attachResource(dsl, tenantRow, other, namespace.toString());
+    attachCondition(dsl, tenantRow, other, namespace.toString());
     var readback = new EntityCanonicalActorChildReadback(dsl);
 
     assertThat(readback.read(tenantRow, selected, tenant, account, actor, namespace, scope))
         .isEqualTo(EntityCanonicalActorChildReadback.Hold.UNPROVEN);
-    attachResource(dsl, tenantRow, selected, namespace);
+    attachResource(dsl, tenantRow, selected, "shared-live");
     assertThat(readback.read(tenantRow, selected, tenant, account, actor, namespace, scope))
         .isEqualTo(new EntityCanonicalActorChildReadback.Attached(true, false));
-    attachCondition(dsl, tenantRow, selected, namespace);
+    attachCondition(dsl, tenantRow, selected, "shared-live");
     assertThat(readback.read(tenantRow, selected, tenant, account, actor, namespace, scope))
         .isEqualTo(new EntityCanonicalActorChildReadback.Attached(true, true));
 
@@ -253,7 +265,7 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
         .get(0, Long.class);
   }
 
-  private static void attachResource(DSLContext dsl, long tenant, long actor, UUID namespace) {
+  private static void attachResource(DSLContext dsl, long tenant, long actor, String legacyKey) {
     dsl.execute(
         """
         INSERT INTO actor_resource_states
@@ -262,10 +274,10 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
         """,
         tenant,
         actor,
-        namespace.toString());
+        legacyKey);
   }
 
-  private static void attachCondition(DSLContext dsl, long tenant, long actor, UUID namespace) {
+  private static void attachCondition(DSLContext dsl, long tenant, long actor, String legacyKey) {
     dsl.execute(
         """
         INSERT INTO actor_active_conditions
@@ -274,6 +286,6 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
         """,
         tenant,
         actor,
-        namespace.toString());
+        legacyKey);
   }
 }

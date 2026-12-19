@@ -57,6 +57,7 @@ from kind_installed_play_manifest import (
     _stage_coordination_receivers,
     _uses_catalog_output_claim,
     _verify_catalog_bindings,
+    _verify_coordination_data_claim_owners,
     _verify_no_catalog_capture_binding,
     build_installed_play_manifest,
     installed_coordination_receiver_environment,
@@ -433,6 +434,30 @@ class InstalledPlayManifestTest(unittest.TestCase):
         competing = self.retained_postgres_with_claim(COORDINATION_HOLD_CLAIM)
         with self.assertRaisesRegex(ValueError, "Only the staged Game Session"):
             build_installed_play_manifest(**competing)
+
+    def test_coordination_data_claims_have_one_exact_owner(self):
+        def workload(kind, name, *claims):
+            spec = {"containers": [{}], "volumes": [
+                {"persistentVolumeClaim": {"claimName": claim}} for claim in claims
+            ]}
+            if kind == "Deployment":
+                spec = {"template": {"spec": spec}}
+            return {"kind": kind, "metadata": {"name": name}, "spec": spec}
+
+        primary = workload("Pod", "redis-coord", "redis-coord-data")
+        replica = workload("Pod", "redis-coord-replica", "redis-coord-replica-data")
+        duplicate = workload("Pod", "redis-coord", "redis-coord-data", "redis-coord-data")
+        wrong = workload("Deployment", "test-workload", "redis-coord-replica-data")
+        _verify_coordination_data_claim_owners((primary, replica), transport_enabled=True)
+        for invalid in ((primary,), (duplicate, replica), (primary, replica, wrong)):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
+                    _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
+
+        def unused():
+            raise AssertionError("disabled qualification must not inspect workloads")
+            yield
+        _verify_coordination_data_claim_owners(unused(), transport_enabled=False)
 
     def test_coordination_data_pair_requires_distinct_exact_retained_stages(self):
         transport = _coordination_transport()

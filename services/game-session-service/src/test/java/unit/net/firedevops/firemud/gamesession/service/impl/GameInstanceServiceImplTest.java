@@ -15,6 +15,7 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -1336,9 +1337,11 @@ class GameInstanceServiceImplTest {
 
     GameInstanceDto dto = service.stopSession(10L);
 
-    verify(stateService).deleteState(1L, 10L);
-    verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
-    verify(worldManagementClient)
+    var order = inOrder(stateService, worldManagementClient);
+    order.verify(stateService).deleteState(1L, 10L);
+    order.verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
+    order.verify(stateService).deleteState(1L, 10L);
+    order.verify(worldManagementClient)
         .terminateWorldInstance(
             anyLong(), anyLong(), anyLong(), anyString(), eq("session stop requested"));
     assertEquals("STOPPED", dto.status());
@@ -1379,7 +1382,10 @@ class GameInstanceServiceImplTest {
 
     assertEquals("STOPPED", dto.status());
     assertEquals("STOPPED", store.get(10L).getStatus());
-    verify(stateService).deleteState(1L, 10L);
+    var order = inOrder(stateService, worldManagementClient);
+    order.verify(stateService).deleteState(1L, 10L);
+    order.verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
+    order.verify(stateService).deleteState(1L, 10L);
     verify(worldManagementClient, never())
         .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
   }
@@ -1694,7 +1700,7 @@ class GameInstanceServiceImplTest {
 
     assertEquals("STOPPED", service.stopSession(10L).status());
 
-    verify(stateService).deleteState(1L, 10L);
+    verify(stateService, times(2)).deleteState(1L, 10L);
     verify(worldManagementClient)
         .terminateWorldInstance(1L, 10L, 2L, "session-stop-" + requestId, "session stop requested");
     assertNull(store.get(10L).getStopRequestId());
@@ -1725,7 +1731,7 @@ class GameInstanceServiceImplTest {
     assertEquals(2L, store.get(10L).getStopExpectedActiveEpoch());
 
     assertEquals("STOPPED", service.stopSession(10L).status());
-    verify(stateService).deleteState(1L, 10L);
+    verify(stateService, times(2)).deleteState(1L, 10L);
     verify(worldManagementClient, times(2))
         .terminateWorldInstance(1L, 10L, 2L, "session-stop-" + requestId, "session stop requested");
   }
@@ -1774,7 +1780,7 @@ class GameInstanceServiceImplTest {
 
     assertThrows(IllegalStateException.class, () -> service.stopSession(10L));
 
-    verify(stateService).deleteState(1L, 10L);
+    verify(stateService, times(2)).deleteState(1L, 10L);
     verify(stateService, never()).saveState(any(GameInstanceDto.class));
     assertEquals("STOPPING", store.get(10L).getStatus());
   }
