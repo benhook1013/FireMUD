@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
+import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.FreshDisposition;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
@@ -403,10 +404,14 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       assertThat(f.retainedRows(HISTORY)).containsAll(retainedHistory);
       assertThatThrownBy(() -> catalog.readExact(historical.request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(current.families())
-          .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
-          .contains(
-              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack");
+      for (String ledgerFamily :
+          List.of(
+              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack")) {
+        assertThat(current.families())
+            .filteredOn(family -> family.familyId().equals(ledgerFamily))
+            .extracting(WorldRuntimeFamilyCatalog.Family::freshDisposition)
+            .containsExactly(FreshDisposition.PROVENANCE_ONLY);
+      }
       assertThat(
               f.dsl
                   .fetchSingle(
