@@ -687,7 +687,13 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     guard, new AccountJwtReadinessProbeOwnerProtoMapper(), engine))
             .build()
             .start();
-    try {
+    try (AutoCloseable shutdown =
+        () -> {
+          if (!server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)) {
+            throw new AssertionError(
+                "Account readiness canary server failed to terminate within 5 seconds");
+          }
+        }) {
       var inventoryContext =
           inTransaction(
               context,
@@ -863,8 +869,6 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             assertThat(storedReceipt.get("receipt_sha256", String.class))
                 .isEqualTo(receiverAuthenticatedReceiptDigest(issued, pod, result));
           });
-    } finally {
-      server.shutdownNow().awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
     }
   }
 
