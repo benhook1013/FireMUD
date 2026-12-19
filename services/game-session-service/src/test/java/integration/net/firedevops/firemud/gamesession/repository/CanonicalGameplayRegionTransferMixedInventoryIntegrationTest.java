@@ -410,6 +410,16 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         // Redis command waits require a whole millisecond. This exact refusal still does not
         // prove dispatch; the same SQL and Redis receipt assertions below remain mandatory.
       } catch (
+          CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException
+              unavailable) {
+        // A pre-observation expiry is not dispatch proof. Keep the original single advance
+        // and require both retained dispatch receipts below.
+        if (!(unavailable
+                instanceof CanonicalGameplayProtectedIncarnationReceiver.ObservationWindowExhausted)
+            && !mayRetryUndispatchedObservationExpiry(true, unavailable.getMessage())) {
+          throw unavailable;
+        }
+      } catch (
           CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
         // The signed whole-millisecond cutoff may elapse before the monotonic deadline.
         // Accept only a proven expiry from this advance; the exact SQL and Redis receipts

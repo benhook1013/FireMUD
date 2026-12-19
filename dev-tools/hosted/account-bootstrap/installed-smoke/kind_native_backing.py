@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
+from kind_smoke_scope import DOCKER_ARGV_PREFIX
+
 if TYPE_CHECKING:
     from kind_coordination_live_readback import RedisMemberPin
     from kind_coordination_tls import CoordinationTransport, OwnerProbeInput, RunScope
@@ -101,7 +103,7 @@ class KindBacking:
             "dev",
             "--request-timeout=30s",
         ]
-        self.dock = ["docker", "exec", "-i", docker_node_id]
+        self.dock = [*DOCKER_ARGV_PREFIX, "exec", "-i", docker_node_id]
         self.ctr = self.dock + ["ctr", "-n", "k8s.io"]
         tools = self.repo / "dev-tools/hosted/account-bootstrap"
         require(tools.is_dir(), "Missing canonical Kind bootstrap modules")
@@ -116,7 +118,7 @@ class KindBacking:
         return json.loads(run(self.kube + ["get", "--raw", f"{groups[resource]}/namespaces/dev/{resource}"]))
 
     def check_scope(self):
-        node = json.loads(run(["docker", "inspect", "--type", "container", self.docker_node_id]))
+        node = json.loads(run([*DOCKER_ARGV_PREFIX, "inspect", "--type", "container", self.docker_node_id]))
         require(
             len(node) == 1
             and node[0]["Id"] == self.docker_node_id
@@ -156,7 +158,7 @@ class KindBacking:
             "Hold directory must be private and owned by its consumer",
         )
         mounts = json.loads(
-            run(["docker", "inspect", "--type", "container", self.docker_node_id, "--format", "{{json .Mounts}}"])
+            run([*DOCKER_ARGV_PREFIX, "inspect", "--type", "container", self.docker_node_id, "--format", "{{json .Mounts}}"])
         )
         match = [mount for mount in mounts if mount["Destination"] == target]
         require(
@@ -322,12 +324,12 @@ def _postgres_image(scope, tag, image_id):
     )
     require(
         bool(re.fullmatch(r"sha256:[0-9a-f]{64}", image_id))
-        and run(["docker", "image", "inspect", tag, "--format", "{{.Id}}"]).strip() == image_id,
+        and run([*DOCKER_ARGV_PREFIX, "image", "inspect", tag, "--format", "{{.Id}}"]).strip() == image_id,
         "POSTGRES local config ID differs from the requested image",
     )
     from kind_smoke_images import _import_owned_archive, image_chain
 
-    export = subprocess.Popen(["docker", "save", tag], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    export = subprocess.Popen([*DOCKER_ARGV_PREFIX, "save", tag], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     _import_owned_archive(
         export, scope.ctr + ["images", "import", "--digests", "-"],
         import_timeout=130, export_timeout=20, check=False, stderr=subprocess.DEVNULL,
@@ -357,7 +359,7 @@ def install_postgres(scope, *, image_tag, image_id):
         int(
             run(
                 [
-                    "docker",
+                    *DOCKER_ARGV_PREFIX,
                     "run",
                     "--rm",
                     "--pull=never",
