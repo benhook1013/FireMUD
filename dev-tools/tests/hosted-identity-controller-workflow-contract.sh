@@ -296,6 +296,8 @@ process.stdout.write(JSON.stringify({ outputs, warnings, apiCalls }));
 
 
 authority_path = "config/workflow-tool-versions.env"
+installed_smoke_change = run_scope(["dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py"])
+assert installed_smoke_change["outputs"]["runtime_smoke_required"] == "true"
 authority_change = run_scope([authority_path])
 assert authority_change["outputs"] == {
     "runtime_smoke_required": "true",
@@ -361,8 +363,17 @@ assert setup_smoke_python_step["if"] == smoke_gate
 assert setup_smoke_python_step["uses"] == "./.github/actions/setup-python"
 assert setup_smoke_python_step["with"] == {"requirements": "smoke"}
 assert run_smoke_step["if"] == smoke_gate
+installed_smoke_run = run_smoke_step["run"]
+assert 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then' in installed_smoke_run
+assert "installed-smoke/run_installed_smoke.py" in installed_smoke_run
+assert '--image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$MERGE_SHA"' in installed_smoke_run
+assert "bash ./dev-tools/verify-smoke-images.sh --keep-running" in installed_smoke_run
+assert '--resume-cleanup "$cleanup_root"' in stop_smoke_step["run"]
+assert '-f "$cleanup_root/smoke-cleanup-intent.json" && ! -e "$cleanup_root/smoke-cleanup-receipt.json"' in stop_smoke_step["run"]
+assert '--verify-cleanup "$RUNNER_TEMP/firemud-installed-smoke"' in stop_smoke_step["run"]
+assert 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then' in stop_smoke_step["run"]
 assert dump_logs_step["if"] == (
-    "${{ always() && steps.runtime-smoke.outcome == 'failure' && "
+    "${{ always() && steps.runtime-smoke.outcome == 'failure' && github.event_name != 'pull_request' && "
     "needs.image-meta.outputs.runtime_smoke_required == 'true' "
     "&& steps.minio-source.outputs.server_image_id != '' "
     "&& steps.minio-source.outputs.client_image_id != '' }}"
