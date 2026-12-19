@@ -68,10 +68,10 @@ final class EntityPlayerHolderCensus {
       SELECT bounded.*, EXISTS (
         SELECT 1 FROM container_instances nested WHERE nested.item_instance_id = bounded.id
           AND bounded.family = 'ITEM' AND bounded.container_instance_id IS NOT NULL
-      ) AS nested_container, EXISTS (
-        SELECT 1 FROM items definition WHERE definition.id = bounded.item_id
+      ) AS nested_container, (
+        SELECT definition.is_container FROM items definition WHERE definition.id = bounded.item_id
           AND definition.tenant_id = bounded.tenant_id
-      ) AS tenant_owned_definition
+      ) AS container_definition
       FROM bounded
       """;
 
@@ -84,6 +84,7 @@ final class EntityPlayerHolderCensus {
       Long parentContainerId,
       Long backingItemId,
       long itemDefinitionRowId,
+      boolean containerDefinition,
       boolean nestedContainer) {}
 
   record Member(Key key, Key parentContainer, Key backingItem, long itemDefinitionRowId) {}
@@ -130,7 +131,8 @@ final class EntityPlayerHolderCensus {
             scope.name());
     List<PhysicalRow> rows = new ArrayList<>(records.size());
     for (var row : records) {
-      if (!Boolean.TRUE.equals(row.get("tenant_owned_definition", Boolean.class))) throw hold();
+      Boolean containerDefinition = row.get("container_definition", Boolean.class);
+      if (containerDefinition == null) throw hold();
       rows.add(
           new PhysicalRow(
               new Key(Family.valueOf(row.get("family", String.class)), row.get("id", Long.class)),
@@ -141,6 +143,7 @@ final class EntityPlayerHolderCensus {
               row.get("container_instance_id", Long.class),
               row.get("backing_id", Long.class),
               row.get("item_id", Long.class),
+              containerDefinition,
               row.get("nested_container", Boolean.class)));
     }
     return qualify(physicalTenantId, player, rows);
@@ -174,16 +177,26 @@ final class EntityPlayerHolderCensus {
       if (row.key().family() == Family.CONTAINER) {
         var item = backing == null ? null : seen.get(backing);
         if (parent != null
+            || !row.containerDefinition()
             || item == null
+            || !item.containerDefinition()
             || item.parentContainerId() != null
             || item.itemDefinitionRowId() != row.itemDefinitionRowId()
             || !uniqueBacking.add(backing)) {
           throw hold();
         }
-      } else if (backing != null) {
+      } else if (backing != null
+          || (row.key().family() == Family.STACK && row.containerDefinition())) {
         throw hold();
       }
       members.add(new Member(row.key(), parent, backing, row.itemDefinitionRowId()));
+    }
+    for (var row : rows) {
+      if (row.key().family() == Family.ITEM
+          && row.containerDefinition()
+          && !uniqueBacking.contains(row.key())) {
+        throw hold();
+      }
     }
     members.sort(
         java.util.Comparator.comparing((Member member) -> member.key().family())
