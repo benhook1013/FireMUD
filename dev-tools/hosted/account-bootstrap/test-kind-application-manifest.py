@@ -170,9 +170,11 @@ class KindApplicationManifestTest(unittest.TestCase):
     def test_spring_json_decoder_failures_remain_validation_errors(self):
         with self.assertRaisesRegex(ValueError, "valid Spring application input"):
             _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{"})
-        with patch("kind_application_manifest.json.loads", side_effect=RecursionError):
-            with self.assertRaisesRegex(ValueError, "valid Spring application input"):
-                _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{}"})
+        with (
+            patch("kind_application_manifest.json.loads", side_effect=RecursionError),
+            self.assertRaisesRegex(ValueError, "valid Spring application input"),
+        ):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{}"})
 
     def setUp(self):
         self.rendered, self.mapping, self.inputs = _profile()
