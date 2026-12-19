@@ -71,13 +71,17 @@ class LocalOciArchiveTest(unittest.TestCase):
             _schema({"schemaVersion": 2, "subject": subject}, media_type)
             for key, message in (("mediaType", "mediaType"), ("digest", "digest"), ("size", "size")):
                 candidate = {k: v for k, v in subject.items() if k != key}
-                with self.subTest(media_type=media_type, missing=key):
-                    with self.assertRaisesRegex(ValueError, message):
-                        _schema({"schemaVersion": 2, "subject": candidate}, media_type)
+                with (
+                    self.subTest(media_type=media_type, missing=key),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    _schema({"schemaVersion": 2, "subject": candidate}, media_type)
             for key, invalid in (("mediaType", ""), ("digest", 1), ("size", True), ("size", -1)):
-                with self.subTest(media_type=media_type, field=key, invalid=invalid):
-                    with self.assertRaisesRegex(ValueError, "OCI subject descriptor requires"):
-                        _schema({"schemaVersion": 2, "subject": {**subject, key: invalid}}, media_type)
+                with (
+                    self.subTest(media_type=media_type, field=key, invalid=invalid),
+                    self.assertRaisesRegex(ValueError, "OCI subject descriptor requires"),
+                ):
+                    _schema({"schemaVersion": 2, "subject": {**subject, key: invalid}}, media_type)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
