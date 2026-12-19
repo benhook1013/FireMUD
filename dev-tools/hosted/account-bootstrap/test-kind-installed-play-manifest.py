@@ -37,6 +37,7 @@ from kind_installed_play_manifest import (
     _inputs_for,
     _uses_catalog_output_claim,
     _verify_catalog_bindings,
+    _verify_no_catalog_capture_binding,
     build_installed_play_manifest,
     installed_signer_environment,
     serve_installed_play_fixture,
@@ -65,6 +66,26 @@ class RetainedEnvironmentInputsTest(unittest.TestCase):
         self.assertEqual(list(_inputs_for(spec)), [
             ("Secret", "backing-secret"), ("ConfigMap", "backing-config"),
         ])
+
+
+class NoCatalogCaptureBindingTest(unittest.TestCase):
+    def test_accepts_empty_configurations(self):
+        _verify_no_catalog_capture_binding({"inputBindings": {"configurations": []}})
+
+    def test_accepts_a_separate_source_only_configuration(self):
+        _verify_no_catalog_capture_binding({
+            "inputBindings": {"configurations": [{"name": "run-owned-runtime-family-catalog-source"}]},
+        })
+
+    def test_refuses_the_reserved_capture_configuration(self):
+        with self.assertRaisesRegex(
+            ValueError, "catalog capture binding requires an applied capture request",
+        ):
+            _verify_no_catalog_capture_binding({
+                "inputBindings": {
+                    "configurations": [{"name": "run-owned-runtime-family-catalog-capture"}],
+                },
+            })
 
 
 class InstalledPlayManifestTest(unittest.TestCase):
@@ -971,7 +992,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         installed = custody.mutate_installation(lambda: stages)
         listening = Event()
         committed = Event()
-        terminal_observed = Event()
+        active_receiver_join = Event()
         abort_test = Event()
         observed = []
         with _socket_test_directory() as temp, ThreadPoolExecutor() as worker, ExitStack() as cleanup:
@@ -994,11 +1015,25 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 if abort_test.is_set():
                     raise RuntimeError("Fixture test stopped before obtaining terminal evidence")
                 if committed.is_set():
-                    terminal = "operation", pin.read_text().strip(), "committed"
-                    terminal_observed.set()
-                    return terminal
+                    return "operation", pin.read_text().strip(), "committed"
                 return None
 
+            class ObserveReceiverJoin(ThreadPoolExecutor):
+                def submit(self, fn, /, *args, **kwargs):
+                    receiver = super().submit(fn, *args, **kwargs)
+                    result = receiver.result
+
+                    def observe_result(*args, **kwargs):
+                        # The serial loop has left its polling loop and is joining
+                        # the still-active receiver, not merely reading terminal.
+                        if committed.is_set() and not receiver.done():
+                            active_receiver_join.set()
+                        return result(*args, **kwargs)
+
+                    receiver.result = observe_result
+                    return receiver
+
+            cleanup.enter_context(patch("kind_serial_hold.ThreadPoolExecutor", ObserveReceiverJoin))
             future = worker.submit(
                 serve_installed_play_fixture,
                 custody, manifest, installed, declarations,
@@ -1022,7 +1057,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertEqual(reader.readline(), b"OK CURRENT 00000000000000000000000000000001\n")
                 committed.set()
                 self.assertTrue(
-                    terminal_observed.wait(2), "Terminal evidence was not read before CLOSE",
+                    active_receiver_join.wait(2),
+                    "Serial loop did not join the active receiver before CLOSE",
                 )
                 client.sendall(b"CLOSE 00000000000000000000000000000002\n")
                 self.assertEqual(reader.readline(), b"OK CLOSE 00000000000000000000000000000002\n")
