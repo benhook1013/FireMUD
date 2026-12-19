@@ -16,9 +16,10 @@ VERSION = re.compile(
 FRAME = re.compile(
     rb"^# Problematic frame:\n# ([CV])  \[((?:libc|libjvm|libpthread|libnet|libnio)"
     rb"\.so(?:\.[0-9]{1,3})?)(?:\+0x[0-9a-fA-F]{1,16})?\]"
-    rb"(?:[ \t]+([A-Za-z_.$][A-Za-z0-9_.$]{0,95})(?:\+0x[0-9a-fA-F]{1,16})?)?[ \t]*$",
+    rb"(?:[ \t]+([\x20-\x7e\t]{1,256}))?[ \t]*$",
     re.MULTILINE,
 )
+SYMBOL = re.compile(rb"([A-Za-z_.$][A-Za-z0-9_.$]{0,95})(?:\+0x[0-9a-fA-F]{1,16})?")
 NATIVE_SYMBOLS = frozenset(
     (b"malloc", b"free", b"realloc", b"calloc", b"pthread_join",
      b"pthread_mutex_lock", b"pthread_mutex_unlock")
@@ -37,7 +38,7 @@ def summarize(header):
     matches = [pattern.findall(header) for pattern in (VERSION, FRAME, THREAD)]
     if not all(len(values) == 1 for values in matches):
         return None
-    (version,), ((kind, library, symbol),), ((name, state),) = matches
+    (version,), ((kind, library, tail),), ((name, state),) = matches
     if kind == b"V" and library.split(b".so", 1)[0] != b"libjvm":
         return None
     result = {
@@ -46,8 +47,14 @@ def summarize(header):
         "thread_name": name.decode(),
         "thread_state": state.decode(),
     }
-    if symbol in NATIVE_SYMBOLS:
-        result["native_symbol"] = symbol.decode()
+    tail = tail.strip(b" \t")
+    symbol = SYMBOL.fullmatch(tail)
+    # HotSpot VM labels can be demangled. Keep the known library but never
+    # retain that free-form label. Preserve the ordinary C-frame grammar.
+    if tail and symbol is None and kind != b"V":
+        return None
+    if symbol and symbol[1] in NATIVE_SYMBOLS:
+        result["native_symbol"] = symbol[1].decode()
     return result
 
 

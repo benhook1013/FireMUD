@@ -47,6 +47,16 @@ class CrashThreadTests(unittest.TestCase):
         self.assertNotIn("native_symbol", result)
         self.assertIsNone(SUMMARY.summarize(sample.replace(b"libjvm.so", b"libc.so.6")))
 
+    def test_demangled_hotspot_label_is_not_emitted(self):
+        sample = header(b"Test worker").replace(
+            b"# C  [libc.so.6+0x12]  free+0x4",
+            b"# V  [libjvm.so+0x12]  Fixture::label()+0x4",
+        )
+        result = SUMMARY.summarize(sample)
+        self.assertEqual(result["native_library"], "libjvm.so")
+        self.assertNotIn("native_symbol", result)
+        self.assertIsNone(SUMMARY.summarize(sample.replace(b"libjvm.so", b"other.so")))
+
     def test_unlisted_symbol_is_never_emitted(self):
         sample = header(b"Test worker").replace(b" free+0x4", b" cfree+0x4")
         result = SUMMARY.summarize(sample)
