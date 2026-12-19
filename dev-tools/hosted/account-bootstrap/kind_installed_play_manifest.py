@@ -78,7 +78,7 @@ class InstalledPlayManifest:
     catalog_capture_request_id: UUID | None = None
     late_config_maps: tuple[tuple[str, str], ...] = ()
 
-    def rendered_bytes(self, applied_stages: tuple[bytes, ...]) -> bytes:
+    def rendered_bytes(self, applied_stages: tuple[bytes, ...], *, limit: int | None = None) -> bytes:
         """Retain exact stage bytes in actual apply order, including late owner inputs."""
         required = (self.input_stage, *self.workload_stages.values())
         if any(applied_stages.count(stage) != 1 for stage in required) or any(
@@ -86,16 +86,23 @@ class InstalledPlayManifest:
             for stage in applied_stages
         ):
             raise ValueError("Applied stream must contain each assembled input and workload stage exactly once")
+        if limit is not None and (
+            sum(map(len, self.retained_stages)) + sum(map(len, applied_stages)) > limit
+        ):
+            raise ValueError("rendered manifest too large")
         return b"".join((*self.retained_stages, *applied_stages))
 
     def sealing_bytes(self, applied_stages: tuple[bytes, ...], *, loader, limit: int) -> bytes:
-        raw = self.rendered_bytes(applied_stages)
-        if len(raw) > limit:
-            raise ValueError("rendered manifest too large")
+        raw = self.rendered_bytes(applied_stages, limit=limit)
         assembled = (self.input_stage, *self.workload_stages.values())
         expected = set(self.late_config_maps)
         seen = set()
-        for stage in applied_stages:
+        receiver_positions = {
+            receiver: applied_stages.index(stage)
+            for receiver, stage in self.workload_stages.items()
+            if receiver in _RECEIVERS
+        }
+        for position, stage in enumerate(applied_stages):
             if stage in assembled:
                 continue
             for obj in yaml.load_all(stage, Loader=loader):
@@ -110,6 +117,9 @@ class InstalledPlayManifest:
                     raise ValueError("Late owner ConfigMap is outside the declared roster")
                 if (namespace, name) in seen:
                     raise ValueError(f"Applied stream repeats required late ConfigMap {namespace}/{name}")
+                receiver = "game-session-service" if name == RECEIVER_MARKER else "account-service"
+                if receiver not in receiver_positions or position <= receiver_positions[receiver]:
+                    raise ValueError(f"Late owner ConfigMap {namespace}/{name} must follow {receiver}")
                 seen.add((namespace, name))
         if missing := expected - seen:
             names = ", ".join(f"{namespace}/{name}" for namespace, name in sorted(missing))
@@ -145,7 +155,7 @@ def serve_installed_play_fixture(
     else:
         if len(applied_stages) != 1 + len(manifest.workload_stages):
             raise ValueError("Only assembled stages may be sealed without declared late ConfigMaps")
-        raw = manifest.rendered_bytes(applied_stages)
+        raw = manifest.rendered_bytes(applied_stages, limit=inventory["MAX_MANIFEST_BYTES"])
     artifact = inventory["produce"](raw, declarations_bytes)
     installation = json.loads(artifact)
     if installation["environment"] != "local-dev" or installation["namespace"] != "dev":
@@ -623,6 +633,11 @@ def _inputs_for(spec):
         if len(refs) != 1:
             raise ValueError("Expected exactly one environment input reference")
         yield refs[0]
+    for env in spec["containers"][0].get("env", []):
+        source = env.get("valueFrom", {})
+        for key, kind in (("secretKeyRef", "Secret"), ("configMapKeyRef", "ConfigMap")):
+            if key in source:
+                yield kind, source[key]["name"]
     for volume in spec.get("volumes", []):
         for source in volume.get("projected", {}).get("sources", [volume]):
             for key, kind, field in (
