@@ -346,7 +346,10 @@ def preserve_local_fixture_default(projected):
     # when no authored active-profile selector was present.
     normalized_keys = (re.sub(r"[_.\[\]-]", "", key).upper() for key in projected)
     if not any(re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", key) for key in normalized_keys):
-        scalar = projected.get("SPRING_PROFILES_DEFAULT")
+        scalar_keys = {"SPRING_PROFILES_DEFAULT", "spring.profiles.default"} & projected.keys()
+        if len(scalar_keys) > 1:
+            raise ValueError("Multiple fixture default-profile selectors")
+        scalar = projected[next(iter(scalar_keys))] if scalar_keys else None
         indexed = {
             key: value for key, value in projected.items()
             if re.fullmatch(r"SPRING_PROFILES_DEFAULT_[0-9]+_?", key)
