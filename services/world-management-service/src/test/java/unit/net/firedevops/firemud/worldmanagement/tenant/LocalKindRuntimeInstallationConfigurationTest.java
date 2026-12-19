@@ -35,7 +35,19 @@ class LocalKindRuntimeInstallationConfigurationTest {
   }
 
   private String socketInJson() {
-    return JsonMapper.builder().build().writeValueAsString(socket());
+    return socketInJson(socket());
+  }
+
+  private static String socketInJson(String socket) {
+    return JsonMapper.builder().build().writeValueAsString(socket);
+  }
+
+  @Test
+  void socketJsonRoundTripsSpecialCharacters() {
+    String socket = "/synthetic/with space/quote\"/slash\\segment";
+    String json = "{\"socket\":@SOCKET@}".replace("@SOCKET@", socketInJson(socket));
+    assertThat(JsonMapper.builder().build().readTree(json).path("socket").stringValue())
+        .isEqualTo(socket);
   }
 
   private final ApplicationContextRunner contextRunner =
