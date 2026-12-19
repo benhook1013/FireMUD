@@ -52,6 +52,22 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "blocking or unknown non-payload disposition"):
                     _catalog_family_ids("automation-scripting-service", {"families": [family]})
 
+    def test_social_catalog_only_is_retained_but_not_replacement_payload(self):
+        owner = "social-groups-service"
+        fact = {"familyId": "owner_fact", "role": "CATALOG",
+                "freshDisposition": "CATALOG_ONLY", "targetOwner": "NONE"}
+        original = dict(fact)
+        self.assertEqual(_catalog_family_ids(owner, {"families": [fact]}),
+                         (set(), {"owner_fact"}, {"owner_fact"}, {}))
+        self.assertEqual(fact, original)
+        for contradictory in ({"role": "PLAYER_HISTORY"}, {"targetOwner": "ACCOUNT_SERVICE"},
+                              {"freshDisposition": "UNKNOWN"}):
+            with (
+                self.subTest(contradictory=contradictory),
+                self.assertRaisesRegex(ValueError, "contradicts its owner classification"),
+            ):
+                _catalog_family_ids(owner, {"families": [{**fact, **contradictory}]})
+
     def test_social_unresolved_owner_blocks_replacement_qualification(self):
         for role, disposition in (
             ("GUILD_DEFINITION_ACL", "GUILD_SUBJECT_TYPE_UNSUPPORTED"),

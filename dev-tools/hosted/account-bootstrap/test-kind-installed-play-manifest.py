@@ -832,10 +832,9 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     "families": [
                         {
                             "familyId": identifier, "catalogSourceId": "captured",
-                            # A synthetic installation proposal, not a Social owner classification.
                             "replacementClass": "S3" if workload == world else "S2",
                         }
-                        for identifier in family_ids[workload]
+                        for identifier in family_ids[workload] if workload != social
                     ],
                 } for workload in tags
             ],
@@ -885,13 +884,21 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "automation-scripting-service family class conflicts"):
             _verify_catalog_bindings(installation, capture.request_id, capture)
 
-    def test_social_catalog_does_not_authorize_s3(self):
+    def test_social_catalog_does_not_authorize_any_replacement_class(self):
         installation, capture = self.captured_installation()
         social = next(member for member in installation["members"]
                       if member["workloadName"] == "social-groups-service")
-        social["families"][0]["replacementClass"] = "S3"
-        with self.assertRaisesRegex(ValueError, "social-groups-service S3 roster conflicts"):
-            _verify_catalog_bindings(installation, capture.request_id, capture)
+        self.assertEqual(social["families"], [])
+        _verify_catalog_bindings(installation, capture.request_id, capture)
+        for state in ("S1", "S2", "S3"):
+            social["families"] = [{
+                "familyId": "first", "catalogSourceId": "captured", "replacementClass": state,
+            }]
+            with (
+                self.subTest(state=state),
+                self.assertRaisesRegex(ValueError, "social-groups-service.*conflicts|social-groups-service families differ"),
+            ):
+                _verify_catalog_bindings(installation, capture.request_id, capture)
 
     def test_conditional_entity_requires_owner_resolution_before_installation_binding(self):
         installation, capture = self.captured_installation(
