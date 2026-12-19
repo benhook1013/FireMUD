@@ -794,7 +794,10 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 families = [{**family, "stateClass": automation_state,
                              "freshDisposition": automation_disposition} for family in families]
             if workload == social:
-                families = [{**family, "freshDisposition": "SAGA_ADOPTER_UNRESOLVED"} for family in families]
+                families = [
+                    {**family, "role": "CATALOG", "freshDisposition": "CATALOG_ONLY", "targetOwner": "NONE"}
+                    for family in families
+                ]
             if workload == game_session:
                 families = [{
                     "familyId": allocation, "stateClass": "NOT_PAYLOAD", "freshDisposition": "CONTROL_ONLY",
