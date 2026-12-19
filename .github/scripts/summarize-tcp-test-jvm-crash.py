@@ -14,11 +14,14 @@ VERSION = re.compile(
     re.MULTILINE,
 )
 FRAME = re.compile(
-    rb"^# Problematic frame:\n# C  \[((?:libc|libjvm|libpthread|libnet|libnio)"
+    rb"^# Problematic frame:\n# ([CV])  \[((?:libc|libjvm|libpthread|libnet|libnio)"
     rb"\.so(?:\.[0-9]{1,3})?)(?:\+0x[0-9a-fA-F]{1,16})?\]"
-    rb"(?:[ \t]+(malloc|free|realloc|calloc|pthread_join|pthread_mutex_lock|"
-    rb"pthread_mutex_unlock)(?:\+0x[0-9a-fA-F]{1,16})?)?[ \t]*$",
+    rb"(?:[ \t]+([A-Za-z_.$][A-Za-z0-9_.$]{0,95})(?:\+0x[0-9a-fA-F]{1,16})?)?[ \t]*$",
     re.MULTILINE,
+)
+NATIVE_SYMBOLS = frozenset(
+    (b"malloc", b"free", b"realloc", b"calloc", b"pthread_join",
+     b"pthread_mutex_lock", b"pthread_mutex_unlock")
 )
 THREAD = re.compile(
     rb'^Current thread \([^\n]{1,64}\):[ \t]+JavaThread "'
@@ -34,14 +37,16 @@ def summarize(header):
     matches = [pattern.findall(header) for pattern in (VERSION, FRAME, THREAD)]
     if not all(len(values) == 1 for values in matches):
         return None
-    (version,), ((library, symbol),), ((name, state),) = matches
+    (version,), ((kind, library, symbol),), ((name, state),) = matches
+    if kind == b"V" and library.split(b".so", 1)[0] != b"libjvm":
+        return None
     result = {
         "jre_version": version.decode(),
         "native_library": library.decode(),
         "thread_name": name.decode(),
         "thread_state": state.decode(),
     }
-    if symbol:
+    if symbol in NATIVE_SYMBOLS:
         result["native_symbol"] = symbol.decode()
     return result
 

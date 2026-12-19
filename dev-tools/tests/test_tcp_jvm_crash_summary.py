@@ -38,6 +38,22 @@ class CrashThreadTests(unittest.TestCase):
             "Gradle Test Executor 3",
         )
 
+    def test_hotspot_vm_frame_retains_only_known_library(self):
+        sample = header(b"Test worker").replace(
+            b"# C  [libc.so.6+0x12]  free+0x4", b"# V  [libjvm.so+0x12]"
+        )
+        result = SUMMARY.summarize(sample)
+        self.assertEqual(result["native_library"], "libjvm.so")
+        self.assertNotIn("native_symbol", result)
+        self.assertIsNone(SUMMARY.summarize(sample.replace(b"libjvm.so", b"libc.so.6")))
+
+    def test_unlisted_symbol_is_never_emitted(self):
+        sample = header(b"Test worker").replace(b" free+0x4", b" cfree+0x4")
+        result = SUMMARY.summarize(sample)
+        self.assertEqual(result["native_library"], "libc.so.6")
+        self.assertNotIn("native_symbol", result)
+        self.assertIsNone(SUMMARY.summarize(sample.replace(b"libc.so.6", b"other.so.1")))
+
     def test_worker_prefix_does_not_allow_arbitrary_names(self):
         for name in (b"Test worker private", b"Test Worker", b"custom-test-thread"):
             with self.subTest(name=name):
