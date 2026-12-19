@@ -24,7 +24,7 @@ from kind_first_open_lifecycle import first_open_owner_families
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
-from kind_serial_hold import current_read_seconds, terminal_read_seconds
+from kind_serial_hold import current_read_deadline, current_read_seconds, terminal_read_seconds
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
@@ -40,7 +40,7 @@ from kind_world_socket_backing import (
 _HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
 
 
-def _read_current_resource_list(kube, resources):
+def _read_current_kube_json(kube, *args):
     timeout = current_read_seconds(15)
     request_ms = min(8_000, int(timeout * 1_000))
     if request_ms <= 0:
@@ -48,8 +48,12 @@ def _read_current_resource_list(kube, resources):
     command = [
         f"--request-timeout={request_ms}ms" if arg == "--request-timeout=8s" and request_ms < 8_000 else arg
         for arg in kube
-    ] + ["get", *resources, "-o", "json"]
+    ] + ["get", *args]
     return json.loads(subprocess.check_output(command, timeout=timeout))
+
+
+def _read_current_resource_list(kube, resources):
+    return _read_current_kube_json(kube, *resources, "-o", "json")
 
 
 def _read_owned_content(command):
@@ -455,7 +459,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         by_uid = {obj["metadata"]["uid"]: obj for key, obj in items.items() if key[:2] == ("Pod", "dev")}
         service_objects = {name: items[("Service", "dev", name)] for name in _HELD_GRPC_SERVICES}
         selected_pods = {name: by_uid[lineage[("active", name)][0]] for name in _HELD_GRPC_SERVICES}
-        slices = json.loads(run(kube + ["get", "--raw", "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices"]))
+        slices = _read_current_kube_json(kube, "--raw", "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices")
         return application_endpoint_witness(slices, service_objects, selected_pods, node)
 
     def catalog_backing(items, call=run):
@@ -505,7 +509,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         return writer, location, directory.device, directory.inode
 
     def catalog(items, *, ready=None, retained_backing=None):
-        backing = catalog_backing(items)
+        backing = catalog_backing(items, _read_owned_content)
         if retained_backing is not None and backing != retained_backing:
             raise ValueError("Catalog writer or native backing changed after the publication wait")
         writer, location, device, _ = backing
@@ -513,14 +517,14 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
 
         def metadata():
             return Publication.parse(
-                run(node_exec + ["stat", "-c", METADATA_FORMAT, "--", file]).decode("ascii").strip()
+                _read_owned_content(node_exec + ["stat", "-c", METADATA_FORMAT, "--", file]).decode("ascii").strip()
             )
 
         before = metadata()
         before.require_bound_file(writer_uid=os.getuid(), device=device)
         if before.links != 1 or (ready is not None and before != ready):
             raise ValueError("Catalog output is not the completed exact writer publication")
-        raw = run(node_exec + ["cat", file])
+        raw = _read_owned_content(node_exec + ["cat", file])
         if len(raw) != before.size or before != metadata():
             raise ValueError("Catalog publication changed during authenticated readback")
         _validate(raw, request)
@@ -576,8 +580,10 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         return OwnerSocketWitness(node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, uid)
 
     def pg(owner, statement, fields, *, restricted=False, read_only=True, deadline=None):
-        if deadline is not None and not read_only:
-            raise ValueError("terminal deadline applies only to native read-only SQL")
+        if deadline is not None:
+            if not read_only:
+                raise ValueError("terminal deadline applies only to native read-only SQL")
+            terminal_read_seconds(deadline, 15)
         schema = owner.replace("-", "_")
         role = "game_session_first_open" if restricted else schema
         password = (
@@ -873,8 +879,12 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
             verify_installation=verify_installation,
             read_first_open_sql=pg,
             read_first_open_sql_until=lambda deadline, *args: pg(*args, deadline=deadline),
-            read_game_session_runtime_sql=lambda *args: pg(*args, restricted=True),
-            read_catalog_capture=lambda: catalog(actual_objects(), retained_backing=retained_catalog_backing),
+            read_game_session_runtime_sql=lambda *args: pg(
+                *args, restricted=True, deadline=current_read_deadline(),
+            ),
+            read_catalog_capture=lambda: catalog(
+                actual_objects(current_scope=True), retained_backing=retained_catalog_backing,
+            ),
             after_terminal=check_clients,
             coordination_endpoint=coordination_endpoint,
             read_coordination_owner=read_coordination_owner if coordinate is not None else None,
