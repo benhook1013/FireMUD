@@ -11,6 +11,7 @@ import hashlib
 import re
 import socket
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock, RLock
 
@@ -65,6 +66,9 @@ class FixtureInstallationCustody:
         self._digest = installation_digest
         self._verify_current: Callable[[], None] | None = None
         self._coordination_hold: KindInstallationHold | None = None
+        self._world_hold: _GuardedHold | None = None
+        self._post_open_world_active = False
+        self._post_open_world_uncertain = False
 
     def mutate_installation(self, operation: Callable[[], object]) -> object:
         with self._lock:
@@ -103,7 +107,24 @@ class FixtureInstallationCustody:
             self._owner = owner
             self._verify_current = verify_exclusive_installation
             self._phase = "sealed"
-            return _GuardedHold(hold, self._scope_lock)
+            self._world_hold = _GuardedHold(hold, self._scope_lock)
+            return self._world_hold
+
+    @contextmanager
+    def track_post_open_world_hold(self, hold: _GuardedHold):
+        """Keep an exact later World scope separate from first-OPEN cleanup evidence."""
+        with self._scope_lock, self._lock:
+            _require(self._phase == "sealed" and hold is self._world_hold
+                     and not self._post_open_world_active, "post-OPEN World hold is unavailable")
+            _require(not hold.uncertain, "post-OPEN work requires a clean World release")
+            self._post_open_world_active = True
+        try:
+            yield
+        finally:
+            with self._scope_lock, self._lock:
+                if hold.uncertain:
+                    self._post_open_world_uncertain = True
+                self._post_open_world_active = False
 
     def require_current(self) -> None:
         with self._lock:
@@ -166,6 +187,8 @@ class FixtureInstallationCustody:
             # Its receipt cannot prove a disconnected caller finished that work.
             _require(self._coordination_hold is None or not self._coordination_hold.uncertain,
                      "installation cannot be cleaned after an uncertain Coordination release")
+            _require(not self._post_open_world_active and not self._post_open_world_uncertain,
+                     "installation cannot be cleaned with an active or uncertain post-OPEN World hold")
             terminal = verify_terminal()
             _require(type(terminal) is tuple and len(terminal) == 3,
                      "exact terminal evidence is required")

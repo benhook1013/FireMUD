@@ -325,18 +325,14 @@ def _postgres_image(scope, tag, image_id):
         and run(["docker", "image", "inspect", tag, "--format", "{{.Id}}"]).strip() == image_id,
         "POSTGRES local config ID differs from the requested image",
     )
-    with subprocess.Popen(["docker", "save", tag], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as export:
-        imported = subprocess.run(
-            scope.ctr + ["images", "import", "--digests", "-"],
-            stdin=export.stdout,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=130,
-            check=False,
-        )
-        export.stdout.close()
-        require(imported.returncode == 0 and export.wait(timeout=20) == 0, "Run-owned PostgreSQL image import failed")
-    from kind_smoke_images import image_chain
+    from kind_smoke_images import _import_owned_archive, image_chain
+
+    export = subprocess.Popen(["docker", "save", tag], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    _import_owned_archive(
+        export, scope.ctr + ["images", "import", "--digests", "-"],
+        import_timeout=130, export_timeout=20, check=False, stderr=subprocess.DEVNULL,
+        error="Run-owned PostgreSQL image import failed",
+    )
 
     refs = _image_refs(scope)
     source = "docker.io/library/" + tag

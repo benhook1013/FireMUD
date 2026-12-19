@@ -881,6 +881,7 @@ def deliver():
             stdout=log,
             stderr=log,
         )
+        forward_failed = False
         try:
             port = None
             for _ in range(40):
@@ -935,9 +936,25 @@ def deliver():
             after = (account["metadata"]["uid"], account["status"]["containerStatuses"][0]["containerID"])
             if after != before or forward.poll() is not None:
                 raise RuntimeError("The authenticated Account receiver changed during plan delivery")
+        except BaseException:
+            forward_failed = True
+            raise
         finally:
-            forward.terminate()
-            forward.wait(timeout=5)
+            try:
+                if forward.poll() is None:
+                    forward.terminate()
+                    try:
+                        forward.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        forward.kill()
+                        forward.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                if not forward_failed:
+                    raise
+                try:
+                    print("Account readiness forward cleanup unconfirmed.", file=sys.stderr)
+                except (OSError, ValueError):
+                    pass
 
     receipt = sql("""
       SELECT COALESCE(json_agg(row_to_json(probe)), '[]'::json)

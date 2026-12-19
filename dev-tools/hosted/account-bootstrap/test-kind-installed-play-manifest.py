@@ -46,6 +46,8 @@ from kind_first_open_lifecycle import (
     terminate_installed_first_open,
 )
 from kind_first_open_storage import (
+    FIRST_OPEN_ROLE_BOOTSTRAP,
+    _ROLE_READBACK,
     first_open_storage_environment,
     require_first_open_game_session_storage,
     stage_first_open_game_session_storage,
@@ -60,6 +62,7 @@ from kind_installed_play_manifest import (
     _stage_coordination_receivers,
     _uses_catalog_output_claim,
     _verify_catalog_bindings,
+    _verify_coordination_data_claim_owners,
     _verify_no_catalog_capture_binding,
     build_installed_play_manifest,
     installed_coordination_receiver_environment,
@@ -80,6 +83,29 @@ def _socket_test_directory():
     # AF_UNIX limits the encoded path, and CI TMPDIR can be deeply nested.
     # TemporaryDirectory still creates an exclusive private directory.
     return tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
+
+
+class FirstOpenSequenceReadbackTest(unittest.TestCase):
+    def test_sequence_readback_uses_the_authored_grant_allowlist(self):
+        granted = FIRST_OPEN_ROLE_BOOTSTRAP.split("GRANT USAGE ON SEQUENCE\n", 1)[1].split(
+            "\nTO game_session_first_open;", 1
+        )[0]
+        names = [entry.strip().removeprefix("game_session_service.") for entry in granted.split(",")]
+        expected_values = ", ".join(f"('{name}')" for name in names)
+        self.assertIn("gameplay_admission_pointer_id_seq", names)
+        self.assertIn(f"allowed_sequence(name) AS (VALUES {expected_values})", _ROLE_READBACK)
+        self.assertIn("s.relname = a.name AND has_sequence_privilege(s.oid, 'USAGE')", _ROLE_READBACK)
+        self.assertIn("has_sequence_privilege(s.oid, 'UPDATE')", _ROLE_READBACK)
+
+    def test_sequence_readback_does_not_accept_a_failed_owner_verdict(self):
+        read = Mock(return_value="t")
+        require_first_open_game_session_storage(read)
+        self.assertEqual(read.call_args.args[:2], ("game-session-service", _ROLE_READBACK))
+        for unavailable in ("f", ""):
+            with self.subTest(unavailable=unavailable):
+                read.return_value = unavailable
+                with self.assertRaisesRegex(ValueError, "first-OPEN SQL boundary"):
+                    require_first_open_game_session_storage(read)
 
 
 class RetainedEnvironmentInputsTest(unittest.TestCase):
@@ -515,6 +541,30 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Only the staged Game Session"):
             build_installed_play_manifest(**competing)
 
+    def test_coordination_data_claims_have_one_exact_owner(self):
+        def workload(kind, name, *claims):
+            spec = {"containers": [{}], "volumes": [
+                {"persistentVolumeClaim": {"claimName": claim}} for claim in claims
+            ]}
+            if kind == "Deployment":
+                spec = {"template": {"spec": spec}}
+            return {"kind": kind, "metadata": {"name": name}, "spec": spec}
+
+        primary = workload("Pod", "redis-coord", "redis-coord-data")
+        replica = workload("Pod", "redis-coord-replica", "redis-coord-replica-data")
+        duplicate = workload("Pod", "redis-coord", "redis-coord-data", "redis-coord-data")
+        wrong = workload("Deployment", "test-workload", "redis-coord-replica-data")
+        _verify_coordination_data_claim_owners((primary, replica), transport_enabled=True)
+        for invalid in ((primary,), (duplicate, replica), (primary, replica, wrong)):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
+                    _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
+
+        def unused():
+            raise AssertionError("disabled qualification must not inspect workloads")
+            yield
+        _verify_coordination_data_claim_owners(unused(), transport_enabled=False)
+
     def test_coordination_data_pair_requires_distinct_exact_retained_stages(self):
         transport = _coordination_transport()
         namespace = self.arguments["namespace"]
@@ -737,14 +787,14 @@ class InstalledPlayManifestTest(unittest.TestCase):
             "inputBindings": {"configurations": []},
             "members": [{"ownership": "RUNTIME_OWNER", "families": []}],
         }).encode())
-        callbacks = {"verify_installation": Mock(), "verify_terminal": Mock()}
+        callbacks = {"verify_installation": Mock(), "read_first_open_sql": Mock()}
         custody = Mock()
         socket_path = Path(WORLD_SOCKET_PATH)
 
         def serve(stages):
             return serve_installed_play_fixture(
                 custody, manifest, stages, b"fixture declarations", socket_path=socket_path,
-                operation_id="fixture-operation", **callbacks,
+                operation_id=UUID("11111111-1111-4111-8111-111111111111"), **callbacks,
             )
 
         with (
@@ -765,6 +815,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             self.assertIs(serve(applied), hold.return_value)
             producer.assert_called_once_with(raw, b"fixture declarations")
             hold.assert_called_once()
+            callbacks["read_first_open_sql"].assert_not_called()
             served = hold.call_args.args[2]
             self.assertEqual(json.loads(served)["manifest_sha256"], sha256(raw).hexdigest())
             self.assertEqual(hold.call_args.kwargs["digest"], "sha256:" + sha256(served).hexdigest())
@@ -1671,6 +1722,39 @@ def _coordination_transport():
             for name in ("account-service", "game-session-service")
         },
     )
+
+
+class InstalledFenceCleanupTest(unittest.TestCase):
+    def test_fence_cleanup_attempts_both_owned_deletions_and_reports_failure(self):
+        from types import SimpleNamespace
+
+        with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            from kind_smoke_world_hold import _delete_uncommitted_fence
+
+        fence = (
+            {"kind": "ValidatingAdmissionPolicy", "metadata": {"name": "fixture-policy"}},
+            {"kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "fixture-binding"}},
+        )
+        pins = (SimpleNamespace(uid="policy-uid"), SimpleNamespace(uid="binding-uid"))
+        for failed in ((), (0,), (1,), (0, 1)):
+            with self.subTest(failed=failed):
+                error = OSError("synthetic")
+                runner = Mock(side_effect=[error if index in failed else b"" for index in range(2)])
+                args = (runner, ["fake"], fence, pins, json.dumps)
+                if failed:
+                    with self.assertRaises(RuntimeError if len(failed) == 2 else OSError) as caught:
+                        _delete_uncommitted_fence(*args)
+                    failure = caught.exception.__cause__ if len(failed) == 2 else caught.exception
+                    self.assertIs(failure, error)
+                else:
+                    _delete_uncommitted_fence(*args)
+                self.assertEqual([
+                    (call.args[0][3].rsplit("/", 2)[-2:], json.loads(call.args[1])["preconditions"])
+                    for call in runner.call_args_list
+                ], [
+                    (["validatingadmissionpolicybindings", "fixture-binding"], {"uid": "binding-uid"}),
+                    (["validatingadmissionpolicies", "fixture-policy"], {"uid": "policy-uid"}),
+                ])
 
 
 class InstalledSmokeCleanupTest(unittest.TestCase):

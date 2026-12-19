@@ -19,8 +19,11 @@ import java.util.HexFormat;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
+@EnabledOnOs(OS.LINUX)
 class KindInitialGameplayLoginCoordinationQualificationTest {
   private static final String SCOPE = InitialGameplayLoginContextRedisKeys.FAMILY_SCOPE;
   private static final String BINDING = "protected-redis-123";
