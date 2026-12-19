@@ -347,7 +347,7 @@ def fixture_profile_selector(key: str, profile: str) -> str | None:
         return ""
     # Preserve Boot's property element boundaries; compressed tokens are not aliases.
     env = f"SPRING_PROFILES_{profile.upper()}"
-    if key in (env, env.lower()):
+    if re.fullmatch(env, key, re.IGNORECASE | re.ASCII):
         return ""
     match = re.fullmatch(env + r"_([0-9]+)_?", key, re.IGNORECASE | re.ASCII)
     if not match:
