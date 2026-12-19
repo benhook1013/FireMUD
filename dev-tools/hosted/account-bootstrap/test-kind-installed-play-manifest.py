@@ -28,6 +28,7 @@ from kind_installed_play_manifest import (
     PreboundClaim,
     _configure_world_late_pin,
     _inputs_for,
+    _require_retained_fixture_active_profile,
     _uses_catalog_output_claim,
     _verify_catalog_bindings,
     _verify_no_catalog_capture_binding,
@@ -257,6 +258,17 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
                 self.assertEqual(profiles["include"], expected)
 
+    def test_game_session_capture_requires_authored_active_fixture_profile_in_pin(self):
+        entry = {"name": "SPRING_PROFILES_ACTIVE", "value": "local-fixture"}
+        for key in ("SPRING_PROFILES_ACTIVE", "spring.profiles.active"):
+            authored = {key: "local-fixture"}
+            with self.subTest(key=key):
+                _require_retained_fixture_active_profile(authored, [entry])
+                with self.assertRaisesRegex(ValueError, "active selector in its pin"):
+                    _require_retained_fixture_active_profile(authored, [])
+                with self.assertRaisesRegex(ValueError, "active selector in its pin"):
+                    _require_retained_fixture_active_profile(authored, [entry | {"value": "default"}])
+
     def test_trust_and_receiver_marker_must_have_distinct_names(self):
         from kind_application_manifest import RECEIVER_MARKER
 
@@ -303,6 +315,13 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, f"missing required late.*{missing}"),
             ):
                 check(*stages)
+        for config, other, receiver in (
+            (startup, trust, "game-session-service"),
+            (trust, startup, "account-service"),
+        ):
+            position = order.index(manifest.workload_stages[receiver])
+            with self.subTest(receiver=receiver), self.assertRaisesRegex(ValueError, f"must follow {receiver}"):
+                check(*order[:position], config, *order[position:], other)
         with self.assertRaisesRegex(ValueError, "repeats required late ConfigMap.*api-trust"):
             check(*order, startup, trust, trust)
         with self.assertRaisesRegex(ValueError, "outside the declared roster"):
@@ -478,7 +497,10 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
-    def captured_installation(self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED", automation_state=None):
+    def captured_installation(
+        self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED",
+        automation_state=None, automation_disposition="STATE_CLASS_UNKNOWN_BLOCKING",
+    ):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
         tags = {
             "automation-scripting-service": b"A",
@@ -543,7 +565,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 ]
             if workload == "automation-scripting-service" and automation_state is not None:
                 families = [{**family, "stateClass": automation_state,
-                             "freshDisposition": "STATE_CLASS_UNKNOWN_BLOCKING"} for family in families]
+                             "freshDisposition": automation_disposition} for family in families]
             if workload == social:
                 families = [{**family, "freshDisposition": "SAGA_ADOPTER_UNRESOLVED"} for family in families]
             if workload == game_session:
@@ -621,6 +643,17 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     installation["members"][0]["families"][0]["replacementClass"] = proposed
                     with self.assertRaisesRegex(ValueError, "Automation catalog requires owner resolution"):
                         _verify_catalog_bindings(installation, capture.request_id, capture)
+
+    def test_automation_mapping_family_retains_explicit_s2_class(self):
+        installation, capture = self.captured_installation(
+            automation_state="S2", automation_disposition="NAMESPACE_MAPPING_BLOCKING",
+        )
+        automation = installation["members"][0]["families"][0]
+        self.assertEqual(automation["replacementClass"], "S2")
+        _verify_catalog_bindings(installation, capture.request_id, capture)
+        automation["replacementClass"] = "S1"
+        with self.assertRaisesRegex(ValueError, "automation-scripting-service family class conflicts"):
+            _verify_catalog_bindings(installation, capture.request_id, capture)
 
     def test_social_catalog_does_not_authorize_s3(self):
         installation, capture = self.captured_installation()

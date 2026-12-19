@@ -10,6 +10,15 @@ from kind_node_directories import HeldNodeDirectories
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 
+class SignerReaderGidValidationTest(unittest.TestCase):
+    def test_rejects_unsupported_signer_gid_before_touching_backing(self):
+        def no_node_access():
+            self.fail("invalid signer GID reached node authority")
+
+        with self.assertRaisesRegex(ValueError, "non-root signer reader group"):
+            HeldNodeDirectories(-1, "dev", "fixture-node", "fixture-uid", no_node_access, signer_reader_gid=1_000_000_000)
+
+
 class HeldNodeDirectoriesTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
