@@ -180,6 +180,7 @@ def serve_installed_play_fixture(
                 raise ValueError("Installed fixture owner catalog publication changed")
             verify_installation(artifact, path)
     else:
+        _verify_no_catalog_capture_binding(installation)
         verify_current = verify_installation
     return serve_late_pinned_installation(
         socket_path, custody, artifact,
@@ -378,6 +379,17 @@ def build_installed_play_manifest(
     )
 
 
+_CATALOG_CAPTURE_BINDING = "run-owned-runtime-family-catalog-capture"
+
+
+def _verify_no_catalog_capture_binding(installation):
+    if any(
+        binding["name"] == _CATALOG_CAPTURE_BINDING
+        for binding in installation["inputBindings"]["configurations"]
+    ):
+        raise ValueError("Installation catalog capture binding requires an applied capture request")
+
+
 def _verify_catalog_bindings(installation, request_id, captured):
     if (
         type(captured) is not CatalogOutputReadback
@@ -386,7 +398,7 @@ def _verify_catalog_bindings(installation, request_id, captured):
     ):
         raise ValueError("Installation catalog readback does not match the applied capture request")
     binding = {
-        "name": "run-owned-runtime-family-catalog-capture",
+        "name": _CATALOG_CAPTURE_BINDING,
         "version": str(request_id),
         "digest": captured.digest,
     }

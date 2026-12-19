@@ -5,6 +5,7 @@ import os
 import struct
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
@@ -170,6 +171,18 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         self.path.symlink_to("foreign")
         with self.assertRaises(OSError):
             self.read()
+
+    def test_writer_replacement_refuses_the_unchanged_publication(self):
+        raw = self.publish()
+        before = self.path.stat()
+        replaced_writer = replace(self.writer, container_id="containerd://replacement")
+        observations = iter((self.writer, replaced_writer))
+
+        with self.assertRaisesRegex(ValueError, "changed during readback"):
+            self.read(lambda: next(observations))
+
+        self.assertEqual(self.path.stat().st_ino, before.st_ino)
+        self.assertEqual(self.path.read_bytes(), raw)
 
     def test_replacement_after_open_never_supplies_an_observation(self):
         raw = self.publish()
