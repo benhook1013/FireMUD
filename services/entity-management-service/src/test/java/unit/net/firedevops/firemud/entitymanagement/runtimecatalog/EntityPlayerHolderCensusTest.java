@@ -21,7 +21,8 @@ class EntityPlayerHolderCensusTest {
     var exterior =
         new PhysicalRow(new Key(Family.ITEM, 1), 73, 11L, null, null, null, null, 99, true, false);
     var container =
-        new PhysicalRow(new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, true, false);
+        new PhysicalRow(
+            new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, true, false);
     var inside =
         new PhysicalRow(new Key(Family.STACK, 1), 73, null, null, null, 1L, null, 89, false, false);
     var first = EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(container, inside, exterior));
@@ -39,20 +40,23 @@ class EntityPlayerHolderCensusTest {
     var ordinary =
         new PhysicalRow(new Key(Family.ITEM, 1), 73, 11L, null, null, null, null, 99, false, false);
     var falseContainer =
-        new PhysicalRow(new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, false, false);
+        new PhysicalRow(
+            new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, false, false);
     var trueContainer =
-        new PhysicalRow(new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, true, false);
+        new PhysicalRow(
+            new Key(Family.CONTAINER, 1), 73, 11L, null, null, null, 1L, 99, true, false);
     var containerItem =
         new PhysicalRow(new Key(Family.ITEM, 1), 73, 11L, null, null, null, null, 99, true, false);
 
-    assertThat(EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary)).physicalFamiliesOnly())
+    assertThat(
+            EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary)).physicalFamiliesOnly())
         .hasSize(1);
     assertThatIllegalStateException()
-        .isThrownBy(() ->
-            EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary, falseContainer)));
+        .isThrownBy(
+            () -> EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary, falseContainer)));
     assertThatIllegalStateException()
-        .isThrownBy(() ->
-            EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary, trueContainer)));
+        .isThrownBy(
+            () -> EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(ordinary, trueContainer)));
     assertThatIllegalStateException()
         .isThrownBy(() -> EntityPlayerHolderCensus.qualify(73, PLAYER, List.of(containerItem)));
   }

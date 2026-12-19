@@ -128,37 +128,40 @@ class SerialHoldTest(unittest.TestCase):
         digest = "sha256:" + sha256(artifact).hexdigest()
         challenge = b"0" * 31 + b"1"
 
-        for finish_during_verification in (True, False):
-            with self.subTest(finish_during_verification=finish_during_verification):
-                finished = Event()
-                replies = []
+        def run_case(finish_during_verification):
+            finished = Event()
+            replies = []
 
-                class ScriptedConnection(nullcontext):
-                    def settimeout(self, value):
-                        pass
+            class ScriptedConnection(nullcontext):
+                def settimeout(self, value):
+                    pass
 
-                    def makefile(self, mode):
-                        return BytesIO(b"ACQUIRE\nCURRENT " + challenge + b"\nCLOSE " + challenge + b"\n")
+                def makefile(self, mode):
+                    return BytesIO(b"ACQUIRE\nCURRENT " + challenge + b"\nCLOSE " + challenge + b"\n")
 
-                    def sendall(self, reply):
-                        replies.append(reply)
-                        if not finish_during_verification and reply.startswith(b"OK "):
-                            finished.set()
-
-                def require_current():
-                    if finish_during_verification:
+                def sendall(self, reply):
+                    replies.append(reply)
+                    if not finish_during_verification and reply.startswith(b"OK "):
                         finished.set()
 
-                hold = KindInstallationHold(artifact, digest, require_current)
-                hold.serve(ScriptedConnection(), stop_admission=finished)
-                self.assertTrue(finished.is_set())
-                self.assertFalse(hold.uncertain)
-                expected = [b"UNAVAILABLE\n"] if finish_during_verification else [
-                    f"OK {len(artifact)}\n".encode() + artifact,
-                    b"OK CURRENT " + challenge + b"\n",
-                    b"OK CLOSE " + challenge + b"\n",
-                ]
-                self.assertEqual(replies, expected)
+            def require_current():
+                if finish_during_verification:
+                    finished.set()
+
+            hold = KindInstallationHold(artifact, digest, require_current)
+            hold.serve(ScriptedConnection(), stop_admission=finished)
+            self.assertTrue(finished.is_set())
+            self.assertFalse(hold.uncertain)
+            expected = [b"UNAVAILABLE\n"] if finish_during_verification else [
+                f"OK {len(artifact)}\n".encode() + artifact,
+                b"OK CURRENT " + challenge + b"\n",
+                b"OK CLOSE " + challenge + b"\n",
+            ]
+            self.assertEqual(replies, expected)
+
+        for finish_during_verification in (True, False):
+            with self.subTest(finish_during_verification=finish_during_verification):
+                run_case(finish_during_verification)
 
     def test_two_clean_scopes_on_one_listener_then_exact_terminal(self):
         artifact = b"exact inert fixture bytes"

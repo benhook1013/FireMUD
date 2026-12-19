@@ -38,8 +38,8 @@ from kind_coordination_tls import (
     receiver_coordination_reference,
 )
 from kind_first_open_storage import (
-    FIRST_OPEN_ROLE_BOOTSTRAP,
     _ROLE_READBACK,
+    FIRST_OPEN_ROLE_BOOTSTRAP,
     require_first_open_game_session_storage,
 )
 from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
@@ -420,9 +420,8 @@ class InstalledPlayManifestTest(unittest.TestCase):
         wrong = workload("Deployment", "test-workload", "redis-coord-replica-data")
         _verify_coordination_data_claim_owners((primary, replica), transport_enabled=True)
         for invalid in ((primary,), (duplicate, replica), (primary, replica, wrong)):
-            with self.subTest(invalid=invalid):
-                with self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
-                    _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
+                _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
 
         def unused():
             raise AssertionError("disabled qualification must not inspect workloads")

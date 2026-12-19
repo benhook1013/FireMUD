@@ -1297,7 +1297,8 @@ class GameInstanceServiceImplTest {
     order.verify(stateService).deleteState(1L, 10L);
     order.verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
     order.verify(stateService).deleteState(1L, 10L);
-    order.verify(worldManagementClient)
+    order
+        .verify(worldManagementClient)
         .terminateWorldInstance(
             anyLong(), anyLong(), anyLong(), anyString(), eq("session stop requested"));
     assertEquals("STOPPED", dto.status());
