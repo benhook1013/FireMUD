@@ -35,10 +35,13 @@ class RunOwnedRuntimeCatalogOutputTest {
       """
           .getBytes(UTF_8);
 
-  @TempDir Path directory;
+  @TempDir Path fixtureDirectory;
+
+  private Path directory;
 
   @BeforeEach
   void setPrivatePermissions() throws IOException {
+    directory = fixtureDirectory.toRealPath();
     Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
   }
 

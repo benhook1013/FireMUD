@@ -30,7 +30,11 @@ from kind_application_manifest import (
 )
 from kind_catalog_output_readback import CatalogOutputReadback, captured_catalog_bindings
 from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
-from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
+from kind_receiver_deployments import (
+    ReceiverDeploymentInput,
+    build_receiver_deployments,
+    receiver_preserves_local_fixture_default,
+)
 from kind_serial_hold import serve_late_pinned_installation
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
@@ -335,6 +339,12 @@ def build_installed_play_manifest(
                 }
                 if any(incompatible_fixture_spring_profile(key, value, installed_signer=installed_signer) for key, value in env.items()):
                     raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
+                if (
+                    not installed_signer
+                    and preserve_local_fixture_default(env)
+                    and not receiver_preserves_local_fixture_default(receiver_inputs["game-session-service"].literal_env)
+                ):
+                    raise ValueError("Game Session catalog capture requires the authored local-fixture default in its pin")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,

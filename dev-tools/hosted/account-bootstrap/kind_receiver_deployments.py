@@ -19,6 +19,7 @@ from kind_application_manifest import (
     RECEIVER_UID_MATCH,
     RUNTIME_CATALOG_PROFILE,
     incompatible_fixture_spring_profile,
+    preserve_local_fixture_default,
 )
 from kind_application_prototype import valid_image_reference
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
@@ -137,7 +138,9 @@ def build_receiver_deployments(
         ):
             raise ValueError(f"{name} container differs from its pinned template")
         capture = (
-            catalog_capture_environment(catalog_capture_request_id)
+            catalog_capture_environment(
+                catalog_capture_request_id, environment=pin.literal_env, installed_signer=installed_signer,
+            )
             if name == "game-session-service" and catalog_capture_request_id is not None
             else ()
         )
@@ -217,12 +220,31 @@ def valid_receiver_startup_projection(spec: dict, container: dict) -> bool:
     )
 
 
-def catalog_capture_environment(request_id: UUID) -> tuple[dict[str, str], ...]:
+def receiver_preserves_local_fixture_default(environment) -> bool:
+    # This projection selects the expected overlay, not whether the pin is valid.
+    # The independent pin validator still rejects missing or malformed entries.
+    if not isinstance(environment, (tuple, list)):
+        return False
+    return preserve_local_fixture_default({
+        entry["name"]: entry["value"]
+        for entry in environment
+        if isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and isinstance(entry.get("value"), str)
+    })
+
+
+def catalog_capture_environment(
+    request_id: UUID, *, environment=(), installed_signer=False,
+) -> tuple[dict[str, str], ...]:
     """Render narrow capture properties compatible with the signer inventory's closed env."""
     if not isinstance(request_id, UUID) or request_id.int == 0:
         raise ValueError("Game Session catalog capture requires a nonnil UUID")
+    profiles = [RUNTIME_CATALOG_PROFILE]
+    if not installed_signer and receiver_preserves_local_fixture_default(environment):
+        profiles.append("local-fixture")
     return (
-        {"name": _CAPTURE_PROFILE, "value": RUNTIME_CATALOG_PROFILE},
+        {"name": _CAPTURE_PROFILE, "value": ",".join(profiles)},
         {"name": "FIREMUD_GRPC_WORKLOAD_NAMESPACE", "value": "dev"},
         {"name": _CAPTURE_ENABLED, "value": "true"},
         {"name": _CAPTURE_REQUEST, "value": str(request_id)},

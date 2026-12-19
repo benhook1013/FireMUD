@@ -711,12 +711,15 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             return struct.pack(">I", len(value)) + value
 
         def encode_source(workload, tag, families):
-            catalog = json.dumps({
+            payload = {
                 "schema": contracts[workload],
                 "owner": workload,
                 "catalogEpoch": "2",
                 "families": families,
-            }).encode()
+            }
+            if workload in {"automation-scripting-service", game_session}:
+                payload["nonSqlGaps"] = []
+            catalog = json.dumps(payload).encode()
             catalog_digest = "sha256:" + sha256(catalog).hexdigest()
             request_frame = tag + b"CR1" + request.bytes + field(b"dev")
             frame = (
@@ -968,6 +971,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         installed = custody.mutate_installation(lambda: stages)
         listening = Event()
         committed = Event()
+        terminal_observed = Event()
         abort_test = Event()
         observed = []
         with _socket_test_directory() as temp, ThreadPoolExecutor() as worker, ExitStack() as cleanup:
@@ -990,7 +994,9 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 if abort_test.is_set():
                     raise RuntimeError("Fixture test stopped before obtaining terminal evidence")
                 if committed.is_set():
-                    return "operation", pin.read_text().strip(), "committed"
+                    terminal = "operation", pin.read_text().strip(), "committed"
+                    terminal_observed.set()
+                    return terminal
                 return None
 
             future = worker.submit(
@@ -1015,6 +1021,9 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 client.sendall(b"CURRENT 00000000000000000000000000000001\n")
                 self.assertEqual(reader.readline(), b"OK CURRENT 00000000000000000000000000000001\n")
                 committed.set()
+                self.assertTrue(
+                    terminal_observed.wait(2), "Terminal evidence was not read before CLOSE",
+                )
                 client.sendall(b"CLOSE 00000000000000000000000000000002\n")
                 self.assertEqual(reader.readline(), b"OK CLOSE 00000000000000000000000000000002\n")
             self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))

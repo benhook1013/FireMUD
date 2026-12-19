@@ -28,6 +28,13 @@ _PROTECTED_PATHS = (
     TRUST_ROOT,
     "/etc/firemud/account-jwt-api",
 )
+def _canonical_runtime_mount(path):
+    """Compare only the established runtime-directory alias, without filesystem access."""
+    if path == "/var/run" or path.startswith("/var/run/"):
+        return path.removeprefix("/var")
+    return path
+
+
 TRUST_KEYS = {"binding.json", "serving-ca.pem", "validator-inventory.json"}
 _DNS = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -230,7 +237,11 @@ def _verify_pods(pods, pin, *, pod_uid, staged):
                 for mount in container.get("volumeMounts", []):
                     path = mount.get("mountPath")
                     _require(is_canonical_mount_path(path), "noncanonical absolute mount path")
-                    overlaps = any(mount_paths_overlap(path, target) for target in _PROTECTED_PATHS)
+                    overlaps = any(
+                        mount_paths_overlap(path, target)
+                        or mount_paths_overlap(_canonical_runtime_mount(path), _canonical_runtime_mount(target))
+                        for target in _PROTECTED_PATHS
+                    )
                     if mount.get("name") in (pin.token_volume, pin.trust_volume) or overlaps:
                         mounts.append(mount)
                 expected = expected_mounts if group is containers and container.get("name") == ACCOUNT else []

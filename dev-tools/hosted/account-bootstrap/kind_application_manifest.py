@@ -295,7 +295,12 @@ def build_kind_manifest(
 def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
     def uses_catalog_settings(path, value):
         normalized = re.sub(r"[_.\[\]-]", "", path).upper()
-        if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED":
+        if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED" or (
+            name == "game-session-service" and normalized in {
+                "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREENABLED",
+                "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREREQUESTID",
+            }
+        ):
             return True
         if normalized.startswith("SPRINGPROFILES") and isinstance(value, str):
             return RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in value.split(",")}
@@ -306,7 +311,7 @@ def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
         return False
 
     for key, value in environment.items():
-        if name in RUNTIME_CATALOG_READERS and key in RUNTIME_CATALOG_JVM_OPTIONS:
+        if key in RUNTIME_CATALOG_JVM_OPTIONS:
             raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
         if re.sub(r"[_.-]", "", key).upper() == "SPRINGAPPLICATIONJSON":
             try:

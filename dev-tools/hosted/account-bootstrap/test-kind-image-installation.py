@@ -301,6 +301,21 @@ class KindImageInstallationTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[2], 15)
         pause.assert_not_called()
 
+    def test_valid_cri_image_returned_after_visibility_deadline_is_rejected(self):
+        with (
+            patch("kind_image_installation.verify_local_oci_archive", return_value=self.image),
+            patch(
+                "kind_image_installation._run", side_effect=self.after_tag(self.cri_status()),
+            ) as run,
+            patch("kind_image_installation.time.monotonic", side_effect=[0, 0, 15.01]),
+            patch("kind_image_installation.time.sleep") as pause,
+            self.assertRaisesRegex(ValueError, "visibility deadline elapsed"),
+        ):
+            self.install()
+        self.assertIn("inspecti", run.call_args.args[0])
+        self.assertEqual(run.call_args.args[2], 15)
+        pause.assert_not_called()
+
     def test_tag_alone_cannot_prove_digest_installation(self):
         inspect = json.dumps([self.claim])
         images = f"example.test/firemud/world:source image {self.digest}\n"
