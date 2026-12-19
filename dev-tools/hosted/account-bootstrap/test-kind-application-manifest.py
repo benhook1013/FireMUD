@@ -331,20 +331,20 @@ class KindApplicationManifestTest(unittest.TestCase):
             if item["metadata"]["name"] == self.inputs["environment"]["world-management-service"]
         )
         environment = self.rendered["services"]["world-management-service"]["environment"]
-        for key, value in (
-            ("SPRING_PROFILES_INCLUDE", "other"),
-            ("JDK_JAVA_OPTIONS", "-Duser.timezone=UTC"),
-            ("JAVA_TOOL_OPTIONS", "-Duser.timezone=UTC"),
-            ("SPRING_PROFILES_ACTIVE_0", "prod"),
-            ("SPRING_PROFILES_DEFAULT_0", "prod"),
-            ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false"),
-            ("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "foreign"),
+        for key, value, diagnostic in (
+            ("SPRING_PROFILES_INCLUDE", "other", "settings collide"),
+            ("JDK_JAVA_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("JAVA_TOOL_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("SPRING_PROFILES_ACTIVE_0", "prod", "settings collide"),
+            ("SPRING_PROFILES_DEFAULT_0", "prod", "settings collide"),
+            ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false", "settings collide"),
+            ("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "foreign", "settings collide"),
         ):
             with self.subTest(key=key):
                 original = settings["stringData"].get(key)
                 settings["stringData"][key] = environment[key] = value
                 try:
-                    with self.assertRaisesRegex(ValueError, "world-management-service runtime catalog settings collide"):
+                    with self.assertRaisesRegex(ValueError, f"world-management-service runtime catalog {diagnostic}"):
                         build_kind_manifest(
                             "dev", self.rendered, self.mapping, self.inputs,
                             repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
@@ -354,6 +354,27 @@ class KindApplicationManifestTest(unittest.TestCase):
                         del settings["stringData"][key], environment[key]
                     else:
                         settings["stringData"][key] = environment[key] = original
+
+    def test_catalog_reader_preserves_equivalent_fixture_default_selectors(self):
+        service = "world-management-service"
+        for key in ("SPRING_PROFILES_DEFAULT", "spring.profiles.default", "SPRING_PROFILES_DEFAULT_0"):
+            with self.subTest(key=key):
+                container = {}
+                _configure_runtime_catalog_reader(container, service, {"stringData": {key: "local-fixture"}})
+                profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+                self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog", "local-fixture"])
+        container = {}
+        _configure_runtime_catalog_reader(container, service, {"stringData": {
+            "spring.profiles.default": "local-fixture",
+            "SPRING_PROFILES_ACTIVE": "default",
+        }})
+        profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+        self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog"])
+        with self.assertRaisesRegex(ValueError, "Multiple fixture default-profile selectors"):
+            _configure_runtime_catalog_reader({}, service, {"stringData": {
+                "spring.profiles.default": "local-fixture",
+                "SPRING_PROFILES_DEFAULT": "default",
+            }})
 
     def test_resolved_file_projection_uses_explicit_item_path(self):
         bindings = {}
