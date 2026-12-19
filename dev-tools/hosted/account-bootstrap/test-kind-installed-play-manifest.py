@@ -343,6 +343,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             "environment": "local-dev",
             "namespace": "dev",
             "manifest_sha256": sha256(applied_bytes).hexdigest(),
+            "inputBindings": {"configurations": []},
             "members": [{"ownership": "RUNTIME_OWNER", "families": []}],
         }).encode())
         callbacks = {"verify_installation": Mock(), "verify_terminal": Mock()}

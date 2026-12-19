@@ -623,13 +623,22 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
 
       Object[] firstWorldAck = acknowledgement.clone();
       firstWorldAck[9] = "world-management-service";
-      String[] foreignKeyFields = {"tenant", "scope", "epoch"};
-      int[] foreignKeyIndices = {2, 4, 5};
-      Object[] foreignKeyValues = {UUID.randomUUID(), "ISOLATED", 3L};
+      String[] foreignKeyFields = {
+        "target namespace",
+        "tenant",
+        "playable namespace",
+        "scope",
+        "epoch",
+        "termination request",
+        "registry revision",
+        "artifact digest"
+      };
+      int[] foreignKeyIndices = {1, 2, 3, 4, 5, 6, 7, 8};
       for (int i = 0; i < foreignKeyFields.length; i++) {
         var field = foreignKeyFields[i];
+        int index = foreignKeyIndices[i];
         Object[] mismatched = firstWorldAck.clone();
-        mismatched[foreignKeyIndices[i]] = foreignKeyValues[i];
+        mismatched[index] = conflictingValues[index];
         assertThatThrownBy(() -> db.fetchSingle(recordAck, mismatched))
             .satisfies(failure -> assertThat(sqlState(failure)).as(field).isEqualTo("23503"));
         assertThat(retainedRows(db, "world_runtime_termination_owner_ack"))

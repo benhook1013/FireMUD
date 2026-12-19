@@ -166,6 +166,13 @@ def _catalog_family_ids(owner, catalog):
                 continue
             if state == "S2" and disposition == "NAMESPACE_MAPPING_BLOCKING":
                 resolved_owner_classes[identifier] = "S2"
+        if owner == "social-groups-service" and family.get("freshDisposition") in (
+            "GUILD_SUBJECT_TYPE_UNSUPPORTED",
+            "SAGA_ADOPTER_UNRESOLVED",
+        ):
+            # The exact source frame remains valid evidence. It does not
+            # authorize a replacement class for either unresolved family.
+            raise ValueError("Installed Social catalog requires owner resolution for a FRESH family")
         if _blocks_s3(owner, family):
             blocking.add(identifier)
         # The authenticated owner catalog, not the installation's proposed

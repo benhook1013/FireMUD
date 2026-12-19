@@ -83,6 +83,15 @@ class LocalOciArchiveTest(unittest.TestCase):
                 ):
                     _schema({"schemaVersion": 2, "subject": {**subject, key: invalid}}, media_type)
 
+    def test_subject_size_fits_oci_descriptor_int64(self):
+        subject = {"mediaType": MANIFEST, "digest": "sha256:" + "a" * 64}
+        for media_type in (_INDEX, MANIFEST):
+            for size in (0, (1 << 63) - 1):
+                with self.subTest(media_type=media_type, size=size):
+                    _schema({"schemaVersion": 2, "subject": {**subject, "size": size}}, media_type)
+            with self.subTest(media_type=media_type), self.assertRaisesRegex(ValueError, "signed 64-bit size"):
+                _schema({"schemaVersion": 2, "subject": {**subject, "size": 1 << 63}}, media_type)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

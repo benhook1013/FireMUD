@@ -90,10 +90,13 @@ def verify_staged_account_api_projection(
     pin: AccountApiProjectionPin,
     effective_trust_sha256: Mapping[str, str],
 ):
-    """Verify immutable and effective trust against independent owner pins before seal.
+    """Check staged Account trust using independent live and effective readback.
 
-    The owner observes the regular files under /etc/firemud/account-jwt-api on
-    the pinned Pod, and passes their SHA-256 digests as effective readback.
+    The owner must call this successfully before sealing a fixture that uses
+    the staged Account projection. The owner observes the regular files under
+    /etc/firemud/account-jwt-api on the pinned Pod and passes their SHA-256
+    digests as effective readback. The generic manifest seal does not call
+    this verifier.
     """
     result = _verify_live_projection(pods, trust_config_map, pin, staged=True)
     _require(effective_trust_sha256 == pin.trust_sha256, "effective trust does not match the owner pins")
@@ -125,8 +128,9 @@ def verify_account_api_projection_plan(pods, trust_config_map, *, plan: AccountA
 def verify_account_api_projection_stage(pods, *, stage: AccountApiProjectionStage):
     """Return the render-time Pod name/volume pair for the isolated waiting launcher.
 
-    This only permits scheduling to observe Pod identity. The stage cannot seal
-    until verify_staged_account_api_projection checks pinned live and effective trust.
+    This only checks the render-time shape for scheduling and Pod observation.
+    The run owner must call verify_staged_account_api_projection before sealing
+    a fixture that uses this stage; this check provides no live trust readback.
     """
     _require(type(stage) is AccountApiProjectionStage, "expected a render-only stage")
     _verify_pods(pods, stage, pod_uid=None, staged=True)

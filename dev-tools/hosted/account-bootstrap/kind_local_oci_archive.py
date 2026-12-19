@@ -139,8 +139,8 @@ def _schema(document: dict, media_type: str) -> None:
             raise ValueError("OCI subject descriptor requires mediaType")
         if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
             raise ValueError("OCI subject descriptor requires an exact SHA-256 digest")
-        if type(size) is not int or size < 0:
-            raise ValueError("OCI subject descriptor requires a nonnegative size")
+        if type(size) is not int or not 0 <= size <= (1 << 63) - 1:
+            raise ValueError("OCI subject descriptor requires a nonnegative signed 64-bit size")
     if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 2:
         raise ValueError("unsupported OCI schema version")
     if document.get("mediaType", media_type) != media_type:
