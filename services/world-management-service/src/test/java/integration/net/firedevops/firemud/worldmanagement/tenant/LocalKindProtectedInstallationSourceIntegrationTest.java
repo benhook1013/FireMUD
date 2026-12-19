@@ -305,14 +305,16 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
       var executor = Executors.newVirtualThreadPerTaskExecutor();
       var exchanges = new ExecutorCompletionService<Void>(executor);
       var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-      var ownerCompleted = exchanges.submit(() -> {
-        owner.run(server);
-        return null;
-      });
-      var clientCompleted = exchanges.submit(() -> {
-        client.run(path);
-        return null;
-      });
+      var ownerCompleted =
+          exchanges.submit(() -> {
+            owner.run(server);
+            return null;
+          });
+      var clientCompleted =
+          exchanges.submit(() -> {
+            client.run(path);
+            return null;
+          });
       try {
         for (int i = 0; i < 2; i++) {
           var completed = exchanges.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
