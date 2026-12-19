@@ -87,7 +87,8 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"rw-------", "r--------"})
-  void permitsDatabaseStartupBeforeOwnerPinAndRefusesReplacement(String permissions) throws Exception {
+  void permitsDatabaseStartupBeforeOwnerPinAndRefusesReplacement(String permissions)
+      throws Exception {
     runWithOwner(
         server -> {
           try (var connection = server.accept()) {
@@ -111,7 +112,11 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
           Path replacement = runDir.resolve("expected-digest.next");
           Files.writeString(replacement, "sha256:" + "f".repeat(64) + "\n");
           Files.setPosixFilePermissions(replacement, PosixFilePermissions.fromString(permissions));
-          Files.move(replacement, pin, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+          Files.move(
+              replacement,
+              pin,
+              StandardCopyOption.ATOMIC_MOVE,
+              StandardCopyOption.REPLACE_EXISTING);
           assertThatThrownBy(source::acquireCurrent)
               .isInstanceOf(RegistryUnavailableException.class)
               .hasRootCauseMessage("Artifact pin changed after acquisition");

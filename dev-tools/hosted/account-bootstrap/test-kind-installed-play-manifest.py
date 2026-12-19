@@ -270,7 +270,47 @@ class InstalledPlayManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Only declared owner ConfigMaps"):
             check(*order, startup, trust + unrelated)
         applied = (*order, trust, startup)
-        self.assertEqual(check(*applied), b"".join((*manifest.retained_stages, *applied)))
+        raw = b"".join((*manifest.retained_stages, *applied))
+        self.assertEqual(check(*applied), raw)
+
+        # Exercise the serving entry point without opening a socket or publishing a pin.
+        producer = Mock(side_effect=lambda applied_bytes, _declarations: json.dumps({
+            "environment": "local-dev",
+            "namespace": "dev",
+            "manifest_sha256": sha256(applied_bytes).hexdigest(),
+            "members": [{"ownership": "RUNTIME_OWNER", "families": []}],
+        }).encode())
+        callbacks = {"verify_installation": Mock(), "verify_terminal": Mock()}
+        custody = Mock()
+        socket_path = Path(WORLD_SOCKET_PATH)
+
+        def serve(stages):
+            return serve_installed_play_fixture(
+                custody, manifest, stages, b"fixture declarations", socket_path=socket_path,
+                operation_id="fixture-operation", **callbacks,
+            )
+
+        with (
+            patch("kind_installed_play_manifest._inventory_producer", return_value={**inventory, "produce": producer}),
+            patch("kind_installed_play_manifest.serve_late_pinned_installation") as hold,
+        ):
+            for stages, missing in (
+                ((*order, trust), RECEIVER_MARKER),
+                ((*order, startup), "api-trust"),
+            ):
+                with (
+                    self.subTest(serving_missing=missing),
+                    self.assertRaisesRegex(ValueError, f"missing required late.*{missing}"),
+                ):
+                    serve(stages)
+            producer.assert_not_called()
+            hold.assert_not_called()
+            self.assertIs(serve(applied), hold.return_value)
+            producer.assert_called_once_with(raw, b"fixture declarations")
+            hold.assert_called_once()
+            served = hold.call_args.args[2]
+            self.assertEqual(json.loads(served)["manifest_sha256"], sha256(raw).hexdigest())
+            self.assertEqual(hold.call_args.kwargs["digest"], "sha256:" + sha256(served).hexdigest())
 
     def test_catalog_reader_and_protected_installation_use_the_same_world_pod(self):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
@@ -512,10 +552,13 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         entity, game_session = installation["members"][1:3]
         inventory = next(family for family in entity["families"] if family["familyId"] == "inventory")
         self.assertEqual(inventory["replacementClass"], "S2")
-        inventory["replacementClass"] = "S3"
-        with self.assertRaisesRegex(ValueError, "entity-management-service family class conflicts"):
-            _verify_catalog_bindings(installation, capture.request_id, capture)
+        for override in ("S1", "S3"):
+            with self.subTest(override=override):
+                inventory["replacementClass"] = override
+                with self.assertRaisesRegex(ValueError, "entity-management-service family class conflicts"):
+                    _verify_catalog_bindings(installation, capture.request_id, capture)
         inventory["replacementClass"] = "S2"
+        _verify_catalog_bindings(installation, capture.request_id, capture)
         self.assertTrue(game_session["catalogSources"])
         self.assertEqual(game_session["families"], [])
         game_session["families"].append({
