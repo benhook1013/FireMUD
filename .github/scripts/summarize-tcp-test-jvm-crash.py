@@ -15,13 +15,13 @@ VERSION = re.compile(
 FRAME = re.compile(
     rb"^# Problematic frame:\n# C  \[((?:libc|libjvm|libpthread|libnet|libnio)"
     rb"\.so(?:\.[0-9]{1,3})?)(?:\+0x[0-9a-fA-F]{1,16})?\]"
-    rb"(?: (malloc|free|realloc|calloc|pthread_join|pthread_mutex_lock|"
+    rb"(?:[ \t]+(malloc|free|realloc|calloc|pthread_join|pthread_mutex_lock|"
     rb"pthread_mutex_unlock)(?:\+0x[0-9a-fA-F]{1,16})?)?[ \t]*$", re.M
 )
 THREAD = re.compile(
-    rb'^Current thread \([^\n]{1,64}\): JavaThread "(Gradle Test Executor [0-9]{1,4}|'
+    rb'^Current thread \([^\n]{1,64}\):[ \t]+JavaThread "(Gradle Test Executor [0-9]{1,4}|'
     rb'Common-Cleaner|Reference Handler|Finalizer|Signal Dispatcher|DestroyJavaVM|'
-    rb'SpringApplicationShutdownHook)" \[(_thread_in_native|_thread_in_Java|'
+    rb'SpringApplicationShutdownHook)"(?:[ \t]+daemon)?[ \t]+\[(_thread_in_native|_thread_in_Java|'
     rb'_thread_in_vm|_thread_blocked)(?=[,\]])', re.M
 )
 
