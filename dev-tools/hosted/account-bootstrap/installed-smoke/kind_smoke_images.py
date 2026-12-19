@@ -6,7 +6,8 @@ import re
 import subprocess
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-_REFERENCE = re.compile(r"[a-z0-9][a-z0-9./:_-]*[a-z0-9]")
+_REPOSITORY = re.compile(r"[a-z0-9][a-z0-9./:_-]*[a-z0-9]")
+_TAG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 _SELECTED_PLATFORM = ("linux", "amd64")
 
@@ -73,23 +74,49 @@ def _qualify_node(scope):
         raise RuntimeError("PR Smoke native image import lost its private Kind node")
 
 
+def _valid_local_tagged_reference(reference):
+    repository, separator, tag = reference.rpartition(":")
+    return bool(separator and _REPOSITORY.fullmatch(repository) and _TAG.fullmatch(tag))
+
+
+def _import_owned_archive(export, command, *, import_timeout, export_timeout, error, **run_options):
+    # A Popen context would wait without a deadline when its body raises.
+    try:
+        try:
+            imported = subprocess.run(
+                command, stdin=export.stdout, stdout=subprocess.DEVNULL,
+                timeout=import_timeout, **run_options,
+            )
+        finally:
+            export.stdout.close()
+        if imported.returncode != 0 or export.wait(timeout=export_timeout) != 0:
+            raise RuntimeError(error)
+    except BaseException as failure:
+        try:
+            if export.poll() is None:
+                export.kill()
+        except OSError as cleanup_error:
+            failure.add_note(f"Could not stop the owned export process: {cleanup_error}")
+        try:
+            export.wait(timeout=export_timeout)
+        except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+            failure.add_note(f"Could not reap the owned export process: {cleanup_error}")
+        raise
+
+
 def install_smoke_image(scope, reference, source_commit):
     """Resolve an image built by the existing runtime build, with no implicit registry pull."""
-    if not _REFERENCE.fullmatch(reference) or not re.fullmatch(r"[0-9a-f]{40}", source_commit):
+    if not _valid_local_tagged_reference(reference) or not re.fullmatch(r"[0-9a-f]{40}", source_commit):
         raise ValueError("A local Smoke image and exact source commit are required")
     _qualify_node(scope)
     original = _docker_image(reference)
     ctr = (*_DOCKER, "exec", "-i", scope.container_id, "ctr", "-n", "k8s.io")
-    with subprocess.Popen((*_DOCKER, "image", "save", reference), stdout=subprocess.PIPE) as archive:
-        subprocess.run(
-            (*ctr, "images", "import", "--platform", "linux/amd64", "--digests", "-"),
-            stdin=archive.stdout,
-            stdout=subprocess.DEVNULL,
-            check=True,
-            timeout=150,
-        )
-        if archive.wait(timeout=12) != 0:
-            raise RuntimeError("The locally built Smoke archive could not be exported")
+    archive = subprocess.Popen((*_DOCKER, "image", "save", reference), stdout=subprocess.PIPE)
+    _import_owned_archive(
+        archive, (*ctr, "images", "import", "--platform", "linux/amd64", "--digests", "-"),
+        import_timeout=150, export_timeout=12, check=True,
+        error="The locally built Smoke archive could not be exported",
+    )
     _qualify_node(scope)
     if _docker_image(reference) != original:
         raise RuntimeError("Local Smoke image changed during import")

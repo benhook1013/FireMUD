@@ -4,11 +4,14 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kind_catalog_output_readback import CatalogOutputReadback
 from kind_receiver_lineage import VerifiedGameSessionPod

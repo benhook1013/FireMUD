@@ -181,6 +181,9 @@ def initial_receiver_observation(scope, workload, stage, deadline):
     selector = ",".join(f"{key}={value}" for key, value in sorted(match.items()))
     replica_sets = read("rs", "-l", selector)["items"]
     pods = read("pods", "-l", selector)["items"]
+    if not replica_sets and pods and stage.replica_set is None:
+        # The controller may have created the first ReplicaSet between these lists.
+        replica_sets = read("rs", "-l", selector)["items"]
     previous = stage.wait_reason
     if deadline <= time.monotonic():
         raise TimeoutError(f"Installed receiver staging observation timed out: {workload}")

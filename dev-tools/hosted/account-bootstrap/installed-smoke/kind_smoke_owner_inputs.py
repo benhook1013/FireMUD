@@ -29,7 +29,7 @@ def get(*values):
 
 
 def native_node():
-    return json.loads(run(["docker", "inspect", "--type", "container", node]))[0]
+    return json.loads(run(["docker", "--host", "unix:///var/run/docker.sock", "inspect", "--type", "container", node]))[0]
 
 
 backing = json.loads((root / "world-backing-receipt.json").read_bytes())

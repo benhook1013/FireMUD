@@ -1,6 +1,7 @@
 import hashlib
 import unittest
 from copy import deepcopy
+from unittest.mock import Mock, patch
 
 from kind_application_custody import (
     FixtureCustodyUnavailable,
@@ -59,6 +60,47 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
             custody.require_current()
         with self.assertRaises(FixtureCustodyUnavailable):
             custody.cleanup(lambda: ("operation", PIN, "committed"), lambda: calls.append("duplicate"))
+
+    def test_post_open_world_uncertainty_blocks_cleanup_even_when_callback_raises(self):
+        custody = FixtureInstallationCustody("run", PIN)
+        world = Mock(uncertain=False)
+        terminal = Mock(return_value=("operation", PIN, "committed"))
+        remove = Mock()
+        with patch("kind_application_custody.KindInstallationHold", return_value=world):
+            hold = custody.seal("operation", ARTIFACT, lambda: None)
+        with self.assertRaisesRegex(RuntimeError, "fixture continuation"):
+            with custody.track_post_open_world_hold(hold):
+                with self.assertRaisesRegex(FixtureCustodyUnavailable, "post-OPEN World hold"):
+                    custody.cleanup(terminal, remove)
+                world.uncertain = True
+                raise RuntimeError("fixture continuation")
+        with self.assertRaisesRegex(FixtureCustodyUnavailable, "post-OPEN World hold"):
+            custody.cleanup(terminal, remove)
+        terminal.assert_not_called()
+        remove.assert_not_called()
+
+    def test_post_open_world_entry_and_first_open_cleanup_use_separate_evidence(self):
+        for initially_uncertain in (False, True):
+            with self.subTest(initially_uncertain=initially_uncertain):
+                custody = FixtureInstallationCustody("run", PIN)
+                world = Mock(uncertain=initially_uncertain)
+                with patch("kind_application_custody.KindInstallationHold", return_value=world):
+                    hold = custody.seal("operation", ARTIFACT, lambda: None)
+                continued = Mock()
+                if initially_uncertain:
+                    with (
+                        self.assertRaisesRegex(FixtureCustodyUnavailable, "requires a clean World release"),
+                        custody.track_post_open_world_hold(hold),
+                    ):
+                        continued()
+                    continued.assert_not_called()
+                else:
+                    with custody.track_post_open_world_hold(hold):
+                        continued()
+                    continued.assert_called_once_with()
+                remove = Mock()
+                custody.cleanup(lambda: ("operation", PIN, "committed"), remove)
+                remove.assert_called_once_with()
 
     def test_removal_retry_rechecks_exact_terminal_and_never_reopens_seal(self):
         custody = FixtureInstallationCustody("run", PIN)

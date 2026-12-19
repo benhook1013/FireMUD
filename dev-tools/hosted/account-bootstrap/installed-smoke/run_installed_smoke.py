@@ -232,24 +232,27 @@ def fixture_websocket_probe(scope, gs, plan, *, timeout, **checks):
     keys = scope.root / "keys"
     identity = keys / "firemud-play-websocket-smoke"
     with port_forward(scope, gs, 8444) as active, redirect_stdout(StringIO()):
-        return smoke.run_websocket_smoke_session(
-            lambda: websocket.create_connection(
-                f"wss://127.0.0.1:{active.port}{_FIXTURE_WS_PATH}",
-                timeout=timeout,
-                http_no_proxy=["127.0.0.1"],
-                sslopt={
-                    "ca_certs": str(keys / "ca.crt"),
-                    "certfile": str(identity / "tls.crt"),
-                    "keyfile": str(identity / "tls.key"),
-                    "cert_reqs": ssl.CERT_REQUIRED,
-                    "server_hostname": "game-session-service",
-                    "check_hostname": True,
-                },
-            ),
-            plan,
-            timeout,
-            **checks,
-        )
+        try:
+            return smoke.run_websocket_smoke_session(
+                lambda: websocket.create_connection(
+                    f"wss://127.0.0.1:{active.port}{_FIXTURE_WS_PATH}",
+                    timeout=timeout,
+                    http_no_proxy=["127.0.0.1"],
+                    sslopt={
+                        "ca_certs": str(keys / "ca.crt"),
+                        "certfile": str(identity / "tls.crt"),
+                        "keyfile": str(identity / "tls.key"),
+                        "cert_reqs": ssl.CERT_REQUIRED,
+                        "server_hostname": "game-session-service",
+                        "check_hostname": True,
+                    },
+                ),
+                plan,
+                timeout,
+                **checks,
+            )
+        except websocket.WebSocketException:
+            raise smoke.ProbeOperationalFailure("Installed fixture WebSocket transport failed") from None
 
 
 def diagnose_before_first_open(scope, gs):

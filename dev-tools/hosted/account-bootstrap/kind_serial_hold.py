@@ -23,10 +23,10 @@ def current_read_seconds(cap):
     return min(cap, remaining)
 
 
-def _serve_current(hold, connection, idle_seconds, deadline):
+def _serve_current(hold, connection, idle_seconds, deadline, **admission):
     token = _CURRENT_DEADLINE.set(deadline)
     try:
-        hold.serve(connection, idle_seconds=idle_seconds)
+        hold.serve(connection, idle_seconds=idle_seconds, **admission)
     finally:
         _CURRENT_DEADLINE.reset(token)
 
@@ -62,7 +62,7 @@ def serve_until_terminal(path, hold, *, operation_id, digest, verify_terminal, t
 
 def serve_bound_until_terminal(
     listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5,
-    terminal_deadline=False,
+    terminal_deadline=False, stop_admission=None,
 ):
     """Serve the same private listener that the run owner verified before sealing.
 
@@ -71,7 +71,7 @@ def serve_bound_until_terminal(
     """
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
     return _serve_serial(listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds,
-                         terminal_deadline=terminal_deadline)
+                         terminal_deadline=terminal_deadline, stop_admission=stop_admission)
 
 
 def serve_late_pinned_installation(
@@ -114,21 +114,23 @@ def serve_late_pinned_installation(
         if after_terminal is not None:
             custody.require_current()
             # First OPEN is not the end of the owner's protected World operations.
-            finished = Event()
-            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-world-hold") as executor:
-                receiver = executor.submit(
-                    serve_bound_until_terminal,
-                    listener, hold, operation_id=operation_id, digest=digest,
-                    verify_terminal=lambda: terminal if finished.is_set() else None,
-                    total_seconds=total_seconds, idle_seconds=idle_seconds,
-                )
-                try:
-                    after_terminal(terminal)
-                finally:
-                    finished.set()
-                receiver.result()
-            if hold.uncertain:
-                raise TerminalHoldUnavailable("World did not release an issued installation hold")
+            with custody.track_post_open_world_hold(hold):
+                finished = Event()
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-world-hold") as executor:
+                    receiver = executor.submit(
+                        serve_bound_until_terminal,
+                        listener, hold, operation_id=operation_id, digest=digest,
+                        verify_terminal=lambda: terminal if finished.is_set() else None,
+                        stop_admission=finished,
+                        total_seconds=total_seconds, idle_seconds=idle_seconds,
+                    )
+                    try:
+                        after_terminal(terminal)
+                    finally:
+                        finished.set()
+                    receiver.result()
+                if hold.uncertain:
+                    raise TerminalHoldUnavailable("World did not release an issued installation hold")
             custody.require_current()
         return terminal
 
@@ -149,7 +151,9 @@ def _observe_terminal(verify_terminal, operation_id, digest, deadline, *, termin
     return terminal
 
 
-def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, idle, *, terminal_deadline=False):
+def _serve_serial(
+    listener, hold, operation_id, digest, verify_terminal, total, idle, *, terminal_deadline=False, stop_admission=None,
+):
     deadline = time.monotonic() + total
     # Join the sole receiver worker before its socket or custody goes out of scope.
     # Socket interruption bounds exchanges, not a verifier doing external I/O.
@@ -167,16 +171,19 @@ def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, 
             except TimeoutError:
                 continue
             with connection:
+                if stop_admission is not None and stop_admission.is_set():
+                    continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 timer = Timer(remaining, _interrupt, args=(connection,))
                 timer.daemon = True
                 timer.start()
+                admission = {} if stop_admission is None else {'stop_admission': stop_admission}
                 if terminal_deadline:
-                    receiver = executor.submit(_serve_current, hold, connection, min(idle, remaining), deadline)
+                    receiver = executor.submit(_serve_current, hold, connection, min(idle, remaining), deadline, **admission)
                 else:
-                    receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining))
+                    receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining), **admission)
                 try:
                     while terminal is None:
                         remaining = deadline - time.monotonic()
