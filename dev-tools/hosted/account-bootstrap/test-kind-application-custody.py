@@ -68,12 +68,14 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
         remove = Mock()
         with patch("kind_application_custody.KindInstallationHold", return_value=world):
             hold = custody.seal("operation", ARTIFACT, lambda: None)
-        with self.assertRaisesRegex(RuntimeError, "fixture continuation"):
-            with custody.track_post_open_world_hold(hold):
-                with self.assertRaisesRegex(FixtureCustodyUnavailable, "post-OPEN World hold"):
-                    custody.cleanup(terminal, remove)
-                world.uncertain = True
-                raise RuntimeError("fixture continuation")
+        with (
+            self.assertRaisesRegex(RuntimeError, "fixture continuation"),
+            custody.track_post_open_world_hold(hold),
+        ):
+            with self.assertRaisesRegex(FixtureCustodyUnavailable, "post-OPEN World hold"):
+                custody.cleanup(terminal, remove)
+            world.uncertain = True
+            raise RuntimeError("fixture continuation")
         with self.assertRaisesRegex(FixtureCustodyUnavailable, "post-OPEN World hold"):
             custody.cleanup(terminal, remove)
         terminal.assert_not_called()
