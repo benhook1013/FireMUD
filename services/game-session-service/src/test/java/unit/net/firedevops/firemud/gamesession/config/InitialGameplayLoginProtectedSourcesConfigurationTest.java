@@ -115,6 +115,22 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
   }
 
   @Test
+  void absentInstalledCoordinationTrustIsOnlyOptionalForOrdinaryProfiles() {
+    var uri = mock(RedisURI.class);
+    var environment = new MockEnvironment();
+    environment.setActiveProfiles("dev");
+    assertThat(InstalledPlayCoordinationTls.options(uri, environment, "", "")).isEmpty();
+
+    for (String profile : new String[] {"installed-play-kind", "installed-play-first-open-only"}) {
+      environment.setActiveProfiles(profile);
+      assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, "", ""))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Installed PLAY Coordination CA trust is invalid")
+          .hasNoCause();
+    }
+  }
+
+  @Test
   void sourcesAreDisabledByDefaultAndWhenExplicitlyDisabled() {
     for (String enabled : new String[] {"", PREFIX + "enabled=false"}) {
       var runner =
