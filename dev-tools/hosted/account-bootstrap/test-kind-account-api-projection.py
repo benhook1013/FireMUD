@@ -16,6 +16,7 @@ from kind_account_api_projection import (
     AccountApiProjectionPin,
     AccountApiProjectionPlan,
     AccountApiProjectionStage,
+    _references_trust_config_map,
     account_owned_stage_command,
     verify_account_api_projection,
     verify_account_api_projection_plan,
@@ -25,6 +26,19 @@ from kind_account_api_projection import (
 
 
 class AccountProjectionTest(unittest.TestCase):
+    def test_trust_config_map_reference_classifier(self):
+        name = "test-catalog"
+        for spec in (
+            {"volumes": [{"configMap": {"name": name}}]},
+            {"volumes": [{"projected": {"sources": [{"configMap": {"name": name}}]}}]},
+            {"initContainers": [{"envFrom": [{"configMapRef": {"name": name}}]}]},
+            {"ephemeralContainers": [{"env": [{"valueFrom": {"configMapKeyRef": {"name": name}}}]}]},
+        ):
+            with self.subTest(spec=spec):
+                self.assertTrue(_references_trust_config_map(spec, name))
+                self.assertFalse(_references_trust_config_map(spec, "different-catalog"))
+        self.assertFalse(_references_trust_config_map({}, name))
+
     @staticmethod
     def bearer_functions(entrypoint):
         return "pending_retirement=" + entrypoint.split("pending_retirement=", 1)[1].split(
