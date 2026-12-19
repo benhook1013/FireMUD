@@ -279,7 +279,7 @@ jobs:
       base_image: ${{ steps.meta.outputs.base_image }}
       runtime_smoke_required: ${{ steps.smoke_scope.outputs.runtime_smoke_required }}
       controller_smoke_required: ${{ steps.smoke_scope.outputs.controller_smoke_required }}
-      skip_build: ${{ steps.published.outputs.skip_build }}
+      skip_build: ${{ steps.prior_smoke.outputs.failed_run != '' && 'true' || steps.published.outputs.skip_build }}
       smoke_owner: ${{ steps.smoke_admission.outputs.owner }}
     permissions:
       actions: read
@@ -529,13 +529,100 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Every CI completion and preview run re-dispatches a refresh for a tuple
+      # whose images are missing, and a failed Smoke never publishes them. An
+      # exact merge that already failed full-stack Smoke would only fail again,
+      # so attempt 1 reuses that verdict. A manual rerun always runs fresh proof.
+      - name: Skip a refresh whose exact merge already failed Smoke
+        id: prior_smoke
+        if: ${{ github.event_name == 'repository_dispatch' && github.run_attempt == '1' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          BASE_SHA: ${{ steps.meta.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+          MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
+        with:
+          script: |
+            const {PR_NUMBER: pr, BASE_SHA: base, HEAD_SHA: head, MERGE_SHA: merge} = process.env;
+            const sha = value => /^[0-9a-f]{40}$/.test(value ?? "");
+            if (!/^[1-9][0-9]*$/.test(pr ?? "") || ![base, head, merge].every(sha)) return;
+            const title = `Build Runtime Images pr-${pr} base-${base} head-${head} merge-${merge} mode-required`;
+            const lookup = {...context.repo, workflow_id: "runtime-images.yml", per_page: 100,
+              request: {signal: AbortSignal.timeout(10000)}};
+            const since = new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString().slice(0, 19) + "Z";
+            try {
+              // Refreshes run on the default branch, so they are found by time, not head.
+              const listings = await Promise.all([
+                github.rest.actions.listWorkflowRuns({...lookup, event: "pull_request", head_sha: head}),
+                ...[1, 2, 3].map(page => github.rest.actions.listWorkflowRuns({
+                  ...lookup, event: "repository_dispatch", created: `>=${since}`, page})),
+              ]);
+              const prior = listings.flatMap(({data}) => data.workflow_runs ?? [])
+                .filter(run => run.id !== context.runId && run.display_title === title &&
+                  run.path === ".github/workflows/runtime-images.yml" && run.status === "completed" &&
+                  run.repository?.full_name === `${context.repo.owner}/${context.repo.repo}`);
+              // Do not suppress a refresh if the bounded inventory is ambiguous or incomplete.
+              const attempts = new Map();
+              for (const run of prior) {
+                if (!Number.isSafeInteger(run.id) || run.id <= 0 ||
+                    !Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) return;
+                const previous = attempts.get(run.id);
+                if (previous && (previous.run_attempt !== run.run_attempt || previous.conclusion !== run.conclusion)) return;
+                attempts.set(run.id, run);
+              }
+              const candidates = [...attempts.values()].filter(run =>
+                run.conclusion === "success" || run.conclusion === "failure");
+              if (candidates.length > 20) return;
+              let latest;
+              for (const run of candidates) {
+                const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt({
+                  ...context.repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100,
+                  request: {signal: AbortSignal.timeout(10000)},
+                });
+                if (!Array.isArray(data.jobs) || data.total_count !== data.jobs.length) return;
+                const jobs = data.jobs.filter(job => job.name === "PR Full-Stack Smoke (runtime-required=true)");
+                if (jobs.length !== 1) return;
+                const job = jobs[0];
+                if (job.run_id !== run.id || job.status !== "completed") return;
+                if (job.conclusion === "skipped" || job.conclusion === "cancelled") continue;
+                if (job.conclusion !== "success" && job.conclusion !== "failure") return;
+                if (!Array.isArray(job.steps)) return;
+                const step = name => {
+                  const matches = job.steps.filter(candidate => candidate.name === name);
+                  return matches.length === 1 && matches[0].status === "completed" ? matches[0] : undefined;
+                };
+                // The smoke step can be reported successful after continue-on-error.
+                // Use the downstream guards, not the enclosing job or raw step conclusion:
+                // export starts only after positive runtime qualification; diagnostics
+                // run only after the actual required runtime-smoke outcome is failure.
+                const smoke = step("Run credential-free full-stack smoke");
+                const exportStep = step("Export fixed-tag preview image artifact");
+                const diagnostics = step("Dump Docker Compose logs on failure");
+                const positive = ["success", "failure"].includes(exportStep?.conclusion);
+                const failed = job.conclusion === "failure" && diagnostics?.conclusion === "success";
+                if (job.conclusion === "success" && smoke?.conclusion === "skipped" && !positive && !failed) continue;
+                if (!smoke || !["success", "failure"].includes(smoke.conclusion) || positive === failed) return;
+                const completed = Date.parse(smoke.completed_at);
+                if (!Number.isFinite(completed)) return;
+                if (!latest || completed > latest.completed) latest = {run, completed, failed};
+                else if (completed === latest.completed && failed !== latest.failed) return;
+              }
+              if (latest?.failed) {
+                core.setOutput("failed_run", String(latest.run.id));
+                core.notice(`Exact merge ${merge} already failed full-stack Smoke in run ${latest.run.id}; skipping this refresh. Re-run this run to force fresh proof.`);
+              }
+            } catch (error) {
+              core.warning(`Could not read earlier Smoke verdicts; running this refresh: ${error.message}`);
+            }
+
       # One rule: build only when no pr-merge tag exists. Tags are write-once and
       # the publisher serializes per merge and leaves a complete set alone, so a
       # duplicate build only costs CI time. Any existing tag means a publisher has
       # already started; a rebuild cannot complete a partial set.
       - name: Skip a refresh whose PR merge images are already being published
         id: published
-        if: ${{ github.event_name == 'repository_dispatch' }}
+        if: ${{ github.event_name == 'repository_dispatch' && steps.prior_smoke.outputs.failed_run == '' }}
         env:
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
