@@ -303,7 +303,8 @@ def _verify_trust(trust_config_map, pin, *, trust_uid):
         and not trust_config_map.get("binaryData")
         and set(data) == TRUST_KEYS
         and all(
-            isinstance(value, str) and hashlib.sha256(value.encode()).hexdigest() == pin.trust_sha256[key]
+            isinstance(value, str) and bool(value)
+            and hashlib.sha256(value.encode()).hexdigest() == pin.trust_sha256[key]
             for key, value in data.items()
         ),
         "live immutable trust does not match the owner pins",
