@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
-from kind_catalog_output_readback import _catalog_family_ids, read_catalog_output
+from kind_catalog_output_readback import _catalog_family_ids, _verify_frame, read_catalog_output
 from kind_receiver_lineage import VerifiedGameSessionPod
 
 
@@ -139,13 +139,13 @@ class CatalogOutputReadbackTest(unittest.TestCase):
             },
         }
 
-    def source(self, owner, tag, request_id=None):
+    def source(self, owner, tag, request_id=None, *, digest_label=None):
         def field(data):
             return struct.pack(">I", len(data)) + data
 
         request = tag + b"CR1" + (request_id or self.request).bytes + field(b"dev")
         payload = json.dumps({"owner": owner, "catalogEpoch": "1"}).encode()
-        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        digest = digest_label if digest_label is not None else "sha256:" + hashlib.sha256(payload).hexdigest()
         exact = tag + b"CE1" + field(request) + UUID(int=1).bytes + field(digest.encode()) + field(payload)
         return {"catalogEpoch": 1, "catalogDigest": digest, "exactFrame": base64.b64encode(exact).decode()}
 
@@ -201,6 +201,22 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         self.publish()
         with self.assertRaisesRegex(ValueError, "exact world-management-service request"):
             self.read()
+
+    def test_frame_digest_must_match_the_exact_payload_bytes(self):
+        owner = "world-management-service"
+        original = self.source(owner, b"W")
+        wrong_label = "sha256:" + "0" * 64
+        self.assertNotEqual(original["catalogDigest"], wrong_label)
+        changed = self.source(owner, b"W", digest_label=wrong_label)
+        original_frame = base64.b64decode(original["exactFrame"])
+        changed_frame = base64.b64decode(changed["exactFrame"])
+        self.assertEqual(
+            changed_frame,
+            original_frame.replace(original["catalogDigest"].encode(), wrong_label.encode(), 1),
+        )
+        self.assertEqual(_verify_frame(owner, self.request, original, original_frame)["owner"], owner)
+        with self.assertRaisesRegex(ValueError, "Runtime catalog frame digest differs"):
+            _verify_frame(owner, self.request, changed, changed_frame)
 
     def test_foreign_mode_and_symlink_never_supply_an_observation(self):
         self.publish()

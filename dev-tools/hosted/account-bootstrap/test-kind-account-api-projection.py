@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+from unittest.mock import patch
 
 from kind_account_api_projection import (
     ACCOUNT,
@@ -17,6 +18,7 @@ from kind_account_api_projection import (
     AccountApiProjectionPlan,
     AccountApiProjectionStage,
     _references_trust_config_map,
+    _verify_trust,
     account_owned_stage_command,
     verify_account_api_projection,
     verify_account_api_projection_plan,
@@ -282,6 +284,15 @@ if (signer_groups "$1/slot"); then exit 1; fi
             self.trust,
             pin=self.pin,
         )
+
+    def test_empty_authored_trust_is_rejected_before_digest_comparison(self):
+        trust = deepcopy(self.trust)
+        trust["data"]["binding.json"] = ""
+        with patch("kind_account_api_projection.hashlib.sha256") as digest:
+            digest.return_value.hexdigest.return_value = self.pin.trust_sha256["binding.json"]
+            with self.assertRaisesRegex(ValueError, "live immutable trust"):
+                _verify_trust(trust, self.pin, trust_uid=self.pin.trust_uid)
+            digest.assert_not_called()
 
     def test_exact_projected_readback(self):
         self.assertEqual(self.check(), ("pod-uid", "api-token"))
