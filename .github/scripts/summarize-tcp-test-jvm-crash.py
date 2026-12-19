@@ -21,7 +21,8 @@ FRAME = re.compile(
     re.MULTILINE,
 )
 THREAD = re.compile(
-    rb'^Current thread \([^\n]{1,64}\):[ \t]+JavaThread "(Gradle Test Executor [0-9]{1,4}|'
+    rb'^Current thread \([^\n]{1,64}\):[ \t]+JavaThread "'
+    rb'(Gradle Test Executor [0-9]{1,4}|Test worker|'
     rb'Common-Cleaner|Reference Handler|Finalizer|Signal Dispatcher|DestroyJavaVM|'
     rb'SpringApplicationShutdownHook)"(?:[ \t]+daemon)?[ \t]+\[(_thread_in_native|_thread_in_Java|'
     rb'_thread_in_vm|_thread_blocked)(?=[,\]])',
