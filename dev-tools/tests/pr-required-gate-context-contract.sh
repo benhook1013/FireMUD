@@ -2374,6 +2374,7 @@ assert set(workflow["on"]["workflow_run"]["workflows"]) == {
 assert workflow["concurrency"] == {
     "group": "required-gate-resolution-${{ github.event.workflow_run.workflow_id }}-${{ github.event.workflow_run.head_sha }}",
     "cancel-in-progress": "false",
+    "queue": "max",
 }
 job = workflow["jobs"]["resolve"]
 assert job["if"] == "${{ github.event.workflow_run.event == 'pull_request' }}"
