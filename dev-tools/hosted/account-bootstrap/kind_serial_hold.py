@@ -13,8 +13,12 @@ from kind_installation_hold import hold_digest_identity, private_hold_socket, pu
 _CURRENT_DEADLINE = ContextVar("fixture_current_owner_deadline", default=None)
 
 
+def current_read_deadline():
+    return _CURRENT_DEADLINE.get()
+
+
 def current_read_seconds(cap):
-    deadline = _CURRENT_DEADLINE.get()
+    deadline = current_read_deadline()
     if deadline is None:
         return cap
     remaining = deadline - time.monotonic()
