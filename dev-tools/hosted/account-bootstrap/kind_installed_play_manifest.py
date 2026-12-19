@@ -798,7 +798,14 @@ def _uses_catalog_output_claim(spec):
 
 def _inputs_for(spec):
     for env in spec["containers"][0].get("envFrom", []):
-        yield "Secret", env["secretRef"]["name"]
+        refs = [
+            (kind, env[key]["name"])
+            for key, kind in (("secretRef", "Secret"), ("configMapRef", "ConfigMap"))
+            if key in env
+        ]
+        if len(refs) != 1:
+            raise ValueError("Expected exactly one environment input reference")
+        yield refs[0]
     for volume in spec.get("volumes", []):
         for source in volume.get("projected", {}).get("sources", [volume]):
             for key, kind, field in (

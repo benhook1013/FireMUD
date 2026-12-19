@@ -34,6 +34,7 @@ from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
     _configure_world_late_pin,
+    _inputs_for,
     _uses_catalog_output_claim,
     _verify_catalog_bindings,
     build_installed_play_manifest,
@@ -51,6 +52,19 @@ def _socket_test_directory():
     # AF_UNIX limits the encoded path, and CI TMPDIR can be deeply nested.
     # TemporaryDirectory still creates an exclusive private directory.
     return tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
+
+
+class RetainedEnvironmentInputsTest(unittest.TestCase):
+    def test_secret_and_config_map_are_retained_environment_inputs(self):
+        spec = {"containers": [{
+            "envFrom": [
+                {"secretRef": {"name": "backing-secret"}},
+                {"configMapRef": {"name": "backing-config"}},
+            ],
+        }]}
+        self.assertEqual(list(_inputs_for(spec)), [
+            ("Secret", "backing-secret"), ("ConfigMap", "backing-config"),
+        ])
 
 
 class InstalledPlayManifestTest(unittest.TestCase):
@@ -81,6 +95,12 @@ class InstalledPlayManifestTest(unittest.TestCase):
             volume["spec"]["local"]["path"] = f"/local/{name}"
             retained.extend([volume, claim])
         data_objects = [obj for obj in base if obj["kind"] == "Pod" and obj["metadata"]["name"] in data]
+        dependencies = {ref for pod in data_objects for ref in _inputs_for(pod["spec"])}
+        data_objects.extend(
+            obj for obj in base
+            if obj["kind"] in {"Secret", "ConfigMap"}
+            and (obj["kind"], obj["metadata"]["name"]) in dependencies
+        )
         for name in sorted(data - {"minio-setup"}):
             data_objects.append(
                 {
