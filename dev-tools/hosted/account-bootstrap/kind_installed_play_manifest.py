@@ -1139,13 +1139,14 @@ def _stage_installed_signer(deployments, baseline, capability_bytes, account_lea
         if account_mounts != [mount] or len(account_volumes) != 1:
             raise ValueError("Installed signer capability collides with an existing Account volume")
         previous, = account_volumes
-        normalized = deepcopy(previous)
-        _, selected, _ = _signer_capability_projection(normalized)
-        item, = selected["items"]
-        item["mode"] = 0o444
-        if normalized != volume:
-            raise ValueError("Installed signer capability collides with an existing Account volume")
-        account["volumes"][account["volumes"].index(previous)] = normalized
+        if previous != volume:
+            normalized = deepcopy(previous)
+            _, selected, _ = _signer_capability_projection(normalized)
+            item, = selected["items"]
+            item["mode"] = 0o444
+            if normalized != volume:
+                raise ValueError("Installed signer capability collides with an existing Account volume")
+            account["volumes"][account["volumes"].index(previous)] = normalized
     else:
         account_container["volumeMounts"].append(deepcopy(mount))
         account["volumes"].append(deepcopy(volume))
