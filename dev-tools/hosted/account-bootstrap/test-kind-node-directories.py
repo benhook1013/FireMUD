@@ -1,10 +1,22 @@
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kind_node_directories import HeldNodeDirectories
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+
+
+class SignerReaderGidValidationTest(unittest.TestCase):
+    def test_rejects_unsupported_signer_gid_before_touching_backing(self):
+        def no_node_access():
+            self.fail("invalid signer GID reached node authority")
+
+        with self.assertRaisesRegex(ValueError, "non-root signer reader group"):
+            HeldNodeDirectories(-1, "dev", "fixture-node", "fixture-uid", no_node_access, signer_reader_gid=1_000_000_000)
 
 
 class HeldNodeDirectoriesTest(unittest.TestCase):
@@ -73,6 +85,69 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         Path(self.temp.name, "fixture-one").mkdir(mode=0o700)
         with self.assertRaises(FileExistsError):
             self.create()
+
+    @unittest.skipIf(os.geteuid() == 0, "this test needs an ordinary nonroot fixture writer")
+    def test_catalog_output_is_a_separate_directory_private_to_the_pinned_writer(self):
+        writer = os.geteuid()
+        with self.assertRaises(ValueError):
+            HeldNodeDirectories(self.fd, "fixture-one", "kind-node", "node-1",
+                                lambda: self.held, signer_reader_gid=self.signer_gid, catalog_writer_uid=writer)
+        scope = HeldNodeDirectories(self.fd, "dev", "kind-node", "node-1",
+                                    lambda: self.held, signer_reader_gid=self.signer_gid, catalog_writer_uid=writer)
+        self.addCleanup(scope.close)
+        catalog_path = next(path for path in scope.paths if path.endswith(f"/{CATALOG_OUTPUT_CLAIM}"))
+        identity = scope.owned_backing(catalog_path)
+        directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
+        self.assertEqual(identity[1][1], directory.stat().st_ino)
+        self.assertEqual(directory.stat().st_uid, writer)
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        output = scope.open_catalog_output()
+        fd = output.__enter__()
+        try:
+            self.assertEqual(os.fstat(fd).st_ino, identity[1][1])
+            os.chmod(directory, 0o750)
+        except BaseException:
+            output.__exit__(*sys.exc_info())
+            raise
+        with self.assertRaisesRegex(ValueError, "backing policy"):
+            output.__exit__(None, None, None)
+
+
+class HeldNodeDirectoriesMockTest(unittest.TestCase):
+    def test_catalog_writer_range_and_distinct_ownership_are_applied_to_the_catalog_only(self):
+        writer, installer = 2**31 - 1, 11000
+        arguments = (9, "dev", "kind-node", "node-1", lambda: "node-1")
+        with patch("kind_node_directories.os.dup") as duplicate:
+            for uid in (True, 0, 2**31):
+                with self.subTest(uid=uid), self.assertRaisesRegex(ValueError, "pinned nonroot"):
+                    HeldNodeDirectories(*arguments, signer_reader_gid=27001, catalog_writer_uid=uid)
+            duplicate.assert_not_called()
+
+        with (
+            patch("kind_node_directories.os.geteuid", return_value=installer),
+            patch("kind_node_directories.os.getegid", return_value=installer),
+            patch("kind_node_directories.os.dup", return_value=10),
+            patch("kind_node_directories.os.open", side_effect=range(11, 16)),
+            patch("kind_node_directories.os.mkdir"),
+            patch("kind_node_directories.os.close"),
+            patch("kind_node_directories.os.fchmod"),
+            patch("kind_node_directories.os.fchown") as chown,
+            patch.object(HeldNodeDirectories, "_identity"),
+        ):
+            scope = HeldNodeDirectories(*arguments, signer_reader_gid=27001, catalog_writer_uid=writer)
+            try:
+                expected = {
+                    "authored-world-source": (installer, installer),
+                    "pre-v1-jwt-secret": (installer, 27001),
+                    "pre-v1-jwks-projection": (installer, installer),
+                    CATALOG_OUTPUT_CLAIM: (writer, installer),
+                }
+                self.assertCountEqual(
+                    chown.call_args_list,
+                    [((scope.entries[name], *owner), {}) for name, owner in expected.items()],
+                )
+            finally:
+                scope.close()
 
 
 if __name__ == "__main__":

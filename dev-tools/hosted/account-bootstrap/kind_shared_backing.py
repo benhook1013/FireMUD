@@ -3,14 +3,18 @@
 from kind_application_inputs import valid_kind_namespace, valid_kind_node_name
 
 NAMES = ("authored-world-source", "pre-v1-jwt-secret", "pre-v1-jwks-projection")
+CATALOG_OUTPUT_CLAIM = "runtime-catalog-output"
 
 
-def declarations(namespace, node):
+def declarations(namespace, node, *, catalog_output=False):
     """The installer, not any Pod, owns provisioning of these node-local paths."""
     if not valid_kind_namespace(namespace) or not valid_kind_node_name(node):
         raise ValueError("exact fixture namespace and node required")
+    if type(catalog_output) is not bool or (catalog_output and namespace != "dev"):
+        raise ValueError("Catalog output requires explicit opt-in for the disposable dev namespace")
     result = []
-    for name in NAMES:
+    names = (*NAMES, CATALOG_OUTPUT_CLAIM) if catalog_output else NAMES
+    for name in names:
         pv = f"{namespace}-{name}"
         path = f"/var/lib/firemud-fixture/{namespace}/{name}"
         common = {"storageClassName": "firemud-fixture-static", "accessModes": ["ReadWriteOnce"],
@@ -31,14 +35,14 @@ def declarations(namespace, node):
     return result
 
 
-def verify(namespace, node, node_uid, pvs, claims, owned_backing):
+def verify(namespace, node, node_uid, pvs, claims, owned_backing, *, catalog_output=False):
     """Require live Kubernetes readback and an independent retained node witness.
 
     owned_backing(path) returns (node_uid, backing_identity) only when the
     installation owner already has exclusive custody of that directory.
     Merely inspecting the path or guessing from Kubernetes labels is invalid.
     """
-    roster = declarations(namespace, node)
+    roster = declarations(namespace, node, catalog_output=catalog_output)
     pv_by_name = {entry["metadata"]["name"]: entry for entry in pvs}
     claim_by_name = {entry["metadata"]["name"]: entry for entry in claims}
     if len(pvs) != len(roster) or len(claims) != len(roster) or not node_uid:

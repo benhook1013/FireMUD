@@ -2,39 +2,50 @@
 
 import os
 import stat
+from contextlib import contextmanager
 
-from kind_shared_backing import NAMES, declarations
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM, declarations
 
 _FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 class HeldNodeDirectories:
-    """Provision only the three closed paths under a trusted open fixture root.
+    """Provision only the declared paths under a trusted open fixture root.
 
     In the owned node, root_fd must already identify /var/lib/firemud-fixture.
     This helper neither discovers nor establishes ownership of a Docker node.
     Keep its descriptors and the exclusive node authority alive through use.
     """
 
-    def __init__(self, root_fd, namespace, node, node_uid, require_held_node, *, signer_reader_gid):
-        if type(signer_reader_gid) is not int or not 0 < signer_reader_gid < 2**32 - 1:
+    def __init__(
+        self, root_fd, namespace, node, node_uid, require_held_node, *,
+        signer_reader_gid, catalog_writer_uid=None,
+    ):
+        if type(signer_reader_gid) is not int or not 0 < signer_reader_gid <= 999_999_999:
             raise ValueError("exact non-root signer reader group required")
-        paths = declarations(namespace, node)
+        if catalog_writer_uid is not None and (
+            type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**31
+        ):
+            raise ValueError("catalog output needs the pinned nonroot Game Session UID")
+        paths = declarations(namespace, node, catalog_output=catalog_writer_uid is not None)
         if not node_uid or require_held_node() != node_uid:
             raise ValueError("exclusive node authority unavailable")
         self.root = os.dup(root_fd)
         self.directory = None
         self.entries = {}
-        self.paths = dict(zip((pv["spec"]["local"]["path"] for pv, _ in paths), NAMES))
+        self.paths = {
+            pv["spec"]["local"]["path"]: claim["metadata"]["name"] for pv, claim in paths
+        }
+        uid = os.geteuid()
+        gid = os.getegid()
         self.policies = {
-            "authored-world-source": (os.getegid(), 0o700),
-            "pre-v1-jwt-secret": (signer_reader_gid, 0o750),
-            # The AtomicWriter makes public JWKS files readable and retains
-            # its internal state at 0600. Both consumers need traversal;
-            # neither gets directory write permission.
-            "pre-v1-jwks-projection": (os.getegid(), 0o755),
+            "authored-world-source": (uid, gid, 0o700),
+            "pre-v1-jwt-secret": (uid, signer_reader_gid, 0o750),
+            "pre-v1-jwks-projection": (uid, gid, 0o755),
+            CATALOG_OUTPUT_CLAIM: (catalog_writer_uid, gid, 0o700),
         }
         self.namespace = namespace
+        self.catalog_writer_uid = catalog_writer_uid
         self.node_uid = node_uid
         self.require_held_node = require_held_node
         try:
@@ -42,24 +53,26 @@ class HeldNodeDirectories:
             os.mkdir(namespace, 0o700, dir_fd=self.root)
             self.directory = os.open(namespace, _FLAGS, dir_fd=self.root)
             self._identity(self.directory)
-            for name in NAMES:
+            for name in self.paths.values():
                 os.mkdir(name, 0o700, dir_fd=self.directory)
                 fd = os.open(name, _FLAGS, dir_fd=self.directory)
                 self.entries[name] = fd
-                group, mode = self.policies[name]
-                os.fchown(fd, -1, group)
+                owner, group, mode = self.policies[name]
+                self._identity(fd)
+                os.fchown(fd, owner, group)
                 os.fchmod(fd, mode)
-                self._identity(fd, mode=mode, group=group)
+                self._identity(fd, owner=owner, mode=mode, group=group)
             self._check_authority()
         except BaseException:
             self.close()
             raise
 
     @staticmethod
-    def _identity(fd, *, mode=0o700, group=None):
+    def _identity(fd, *, owner=None, mode=0o700, group=None):
         info = os.fstat(fd)
         if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != mode
-                or info.st_uid != os.geteuid() or (group is not None and info.st_gid != group)):
+                or info.st_uid != (os.geteuid() if owner is None else owner)
+                or (group is not None and info.st_gid != group)):
             raise ValueError("directory differs from the node owner's backing policy")
         return info.st_dev, info.st_ino
 
@@ -79,9 +92,9 @@ class HeldNodeDirectories:
                 raise ValueError("fixture namespace directory changed")
             backing = os.open(name, _FLAGS, dir_fd=current)
             try:
-                group, mode = self.policies[name]
-                identity = self._identity(backing, mode=mode, group=group)
-                if identity != self._identity(self.entries[name], mode=mode, group=group):
+                owner, group, mode = self.policies[name]
+                identity = self._identity(backing, owner=owner, mode=mode, group=group)
+                if identity != self._identity(self.entries[name], owner=owner, mode=mode, group=group):
                     raise ValueError("fixture backing directory changed")
                 self._check_authority()
                 return self.node_uid, identity
@@ -89,6 +102,21 @@ class HeldNodeDirectories:
                 os.close(backing)
         finally:
             os.close(current)
+
+    @contextmanager
+    def open_catalog_output(self):
+        """Read through the currently held backing, including a post-read recheck."""
+        if self.catalog_writer_uid is None:
+            raise ValueError("this run has no catalog output backing")
+        path = next(path for path, name in self.paths.items() if name == CATALOG_OUTPUT_CLAIM)
+        identity = self.owned_backing(path)
+        fd = os.dup(self.entries[CATALOG_OUTPUT_CLAIM])
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+            if self.owned_backing(path) != identity:
+                raise ValueError("catalog output directory changed")
 
     def close(self):
         """Release descriptors only; terminal-proven node teardown owns deletion."""

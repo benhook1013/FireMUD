@@ -68,6 +68,13 @@ class FixtureInstallationCustody:
             finally:
                 self._active_mutations -= 1
 
+    def quarantine_uncertain_mutation(self) -> None:
+        """Refuse further authority when an owned mutation has no terminal result."""
+        with self._lock:
+            _require(self._phase == "installing" and self._active_mutations > 0,
+                     "no live installation mutation to quarantine")
+            self._phase = "quarantined"
+
     def seal(self, operation_id: str, artifact: bytes,
              verify_exclusive_installation: Callable[[], None], *,
              installation_digest: str | None = None) -> _GuardedHold:

@@ -14,6 +14,7 @@ from kind_application_manifest import (
 from kind_receiver_deployments import (
     _STAGED_READINESS_PREFIX,
     _has_authored_readiness_probe,
+    has_signer_reader_gid,
     stage_protected_pod_uid,
     valid_receiver_startup_projection,
 )
@@ -181,6 +182,8 @@ def _verify_container(spec, workload, pin):
     )
     literals = [{"name": entry["name"], "value": entry.get("value", "")} for entry in literals]
     _require(any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in literals))
+    if workload == "account-service":
+        _require(has_signer_reader_gid(literals))
     raw = json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()
     _require(sha256(raw).hexdigest() == pin.literal_env_sha256)
     return staged

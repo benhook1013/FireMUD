@@ -34,7 +34,7 @@ class FixtureReceiverTest(unittest.TestCase):
             hashed = {**plain, "pod-template-hash": "fixture"}
             env = [{"name": "FIREMUD_JWT_VERIFIER_CONFIG", "value": "{}"}, {"name": "OPTIONAL_SETTING", "value": ""}]
             if name == "account-service":
-                env.insert(1, {"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": "23456"})
+                env.insert(1, {"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": "27001"})
             env_digest = sha256(json.dumps(env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             spec = {
                 "restartPolicy": "Always",

@@ -19,6 +19,21 @@ IMAGE = "example.invalid/fixture@" + PIN
 
 
 class FixtureApplicationCustodyTest(unittest.TestCase):
+    def test_quarantine_is_scoped_to_an_owned_mutation_and_stays_closed(self):
+        custody = FixtureInstallationCustody("run", PIN)
+        calls = []
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.quarantine_uncertain_mutation()
+        custody.mutate_installation(custody.quarantine_uncertain_mutation)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.mutate_installation(lambda: calls.append("unexpected mutation"))
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.seal("operation", ARTIFACT, lambda: calls.append("unexpected seal"))
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.cleanup(lambda: calls.append("unexpected proof"), lambda: calls.append("unexpected cleanup"))
+        FixtureInstallationCustody("separate", PIN).mutate_installation(lambda: calls.append("separate install"))
+        self.assertEqual(calls, ["separate install"])
+
     def test_install_seal_current_terminal_cleanup(self):
         custody = FixtureInstallationCustody("run", PIN)
         calls = []

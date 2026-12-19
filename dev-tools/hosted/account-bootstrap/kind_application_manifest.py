@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from kind_application_inputs import projected_file_modes, valid_kind_namespace
 from kind_application_prototype import valid_image_reference
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 if TYPE_CHECKING:
     from kind_receiver_lineage import VerifiedGameSessionPod
@@ -54,6 +55,19 @@ RECEIVER_MOUNT = "/run/firemud-kind-startup"
 RECEIVER_MARKER_PRESENT = f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid"
 RECEIVER_IP_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"'
 RECEIVER_UID_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"'
+RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
+RUNTIME_CATALOG_JVM_OPTIONS = {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"}
+# These files are projected from the existing per-run, per-workload mount.
+_CATALOG_TLS_BUNDLE = "firemud-grpc"
+_CATALOG_TLS_CA = "/app/certs/ca.crt"
+_CATALOG_TLS_CERT = "/app/certs/client.crt"
+_CATALOG_TLS_KEY = "/app/certs/client.key"
+RUNTIME_CATALOG_READERS = {
+    "automation-scripting-service",
+    "entity-management-service",
+    "social-groups-service",
+    "world-management-service",
+}
 RECEIVER_ENTRYPOINT = f"""attempt=0
 while [ "$attempt" -lt 240 ]; do
   if {RECEIVER_MARKER_PRESENT}; then
@@ -107,7 +121,14 @@ def volume_name(reference: str) -> str:
 
 
 def build_kind_manifest(
-    namespace: str, rendered: dict, mapping: dict, inputs: dict, *, repo_root: str, run_root: str
+    namespace: str,
+    rendered: dict,
+    mapping: dict,
+    inputs: dict,
+    *,
+    repo_root: str,
+    run_root: str,
+    enable_runtime_catalog_reads: bool = False,
 ) -> list[dict]:
     """Return namespaced inputs, cluster-internal Services, and one fixed Pod per workload.
 
@@ -119,6 +140,8 @@ def build_kind_manifest(
     services = rendered["services"]
     if not valid_kind_namespace(namespace):
         raise ValueError("the Kind namespace must be a DNS label")
+    if enable_runtime_catalog_reads and namespace != "dev":
+        raise ValueError("Runtime catalog readers require the exact disposable dev namespace")
     if len(workloads) != 21 or any(
         keys != workloads.keys()
         for keys in (services.keys(), inputs["environment"].keys(), inputs["podVolumes"].keys())
@@ -179,9 +202,13 @@ def build_kind_manifest(
             or (secret is not None and not _matches_environment(secret, environment))
         ):
             raise ValueError(f"{name} requires an immutable environment input")
+        if name in RUNTIME_CATALOG_READERS | {"game-session-service"}:
+            _reject_authored_catalog_activation(name, environment)
         volumes, mounts = _pod_mounts(
             name, service, plan, mapping["volumes"], inputs["podVolumes"][name], roots, resources
         )
+        if any(volume.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM for volume in volumes):
+            raise ValueError("Only the exact staged Game Session deployment can mount catalog output")
         container = {
             "name": name,
             "image": plan["image"],
@@ -214,6 +241,8 @@ def build_kind_manifest(
             container["resources"] = {"limits": limits}
         if secret is not None:
             container["envFrom"] = [{"secretRef": {"name": secret["metadata"]["name"]}}]
+        if enable_runtime_catalog_reads and name in RUNTIME_CATALOG_READERS:
+            _configure_runtime_catalog_reader(container, name, secret)
         if mounts:
             container["volumeMounts"] = mounts
         readiness = _readiness(service.get("healthcheck", {}))
@@ -261,6 +290,147 @@ def build_kind_manifest(
             )
         pods.append({"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": pod_spec})
     return manifest + pods
+
+
+def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
+    def uses_catalog_settings(path, value):
+        pending = [(path, value)]
+        while pending:
+            path, value = pending.pop()
+            normalized = re.sub(r"[_.\[\]-]", "", path).upper()
+            if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED" or (
+                name == "game-session-service" and normalized in {
+                    "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREENABLED",
+                    "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREREQUESTID",
+                }
+            ):
+                return True
+            if normalized.startswith("SPRINGPROFILES") and isinstance(value, str):
+                if RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in value.split(",")}:
+                    return True
+            elif isinstance(value, dict):
+                pending.extend((f"{path}.{key}", item) for key, item in value.items())
+            elif isinstance(value, list):
+                pending.extend((path, item) for item in value)
+        return False
+
+    for key, value in environment.items():
+        if key in RUNTIME_CATALOG_JVM_OPTIONS:
+            raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
+        if re.sub(r"[_.-]", "", key).upper() == "SPRINGAPPLICATIONJSON":
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError, RecursionError):
+                raise ValueError(f"{name} requires a valid Spring application input") from None
+            key = ""
+        if uses_catalog_settings(key, value):
+            raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
+
+
+def incompatible_fixture_spring_profile(key: str, value: str) -> bool:
+    """Accept only the fixture's existing profile selectors, without rewriting them."""
+    if key in RUNTIME_CATALOG_JVM_OPTIONS:
+        return True
+    normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+    if normalized == "SPRINGAPPLICATIONJSON" or normalized.startswith(
+        ("SPRINGPROFILESINCLUDE", "SPRINGPROFILESGROUP")
+    ):
+        return True
+    if re.fullmatch(r"SPRINGPROFILES(?:ACTIVE|DEFAULT)[0-9]*", normalized):
+        return any(profile.strip() not in {"local-fixture", "default"} for profile in value.split(","))
+    return False
+
+
+def fixture_profile_selector(key: str, profile: str) -> str | None:
+    """Recognize the fixture's supported Spring Boot property spellings."""
+    if key == f"spring.profiles.{profile}":
+        return ""
+    # Preserve Boot's property element boundaries; compressed tokens are not aliases.
+    env = f"SPRING_PROFILES_{profile.upper()}"
+    if re.fullmatch(env, key, re.IGNORECASE | re.ASCII):
+        return ""
+    match = re.fullmatch(env + r"_([0-9]+)_?", key, re.IGNORECASE | re.ASCII)
+    if not match:
+        match = re.fullmatch(r"spring\.profiles\." + profile + r"\[([0-9]+)\]", key)
+    return match.group(1) if match else None
+
+
+def preserve_local_fixture_default(projected):
+    """Whether adding a fixture include would otherwise hide the authored default."""
+    # An included profile is active in Spring Boot, so it makes Spring stop
+    # using its defaults. Retain the explicitly selected local fixture only
+    # when no authored active-profile selector was present.
+    selectors = [(fixture_profile_selector(key, "default"), value) for key, value in projected.items()]
+    scalar = [value for index, value in selectors if index == ""]
+    indexed = [(index, value) for index, value in selectors if index not in (None, "")]
+    if len(scalar) > 1 or (scalar and indexed):
+        raise ValueError("Multiple fixture default-profile selectors")
+    defaults = []
+    if scalar:
+        defaults = [profile.strip() for profile in scalar[0].split(",")]
+    elif indexed:
+        values = dict(indexed)
+        if len(values) != len(indexed) or set(values) != {str(index) for index in range(len(indexed))}:
+            raise ValueError("Fixture default-profile indexes must be contiguous and unique")
+        defaults = [value.strip() for value in values.values()]
+    return "local-fixture" in defaults and not any(
+        fixture_profile_selector(key, "active") is not None for key in projected
+    )
+
+
+def _configure_runtime_catalog_reader(container, name, secret):
+    projected = {} if secret is None else (
+        {key: base64.b64decode(value, validate=True).decode("utf-8") for key, value in secret.get("data", {}).items()}
+        | secret.get("stringData", {})
+    )
+    fixed_inputs = {
+        "FIREMUDAUTHGRPCINTERCEPTORENABLED": "true",
+        "GRPCSERVERTLSENABLED": "true",
+        "SPRINGGRPCSERVERSSLENABLED": "true",
+        "SPRINGGRPCSERVERSSLSECURE": "true",
+        "SPRINGGRPCSERVERSSLBUNDLE": _CATALOG_TLS_BUNDLE,
+        "FIREMUDGRPCWORKLOADNAMESPACE": "dev",
+        "FIREMUDGRPCCACERTPATH": _CATALOG_TLS_CA,
+        "FIREMUDGRPCCERTCHAINPATH": _CATALOG_TLS_CERT,
+        "FIREMUDGRPCPRIVATEKEYPATH": _CATALOG_TLS_KEY,
+    }
+    client_auth_inputs = {"GRPCSERVERCLIENTAUTH", "SPRINGGRPCSERVERSSLCLIENTAUTH"}
+    fixed_inputs.update(dict.fromkeys(client_auth_inputs, "REQUIRE"))
+    bundle_input_prefixes = ("SPRINGSSLBUNDLEPEMFIREMUDGRPC", "SPRINGSSLBUNDLEJKSFIREMUDGRPC")
+    observed = set()
+    for key, value in projected.items():
+        normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+        comparable = value.upper() if normalized in client_auth_inputs and isinstance(value, str) else value
+        if (
+            incompatible_fixture_spring_profile(key, value)
+            or normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED"
+            or normalized.startswith(bundle_input_prefixes)
+            or (normalized.startswith("SPRINGGRPCSERVERSSL") and normalized not in fixed_inputs)
+            or (normalized in fixed_inputs and (normalized in observed or comparable != fixed_inputs[normalized]))
+        ):
+            raise ValueError(f"{name} runtime catalog settings collide with a declared input")
+        observed.add(normalized)
+    profiles = [RUNTIME_CATALOG_PROFILE]
+    if preserve_local_fixture_default(projected):
+        profiles.append("local-fixture")
+    settings = {
+        "spring": {
+            "profiles": {"include": profiles},
+            "grpc": {"server": {"ssl": {
+                "enabled": True, "secure": True, "bundle": _CATALOG_TLS_BUNDLE, "client-auth": "REQUIRE",
+            }}},
+            "ssl": {"bundle": {"pem": {_CATALOG_TLS_BUNDLE: {
+                "keystore": {"certificate": f"file:{_CATALOG_TLS_CERT}", "private-key": f"file:{_CATALOG_TLS_KEY}"},
+                "truststore": {"certificate": f"file:{_CATALOG_TLS_CA}"},
+            }}}},
+        },
+        "firemud": {
+            "auth": {"grpc": {"interceptor-enabled": True}},
+            "grpc": {"workload-namespace": "dev"},
+            "smoke": {"kind-runtime-catalog": {"enabled": True}},
+        },
+    }
+    container["env"] = [{"name": "SPRING_APPLICATION_JSON", "value": json.dumps(settings, sort_keys=True)}]
 
 
 def _matches_environment(secret, environment):

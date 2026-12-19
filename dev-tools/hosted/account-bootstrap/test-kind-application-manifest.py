@@ -3,14 +3,20 @@
 
 import json
 import unittest
+from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
 from kind_application_manifest import (
     FILE_REFERENCES,
     INITIAL_ADMISSION_CAPABILITY,
     RECEIVER_MARKER,
+    _configure_runtime_catalog_reader,
+    _reject_authored_catalog_activation,
     build_kind_manifest,
+    fixture_profile_selector,
+    preserve_local_fixture_default,
     receiver_address_marker,
     volume_name,
 )
@@ -58,6 +64,19 @@ def _profile():
         }
         services[name] = {key: fields[key] for key in plan["composeConfigFields"]}
         environment = services[name].get("environment", {})
+        # Use the ordinary local-mTLS overlay values for declared inputs
+        # whose exact values the catalog reader validates; keep all other
+        # fixture data inert.
+        for key, value in {
+            "FIREMUD_GRPC_WORKLOAD_NAMESPACE": "dev",
+            "GRPC_SERVER_TLS_ENABLED": "true",
+            "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
+            "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+            "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
+            "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
+        }.items():
+            if key in environment:
+                environment[key] = value
         if environment:
             inputs["resources"].append(
                 {
@@ -144,11 +163,306 @@ def _profile():
 
 
 class KindApplicationManifestTest(unittest.TestCase):
+    def test_authored_spring_json_nested_objects_and_lists(self):
+        harmless = '{"other":' * 120 + '[["fixture-text"]]' + '}' * 120
+        _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": harmless})
+        selected = '{"spring":{"profiles":{"include":[["run-owned-kind-runtime-catalog"]]}}}'
+        with self.assertRaisesRegex(ValueError, "explicit fixture opt-in"):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": selected})
+
+    def test_spring_json_decoder_failures_remain_validation_errors(self):
+        with self.assertRaisesRegex(ValueError, "valid Spring application input"):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{"})
+        with (
+            patch("kind_application_manifest.json.loads", side_effect=RecursionError),
+            self.assertRaisesRegex(ValueError, "valid Spring application input"),
+        ):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{}"})
+
     def setUp(self):
         self.rendered, self.mapping, self.inputs = _profile()
 
     def build(self):
         return build_kind_manifest(NAMESPACE, self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run")
+
+    def test_catalog_profile_only_changes_the_four_readers_in_the_disposable_run(self):
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = "dev"
+        baseline = build_kind_manifest(
+            "dev", self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run"
+        )
+        baseline_snapshot = deepcopy(baseline)
+        enabled = build_kind_manifest(
+            "dev", self.rendered, self.mapping, self.inputs,
+            repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
+        )
+        self.assertEqual(baseline, baseline_snapshot)
+        self.assertEqual(len(baseline_snapshot), len(enabled))
+        readers = {
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        }
+        observed = set()
+        for before, rendered in zip(baseline_snapshot, enabled, strict=True):
+            after = deepcopy(rendered)
+            if after["kind"] == "Pod" and after["metadata"]["name"] in readers:
+                observed.add(after["metadata"]["name"])
+                self.assertNotIn("env", before["spec"]["containers"][0])
+                environment = after["spec"]["containers"][0].pop("env")
+                self.assertEqual([entry["name"] for entry in environment], ["SPRING_APPLICATION_JSON"])
+                self.assertEqual(
+                    json.loads(environment[0]["value"]),
+                    {
+                        "spring": {
+                            "profiles": {"include": ["run-owned-kind-runtime-catalog"]},
+                            "grpc": {"server": {"ssl": {
+                                "enabled": True, "secure": True, "bundle": "firemud-grpc", "client-auth": "REQUIRE",
+                            }}},
+                            "ssl": {"bundle": {"pem": {"firemud-grpc": {
+                                "keystore": {
+                                    "certificate": "file:/app/certs/client.crt",
+                                    "private-key": "file:/app/certs/client.key",
+                                },
+                                "truststore": {"certificate": "file:/app/certs/ca.crt"},
+                            }}}},
+                        },
+                        "firemud": {
+                            "auth": {"grpc": {"interceptor-enabled": True}},
+                            "grpc": {"workload-namespace": "dev"},
+                            "smoke": {"kind-runtime-catalog": {"enabled": True}},
+                        },
+                    },
+                )
+            self.assertEqual(before, after)
+        self.assertEqual(observed, readers)
+
+    def test_enabled_catalog_reader_preserves_default_from_generated_secret(self):
+        workload = "entity-management-service"
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = "dev"
+        service = self.rendered["services"][workload]
+        service["environment"]["SPRING_PROFILES_DEFAULT"] = "local-fixture"
+        generated = resolve_kind_inputs(
+            "dev",
+            {"services": {workload: service}},
+            {"workloads": {workload: dict(self.mapping["workloads"][workload], mounts=[])}, "volumes": {}},
+            {},
+        )
+        (secret,) = generated["resources"]
+        self.assertIn("SPRING_PROFILES_DEFAULT", secret["data"])
+        self.assertNotIn("stringData", secret)
+        previous = self.inputs["environment"][workload]
+        self.inputs["resources"] = [
+            item for item in self.inputs["resources"]
+            if (item["kind"], item["metadata"]["name"]) != ("Secret", previous)
+        ] + [secret]
+        self.inputs["environment"][workload] = generated["environment"][workload]
+        enabled = build_kind_manifest(
+            "dev", self.rendered, self.mapping, self.inputs,
+            repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
+        )
+        (reader,) = [item for item in enabled if (item["kind"], item["metadata"]["name"]) == ("Pod", workload)]
+        (entry,) = reader["spec"]["containers"][0]["env"]
+        self.assertEqual(entry["name"], "SPRING_APPLICATION_JSON")
+        self.assertEqual(
+            json.loads(entry["value"])["spring"]["profiles"]["include"],
+            ["run-owned-kind-runtime-catalog", "local-fixture"],
+        )
+
+    def test_catalog_activation_must_not_be_authored_in_any_reader_secret(self):
+        readers = {
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service", "game-session-service",
+        }
+        for name in sorted(readers):
+            with self.subTest(name=name):
+                settings = next(
+                    item["stringData"] for item in self.inputs["resources"]
+                    if item["metadata"]["name"] == self.inputs["environment"][name]
+                )
+                environment = self.rendered["services"][name]["environment"]
+                key = "FIREMUD_SMOKE_KIND_RUNTIME_CATALOG_ENABLED"
+                settings[key] = environment[key] = "false"
+                try:
+                    with self.assertRaisesRegex(ValueError, f"{name} runtime catalog activation.*explicit"):
+                        build_kind_manifest(
+                            NAMESPACE, self.rendered, self.mapping, self.inputs,
+                            repo_root="/fixture/repo", run_root="/fixture/run",
+                        )
+                finally:
+                    del settings[key], environment[key]
+
+    def test_catalog_reader_rejects_explicit_plaintext_listener_input(self):
+        for service in (
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        ):
+            with self.subTest(service=service):
+                for key in (
+                    "GRPC_SERVER_TLS_ENABLED",
+                    "GRPCSERVERTLSENABLED",
+                    "SPRING_GRPC_SERVER_SSL_ENABLED",
+                    "spring.grpc.server.ssl.enabled",
+                ):
+                    with self.assertRaisesRegex(ValueError, "runtime catalog settings collide"):
+                        _configure_runtime_catalog_reader({}, service, {"stringData": {key: "false"}})
+                for secret in (
+                    None,
+                    {"stringData": {
+                        "GRPC_SERVER_TLS_ENABLED": "true",
+                        "SPRING_GRPC_SERVER_SSL_ENABLED": "true",
+                    }},
+                ):
+                    container = {}
+                    _configure_runtime_catalog_reader(container, service, secret)
+                    (override,) = container["env"]
+                    self.assertEqual(override["name"], "SPRING_APPLICATION_JSON")
+                    settings = json.loads(override["value"])
+                    self.assertIs(settings["spring"]["grpc"]["server"]["ssl"]["enabled"], True)
+
+    def test_mixed_case_environment_profile_selectors_keep_their_boundaries(self):
+        self.assertEqual(fixture_profile_selector("Spring_Profiles_Active", "active"), "")
+        self.assertEqual(fixture_profile_selector("Spring_Profiles_Default", "default"), "")
+        self.assertIsNone(fixture_profile_selector("SpringProfiles_Active", "active"))
+        self.assertIsNone(fixture_profile_selector("Spring.Profiles.Active", "active"))
+        self.assertTrue(preserve_local_fixture_default({"Spring_Profiles_Default": "local-fixture"}))
+        self.assertFalse(preserve_local_fixture_default({
+            "Spring_Profiles_Active": "default", "SPRING_PROFILES_DEFAULT": "local-fixture",
+        }))
+
+    def test_catalog_reader_preserves_explicit_default_only_fixture_profile(self):
+        for profiles, included in (
+            ({}, ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_DEFAULT": "default"}, ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_DEFAULT": "local-fixture"},
+             ["run-owned-kind-runtime-catalog", "local-fixture"]),
+            ({"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_1_": "local-fixture"},
+             ["run-owned-kind-runtime-catalog", "local-fixture"]),
+            ({"SPRING_PROFILES_DEFAULT": "local-fixture", "SPRING_PROFILES_ACTIVE": "default"},
+             ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_ACTIVE_0": "local-fixture"}, ["run-owned-kind-runtime-catalog"]),
+        ):
+            with self.subTest(profiles=profiles):
+                container = {}
+                _configure_runtime_catalog_reader(container, "world-management-service", {"stringData": profiles})
+                settings = json.loads(container["env"][0]["value"])
+                self.assertEqual(settings["spring"]["profiles"]["include"], included)
+                self.assertEqual(settings["spring"]["grpc"]["server"]["ssl"]["client-auth"], "REQUIRE")
+
+    def test_catalog_reader_refuses_sparse_or_ambiguous_default_selectors(self):
+        for profiles in (
+            {"SPRING_PROFILES_DEFAULT_1": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_2_": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_0_": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_1": "local-fixture", "SPRING_PROFILES_ACTIVE": "default"},
+        ):
+            with self.subTest(profiles=profiles), self.assertRaisesRegex(ValueError, "contiguous and unique"):
+                _configure_runtime_catalog_reader({}, "world-management-service", {"stringData": profiles})
+
+    def test_catalog_reader_requires_the_owned_verified_mtls_settings(self):
+        for service in (
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        ):
+            allowed = {
+                "SPRING_GRPC_SERVER_SSL_SECURE": "true",
+                "SPRING_GRPC_SERVER_SSL_BUNDLE": "firemud-grpc",
+                "SPRING_GRPC_SERVER_SSL_CLIENTAUTH": "require",
+                "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
+                "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+                "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
+                "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
+            }
+            for key, value in (
+                ("SPRING_GRPC_SERVER_SSL_SECURE", "false"),
+                ("SPRING_GRPC_SERVER_SSL_BUNDLE", "other-bundle"),
+                ("SPRING_GRPC_SERVER_SSL_CLIENTAUTH", "none"),
+                ("spring.grpc.server.ssl.client-auth", "optional"),
+                ("FIREMUD_GRPC_CA_CERT_PATH", "/fixture/other-ca.crt"),
+                ("spring.ssl.bundle.pem[firemud-grpc].truststore.certificate", "/fixture/other-ca.crt"),
+            ):
+                with self.subTest(service=service, key=key), self.assertRaisesRegex(ValueError, "settings collide"):
+                    _configure_runtime_catalog_reader({}, service, {"stringData": {key: value}})
+            container = {}
+            _configure_runtime_catalog_reader(container, service, {"stringData": allowed})
+            settings = json.loads(container["env"][0]["value"])["spring"]
+            self.assertEqual(settings["grpc"]["server"]["ssl"], {
+                "enabled": True, "secure": True, "bundle": "firemud-grpc", "client-auth": "REQUIRE",
+            })
+            pem = settings["ssl"]["bundle"]["pem"]["firemud-grpc"]
+            self.assertEqual(pem["truststore"], {"certificate": "file:/app/certs/ca.crt"})
+            self.assertEqual(pem["keystore"], {
+                "certificate": "file:/app/certs/client.crt", "private-key": "file:/app/certs/client.key",
+            })
+
+    def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
+        with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
+            build_kind_manifest(
+                NAMESPACE, self.rendered, self.mapping, self.inputs,
+                repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
+            )
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = "dev"
+        settings = next(
+            item for item in self.inputs["resources"]
+            if item["metadata"]["name"] == self.inputs["environment"]["world-management-service"]
+        )
+        environment = self.rendered["services"]["world-management-service"]["environment"]
+        for key, value, diagnostic in (
+            ("SPRING_PROFILES_INCLUDE", "other", "settings collide"),
+            ("JDK_JAVA_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("JAVA_TOOL_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("_JAVA_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("SPRING_PROFILES_ACTIVE_0", "prod", "settings collide"),
+            ("SPRING_PROFILES_DEFAULT_0", "prod", "settings collide"),
+            ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false", "settings collide"),
+            ("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "foreign", "settings collide"),
+        ):
+            with self.subTest(key=key):
+                original = settings["stringData"].get(key)
+                settings["stringData"][key] = environment[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, f"world-management-service runtime catalog {diagnostic}"):
+                        build_kind_manifest(
+                            "dev", self.rendered, self.mapping, self.inputs,
+                            repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
+                        )
+                finally:
+                    if original is None:
+                        del settings["stringData"][key], environment[key]
+                    else:
+                        settings["stringData"][key] = environment[key] = original
+
+    def test_catalog_reader_preserves_equivalent_fixture_default_selectors(self):
+        service = "world-management-service"
+        for key in (
+            "SPRING_PROFILES_DEFAULT", "spring.profiles.default", "spring_profiles_default",
+            "SPRING_PROFILES_DEFAULT_0", "spring_profiles_default_0_",
+        ):
+            with self.subTest(key=key):
+                container = {}
+                _configure_runtime_catalog_reader(container, service, {"stringData": {key: "local-fixture"}})
+                profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+                self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog", "local-fixture"])
+        for alias in ("SPRINGPROFILES_ACTIVE", "SPRINGPROFILESACTIVE"):
+            container = {}
+            _configure_runtime_catalog_reader(container, service, {"stringData": {
+                "spring_profiles_default": "local-fixture", alias: "default",
+            }})
+            profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+            self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog", "local-fixture"])
+        container = {}
+        _configure_runtime_catalog_reader(container, service, {"stringData": {
+            "spring.profiles.default": "local-fixture",
+            "SPRING_PROFILES_ACTIVE": "default",
+        }})
+        profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+        self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog"])
+        with self.assertRaisesRegex(ValueError, "Multiple fixture default-profile selectors"):
+            _configure_runtime_catalog_reader({}, service, {"stringData": {
+                "spring.profiles.default": "local-fixture",
+                "SPRING_PROFILES_DEFAULT": "default",
+            }})
 
     def test_resolved_file_projection_uses_explicit_item_path(self):
         bindings = {}
