@@ -66,17 +66,6 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
                 env.append({"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": "27001"})
             self.inputs[name] = ReceiverDeploymentInput(IMAGE, source, env, pinned_digest(env))
 
-    def test_account_rejects_a_missing_or_invalid_signer_reader_gid(self):
-        pin = self.inputs["account-service"]
-        env = [entry for entry in pin.literal_env if entry["name"] != "FIREMUD_PRE_V1_SIGNER_READER_GID"]
-        for gid in (None, "", "0", "027001", "1000000000"):
-            literals = env if gid is None else [*env, {"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": gid}]
-            inputs = dict(self.inputs, **{"account-service": ReceiverDeploymentInput(
-                pin.image, pin.environment_source, literals, pinned_digest(literals),
-            )})
-            with self.subTest(gid=gid), self.assertRaisesRegex(ValueError, "signer reader GID"):
-                build_receiver_deployments("fixture", self.pods, inputs)
-
     def test_preserves_templates_and_stages_only_game_session_identity(self):
         original = deepcopy(self.pods)
         result = build_receiver_deployments("fixture", self.pods, self.inputs)
@@ -150,8 +139,45 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         deployments = build_receiver_deployments("fixture", self.pods, self.inputs)
         staged = deployments["game-session-service"]["spec"]["template"]["spec"]["containers"][0]
         normal = deployments["account-service"]["spec"]["template"]["spec"]["containers"][0]
-        self.assertEqual(staged["readinessProbe"], readiness)
+        self.assertEqual(staged["readinessProbe"]["exec"]["command"][4:], readiness["exec"]["command"])
         self.assertNotIn("readinessProbe", normal)
+
+    def test_staged_readiness_gates_authored_argv_without_changing_startup(self):
+        (staged,) = self.pods["game-session-service"]["spec"]["containers"]
+        (normal,) = self.pods["account-service"]["spec"]["containers"]
+        argv = ["/bin/sh", "-c", 'check-ready "$$TOKEN"']
+        staged["readinessProbe"] = {"exec": {"command": argv}, "periodSeconds": 9, "timeoutSeconds": 3}
+        normal["readinessProbe"] = {"exec": {"command": ["/bin/check-ready"]}}
+        deployments = build_receiver_deployments("fixture", self.pods, self.inputs)
+        (rendered,) = deployments["game-session-service"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(rendered["command"], staged["command"])
+        probe = rendered["readinessProbe"]
+        self.assertEqual({k: v for k, v in probe.items() if k != "exec"}, {
+            "periodSeconds": 9, "timeoutSeconds": 3,
+        })
+        self.assertEqual(probe["exec"]["command"][:2], ["/bin/sh", "-ec"])
+        self.assertEqual(probe["exec"]["command"][3:], ["receiver-readiness", *argv])
+        self.assertEqual(probe["exec"]["command"][2].splitlines(), [
+            f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER_MOUNT}/pod-uid || exit 1",
+            'test -n "$$FIREMUD_KIND_POD_IP" && test -n "$$FIREMUD_KIND_POD_UID" || exit 1',
+            f'test "$$(cat {RECEIVER_MOUNT}/pod-ip)" = "$$FIREMUD_KIND_POD_IP" || exit 1',
+            f'test "$$(cat {RECEIVER_MOUNT}/pod-uid)" = "$$FIREMUD_KIND_POD_UID" || exit 1',
+            'exec "$$@"',
+        ])
+        (ordinary,) = deployments["account-service"]["spec"]["template"]["spec"]["containers"]
+        self.assertEqual(ordinary["readinessProbe"], normal["readinessProbe"])
+
+    def test_refuses_invalid_or_missing_account_signer_reader_group(self):
+        name = "account-service"
+        pin = self.inputs[name]
+        for value in (None, "", "0", "023456", "1234567890"):
+            with self.subTest(value=value):
+                env = [entry for entry in pin.literal_env if entry["name"] != "FIREMUD_PRE_V1_SIGNER_READER_GID"]
+                if value is not None:
+                    env.append({"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": value})
+                self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+                with self.assertRaisesRegex(ValueError, "Account signer-reader group"):
+                    build_receiver_deployments("fixture", self.pods, self.inputs)
 
     def test_refuses_unpinned_values_and_signing_material(self):
         name = "account-service"
@@ -179,6 +205,9 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         writer = deployments[name]["spec"]["template"]["spec"]
         self.assertEqual(writer["containers"][0]["securityContext"]["runAsUser"], 10001)
         self.assertTrue(writer["containers"][0]["securityContext"]["runAsNonRoot"])
+        authored_probe = self.pods[name]["spec"]["containers"][0]["readinessProbe"]["exec"]["command"]
+        probe = writer["containers"][0]["readinessProbe"]["exec"]["command"]
+        self.assertEqual(probe[3:], ["receiver-readiness", *authored_probe])
         with self.assertRaisesRegex(ValueError, "retained nonroot writer UID"):
             build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request)
         original = self.pods[name]["spec"]["containers"][0]
@@ -197,6 +226,18 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             writer["containers"][0]["volumeMounts"],
         )
         self.assertEqual(writer["containers"][0]["env"], RECEIVER_IDENTITY_ENV + env)
+        capture_json = [
+            entry["value"] for entry in writer["containers"][0]["env"]
+            if entry["name"] == "SPRING_APPLICATION_JSON"
+        ]
+        self.assertEqual(len(capture_json), 1)
+        config = json.loads(capture_json[0])
+        profiles = config["spring"]["profiles"]["include"]
+        self.assertIn("run-owned-kind-runtime-catalog", profiles)
+        self.assertNotIn("prod", profiles)
+        capture = config["firemud"]["smoke"]["kind-runtime-catalog"]
+        self.assertIs(capture["capture-enabled"], True)
+        self.assertEqual(capture["capture-request-id"], str(request))
         other = deployments["account-service"]["spec"]["template"]["spec"]
         self.assertFalse(any(volume["name"] == CATALOG_OUTPUT_CLAIM for volume in other["volumes"]))
         with self.assertRaisesRegex(ValueError, "pinned literal environment entries"):
@@ -221,7 +262,11 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             result[name]["spec"]["template"]["spec"]["containers"][0]["env"],
             RECEIVER_IDENTITY_ENV + allowed,
         )
-        ordinary = [*pin.literal_env, {"name": "SPRING_PROFILES_ACTIVE", "value": "prod"}]
+        ordinary = [
+            *pin.literal_env,
+            {"name": "SPRING_PROFILES_ACTIVE", "value": "prod"},
+            {"name": "SPRING_PROFILES_INCLUDE", "value": "observability"},
+        ]
         self.inputs[name] = replace(pin, literal_env=ordinary, literal_env_sha256=pinned_digest(ordinary))
         result = build_receiver_deployments("dev", self.pods, self.inputs)
         self.assertEqual(
@@ -236,21 +281,86 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
 
 
+    def test_catalog_capture_pin_render_is_idempotent(self):
+        request = UUID(int=1)
+        for key in ("SPRING_PROFILES_DEFAULT", "SPRING_PROFILES_DEFAULT_0"):
+            with self.subTest(key=key):
+                authored = [{"name": key, "value": "local-fixture"}]
+                generated = catalog_capture_environment(request, environment=authored)
+                self.assertIn(
+                    {"name": "SPRING_PROFILES_INCLUDE", "value": "run-owned-kind-runtime-catalog,local-fixture"},
+                    generated,
+                )
+                self.assertEqual(
+                    catalog_capture_environment(request, environment=[*authored, *generated]),
+                    generated,
+                )
+
+    def test_catalog_writer_uses_kubernetes_uid_bound(self):
+        for pod in self.pods.values():
+            pod["metadata"]["namespace"] = "dev"
+        name = "game-session-service"
+        request = UUID(int=1)
+        pin = self.inputs[name]
+        env = [*pin.literal_env, *catalog_capture_environment(request)]
+        self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+        for uid in (True, 0, 2**31):
+            with self.subTest(uid=uid), self.assertRaisesRegex(ValueError, "retained nonroot writer UID"):
+                build_receiver_deployments("dev", self.pods, self.inputs,
+                                           catalog_capture_request_id=request, catalog_writer_uid=uid)
+        rendered = build_receiver_deployments("dev", self.pods, self.inputs,
+                                              catalog_capture_request_id=request, catalog_writer_uid=2**31 - 1)
+        self.assertEqual(
+            rendered[name]["spec"]["template"]["spec"]["containers"][0]["securityContext"]["runAsUser"],
+            2**31 - 1,
+        )
+
+    def test_receiver_literals_cannot_activate_capture(self):
+        for pod in self.pods.values():
+            pod["metadata"]["namespace"] = "dev"
+        name = "game-session-service"
+        pin = self.inputs[name]
+        request = UUID(int=1)
+        for capture in (False, True):
+            args = {"catalog_capture_request_id": request, "catalog_writer_uid": 10001} if capture else {}
+            base = [*pin.literal_env, *catalog_capture_environment(request)] if capture else pin.literal_env
+            for key, value in (
+                ("SPRING_PROFILES_ACTIVE", "local-fixture, run-owned-kind-runtime-catalog"),
+                ("SPRING_PROFILES_INCLUDE_0", "run-owned-kind-runtime-catalog"),
+                ("FIREMUD_SMOKE_KIND_RUNTIME_CATALOG_ENABLED", "true"),
+                ("FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED", "true"),
+                ("FIREMUD_SMOKE_KIND_RUNTIME_CATALOG_CAPTURE_REQUEST_ID", str(request)),
+            ):
+                with self.subTest(capture=capture, key=key):
+                    env = [*base, {"name": key, "value": value}]
+                    self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+                    expected = (
+                        "unambiguous pinned literal environment"
+                        if key == "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED"
+                        else "explicit fixture opt-in"
+                    )
+                    with self.assertRaisesRegex(ValueError, expected):
+                        build_receiver_deployments("dev", self.pods, self.inputs, **args)
+
     def test_catalog_output_requires_canonical_existing_mounts(self):
         for path in ("//fixture-cache", "/fixture//cache", "fixture-cache"):
             with self.subTest(path=path):
                 spec = {"volumes": []}
                 container = {"volumeMounts": [{"name": "cache", "mountPath": path}]}
+                before = deepcopy(container["volumeMounts"])
                 with self.assertRaisesRegex(ValueError, "canonical absolute mount paths"):
                     _mount_catalog_output(spec, container)
                 self.assertEqual(spec["volumes"], [])
-                self.assertEqual(len(container["volumeMounts"]), 1)
+                self.assertEqual(container["volumeMounts"], before)
         spec = {"volumes": []}
         unrelated = {"name": "cache", "mountPath": "/fixture/cache"}
         container = {"volumeMounts": [unrelated]}
+        before = deepcopy(container["volumeMounts"])
         _mount_catalog_output(spec, container)
-        self.assertEqual(container["volumeMounts"][0], unrelated)
-        self.assertEqual(container["volumeMounts"][1]["mountPath"], CATALOG_OUTPUT_PATH)
+        self.assertEqual(container["volumeMounts"][:-1], before)
+        self.assertEqual(container["volumeMounts"][-1], {
+            "name": CATALOG_OUTPUT_CLAIM, "mountPath": CATALOG_OUTPUT_PATH, "readOnly": False,
+        })
 
 
 if __name__ == "__main__":

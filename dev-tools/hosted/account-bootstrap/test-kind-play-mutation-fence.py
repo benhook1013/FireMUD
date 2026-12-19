@@ -70,7 +70,12 @@ class KindPlayMutationFenceTest(unittest.TestCase):
             self.assertTrue(all("*" not in r and not r.endswith("/status") for r in rule["resources"]))
         condition, = spec["matchConditions"]
         expression = condition["expression"]
-        self.assertTrue(expression.startswith("request.namespace == 'dev' || (request.namespace == ''"))
+        self.assertTrue(expression.startswith("request.resource.resource in ['namespaces', 'nodes', 'persistentvolumes'] ? "))
+        self.assertIn("has(request.namespace) && request.namespace != ''", expression)
+        self.assertIn("!has(request.name) || request.name == ''", expression)
+        self.assertTrue(expression.endswith(": (!(has(request.namespace) && request.namespace != '') || request.namespace == 'dev')"))
+        self.assertNotIn("object.metadata", expression)
+        self.assertNotIn("oldObject", expression)
         for fragment in (
             "request.resource.resource == 'namespaces'",
             "request.resource.resource == 'nodes'",
@@ -84,6 +89,18 @@ class KindPlayMutationFenceTest(unittest.TestCase):
         self.assertNotIn("userInfo", expression)
         self.assertEqual(spec["failurePolicy"], "Fail")
         self.assertEqual(binding["spec"], {"policyName": "world-hold-run", "validationActions": ["Deny"]})
+
+    def test_only_matching_top_level_namespace_create_uses_api_namespace_identity(self):
+        expression = self.expected[0]["spec"]["matchConditions"][0]["expression"]
+        self.assertIn(
+            "? (!has(request.name) || request.name == '' || "
+            "((has(request.namespace) && request.namespace != '') && "
+            "!(request.resource.resource == 'namespaces' && request.operation == 'CREATE' && "
+            "(!has(request.subResource) || request.subResource == '') && "
+            "request.namespace == request.name)) || "
+            "(request.resource.resource == 'namespaces' && request.name == 'dev')",
+            expression,
+        )
 
     def test_invalid_pins_refuse(self):
         for name, node, volumes in (

@@ -5,6 +5,7 @@ import json
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
 from kind_application_manifest import (
@@ -13,7 +14,11 @@ from kind_application_manifest import (
     GAME_DESIGN_TLS_REFERENCE,
     INITIAL_ADMISSION_CAPABILITY,
     RECEIVER_MARKER,
+    _configure_runtime_catalog_reader,
+    _reject_authored_catalog_activation,
     build_kind_manifest,
+    fixture_profile_selector,
+    preserve_local_fixture_default,
     receiver_address_marker,
     volume_name,
 )
@@ -61,8 +66,19 @@ def _profile():
         }
         services[name] = {key: fields[key] for key in plan["composeConfigFields"]}
         environment = services[name].get("environment", {})
-        if "FIREMUD_GRPC_WORKLOAD_NAMESPACE" in environment:
-            environment["FIREMUD_GRPC_WORKLOAD_NAMESPACE"] = "dev"
+        # Use the ordinary local-mTLS overlay values for declared inputs
+        # whose exact values the catalog reader validates; keep all other
+        # fixture data inert.
+        for key, value in {
+            "FIREMUD_GRPC_WORKLOAD_NAMESPACE": "dev",
+            "GRPC_SERVER_TLS_ENABLED": "true",
+            "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
+            "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+            "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
+            "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
+        }.items():
+            if key in environment:
+                environment[key] = value
         if environment:
             inputs["resources"].append(
                 {
@@ -140,7 +156,11 @@ def _profile():
                             "kind": "ConfigMap",
                             "metadata": {"name": identifier, "namespace": NAMESPACE},
                             "immutable": True,
-                            "data": {"fixture": "inert"},
+                            "data": (
+                                dict.fromkeys(("client.crt", "client.key", "ca.crt"), "inert")
+                                if mount["target"] == "/app/certs" and reference == f"run:certificates/workloads/{name}"
+                                else {"fixture": "inert"}
+                            ),
                         }
                     )
             inputs["podVolumes"][name].append(volume)
@@ -157,6 +177,22 @@ def _profile():
 
 
 class KindApplicationManifestTest(unittest.TestCase):
+    def test_authored_spring_json_nested_objects_and_lists(self):
+        harmless = '{"other":' * 120 + '[["fixture-text"]]' + '}' * 120
+        _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": harmless})
+        selected = '{"spring":{"profiles":{"include":[["run-owned-kind-runtime-catalog"]]}}}'
+        with self.assertRaisesRegex(ValueError, "explicit fixture opt-in"):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": selected})
+
+    def test_spring_json_decoder_failures_remain_validation_errors(self):
+        with self.assertRaisesRegex(ValueError, "valid Spring application input"):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{"})
+        with (
+            patch("kind_application_manifest.json.loads", side_effect=RecursionError),
+            self.assertRaisesRegex(ValueError, "valid Spring application input"),
+        ):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{}"})
+
     def setUp(self):
         self.rendered, self.mapping, self.inputs = _profile()
 
@@ -169,25 +205,41 @@ class KindApplicationManifestTest(unittest.TestCase):
         baseline = build_kind_manifest(
             "dev", self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run"
         )
+        baseline_snapshot = deepcopy(baseline)
         enabled = build_kind_manifest(
             "dev", self.rendered, self.mapping, self.inputs,
             repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
         )
-        self.assertEqual(len(baseline), len(enabled))
+        self.assertEqual(baseline, baseline_snapshot)
+        self.assertEqual(len(baseline_snapshot), len(enabled))
         readers = {
             "automation-scripting-service", "entity-management-service",
             "social-groups-service", "world-management-service",
         }
         observed = set()
-        for before, after in zip(baseline, enabled, strict=True):
+        for before, rendered in zip(baseline_snapshot, enabled, strict=True):
+            after = deepcopy(rendered)
             if after["kind"] == "Pod" and after["metadata"]["name"] in readers:
                 observed.add(after["metadata"]["name"])
+                self.assertNotIn("env", before["spec"]["containers"][0])
                 environment = after["spec"]["containers"][0].pop("env")
                 self.assertEqual([entry["name"] for entry in environment], ["SPRING_APPLICATION_JSON"])
                 self.assertEqual(
                     json.loads(environment[0]["value"]),
                     {
-                        "spring": {"profiles": {"include": ["run-owned-kind-runtime-catalog"]}},
+                        "spring": {
+                            "profiles": {"include": ["run-owned-kind-runtime-catalog"]},
+                            "grpc": {"server": {"ssl": {
+                                "enabled": True, "secure": True, "bundle": "firemud-grpc", "client-auth": "REQUIRE",
+                            }}},
+                            "ssl": {"bundle": {"pem": {"firemud-grpc": {
+                                "keystore": {
+                                    "certificate": "file:/app/certs/client.crt",
+                                    "private-key": "file:/app/certs/client.key",
+                                },
+                                "truststore": {"certificate": "file:/app/certs/ca.crt"},
+                            }}}},
+                        },
                         "firemud": {
                             "auth": {"grpc": {"interceptor-enabled": True}},
                             "grpc": {"workload-namespace": "dev"},
@@ -197,6 +249,39 @@ class KindApplicationManifestTest(unittest.TestCase):
                 )
             self.assertEqual(before, after)
         self.assertEqual(observed, readers)
+
+    def test_enabled_catalog_reader_preserves_default_from_generated_secret(self):
+        workload = "entity-management-service"
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = "dev"
+        service = self.rendered["services"][workload]
+        service["environment"]["SPRING_PROFILES_DEFAULT"] = "local-fixture"
+        generated = resolve_kind_inputs(
+            "dev",
+            {"services": {workload: service}},
+            {"workloads": {workload: dict(self.mapping["workloads"][workload], mounts=[])}, "volumes": {}},
+            {},
+        )
+        (secret,) = generated["resources"]
+        self.assertIn("SPRING_PROFILES_DEFAULT", secret["data"])
+        self.assertNotIn("stringData", secret)
+        previous = self.inputs["environment"][workload]
+        self.inputs["resources"] = [
+            item for item in self.inputs["resources"]
+            if (item["kind"], item["metadata"]["name"]) != ("Secret", previous)
+        ] + [secret]
+        self.inputs["environment"][workload] = generated["environment"][workload]
+        enabled = build_kind_manifest(
+            "dev", self.rendered, self.mapping, self.inputs,
+            repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
+        )
+        (reader,) = [item for item in enabled if (item["kind"], item["metadata"]["name"]) == ("Pod", workload)]
+        (entry,) = reader["spec"]["containers"][0]["env"]
+        self.assertEqual(entry["name"], "SPRING_APPLICATION_JSON")
+        self.assertEqual(
+            json.loads(entry["value"])["spring"]["profiles"]["include"],
+            ["run-owned-kind-runtime-catalog", "local-fixture"],
+        )
 
     def test_catalog_activation_must_not_be_authored_in_any_reader_secret(self):
         readers = {
@@ -221,6 +306,109 @@ class KindApplicationManifestTest(unittest.TestCase):
                 finally:
                     del settings[key], environment[key]
 
+    def test_catalog_reader_rejects_explicit_plaintext_listener_input(self):
+        for service in (
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        ):
+            with self.subTest(service=service):
+                for key in (
+                    "GRPC_SERVER_TLS_ENABLED",
+                    "GRPCSERVERTLSENABLED",
+                    "SPRING_GRPC_SERVER_SSL_ENABLED",
+                    "spring.grpc.server.ssl.enabled",
+                ):
+                    with self.assertRaisesRegex(ValueError, "runtime catalog settings collide"):
+                        _configure_runtime_catalog_reader({}, service, {"stringData": {key: "false"}})
+                for secret in (
+                    None,
+                    {"stringData": {
+                        "GRPC_SERVER_TLS_ENABLED": "true",
+                        "SPRING_GRPC_SERVER_SSL_ENABLED": "true",
+                    }},
+                ):
+                    container = {}
+                    _configure_runtime_catalog_reader(container, service, secret)
+                    (override,) = container["env"]
+                    self.assertEqual(override["name"], "SPRING_APPLICATION_JSON")
+                    settings = json.loads(override["value"])
+                    self.assertIs(settings["spring"]["grpc"]["server"]["ssl"]["enabled"], True)
+
+    def test_mixed_case_environment_profile_selectors_keep_their_boundaries(self):
+        self.assertEqual(fixture_profile_selector("Spring_Profiles_Active", "active"), "")
+        self.assertEqual(fixture_profile_selector("Spring_Profiles_Default", "default"), "")
+        self.assertIsNone(fixture_profile_selector("SpringProfiles_Active", "active"))
+        self.assertIsNone(fixture_profile_selector("Spring.Profiles.Active", "active"))
+        self.assertTrue(preserve_local_fixture_default({"Spring_Profiles_Default": "local-fixture"}))
+        self.assertFalse(preserve_local_fixture_default({
+            "Spring_Profiles_Active": "default", "SPRING_PROFILES_DEFAULT": "local-fixture",
+        }))
+
+    def test_catalog_reader_preserves_explicit_default_only_fixture_profile(self):
+        for profiles, included in (
+            ({}, ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_DEFAULT": "default"}, ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_DEFAULT": "local-fixture"},
+             ["run-owned-kind-runtime-catalog", "local-fixture"]),
+            ({"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_1_": "local-fixture"},
+             ["run-owned-kind-runtime-catalog", "local-fixture"]),
+            ({"SPRING_PROFILES_DEFAULT": "local-fixture", "SPRING_PROFILES_ACTIVE": "default"},
+             ["run-owned-kind-runtime-catalog"]),
+            ({"SPRING_PROFILES_ACTIVE_0": "local-fixture"}, ["run-owned-kind-runtime-catalog"]),
+        ):
+            with self.subTest(profiles=profiles):
+                container = {}
+                _configure_runtime_catalog_reader(container, "world-management-service", {"stringData": profiles})
+                settings = json.loads(container["env"][0]["value"])
+                self.assertEqual(settings["spring"]["profiles"]["include"], included)
+                self.assertEqual(settings["spring"]["grpc"]["server"]["ssl"]["client-auth"], "REQUIRE")
+
+    def test_catalog_reader_refuses_sparse_or_ambiguous_default_selectors(self):
+        for profiles in (
+            {"SPRING_PROFILES_DEFAULT_1": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_2_": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_0_": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_1": "local-fixture", "SPRING_PROFILES_ACTIVE": "default"},
+        ):
+            with self.subTest(profiles=profiles), self.assertRaisesRegex(ValueError, "contiguous and unique"):
+                _configure_runtime_catalog_reader({}, "world-management-service", {"stringData": profiles})
+
+    def test_catalog_reader_requires_the_owned_verified_mtls_settings(self):
+        for service in (
+            "automation-scripting-service", "entity-management-service",
+            "social-groups-service", "world-management-service",
+        ):
+            allowed = {
+                "SPRING_GRPC_SERVER_SSL_SECURE": "true",
+                "SPRING_GRPC_SERVER_SSL_BUNDLE": "firemud-grpc",
+                "SPRING_GRPC_SERVER_SSL_CLIENTAUTH": "require",
+                "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
+                "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+                "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
+                "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
+            }
+            for key, value in (
+                ("SPRING_GRPC_SERVER_SSL_SECURE", "false"),
+                ("SPRING_GRPC_SERVER_SSL_BUNDLE", "other-bundle"),
+                ("SPRING_GRPC_SERVER_SSL_CLIENTAUTH", "none"),
+                ("spring.grpc.server.ssl.client-auth", "optional"),
+                ("FIREMUD_GRPC_CA_CERT_PATH", "/fixture/other-ca.crt"),
+                ("spring.ssl.bundle.pem[firemud-grpc].truststore.certificate", "/fixture/other-ca.crt"),
+            ):
+                with self.subTest(service=service, key=key), self.assertRaisesRegex(ValueError, "settings collide"):
+                    _configure_runtime_catalog_reader({}, service, {"stringData": {key: value}})
+            container = {}
+            _configure_runtime_catalog_reader(container, service, {"stringData": allowed})
+            settings = json.loads(container["env"][0]["value"])["spring"]
+            self.assertEqual(settings["grpc"]["server"]["ssl"], {
+                "enabled": True, "secure": True, "bundle": "firemud-grpc", "client-auth": "REQUIRE",
+            })
+            pem = settings["ssl"]["bundle"]["pem"]["firemud-grpc"]
+            self.assertEqual(pem["truststore"], {"certificate": "file:/app/certs/ca.crt"})
+            self.assertEqual(pem["keystore"], {
+                "certificate": "file:/app/certs/client.crt", "private-key": "file:/app/certs/client.key",
+            })
+
     def test_catalog_profile_refuses_foreign_namespace_and_conflicting_settings(self):
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
             build_kind_manifest(
@@ -234,18 +422,21 @@ class KindApplicationManifestTest(unittest.TestCase):
             if item["metadata"]["name"] == self.inputs["environment"]["world-management-service"]
         )
         environment = self.rendered["services"]["world-management-service"]["environment"]
-        for key, value in (
-            ("SPRING_PROFILES_INCLUDE", "other"),
-            ("SPRING_PROFILES_ACTIVE_0", "prod"),
-            ("SPRING_PROFILES_DEFAULT_0", "prod"),
-            ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false"),
-            ("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "foreign"),
+        for key, value, diagnostic in (
+            ("SPRING_PROFILES_INCLUDE", "other", "settings collide"),
+            ("JDK_JAVA_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("JAVA_TOOL_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("_JAVA_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("SPRING_PROFILES_ACTIVE_0", "prod", "settings collide"),
+            ("SPRING_PROFILES_DEFAULT_0", "prod", "settings collide"),
+            ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false", "settings collide"),
+            ("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "foreign", "settings collide"),
         ):
             with self.subTest(key=key):
                 original = settings["stringData"].get(key)
                 settings["stringData"][key] = environment[key] = value
                 try:
-                    with self.assertRaisesRegex(ValueError, "world-management-service runtime catalog settings collide"):
+                    with self.assertRaisesRegex(ValueError, f"world-management-service runtime catalog {diagnostic}"):
                         build_kind_manifest(
                             "dev", self.rendered, self.mapping, self.inputs,
                             repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
@@ -255,6 +446,37 @@ class KindApplicationManifestTest(unittest.TestCase):
                         del settings["stringData"][key], environment[key]
                     else:
                         settings["stringData"][key] = environment[key] = original
+
+    def test_catalog_reader_preserves_equivalent_fixture_default_selectors(self):
+        service = "world-management-service"
+        for key in (
+            "SPRING_PROFILES_DEFAULT", "spring.profiles.default", "spring_profiles_default",
+            "SPRING_PROFILES_DEFAULT_0", "spring_profiles_default_0_",
+        ):
+            with self.subTest(key=key):
+                container = {}
+                _configure_runtime_catalog_reader(container, service, {"stringData": {key: "local-fixture"}})
+                profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+                self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog", "local-fixture"])
+        for alias in ("SPRINGPROFILES_ACTIVE", "SPRINGPROFILESACTIVE"):
+            container = {}
+            _configure_runtime_catalog_reader(container, service, {"stringData": {
+                "spring_profiles_default": "local-fixture", alias: "default",
+            }})
+            profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+            self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog", "local-fixture"])
+        container = {}
+        _configure_runtime_catalog_reader(container, service, {"stringData": {
+            "spring.profiles.default": "local-fixture",
+            "SPRING_PROFILES_ACTIVE": "default",
+        }})
+        profiles = json.loads(container["env"][0]["value"])["spring"]["profiles"]
+        self.assertEqual(profiles["include"], ["run-owned-kind-runtime-catalog"])
+        with self.assertRaisesRegex(ValueError, "Multiple fixture default-profile selectors"):
+            _configure_runtime_catalog_reader({}, service, {"stringData": {
+                "spring.profiles.default": "local-fixture",
+                "SPRING_PROFILES_DEFAULT": "default",
+            }})
 
     def test_resolved_file_projection_uses_explicit_item_path(self):
         bindings = {}
@@ -339,10 +561,50 @@ class KindApplicationManifestTest(unittest.TestCase):
         volume["configMap"] = {"name": projection["secretName"], "items": [item]}
         del volume["secret"]
         item["mode"] = 0o444
-        self.assertTrue(self.build())
+        config = {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": projection["secretName"], "namespace": NAMESPACE},
+            "immutable": True,
+            "data": {item["key"]: "inert"},
+        }
+        self.inputs["resources"].append(config)
+        manifest = self.build()
+        self.assertIn(config, manifest)
+        pod = next(obj for obj in manifest if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service")
+        self.assertIn(volume, pod["spec"]["volumes"])
         item["mode"] = 0o644
         with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
             self.build()
+
+    def test_game_design_certificates_require_effective_read_mode(self):
+        for workload in ("game-session-service", "world-management-service"):
+            with self.subTest(workload=workload):
+                self.setUp()
+                identifier = volume_name(f"run:certificates/workloads/{workload}/client.crt")
+                volume = next(vol for vol in self.inputs["podVolumes"]["game-design-service"] if vol["name"] == identifier)
+                config = volume["configMap"]
+                item = config["items"][0]
+                config["defaultMode"] = 0o000
+                item["mode"] = 0o444
+                self.assertTrue(self.build())
+                item.pop("mode")
+                with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
+                    self.build()
+                config["defaultMode"] = 0o444
+                self.assertTrue(self.build())
+                item["mode"] = 0o400
+                with self.assertRaisesRegex(ValueError, "readable projected client certificate"):
+                    self.build()
+
+    def test_cmd_probe_requires_executable_but_allows_empty_arguments(self):
+        health = self.rendered["services"]["postgres"]["healthcheck"]
+        health["test"] = ["CMD", ""]
+        with self.assertRaisesRegex(ValueError, "unsupported Compose healthcheck command"):
+            self.build()
+        health["test"] = ["CMD", "check-health", ""]
+        pod = next(obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "postgres")
+        self.assertEqual(pod["spec"]["containers"][0]["readinessProbe"]["exec"]["command"], ["check-health", ""])
 
     def test_required_startup_overrides_cannot_fall_back_to_image_defaults(self):
         for name, field in (
@@ -363,6 +625,17 @@ class KindApplicationManifestTest(unittest.TestCase):
                         service[field] = missing_value
                     with self.assertRaisesRegex(ValueError, f"{name} requires normalized nonempty argv for {field}"):
                         self.build()
+
+    def test_empty_shell_probe_requires_explicit_disable(self):
+        health = self.rendered["services"]["postgres"]["healthcheck"]
+        for body in ("", " \t"):
+            health["test"] = ["CMD-SHELL", body]
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "unsupported Compose healthcheck command"):
+                self.build()
+        for disabled in ({"test": ["NONE"]}, {"disable": True, "test": ["CMD-SHELL", ""]}):
+            self.rendered["services"]["postgres"]["healthcheck"] = disabled
+            pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "postgres")
+            self.assertNotIn("readinessProbe", pod["spec"]["containers"][0])
 
     def test_readiness_preserves_effective_shell_dollar_syntax(self):
         self.rendered["services"]["postgres"]["healthcheck"]["test"] = ["CMD-SHELL", 'test "$$" -gt 1']
@@ -448,6 +721,20 @@ class KindApplicationManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "marker is reserved"):
             self.build()
 
+    def test_staged_receiver_rejects_colliding_effective_environment(self):
+        name = "game-session-service"
+        env = self.rendered["services"][name]["environment"]
+        secret = next(item for item in self.inputs["resources"]
+                      if item["metadata"]["name"] == self.inputs["environment"][name])
+        for key in ("FIREMUD_KIND_POD_IP", "FIREMUD_KIND_POD_UID"):
+            with self.subTest(key=key):
+                env[key] = secret["stringData"][key] = "not-disclosed-sentinel"
+                with self.assertRaisesRegex(ValueError, "reserved Pod identity") as caught:
+                    self.build()
+                self.assertNotIn(env[key], str(caught.exception))
+                del env[key], secret["stringData"][key]
+        self.build()
+
     def test_environment_secret_matches_current_render_without_disclosure(self):
         env = self.rendered["services"]["account-service"]["environment"]
         key = next(iter(env))
@@ -481,6 +768,44 @@ class KindApplicationManifestTest(unittest.TestCase):
         pod = next(item for item in self.build() if item["kind"] == "Pod" and item["metadata"]["name"] == "redis-cache")
         self.assertEqual(pod["spec"]["containers"][0]["envFrom"], [{"secretRef": {"name": "env-redis-cache"}}])
 
+    def test_game_session_projected_mtls_requires_readable_effective_modes(self):
+        name = "game-session-service"
+        identifier = volume_name(f"run:certificates/workloads/{name}")
+        volume = next(vol for vol in self.inputs["podVolumes"][name] if vol["name"] == identifier)
+        config = volume["configMap"]
+        config["defaultMode"] = 0o400
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+        synthetic = next(obj for obj in self.inputs["resources"] if obj["metadata"]["name"] == identifier)
+        paths = ("client.crt", "client.key", "ca.crt")
+        synthetic["data"] = {path: "inert" for path in paths}
+        config["items"] = []
+        config["defaultMode"] = 0o444
+        self.assertTrue(self.build())
+        del synthetic["data"]["client.key"]
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+        synthetic["data"]["client.key"] = "inert"
+        config["defaultMode"] = 0o400
+        config["items"] = [{"key": path, "path": path, "mode": 0o444} for path in paths]
+        self.assertTrue(self.build())
+        config["items"][1]["mode"] = 0o400
+        with self.assertRaisesRegex(ValueError, f"{name} requires readable projected mTLS files"):
+            self.build()
+        config["items"][1]["mode"] = 0o444
+        extra = {**synthetic, "metadata": {**synthetic["metadata"], "name": "extra-inert-projection"},
+                 "data": {"unrelated": "inert"}}
+        self.inputs["resources"].append(extra)
+        self.inputs["podVolumes"][name].remove(volume)
+        self.inputs["podVolumes"][name].append({
+            "name": identifier,
+            "projected": {"defaultMode": 0o400, "sources": [
+                {"configMap": {"name": identifier, "items": config["items"]}},
+                {"configMap": {"name": "extra-inert-projection"}},
+            ]},
+        })
+        self.assertTrue(self.build())
+
     def test_complete_fixed_pod_manifest(self):
         manifest = self.build()
         pods = {resource["metadata"]["name"]: resource for resource in manifest if resource["kind"] == "Pod"}
@@ -507,8 +832,10 @@ class KindApplicationManifestTest(unittest.TestCase):
                 declared_mounts[path] = False
             if name == "game-session-service":
                 declared_mounts["/run/firemud-kind-startup"] = True
+            actual_mounts = container.get("volumeMounts", [])
+            self.assertEqual(len(actual_mounts), len(declared_mounts), name)
             self.assertEqual(
-                {mount["mountPath"]: mount.get("readOnly", False) for mount in container.get("volumeMounts", [])},
+                {mount["mountPath"]: mount.get("readOnly", False) for mount in actual_mounts},
                 declared_mounts,
                 name,
             )
@@ -587,10 +914,37 @@ class KindApplicationManifestTest(unittest.TestCase):
         )
 
         volume = next(item for item in self.inputs["podVolumes"]["game-design-service"] if item["name"] == identifier)
-        ca = next(item for item in volume["secret"]["items"] if item["key"] == "ca.crt")
+        source = next(
+            resource for resource in self.inputs["resources"] if resource["metadata"]["name"] == identifier
+        )
+        ca = next(item for item in volume["secret"]["items"] if item["path"] == "ca.crt")
+        source["stringData"]["root-ca"] = source["stringData"].pop("ca.crt")
+        ca["key"] = "root-ca"
+        renamed = next(
+            obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"
+        )
+        self.assertEqual(
+            [mount["subPath"] for mount in renamed["spec"]["containers"][0]["volumeMounts"] if mount["name"] == identifier],
+            list(GAME_DESIGN_TLS_FILES),
+        )
+        ca["mode"] = 0o400
+        with self.assertRaisesRegex(ValueError, "requires readable projected mTLS files"):
+            self.build()
         ca["mode"] = 0o644
         with self.assertRaisesRegex(ValueError, "requires a read-only projected TLS file"):
             self.build()
+        source["stringData"]["ca.crt"] = source["stringData"].pop("root-ca")
+        del volume["secret"]["items"]
+        with self.assertRaisesRegex(ValueError, "set the projection defaultMode or item mode to 0444"):
+            self.build()
+        volume["secret"]["defaultMode"] = 0o444
+        implicit = next(
+            obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"
+        )
+        self.assertEqual(
+            [mount["subPath"] for mount in implicit["spec"]["containers"][0]["volumeMounts"] if mount["name"] == identifier],
+            list(GAME_DESIGN_TLS_FILES),
+        )
 
     def test_refuses_missing_and_unsafe_inputs(self):
         for name, break_inputs, expected in (

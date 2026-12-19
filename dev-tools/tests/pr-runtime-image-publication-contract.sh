@@ -1662,7 +1662,7 @@ const fs = require("node:fs");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const compute = new AsyncFunction("github", "context", "core", JSON.parse(fs.readFileSync(process.argv[2], "utf8")));
 const [base, head, merge] = ["b", "c", "d"].map(c => c.repeat(40));
-async function smokeFull(parents) {
+async function smokeFull(parents, baseRef = "develop", labels = []) {
   const outputs = {};
   const github = {request: async (route, args) => {
     if (route.includes("/compare/")) {
@@ -1673,13 +1673,16 @@ async function smokeFull(parents) {
     return {data: {parents: parents.map(sha => ({sha}))}};
   }};
   await compute(github, {eventName: "pull_request", repo: {owner: "o", repo: "r"}, sha: merge,
-    payload: {pull_request: {number: 7, base: {sha: base}, head: {sha: head}}}},
+    payload: {pull_request: {number: 7, base: {sha: base, ref: baseRef}, head: {sha: head}, labels}}},
     {setOutput: (k, v) => { outputs[k] = v; }, warning() {}});
   return outputs.run_smoke_full;
 }
 (async () => {
   assert.equal(await smokeFull([base, head]), "false", "an exact docs-only merge skips smoke");
   assert.equal(await smokeFull(["e".repeat(40), head]), "true", "a stale event merge runs smoke");
+  assert.equal(await smokeFull(["e".repeat(40), head], "feature/parent"), "false", "a stacked PR needs no smoke");
+  assert.equal(await smokeFull(["e".repeat(40), head], "feature/parent", [{name: "preview:priority"}]), "true",
+    "a preview:priority stacked PR keeps smoke for its preview");
   // Non-PR events report full scope so later jobs are never skipped by a skipped detector.
   const pushOutputs = {};
   await compute({}, {eventName: "workflow_run", repo: {owner: "o", repo: "r"}, payload: {}},

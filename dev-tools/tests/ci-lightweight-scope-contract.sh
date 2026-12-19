@@ -579,7 +579,7 @@ DISCOVERABLE_ARCHITECTURE_UNIT_TEST_MODULES = (
     "dev-tools/validation/test_check_authz_route_matrix.py",
 )
 DEFERRED_ARCHITECTURE_COMMAND = (
-    "bash ./dev-tools/tests/architecture-doc-contracts.sh --defer-unit-tests"
+    "bash ./dev-tools/tests/architecture-doc-contracts.sh --defer-unit-tests --defer-metrics-cardinality"
 )
 VALIDATION_DISCOVERY_COMMAND = (
     "python3 -m unittest discover -s dev-tools/validation "
@@ -654,7 +654,7 @@ REMAINING_FULL_RUN_COMMANDS = (
     'bash ./dev-tools/tests/compose-gateway-uri-san-positive.sh',
     'bash ./dev-tools/tests/smoke-image-env-contract.sh',
     'bash ./dev-tools/tests/minio-pr-smoke-bootstrap-contract.sh',
-    'bash ./dev-tools/tests/architecture-doc-contracts.sh --defer-unit-tests',
+    'bash ./dev-tools/tests/architecture-doc-contracts.sh --defer-unit-tests --defer-metrics-cardinality',
     'bash ./dev-tools/tests/lint-yaml-contract.sh',
     "python3 -m unittest discover -s dev-tools/tests -p 'test_*.py'",
 )
@@ -743,6 +743,29 @@ def require_architecture_test_handoff(workflow):
     require_equal(workflow, ("jobs", SPLIT_JOB, "needs"), ["changes"], label)
     if str(workflow["jobs"][SPLIT_JOB].get("continue-on-error", "false")).lower() != "false":
         raise SystemExit(f"{label}: split job failures must fail validation")
+    metrics_job = "metrics-cardinality-check"
+    require_equal(workflow, ("jobs", metrics_job, "if"), expected_condition, label)
+    require_equal(workflow, ("jobs", metrics_job, "needs"), ["changes"], label)
+    require_equal(workflow, ("jobs", metrics_job, "name"), "Metrics Cardinality Policy Check", label)
+    metrics_step = find_step(workflow, metrics_job, "Validate metric label policy", label)
+    require_equal(metrics_step, ("run",), "python3 dev-tools/observability/check-metrics-cardinality.py", label)
+    for entry in (workflow["jobs"][metrics_job], metrics_step):
+        if entry.get("continue-on-error", False):
+            raise SystemExit(f"{label}: metrics failures must fail their job")
+    if "if" in metrics_step:
+        raise SystemExit(f"{label}: metrics scan may not be conditional inside its job")
+    if metrics_job not in workflow["jobs"]["validation-gate"]["needs"]:
+        raise SystemExit(f"{label}: validation gate must wait for the metrics scan")
+    gate = find_step(workflow, "validation-gate", "Enforce validation success", label)
+    require_equal(gate, ("env", "METRICS_CARDINALITY_CHECK"), "${{ needs.metrics-cardinality-check.result }}", label)
+    if '"Metrics Cardinality Policy Check:$METRICS_CARDINALITY_CHECK"' not in gate["run"]:
+        raise SystemExit(f"{label}: validation gate must consume the metrics scan result")
+    lightweight = find_step(workflow, "dev-tool-contract-checks", "Validate architecture document contracts", label)
+    require_equal(lightweight, ("if",), "${{ needs.changes.outputs.lightweight_only == 'true' && needs.changes.outputs.design_docs_changed == 'true' }}", label)
+    if "bash ./dev-tools/tests/architecture-doc-contracts.sh" not in [
+        executable_command_line(line) for line in lightweight["run"].splitlines()
+    ]:
+        raise SystemExit(f"{label}: lightweight architecture must retain its own metrics scan")
     for job_id, step_suffix, commands in (
         ("dev-tool-contract-checks", "Validate dev tool contracts", REMAINING_FULL_RUN_COMMANDS),
         (SPLIT_JOB, SPLIT_STEP, (REQUIRED_GATE_COMMAND, VALIDATION_DISCOVERY_COMMAND)),

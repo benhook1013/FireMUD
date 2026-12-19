@@ -90,6 +90,59 @@ class FixedDemoAutomationSqlCoveragePostgresIntegrationTest {
   }
 
   @Test
+  void catalogReadbackKeepsSealedBytesUnderDifferentIdentifierQuoting() {
+    try (var db = migratedFixture()) {
+      db.dsl()
+          .transaction(configuration -> {
+            var tx = DSL.using(configuration);
+            tx.execute("SET LOCAL quote_all_identifiers = on");
+            var checked =
+                tx.fetchSingle(
+                    """
+                    SELECT catalog_bytes, automation_runtime_family_catalog_bytes(catalog_epoch) AS reread
+                    FROM automation_runtime_family_catalog_epoch
+                    ORDER BY catalog_epoch DESC LIMIT 1
+                    """);
+            assertThat(checked.get("reread", byte[].class))
+                .isEqualTo(checked.get("catalog_bytes", byte[].class));
+          });
+    }
+  }
+
+  @Test
+  void componentOnUnobservedRelationRefusesEvenWhenRosterIsEmpty() {
+    try (var db = migratedFixture()) {
+      var limited = limitedLogin(db);
+      db.dsl()
+          .execute(
+              """
+              INSERT INTO automation_runtime_family_classification (
+                family_id, relation_name, component_name, family_role, state_class,
+                fresh_disposition, retention_disposition, owner_consequence)
+              VALUES ('automation_empty_selected_source_receipt.retained_at',
+                      'automation_empty_selected_source_receipt', 'retained_at',
+                      'PROVENANCE', 'NOT_PAYLOAD', 'RUNTIME_EVIDENCE_BLOCKING',
+                      'UNRESOLVED_RETAINED', 'fixture blocking receipt component')
+              """);
+      assertThatThrownBy(() -> limited.coverage().observe(request()))
+          .hasMessageContaining("uncovered blocking relation");
+    }
+  }
+
+  @Test
+  void populatedFirstInstalledRelationRefusesInTheSameLimitedSession() {
+    try (var db = migratedFixture()) {
+      var limited = limitedLogin(db);
+      db.dsl()
+          .execute(
+              "INSERT INTO npc_memory(tenant_id,npc_id,key,value) VALUES(7001,7,'memory','fixture')");
+
+      assertThatThrownBy(() -> limited.coverage().observe(request()))
+          .hasMessageContaining("contains rows: npc_memory");
+    }
+  }
+
+  @Test
   void populatedInstalledSourceRefusesInTheSameLimitedSession() {
     try (var db = migratedFixture()) {
       var limited = limitedLogin(db);

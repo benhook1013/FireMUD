@@ -26,6 +26,7 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -40,12 +41,15 @@ import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBind
 import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
 import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository.ReadinessProbePlan;
+import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.StorageUnavailableException;
 import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredStateRepository.TrustFence;
 import net.firedevops.firemud.accountservice.service.session.AccountFixtureJwtReadinessProbeEngine.ProtectedObservation;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeOwnerSelector.LocalIdentity;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** Installed one-shot fixture delivery through the actual Account and Game Session listeners. */
@@ -236,9 +240,13 @@ public final class AccountInstalledFixtureReadiness {
   }
 
   private void deliver(StringValue request, StreamObserver<Empty> response) {
+    boolean claimTransactionStarted = false;
     try {
       if (!request.getUnknownFields().asMap().isEmpty()
-          || !request.getValue().matches("[0-9a-f-]{36}:[0-9a-f]{64}")) {
+          || !request
+              .getValue()
+              .matches(
+                  "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[0-9a-f]{64}")) {
         response.onError(Status.INVALID_ARGUMENT.asRuntimeException());
         return;
       }
@@ -251,6 +259,7 @@ public final class AccountInstalledFixtureReadiness {
       router.requireAvailable();
       var peer = HARNESS.get();
       var harness = requireHarness(peer);
+      claimTransactionStarted = true;
       var claim =
           transaction.execute(ignored ->
               repository.claimSingleDelivery(
@@ -272,8 +281,16 @@ public final class AccountInstalledFixtureReadiness {
     } catch (RuntimeException unavailable) {
       org.slf4j.LoggerFactory.getLogger(AccountInstalledFixtureReadiness.class)
           .warn("Installed readiness delivery failed: {}", unavailable.getClass().getName());
-      response.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+      response.onError(
+          deliveryFailureStatus(claimTransactionStarted, unavailable).asRuntimeException());
     }
+  }
+
+  static Status deliveryFailureStatus(boolean claimTransactionStarted, RuntimeException failure) {
+    // Once the claim transaction is entered, even a storage failure can be ambiguous.
+    return !claimTransactionStarted && isStorageUnavailable(failure)
+        ? Status.UNAVAILABLE
+        : Status.FAILED_PRECONDITION;
   }
 
   private Operation currentOperation() {
@@ -368,7 +385,9 @@ public final class AccountInstalledFixtureReadiness {
   /** Authenticates the current selected Pod behind a workload RPC on this listener. */
   public void requireReceiverPeer(String validatorId, int listenerPort, PeerIdentity peer) {
     requireServing();
-    if (listenerPort != pod.port()) {
+    if (listenerPort != pod.port()
+        || peer == null
+        || !("spiffe://firemud/ns/" + pod.namespace() + "/sa/" + validatorId).equals(peer.uri())) {
       throw unavailable();
     }
     var operation = currentOperation();
@@ -388,6 +407,22 @@ public final class AccountInstalledFixtureReadiness {
                     && peer.spkiSha256().equals(candidate.leafSpkiSha256()))) {
       throw unavailable();
     }
+  }
+
+  /** Classifies only recognized storage outages, never a fixture identity mismatch. */
+  public static boolean isStorageUnavailable(Throwable failure) {
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
+      if (cause instanceof StorageUnavailableException
+          || cause instanceof CannotCreateTransactionException
+          || cause instanceof DataAccessResourceFailureException
+          || (cause instanceof SQLException sql
+              && sql.getSQLState() != null
+              && sql.getSQLState().startsWith("08"))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static String sha256(byte[] bytes) {

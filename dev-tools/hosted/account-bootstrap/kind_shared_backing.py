@@ -1,17 +1,16 @@
 """Closed static local backing declarations for the disposable fixture."""
 
-import re
+from kind_application_inputs import valid_kind_namespace, valid_kind_node_name
 
 NAMES = ("authored-world-source", "pre-v1-jwt-secret", "pre-v1-jwks-projection")
 CATALOG_OUTPUT_CLAIM = "runtime-catalog-output"
 COORDINATION_HOLD_CLAIM = "initial-login-coordination-hold"
 COORDINATION_DATA_CLAIMS = ("redis-coord-data", "redis-coord-replica-data")
-_IDENT = re.compile(r"[a-z0-9][a-z0-9-]{0,38}[a-z0-9]\Z")
 
 
 def declarations(namespace, node, *, catalog_output=False, coordination_hold=False, coordination_data=False):
     """The installer, not any Pod, owns provisioning of these node-local paths."""
-    if not all(isinstance(x, str) and _IDENT.fullmatch(x) for x in (namespace, node)):
+    if not valid_kind_namespace(namespace) or not valid_kind_node_name(node):
         raise ValueError("exact fixture namespace and node required")
     if type(catalog_output) is not bool or (catalog_output and namespace != "dev"):
         raise ValueError("Catalog output requires explicit opt-in for the disposable dev namespace")

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The protected branch requires these exact check names. Each must come from
-# exactly one pull_request workflow job. A verified duplicate Smoke follower
+# exactly one pull_request workflow job. Only protected-base, non-label runs
+# may own Smoke Gate. A verified duplicate follower
 # must leave the required context to its active proof owner.
 set -euo pipefail
 
@@ -25,7 +26,7 @@ PROTECTED = {
     "License Gate": "license-scan.yml",
     "Smoke Gate": "runtime-images.yml",
 }
-SMOKE_NAME = "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || 'Smoke Gate' }}"
+SMOKE_NAME = "${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || (github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) && 'Smoke Gate' || 'Optional stacked Smoke' }}"
 
 owners = {}
 for path in sorted([*(root / ".github/workflows").glob("*.yml"), *(root / ".github/workflows").glob("*.yaml")]):
@@ -38,7 +39,7 @@ for path in sorted([*(root / ".github/workflows").glob("*.yml"), *(root / ".gith
     for job_id, job in (workflow.get("jobs") or {}).items():
         name = job.get("name")
         if path.name == "runtime-images.yml" and job_id == "smoke-gate":
-            assert name == SMOKE_NAME, "Only a verified first-attempt follower may use a different check name"
+            assert name == SMOKE_NAME, "Smoke Gate is reserved for protected-base non-label primary runs; followers and stacked runs use separate names"
             name = "Smoke Gate"
         if name in PROTECTED:
             owners.setdefault(name, []).append((path.name, job_id, job, triggers["pull_request"] or {}))

@@ -46,7 +46,7 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -86,18 +86,32 @@ class AccountGameplayLoginSourceConfigurationTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"dev", "installed-play-kind,prod", "installed-play-kind,production"})
-  void fixtureScopeIsAbsentOutsideItsIsolatedProfile(String profiles) {
+  @CsvSource({
+    "installed-play-kind, true",
+    "dev, false",
+    "'installed-play-kind,prod', false",
+    "'installed-play-kind,production', false"
+  })
+  void fixtureScopeIsRegisteredOnlyInItsIsolatedProfile(String profiles, boolean expected) {
     new ApplicationContextRunner()
         .withUserConfiguration(AccountInstalledFixtureReadinessConfiguration.class)
-        .withInitializer(context -> context.getEnvironment().setActiveProfiles(profiles.split(",")))
+        .withInitializer(context -> {
+          context.getEnvironment().setActiveProfiles(profiles.split(","));
+          // Inspect real conditional registration without creating any fixture owners.
+          context.addBeanFactoryPostProcessor(factory -> {
+            for (String name : factory.getBeanDefinitionNames()) {
+              factory.getBeanDefinition(name).setLazyInit(true);
+            }
+          });
+        })
         .withPropertyValues(
             "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED=true",
             "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true",
             "firemud.account.jwt-signer.materialization.enabled=true")
         .run(context -> {
           assertThat(context).hasNotFailed();
-          assertThat(context).doesNotHaveBean(AccountInstalledFixtureScope.class);
+          assertThat(context.getBeanNamesForType(AccountInstalledFixtureScope.class, true, false))
+              .hasSize(expected ? 1 : 0);
         });
   }
 

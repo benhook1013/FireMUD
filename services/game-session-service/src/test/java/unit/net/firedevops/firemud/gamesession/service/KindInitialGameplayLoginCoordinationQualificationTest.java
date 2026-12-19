@@ -47,24 +47,26 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
                 var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, OWNER_JSON);
-              assertThat(input.readLine()).isEqualTo("CURRENT");
-              answer(output, "OK");
-              assertThat(input.readLine()).isEqualTo("CURRENT");
-              answer(output, "OK");
-              assertThat(input.readLine()).isEqualTo("CLOSE");
+              answer(output, "OK " + readScopedCommand(input, "CURRENT"));
+              answer(output, "OK " + readScopedCommand(input, "CURRENT"));
+              String close = readScopedCommand(input, "CLOSE");
               // The two-CPU installed owner took over five seconds for this last readback.
               TimeUnit.MILLISECONDS.sleep(5_300);
-              answer(output, "OK");
+              answer(output, "OK " + close);
               return true;
             }
           });
-      try (var lease = client().acquire(SCOPE, BINDING).orElseThrow()) {
-        assertThat(lease.scope()).isEqualTo(SCOPE);
-        assertThat(lease.protectedBindingId()).isEqualTo(BINDING);
-        assertThat(lease.fence()).isEqualTo(273);
-        lease.requireCurrent();
+      try {
+        try (var lease = client().acquire(SCOPE, BINDING).orElseThrow()) {
+          assertThat(lease.scope()).isEqualTo(SCOPE);
+          assertThat(lease.protectedBindingId()).isEqualTo(BINDING);
+          assertThat(lease.fence()).isEqualTo(273);
+          lease.requireCurrent();
+        }
+        assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
+      } finally {
+        transcript.cancel(true);
       }
-      assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
     }
   }
 
@@ -88,13 +90,16 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
                 var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, other);
-              assertThat(input.readLine()).isEqualTo("CLOSE");
-              answer(output, "OK");
+              answer(output, "OK " + readScopedCommand(input, "CLOSE"));
               return true;
             }
           });
-      assertThat(client().acquire(SCOPE, BINDING)).isEmpty();
-      assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
+      try {
+        assertThat(client().acquire(SCOPE, BINDING)).isEmpty();
+        assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
+      } finally {
+        transcript.cancel(true);
+      }
     }
   }
 
@@ -111,18 +116,21 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
                 var output = Channels.newOutputStream(peer)) {
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               publish(output, OWNER_JSON);
-              assertThat(input.readLine()).isEqualTo("CURRENT");
-              answer(output, "OK");
-              assertThat(input.readLine()).isEqualTo("CURRENT");
+              answer(output, "OK " + readScopedCommand(input, "CURRENT"));
+              readScopedCommand(input, "CURRENT");
               answer(output, "UNAVAILABLE");
               assertThat(input.readLine()).isNull();
               return true;
             }
           });
-      try (var lease = client().acquire(SCOPE, BINDING).orElseThrow()) {
-        assertThatThrownBy(lease::requireCurrent).isInstanceOf(IllegalStateException.class);
+      try {
+        try (var lease = client().acquire(SCOPE, BINDING).orElseThrow()) {
+          assertThatThrownBy(lease::requireCurrent).isInstanceOf(IllegalStateException.class);
+        }
+        assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
+      } finally {
+        transcript.cancel(true);
       }
-      assertThat(transcript.get(10, TimeUnit.SECONDS)).isTrue();
     }
   }
 
@@ -148,6 +156,12 @@ class KindInitialGameplayLoginCoordinationQualificationTest {
     answer(output, "OK " + exact.length);
     output.write(exact);
     output.flush();
+  }
+
+  private static String readScopedCommand(BufferedReader input, String command) throws Exception {
+    String line = input.readLine();
+    assertThat(line).matches(command + " [0-9a-f]{32}");
+    return line;
   }
 
   private static void answer(OutputStream output, String line) throws Exception {

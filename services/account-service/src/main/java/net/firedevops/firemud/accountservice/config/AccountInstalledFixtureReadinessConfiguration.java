@@ -25,6 +25,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountInstalledFix
 import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksTrustedSource;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeService;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource;
+import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.InventoryUnavailableException;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.security.GrpcAuthProperties;
@@ -202,7 +203,22 @@ class AccountInstalledFixtureReadinessConfiguration {
             var tls = call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION);
             if (tls != null) {
               var peer = AccountJwtReadinessTrustBinding.identifyPeer(tls.getPeerCertificates());
-              fixture.requireReceiverPeer(service, listener.getPort(), peer);
+              try {
+                fixture.requireReceiverPeer(service, listener.getPort(), peer);
+              } catch (InventoryUnavailableException unavailable) {
+                call.close(
+                    Status.UNAVAILABLE.withDescription("Fixture validator inventory unavailable"),
+                    new Metadata());
+                return new ServerCall.Listener<>() {};
+              } catch (RuntimeException failure) {
+                if (AccountInstalledFixtureReadiness.isStorageUnavailable(failure)) {
+                  call.close(
+                      Status.UNAVAILABLE.withDescription("Fixture owner storage unavailable"),
+                      new Metadata());
+                  return new ServerCall.Listener<>() {};
+                }
+                throw failure;
+              }
               return next.startCall(call, headers);
             }
           }
