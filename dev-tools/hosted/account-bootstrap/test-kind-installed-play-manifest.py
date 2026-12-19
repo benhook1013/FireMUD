@@ -411,12 +411,15 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
     def test_game_session_capture_requires_authored_active_fixture_profile_in_pin(self):
         fallback = {"name": "SPRING_PROFILES_DEFAULT", "value": "local-fixture"}
-        for key in ("SPRING_PROFILES_ACTIVE", "spring.profiles.active"):
+        for key in ("SPRING_PROFILES_ACTIVE", "spring.profiles.active", "spring_profiles_active"):
             for selected, wrong in (("local-fixture", "default"), ("default", "local-fixture")):
                 authored = {key: selected, fallback["name"]: fallback["value"]}
                 entry = {"name": "SPRING_PROFILES_ACTIVE", "value": selected}
                 with self.subTest(key=key, selected=selected):
                     _require_retained_fixture_active_profile(authored, [entry, fallback])
+                    for spelling in ("SPRINGPROFILES_ACTIVE", "SPRINGPROFILESACTIVE"):
+                        with self.assertRaisesRegex(ValueError, "active selector in its pin"):
+                            _require_retained_fixture_active_profile(authored, [entry | {"name": spelling}, fallback])
                     with self.assertRaisesRegex(ValueError, "active selector in its pin"):
                         _require_retained_fixture_active_profile(authored, [fallback])
                     with self.assertRaisesRegex(ValueError, "active selector in its pin"):

@@ -339,32 +339,40 @@ def incompatible_fixture_spring_profile(key: str, value: str, *, installed_signe
     return False
 
 
+def fixture_profile_selector(key: str, profile: str) -> str | None:
+    """Recognize the fixture's supported Spring Boot property spellings."""
+    if key == f"spring.profiles.{profile}":
+        return ""
+    # Preserve Boot's property element boundaries; compressed tokens are not aliases.
+    env = f"SPRING_PROFILES_{profile.upper()}"
+    if key in (env, env.lower()):
+        return ""
+    match = re.fullmatch(env + r"_([0-9]+)_?", key, re.IGNORECASE | re.ASCII)
+    if not match:
+        match = re.fullmatch(r"spring\.profiles\." + profile + r"\[([0-9]+)\]", key)
+    return match.group(1) if match else None
+
+
 def preserve_local_fixture_default(projected):
     """Whether adding a fixture include would otherwise hide the authored default."""
     # An included profile is active in Spring Boot, so it makes Spring stop
     # using its defaults. Retain the explicitly selected local fixture only
     # when no authored active-profile selector was present.
-    scalar_keys = {"SPRING_PROFILES_DEFAULT", "spring.profiles.default"} & projected.keys()
-    indexed = {
-        key: value for key, value in projected.items()
-        if re.fullmatch(r"SPRING_PROFILES_DEFAULT_[0-9]+_?", key)
-    }
-    if len(scalar_keys) > 1 or (scalar_keys and indexed):
+    selectors = [(fixture_profile_selector(key, "default"), value) for key, value in projected.items()]
+    scalar = [value for index, value in selectors if index == ""]
+    indexed = [(index, value) for index, value in selectors if index not in (None, "")]
+    if len(scalar) > 1 or (scalar and indexed):
         raise ValueError("Multiple fixture default-profile selectors")
     defaults = []
-    if scalar_keys:
-        defaults = [profile.strip() for profile in projected[next(iter(scalar_keys))].split(",")]
+    if scalar:
+        defaults = [profile.strip() for profile in scalar[0].split(",")]
     elif indexed:
-        for index in range(len(indexed)):
-            values = [indexed[key] for key in (
-                f"SPRING_PROFILES_DEFAULT_{index}", f"SPRING_PROFILES_DEFAULT_{index}_",
-            ) if key in indexed]
-            if len(values) != 1:
-                raise ValueError("Fixture default-profile indexes must be contiguous and unique")
-            defaults.append(values[0].strip())
-    normalized_keys = (re.sub(r"[_.\[\]-]", "", key).upper() for key in projected)
+        values = dict(indexed)
+        if len(values) != len(indexed) or set(values) != {str(index) for index in range(len(indexed))}:
+            raise ValueError("Fixture default-profile indexes must be contiguous and unique")
+        defaults = [value.strip() for value in values.values()]
     return "local-fixture" in defaults and not any(
-        re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", key) for key in normalized_keys
+        fixture_profile_selector(key, "active") is not None for key in projected
     )
 
 
