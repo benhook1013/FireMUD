@@ -4,11 +4,10 @@ import os
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from tempfile import NamedTemporaryFile
-from threading import Timer
+from threading import Event, Timer
 
 from kind_application_owner import is_exact_terminal_evidence
-from kind_installation_hold import private_hold_socket
+from kind_installation_hold import hold_digest_identity, private_hold_socket, publish_hold_digest
 
 
 class TerminalHoldUnavailable(RuntimeError):
@@ -34,7 +33,7 @@ def serve_until_terminal(path, hold, *, operation_id, digest, verify_terminal, t
 
 
 def serve_bound_until_terminal(
-    listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5
+    listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5, stop_admission=None,
 ):
     """Serve the same private listener that the run owner verified before sealing.
 
@@ -42,12 +41,14 @@ def serve_bound_until_terminal(
     with the rest of the installed bindings before supplying the sealed hold.
     """
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
-    return _serve_serial(listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds)
+    return _serve_serial(
+        listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds, stop_admission=stop_admission,
+    )
 
 
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
-    total_seconds=120, idle_seconds=5,
+    total_seconds=120, idle_seconds=5, after_terminal=None,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
@@ -65,7 +66,7 @@ def serve_late_pinned_installation(
                 and os.path.samestat(entry, path.lstat())
             ):
                 raise TerminalHoldUnavailable("World installation socket backing changed")
-            if pin_identity is not None and _pin_identity(pin) != pin_identity:
+            if pin_identity is not None and hold_digest_identity(pin) != pin_identity:
                 raise TerminalHoldUnavailable("World installation pin changed")
 
         def verify_current():
@@ -74,31 +75,36 @@ def serve_late_pinned_installation(
             require_bound_listener()
 
         hold = custody.seal(operation_id, artifact, verify_current, installation_digest=digest)
-        pin_identity = _publish_pin(pin, digest)
+        pin_identity = publish_hold_digest(pin, digest)
 
-        # Currentness gates socket scopes, not the independently authenticated
-        # terminal proof. The exact tuple can end a quarantined hold without
-        # reviving it or granting teardown; custody checks cleanup separately.
-        return serve_bound_until_terminal(
+        # An independently authenticated terminal result may end quarantine.
+        # Offering another protected World operation still requires current custody.
+        terminal = serve_bound_until_terminal(
             listener, hold, operation_id=operation_id, digest=digest, verify_terminal=verify_terminal,
             total_seconds=total_seconds, idle_seconds=idle_seconds,
         )
-
-
-def _publish_pin(path, digest):
-    # World must see the complete record at once, and an existing pin is never replaced.
-    with NamedTemporaryFile(dir=path.parent) as pending:
-        pending.write((digest + "\n").encode("ascii"))
-        pending.flush()
-        os.fchmod(pending.fileno(), 0o400)
-        os.fsync(pending.fileno())
-        os.link(pending.name, path, follow_symlinks=False)
-    return _pin_identity(path)
-
-
-def _pin_identity(path):
-    pin = path.lstat()
-    return pin.st_dev, pin.st_ino, pin.st_uid, pin.st_mode, pin.st_size, pin.st_mtime_ns
+        if after_terminal is not None:
+            custody.require_current()
+            # First OPEN is not the end of the owner's protected World operations.
+            with custody.track_post_open_world_hold(hold):
+                finished = Event()
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-world-hold") as executor:
+                    receiver = executor.submit(
+                        serve_bound_until_terminal,
+                        listener, hold, operation_id=operation_id, digest=digest,
+                        verify_terminal=lambda: terminal if finished.is_set() else None,
+                        stop_admission=finished,
+                        total_seconds=total_seconds, idle_seconds=idle_seconds,
+                    )
+                    try:
+                        after_terminal(terminal)
+                    finally:
+                        finished.set()
+                    receiver.result()
+                if hold.uncertain:
+                    raise TerminalHoldUnavailable("World did not release an issued installation hold")
+            custody.require_current()
+        return terminal
 
 
 def _require_bounds(operation_id, digest, total, idle):
@@ -117,7 +123,7 @@ def _observe_terminal(verify_terminal, operation_id, digest, deadline):
     return terminal
 
 
-def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, idle):
+def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, idle, *, stop_admission=None):
     deadline = time.monotonic() + total
     # Join the sole receiver worker before its socket or custody goes out of scope.
     # Socket interruption bounds exchanges, not a verifier doing external I/O.
@@ -135,13 +141,16 @@ def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, 
             except TimeoutError:
                 continue
             with connection:
+                if stop_admission is not None and stop_admission.is_set():
+                    continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 timer = Timer(remaining, _interrupt, args=(connection,))
                 timer.daemon = True
                 timer.start()
-                receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining))
+                admission = {} if stop_admission is None else {'stop_admission': stop_admission}
+                receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining), **admission)
                 try:
                     while terminal is None:
                         remaining = deadline - time.monotonic()

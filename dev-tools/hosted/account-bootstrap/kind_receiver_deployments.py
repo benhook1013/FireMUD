@@ -34,6 +34,8 @@ _CAPTURE_PROFILE = "SPRING_PROFILES_INCLUDE"
 _CAPTURE_ENABLED = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED"
 _CAPTURE_REQUEST = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREREQUESTID"
 _CAPTURE_CONTROLS = {_CAPTURE_PROFILE, _CAPTURE_ENABLED, _CAPTURE_REQUEST}
+FIRST_OPEN_PROFILE = "installed-play-first-open-only"
+FIRST_OPEN_CAPTURE_SELECTOR = f"{RUNTIME_CATALOG_PROFILE},{FIRST_OPEN_PROFILE}"
 _SIGNER_READER_GID = "FIREMUD_PRE_V1_SIGNER_READER_GID"
 
 # Exact staged Deployment representation: this prefix is followed by the
@@ -68,6 +70,7 @@ def build_receiver_deployments(
     *,
     catalog_capture_request_id: UUID | None = None,
     catalog_writer_uid: int | None = None,
+    first_open_only: bool = False,
     installed_signer: bool = False,
 ) -> dict[str, dict]:
     """Render the two authored fixed Pod templates with independently pinned literal settings.
@@ -79,6 +82,8 @@ def build_receiver_deployments(
         raise ValueError("Receiver Deployments require the exact namespace and receiver pair")
     if catalog_capture_request_id is not None and namespace != "dev":
         raise ValueError("Game Session catalog capture requires the disposable dev namespace")
+    if first_open_only and catalog_capture_request_id is None:
+        raise ValueError("First OPEN requires the exact installed catalog capture")
 
     if catalog_capture_request_id is not None:
         if type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**31:
@@ -141,6 +146,7 @@ def build_receiver_deployments(
         capture = (
             catalog_capture_environment(
                 catalog_capture_request_id, environment=pin.literal_env, installed_signer=installed_signer,
+                first_open_only=first_open_only,
             )
             if name == "game-session-service" and catalog_capture_request_id is not None
             else ()
@@ -236,13 +242,13 @@ def receiver_preserves_local_fixture_default(environment) -> bool:
 
 
 def catalog_capture_environment(
-    request_id: UUID, *, environment=(), installed_signer=False,
+    request_id: UUID, *, environment=(), installed_signer=False, first_open_only: bool = False,
 ) -> tuple[dict[str, str], ...]:
     """Render narrow capture properties compatible with the signer inventory's closed env."""
     if not isinstance(request_id, UUID) or request_id.int == 0:
         raise ValueError("Game Session catalog capture requires a nonnil UUID")
-    profiles = [RUNTIME_CATALOG_PROFILE]
-    if not installed_signer and receiver_preserves_local_fixture_default(environment):
+    profiles = [FIRST_OPEN_CAPTURE_SELECTOR if first_open_only else RUNTIME_CATALOG_PROFILE]
+    if not first_open_only and not installed_signer and receiver_preserves_local_fixture_default(environment):
         profiles.append("local-fixture")
     return (
         {"name": _CAPTURE_PROFILE, "value": ",".join(profiles)},
@@ -304,6 +310,13 @@ def has_signer_reader_gid(env):
     )
 
 
+def selects_first_open_profile(entry):
+    normalized = re.sub(r"[_.-]", "", entry["name"]).upper()
+    return normalized.startswith("SPRINGPROFILES") and FIRST_OPEN_PROFILE in {
+        profile.strip() for profile in entry["value"].split(",")
+    }
+
+
 def _authored_catalog_activation(entry):
     name = re.sub(r"[_.-]", "", entry["name"]).upper()
     return name in {
@@ -354,6 +367,8 @@ def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False
         or not _ENV_DIGEST.fullmatch(pin.literal_env_sha256)
     ):
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
+    if any(entry not in capture and selects_first_open_profile(entry) for entry in env):
+        raise ValueError(f"{name} first-OPEN profile requires the exact generated capture selector")
     if any(entry not in capture and _authored_catalog_activation(entry) for entry in env):
         raise ValueError(f"{name} runtime catalog activation requires the explicit fixture opt-in")
     # The signer stage independently validates the exact authored ACTIVE value.

@@ -103,7 +103,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(13);
+      assertThat(catalog.catalogEpoch()).isEqualTo(14);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -213,7 +213,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.1",
               "catalog-installation:1065.2",
               "catalog-installation:1066",
-              "catalog-installation:1066.1")
+              "catalog-installation:1066.1",
+              "catalog-installation:1067")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -227,7 +228,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.1:")
                   || identity.contains(":1065.2:")
                   || identity.contains(":1066:")
-                  || identity.contains(":1066.1:"));
+                  || identity.contains(":1066.1:")
+                  || identity.contains(":1067:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -343,7 +345,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(14);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -464,7 +466,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           "INSERT INTO "
               + f.history
               + "(installed_rank,version,description,type,script,checksum,installed_by,execution_time,success)"
-              + " VALUES(10000,'1067','controlled later migration','SQL','V1067__probe.sql',1,current_user,0,true)");
+              + " VALUES(10000,'1099','controlled later migration','SQL','V1099__probe.sql',1,current_user,0,true)");
       assertThatThrownBy(() -> f.owner().readExact(original.request()))
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
     }
@@ -483,7 +485,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.1",
               "1065.2",
               "1066",
-              "1066.1")) {
+              "1066.1",
+              "1067")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -528,7 +531,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(13);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(14);
     }
   }
 
@@ -1276,6 +1279,54 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void ordinaryStopUpgradeFrom1066Point1SealsAndPreservesPriorEvidence() {
+    try (Fixture f = fixture("1066.1")) {
+      f.populatePredecessor();
+      var original = f.owner().capture(request());
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
+      var before = f.rows(f.tables());
+      before.remove(f.history);
+      before.remove(EPOCHS);
+      before.put("game_instances", f.gameInstanceRowsWithoutStopColumns());
+      var history = f.historyRows(false);
+
+      migration(f.source, f.schema, f.history, "1067").migrate();
+
+      var after = f.rows(before.keySet());
+      after.put("game_instances", f.gameInstanceRowsWithoutStopColumns());
+      assertThat(after).isEqualTo(before);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 1);
+      assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
+      assertThat(f.evidence(original.request()))
+          .isEqualTo(GameSessionRuntimeFamilyCatalogCodec.evidenceBytes(original));
+      assertThatThrownBy(() -> f.owner().readExact(original.request()))
+          .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+      assertThat(f.count("game_instances")).isPositive();
+      assertThat(
+              f.dsl.fetchCount(
+                  org.jooq.impl.DSL.table("game_instances"),
+                  org.jooq.impl.DSL.condition(
+                      "stop_request_id IS NOT NULL OR stop_expected_active_epoch IS NOT NULL")))
+          .isZero();
+
+      var current = f.owner().capture(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(14);
+      assertThat(current.catalog().schemaFacts())
+          .anyMatch(fact ->
+              fact.kind() == FactKind.COLUMN
+                  && fact.identity().equals("game_instances.stop_request_id"))
+          .anyMatch(fact ->
+              fact.kind() == FactKind.COLUMN
+                  && fact.identity().equals("game_instances.stop_expected_active_epoch"))
+          .anyMatch(fact ->
+              fact.kind() == FactKind.MIGRATION
+                  && fact.identity().equals("catalog-installation:1067"));
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+      migration(f.source, f.schema, f.history, "1067").validate();
+    }
+  }
+
+  @Test
   void historicalFinalObservationUpgradePreservesPopulatedV1065Point1AndSealsCurrentCatalog() {
     try (Fixture f = fixture("1065.1")) {
       f.populatePredecessor();
@@ -1710,6 +1761,18 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 .get(0, String.class));
       }
       return result;
+    }
+
+    String gameInstanceRowsWithoutStopColumns() {
+      return dsl.fetchSingle(
+              """
+              SELECT coalesce(jsonb_agg(row_image ORDER BY row_image::text), '[]'::jsonb)::text
+              FROM (
+                SELECT to_jsonb(t) - 'stop_request_id' - 'stop_expected_active_epoch' AS row_image
+                FROM game_instances t
+              ) retained
+              """)
+          .get(0, String.class);
     }
 
     Map<String, String> classificationRows() {

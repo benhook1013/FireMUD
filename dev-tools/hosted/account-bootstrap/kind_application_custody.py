@@ -7,14 +7,17 @@ background tools or external actors that authority. These helpers do not
 establish host isolation, create a cluster, or authorize an existing one.
 """
 
+import hashlib
 import re
 import socket
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock, RLock
 
 from kind_application_owner import KindApplicationOwner, KindApplicationOwnerUnavailable
 from kind_installation_hold import KindInstallationHold
+from kind_login_coordination_hold import CoordinationProtection, PrivateCoordinationSocket
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
@@ -33,10 +36,14 @@ class _GuardedHold:
         self._hold = hold
         self._scope_lock = scope_lock
 
-    def serve(self, connection: socket.socket, *, idle_seconds: float = 120) -> None:
+    @property
+    def uncertain(self) -> bool:
+        return self._hold.uncertain
+
+    def serve(self, connection: socket.socket, *, idle_seconds: float = 120, stop_admission=None) -> None:
         # Exclude authenticated terminal teardown even between CURRENT queries.
         with self._scope_lock:
-            self._hold.serve(connection, idle_seconds=idle_seconds)
+            self._hold.serve(connection, idle_seconds=idle_seconds, stop_admission=stop_admission)
 
 
 class FixtureInstallationCustody:
@@ -58,6 +65,10 @@ class FixtureInstallationCustody:
         self._owner: KindApplicationOwner | None = None
         self._digest = installation_digest
         self._verify_current: Callable[[], None] | None = None
+        self._coordination_hold: KindInstallationHold | None = None
+        self._world_hold: _GuardedHold | None = None
+        self._post_open_world_active = False
+        self._post_open_world_uncertain = False
 
     def mutate_installation(self, operation: Callable[[], object]) -> object:
         with self._lock:
@@ -96,7 +107,24 @@ class FixtureInstallationCustody:
             self._owner = owner
             self._verify_current = verify_exclusive_installation
             self._phase = "sealed"
-            return _GuardedHold(hold, self._scope_lock)
+            self._world_hold = _GuardedHold(hold, self._scope_lock)
+            return self._world_hold
+
+    @contextmanager
+    def track_post_open_world_hold(self, hold: _GuardedHold):
+        """Keep an exact later World scope separate from first-OPEN cleanup evidence."""
+        with self._scope_lock, self._lock:
+            _require(self._phase == "sealed" and hold is self._world_hold
+                     and not self._post_open_world_active, "post-OPEN World hold is unavailable")
+            _require(not hold.uncertain, "post-OPEN work requires a clean World release")
+            self._post_open_world_active = True
+        try:
+            yield
+        finally:
+            with self._scope_lock, self._lock:
+                if hold.uncertain:
+                    self._post_open_world_uncertain = True
+                self._post_open_world_active = False
 
     def require_current(self) -> None:
         with self._lock:
@@ -108,12 +136,59 @@ class FixtureInstallationCustody:
                 self._phase = "quarantined"
                 raise
 
+    def bind_initial_login_coordination(
+        self,
+        endpoint: PrivateCoordinationSocket,
+        protection: CoordinationProtection,
+        read_redis_owner: Callable[[], CoordinationProtection],
+    ) -> _GuardedHold:
+        """Issue one listener for the configured Redis binding of this sealed installation.
+
+        The installer pins protection from retained installation evidence. Its
+        owner readback must confirm continued control of primary, replica and
+        backing state, excluding every reset, restore and promotion path.
+        All owner mutations still use this custody, including terminal teardown.
+        """
+        with self._scope_lock, self._lock:
+            _require(self._phase == "sealed", "installation is not held")
+            _require(self._coordination_hold is None, "initial LOGIN Coordination hold is already bound")
+            _require(protection.scope.run_id == self._run_id
+                     and protection.installation_digest == self._digest,
+                     "Coordination protection differs from the sealed installation")
+            artifact = protection.artifact()
+
+            def require_protection_current() -> None:
+                try:
+                    endpoint.require_current()
+                    self.require_current()
+                    current = read_redis_owner()
+                    _require(type(current) is CoordinationProtection and current == protection,
+                             "retained Coordination protection changed")
+                    endpoint.require_current()
+                except Exception:
+                    with self._lock:
+                        self._phase = "quarantined"
+                    raise
+
+            require_protection_current()
+            digest = f"sha256:{hashlib.sha256(artifact).hexdigest()}"
+            endpoint.publish_digest(digest)
+            hold = KindInstallationHold(artifact, digest, require_protection_current)
+            self._coordination_hold = hold
+            return _GuardedHold(hold, self._scope_lock)
+
     def cleanup(self, verify_terminal: Callable[[], tuple[str, str, str]],
                 remove_installation: Callable[[], None]) -> None:
         """Use exact terminal evidence; removals must tolerate partial completion."""
         with self._scope_lock, self._lock:
             _require(self._phase in ("sealed", "quarantined", "removing") and self._owner is not None,
                      "installation cannot be cleaned")
+            # World can be terminal before an Account dispatch under a Redis lease.
+            # Its receipt cannot prove a disconnected caller finished that work.
+            _require(self._coordination_hold is None or not self._coordination_hold.uncertain,
+                     "installation cannot be cleaned after an uncertain Coordination release")
+            _require(not self._post_open_world_active and not self._post_open_world_uncertain,
+                     "installation cannot be cleaned with an active or uncertain post-OPEN World hold")
             terminal = verify_terminal()
             _require(type(terminal) is tuple and len(terminal) == 3,
                      "exact terminal evidence is required")

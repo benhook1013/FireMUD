@@ -1,8 +1,10 @@
 import hashlib
+import os
 import socket
 import unittest
 from collections import namedtuple
 from contextlib import nullcontext
+from hashlib import sha256
 from io import BytesIO
 from itertools import chain, repeat
 from pathlib import Path
@@ -18,6 +20,11 @@ from kind_serial_hold import (
     serve_bound_until_terminal,
     serve_late_pinned_installation,
 )
+
+
+def _socket_test_directory():
+    # Keep the AF_UNIX path short without sharing a socket directory.
+    return TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
 
 
 class Listener:
@@ -96,6 +103,66 @@ class SerialHoldTest(unittest.TestCase):
             exact,
         )
 
+    def test_completion_while_accepting_does_not_dispatch_a_new_scope(self):
+        finished = Event()
+        exact = ("op", "digest", "committed")
+
+        class CompletingListener(Listener):
+            def accept(self):
+                finished.set()
+                return super().accept()
+
+        hold = Hold()
+        self.assertEqual(
+            _serve_serial(
+                CompletingListener(nullcontext()), hold, "op", "digest",
+                lambda: exact if finished.is_set() else None, 2, 0.25,
+                stop_admission=finished,
+            ),
+            exact,
+        )
+        self.assertEqual(hold.scopes, [])
+
+    def test_completion_stops_fresh_scope_but_drains_issued_scope(self):
+        artifact = b"ordinary inert fixture bytes"
+        digest = "sha256:" + sha256(artifact).hexdigest()
+        challenge = b"0" * 31 + b"1"
+
+        def run_case(finish_during_verification):
+            finished = Event()
+            replies = []
+
+            class ScriptedConnection(nullcontext):
+                def settimeout(self, value):
+                    pass
+
+                def makefile(self, mode):
+                    return BytesIO(b"ACQUIRE\nCURRENT " + challenge + b"\nCLOSE " + challenge + b"\n")
+
+                def sendall(self, reply):
+                    replies.append(reply)
+                    if not finish_during_verification and reply.startswith(b"OK "):
+                        finished.set()
+
+            def require_current():
+                if finish_during_verification:
+                    finished.set()
+
+            hold = KindInstallationHold(artifact, digest, require_current)
+            hold.serve(ScriptedConnection(), stop_admission=finished)
+            self.assertTrue(finished.is_set())
+            self.assertFalse(hold.uncertain)
+            expected = [b"UNAVAILABLE\n"] if finish_during_verification else [
+                f"OK {len(artifact)}\n".encode() + artifact,
+                b"OK CURRENT " + challenge + b"\n",
+                b"OK CLOSE " + challenge + b"\n",
+            ]
+            self.assertEqual(replies, expected)
+
+        for finish_during_verification in (True, False):
+            with self.subTest(finish_during_verification=finish_during_verification):
+                run_case(finish_during_verification)
+
     def test_two_clean_scopes_on_one_listener_then_exact_terminal(self):
         artifact = b"exact inert fixture bytes"
         digest = "sha256:" + hashlib.sha256(artifact).hexdigest()
@@ -118,7 +185,7 @@ class SerialHoldTest(unittest.TestCase):
                 pass
 
             def makefile(self, mode):
-                return BytesIO(b"ACQUIRE\nCLOSE " + self.challenge + b"\n")
+                return BytesIO(b"ACQUIRE\nCURRENT " + self.challenge + b"\nCLOSE " + self.challenge + b"\n")
 
             def sendall(self, reply):
                 self.replies.append(reply)
@@ -143,12 +210,16 @@ class SerialHoldTest(unittest.TestCase):
         for scope in (register, launch):
             self.assertEqual(
                 scope.replies,
-                [f"OK {len(artifact)}\n".encode() + artifact, b"OK CLOSE " + scope.challenge + b"\n"],
+                [
+                    f"OK {len(artifact)}\n".encode() + artifact,
+                    b"OK CURRENT " + scope.challenge + b"\n",
+                    b"OK CLOSE " + scope.challenge + b"\n",
+                ],
             )
 
     def test_uses_the_open_listener_after_the_owner_seals_its_inode(self):
         exact = ("op", "digest", "committed")
-        with TemporaryDirectory() as directory:
+        with _socket_test_directory() as directory:
             path = Path(directory).resolve() / "installation.sock"
             with private_hold_socket(path) as listener:
                 sealed_inode = path.lstat().st_ino
@@ -186,7 +257,7 @@ class SerialHoldTest(unittest.TestCase):
                 self._assert_quarantine_terminal(artifact, digest, exact, proof)
 
     def _assert_quarantine_terminal(self, artifact, digest, exact, proof):
-        with TemporaryDirectory() as directory:
+        with _socket_test_directory() as directory:
             path = Path(directory) / "installation.sock"
             custody = FixtureInstallationCustody("run", digest)
             reads = iter((True, False))
@@ -255,6 +326,46 @@ class SerialHoldTest(unittest.TestCase):
         ):
             clock.monotonic.side_effect = chain((0, 0, 0, 0), repeat(4))
             _serve_serial(Listener(), Hold(), "op", "digest", lambda: None, 3, 1)
+
+    def test_preserves_the_verified_world_socket_through_the_post_open_continuation(self):
+        artifact = b"exact installed fixture bytes"
+        digest = "sha256:" + sha256(artifact).hexdigest()
+        exact = ("op", digest, "committed")
+        custody = FixtureInstallationCustody("run")
+        with _socket_test_directory() as directory:
+            path = Path(directory).resolve() / "installation.sock"
+            seen = []
+
+            def verify_installation(observed, socket_path):
+                self.assertEqual(observed, artifact)
+                self.assertEqual(socket_path, path)
+                seen.append(path.lstat().st_ino)
+
+            def continue_after_open(outcome):
+                self.assertEqual(outcome, exact)
+                custody.require_current()
+                self.assertEqual(path.lstat().st_ino, seen[0])
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as receiver:
+                    receiver.settimeout(2)
+                    receiver.connect(str(path))
+                    with receiver.makefile("rb") as stream:
+                        receiver.sendall(b"ACQUIRE\n")
+                        self.assertEqual(stream.readline(), f"OK {len(artifact)}\n".encode())
+                        self.assertEqual(stream.read(len(artifact)), artifact)
+                        current = b"0" * 31 + b"1"
+                        close = b"0" * 31 + b"2"
+                        receiver.sendall(b"CURRENT " + current + b"\n")
+                        self.assertEqual(stream.readline(), b"OK CURRENT " + current + b"\n")
+                        receiver.sendall(b"CLOSE " + close + b"\n")
+                        self.assertEqual(stream.readline(), b"OK CLOSE " + close + b"\n")
+
+            self.assertEqual(serve_late_pinned_installation(
+                path, custody, artifact, operation_id="op", digest=digest,
+                verify_installation=verify_installation, verify_terminal=lambda: exact,
+                after_terminal=continue_after_open,
+            ), exact)
+            self.assertGreaterEqual(len(seen), 3)
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":

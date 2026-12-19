@@ -95,7 +95,11 @@ public final class FixedDemoCatalogObserver {
 
   static Installation installation(String expectedWorkload, Map<String, String> environment)
       throws IOException {
-    if (!Set.of("automation-scripting-service", "social-groups-service").contains(expectedWorkload)
+    if (!Set.of(
+                "automation-scripting-service",
+                "entity-management-service",
+                "social-groups-service")
+            .contains(expectedWorkload)
         || !"true".equals(environment.get("FIREMUD_SMOKE_FIXED_DEMO_OBSERVER_ENABLED"))
         || !"dev".equals(environment.get("FIREMUD_GRPC_WORKLOAD_NAMESPACE"))) {
       throw unavailable();

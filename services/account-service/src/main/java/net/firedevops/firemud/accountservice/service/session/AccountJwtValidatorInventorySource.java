@@ -95,7 +95,7 @@ public final class AccountJwtValidatorInventorySource {
    * or unpinned state is returned as one redacted failure; no Kubernetes response body is retained.
    */
   public InventorySnapshot observe() {
-    return observeInternal(null);
+    return observeInternal(null, true);
   }
 
   /**
@@ -105,14 +105,20 @@ public final class AccountJwtValidatorInventorySource {
    * before they can satisfy a promotion proof.
    */
   public InventorySnapshot observe(ObservationContext observationContext) {
-    return observeInternal(Objects.requireNonNull(observationContext));
+    Objects.requireNonNull(observationContext);
+    return observeInternal(
+        observationContext, observationContext.purpose().requiresOrdinaryReady());
   }
 
-  private InventorySnapshot observeInternal(ObservationContext observationContext) {
+  /** Pins the existing operation to an inventory whose ordinary rollout has already completed. */
+  public InventorySnapshot observeReady(ObservationContext observationContext) {
+    return observeInternal(Objects.requireNonNull(observationContext), true);
+  }
+
+  private InventorySnapshot observeInternal(
+      ObservationContext observationContext, boolean requireOrdinaryReady) {
     ProtectedInventory expected =
         inventoryBinding.current().orElseThrow(InventoryUnavailableException::new);
-    boolean requireOrdinaryReady =
-        observationContext == null || observationContext.purpose().requiresOrdinaryReady();
     try (ApiOperation operation = apiBinding.beginOperation()) {
       ParsedBinding api = operation.binding();
       if (!expected.matchesApiBinding(api)) {

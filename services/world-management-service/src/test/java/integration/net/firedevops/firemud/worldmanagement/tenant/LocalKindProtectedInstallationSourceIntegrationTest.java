@@ -154,7 +154,7 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
   private static Stream<Arguments> invalidAcquisitionReplies() {
     return Stream.of(
         Arguments.of("OK\n", "Invalid acquisition acknowledgement"),
-        Arguments.of("OK 4194305\n", "Artifact exceeds the World parser byte limit"),
+        Arguments.of("OK 4194305\n", "Fixture lease record exceeds its parser byte limit"),
         Arguments.of("OK 2\nx", "Owner closed the connection during an exchange"),
         Arguments.of("OK 1\nx", "Artifact digest differs from the required pin"));
   }
@@ -239,8 +239,21 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
                 .hasRootCauseMessage("Invalid hold acknowledgement");
             assertThatThrownBy(held::exactArtifactBytes)
                 .isInstanceOf(RegistryUnavailableException.class)
-                .hasMessage("Local owner hold is closed");
-            assertHealthyReplacement(source);
+                .hasRootCauseMessage("Local owner hold is closed");
+            try (var replacement = source.acquireCurrent()) {
+              assertThatThrownBy(held::requireCurrent)
+                  .isInstanceOf(RegistryUnavailableException.class)
+                  .hasRootCauseMessage("Local owner hold is closed");
+              assertThatThrownBy(source::acquireCurrent)
+                  .isInstanceOf(RegistryUnavailableException.class)
+                  .hasMessage("Local owner hold is busy");
+              held.close();
+              assertThatThrownBy(source::acquireCurrent)
+                  .isInstanceOf(RegistryUnavailableException.class)
+                  .hasMessage("Local owner hold is busy");
+              assertThat(replacement.exactArtifactBytes()).isEqualTo(ARTIFACT);
+              replacement.requireCurrent();
+            }
           }
         });
   }

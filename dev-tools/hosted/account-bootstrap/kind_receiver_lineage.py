@@ -8,14 +8,19 @@ from ipaddress import ip_address
 from types import MappingProxyType
 
 from kind_application_custody import matches_pinned_runtime_image
-from kind_application_manifest import (
-    RECEIVER_COMMAND,
-    RECEIVER_IDENTITY_ENV,
+from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV
+from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
+from kind_first_open_storage import (
+    FIRST_OPEN_READINESS_COMMAND,
+    first_open_database_reference,
+    first_open_storage_environment,
 )
 from kind_receiver_deployments import (
     _STAGED_READINESS_PREFIX,
+    FIRST_OPEN_CAPTURE_SELECTOR,
     _has_authored_readiness_probe,
     has_signer_reader_gid,
+    selects_first_open_profile,
     stage_protected_pod_uid,
     valid_receiver_startup_projection,
 )
@@ -36,6 +41,8 @@ class ReceiverPin:
     image: str
     literal_env_sha256: str
     pods: dict[str, tuple[str, str]]  # Pod UID -> (canonical IP, container incarnation ID)
+    coordination_credential: bool = False
+    first_open_credential: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,6 +209,23 @@ def _verify_container(spec, workload, pin):
     if installed_account:
         _require(env[:2] == RECEIVER_IDENTITY_ENV)
     literals = env[2:] if staged or installed_account else env
+    ca_prefix = receiver_coordination_prefix(workload) + "INSTALLED_CA_"
+    _require(type(pin.coordination_credential) is bool and type(pin.first_open_credential) is bool)
+    expected_references = []
+    if pin.coordination_credential:
+        expected_references.append(receiver_coordination_reference(workload))
+    if pin.first_open_credential:
+        _require(staged and _readiness_command(container) == FIRST_OPEN_READINESS_COMMAND)
+        expected_references.append(first_open_database_reference())
+    if expected_references:
+        count = len(expected_references)
+        _require(literals[-count:] == expected_references)
+        literals = literals[:-count]
+    _require(
+        {entry["name"] for entry in literals if isinstance(entry.get("name"), str)
+             and entry["name"].startswith(ca_prefix)}
+        == ({ca_prefix + "PEM_BASE64", ca_prefix + "SHA256"} if pin.coordination_credential else set())
+    )
     _require(
         all(
             entry.keys() in ({"name"}, {"name", "value"})
@@ -212,6 +236,12 @@ def _verify_container(spec, workload, pin):
     )
     literals = [{"name": entry["name"], "value": entry.get("value", "")} for entry in literals]
     _require(any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in literals))
+    environment = {entry["name"]: entry["value"] for entry in literals}
+    first_open_selectors = [entry for entry in literals if selects_first_open_profile(entry)]
+    expected_selector = {"name": "SPRING_PROFILES_INCLUDE", "value": FIRST_OPEN_CAPTURE_SELECTOR}
+    _require(first_open_selectors == ([expected_selector] if pin.first_open_credential else []))
+    if pin.first_open_credential:
+        _require(all(environment.get(name) == value for name, value in first_open_storage_environment().items()))
     if workload == "account-service":
         _require(has_signer_reader_gid(literals))
     raw = json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()
@@ -240,6 +270,9 @@ def verify_receiver_lineages(
     """
     _require(bool(namespace_uid) and bool(node_uid) and set(pins) == _RECEIVERS and set(observed) == _RECEIVERS)
     pins = {name: _snapshot_pin(pin) for name, pin in pins.items()}
+    _require(namespace == "dev" or not any(
+        pin.coordination_credential or pin.first_open_credential for pin in pins.values()
+    ))
     deployments = frozenset(pin.deployment_uid for pin in pins.values())
     _require(len(deployments) == 2 and all(deployments))
 

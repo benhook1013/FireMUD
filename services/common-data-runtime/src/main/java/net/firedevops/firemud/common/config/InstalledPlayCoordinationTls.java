@@ -22,8 +22,14 @@ import org.springframework.core.env.Environment;
 
 /** Immutable trust handoff for the private Coordination connections of installed Kind PLAY. */
 public final class InstalledPlayCoordinationTls {
+  private static final String FIRST_OPEN_ONLY = "installed-play-first-open-only";
   private static final Set<String> PROFILES =
-      Set.of("installed-play-kind", "dev", "local-fixture", "run-owned-kind-runtime-catalog");
+      Set.of(
+          "installed-play-kind",
+          "dev",
+          "local-fixture",
+          "run-owned-kind-runtime-catalog",
+          FIRST_OPEN_ONLY);
   private static final Pattern PEM =
       Pattern.compile(
           "\\A-----BEGIN CERTIFICATE-----\\r?\\n([A-Za-z0-9+/=\\r\\n]+)-----END CERTIFICATE-----\\r?\\n?\\z");
@@ -35,13 +41,16 @@ public final class InstalledPlayCoordinationTls {
       RedisURI uri, Environment environment, String caPemBase64, String expectedSha256) {
     Set<String> activeProfiles = Set.copyOf(Arrays.asList(environment.getActiveProfiles()));
     if (caPemBase64.isEmpty() && expectedSha256.isEmpty()) {
-      if (activeProfiles.contains("installed-play-kind")) {
+      if (activeProfiles.contains("installed-play-kind")
+          || activeProfiles.contains(FIRST_OPEN_ONLY)) {
         throw rejected();
       }
       return Optional.empty();
     }
     if (!activeProfiles.contains("installed-play-kind")
         || !PROFILES.containsAll(activeProfiles)
+        || (activeProfiles.contains(FIRST_OPEN_ONLY)
+            && !"game-session-service".equals(environment.getProperty("spring.application.name")))
         || !"dev".equals(environment.getProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE"))
         || !uri.isSsl()
         || uri.isStartTls()

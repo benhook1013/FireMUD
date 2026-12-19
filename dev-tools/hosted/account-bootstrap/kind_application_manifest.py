@@ -100,6 +100,8 @@ FILE_REFERENCES = {
     INITIAL_ADMISSION_CAPABILITY,
     "run:signer/account-jwt-api/validator-inventory.json",
 }
+GAME_DESIGN_TLS_REFERENCE = "run:certificates/workloads/game-design-service"
+GAME_DESIGN_TLS_FILES = ("ca.crt", "client.crt", "client.key")
 # The Compose default network exposes these listeners to peers without publishing them.
 INTERNAL_TCP_PORTS = {
     "account-service": [6565],
@@ -592,6 +594,23 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots, resour
         if volume is None:
             raise ValueError(f"{name} is missing a resolved volume")
         entry = {"name": identifier, "mountPath": target, "readOnly": mount["readOnly"]}
+        if name == "game-design-service" and reference == GAME_DESIGN_TLS_REFERENCE:
+            # The source owner opens its pinned CA without following symlinks. A
+            # directory-mounted Kubernetes projection publishes symbolic links.
+            if target != "/app/certs" or not entry["readOnly"]:
+                raise ValueError("Game Design requires its exact read-only TLS directory")
+            modes = _require_projected_mtls_readability(name, volume, service.get("user"), resources)
+            if modes is None:
+                raise ValueError(f"{name} requires a read-only projected TLS file")
+            for filename in GAME_DESIGN_TLS_FILES:
+                mode = modes[filename]
+                if not mode & 0o400 or mode & 0o222:
+                    raise ValueError(
+                        f"{name} requires a read-only projected TLS file; "
+                        "set the projection defaultMode or item mode to 0444"
+                    )
+                mounts.append({**entry, "mountPath": f"{target}/{filename}", "subPath": filename})
+            continue
         if reference == INITIAL_ADMISSION_CAPABILITY and not mount["readOnly"]:
             raise ValueError(f"{name} requires a read-only initial-admission capability mount")
         if reference in FILE_REFERENCES:
@@ -600,8 +619,9 @@ def _pod_mounts(name, service, plan, references, declared_volumes, roots, resour
             _require_projected_mtls_readability(name, volume, service.get("user"), resources)
         mounts.append(entry)
     if (
-        len(compose_mounts) != len(mounts)
-        or len(by_target) != len(mounts)
+        len(compose_mounts) != len(plan["mounts"])
+        or by_target.keys() != {mount["target"] for mount in plan["mounts"]}
+        or len({mount["mountPath"] for mount in mounts}) != len(mounts)
         or set(by_name) != {m["name"] for m in mounts}
     ):
         raise ValueError(f"{name} requires exact mapped and resolved mount coverage")
@@ -653,6 +673,7 @@ def _require_projected_mtls_readability(name, volume, compose_user, resources):
     modes = projected_file_modes(volume, resources)
     if any(not modes.get(path, 0) & read_bit for path in ("client.crt", "client.key", "ca.crt")):
         raise ValueError(f"{name} requires readable projected mTLS files for the configured user")
+    return modes
 
 
 def _projected_file(name, reference, volume):
