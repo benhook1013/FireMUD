@@ -8,7 +8,7 @@ ROOT_DIR="$(git rev-parse --show-toplevel)"
 
 MINIO_MANIFEST="$ROOT_DIR/k8s/velero/minio.yaml"
 VALUES_FILE="$ROOT_DIR/k8s/velero/values-minio.yaml"
-VELERO_CHART_VERSION=12.2.5
+VELERO_CHART_VERSION=12.2.6
 MINIO_ROOT_USER_DEFAULT="firemud-local-minio"
 MINIO_ROOT_USER_WAS_SET=false
 MINIO_ROOT_PASSWORD_WAS_SET=false
