@@ -222,7 +222,7 @@ class CommonSecurityAutoConfigurationTest {
             assertThat(issuer.parseToken(syntheticGameSessionToken).getPayload().getSubject())
                 .isEqualTo("fixture-subject");
 
-            firstOpenContexts.run(second -> {
+            gameSessionContexts.run(second -> {
               assertThat(second).hasSingleBean(JwtUtil.class);
               assertThatThrownBy(
                       () -> second.getBean(JwtUtil.class).parseToken(syntheticGameSessionToken))

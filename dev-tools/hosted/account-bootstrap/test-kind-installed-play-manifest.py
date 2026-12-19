@@ -787,14 +787,14 @@ class InstalledPlayManifestTest(unittest.TestCase):
             "inputBindings": {"configurations": []},
             "members": [{"ownership": "RUNTIME_OWNER", "families": []}],
         }).encode())
-        callbacks = {"verify_installation": Mock(), "verify_terminal": Mock()}
+        callbacks = {"verify_installation": Mock(), "read_first_open_sql": Mock()}
         custody = Mock()
         socket_path = Path(WORLD_SOCKET_PATH)
 
         def serve(stages):
             return serve_installed_play_fixture(
                 custody, manifest, stages, b"fixture declarations", socket_path=socket_path,
-                operation_id="fixture-operation", **callbacks,
+                operation_id=UUID("11111111-1111-4111-8111-111111111111"), **callbacks,
             )
 
         with (
@@ -815,6 +815,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             self.assertIs(serve(applied), hold.return_value)
             producer.assert_called_once_with(raw, b"fixture declarations")
             hold.assert_called_once()
+            callbacks["read_first_open_sql"].assert_not_called()
             served = hold.call_args.args[2]
             self.assertEqual(json.loads(served)["manifest_sha256"], sha256(raw).hexdigest())
             self.assertEqual(hold.call_args.kwargs["digest"], "sha256:" + sha256(served).hexdigest())

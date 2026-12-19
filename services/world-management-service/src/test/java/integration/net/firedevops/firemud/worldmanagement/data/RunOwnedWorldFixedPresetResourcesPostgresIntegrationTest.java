@@ -1165,6 +1165,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(topologyCount).isEqualTo(6);
     var request = UUID.randomUUID().toString();
     var digest = "sha256:" + "0".repeat(64);
+    long acknowledgementsBefore =
+        scalarLong("SELECT count(*) FROM world_runtime_termination_owner_ack");
     assertThatThrownBy(() ->
             dsl.fetch(
                 cleanup,
@@ -1196,7 +1198,13 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 privateKeys.gameInstanceId()))
         .hasMessageContaining("Exact TERMINATING World lifecycle required");
     assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
-    assertThat(scalarLong("SELECT count(*) FROM world_runtime_termination_owner_ack")).isZero();
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id = ?",
+                identity.canonicalGameInstanceId()))
+        .isZero();
+    assertThat(scalarLong("SELECT count(*) FROM world_runtime_termination_owner_ack"))
+        .isEqualTo(acknowledgementsBefore);
     assertThat(
             scalarLong(
                 "SELECT count(*) FROM room_instance WHERE tenant_id=? AND game_instance_id=?",
@@ -1304,7 +1312,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
           .isZero();
     }
     assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
-    assertThat(scalarLong("SELECT count(*) FROM world_runtime_termination_owner_ack")).isEqualTo(1);
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id = ?",
+                instance))
+        .isEqualTo(1);
     assertThatThrownBy(() ->
             dsl.execute(
                 "UPDATE world_instance SET status='TERMINATED', lifecycle_epoch=4, "
