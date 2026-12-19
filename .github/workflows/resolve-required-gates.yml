@@ -13,6 +13,7 @@ permissions:
 concurrency:
   group: required-gate-resolution-${{ github.event.workflow_run.workflow_id }}-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   resolve:

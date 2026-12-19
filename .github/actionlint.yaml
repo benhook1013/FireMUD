@@ -20,6 +20,9 @@ paths:
       - 'unexpected key "queue" for "concurrency" section'
       # Provider-supported job cache permissions validated by the runtime image contract.
       - 'unexpected key "cache-mode" for "job" section'
+  .github/workflows/resolve-required-gates.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/license-scan.yml:
     ignore:
       # Provider-supported job cache permissions validated by the license workflow contract.
