@@ -66,7 +66,7 @@ def serve_until_terminal(path, hold, *, operation_id, digest, verify_terminal, t
 
 def serve_bound_until_terminal(
     listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5,
-    terminal_deadline=False, stop_admission=None,
+    terminal_deadline=False, current_deadline=False, stop_admission=None,
 ):
     """Serve the same private listener that the run owner verified before sealing.
 
@@ -75,15 +75,18 @@ def serve_bound_until_terminal(
     """
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
     return _serve_serial(listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds,
-                         terminal_deadline=terminal_deadline, stop_admission=stop_admission)
+                         terminal_deadline=terminal_deadline, current_deadline=current_deadline,
+                         stop_admission=stop_admission)
 
 
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
-    total_seconds=120, idle_seconds=5, after_terminal=None, terminal_deadline=False,
+    total_seconds=120, idle_seconds=5, after_terminal=None, after_receiver=None, terminal_deadline=False,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
+    if after_receiver is not None and after_terminal is None:
+        raise ValueError("Post-receiver work requires a bounded post-OPEN continuation")
     pin = path.with_name("expected-digest")
     if os.path.lexists(pin):
         raise TerminalHoldUnavailable("World installation pin already exists")
@@ -114,6 +117,7 @@ def serve_late_pinned_installation(
         terminal = serve_bound_until_terminal(
             listener, hold, operation_id=operation_id, digest=digest, verify_terminal=verify_terminal,
             total_seconds=total_seconds, idle_seconds=idle_seconds, terminal_deadline=terminal_deadline,
+            current_deadline=terminal_deadline,
         )
         if after_terminal is not None:
             custody.require_current()
@@ -124,18 +128,25 @@ def serve_late_pinned_installation(
                     receiver = executor.submit(
                         serve_bound_until_terminal,
                         listener, hold, operation_id=operation_id, digest=digest,
+                        # Completion is a local no-argument sentinel, not a second native terminal read.
                         verify_terminal=lambda: terminal if finished.is_set() else None,
                         stop_admission=finished,
                         total_seconds=total_seconds, idle_seconds=idle_seconds,
+                        current_deadline=terminal_deadline,
                     )
                     try:
                         after_terminal(terminal)
                     finally:
                         finished.set()
-                    receiver.result()
+                        receiver.result()
                 if hold.uncertain:
                     raise TerminalHoldUnavailable("World did not release an issued installation hold")
             custody.require_current()
+            # No further World scopes are served. Keep the exact installation sealed
+            # through the separate owner stage and revalidate custody before returning.
+            if after_receiver is not None:
+                after_receiver(terminal)
+                custody.require_current()
         return terminal
 
 
@@ -156,7 +167,8 @@ def _observe_terminal(verify_terminal, operation_id, digest, deadline, *, termin
 
 
 def _serve_serial(
-    listener, hold, operation_id, digest, verify_terminal, total, idle, *, terminal_deadline=False, stop_admission=None,
+    listener, hold, operation_id, digest, verify_terminal, total, idle, *,
+    terminal_deadline=False, current_deadline=False, stop_admission=None,
 ):
     deadline = time.monotonic() + total
     # Join the sole receiver worker before its socket or custody goes out of scope.
@@ -184,7 +196,7 @@ def _serve_serial(
                 timer.daemon = True
                 timer.start()
                 admission = {} if stop_admission is None else {'stop_admission': stop_admission}
-                if terminal_deadline:
+                if current_deadline or terminal_deadline:
                     receiver = executor.submit(_serve_current, hold, connection, min(idle, remaining), deadline, **admission)
                 else:
                     receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining), **admission)

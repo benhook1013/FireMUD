@@ -1,11 +1,29 @@
 """Run repository Flyway against the installed native Postgres owner databases."""
 
+import hashlib
+import json
 import os
 import subprocess
 import tempfile
 import time
 
 from native_catalog_support import commands, postgres_pod, read_json, require, run, save_receipt
+
+# Exact final PLAY stack owner stages. Earlier comparisons may own older pins.
+FIRST_OPEN_OWNER_TARGETS = {
+    "game-session-service": ("game_session_service", "1074"),
+    "world-management-service": ("world_management_service", "1070.5"),
+}
+FIRST_OPEN_MIGRATION_RECEIPT = "fresh-owner-migration-receipt.json"
+
+
+def first_open_migration_bindings(root):
+    receipt = (root / FIRST_OPEN_MIGRATION_RECEIPT).read_bytes()
+    document = json.loads(receipt)
+    versions = {service: version for service, (_, version) in FIRST_OPEN_OWNER_TARGETS.items()}
+    require(document.get("ownerMigrations") == versions, "First OPEN owner migration receipt versions differ")
+    digest = "sha256:" + hashlib.sha256(receipt).hexdigest()
+    return [{"name": service, "version": versions[service], "digest": digest} for service in sorted(versions)]
 
 
 def migrate_owners(repo, root, targets, receipt_name):
@@ -113,11 +131,8 @@ def migrate_first_open_owners(repo, root):
     return migrate_owners(
         repo,
         root,
-        {
-            "game-session-service": ("game_session_service", "1071.3"),
-            "world-management-service": ("world_management_service", "1070.5"),
-        },
-        "fresh-owner-migration-receipt.json",
+        FIRST_OPEN_OWNER_TARGETS,
+        FIRST_OPEN_MIGRATION_RECEIPT,
     )
 
 

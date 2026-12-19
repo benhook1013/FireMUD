@@ -21,6 +21,7 @@ from kind_serial_hold import (
     TerminalHoldUnavailable,
     _observe_terminal,
     _serve_serial,
+    current_read_seconds,
     serve_bound_until_terminal,
     serve_late_pinned_installation,
     terminal_read_seconds,
@@ -370,7 +371,131 @@ class SerialHoldTest(unittest.TestCase):
             self.assertFalse(path.exists())
 
 
+    def test_post_receiver_owner_stage_stays_in_sealed_custody(self):
+        artifact = b"exact installed fixture"
+        digest = "sha256:" + sha256(artifact).hexdigest()
+        first_open = ("op", digest, "committed")
+        custody = FixtureInstallationCustody("run")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "installation.sock"
+            seen = []
+            current = True
+
+            def verify_installation(_, observed_path):
+                self.assertEqual(observed_path, path)
+                self.assertTrue(path.exists())
+                self.assertTrue(current, "owner changed")
+
+            def players(terminal):
+                seen.append(("players", terminal))
+
+            def finish(terminal):
+                self.assertEqual(seen, [("players", first_open)])
+                self.assertEqual(terminal, first_open)
+                custody.require_current()
+                self.assertTrue(path.exists())
+                seen.append(("owner", terminal))
+
+            def native_terminal(deadline):
+                self.assertGreater(terminal_read_seconds(deadline, 120), 0)
+                return first_open
+
+            with patch("kind_serial_hold.serve_bound_until_terminal",
+                       wraps=serve_bound_until_terminal) as stages:
+                self.assertEqual(serve_late_pinned_installation(
+                    path, custody, artifact, operation_id="op", digest=digest,
+                    verify_installation=verify_installation, verify_terminal=native_terminal,
+                    after_terminal=players, after_receiver=finish, terminal_deadline=True,
+                ), first_open)
+            initial, continuation = (call.kwargs for call in stages.call_args_list)
+            self.assertTrue(initial["terminal_deadline"])
+            self.assertTrue(continuation["current_deadline"])
+            self.assertFalse(continuation.get("terminal_deadline", False))
+            self.assertEqual(seen, [("players", first_open), ("owner", first_open)])
+            self.assertFalse(path.exists())
+
+    def test_failed_post_open_receiver_never_starts_owner_stage(self):
+        artifact = b"exact installed fixture"
+        digest = "sha256:" + sha256(artifact).hexdigest()
+        first_open = ("op", digest, "committed")
+        custody = FixtureInstallationCustody("run")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "installation.sock"
+            with (
+                patch("kind_serial_hold.serve_bound_until_terminal",
+                      side_effect=[first_open, TerminalHoldUnavailable("receiver did not finish")]),
+                self.assertRaisesRegex(TerminalHoldUnavailable, "receiver did not finish"),
+            ):
+                serve_late_pinned_installation(
+                    path, custody, artifact, operation_id="op", digest=digest,
+                    verify_installation=lambda *_: None, verify_terminal=lambda: first_open,
+                    after_terminal=lambda _: None,
+                    after_receiver=lambda _: self.fail("must not start owner stage"),
+                )
+
+    def test_owner_failure_or_currentness_loss_never_returns_terminal_success(self):
+        artifact = b"exact installed fixture"
+        digest = "sha256:" + sha256(artifact).hexdigest()
+        first_open = ("op", digest, "committed")
+        def check_case(case):
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "installation.sock"
+                custody = FixtureInstallationCustody("run")
+                current = True
+                owner_started = False
+
+                def verify_installation(*_):
+                    if not current:
+                        raise ValueError("owner changed")
+
+                def players(_):
+                    nonlocal current
+                    if case == "before owner":
+                        current = False
+
+                def finish(_):
+                    nonlocal current, owner_started
+                    owner_started = True
+                    if case == "missing terminal":
+                        raise ValueError("no authoritative terminal readback")
+                    current = False
+
+                with self.assertRaisesRegex(ValueError, "owner changed|terminal readback"):
+                    serve_late_pinned_installation(
+                        path, custody, artifact, operation_id="op", digest=digest,
+                        verify_installation=verify_installation, verify_terminal=lambda: first_open,
+                        after_terminal=players, after_receiver=finish,
+                    )
+                self.assertEqual(owner_started, case != "before owner")
+                self.assertFalse(path.exists())
+
+        for case in ("before owner", "during owner", "missing terminal"):
+            with self.subTest(case=case):
+                check_case(case)
+
+
 class NativeTerminalDeadlineTest(unittest.TestCase):
+    def test_continuation_binds_current_without_changing_completion_signature(self):
+        exact = ("op", "digest", "committed")
+        reads = []
+
+        class ContinuingHold:
+            def serve(self, connection, *, idle_seconds):
+                reads.append(current_read_seconds(15))
+
+        def finished():
+            return exact if reads else None
+
+        self.assertEqual(serve_bound_until_terminal(
+            Listener(nullcontext()), ContinuingHold(), operation_id="op", digest="digest",
+            verify_terminal=finished, total_seconds=2, idle_seconds=0.25,
+            current_deadline=True,
+        ), exact)
+        self.assertEqual(len(reads), 1)
+        self.assertGreater(reads[0], 0)
+        self.assertLessEqual(reads[0], 2)
+        self.assertEqual(current_read_seconds(15), 15)
+
     def test_exact_two_owner_reads_share_one_budget(self):
         self.qualify((2, 3, 18, 19), [15, 2], expired=False)
 

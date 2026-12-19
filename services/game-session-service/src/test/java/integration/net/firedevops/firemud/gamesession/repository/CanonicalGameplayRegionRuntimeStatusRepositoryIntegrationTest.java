@@ -157,6 +157,21 @@ class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTest
   }
 
   @Test
+  void frozenHumanOwnerTransferRetainsRuntimeSource() throws Exception {
+    try (var proof = new TransferSqlProof()) {
+      proof.seedUndeliveredDispatch(proof.execution);
+      UUID transfer = proof.begin();
+      var row =
+          CanonicalGameplayRegionOwnerTransferRepository.observationCurrent(proof.sql, transfer);
+      assertThat(row.get("world_source_kind", String.class))
+          .isEqualTo(CanonicalGameplayRegionRuntimeStatusRepository.HUMAN_CAPTURE_SOURCE_KIND);
+      var observed = CanonicalGameplayRegionRuntimeStatusRepository.toStatus(row);
+      assertThat(observed.captureId()).isEqualTo(proof.prior.captureId());
+      assertThat(observed.graphSha256()).isEqualTo(proof.prior.graphSha256());
+    }
+  }
+
+  @Test
   void pausedPredecessorHoldsNewFenceCustodyAndAllowsRetainedObservation() throws Exception {
     try (var proof = new TransferSqlProof()) {
       proof.seedUndeliveredDispatch(proof.execution);

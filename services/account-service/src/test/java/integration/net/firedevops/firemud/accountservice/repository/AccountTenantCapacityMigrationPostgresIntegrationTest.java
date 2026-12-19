@@ -457,6 +457,14 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
           dsl.fetchSingle(
                   "SELECT *, xmin::text AS row_version FROM account_capacity_origin_refusal_budget")
               .intoMap();
+      // A matching restart can preserve the exhausted row, but readiness requires headroom.
+      var budgets = new AccountCapacityRefusalBudgetRepository(dsl);
+      transaction.executeWithoutResult(status -> budgets.provision(tenant.canonicalTenantId(), 1));
+      assertThatThrownBy(() ->
+              transaction.execute(status -> budgets.requireReady(tenant.canonicalTenantId(), 1, 1)))
+          .isInstanceOf(AccountTenantCapacityRepository.CapacityException.class);
+      assertThat(dsl.fetchCount(DSL.table("account_capacity_origin_refusal_slots"))).isEqualTo(1);
+      assertThat(dsl.fetchCount(DSL.table("account_tenant_capacity_reservations"))).isZero();
       // SQL arbitration: a different candidate decision ID for the same original is skipped
       // and must not charge the budget.
       Object[] retry = original.clone();
