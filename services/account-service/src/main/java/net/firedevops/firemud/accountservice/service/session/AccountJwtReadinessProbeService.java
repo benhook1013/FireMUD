@@ -263,11 +263,10 @@ public final class AccountJwtReadinessProbeService {
           if (claim.equals(persisted)
               && !current.entries().isEmpty()
               && current.entries().stream()
-                  .allMatch(
-                      entry ->
-                          entry.state() == ProbeState.PLANNED
-                              && entry.compactTokenSha256().isEmpty()
-                              && entry.verificationReceipt().isEmpty())) {
+                  .allMatch(entry ->
+                      entry.state() == ProbeState.PLANNED
+                          && entry.compactTokenSha256().isEmpty()
+                          && entry.verificationReceipt().isEmpty())) {
             repository.abortCurrent(binding, trust, operationId, now);
           }
           return null;

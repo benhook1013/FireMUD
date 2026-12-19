@@ -44,18 +44,19 @@ class AccountJwtReadinessProbeReceiverFailureTest {
   private final ProbeEntry entry = mock(ProbeEntry.class);
   private final ReceiverUnavailableException primary = new ReceiverUnavailableException();
   private final AccountJwtReadinessProbeService service =
-      new AccountJwtReadinessProbeService(repository, transaction, Clock.fixed(NOW, ZoneOffset.UTC));
+      new AccountJwtReadinessProbeService(
+          repository, transaction, Clock.fixed(NOW, ZoneOffset.UTC));
 
   @BeforeEach
   void setUp() {
     when(transaction.execute(any()))
-        .thenAnswer(
-            call -> {
-              TransactionCallback<?> callback = call.getArgument(0);
-              return callback.doInTransaction(new SimpleTransactionStatus());
-            });
+        .thenAnswer(call -> {
+          TransactionCallback<?> callback = call.getArgument(0);
+          return callback.doInTransaction(new SimpleTransactionStatus());
+        });
     when(repository.readCurrentPlan(binding, fence, OPERATION)).thenReturn(plan);
-    when(repository.requireCurrentDeliveryClaim(binding, fence, plan, claim, NOW)).thenReturn(claim);
+    when(repository.requireCurrentDeliveryClaim(binding, fence, plan, claim, NOW))
+        .thenReturn(claim);
     when(plan.entries()).thenReturn(List.of(entry));
     when(entry.state()).thenReturn(ProbeState.PLANNED);
     when(entry.compactTokenSha256()).thenReturn(Optional.empty());

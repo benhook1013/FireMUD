@@ -39,7 +39,8 @@ class ReadinessKeytoolSetupTest {
         assertThrows(
             AssertionError.class, () -> ReadinessKeytoolSetup.await(process, () -> "unused"));
 
-    assertThat(failure).hasMessageContaining("readiness keytool must stop after forced termination");
+    assertThat(failure)
+        .hasMessageContaining("readiness keytool must stop after forced termination");
     assertThat(failure.getSuppressed()).isEmpty();
   }
 
