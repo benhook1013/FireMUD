@@ -4,6 +4,7 @@
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
 from kind_application_manifest import (
@@ -11,6 +12,7 @@ from kind_application_manifest import (
     INITIAL_ADMISSION_CAPABILITY,
     RECEIVER_MARKER,
     _configure_runtime_catalog_reader,
+    _reject_authored_catalog_activation,
     build_kind_manifest,
     receiver_address_marker,
     volume_name,
@@ -158,6 +160,20 @@ def _profile():
 
 
 class KindApplicationManifestTest(unittest.TestCase):
+    def test_authored_spring_json_nested_objects_and_lists(self):
+        harmless = '{"other":' * 120 + '[["fixture-text"]]' + '}' * 120
+        _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": harmless})
+        selected = '{"spring":{"profiles":{"include":[["run-owned-kind-runtime-catalog"]]}}}'
+        with self.assertRaisesRegex(ValueError, "explicit fixture opt-in"):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": selected})
+
+    def test_spring_json_decoder_failures_remain_validation_errors(self):
+        with self.assertRaisesRegex(ValueError, "valid Spring application input"):
+            _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{"})
+        with patch("kind_application_manifest.json.loads", side_effect=RecursionError):
+            with self.assertRaisesRegex(ValueError, "valid Spring application input"):
+                _reject_authored_catalog_activation("game-session-service", {"SPRING_APPLICATION_JSON": "{}"})
+
     def setUp(self):
         self.rendered, self.mapping, self.inputs = _profile()
 
