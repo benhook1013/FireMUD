@@ -1,28 +1,31 @@
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import sys
+from pathlib import Path
 
 LIMIT = 32768
 DIRECTORY = Path("services/tcp-proxy-service")
 FILENAME = re.compile(r"hs_err_pid[1-9][0-9]{0,9}\.log", re.ASCII)
 VERSION = re.compile(
     rb"^# JRE version: OpenJDK Runtime Environment(?: Temurin-[0-9.+]{1,35})? "
-    rb"\(([0-9]{1,3}(?:\.[0-9]{1,4}){0,3}\+[0-9]{1,5})\)(?: |$)", re.M
+    rb"\(([0-9]{1,3}(?:\.[0-9]{1,4}){0,3}\+[0-9]{1,5})\)(?: |$)",
+    re.MULTILINE,
 )
 FRAME = re.compile(
     rb"^# Problematic frame:\n# C  \[((?:libc|libjvm|libpthread|libnet|libnio)"
     rb"\.so(?:\.[0-9]{1,3})?)(?:\+0x[0-9a-fA-F]{1,16})?\]"
     rb"(?:[ \t]+(malloc|free|realloc|calloc|pthread_join|pthread_mutex_lock|"
-    rb"pthread_mutex_unlock)(?:\+0x[0-9a-fA-F]{1,16})?)?[ \t]*$", re.M
+    rb"pthread_mutex_unlock)(?:\+0x[0-9a-fA-F]{1,16})?)?[ \t]*$",
+    re.MULTILINE,
 )
 THREAD = re.compile(
     rb'^Current thread \([^\n]{1,64}\):[ \t]+JavaThread "(Gradle Test Executor [0-9]{1,4}|'
     rb'Common-Cleaner|Reference Handler|Finalizer|Signal Dispatcher|DestroyJavaVM|'
     rb'SpringApplicationShutdownHook)"(?:[ \t]+daemon)?[ \t]+\[(_thread_in_native|_thread_in_Java|'
-    rb'_thread_in_vm|_thread_blocked)(?=[,\]])', re.M
+    rb'_thread_in_vm|_thread_blocked)(?=[,\]])',
+    re.MULTILINE,
 )
 
 
@@ -31,8 +34,12 @@ def summarize(header):
     if not all(len(values) == 1 for values in matches):
         return None
     (version,), ((library, symbol),), ((name, state),) = matches
-    result = dict(jre_version=version.decode(), native_library=library.decode(),
-                  thread_name=name.decode(), thread_state=state.decode())
+    result = {
+        "jre_version": version.decode(),
+        "native_library": library.decode(),
+        "thread_name": name.decode(),
+        "thread_state": state.decode(),
+    }
     if symbol:
         result["native_symbol"] = symbol.decode()
     return result
@@ -62,8 +69,16 @@ def main():
             line = f.readline(left)
             if not line or not line.endswith(b"\n"):
                 break
-            if line.startswith((b"Stack:", b"Native frames:", b"Java frames:",
-                                b"Registers:", b"siginfo:", b"---------------  P R O C E S S")):
+            if line.startswith(
+                (
+                    b"Stack:",
+                    b"Native frames:",
+                    b"Java frames:",
+                    b"Registers:",
+                    b"siginfo:",
+                    b"---------------  P R O C E S S",
+                )
+            ):
                 break
             lines.append(line)
             left -= len(line)
