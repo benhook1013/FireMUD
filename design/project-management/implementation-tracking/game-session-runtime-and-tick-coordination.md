@@ -244,7 +244,9 @@ Game Session owns the implemented runtime feature-flag mutation and persists the
 
 ### Ordinary-stop recovery
 
-Game Session records the ordinary-stop request ID and the exact World ACTIVE epoch on its durable `STOPPING` row before sending termination. After interruption it can resume that same request, or finish local `STOPPED` finalization when World confirms the terminal state. A predecessor or replacement `STOPPING` row without ordinary-stop identity is limited to a terminal read: it cannot dispatch termination and can finalize only once that read confirms the terminal state. This does not qualify durable start or replacement recovery.
+Game Session records the ordinary-stop request ID and the exact World ACTIVE epoch on its durable `STOPPING` row before sending termination. After interruption it can resume that same request, or finish local `STOPPED` finalization when World reports `TERMINATED`. A predecessor or replacement `STOPPING` row without ordinary-stop identity is limited to a World lifecycle read: it cannot dispatch termination and can finalize only once that read reports `TERMINATED`. This does not qualify durable start or replacement recovery.
+
+[V1067](../../../services/game-session-service/src/main/resources/db/migration/V1067__retain_ordinary_world_stop_dispatch.sql) is not a mixed-version stop-writer contract: a predecessor binary cannot finalize a `STOPPING` row carrying the retained request tuple. Any approved activation must exclude predecessor Game Session writers before enabling retained stops. An interrupted retained stop must be reconciled by a V1067-aware writer. This does not qualify a retained dev-demo rollout.
 
 ### Validation and Proof
 

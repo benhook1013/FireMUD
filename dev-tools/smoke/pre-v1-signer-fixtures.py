@@ -544,7 +544,7 @@ def main():
                         help="Account mTLS leaf certificate (Account validator Pod pin)")
     parser.add_argument("--compose-bind-mounts", action="store_true",
                         help="allow container traversal only below a private claimed run directory")
-    parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing fixture")
+    parser.add_argument("--check-retained", action="store_true", help="read-only check of an existing Compose fixture")
     args = parser.parse_args()
     if args.check_retained and args.validator_ip is None:
         args.validator_ip = COMPOSE_VALIDATOR_IP
