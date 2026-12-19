@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -495,10 +496,24 @@ class GameInstanceServiceLifecycleIntegrationTest {
     when(worldManagementClient.terminateWorldInstance(
             42L, instanceId, 2L, expectedDispatch, "session stop requested"))
         .thenAnswer(call -> {
-          GameInstance retained = repository.findById(instanceId).orElseThrow();
-          assertThat(retained.getStopRequestId()).isEqualTo(requestId);
-          assertThat(retained.getStopExpectedActiveEpoch()).isEqualTo(2L);
-          assertThat(retained.getStatus()).isEqualTo("STOPPING");
+          try (var connection = postgres.createConnection("")) {
+            assertThat(connection.getAutoCommit()).isTrue();
+            try (var statement =
+                connection.prepareStatement(
+                    """
+                    SELECT stop_request_id, stop_expected_active_epoch, status
+                    FROM game_session_service.game_instances
+                    WHERE id = ?
+                    """)) {
+              statement.setLong(1, instanceId);
+              try (var row = statement.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getObject(1, UUID.class)).isEqualTo(requestId);
+                assertThat(row.getObject(2, Long.class)).isEqualTo(2L);
+                assertThat(row.getString(3)).isEqualTo("STOPPING");
+              }
+            }
+          }
           throw new IllegalStateException("World response unavailable");
         });
 
@@ -509,7 +524,7 @@ class GameInstanceServiceLifecycleIntegrationTest {
     assertThat(unresolved.getStopRequestId()).isEqualTo(requestId);
     assertThat(unresolved.getStopExpectedActiveEpoch()).isEqualTo(2L);
     assertThat(unresolved.getStatus()).isEqualTo("STOPPING");
-    verify(sessionStateService).deleteState(42L, instanceId);
+    verify(sessionStateService, times(2)).deleteState(42L, instanceId);
   }
 
   @Test

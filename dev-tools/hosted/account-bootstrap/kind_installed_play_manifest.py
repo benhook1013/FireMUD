@@ -646,6 +646,10 @@ def build_installed_play_manifest(
     pods[WORLD_NAME] = world
 
     workloads = [*pods.values(), *deployments.values()]
+    _verify_coordination_data_claim_owners(
+        (*workloads, *(obj for (kind, _), obj in retained.items() if kind in {"Pod", "Deployment"})),
+        transport_enabled=coordination_transport is not None,
+    )
     for workload in (*workloads, *(obj for (kind, _), obj in retained.items() if kind == "Pod")):
         kind, name = workload["kind"], workload["metadata"]["name"]
         spec = workload["spec"]["template"]["spec"] if kind == "Deployment" else workload["spec"]
@@ -1214,6 +1218,24 @@ def _uses_catalog_output_claim(spec):
         volume.get("persistentVolumeClaim", {}).get("claimName") == CATALOG_OUTPUT_CLAIM
         for volume in spec.get("volumes", [])
     )
+
+
+def _verify_coordination_data_claim_owners(workloads, *, transport_enabled):
+    if not transport_enabled:
+        return
+    expected = {f"{name}-data": ("Pod", name) for name in (PRIMARY_HOST, REPLICA_HOST)}
+    seen = set()
+    for workload in workloads:
+        kind, name = workload["kind"], workload["metadata"]["name"]
+        spec = workload["spec"]["template"]["spec"] if kind == "Deployment" else workload["spec"]
+        for ref_kind, claim in _inputs_for(spec):
+            if ref_kind != "PersistentVolumeClaim" or claim not in expected:
+                continue
+            if expected[claim] != (kind, name) or claim in seen:
+                raise ValueError("Coordination data claims require one exact Redis Pod owner each")
+            seen.add(claim)
+    if seen != expected.keys():
+        raise ValueError("Coordination data claims require one exact Redis Pod owner each")
 
 
 def _inputs_for(spec):
