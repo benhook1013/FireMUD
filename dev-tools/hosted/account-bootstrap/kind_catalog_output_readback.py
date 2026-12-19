@@ -164,6 +164,15 @@ def _catalog_family_ids(owner, catalog):
     return identifiers, non_payload, blocking, resolved_entity_classes
 
 
+def _require_non_sql_qualification(owner, catalog):
+    if owner not in ("game-session-service", "automation-scripting-service"):
+        return
+    # Both owner schemas admit only blocking non-SQL gap dispositions.
+    gaps = catalog.get("nonSqlGaps")
+    if not isinstance(gaps, list) or gaps:
+        raise ValueError(f"Installed {owner} catalog lacks qualified non-SQL inventory")
+
+
 def _validate(exact_bytes, request_id, *, include_bindings=False):
     document = json.loads(exact_bytes.decode("utf-8"), object_pairs_hook=_unique_fields)
     if (not isinstance(document, dict)
@@ -185,6 +194,7 @@ def _validate(exact_bytes, request_id, *, include_bindings=False):
             raise ValueError(f"Invalid original catalog evidence frame for {owner}")
         catalog = _verify_frame(owner, request_id, source, value)
         if include_bindings:
+            _require_non_sql_qualification(owner, catalog)
             payload, non_payload, blocking, resolved = _catalog_family_ids(owner, catalog)
             if owner == "automation-scripting-service" and any(
                 family.get("stateClass") in ("UNKNOWN", "UNRESOLVED")
