@@ -875,6 +875,10 @@ def deliver():
     name = pod["metadata"]["name"]
     assert pod["metadata"]["namespace"] == ns and pod["spec"]["nodeName"] == node
     before = (pod["metadata"]["uid"], pod["status"]["containerStatuses"][0]["containerID"])
+    saved_lineages = json.loads((home / "lineages.json").read_bytes())
+    [(account_uid, (account_ip, account_container))] = saved_lineages["account-service"]["pods"].items()
+    if before != (account_uid, account_container) or pod["status"]["podIP"] != account_ip:
+        raise RuntimeError("The authenticated Account receiver does not match its qualified lineage")
     with (home / "harness-port-forward.log").open("w") as log:
         forward = subprocess.Popen(
             kube + ["-n", ns, "port-forward", "--address", "127.0.0.1", f"pod/{name}", ":6565"],
