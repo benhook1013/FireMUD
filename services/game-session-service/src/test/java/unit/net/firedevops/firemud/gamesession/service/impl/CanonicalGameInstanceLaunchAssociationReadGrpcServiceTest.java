@@ -2,6 +2,7 @@ package unit.net.firedevops.firemud.gamesession.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -10,12 +11,18 @@ import static org.mockito.Mockito.when;
 import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Context;
 import io.grpc.Status;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
+import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
@@ -34,12 +41,20 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository.OriginalStartSessionAssociation;
+import net.firedevops.firemud.gamesession.repository.PendingWorldLaunchVerificationManualFactory;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameInstanceLaunchAssociationReadGrpcService;
+import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GetCanonicalGameInstanceLaunchAssociationRequest;
 import net.firedevops.firemud.gamesession.v1.GetCanonicalGameInstanceLaunchAssociationResponse;
+import net.firedevops.firemud.gamesession.v1.VerifyPendingWorldLaunchReadResponse;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import org.jooq.DSLContext;
 import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -165,6 +180,150 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
         .isEqualTo(expectedResult);
     verify(repository).readOriginalStartSessionAssociation(fixture.request());
     verifyNoMoreInteractions(repository);
+  }
+
+  @Test
+  void privateFactoryVerifiesExactStartingOperationOverGameDesignMtls(@TempDir Path temporary)
+      throws Exception {
+    var fixture = fixture();
+    var request = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
+    var pki =
+        LoopbackMtlsTestPki.create(
+            temporary,
+            "Pending launch read test CA",
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "server", "spiffe://firemud/ns/" + NAMESPACE + "/sa/game-session-service", true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "client", "spiffe://firemud/ns/" + NAMESPACE + "/sa/game-design-service", false));
+    // The sole SQL owner is a controlled positive fixture; factory, TLS and receiver are real.
+    try (var owners =
+        mockConstruction(
+            CanonicalGameInstanceLaunchAssociationRepository.class,
+            (owner, context) ->
+                when(owner.readOriginalStartSessionAssociation(request))
+                    .thenReturn(Optional.of(fixture.original())))) {
+      var server =
+          PendingWorldLaunchVerificationManualFactory.createUnregisteredServer(
+              "127.0.0.1:0",
+              pki.keyManagerFactory(pki.identity("server")),
+              pki.trustManagerFactory(),
+              mock(DSLContext.class),
+              NAMESPACE);
+      try {
+        assertThat(
+                server.getServices().stream()
+                    .flatMap(service -> service.getMethods().stream())
+                    .map(method -> method.getMethodDescriptor().getFullMethodName())
+                    .toList())
+            .containsExactly(
+                GameSessionControlPlaneServiceGrpc.getVerifyPendingWorldLaunchReadMethod()
+                    .getFullMethodName());
+        server.start();
+        var client = pki.identity("client");
+        var channel =
+            NettyChannelBuilder.forAddress("127.0.0.1", server.getPort())
+                .sslContext(
+                    GrpcSslContexts.configure(SslContextBuilder.forClient())
+                        .trustManager(pki.caCertificate())
+                        .keyManager(client.privateKey(), client.certificate())
+                        .build())
+                .build();
+        try {
+          var response =
+              GameSessionControlPlaneServiceGrpc.newBlockingStub(channel)
+                  .withDeadlineAfter(5, TimeUnit.SECONDS)
+                  .verifyPendingWorldLaunchRead(
+                      CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(request));
+          assertThat(response)
+              .isEqualTo(
+                  VerifyPendingWorldLaunchReadResponse.newBuilder()
+                      .setReadRequestId(request.readRequestId().toString())
+                      .build());
+          assertThat(owners.constructed()).hasSize(1);
+          verify(owners.constructed().getFirst()).readOriginalStartSessionAssociation(request);
+        } finally {
+          channel.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
+      } finally {
+        server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+      }
+    }
+  }
+
+  @Test
+  void pendingWorldLaunchVerificationPreservesTransientOwnerStorageFailure() {
+    var fixture = fixture();
+    var request = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
+    when(repository.readOriginalStartSessionAssociation(request))
+        .thenThrow(new TransientDataAccessResourceException("test-only temporary owner outage"));
+    assertThat(
+            pendingWorldLaunchVerificationFailure(
+                CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(request)))
+        .isEqualTo(Status.Code.UNAVAILABLE);
+    verify(repository).readOriginalStartSessionAssociation(request);
+    verifyNoMoreInteractions(repository);
+  }
+
+  @Test
+  void pendingWorldLaunchVerificationRequiresTheOriginalOperationBeforeReading() {
+    assertThat(pendingWorldLaunchVerificationFailure(fixture().wireRequest()))
+        .isEqualTo(Status.Code.INVALID_ARGUMENT);
+    verifyNoInteractions(repository);
+  }
+
+  @Test
+  void pendingWorldLaunchVerificationRefusesACompletedOwnerAssociation() {
+    var fixture =
+        fixture(
+            810L,
+            810L,
+            CanonicalGameInstanceLaunchAssociation.CurrentGameInstanceStatus.RUNNING,
+            INSTANCE);
+    var request = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
+    when(repository.readOriginalStartSessionAssociation(request))
+        .thenReturn(Optional.of(fixture.original()));
+    assertThat(
+            pendingWorldLaunchVerificationFailure(
+                CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(request)))
+        .isEqualTo(Status.Code.FAILED_PRECONDITION);
+    verify(repository).readOriginalStartSessionAssociation(request);
+    verifyNoMoreInteractions(repository);
+  }
+
+  private Status.Code pendingWorldLaunchVerificationFailure(
+      GetCanonicalGameInstanceLaunchAssociationRequest request) {
+    return pendingWorldLaunchVerificationStatus(request).getCode();
+  }
+
+  private Status pendingWorldLaunchVerificationStatus(
+      GetCanonicalGameInstanceLaunchAssociationRequest request) {
+    var peer =
+        GrpcPeerIdentity.parseUri("spiffe://firemud/ns/" + NAMESPACE + "/sa/game-design-service")
+            .orElseThrow();
+    java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    StreamObserver<VerifyPendingWorldLaunchReadResponse> observer =
+        new StreamObserver<>() {
+          @Override
+          public void onNext(VerifyPendingWorldLaunchReadResponse value) {
+            throw new AssertionError("A refused owner read must not return verification evidence");
+          }
+
+          @Override
+          public void onError(Throwable error) {
+            failure.set(error);
+          }
+
+          @Override
+          public void onCompleted() {
+            throw new AssertionError("A refused owner read must not complete successfully");
+          }
+        };
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+        .run(() -> service.verifyPendingWorldLaunchRead(request, observer));
+    assertThat(failure.get()).isNotNull();
+    return Status.fromThrowable(failure.get());
   }
 
   @Test
@@ -326,13 +485,40 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
     verifyNoMoreInteractions(repository);
   }
 
+  @ParameterizedTest
+  @CsvSource({"08006, UNAVAILABLE", "42501, INTERNAL", "08P01, INTERNAL"})
+  void launchOwnerReadsClassifyDriverStateWithoutReturningStorageDetail(
+      String sqlState, Status.Code expected) {
+    Fixture fixture = fixture();
+    var pending = accountRequest(fixture, UUID.randomUUID(), OWNER_ATTEMPT, 8L);
+    var driver = new SQLException("test-only storage detail", sqlState);
+    when(repository.readOriginalStartSessionAssociation(pending))
+        .thenThrow(new DataAccessResourceFailureException("test-only wrapped failure", driver));
+    when(repository.readOriginalStartSessionAssociation(fixture.request()))
+        .thenThrow(new DataAccessException("test-only wrapped failure", driver));
+
+    Status failure =
+        pendingWorldLaunchVerificationStatus(
+            CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toRequest(pending));
+    assertThat(failure.getCode()).isEqualTo(expected);
+    assertThat(failure.getDescription())
+        .isEqualTo(
+            expected == Status.Code.UNAVAILABLE
+                ? "Game Session launch owner storage unavailable"
+                : "Game Session launch owner storage read failed");
+    assertDenied(invokeWorld(fixture.wireRequest()), expected);
+    verify(repository).readOriginalStartSessionAssociation(pending);
+    verify(repository).readOriginalStartSessionAssociation(fixture.request());
+    verifyNoMoreInteractions(repository);
+  }
+
   @Test
-  void unavailableOwnerStorageDoesNotBecomeInferredAssociationEvidence() {
+  void unclassifiedJooqStorageFailureDoesNotBecomeRetryableAssociationEvidence() {
     Fixture fixture = fixture();
     when(repository.readOriginalStartSessionAssociation(fixture.request()))
-        .thenThrow(new DataAccessException("test-only unavailable storage"));
+        .thenThrow(new DataAccessException("test-only unclassified storage failure"));
 
-    assertDenied(invokeWorld(fixture.wireRequest()), Status.Code.UNAVAILABLE);
+    assertDenied(invokeWorld(fixture.wireRequest()), Status.Code.INTERNAL);
     verify(repository).readOriginalStartSessionAssociation(fixture.request());
     verifyNoMoreInteractions(repository);
   }
@@ -349,12 +535,12 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
   }
 
   @Test
-  void springStorageResourceFailureRemainsRetryableWithoutReturningEvidence() {
+  void unclassifiedSpringStorageResourceFailureIsInternalWithoutReturningEvidence() {
     Fixture fixture = fixture();
     when(repository.readOriginalStartSessionAssociation(fixture.request()))
         .thenThrow(new DataAccessResourceFailureException("test-only storage resource failure"));
 
-    assertDenied(invokeWorld(fixture.wireRequest()), Status.Code.UNAVAILABLE);
+    assertDenied(invokeWorld(fixture.wireRequest()), Status.Code.INTERNAL);
     verify(repository).readOriginalStartSessionAssociation(fixture.request());
     verifyNoMoreInteractions(repository);
   }

@@ -136,6 +136,12 @@ public final class WorldCompleteLaunchBindingService {
    */
   public WorldCompleteLaunchBindingReceipt bindCommittedLaunch(
       CanonicalGameInstanceLaunchAssociationReadEvidence.Request request) {
+    return bindCommittedLaunch(request, null);
+  }
+
+  public WorldCompleteLaunchBindingReceipt bindCommittedLaunch(
+      CanonicalGameInstanceLaunchAssociationReadEvidence.Request request,
+      CanonicalGameInstanceLaunchAssociationReadEvidence.OriginalOperation original) {
     requireAuthenticatedGameSessionCaller();
     requireNoAmbientCommittedLaunchTransaction();
     if (gameSessionClient == null) {
@@ -149,7 +155,12 @@ public final class WorldCompleteLaunchBindingService {
     }
 
     GetLaunchDescriptorRequest gameDesignReadRequest =
-        committedLaunchGameDesignReadRequest(request);
+        WorldPendingLaunchReadRequest.bind(
+            committedLaunchGameDesignReadRequest(request),
+            request.gameInstanceUuid(),
+            request.launchDescriptorId(),
+            request.expectedReleaseAttestationEvidenceDigest(),
+            original);
     CompleteLaunchBindingEvidence fetched = client.getComplete(gameDesignReadRequest);
     requireCommittedLaunchEvidence(fetched, gameDesignReadRequest, request);
 

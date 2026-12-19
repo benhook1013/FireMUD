@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamedesign.service.impl;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -130,7 +131,12 @@ import net.firedevops.firemud.worldmanagement.v1.WorldDesignMutationResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.RecoverableDataAccessException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.grpc.server.service.GrpcService;
+import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionTimedOutException;
 
 @GrpcService
 @RequiredArgsConstructor
@@ -141,6 +147,11 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
   private final VersionService versionService;
   private final LaunchDescriptorService launchDescriptorService;
   private final CompleteLaunchBindingService completeLaunchBindingService;
+
+  // Explicitly composed only with real same-namespace Account and Game Session owner readers.
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  private PendingWorldLaunchReadAuthorizer pendingWorldLaunchReadAuthorizer;
+
   private final TemplateRemapSetService templateRemapSetService;
   private final VersionAssetArtifactService versionAssetArtifactService;
   private final SettingsAuthorityService settingsAuthorityService;
@@ -1046,10 +1057,9 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               launchDescriptorErrorCode(ex.getMessage(), true),
               ex.getMessage()));
     } catch (Exception ex) {
-      if (isWorldLaunchDescriptorRead() && isLaunchDescriptorConnectionFailure(ex)) {
+      if (isWorldLaunchDescriptorRead() && launchDescriptorStorageUnavailable(ex)) {
         Status status =
-            Status.UNAVAILABLE.withDescription(
-                "Launch descriptor storage is temporarily unavailable");
+            Status.UNAVAILABLE.withDescription("Launch descriptor storage is unavailable");
         GrpcAppErrors.error(meterRegistry, status.getCode().name(), status.getDescription());
         responseObserver.onError(status.asRuntimeException());
         return;
@@ -1065,20 +1075,25 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     return peer != null && peer.isService("world-management-service");
   }
 
-  private static boolean isLaunchDescriptorConnectionFailure(Throwable failure) {
-    for (int depth = 0; failure != null && depth < 32; depth++, failure = failure.getCause()) {
-      if (failure instanceof org.springframework.jdbc.CannotGetJdbcConnectionException
-          || failure instanceof java.sql.SQLTransientConnectionException
-          || failure instanceof java.sql.SQLNonTransientConnectionException) {
-        return true;
+  private static boolean launchDescriptorStorageUnavailable(Exception failure) {
+    boolean resourceFailure = false;
+    int depth = 0;
+    for (Throwable cause = failure;
+        cause != null && depth < 32;
+        cause = cause.getCause(), depth++) {
+      if (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
+        String state = sql.getSQLState();
+        return state.startsWith("08")
+            || "57P01".equals(state)
+            || "57P02".equals(state)
+            || "57P03".equals(state);
       }
-      if (failure instanceof java.sql.SQLException sqlFailure
-          && sqlFailure.getSQLState() != null
-          && sqlFailure.getSQLState().startsWith("08")) {
-        return true;
-      }
+      resourceFailure |=
+          cause instanceof DataAccessResourceFailureException
+              || cause instanceof java.sql.SQLTransientConnectionException
+              || cause instanceof java.sql.SQLNonTransientConnectionException;
     }
-    return false;
+    return resourceFailure;
   }
 
   @Override
@@ -1089,7 +1104,8 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     GetCompleteLaunchBindingResponse.Builder builder =
         GetCompleteLaunchBindingResponse.newBuilder();
     try {
-      requireCompleteLaunchBindingReadAccess();
+      var authorizer = pendingWorldLaunchReadAuthorizer;
+      requireCompleteLaunchBindingReadAccess(request, authorizer);
       UUID readRequestId = parseCanonicalNonNilUuid(request.getRequestId());
       UUID canonicalTenantId = parseCanonicalNonNilUuid(request.getCanonicalTenantId());
       if (readRequestId == null
@@ -1099,8 +1115,14 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
           || request.getExpectedRequestDigest().isBlank()
           || request.getExpectedResultDigest().isBlank()
           || !request.getUnknownFields().asMap().isEmpty()) {
-        throw new IllegalArgumentException(
-            "Canonical exact complete launch binding read is required");
+        responseObserver.onError(
+            Status.INVALID_ARGUMENT
+                .withDescription("Canonical exact complete launch binding read is required")
+                .asRuntimeException());
+        return;
+      }
+      if (!verifyPendingWorldLaunchRead(authorizer, request, responseObserver)) {
+        return;
       }
       CompleteLaunchBindingDto binding =
           completeLaunchBindingService.getCompleteLaunchBinding(
@@ -1110,6 +1132,24 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
               request.getControlPlaneRequestId(),
               request.getExpectedRequestDigest(),
               request.getExpectedResultDigest());
+      if (!request
+              .getWorldPendingOperation()
+              .getReleaseAttestationEvidenceDigest()
+              .equals(binding.releaseAttestation().evidenceDigest())
+          || !request
+              .getWorldPendingOperation()
+              .getLaunchDescriptorId()
+              .equals(binding.descriptor().launchDescriptorId())) {
+        responseObserver.onError(
+            Status.FAILED_PRECONDITION
+                .withDescription("Retained launch differs from the pending operation")
+                .asRuntimeException());
+        return;
+      }
+      // Revalidate after the independent owner snapshot and before disclosing its result.
+      if (!verifyPendingWorldLaunchRead(authorizer, request, responseObserver)) {
+        return;
+      }
       AuthoredWorldLaunchDescriptorEvidence descriptorEvidence = binding.descriptor();
       var descriptorDto =
           new net.firedevops.firemud.gamedesign.dto.ResolvedLaunchDescriptorDto(
@@ -1137,27 +1177,96 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
           .setLaunchDescriptor(protoDescriptor)
           .setReleaseAttestation(protoReleaseAttestation);
     } catch (AdminAuthorizationException ex) {
-      builder.setError(
-          GrpcAppErrors.error(
-              meterRegistry,
-              logger,
-              "GetCompleteLaunchBinding",
-              "PERMISSION_DENIED",
-              ex.getMessage()));
+      responseObserver.onError(
+          Status.PERMISSION_DENIED
+              .withDescription("Exact pending World launch read is not permitted")
+              .asRuntimeException());
+      return;
     } catch (IllegalArgumentException ex) {
-      builder.setError(
-          GrpcAppErrors.error(
-              meterRegistry,
-              logger,
-              "GetCompleteLaunchBinding",
-              completeLaunchBindingErrorCode(ex.getMessage()),
-              ex.getMessage()));
+      Status status;
+      if (isCompleteLaunchBindingPrecondition(ex.getMessage())) {
+        status =
+            Status.FAILED_PRECONDITION.withDescription(
+                "Exact complete launch binding is unavailable");
+      } else {
+        GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", ex);
+        status = Status.INTERNAL.withDescription("Complete launch binding read failed");
+      }
+      responseObserver.onError(status.asRuntimeException());
+      return;
+    } catch (StatusRuntimeException ownerFailure) {
+      Status status =
+          switch (ownerFailure.getStatus().getCode()) {
+            case UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED ->
+                Status.UNAVAILABLE.withDescription("Pending World launch owner read unavailable");
+            case FAILED_PRECONDITION ->
+                Status.FAILED_PRECONDITION.withDescription("Pending World launch is not current");
+            default -> {
+              GrpcAppErrors.internal(
+                  meterRegistry, logger, "GetCompleteLaunchBinding", ownerFailure);
+              yield Status.INTERNAL.withDescription("Pending World launch owner read failed");
+            }
+          };
+      responseObserver.onError(status.asRuntimeException());
+      return;
+    } catch (CannotCreateTransactionException
+        | TransactionTimedOutException
+        | DataAccessResourceFailureException
+        | RecoverableDataAccessException
+        | TransientDataAccessException unavailable) {
+      responseObserver.onError(
+          Status.UNAVAILABLE
+              .withDescription("Complete launch binding snapshot is unavailable")
+              .asRuntimeException());
+      return;
+    } catch (org.jooq.exception.DataAccessException storageFailure) {
+      String sqlState = storageFailure.sqlState();
+      Status status;
+      if (sqlState != null && sqlState.startsWith("08")) {
+        status =
+            Status.UNAVAILABLE.withDescription("Complete launch binding snapshot is unavailable");
+      } else {
+        GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", storageFailure);
+        status = Status.INTERNAL.withDescription("Complete launch binding read failed");
+      }
+      responseObserver.onError(status.asRuntimeException());
+      return;
     } catch (Exception ex) {
-      builder.setError(
-          GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", ex));
+      GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", ex);
+      responseObserver.onError(
+          Status.INTERNAL
+              .withDescription("Complete launch binding read failed")
+              .asRuntimeException());
+      return;
     }
     responseObserver.onNext(builder.build());
     responseObserver.onCompleted();
+  }
+
+  /** Classifies only local verifier failures; the caller still maps owner transport statuses. */
+  private boolean verifyPendingWorldLaunchRead(
+      PendingWorldLaunchReadAuthorizer authorizer,
+      GetLaunchDescriptorRequest request,
+      StreamObserver<GetCompleteLaunchBindingResponse> responseObserver) {
+    try {
+      authorizer.verify(request);
+      return true;
+    } catch (StatusRuntimeException ownerFailure) {
+      throw ownerFailure;
+    } catch (IllegalArgumentException invalid) {
+      responseObserver.onError(
+          Status.INVALID_ARGUMENT
+              .withDescription("Pending World launch scope is invalid")
+              .asRuntimeException());
+    } catch (RuntimeException verificationFailure) {
+      GrpcAppErrors.internal(
+          meterRegistry, logger, "GetCompleteLaunchBinding", verificationFailure);
+      responseObserver.onError(
+          Status.INTERNAL
+              .withDescription("Pending World launch verification failed")
+              .asRuntimeException());
+    }
+    return false;
   }
 
   @Override
@@ -2200,14 +2309,22 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     return "INVALID_ARGUMENT";
   }
 
-  private String completeLaunchBindingErrorCode(String message) {
-    if (message != null && message.startsWith("COMPLETE_LAUNCH_BINDING_")) {
-      int delimiter = message.indexOf(':');
-      if (delimiter > 0) {
-        return message.substring(0, delimiter);
-      }
+  private boolean isCompleteLaunchBindingPrecondition(String message) {
+    if (message == null) {
+      return false;
     }
-    return launchDescriptorErrorCode(message, true);
+    if (message.startsWith("COMPLETE_LAUNCH_BINDING_")) {
+      return true;
+    }
+    return switch (launchDescriptorErrorCode(message, true)) {
+      case "NOT_FOUND",
+          "FAILED_PRECONDITION",
+          "RELEASE_BUNDLE_NOT_FOUND",
+          "RELEASE_ATTESTATION_MISMATCH",
+          PublishedReleaseBundleContract.SCHEMA_VERSION_UNSUPPORTED ->
+          true;
+      default -> false;
+    };
   }
 
   private net.firedevops.firemud.gamedesign.v1.LaunchDescriptor toProtoLaunchDescriptor(
@@ -2300,9 +2417,16 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     }
   }
 
-  private void requireCompleteLaunchBindingReadAccess() {
-    requireCandidatePeerThenDeny(
-        Set.of("game-session-service", "world-management-service", "entity-management-service"));
+  private void requireCompleteLaunchBindingReadAccess(
+      GetLaunchDescriptorRequest request, PendingWorldLaunchReadAuthorizer authorizer) {
+    if (authorizer == null || request == null || !request.hasWorldPendingOperation()) {
+      throw new AdminAuthorizationException("Exact pending World launch read is not available");
+    }
+    requireExactWorkloadPeer("world-management-service");
+    if (SessionContext.hasAuthenticatedCallerContext()) {
+      throw new AdminAuthorizationException(
+          "Verified World workload without end-user context required");
+    }
   }
 
   private void requireExactWorkloadPeer(String service) {

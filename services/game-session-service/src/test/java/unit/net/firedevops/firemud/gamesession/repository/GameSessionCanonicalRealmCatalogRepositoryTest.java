@@ -22,6 +22,18 @@ class GameSessionCanonicalRealmCatalogRepositoryTest {
   private static final UUID CREATE_REQUEST_ID = uuid(4);
 
   @Test
+  void classifiesPostgresShutdownAndConnectionFailuresAsUnavailable() {
+    for (String sqlState : new String[] {"08006", "57P01", "57P02", "57P03"}) {
+      assertThat(GameSessionCanonicalRealmCatalogRepository.isCatalogStorageUnavailable(sqlState))
+          .isTrue();
+    }
+    assertThat(GameSessionCanonicalRealmCatalogRepository.isCatalogStorageUnavailable("23514"))
+        .isFalse();
+    assertThat(GameSessionCanonicalRealmCatalogRepository.isCatalogStorageUnavailable(null))
+        .isFalse();
+  }
+
+  @Test
   void fixturePublicMethodsRejectLegacyDslOnlyCompositionBeforeStorageAccess() {
     DSLContext dsl = mock(DSLContext.class);
     GameSessionCanonicalRealmCatalogRepository repository =

@@ -42,14 +42,17 @@ import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundl
 import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
+import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamedesign.dto.PublishParticipantDigestDto;
 import net.firedevops.firemud.gamedesign.dto.PublishedReleaseBundleDto;
 import net.firedevops.firemud.gamedesign.dto.ResolvedLaunchDescriptorDto;
+import net.firedevops.firemud.gamedesign.entity.LaunchDescriptor;
 import net.firedevops.firemud.gamedesign.service.PublishedArtifactDigest;
 import net.firedevops.firemud.gamedesign.service.PublishedReleaseBundleService;
 import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixtures;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -66,6 +69,64 @@ class StartSessionLaunchDescriptorProducerTest {
   private static final String NAMESPACE = "world-runtime";
   private static final long FENCE = 8L;
   private static final JsonMapper JSON = JsonMapper.builder().build();
+
+  @Test
+  void constructsFreshSuccessfulDescriptorRowWithExplicitOutcome() {
+    var source = mock(AuthoredWorldSourceEvidence.class);
+    when(source.tenantSlug()).thenReturn("starter-tenant");
+    when(source.sourceGameRowId()).thenReturn(42L);
+    when(source.sourceGameTenantKey()).thenReturn("private-owner-key");
+    when(source.provenanceKind()).thenReturn("NEW_GAME_ROW");
+    var descriptorRequest =
+        new AuthoredWorldLaunchDescriptorEvidence.Request(
+            NAMESPACE,
+            "launch-descriptor-test",
+            TENANT,
+            "world",
+            ISSUANCE_ID,
+            digest('a'),
+            91L,
+            false,
+            null,
+            false,
+            null,
+            false,
+            null,
+            true,
+            "{}");
+    var evidence =
+        AuthoredWorldLaunchDescriptorEvidence.create(
+            descriptorRequest,
+            "launch-descriptor-id",
+            23L,
+            false,
+            null,
+            "{}",
+            "generation-revision",
+            2L,
+            41L,
+            "bundle-ref",
+            false,
+            null);
+
+    LaunchDescriptor row =
+        ReflectionTestUtils.invokeMethod(
+            producer(), "descriptorRow", evidence, source, "request-json", "source-json");
+
+    assertThat(row).isNotNull();
+    assertThat(row.getId()).isNull();
+    assertThat(row.getOutcomeStatus()).isEqualTo(LaunchDescriptor.OUTCOME_SUCCESS);
+    assertThat(row.getAuthoredWorldSourceTenantSlug()).isEqualTo("starter-tenant");
+    assertThat(row.getAuthoredWorldSourceGameRowId()).isEqualTo(42L);
+    assertThat(row.getAuthoredWorldSourceGameTenantKey()).isEqualTo("private-owner-key");
+    assertThat(row.getAuthoredWorldSourceProvenanceKind()).isEqualTo("NEW_GAME_ROW");
+    assertThat(row.getDescriptorSchemaVersion()).isEqualTo(evidence.schemaVersion());
+    assertThat(row.getRequestHash()).isEqualTo(evidence.requestDigest());
+    assertThat(row.getRequestDigest()).isEqualTo(evidence.requestDigest());
+    assertThat(row.getResultDigest()).isEqualTo(evidence.resultDigest());
+    assertThat(row.getOriginalRequestJson()).isEqualTo("request-json");
+    assertThat(row.getSourceEvidenceJson()).isEqualTo("source-json");
+  }
 
   @Test
   void selectedReleaseMatchingRetainsV2AndAcceptsOnlyFullV4() {
@@ -442,8 +503,8 @@ class StartSessionLaunchDescriptorProducerTest {
         new TargetProof(
             TENANT, VERSION, 23L, "private-owner-key", 42L, "private-owner-key", "NEW_GAME_ROW");
     String policyJson =
-        "{\"schemaVersion\":3,\"worldSlug\":\"world\",\"worldDisplayName\":\"World\","
-            + "\"realmSlug\":\"realm-z\",\"realmDisplayName\":\"Realm Z\",\"visible\":true,"
+        "{\"schemaVersion\":3,\"worldSlug\":\"world\",\"worldDisplayName\":\"World\",\"realmSlug\":\"realm-z\",\"realmDisplayName\":\"Realm"
+            + " Z\",\"visible\":true,"
             + "\"publicProduction\":true,\"stateScope\":\"SHARED\",\"entryPolicy\":\"PLAYER_CREATED\","
             + "\"creationDescriptor\":{\"schemaVersion\":1,\"descriptorId\":\"11111111-1111-4111-8111-111111111111\","
             + "\"descriptorRevisionId\":\"22222222-2222-4222-8222-222222222222\","
