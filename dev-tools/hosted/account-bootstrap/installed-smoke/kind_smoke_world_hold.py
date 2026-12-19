@@ -25,6 +25,7 @@ from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_serial_hold import current_read_deadline, current_read_seconds, terminal_read_seconds
+from kind_smoke_scope import DOCKER_ARGV_PREFIX
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
@@ -149,7 +150,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     if (home / "expected-digest").exists():
         raise RuntimeError("This run already issued an immutable World installation hold")
     kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", "dev", "--request-timeout=8s"]
-    node_exec = ["docker", "exec", scope["containerId"]]
+    node_exec = [*DOCKER_ARGV_PREFIX, "exec", scope["containerId"]]
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     assert re.fullmatch(r"[0-9a-f]{40}", head)
     cast = {
@@ -472,8 +473,12 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         pin = saved_lineages["game-session-service"]
         uid = pod["metadata"]["uid"]
         pod_ip, container_id = pin["pods"][uid]
+        command = pin["readiness_command"]
+        if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+            raise ValueError("Qualified Game Session readiness command is unavailable")
         writer = VerifiedGameSessionPod(
             "dev", pod["metadata"]["name"], uid, pod_ip, container_id, reference["name"], pin["replica_set_uid"],
+            tuple(command),
         )
         pvc = items[("PersistentVolumeClaim", "dev", CATALOG_OUTPUT_CLAIM)]
         pv = items[("PersistentVolume", None, pvc["spec"]["volumeName"])]

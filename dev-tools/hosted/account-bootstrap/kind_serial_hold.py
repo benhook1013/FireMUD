@@ -66,7 +66,7 @@ def serve_until_terminal(path, hold, *, operation_id, digest, verify_terminal, t
 
 def serve_bound_until_terminal(
     listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5,
-    terminal_deadline=False, stop_admission=None,
+    terminal_deadline=False, current_deadline=False, stop_admission=None,
 ):
     """Serve the same private listener that the run owner verified before sealing.
 
@@ -75,7 +75,8 @@ def serve_bound_until_terminal(
     """
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
     return _serve_serial(listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds,
-                         terminal_deadline=terminal_deadline, stop_admission=stop_admission)
+                         terminal_deadline=terminal_deadline, current_deadline=current_deadline,
+                         stop_admission=stop_admission)
 
 
 def serve_late_pinned_installation(
@@ -125,7 +126,7 @@ def serve_late_pinned_installation(
                         serve_bound_until_terminal,
                         listener, hold, operation_id=operation_id, digest=digest,
                         verify_terminal=lambda: terminal if finished.is_set() else None,
-                        stop_admission=finished,
+                        current_deadline=True, stop_admission=finished,
                         total_seconds=total_seconds, idle_seconds=idle_seconds,
                     )
                     try:
@@ -156,7 +157,8 @@ def _observe_terminal(verify_terminal, operation_id, digest, deadline, *, termin
 
 
 def _serve_serial(
-    listener, hold, operation_id, digest, verify_terminal, total, idle, *, terminal_deadline=False, stop_admission=None,
+    listener, hold, operation_id, digest, verify_terminal, total, idle, *,
+    terminal_deadline=False, current_deadline=False, stop_admission=None,
 ):
     deadline = time.monotonic() + total
     # Join the sole receiver worker before its socket or custody goes out of scope.
@@ -184,7 +186,7 @@ def _serve_serial(
                 timer.daemon = True
                 timer.start()
                 admission = {} if stop_admission is None else {'stop_admission': stop_admission}
-                if terminal_deadline:
+                if terminal_deadline or current_deadline:
                     receiver = executor.submit(_serve_current, hold, connection, min(idle, remaining), deadline, **admission)
                 else:
                     receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining), **admission)

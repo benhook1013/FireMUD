@@ -4,6 +4,7 @@ import json
 import secrets
 import sys
 
+from kind_smoke_scope import DOCKER_ARGV_PREFIX
 from native_catalog_support import (
     NAMESPACE,
     SOURCE_DIR,
@@ -68,7 +69,7 @@ def stage_world(repo, root, head):
         "Game Design owner pod does not match its retained OCI runtime",
     )
     source_path = SOURCE_DIR + "/source-receipt.json"
-    source_bytes = run_bytes(["docker", "exec", scope["containerId"], "cat", source_path])
+    source_bytes = run_bytes([*DOCKER_ARGV_PREFIX, "exec", scope["containerId"], "cat", source_path])
     source_receipt = json.loads(source_bytes)
     capability = read_json(root / "capability.json")
     source_pins = {

@@ -319,6 +319,10 @@ def prove_held_clients(scope, gateway, proxy, gs):
             "heldEdgeVerified": held_edges is not None,
         },
     )
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with Path(output).open("a", encoding="utf-8") as stream:
+            stream.write("held_play_phase=installed-first-open-held-refusal\n")
 
 
 def qualify_installed_smoke(repo, root, kind, node_image, tag, head):

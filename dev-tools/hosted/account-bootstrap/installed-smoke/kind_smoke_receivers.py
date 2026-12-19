@@ -21,7 +21,11 @@ from kind_account_api_projection import AccountApiProjectionStage
 from kind_account_validator_inventory import kind_account_receiver_access, render_staged_account_trust
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, RECEIVER_MOUNT
 from kind_coordination_tls import receiver_coordination_reference
-from kind_first_open_storage import first_open_storage_environment, stage_first_open_game_session_storage
+from kind_first_open_storage import (
+    FIRST_OPEN_READINESS_COMMAND,
+    first_open_storage_environment,
+    stage_first_open_game_session_storage,
+)
 from kind_installed_play_manifest import (
     _stage_account,
     installed_fixture_websocket_environment,
@@ -41,6 +45,7 @@ fixture = runpy.run_path(str(repo / "dev-tools/smoke/pre-v1-signer-fixtures.py")
 ns = "dev"
 trust_name = os.environ.get("PLAY_OWNED_ACCOUNT_TRUST_CONFIG", "installed-account-api-trust-current-world-owner")
 marker_name = RECEIVER_MARKER
+_SIGNER_READER_GID = "999"
 services = ("account-service", "game-session-service")
 stage = AccountApiProjectionStage(
     ns,
@@ -56,15 +61,15 @@ roots = home / "keys"
 jwks_uri = "https://account-service:443/.well-known/jwks.json"
 
 
-def run(command, raw=None):
-    result = subprocess.run(command, input=raw, text=True, capture_output=True, check=False, timeout=25)
+def run(command, raw=None, *, timeout=25):
+    result = subprocess.run(command, input=raw, text=True, capture_output=True, check=False, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"Fixture {command[0]} failed with exit status {result.returncode}")
     return result.stdout
 
 
-def get(*args):
-    return json.loads(run(kube + ["get", *args, "-o", "json"]))
+def get(*args, timeout=25):
+    return json.loads(run(kube + ["get", *args, "-o", "json"], timeout=timeout))
 
 
 def obj(api, kind, obj_name, *, namespaced=True, **fields):
@@ -172,7 +177,7 @@ def apply_receivers():
         if claim["metadata"]["name"] in {CATALOG_OUTPUT_CLAIM, "pre-v1-jwt-secret"}:
             directory = pv["spec"]["local"]["path"]
             uid = str(os.getuid()) if claim["metadata"]["name"] == CATALOG_OUTPUT_CLAIM else "0"
-            gid = "10001" if uid != "0" else "999"
+            gid = "10001" if uid != "0" else _SIGNER_READER_GID
             run(
                 docker
                 + [
@@ -257,6 +262,7 @@ def apply_receivers():
             env["FIREMUD_POSTGRES_PASSWORD"] = passwords[db]
             env.update(
                 FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_ENABLED="true",
+                FIREMUD_PRE_V1_SIGNER_READER_GID=_SIGNER_READER_GID,
                 FIREMUD_SMOKE_SEED_DEMO_ACCOUNT_ENABLED="true",
                 FIREMUD_ACCOUNT_PUBLIC_JWKS_READ_ENABLED="true",
                 FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REGISTRY_CLEANUP_MARGIN_MILLIS="60000",
@@ -320,7 +326,14 @@ def apply_receivers():
             "env": env_rows,
             "volumeMounts": mounts,
             "ports": [{"name": "grpc", "containerPort": 6565}],
-            "readinessProbe": {"tcpSocket": {"port": 6565}, "periodSeconds": 2},
+            "readinessProbe": {
+                **(
+                    {"tcpSocket": {"port": 6565}}
+                    if is_account
+                    else {"exec": {"command": list(FIRST_OPEN_READINESS_COMMAND)}}
+                ),
+                "periodSeconds": 2,
+            },
             "resources": {"limits": {"memory": "960Mi", "cpu": "2"}, "requests": {"memory": "260Mi", "cpu": "150m"}},
             "securityContext": {
                 "runAsUser": 0 if is_account else os.getuid(),
@@ -602,6 +615,7 @@ def qualify_lineages(staged):
                     "pods": pin.pods,
                     "image": pin.image,
                     "env_digest": pin.literal_env_sha256,
+                    **({"readiness_command": list(gs.readiness_command)} if service == "game-session-service" else {}),
                 }
                 for service, pin in pins.items()
             },
@@ -613,8 +627,8 @@ def qualify_lineages(staged):
 def release_game_session():
     """Release the pinned receiver once real Account prepublication is mounted."""
     pins = json.loads((home / "lineages.json").read_bytes())
-    current = {}
-    for workload in services:
+
+    def pinned_pod(workload):
         pin = pins[workload]
         [(pod_uid, (pod_ip, container_id))] = pin["pods"].items()
         [pod] = [
@@ -630,9 +644,10 @@ def release_game_session():
         assert pod["status"]["podIP"] == pod_ip and not pod["metadata"].get("deletionTimestamp")
         assert pod["spec"]["nodeName"] == node and pod["spec"]["containers"][0]["image"] == pin["image"]
         assert container["containerID"] == container_id and container["state"].get("running") is not None
-        current[workload] = pod
-    account = current["account-service"]
-    gs = current["game-session-service"]
+        return pod
+
+    account = pinned_pod("account-service")
+    gs = pinned_pod("game-session-service")
     assert account["status"]["containerStatuses"][0]["ready"]
     published = get("-n", ns, "configmap", "jwt-jwks")["data"]["jwks.json"]
     assert json.loads(published)["keys"], "Account has not prepublished its real fixture signer"
@@ -644,17 +659,20 @@ def release_game_session():
     assert expected.split(":")[2:] == [str(os.getuid()), "700"]
     # The API may publish the key before the kubelet refreshes the projected file.
     deadline = time.monotonic() + 135
-    while time.monotonic() < deadline:
-        observed = run(exec_pod + ["cat", "/var/run/secrets/firemud/jwks/jwks.json"])
+    while (remaining := deadline - time.monotonic()) > 0:
+        observed = run(exec_pod + ["cat", "/var/run/secrets/firemud/jwks/jwks.json"], timeout=min(25, remaining))
+        if time.monotonic() >= deadline:
+            continue
         if observed == published:
             break
-        time.sleep(2)
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
     else:
         raise RuntimeError("The pinned Game Session Pod has not received Account's prepublication")
     print("The pinned Game Session Pod observed Account's published JWKS.", file=sys.stderr)
     assert get("-n", ns, "configmap", "jwt-jwks")["data"]["jwks.json"] == published
     assert get("-n", ns, "pod", pod_name)["metadata"]["uid"] == gs["metadata"]["uid"]
     require_game_session_owner_listeners(exec_pod)
+    assert pinned_pod("account-service")["status"]["containerStatuses"][0]["ready"]
     marker = obj(
         "v1",
         "ConfigMap",
@@ -692,8 +710,8 @@ def observe_game_session_start(staged, exec_pod, marker):
     name = staged["metadata"]["name"]
     initial = staged["status"]["containerStatuses"][0]["containerID"]
 
-    def receiver_status():
-        current = get("-n", ns, "pod", name)
+    def receiver_status(timeout):
+        current = get("-n", ns, "pod", name, timeout=timeout)
         [status] = current["status"]["containerStatuses"]
         if (
             current["metadata"]["uid"] != marker["pod-uid"]
@@ -707,9 +725,13 @@ def observe_game_session_start(staged, exec_pod, marker):
             raise RuntimeError("The released Game Session receiver stopped during startup")
         return status
 
+    status = staged["status"]["containerStatuses"][0]
     deadline = time.monotonic() + 135
-    while time.monotonic() < deadline:
-        status = receiver_status()
+    while (remaining := deadline - time.monotonic()) > 0:
+        status = receiver_status(min(25, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            continue
         probe = subprocess.run(
             exec_pod
             + [
@@ -724,22 +746,22 @@ def observe_game_session_start(staged, exec_pod, marker):
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=12,
+            timeout=min(12, remaining),
         )
-        if probe.returncode == 0:
+        if probe.returncode == 0 and time.monotonic() < deadline:
             print("The pinned Game Session Pod observed its startup marker.", file=sys.stderr)
             break
-        time.sleep(2)
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
     else:
         report_startup_failure("Game Session", name, status)
         raise RuntimeError("The Game Session startup marker did not reach the pinned Pod")
 
     deadline = time.monotonic() + 170
-    while time.monotonic() < deadline:
-        status = receiver_status()
-        if status["ready"]:
+    while (remaining := deadline - time.monotonic()) > 0:
+        status = receiver_status(min(25, remaining))
+        if status["ready"] and time.monotonic() < deadline:
             return
-        time.sleep(2)
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
     report_startup_failure("Game Session", name, status)
     raise RuntimeError("The pinned Game Session receiver did not become ready after observing its startup marker")
 
@@ -804,7 +826,7 @@ def materializer():
                         "--ca=/credentials/ca.crt",
                         "--secret-dir=/secret",
                     ],
-                    "env": [{"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": "999"}],
+                    "env": [{"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": _SIGNER_READER_GID}],
                     "readinessProbe": {
                         "exec": {"command": ["test", "-f", "/tmp/firemud-signer-promoted"]},
                         "periodSeconds": 2,

@@ -17,9 +17,6 @@ kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", ns, "--reques
 sys.path.insert(0, str(repo / "dev-tools/hosted/account-bootstrap"))
 from kind_claimed_fixture_capability import serialize_kind_claimed_fixture_capability
 
-fixture = runpy.run_path(str(repo / "dev-tools/smoke/pre-v1-signer-fixtures.py"))
-
-
 def run(command, body=None):
     return subprocess.check_output(command, input=body, text=True, stderr=subprocess.DEVNULL)
 
@@ -33,16 +30,20 @@ def native_node():
 
 
 backing = json.loads((root / "world-backing-receipt.json").read_bytes())
-node_view = get("node", node)
-assert node_view["metadata"]["uid"] == backing["nodeUid"]
-namespace = get("namespace", ns)
+node_uid, namespace_uid, container_id = scope["nodeUid"], scope["namespaceUid"], scope["containerId"]
+if get("node", node)["metadata"]["uid"] != node_uid or backing["nodeUid"] != node_uid:
+    raise RuntimeError("Owner inputs differ from the retained Kind node")
+if get("namespace", ns)["metadata"]["uid"] != namespace_uid:
+    raise RuntimeError("Owner inputs differ from the retained Kind namespace")
 docker_node = native_node()
+if docker_node["Id"] != container_id:
+    raise RuntimeError("Owner inputs differ from the retained Kind container")
+
+fixture = runpy.run_path(str(repo / "dev-tools/smoke/pre-v1-signer-fixtures.py"))
 network = docker_node["NetworkSettings"]["Networks"]["kind"]["NetworkID"]
-run_claim = {"run": cluster, "container": docker_node["Id"], "network": network}
+run_claim = {"run": cluster, "container": container_id, "network": network}
 claim_bytes = fixture["canonical_json"](run_claim)
-owner_receipt = fixture["canonical_json"](
-    {"node": node_view["metadata"]["uid"], "namespace": namespace["metadata"]["uid"]}
-)
+owner_receipt = fixture["canonical_json"]({"node": node_uid, "namespace": namespace_uid})
 keys = root / "keys"
 keys.mkdir(mode=0o700, exist_ok=True)
 if not (keys / "ca.crt").is_file():
@@ -130,10 +131,10 @@ for obj in objects:
 def current(readback):
     observed = native_node()
     if (
-        observed["Id"] != run_claim["container"]
+        observed["Id"] != container_id
         or observed["NetworkSettings"]["Networks"]["kind"]["NetworkID"] != network
-        or get("node", node)["metadata"]["uid"] != node_view["metadata"]["uid"]
-        or get("namespace", ns)["metadata"]["uid"] != namespace["metadata"]["uid"]
+        or get("node", node)["metadata"]["uid"] != node_uid
+        or get("namespace", ns)["metadata"]["uid"] != namespace_uid
     ):
         return False
     for service in ("game-session-service", "world-management-service"):
@@ -151,9 +152,9 @@ capability = serialize_kind_claimed_fixture_capability(
     run_id=cluster,
     project_id=cluster,
     namespace=ns,
-    namespace_uid=namespace["metadata"]["uid"],
+    namespace_uid=namespace_uid,
     node=node,
-    node_uid=node_view["metadata"]["uid"],
+    node_uid=node_uid,
     network_id=network,
     claim_bytes=claim_bytes,
     runtime_identity_receipt=owner_receipt,
@@ -167,8 +168,8 @@ print(
     json.dumps(
         {
             "cluster": cluster,
-            "namespaceUid": namespace["metadata"]["uid"],
-            "nodeUid": node_view["metadata"]["uid"],
+            "namespaceUid": namespace_uid,
+            "nodeUid": node_uid,
             "immutableWorkloadTls": list(services),
             "claimDigest": "sha256:" + hashlib.sha256(claim_bytes).hexdigest(),
             "freshCapability": True,
