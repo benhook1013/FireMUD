@@ -25,11 +25,11 @@ from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_serial_hold import current_read_deadline, current_read_seconds, terminal_read_seconds
-from kind_smoke_scope import DOCKER_ARGV_PREFIX
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
 from kind_smoke_fence_http import read_fence_status
+from kind_smoke_scope import DOCKER_ARGV_PREFIX
 from kind_world_socket_backing import (
     NODE_SOCKET_DIR,
     SOCKET_NAME,

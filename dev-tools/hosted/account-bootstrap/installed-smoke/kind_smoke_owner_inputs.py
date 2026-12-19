@@ -17,6 +17,7 @@ kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", ns, "--reques
 sys.path.insert(0, str(repo / "dev-tools/hosted/account-bootstrap"))
 from kind_claimed_fixture_capability import serialize_kind_claimed_fixture_capability
 
+
 def run(command, body=None):
     return subprocess.check_output(command, input=body, text=True, stderr=subprocess.DEVNULL)
 
