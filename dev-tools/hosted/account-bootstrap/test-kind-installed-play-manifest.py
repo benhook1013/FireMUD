@@ -43,6 +43,8 @@ from kind_first_open_lifecycle import (
     terminate_installed_first_open,
 )
 from kind_first_open_storage import (
+    FIRST_OPEN_ROLE_BOOTSTRAP,
+    _ROLE_READBACK,
     first_open_storage_environment,
     require_first_open_game_session_storage,
     stage_first_open_game_session_storage,
@@ -78,6 +80,29 @@ def _socket_test_directory():
     # AF_UNIX limits the encoded path, and CI TMPDIR can be deeply nested.
     # TemporaryDirectory still creates an exclusive private directory.
     return tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
+
+
+class FirstOpenSequenceReadbackTest(unittest.TestCase):
+    def test_sequence_readback_uses_the_authored_grant_allowlist(self):
+        granted = FIRST_OPEN_ROLE_BOOTSTRAP.split("GRANT USAGE ON SEQUENCE\n", 1)[1].split(
+            "\nTO game_session_first_open;", 1
+        )[0]
+        names = [entry.strip().removeprefix("game_session_service.") for entry in granted.split(",")]
+        expected_values = ", ".join(f"('{name}')" for name in names)
+        self.assertIn("gameplay_admission_pointer_id_seq", names)
+        self.assertIn(f"allowed_sequence(name) AS (VALUES {expected_values})", _ROLE_READBACK)
+        self.assertIn("s.relname = a.name AND has_sequence_privilege(s.oid, 'USAGE')", _ROLE_READBACK)
+        self.assertIn("has_sequence_privilege(s.oid, 'UPDATE')", _ROLE_READBACK)
+
+    def test_sequence_readback_does_not_accept_a_failed_owner_verdict(self):
+        read = Mock(return_value="t")
+        require_first_open_game_session_storage(read)
+        self.assertEqual(read.call_args.args[:2], ("game-session-service", _ROLE_READBACK))
+        for unavailable in ("f", ""):
+            with self.subTest(unavailable=unavailable):
+                read.return_value = unavailable
+                with self.assertRaisesRegex(ValueError, "first-OPEN SQL boundary"):
+                    require_first_open_game_session_storage(read)
 
 
 class RetainedEnvironmentInputsTest(unittest.TestCase):

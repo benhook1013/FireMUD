@@ -41,7 +41,8 @@ public final class InstalledPlayCoordinationTls {
       RedisURI uri, Environment environment, String caPemBase64, String expectedSha256) {
     Set<String> activeProfiles = Set.copyOf(Arrays.asList(environment.getActiveProfiles()));
     if (caPemBase64.isEmpty() && expectedSha256.isEmpty()) {
-      if (activeProfiles.contains("installed-play-kind")) {
+      if (activeProfiles.contains("installed-play-kind")
+          || activeProfiles.contains(FIRST_OPEN_ONLY)) {
         throw rejected();
       }
       return Optional.empty();

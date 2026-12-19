@@ -62,6 +62,17 @@ _FIRST_OPEN_GRANT_TABLES = ",\n".join(
 )
 _FIRST_OPEN_WRITABLE_VALUES = ", ".join(f"('{name}')" for name in _FIRST_OPEN_WRITABLE_TABLES)
 
+_FIRST_OPEN_WRITABLE_SEQUENCES = (
+    'game_instances_id_seq',
+    'game_session_tenant_scope_reservatio_game_session_tenant_id_seq',
+    'gameplay_admission_pointer_id_seq',
+    'gameplay_admission_pointer_event_id_seq',
+)
+_FIRST_OPEN_GRANT_SEQUENCES = ",\n".join(
+    f"    game_session_service.{name}" for name in _FIRST_OPEN_WRITABLE_SEQUENCES
+)
+_FIRST_OPEN_SEQUENCE_VALUES = ", ".join(f"('{name}')" for name in _FIRST_OPEN_WRITABLE_SEQUENCES)
+
 FIRST_OPEN_ROLE_BOOTSTRAP = rf"""
 BEGIN;
 DO $fixture$
@@ -80,10 +91,7 @@ GRANT INSERT, UPDATE ON
 {_FIRST_OPEN_GRANT_TABLES}
 TO game_session_first_open;
 GRANT USAGE ON SEQUENCE
-    game_session_service.game_instances_id_seq,
-    game_session_service.game_session_tenant_scope_reservatio_game_session_tenant_id_seq,
-    game_session_service.gameplay_admission_pointer_id_seq,
-    game_session_service.gameplay_admission_pointer_event_id_seq
+{_FIRST_OPEN_GRANT_SEQUENCES}
 TO game_session_first_open;
 -- The fixture lock is outside the migrated service schema's sealed runtime catalog.
 SELECT format('CREATE SCHEMA {_FIXTURE_SCHEMA} AUTHORIZATION %I', pg_get_userbyid(relowner))
@@ -103,7 +111,12 @@ WITH excluded(name) AS (VALUES
     ('gameplay_command'), ('player_command_history'), ('player_command_history_retention_sweep_state'),
     ('remote_command_coordinator'), ('remote_followup'), ('remote_followup_result'), ('resume_transcript_entry'),
     ('tick_batch'), ('tick_effect')
-), writable(name) AS (VALUES {_FIRST_OPEN_WRITABLE_VALUES})
+), writable(name) AS (VALUES {_FIRST_OPEN_WRITABLE_VALUES}),
+allowed_sequence(name) AS (VALUES {_FIRST_OPEN_SEQUENCE_VALUES}),
+game_session_sequences AS MATERIALIZED (
+    SELECT c.oid, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'game_session_service' AND c.relkind = 'S'
+)
 SELECT current_user = :'role' AND session_user = current_user
     AND EXISTS (
         SELECT FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
@@ -165,6 +178,19 @@ SELECT current_user = :'role' AND session_user = current_user
                     )
                 )
             )
+    )
+    AND NOT EXISTS (
+        SELECT FROM allowed_sequence a
+        WHERE NOT EXISTS (
+            SELECT FROM game_session_sequences s
+            WHERE s.relname = a.name AND has_sequence_privilege(s.oid, 'USAGE')
+        )
+    )
+    AND NOT EXISTS (
+        SELECT FROM game_session_sequences s
+        WHERE has_sequence_privilege(s.oid, 'UPDATE')
+            OR (has_sequence_privilege(s.oid, 'USAGE')
+                AND NOT EXISTS (SELECT FROM allowed_sequence a WHERE a.name = s.relname))
     )
 FROM pg_roles r WHERE r.rolname = current_user;
 """
