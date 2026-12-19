@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Exercise exact retained bytes and the actual staged PLAY workload shapes."""
 
+import importlib
 import json
 import os
 import runpy
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from base64 import b64decode, b64encode
@@ -112,6 +115,84 @@ class NoCatalogCaptureBindingTest(unittest.TestCase):
             })
 
 
+class InstalledApplicationEndpointTest(unittest.TestCase):
+    def test_wait_requires_all_exact_ready_application_endpoints(self):
+        sys.path.insert(0, str(Path(__file__).with_name("installed-smoke")))
+        self.addCleanup(sys.path.pop, 0)
+        from kind_smoke_world_hold import _HELD_GRPC_SERVICES, application_endpoint_witness
+
+        services = {}
+        pods = {}
+        slices = {
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSliceList",
+            "metadata": {"resourceVersion": "101"},
+            "items": [],
+        }
+        for index, name in enumerate(_HELD_GRPC_SERVICES, 1):
+            service_uid, pod_uid, slice_uid = (str(UUID(int=index * 10 + suffix)) for suffix in range(3))
+            ip = f"10.20.0.{index}"
+            service_ports = [{"name": "grpc", "port": 6565, "targetPort": 6565, "protocol": "TCP"}]
+            if name == "game-session-service":
+                service_ports.append({"name": "fixture-wss", "port": 8444, "targetPort": 8444, "protocol": "TCP"})
+            services[name] = {
+                "metadata": {"uid": service_uid},
+                "spec": {"clusterIP": f"10.30.0.{index}", "ports": service_ports},
+            }
+            pods[name] = {"metadata": {"uid": pod_uid, "name": name}, "status": {"podIP": ip}}
+            slices["items"].append(
+                {
+                    "metadata": {
+                        "namespace": "dev",
+                        "uid": slice_uid,
+                        "labels": {
+                            "kubernetes.io/service-name": name,
+                            "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io",
+                        },
+                        "ownerReferences": [
+                            {
+                                "apiVersion": "v1",
+                                "kind": "Service",
+                                "name": name,
+                                "uid": service_uid,
+                                "controller": True,
+                            }
+                        ],
+                    },
+                    "addressType": "IPv4",
+                    "ports": [
+                        {"name": port["name"], "port": port["targetPort"], "protocol": "TCP"} for port in service_ports
+                    ],
+                    "endpoints": [
+                        {
+                            "addresses": [ip],
+                            "nodeName": "kind-node",
+                            "targetRef": {"kind": "Pod", "namespace": "dev", "name": name, "uid": pod_uid},
+                            "conditions": {"ready": True, "serving": True, "terminating": False},
+                        }
+                    ],
+                }
+            )
+
+        selection = application_endpoint_witness(slices, services, pods, "kind-node")
+        self.assertEqual(set(selection), set(_HELD_GRPC_SERVICES))
+        [receiver] = [
+            item
+            for item in slices["items"]
+            if item["metadata"]["labels"]["kubernetes.io/service-name"] == "game-session-service"
+        ]
+        endpoint = receiver["endpoints"][0]
+        endpoint["conditions"]["ready"] = False
+        with self.assertRaisesRegex(ValueError, "game-session-service.*not ready"):
+            application_endpoint_witness(slices, services, pods, "kind-node")
+        endpoint["conditions"]["ready"] = True
+        endpoint["targetRef"]["uid"] = str(UUID(int=999))
+        with self.assertRaisesRegex(ValueError, "game-session-service.*pinned Pod"):
+            application_endpoint_witness(slices, services, pods, "kind-node")
+        endpoint["targetRef"]["uid"] = pods["game-session-service"]["metadata"]["uid"]
+        slices["items"].append(receiver)
+        with self.assertRaisesRegex(ValueError, "game-session-service.*one installed EndpointSlice"):
+            application_endpoint_witness(slices, services, pods, "kind-node")
 
 
 class InstalledPlayManifestTest(unittest.TestCase):
@@ -1592,6 +1673,263 @@ def _coordination_transport():
     )
 
 
+class InstalledSmokeCleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        python_path = patch.object(sys, "path", [str(installed_smoke), *sys.path])
+        python_path.start()
+        self.addCleanup(python_path.stop)
+        self.scope_module = importlib.import_module("kind_smoke_scope")
+        self.runner = runpy.run_path(str(installed_smoke / "run_installed_smoke.py"))
+        self.scope = self.scope_module.InstalledSmokeScope(
+            self.root,
+            Path("/fake/kind"),
+            "firemud-play-01234567",
+            "firemud-play-01234567-control-plane",
+            "f" * 64,
+            str(UUID(int=1)),
+            str(UUID(int=2)),
+            self.root / "kubeconfig",
+        )
+        self.scope_record = {
+            "cluster": self.scope.name,
+            "directory": str(self.root),
+            "node": self.scope.node,
+            "containerId": self.scope.container_id,
+            "nodeUid": self.scope.node_uid,
+            "namespaceUid": self.scope.namespace_uid,
+        }
+        self.opened = {
+            "fixture": self.scope.name,
+            "outcome": "committed",
+            "artifactDigest": "sha256:" + "d" * 64,
+            "operation": str(UUID(int=3)),
+        }
+        self.terminated = {**self.opened, "operation": str(UUID(int=4)), "outcome": "terminated"}
+        self.volume = {
+            "Name": "a" * 64,
+            "Driver": "local",
+            "Scope": "local",
+            "Labels": {"com.docker.volume.anonymous": ""},
+            "CreatedAt": "2026-12-17T00:00:00Z",
+        }
+        self.seal("scope.json", self.scope_record)
+        self.seal("first-open-terminal-receipt.json", self.opened)
+        self.seal("first-open-termination-receipt.json", self.terminated)
+
+    def seal(self, name, value):
+        path = self.root / name
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+
+    def test_before_open_diagnostic_is_separate_from_authenticated_owner_lifecycle(self):
+        finish = self.runner["finish_installed_smoke"]
+        smoke = Path(__file__).resolve().parents[2] / "smoke"
+        with patch.object(sys, "path", [str(smoke), *sys.path]):
+            smoke_world = importlib.import_module("kind_smoke_world_hold")
+            coordination = importlib.import_module("kind_login_coordination_hold")
+            ingress = importlib.import_module("kind_smoke_ingress")
+            with (
+                patch.object(ingress, "selected_pod", side_effect=lambda _scope, name: name),
+                patch.object(self.scope_module.RetainedPod, "read", return_value=Mock(uid="retained-game-session")),
+                patch.object(self.scope_module, "port_forward", return_value=nullcontext(Mock(port=6379))),
+                patch.object(coordination, "private_coordination_socket", return_value=nullcontext(Mock())),
+            ):
+                for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal"):
+                    with self.subTest(outcome=outcome):
+                        self._check_before_open_diagnostic(finish, smoke_world, outcome)
+
+    def _check_before_open_diagnostic(self, finish, smoke_world, outcome):
+        for name in ("first-open-terminal-receipt.json", "first-open-termination-receipt.json",
+                     "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json"):
+            (self.root / name).unlink(missing_ok=True)
+        self.seal("authored-source-owner-receipt.json", {"sourceEvidence": {
+            "tenantSlug": "fixture", "worldSlug": "exact-world",
+        }})
+        events = []
+
+        def probe(scope, pod, plan, *, timeout):
+            events.append("WORLDS")
+            self.assertIs(scope, self.scope)
+            self.assertEqual(pod.uid, "retained-game-session")
+            self.assertEqual(plan, [("WORLDS", ["OK WORLDS"], "WORLDS")])
+            self.assertEqual(timeout, 10)
+            self.assertFalse((self.root / "first-open-terminal-receipt.json").exists())
+            if outcome == "receiver-mismatch":
+                raise ValueError("Installed Smoke observed a different current Pod")
+            if outcome == "upstream-refusal":
+                smoke = importlib.import_module("smoke_common")
+                smoke.raise_for_explicit_failure(
+                    "ERROR UNAVAILABLE private-fixture-sentinel",
+                    ("ERROR ",),
+                    ["OK WORLDS"],
+                    True,
+                    None,
+                )
+            return ["OK WORLDS"] if outcome == "empty" else ["OK WORLDS fixture/exact-world"]
+
+        def hold(_repo, _root, *, after_terminal, **_scope):
+            events.append("OPEN")
+            self.seal("first-open-terminal-receipt.json", self.opened)
+            after_terminal(self.opened)
+            self.seal("first-open-termination-receipt.json", self.terminated)
+
+        def disposed(_scope, _volume):
+            events.append("authenticated-cleanup")
+
+        def log(line, **_kwargs):
+            self.assertNotIn("private-fixture-sentinel", line)
+            if line.endswith(": TransientUpstreamSmokeFailure"):
+                self.assertEqual(line, "Unqualified before-first-OPEN diagnostic unavailable: TransientUpstreamSmokeFailure")
+                events.append("diagnostic-refusal")
+            if line.startswith("Unqualified installed before-first-OPEN diagnostic: "):
+                self.assertTrue((self.root / "smoke-cleanup-receipt.json").exists())
+                self.assertIn('"world": "fixture/exact-world"', line)
+                events.append("diagnostic-success")
+
+        with (
+            patch.dict(finish.__globals__, {
+                "pods_ready": Mock(), "wait_for": Mock(), "fixture_websocket_probe": probe,
+                "prove_held_clients": lambda *_args: events.append("held-clients"), "print": log,
+            }),
+            patch.object(smoke_world, "hold_installed_world", side_effect=hold),
+            patch.object(self.scope_module, "capture_cleanup_volume", return_value=self.volume),
+            patch.object(self.scope_module, "delete_completed_smoke_scope"),
+            patch.object(self.scope_module, "verify_smoke_scope_disposed", side_effect=disposed),
+        ):
+            finish(Path("/fixture"), self.scope, Mock(), Mock())
+
+        expected = ["WORLDS", "OPEN", "held-clients", "authenticated-cleanup"]
+        if outcome == "empty":
+            expected.append("diagnostic-success")
+        if outcome == "upstream-refusal":
+            expected.insert(1, "diagnostic-refusal")
+        self.assertEqual(events, expected)
+
+    def test_cleanup_retry_reuses_durable_exact_intent_after_partial_failure(self):
+        intent = self.root / "smoke-cleanup-intent.json"
+        receipt = self.root / "smoke-cleanup-receipt.json"
+
+        def fail_after_observing_intent(scope, volume):
+            self.assertEqual(scope, self.scope_record)
+            self.assertEqual(volume, self.volume)
+            self.assertEqual(
+                json.loads(intent.read_text()),
+                {
+                    "scope": self.scope_record,
+                    "firstOpen": self.opened,
+                    "world": self.terminated,
+                    "volume": self.volume,
+                },
+            )
+            raise subprocess.CalledProcessError(1, ["docker", "container", "rm"])
+
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume", return_value=self.volume) as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope", side_effect=fail_after_observing_intent),
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            self.runner["complete_cleanup"](self.root, live_scope=self.scope)
+        capture.assert_called_once_with(self.scope_record)
+        self.assertTrue(intent.is_file())
+        self.assertFalse(receipt.exists())
+        retained_intent = intent.read_bytes()
+
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume") as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            patch.object(self.scope_module, "verify_smoke_scope_disposed") as verify,
+        ):
+            self.runner["complete_cleanup"](self.root)
+            self.runner["verify_cleanup"](self.root)
+        capture.assert_not_called()
+        delete.assert_called_once_with(self.scope_record, self.volume)
+        self.assertEqual(verify.call_count, 2)
+        verify.assert_called_with(self.scope_record, self.volume)
+        self.assertEqual(intent.read_bytes(), retained_intent)
+        self.assertEqual(
+            json.loads(receipt.read_text()),
+            {
+                "world": self.terminated,
+                "node": self.scope.node,
+                "container": self.scope.container_id,
+                "disposed": True,
+            },
+        )
+
+    def test_recovery_cannot_recreate_the_original_cleanup_authority(self):
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume") as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            self.assertRaisesRegex(ValueError, "retained cleanup-only intent"),
+        ):
+            self.runner["complete_cleanup"](self.root)
+        capture.assert_not_called()
+        delete.assert_not_called()
+
+    def test_recovery_refuses_a_different_termination(self):
+        self.seal(
+            "smoke-cleanup-intent.json",
+            {
+                "scope": self.scope_record,
+                "firstOpen": self.opened,
+                "world": self.terminated,
+                "volume": self.volume,
+            },
+        )
+        self.seal("first-open-termination-receipt.json", {**self.terminated, "operation": str(UUID(int=5))})
+        with (
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            self.assertRaisesRegex(ValueError, "cleanup intent differs"),
+        ):
+            self.runner["complete_cleanup"](self.root)
+        delete.assert_not_called()
+
+    def test_physical_recovery_removes_a_residual_volume_after_partial_node_delete(self):
+        docker_scope = self.scope_module
+        node = {"Mounts": [{"Type": "volume", "Destination": "/var", "Name": self.volume["Name"]}]}
+        with (
+            patch.object(docker_scope, "_cleanup_node", side_effect=[node, None, None]),
+            patch.object(docker_scope, "_read_cleanup_volume", side_effect=[self.volume, self.volume, None]),
+            patch.object(
+                docker_scope.subprocess,
+                "run",
+                side_effect=[
+                    subprocess.CalledProcessError(1, ["docker", "container", "rm"]),
+                    None,
+                ],
+            ) as remove,
+        ):
+            docker_scope.delete_completed_smoke_scope(self.scope_record, self.volume)
+            docker_scope.verify_smoke_scope_disposed(self.scope_record, self.volume)
+        self.assertEqual(
+            [entry.args[0][-5:] for entry in remove.call_args_list[:1]],
+            [("container", "rm", "--force", "--volumes", self.scope.container_id)],
+        )
+        self.assertEqual(remove.call_args_list[1].args[0][-3:], ("volume", "rm", self.volume["Name"]))
+
+    def test_physical_recovery_refuses_a_replacement_node_or_volume(self):
+        docker_scope = self.scope_module
+        with (
+            patch.object(docker_scope, "_docker_names", side_effect=[[], ["b" * 64], ["b" * 64]]),
+            patch.object(docker_scope.subprocess, "run") as remove,
+            self.assertRaisesRegex(RuntimeError, "conflicting native node"),
+        ):
+            docker_scope.delete_completed_smoke_scope(self.scope_record, self.volume)
+        remove.assert_not_called()
+
+        wrong_volume = {**self.volume, "CreatedAt": "2026-12-17T01:00:00Z"}
+        with (
+            patch.object(docker_scope, "_cleanup_node", return_value=None),
+            patch.object(docker_scope, "_read_cleanup_volume", return_value=wrong_volume),
+            patch.object(docker_scope.subprocess, "run") as remove,
+            self.assertRaisesRegex(RuntimeError, "lost the exact anonymous volume"),
+        ):
+            docker_scope.delete_completed_smoke_scope(self.scope_record, self.volume)
+        remove.assert_not_called()
 
 
 class PostOpenStageDiagnosticTest(unittest.TestCase):
@@ -1615,6 +1953,112 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         ])
 
 
+class NativeCurrentReadDeadlineTest(unittest.TestCase):
+    def test_scoped_kubectl_read_caps_and_refuses_prelaunch_at_expiry(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        kube = ["kubectl", "--request-timeout=8s"]
+
+        def serve(_connection, *, idle_seconds):
+            self.assertEqual(3, idle_seconds)
+            return world._read_current_resource_list(kube, ("pods",))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(7, 10)),
+            patch.object(world.subprocess, "check_output", return_value=b'{"items": []}') as invoke,
+        ):
+            self.assertEqual(
+                world._read_current_resource_list(kube, ("pods",)), {"items": []},
+            )
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 3, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 3, 10)
+            self.assertEqual([c.kwargs["timeout"] for c in invoke.call_args_list], [15, 3])
+            self.assertEqual(invoke.call_args.args[0], [
+                "kubectl", "--request-timeout=3000ms", "get", "pods", "-o", "json",
+            ])
+            self.assertEqual(kind_serial_hold.current_read_seconds(15), 15)
+
+
+    def test_owned_content_and_socket_reads_recompute_remaining_budget(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        commands = (
+            ["docker", "exec", "fixture-node", "ctr", "content", "get", "manifest"],
+            ["docker", "exec", "fixture-node", "stat", "/fixture/socket"],
+            ["kubectl", "exec", "fixture-pod", "--", "id", "-u"],
+        )
+        outputs = []
+
+        def serve(_connection, *, idle_seconds):
+            for command in commands:
+                outputs.append(world._read_owned_content(command))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(7, 9, 10)),
+            patch.object(world.subprocess, "check_output", side_effect=(b"manifest", b"socket", b"preflight")) as run,
+        ):
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            self.assertEqual(outputs, [b"manifest", b"socket"])
+            self.assertEqual(world._read_owned_content(commands[2]), b"preflight")
+            self.assertEqual(run.call_count, 3)
+            for call, command, timeout in zip(run.call_args_list, commands, (3, 1, 15), strict=True):
+                self.assertEqual(call.args, (command,))
+                self.assertEqual(call.kwargs, {"timeout": timeout})
+
+    def test_exact_fence_object_uses_remaining_and_refuses_before_launch(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        kube = ["kubectl", "-n", "dev", "--request-timeout=8s"]
+        selector = ("validatingadmissionpolicy", "exact-fixture-fence")
+
+        def serve(_connection, *, idle_seconds):
+            return world._read_current_resource_list(kube, selector)
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(8, 10)),
+            patch.object(world.subprocess, "check_output", return_value=b'{"kind":"ValidatingAdmissionPolicy"}') as run,
+        ):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            run.assert_called_once_with([
+                "kubectl", "-n", "dev", "--request-timeout=2000ms", "get", *selector, "-o", "json",
+            ], timeout=2)
+
+    def test_scoped_mounted_digest_preserves_input_and_uses_remaining(self):
+        import kind_serial_hold
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            world = importlib.import_module("kind_smoke_world_hold")
+        argv = ["docker", "exec", "fixture-node", "sha256sum", "/fixture/config"]
+        expected = b"fixture digest"
+        calls = []
+
+        def serve(_connection, *, idle_seconds):
+            self.assertEqual(2, idle_seconds)
+            calls.append(world._read_owned_content(argv))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", side_effect=(8, 10)),
+            patch.object(world.subprocess, "check_output", return_value=expected) as invoke,
+        ):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
+                kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+            invoke.assert_called_once_with(argv, timeout=2)
+            self.assertEqual(calls, [expected])
 
 
 if __name__ == "__main__":

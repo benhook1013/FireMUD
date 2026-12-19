@@ -1,0 +1,687 @@
+"""Run the normal held-LOGIN Smoke checks using a fresh credential-free Kind scope."""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import UUID
+
+HERE = Path(__file__).resolve().parent
+WORKLOADS = (
+    "account-service",
+    "automation-scripting-service",
+    "entity-management-service",
+    "game-design-service",
+    "game-session-service",
+    "social-groups-service",
+    "spring-cloud-gateway",
+    "tcp-proxy-service",
+    "world-management-service",
+)
+_POD_BUDGET = 170
+_DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+_POSTGRES = "postgres:18"
+_FIXTURE_WS_PATH = "/ws/game/run-owned-fixture"
+
+
+def read_json(path):
+    return json.loads(path.read_bytes())
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def wait_for(check, seconds, description):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(2)
+    raise RuntimeError(f"Installed Smoke timed out while waiting for {description}")
+
+
+def local_backing_image(source, tag):
+    cached = subprocess.run(
+        (*_DOCKER, "image", "inspect", source, "--format", "{{.Id}}"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=12,
+    )
+    if cached.returncode:
+        subprocess.run((*_DOCKER, "pull", source), check=True, timeout=110, stdout=subprocess.DEVNULL)
+    subprocess.run((*_DOCKER, "tag", source, tag), check=True, timeout=15)
+    return subprocess.check_output(
+        (*_DOCKER, "image", "inspect", tag, "--format", "{{.Id}}"),
+        text=True,
+        timeout=12,
+    ).strip()
+
+
+def runtime_image_tag(tag, service):
+    return f"ghcr.io/benhook1013/{service}:{tag}"
+
+
+def pods_ready(scope, *objects):
+    for resource in objects:
+        if resource.startswith("deployment/"):
+            readiness = ("rollout", "status", resource)
+        else:
+            readiness = ("wait", "--for=condition=Ready", resource)
+        subprocess.run(
+            scope.kubectl(*readiness, f"--timeout={_POD_BUDGET}s"),
+            check=True,
+            timeout=_POD_BUDGET + 12,
+            stdout=subprocess.DEVNULL,
+        )
+
+
+def require_installed_world_ready(scope, staged):
+    name = staged["metadata"]["name"]
+    uid = staged["metadata"]["uid"]
+
+    def read_world():
+        current = json.loads(subprocess.check_output(scope.kubectl("get", "pod", name, "-o", "json"), timeout=12))
+        if (
+            current["metadata"]["uid"] != uid
+            or current["metadata"].get("deletionTimestamp")
+            or current["spec"]["nodeName"] != scope.node
+            or current["spec"]["containers"] != staged["spec"]["containers"]
+        ):
+            raise RuntimeError("The staged World Pod changed before readiness")
+        return current
+
+    try:
+        pods_ready(scope, f"pod/{name}")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        world = read_world()
+        status = world["status"]
+        states = [container["state"] for container in status.get("containerStatuses", [])]
+        reasons = [
+            state[condition]["reason"]
+            for state in states
+            for condition in ("waiting", "terminated")
+            if re.fullmatch(r"[A-Za-z]{1,48}", state.get(condition, {}).get("reason", ""))
+        ]
+        print(
+            f"Pinned World Pod phase: {status['phase']}; container states: {[sorted(s) for s in states]}; reasons: {reasons}",
+            file=sys.stderr,
+        )
+        events = json.loads(
+            subprocess.check_output(
+                scope.kubectl("get", "events", "--field-selector", f"involvedObject.uid={uid}", "-o", "json"),
+                timeout=12,
+            )
+        )
+        # Retain standard kubelet reasons and known mount hints without raw event messages.
+        details = (
+            "world-installation-hold",
+            "authored-world-source",
+            "read-only file system",
+            "permission denied",
+            "no such file or directory",
+            "not a directory",
+            "not present",
+            "no space left on device",
+            "context deadline exceeded",
+        )
+        for event in events["items"]:
+            if event["type"] == "Warning" and re.fullmatch(r"[A-Za-z]{1,48}", event["reason"]):
+                matched = [detail for detail in details if detail in event["message"].lower()]
+                print(f"Pinned World Pod warning {event['reason']}: {', '.join(matched)}", file=sys.stderr)
+        raise RuntimeError("The installed World Pod did not become ready") from None
+    read_world()
+    print("The exact installed World Pod is ready.", file=sys.stderr)
+
+
+def stage_script(repo, root, name, *args, receipt=None, seconds=125):
+    command = (sys.executable, str(HERE / name), str(repo), str(root), *args)
+    if receipt:
+        with (root / receipt).open("wb") as log:
+            subprocess.run(command, check=True, timeout=seconds, stdout=log)
+    else:
+        subprocess.run(command, check=True, timeout=seconds, stdout=subprocess.DEVNULL)
+
+
+def install_materializer(repo, scope, head, install_smoke_image):
+    root = scope.root
+    image = f"{scope.name}-signer-materializer:{head[:12]}"
+    context = root / "materializer-image"
+    context.mkdir(mode=0o700, exist_ok=True)
+    shutil.copytree(repo / "protos", context / "protos", dirs_exist_ok=True)
+    (context / "materializer.py").write_bytes(
+        (repo / "dev-tools/smoke/pre-v1-jwt-materializer-standin.py").read_bytes()
+    )
+    (context / "Dockerfile").write_text(
+        "FROM python:3.12-slim@sha256:31a416db24bd8ade7dac5fd5999ba6c234d7fa79d4add8781e95f41b187f4c9a\n"
+        "RUN pip install --disable-pip-version-check --no-cache-dir grpcio==1.68.1 "
+        "grpcio-tools==1.68.1 cryptography==44.0.0\n"
+        "COPY protos /protos\n"
+        "COPY materializer.py /materializer.py\n"
+        "COPY deliver-readiness.py /deliver-readiness.py\n"
+        'ENTRYPOINT ["python3", "/materializer.py"]\n',
+        encoding="utf-8",
+    )
+    (context / "deliver-readiness.py").write_bytes((HERE / "kind_smoke_signer_delivery.py").read_bytes())
+    subprocess.run(
+        (
+            *_DOCKER,
+            "buildx",
+            "build",
+            "--load",
+            "--provenance=false",
+            "-t",
+            image,
+            str(context),
+        ),
+        check=True,
+        timeout=190,
+        stdout=subprocess.DEVNULL,
+    )
+    pin = install_smoke_image(scope, image, head)
+    write_json(root / "signer-materializer-image.json", {"localRef": image, **pin})
+
+
+def capture_signer_plan(scope):
+    sql = (
+        "BEGIN READ ONLY; SELECT row_to_json(p) FROM (SELECT rotation_operation_id AS operation_id,"
+        " not_before_epoch_seconds, expires_at_epoch_seconds, validator_inventory_complete"
+        " FROM account_service.account_jwt_readiness_probe_plans"
+        " ORDER BY created_at DESC LIMIT 1) p; COMMIT;"
+    )
+    output = subprocess.check_output(
+        scope.kubectl(
+            "exec",
+            "postgres",
+            "--",
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "postgres",
+            "-d",
+            "account_service",
+            "-c",
+            sql,
+        ),
+        text=True,
+        timeout=12,
+    ).strip()
+    return json.loads(output) if output else None
+
+
+def fixture_websocket_probe(scope, gs, plan, *, timeout, **checks):
+    import ssl
+
+    import smoke_common as smoke
+    import websocket
+    from kind_smoke_scope import port_forward
+
+    keys = scope.root / "keys"
+    identity = keys / "firemud-play-websocket-smoke"
+    with port_forward(scope, gs, 8444) as active, redirect_stdout(StringIO()):
+        return smoke.run_websocket_smoke_session(
+            lambda: websocket.create_connection(
+                f"wss://127.0.0.1:{active.port}{_FIXTURE_WS_PATH}",
+                timeout=timeout,
+                http_no_proxy=["127.0.0.1"],
+                sslopt={
+                    "ca_certs": str(keys / "ca.crt"),
+                    "certfile": str(identity / "tls.crt"),
+                    "keyfile": str(identity / "tls.key"),
+                    "cert_reqs": ssl.CERT_REQUIRED,
+                    "server_hostname": "game-session-service",
+                    "check_hostname": True,
+                },
+            ),
+            plan,
+            timeout,
+            **checks,
+        )
+
+
+def diagnose_before_first_open(scope, gs):
+    """Observe the ordinary empty world menu over the run's authenticated transport."""
+    import smoke_common as smoke
+
+    result = fixture_websocket_probe(scope, gs, [("WORLDS", ["OK WORLDS"], "WORLDS")], timeout=10)
+    smoke.require_unopened_worlds_response(result)
+    source = read_json(scope.root / "authored-source-owner-receipt.json")["sourceEvidence"]
+    return {"world": f"{source['tenantSlug']}/{source['worldSlug']}", "websocketPodUid": gs.uid}
+
+
+def prove_held_clients(scope, gateway, proxy, gs):
+    import smoke_common as smoke
+    from installed_kind_held_edge_proof import PodIdentity, prove_held_edges
+    from kind_smoke_ingress import TELNET_HOSTNAME
+
+    keys = scope.root / "keys"
+    held_edges = prove_held_edges(
+        kubeconfig=scope.kubeconfig,
+        context=f"kind-{scope.name}",
+        gateway=PodIdentity(gateway.name, gateway.uid, gateway.container_id),
+        tcp_proxy=PodIdentity(proxy.name, proxy.uid, proxy.container_id),
+        telnet_ca_file=keys / "ca.crt",
+        telnet_hostname=TELNET_HOSTNAME,
+    )
+    write_json(
+        scope.root / "held-edge-smoke-receipt.json",
+        {"gatewayPodUid": gateway.uid, "tcpProxyPodUid": proxy.uid, "heldEdgeVerified": held_edges is not None},
+    )
+    source = read_json(scope.root / "authored-source-owner-receipt.json")["sourceEvidence"]
+    selector = f"{source['tenantSlug']}/{source['worldSlug']}"
+    # The authenticated route reports its canonical hold before the PLAY owner is enabled.
+    plan = [
+        ("WORLDS", ["OK WORLDS"], "WORLDS"),
+        # One LOGIN must finish its repeated protected owner readbacks on the hosted runner.
+        ("LOGIN demo@example.com swordfish", ["OK LOGIN"], "LOGIN", 100),
+        (f"PLAY {selector}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"),
+    ]
+    rounds = []
+    fixture_websocket_probe(
+        scope,
+        gs,
+        plan,
+        timeout=20,
+        step_results=rounds,
+        discovery_selector=selector,
+        discovery_response_contains_selector=smoke.fixture_worlds_response_contains_selector,
+    )
+    if rounds[-1]["response"] != "ERROR ADMISSION_UNAVAILABLE Canonical gameplay admission unavailable":
+        raise ValueError("Protected PLAY did not return its exact held admission refusal")
+    print(
+        "Installed held WebSocket proof: " + ", ".join(f"{entry['label']} {entry['latencyMs']}ms" for entry in rounds),
+        file=sys.stderr,
+    )
+    write_json(
+        scope.root / "held-player-smoke-receipt.json",
+        {
+            "world": selector,
+            "websocketPodUid": gs.uid,
+            "steps": [entry["command"].split()[0] for entry in rounds],
+            "gatewayPodUid": gateway.uid,
+            "tcpProxyPodUid": proxy.uid,
+            "heldEdgeVerified": held_edges is not None,
+        },
+    )
+
+
+def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
+    from kind_coordination_tls import REDIS_IMAGE
+    from kind_native_backing import (
+        KindBacking,
+        enable_held_login_storage,
+        install_coordination,
+        install_postgres,
+        install_world_backing,
+        provision_restricted_first_open_role,
+    )
+    from kind_receiver_staging import InitialReceiverStage, receiver_staging_pin
+    from kind_smoke_images import install_smoke_image
+    from kind_smoke_ingress import initial_receiver_observation, install_cache, install_held_ingress
+    from kind_smoke_scope import create_installed_smoke_scope
+    from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners
+    from stage_catalog_observers import stage_catalog_observers
+    from stage_game_design import stage_game_design
+    from stage_world import stage_world
+
+    scope = create_installed_smoke_scope(root, kind, node_image)
+    anchor = subprocess.check_output(scope.kubectl("get", "namespace", "kube-system", "-o", "json"), timeout=12)
+    backing = KindBacking(
+        repo,
+        root,
+        cluster=scope.name,
+        cluster_uid=json.loads(anchor)["metadata"]["uid"],
+        namespace_uid=scope.namespace_uid,
+        node_uid=scope.node_uid,
+        docker_node_id=scope.container_id,
+    )
+    install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
+    postgres_source = next(
+        line.strip().removeprefix("image: ")
+        for line in (repo / "docker/docker-compose.yml").read_text().splitlines()
+        if line.strip().startswith("image: postgres:18@sha256:")
+    )
+    postgres_tag = f"{scope.name}-postgres:pinned"
+    install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
+    coordination_ref = "docker.io/library/" + REDIS_IMAGE
+    subprocess.run(
+        (*backing.ctr, "images", "pull", "--platform", "linux/amd64", coordination_ref),
+        check=True,
+        timeout=130,
+        stdout=subprocess.DEVNULL,
+    )
+    redis_digest = REDIS_IMAGE.rsplit("@", 1)[1]
+    redis_canonical = f"docker.io/library/redis@{redis_digest}"
+    redis_refs = subprocess.check_output((*backing.ctr, "images", "ls", "-q"), text=True, timeout=12).splitlines()
+    if redis_canonical not in redis_refs:
+        subprocess.run(
+            (*backing.ctr, "images", "tag", coordination_ref, redis_canonical),
+            check=True,
+            timeout=12,
+            stdout=subprocess.DEVNULL,
+        )
+    redis_installation = install_coordination(backing)
+    install_cache(scope, backing, coordination_ref)
+
+    migrate_first_open_owners(repo, root)
+    migrate_observer_owners(repo, root)
+    provision_restricted_first_open_role(backing)
+    enable_held_login_storage(backing)
+    stage_script(repo, root, "kind_smoke_owner_inputs.py", receipt="owner-inputs-receipt.json")
+    (root / "catalog-request").write_text(__import__("uuid").uuid4().hex + "\n")
+    images = {}
+    for service in WORKLOADS:
+        pin = install_smoke_image(scope, runtime_image_tag(tag, service), head)
+        key = {"world-management-service": "world", "game-session-service": "game-session"}.get(service, service)
+        (root / key).mkdir(mode=0o700, exist_ok=True)
+        write_json(root / key / "coherent-image-pin.json", pin)
+        images[service] = pin
+    install_materializer(repo, scope, head, install_smoke_image)
+
+    stage_game_design(repo, root, head)
+    pods_ready(scope, "deployment/game-design-service")
+    wait_for(
+        lambda: (
+            subprocess.run(
+                (*backing.dock, "test", "-s", "/var/lib/firemud-fixture/dev/authored-world-source/source-receipt.json"),
+                check=False,
+                timeout=8,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        ),
+        45,
+        "the authentic authored World receipt",
+    )
+    world = stage_world(repo, root, head)
+    stage_catalog_observers(repo, root, head)
+    require_installed_world_ready(scope, world)
+    install_held_ingress(repo, scope, backing, images)
+    stage_script(repo, root, "kind_smoke_receivers.py", "apply")
+    staged = {}
+    for workload in ("account-service", "game-session-service"):
+        stage = InitialReceiverStage(workload)
+        stage_deadline = time.monotonic() + _POD_BUDGET
+        deployment, pod = wait_for(
+            lambda workload=workload, stage=stage, deadline=stage_deadline: initial_receiver_observation(
+                scope, workload, stage, deadline,
+            ),
+            _POD_BUDGET,
+            f"the staged {workload} receiver",
+        )
+        staged[workload] = receiver_staging_pin(deployment, pod, workload)
+    stage_script(repo, root, "kind_smoke_receivers.py", "qualify", json.dumps(staged))
+    pods_ready(scope, "deployment/account-service")
+    stage_script(repo, root, "kind_smoke_receivers.py", "materializer")
+
+    def account_prepublished():
+        snapshot = subprocess.check_output(
+            scope.kubectl("get", "configmap", "jwt-jwks", "-o", "json"),
+            timeout=10,
+        )
+        return bool(json.loads(json.loads(snapshot)["data"]["jwks.json"])["keys"])
+
+    wait_for(account_prepublished, 90, "the real Account signer prepublication")
+    stage_script(repo, root, "kind_smoke_receivers.py", "release-game-session", seconds=575)
+    pods_ready(scope, "deployment/game-session-service")
+
+    def matured_plan():
+        plan = capture_signer_plan(scope)
+        return (
+            plan
+            and plan["validator_inventory_complete"]
+            and (plan["not_before_epoch_seconds"] <= time.time() < plan["expires_at_epoch_seconds"])
+        )
+
+    wait_for(matured_plan, 410, "Account's exact readiness plan and its cache-age interval")
+    stage_script(repo, root, "kind_smoke_receivers.py", "deliver", seconds=150)
+    finish_installed_smoke(repo, scope, backing, redis_installation)
+
+
+def finish_installed_smoke(repo, scope, backing, redis_installation):
+    from kind_live_coordination_owner import build_coordination_owner
+    from kind_login_coordination_hold import private_coordination_socket
+    from kind_smoke_ingress import selected_pod
+    from kind_smoke_scope import RetainedPod, port_forward
+    from kind_smoke_world_hold import hold_installed_world
+
+    root = scope.root
+    pods_ready(scope, "pod/account-jwt-materializer")
+    gateway, proxy, gs = (
+        RetainedPod.read(scope, selected_pod(scope, workload))
+        for workload in ("spring-cloud-gateway", "tcp-proxy-service", "game-session-service")
+    )
+    terminal_receipt = root / "first-open-termination-receipt.json"
+    # No World installation socket/admission is published by this invocation
+    # until hold_installed_world below. The authenticated fixture receiver is
+    # already ready and its current Pod is independently pinned on port-forward.
+    # Optional diagnostics must never interrupt owner hold or cleanup.
+    before_open = None
+    try:
+        if (root / "first-open-terminal-receipt.json").exists() or terminal_receipt.exists():
+            raise ValueError("Installed Smoke was not observed before first OPEN")
+        before_open = diagnose_before_first_open(scope, gs)
+    except Exception as failure:  # noqa: BLE001 - a diagnostic cannot interrupt the owner lifecycle
+        print(f"Unqualified before-first-OPEN diagnostic unavailable: {type(failure).__name__}", file=sys.stderr)
+    try:
+        with ExitStack() as context:
+            primary = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord"), 6379))
+            replica = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord-replica"), 6379))
+            coordination = context.enter_context(
+                private_coordination_socket(root / "coordination-hold/coordination.sock")
+            )
+
+            def bind_coordination(custody, digest, fence, identities, volumes):
+                [policy, _] = fence
+                policy_identity, binding_identity = identities
+
+                custody.require_current()
+
+                def require_exclusion():
+                    # The custody hold revalidates World on each exchange before reading
+                    # Coordination. Keep the Redis transport pins current independently.
+                    primary.require_current(scope)
+                    replica.require_current(scope)
+
+                return build_coordination_owner(
+                    backing,
+                    redis_installation,
+                    installation_digest=digest,
+                    fence_name=policy["metadata"]["name"],
+                    fence_policy_identity=policy_identity,
+                    fence_binding_identity=binding_identity,
+                    fenced_volumes=volumes,
+                    primary_forward_port=primary.port,
+                    replica_forward_port=replica.port,
+                    require_exclusion=require_exclusion,
+                )
+
+            hold_installed_world(
+                repo,
+                root,
+                coordination_endpoint=coordination,
+                coordinate=bind_coordination,
+                after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
+            )
+    finally:
+        if terminal_receipt.is_file():
+            complete_cleanup(root, live_scope=scope)
+            if before_open is not None:
+                print(
+                    "Unqualified installed before-first-OPEN diagnostic: "
+                    + json.dumps({**before_open, "fixture": scope.name, "cleanup": "authenticated"}, sort_keys=True),
+                    file=sys.stderr,
+                )
+
+
+def read_cleanup_record(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
+        metadata = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+            or metadata.st_uid != os.geteuid()
+        ):
+            raise ValueError("Installed Smoke cleanup needs a private owner record")
+        data = source.read(16385)
+    if len(data) > 16384:
+        raise ValueError("Installed Smoke cleanup owner record exceeds its bound")
+    return json.loads(data)
+
+
+def publish_cleanup_record(path, record):
+    with NamedTemporaryFile(dir=path.parent) as pending:
+        pending.write((json.dumps(record, sort_keys=True) + "\n").encode())
+        pending.flush()
+        os.fsync(pending.fileno())
+        try:
+            os.link(pending.name, path, follow_symlinks=False)
+        except FileExistsError:
+            if read_cleanup_record(path) != record:
+                raise ValueError("Installed Smoke cleanup owner record changed") from None
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def cleanup_owner(root):
+    directory = root.lstat()
+    if (
+        root.resolve() != root
+        or not stat.S_ISDIR(directory.st_mode)
+        or stat.S_IMODE(directory.st_mode) != 0o700
+        or directory.st_uid != os.geteuid()
+    ):
+        raise ValueError("Installed Smoke cleanup needs the private run directory")
+    scope = read_cleanup_record(root / "scope.json")
+    opened = read_cleanup_record(root / "first-open-terminal-receipt.json")
+    terminal = read_cleanup_record(root / "first-open-termination-receipt.json")
+    fields = {"operation", "artifactDigest", "fixture", "outcome"}
+    if (
+        set(scope) != {"cluster", "directory", "node", "containerId", "nodeUid", "namespaceUid"}
+        or not re.fullmatch(r"firemud-play-[0-9a-f]{8}", scope["cluster"])
+        or scope["directory"] != str(root)
+        or scope["node"] != scope["cluster"] + "-control-plane"
+        or not re.fullmatch(r"[0-9a-f]{64}", scope["containerId"])
+        or set(opened) != fields
+        or set(terminal) != fields
+        or opened["fixture"] != scope["cluster"]
+        or terminal["fixture"] != scope["cluster"]
+        or opened["outcome"] != "committed"
+        or terminal["outcome"] != "terminated"
+        or not re.fullmatch(r"sha256:[0-9a-f]{64}", opened["artifactDigest"])
+        or terminal["artifactDigest"] != opened["artifactDigest"]
+        or opened["operation"] == terminal["operation"]
+        or any(
+            str(UUID(value)) != value or not UUID(value).int
+            for value in (scope["nodeUid"], scope["namespaceUid"], opened["operation"], terminal["operation"])
+        )
+        or scope["nodeUid"] == scope["namespaceUid"]
+    ):
+        raise ValueError("Installed Smoke lost its exact authenticated termination or owner scope")
+    return {"scope": scope, "firstOpen": opened, "world": terminal}
+
+
+def cleanup_receipt(owner):
+    scope = owner["scope"]
+    return {
+        "world": owner["world"],
+        "node": scope["node"],
+        "container": scope["containerId"],
+        "disposed": True,
+    }
+
+
+def read_cleanup_volume(intent, owner):
+    if set(intent) != {*owner, "volume"} or any(intent[key] != value for key, value in owner.items()):
+        raise ValueError("Installed Smoke cleanup intent differs from its authenticated owner")
+    return intent["volume"]
+
+
+def complete_cleanup(root, *, live_scope=None):
+    from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
+
+    owner = cleanup_owner(root)
+    scope = owner["scope"]
+    path = root / "smoke-cleanup-intent.json"
+    if live_scope is not None and scope != {
+        "cluster": live_scope.name,
+        "directory": str(live_scope.root),
+        "node": live_scope.node,
+        "containerId": live_scope.container_id,
+        "nodeUid": live_scope.node_uid,
+        "namespaceUid": live_scope.namespace_uid,
+    }:
+        raise ValueError("Installed Smoke cleanup does not match the live owner scope")
+    try:
+        intent = read_cleanup_record(path)
+    except FileNotFoundError:
+        if live_scope is None:
+            raise ValueError("Installed Smoke recovery requires a retained cleanup-only intent") from None
+        intent = {**owner, "volume": capture_cleanup_volume(scope)}
+        publish_cleanup_record(path, intent)
+    volume = read_cleanup_volume(intent, owner)
+    delete_completed_smoke_scope(scope, volume)
+    verify_smoke_scope_disposed(scope, volume)
+    publish_cleanup_record(root / "smoke-cleanup-receipt.json", cleanup_receipt(owner))
+
+
+def verify_cleanup(root):
+    from kind_smoke_scope import verify_smoke_scope_disposed
+
+    owner = cleanup_owner(root)
+    intent = read_cleanup_record(root / "smoke-cleanup-intent.json")
+    receipt = read_cleanup_record(root / "smoke-cleanup-receipt.json")
+    if receipt != cleanup_receipt(owner):
+        raise ValueError("Installed Smoke cleanup evidence differs from the exact owner scope")
+    verify_smoke_scope_disposed(owner["scope"], read_cleanup_volume(intent, owner))
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] in {"--verify-cleanup", "--resume-cleanup"}:
+        root = Path(sys.argv[2]).resolve(strict=True)
+        if sys.argv[1] == "--resume-cleanup":
+            complete_cleanup(root)
+        else:
+            verify_cleanup(root)
+        return
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--run-directory", type=Path, required=True)
+    parser.add_argument("--kind-binary", type=Path, required=True)
+    parser.add_argument("--node-image", required=True)
+    parser.add_argument("--image-tag", required=True)
+    parser.add_argument("--checkout-sha", required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    repo = args.repo.resolve(strict=True)
+    actual = subprocess.check_output(("git", "-C", str(repo), "rev-parse", "HEAD"), text=True).strip()
+    if (
+        not __debug__
+        or actual != args.checkout_sha
+        or not re.fullmatch(r"[0-9a-f]{40}", actual)
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", args.image_tag)
+    ):
+        raise ValueError("Installed Smoke requires the exact CI checkout and local image tag")
+    sys.path[:0] = [str(repo / "dev-tools/hosted/account-bootstrap"), str(repo / "dev-tools/smoke")]
+    qualify_installed_smoke(repo, args.run_directory, args.kind_binary, args.node_image, args.image_tag, actual)
+
+
+if __name__ == "__main__":
+    main()
