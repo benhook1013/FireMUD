@@ -744,7 +744,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         declared_bytes = encoded(declarations)
         (root / "qualified-first-open-declarations.json").write_bytes(declared_bytes)
         stages = tuple(authored.values())
-        manifest = InstalledPlayManifest(stages[:-1], stages[-1], {}, request, True)
+        manifest = InstalledPlayManifest(stages[:-1], stages[-1], {}, request, first_open_only=True)
         pins = {k: world_socket[k] for k in ("nodeUid", "pvUid", "claimUid")}
         pins.update(
             namespaceUid=owner_input["namespaceUid"], worldUid=lineage[("active", "world-management-service")][0]
