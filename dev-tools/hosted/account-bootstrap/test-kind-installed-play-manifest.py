@@ -1724,6 +1724,39 @@ def _coordination_transport():
     )
 
 
+class InstalledFenceCleanupTest(unittest.TestCase):
+    def test_fence_cleanup_attempts_both_owned_deletions_and_reports_failure(self):
+        from types import SimpleNamespace
+
+        with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            from kind_smoke_world_hold import _delete_uncommitted_fence
+
+        fence = (
+            {"kind": "ValidatingAdmissionPolicy", "metadata": {"name": "fixture-policy"}},
+            {"kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "fixture-binding"}},
+        )
+        pins = (SimpleNamespace(uid="policy-uid"), SimpleNamespace(uid="binding-uid"))
+        for failed in ((), (0,), (1,), (0, 1)):
+            with self.subTest(failed=failed):
+                error = OSError("synthetic")
+                runner = Mock(side_effect=[error if index in failed else b"" for index in range(2)])
+                args = (runner, ["fake"], fence, pins, json.dumps)
+                if failed:
+                    with self.assertRaises(RuntimeError if len(failed) == 2 else OSError) as caught:
+                        _delete_uncommitted_fence(*args)
+                    failure = caught.exception.__cause__ if len(failed) == 2 else caught.exception
+                    self.assertIs(failure, error)
+                else:
+                    _delete_uncommitted_fence(*args)
+                self.assertEqual([
+                    (call.args[0][3].rsplit("/", 2)[-2:], json.loads(call.args[1])["preconditions"])
+                    for call in runner.call_args_list
+                ], [
+                    (["validatingadmissionpolicybindings", "fixture-binding"], {"uid": "binding-uid"}),
+                    (["validatingadmissionpolicies", "fixture-policy"], {"uid": "policy-uid"}),
+                ])
+
+
 class InstalledSmokeCleanupTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
