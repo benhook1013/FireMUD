@@ -7,11 +7,19 @@ from copy import deepcopy
 from uuid import UUID
 
 from kind_endpoint_readback import (
-    REQUIRED_PORTS,
     verify_kind_internal_endpoint_readback,
     verify_kind_off_cluster_dispositions,
 )
 from kind_receiver_lineage import VerifiedGameSessionPod
+
+EXPECTED_ENDPOINT_PORTS = {
+    "postgres": 5432,
+    "redis-coord": 6379,
+    "redis-cache": 6379,
+    "minio": 9000,
+    "gateway": 8443,
+    "game-session-service": 8444,
+}
 
 
 def _uid(value):
@@ -34,12 +42,14 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
             "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList",
             "metadata": {"resourceVersion": "33", "continue": ""}, "items": [],
         }
-        for i, (name, port) in enumerate(REQUIRED_PORTS.items(), 1):
+        for i, (name, port) in enumerate(EXPECTED_ENDPOINT_PORTS.items(), 1):
             ip = f"10.44.0.{i}"
             cluster_ip = f"10.43.0.{i}"
             service, pod, endpoint = _uid(100 + i), _uid(200 + i), _uid(300 + i)
             # Test a second authored listener on the Gateway; it must not be silently ignored.
             ports = {f"tcp-{port}": port}
+            if name == "game-session-service":
+                ports["tcp-6565"] = 6565
             if name == "gateway":
                 ports["tcp-8080"] = 8080
             self.pins[name] = {
@@ -97,6 +107,11 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
                 }],
             })
 
+    def test_game_session_pin_must_include_authored_grpc_listener(self):
+        self.pins["game-session-service"]["ports"].pop("tcp-6565")
+        with self.assertRaisesRegex(ValueError, "required internal TCP listener"):
+            self._read()
+
     def _read(self, held_receiver=None):
         return verify_kind_internal_endpoint_readback(
             namespace=self.namespace, namespace_uid=self.uid, pins=self.pins,
@@ -118,6 +133,7 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         ]
         pod["spec"]["restartPolicy"] = "Always"
         pod["spec"]["containers"][0]["restartPolicy"] = "Never"
+        pod["spec"]["containers"][0]["readinessProbe"] = {"exec": {"command": ["/bin/check-ready"]}}
         pod["status"]["conditions"][0]["status"] = "False"
         pod["status"]["containerStatuses"] = [
             {"name": "game-session-service", "containerID": container_id, "state": {"running": {}}}
@@ -126,7 +142,7 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         endpoint["conditions"] = {"ready": False, "serving": False, "terminating": False}
         held = VerifiedGameSessionPod(
             self.namespace, pod["metadata"]["name"], pod["metadata"]["uid"], pod["status"]["podIP"],
-            container_id, replica, replica_uid,
+            container_id, replica, replica_uid, ("/bin/check-ready",),
         )
         historical = deepcopy(pod)
         historical["metadata"]["name"] = replica + "-expired"
@@ -144,9 +160,14 @@ class KindInternalEndpointReadbackTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "independently pinned held receiver"):
             self._read(held)
 
+    def test_ready_endpoint_allows_omitted_serving(self):
+        for resource in self.slices["items"]:
+            resource["endpoints"][0]["conditions"].pop("serving")
+        self.assertEqual(set(self._read()), set(EXPECTED_ENDPOINT_PORTS))
+
     def test_exact_ready_api_views_yield_all_required_internal_pins(self):
         result = self._read()
-        self.assertEqual(set(result), set(REQUIRED_PORTS))
+        self.assertEqual(set(result), set(EXPECTED_ENDPOINT_PORTS))
         for name, pin in self.pins.items():
             self.assertEqual(
                 {key: result[name][key] for key in pin}, pin

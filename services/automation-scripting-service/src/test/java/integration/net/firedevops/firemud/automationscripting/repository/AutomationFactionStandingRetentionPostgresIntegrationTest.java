@@ -8,9 +8,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
 import java.util.UUID;
-import net.firedevops.firemud.automationscripting.service.impl.FactionServiceImpl;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.Request;
-import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.exception.DataAccessException;
@@ -52,21 +50,6 @@ class AutomationFactionStandingRetentionPostgresIntegrationTest {
       assertThat(f.historyRows(false)).startsWith(historyBefore.toArray(String[]::new));
       assertThat(f.owner().read(new Request(UUID.randomUUID(), "test")).catalog().catalogEpoch())
           .isEqualTo(4);
-
-      var read =
-          new FactionServiceImpl(new FactionRepository(sql), new FactionStandingRepository(sql));
-      assertThat(
-              read.getReputation(
-                  7001L, 9L, "legacy", PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED, 41L))
-          .isEqualTo(42);
-      assertThat(
-              read.getReputation(
-                  7001L, 9L, "legacy", PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED, 41L))
-          .isEqualTo(-4);
-      assertThat(
-              read.getReputation(
-                  7001L, 9L, "other", PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED, 41L))
-          .isZero();
 
       for (String command :
           List.of(

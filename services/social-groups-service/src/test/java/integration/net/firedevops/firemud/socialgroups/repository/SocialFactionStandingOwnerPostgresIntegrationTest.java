@@ -231,6 +231,36 @@ class SocialFactionStandingOwnerPostgresIntegrationTest {
         .isEqualTo(snapshot);
   }
 
+  @Test
+  void storageUpgradeRefusesStalePreviousSealWithoutChangingRetainedEvidence() {
+    flyway("1006").migrate();
+    var owner =
+        new SocialRuntimeFamilyCatalogRepository(
+            dsl, new DataSourceTransactionManager(source), schema, "test");
+    var request = new Request(UUID.randomUUID(), "test");
+    assertThat(owner.read(request).catalog().catalogEpoch()).isEqualTo(3);
+    String epochsSql =
+        "SELECT to_jsonb(e)::text FROM social_runtime_family_catalog_epoch e ORDER BY catalog_epoch";
+    String snapshotSql =
+        "SELECT to_jsonb(s)::text FROM social_runtime_family_catalog_snapshot s"
+            + " WHERE read_request_id=?";
+    var epochs = dsl.fetch(epochsSql).getValues(0, String.class);
+    String snapshot = dsl.fetchSingle(snapshotSql, request.readRequestId()).get(0, String.class);
+    dsl.execute("ALTER TABLE chat_messages ADD COLUMN isolated_seal_drift_fixture TEXT");
+
+    assertThatThrownBy(() -> flyway("1007").migrate())
+        .hasStackTraceContaining("Exact previous Social catalog epoch required");
+    assertThat(dsl.fetchSingle("SELECT to_regclass('social_factions')::text").get(0, String.class))
+        .isNull();
+    assertThat(
+            dsl.fetchSingle("SELECT to_regclass('social_faction_standings')::text")
+                .get(0, String.class))
+        .isNull();
+    assertThat(dsl.fetch(epochsSql).getValues(0, String.class)).isEqualTo(epochs);
+    assertThat(dsl.fetchSingle(snapshotSql, request.readRequestId()).get(0, String.class))
+        .isEqualTo(snapshot);
+  }
+
   private void insertFaction(UUID tenant, UUID faction) {
     assertThat(
             dsl.execute(

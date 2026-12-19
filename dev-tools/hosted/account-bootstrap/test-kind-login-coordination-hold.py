@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import socket
 import tempfile
 import unittest
@@ -35,8 +36,10 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
     def setUp(self):
         self.contexts = ExitStack()
         self.addCleanup(self.contexts.close)
-        directory = self.contexts.enter_context(tempfile.TemporaryDirectory())
-        self.path = Path(directory) / "coordination.sock"
+        directory = self.contexts.enter_context(
+            tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
+        )
+        self.path = Path(directory).resolve() / "coordination.sock"
         self.endpoint = self.contexts.enter_context(private_coordination_socket(self.path))
         self.custody = FixtureInstallationCustody(SCOPE.run_id)
         self.redis = PROTECTION
@@ -114,6 +117,12 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
         })
         self.assertIs(type(data["fence"]), int)
 
+    def scoped(self, client, response, command, *, available=True):
+        exchange_id = b"0" * 32
+        client.sendall(command + b" " + exchange_id + b"\n")
+        expected = b"OK " + command + b" " + exchange_id + b"\n" if available else b"UNAVAILABLE\n"
+        self.assertEqual(response.readline(), expected)
+
     def test_player_checks_share_one_current_socket_across_two_released_scopes(self):
         self.seal()
         hold = self.bind()
@@ -124,10 +133,8 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
                     client.connect(str(self.path))
                     with client.makefile("rb") as response:
                         self.acquire(client, response)
-                        client.sendall(b"CURRENT\n")
-                        self.assertEqual(response.readline(), b"OK\n")
-                        client.sendall(b"CLOSE\n")
-                        self.assertEqual(response.readline(), b"OK\n")
+                        self.scoped(client, response, b"CURRENT")
+                        self.scoped(client, response, b"CLOSE")
         self.assertFalse(hold.uncertain)
         self.assertGreaterEqual(self.redis_reads, 7)
 
@@ -180,8 +187,7 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
         server, client, response = self.connect(hold)
         self.acquire(client, response)
         self.redis = replace(PROTECTION, generation=18)
-        client.sendall(b"CURRENT\n")
-        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+        self.scoped(client, response, b"CURRENT", available=False)
         server.join(4)
         self.assertFalse(server.is_alive())
         self.redis = PROTECTION
@@ -196,8 +202,7 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
         _, client, response = self.connect(hold)
         self.acquire(client, response)
         self.world = False
-        client.sendall(b"CLOSE\n")
-        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+        self.scoped(client, response, b"CLOSE", available=False)
 
     def test_listener_permissions_are_part_of_the_retained_backing(self):
         self.seal()
@@ -205,8 +210,7 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
         _, client, response = self.connect(hold)
         self.acquire(client, response)
         self.path.chmod(0o660)
-        client.sendall(b"CURRENT\n")
-        self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+        self.scoped(client, response, b"CURRENT", available=False)
 
     def test_close_leaves_scope_sealed_and_rechecks_owner_each_time(self):
         self.seal()
@@ -214,10 +218,8 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
         for _ in range(2):
             server, client, response = self.connect(hold)
             self.acquire(client, response)
-            client.sendall(b"CURRENT\n")
-            self.assertEqual(response.readline(), b"OK\n")
-            client.sendall(b"CLOSE\n")
-            self.assertEqual(response.readline(), b"OK\n")
+            self.scoped(client, response, b"CURRENT")
+            self.scoped(client, response, b"CLOSE")
             server.join(4)
             self.assertFalse(server.is_alive())
         self.assertEqual(self.world_reads, 8)
@@ -252,11 +254,9 @@ class KindLoginCoordinationHoldTest(unittest.TestCase):
         self.assertFalse(restored.is_set())
         with self.assertRaises(FixtureCustodyUnavailable):
             self.custody.mutate_installation(lambda: self.fail("restored during lease"))
-        client.sendall(b"CURRENT\n")
-        self.assertEqual(response.readline(), b"OK\n")
+        self.scoped(client, response, b"CURRENT")
         self.assertFalse(restored.is_set())
-        client.sendall(b"CLOSE\n")
-        self.assertEqual(response.readline(), b"OK\n")
+        self.scoped(client, response, b"CLOSE")
         self.assertTrue(restored.wait(1))
         self.assertTrue(authenticated.is_set())
 

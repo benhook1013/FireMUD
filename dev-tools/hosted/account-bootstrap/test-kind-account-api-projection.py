@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+from unittest.mock import patch
 
 from kind_account_api_projection import (
     ACCOUNT,
@@ -16,6 +17,8 @@ from kind_account_api_projection import (
     AccountApiProjectionPin,
     AccountApiProjectionPlan,
     AccountApiProjectionStage,
+    _references_trust_config_map,
+    _verify_trust,
     account_owned_stage_command,
     verify_account_api_projection,
     verify_account_api_projection_plan,
@@ -25,6 +28,19 @@ from kind_account_api_projection import (
 
 
 class AccountProjectionTest(unittest.TestCase):
+    def test_trust_config_map_reference_classifier(self):
+        name = "test-catalog"
+        for spec in (
+            {"volumes": [{"configMap": {"name": name}}]},
+            {"volumes": [{"projected": {"sources": [{"configMap": {"name": name}}]}}]},
+            {"initContainers": [{"envFrom": [{"configMapRef": {"name": name}}]}]},
+            {"ephemeralContainers": [{"env": [{"valueFrom": {"configMapKeyRef": {"name": name}}}]}]},
+        ):
+            with self.subTest(spec=spec):
+                self.assertTrue(_references_trust_config_map(spec, name))
+                self.assertFalse(_references_trust_config_map(spec, "different-catalog"))
+        self.assertFalse(_references_trust_config_map({}, name))
+
     @staticmethod
     def bearer_functions(entrypoint):
         return "pending_retirement=" + entrypoint.split("pending_retirement=", 1)[1].split(
@@ -268,6 +284,15 @@ if (signer_groups "$1/slot"); then exit 1; fi
             self.trust,
             pin=self.pin,
         )
+
+    def test_empty_authored_trust_is_rejected_before_digest_comparison(self):
+        trust = deepcopy(self.trust)
+        trust["data"]["binding.json"] = ""
+        with patch("kind_account_api_projection.hashlib.sha256") as digest:
+            digest.return_value.hexdigest.return_value = self.pin.trust_sha256["binding.json"]
+            with self.assertRaisesRegex(ValueError, "live immutable trust"):
+                _verify_trust(trust, self.pin, trust_uid=self.pin.trust_uid)
+            digest.assert_not_called()
 
     def test_exact_projected_readback(self):
         self.assertEqual(self.check(), ("pod-uid", "api-token"))

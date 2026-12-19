@@ -26,6 +26,16 @@ _OWNERS = {
 }
 
 
+# The owner catalog explicitly distinguishes these retained facts from payload.
+_AUTOMATION_NON_PAYLOAD = {
+    "SOURCE": "SOURCE_ONLY",
+    "CONTROL": "CONTROL_ONLY",
+    "AUDIT": "AUDIT_ONLY",
+    "PROVENANCE": "PROVENANCE_ONLY",
+    "CATALOG": "CATALOG_ONLY",
+}
+
+
 @dataclass(frozen=True)
 class CatalogOutputReadback:
     request_id: UUID
@@ -61,7 +71,12 @@ def read_catalog_output(directory_fd, *, request_id, writer, writer_uid, verify_
         raise ValueError("Catalog output directory is not private to the held writer")
     name = "catalogs.json"
     descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory_fd)
-    with os.fdopen(descriptor, "rb") as stream:
+    try:
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
         before = os.fstat(stream.fileno())
         if (not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o600
                 or before.st_uid != writer_uid or before.st_nlink != 1
@@ -98,9 +113,9 @@ def captured_catalog_bindings(captured):
 
 
 def _blocks_s3(owner, family):
-    # Automation's owner contract has no S3 disposition. Preserve its
-    # retained facts, but never infer replacement authority from their IDs.
-    if owner == "automation-scripting-service":
+    # Neither owner catalog declares S3. Keep those source facts without
+    # allowing the installation declaration to supply missing S3 authority.
+    if owner in {"automation-scripting-service", "social-groups-service"}:
         return True
     state = family.get("stateClass")
     disposition = family.get("freshDisposition")
@@ -118,6 +133,7 @@ def _catalog_family_ids(owner, catalog):
     identifiers = set()
     non_payload = set()
     blocking = set()
+    resolved_owner_classes = {}
     for family in families:
         identifier = family.get("familyId") if isinstance(family, dict) else None
         if not isinstance(identifier, str) or not identifier or identifier in seen:
@@ -126,8 +142,47 @@ def _catalog_family_ids(owner, catalog):
         # Complete capture is still retained. Only the full-owner binding
         # needs a resolved Entity classification; an installation label
         # cannot supply owner resolution for an explicitly unresolved family.
-        if owner == "entity-management-service" and family.get("stateClass") == "UNRESOLVED":
-            raise ValueError("Installed Entity catalog requires owner resolution for a FRESH family")
+        if owner == "entity-management-service":
+            state = family.get("stateClass")
+            if state in {"UNRESOLVED", "CONDITIONAL_HOLDER", "CONDITIONAL_S1_S2"}:
+                raise ValueError("Installed Entity catalog requires owner resolution for a FRESH family")
+            if state == "NOT_PAYLOAD":
+                non_payload.add(identifier)
+                continue
+            if state in ("S1", "S2", "S3"):
+                resolved_owner_classes[identifier] = state
+        if owner == "automation-scripting-service":
+            state = family.get("stateClass")
+            disposition = family.get("freshDisposition")
+            if state == "NOT_PAYLOAD":
+                role = family.get("role")
+                expected = _AUTOMATION_NON_PAYLOAD.get(role) if isinstance(role, str) else None
+                if expected is None or disposition != expected:
+                    raise ValueError("Installed Automation catalog contains a blocking or unknown non-payload disposition")
+                # Keep this fact in its exact source frame, not the replacement
+                # roster. No declarative label can turn it into payload or S3.
+                non_payload.add(identifier)
+                blocking.add(identifier)
+                continue
+            if state == "S2" and disposition == "NAMESPACE_MAPPING_BLOCKING":
+                resolved_owner_classes[identifier] = "S2"
+        if owner == "social-groups-service" and (
+            family.get("role") == "CATALOG" or family.get("freshDisposition") == "CATALOG_ONLY"
+        ):
+            if (family.get("role"), family.get("freshDisposition"), family.get("targetOwner")) != (
+                "CATALOG", "CATALOG_ONLY", "NONE",
+            ):
+                raise ValueError("Installed Social catalog-only family contradicts its owner classification")
+            non_payload.add(identifier)
+            blocking.add(identifier)
+            continue
+        if owner == "social-groups-service" and family.get("freshDisposition") in (
+            "GUILD_SUBJECT_TYPE_UNSUPPORTED",
+            "SAGA_ADOPTER_UNRESOLVED",
+        ):
+            # The exact source frame remains valid evidence. It does not
+            # authorize a replacement class for either unresolved family.
+            raise ValueError("Installed Social catalog requires owner resolution for a FRESH family")
         if _blocks_s3(owner, family):
             blocking.add(identifier)
         # The authenticated owner catalog, not the installation's proposed
@@ -138,6 +193,11 @@ def _catalog_family_ids(owner, catalog):
             }
         ):
             raise ValueError("Installed Game Session catalog contains a blocking or unknown FRESH family")
+        if owner == "game-session-service":
+            # Retain authenticated source/control facts without projecting a payload family.
+            non_payload.add(identifier)
+            blocking.add(identifier)
+            continue
         if owner == "world-management-service":
             # The source digest still covers every record. Private FRESH only
             # consumes the S3 payload roster from this authenticated catalog.
@@ -148,7 +208,16 @@ def _catalog_family_ids(owner, catalog):
                 non_payload.add(identifier)
                 continue
         identifiers.add(identifier)
-    return identifiers, non_payload, blocking
+    return identifiers, non_payload, blocking, resolved_owner_classes
+
+
+def _require_non_sql_qualification(owner, catalog):
+    if owner not in ("game-session-service", "automation-scripting-service"):
+        return
+    # Both owner schemas admit only blocking non-SQL gap dispositions.
+    gaps = catalog.get("nonSqlGaps")
+    if not isinstance(gaps, list) or gaps:
+        raise ValueError(f"Installed {owner} catalog lacks qualified non-SQL inventory")
 
 
 def _validate(exact_bytes, request_id, *, include_bindings=False):
@@ -172,8 +241,15 @@ def _validate(exact_bytes, request_id, *, include_bindings=False):
             raise ValueError(f"Invalid original catalog evidence frame for {owner}")
         catalog = _verify_frame(owner, request_id, source, value)
         if include_bindings:
-            payload, non_payload, blocking = _catalog_family_ids(owner, catalog)
-            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], payload, non_payload, blocking
+            _require_non_sql_qualification(owner, catalog)
+            payload, non_payload, blocking, resolved = _catalog_family_ids(owner, catalog)
+            if owner == "automation-scripting-service" and any(
+                family.get("stateClass") in ("UNKNOWN", "UNRESOLVED")
+                or family.get("freshDisposition") == "STATE_CLASS_UNKNOWN_BLOCKING"
+                for family in catalog["families"]
+            ):
+                raise ValueError("Installed Automation catalog requires owner resolution for a FRESH family")
+            bindings[owner] = source["catalogEpoch"], source["catalogDigest"], payload, non_payload, blocking, resolved
     return bindings
 
 

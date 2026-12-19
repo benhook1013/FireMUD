@@ -395,7 +395,7 @@ public class GameInstanceServiceImpl implements GameInstanceService {
         boolean terminating =
             status == WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATING;
         terminationMayBeInProgress = terminating;
-        if (attempt.requestId() == null || (terminating && attempt.dispatchEpoch() == null)) {
+        if (attempt.requestId() == null) {
           throw new LifecycleOutcomeException(
               "WORLD_TERMINATION_IN_PROGRESS",
               terminating
@@ -405,8 +405,12 @@ public class GameInstanceServiceImpl implements GameInstanceService {
 
         final Long epoch;
         if (terminating) {
-          // World only resumes this exact already-dispatched request while TERMINATING.
-          epoch = attempt.dispatchEpoch();
+          // Another caller may have retained this attempt's dispatch since staging.
+          epoch =
+              attempt.dispatchEpoch() != null
+                  ? attempt.dispatchEpoch()
+                  : inTransaction(
+                      () -> readRetainedStopDispatch(attempt), "read retained stop dispatch");
         } else {
           requireLifecycleStatus(
               lifecycle, WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE);
@@ -555,6 +559,19 @@ public class GameInstanceServiceImpl implements GameInstanceService {
       sessionStateService.deleteState(instance.getTenantId(), instance.getId());
     }
     return true;
+  }
+
+  private Long readRetainedStopDispatch(StopAttempt attempt) {
+    GameInstance instance = lockStopAttempt(attempt);
+    if (STATUS_STOPPED.equals(instance.getStatus())) {
+      return null;
+    }
+    Long retainedEpoch = instance.getStopExpectedActiveEpoch();
+    if (retainedEpoch == null) {
+      throw new LifecycleOutcomeException(
+          "WORLD_TERMINATION_IN_PROGRESS", "session termination is already in progress");
+    }
+    return retainedEpoch;
   }
 
   private Long retainStopDispatch(StopAttempt attempt, long worldEpoch) {
@@ -761,9 +778,12 @@ public class GameInstanceServiceImpl implements GameInstanceService {
                     GameInstance instance = lockStopAttempt(attempt);
                     if (STATUS_STOPPING.equals(instance.getStatus())
                         && instance.getStopExpectedActiveEpoch() == null) {
-                      sessionStateService.saveState(attempt.snapshot());
+                      // Restore only the fields owned by this undispatched stop.
+                      String restoredStatus = attempt.snapshot().status();
+                      sessionStateService.saveState(withStatus(snapshot(instance), restoredStatus));
+                      instance.setStatus(restoredStatus);
                       instance.setStopRequestId(null);
-                      restoreSessionSnapshot(instance, attempt.snapshot());
+                      repository.save(instance);
                     }
                     return null;
                   },

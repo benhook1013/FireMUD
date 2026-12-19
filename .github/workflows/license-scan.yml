@@ -17,8 +17,10 @@ permissions:
 # not even by a manual or scheduled run on the same ref: pushes land faster than a
 # run finishes, and cancelling left develop without a verdict (12 Dec 2026).
 # GitHub keeps the running run and only the newest pending one.
+# PR events may arrive out of order. Only duplicates of the exact event
+# comparison share a cancelling group; incomplete tuples are isolated.
 concurrency:
-  group: license-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required' }}
+  group: license-${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.number && github.event.pull_request.base.sha && github.event.pull_request.head.sha && format('pr-{0}-base-{1}-head-{2}', github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.head.sha) || format('unbound-pr-run-{0}', github.run_id)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -99,6 +101,8 @@ jobs:
     needs: [changes]
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && (github.event_name != 'pull_request' || needs.changes.outputs.run_gradle_ort == 'true') }}
     runs-on: ubuntu-latest
+    # Candidate analysis may read, but must not publish shared dependency caches.
+    cache-mode: read
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -110,6 +114,8 @@ jobs:
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: ⚙️ Set Up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -121,11 +127,7 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version-file: '.node-version'
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            config/openapi/package-lock.json
-            web-client/package-lock.json
+          package-manager-cache: false
 
       - name: ⚙️ Set Up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
@@ -133,6 +135,7 @@ jobs:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
           build-scan-terms-of-use-agree: 'yes'
+          cache-read-only: true
 
       - name: Load workflow tool versions
         id: workflow-tool-versions
@@ -324,6 +327,8 @@ jobs:
     needs: [changes]
     if: ${{ (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null) && (github.event_name != 'pull_request' || needs.changes.outputs.run_npm_ort == 'true') }}
     runs-on: ubuntu-latest
+    # Candidate analysis may read, but must not publish shared dependency caches.
+    cache-mode: read
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -335,6 +340,8 @@ jobs:
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: ⚙️ Set Up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
@@ -346,11 +353,7 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version-file: '.node-version'
-          cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            config/openapi/package-lock.json
-            web-client/package-lock.json
+          package-manager-cache: false
 
       - name: ⚙️ Set Up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
@@ -358,6 +361,7 @@ jobs:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
           build-scan-terms-of-use-agree: 'yes'
+          cache-read-only: true
 
       - name: Load workflow tool versions
         id: workflow-tool-versions
@@ -423,11 +427,14 @@ jobs:
         with:
           egress-policy: audit
 
+      # This job can publish statuses. Use trusted repository code, not the
+      # selected PR's base branch. The actions still validate the exact PR tuple.
       - name: Check out required-gate action
+        id: trusted-report-support
         if: ${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: refs/heads/develop
           persist-credentials: false
 
       - name: Preserve successful required gate on metadata-only edit

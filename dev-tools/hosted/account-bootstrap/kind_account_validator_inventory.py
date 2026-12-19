@@ -19,6 +19,35 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 _NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _RBAC = "rbac.authorization.k8s.io"
+INSTALLED_VALIDATOR_CACHE_AGE_SECONDS = 60
+_MAX_RUNTIME_CONFIG_BYTES = 8 * 1024
+
+
+def require_installed_game_session_verifier_cache(literal: str) -> None:
+    """Check the inventory's fixed cache policy without changing pinned bytes."""
+    def invalid():
+        return ValueError("Installed Game Session verifier cache must match the inventory policy")
+
+    def unique(pairs):
+        document = dict(pairs)
+        if len(document) != len(pairs):
+            raise invalid()
+        return document
+
+    def refuse_constant(_):
+        raise invalid()
+
+    try:
+        if len(literal) > _MAX_RUNTIME_CONFIG_BYTES or len(literal.encode("utf-8")) > _MAX_RUNTIME_CONFIG_BYTES:
+            raise invalid()
+        document = json.loads(literal, object_pairs_hook=unique, parse_constant=refuse_constant)
+    except (ValueError, RecursionError):
+        raise invalid() from None
+    if not isinstance(document, dict):
+        raise invalid()
+    value = document.get("maxCacheAgeSeconds")
+    if type(value) is not int or value != INSTALLED_VALIDATOR_CACHE_AGE_SECONDS:
+        raise invalid()
 
 
 def render_staged_account_trust(stage, api_binding, serving_ca, **inventory_inputs):
@@ -60,12 +89,11 @@ def kind_account_receiver_access(stage, receiver_pins, verify_current_receivers)
         raise ValueError("Account receiver access requires the exact isolated installer stage")
     observed = verify_current_receivers()
     if (
-        type(observed) is not VerifiedReceiverLineages or set(observed.pods) != set(_WORKLOADS)
-        or any(type(pin) is not ReceiverPin or pin.pods != observed.pods[name]
-               or not _NAME.fullmatch(pin.replica_set) for name, pin in receiver_pins.items())
+        not _matches_verified_receivers(observed, receiver_pins, stage.namespace)
+        or any(not _NAME.fullmatch(pin.replica_set) for pin in observed.pins.values())
     ):
         raise ValueError("Account receiver access requires both exact observed ReplicaSets")
-    replicasets = sorted({pin.replica_set for pin in receiver_pins.values()})
+    replicasets = sorted({pin.replica_set for pin in observed.pins.values()})
     if len(replicasets) != len(_WORKLOADS) or verify_current_receivers() != observed:
         raise ValueError("Account access scope changed during ReplicaSet qualification")
     return (
@@ -81,6 +109,22 @@ def kind_account_receiver_access(stage, receiver_pins, verify_current_receivers)
         ]),
     )
 
+
+
+def _matches_verified_receivers(observed, expected, namespace, namespace_uid=None):
+    return (
+        type(observed) is VerifiedReceiverLineages
+        and observed.namespace == namespace
+        and bool(observed.namespace_uid and observed.node and observed.node_uid)
+        and (namespace_uid is None or observed.namespace_uid == namespace_uid)
+        and set(observed.pods) == set(observed.pins) == set(_WORKLOADS)
+        and all(
+            type(expected[name]) is ReceiverPin
+            and expected[name] == observed.pins[name]
+            and observed.pins[name].pods == observed.pods[name]
+            for name in _WORKLOADS
+        )
+    )
 
 def _role_and_binding(kind, name, namespace, rules):
     api_version = _RBAC + "/v1"
@@ -131,7 +175,7 @@ def serialize_kind_account_validator_inventory(
         raise ValueError("Expected the pinned internal Account JWKS URL")
 
     current = verify_current_receivers()
-    if type(current) is not VerifiedReceiverLineages or set(current.pods) != set(_WORKLOADS):
+    if not _matches_verified_receivers(current, receiver_pins, api_binding["namespace"], namespace_uid):
         raise ValueError("Expected current Account and Game Session deployment lineages")
     validators = []
     deployment_uids = set()
@@ -139,7 +183,7 @@ def serialize_kind_account_validator_inventory(
     pod_ips = set()
     leaf_pins = set()
     for name in _WORKLOADS:
-        pin = receiver_pins[name]
+        pin = current.pins[name]
         leaf = leaf_spki_pins[name]
         if (
             type(pin) is not ReceiverPin or pin.replicas != 1 or len(pin.pods) != 1
@@ -191,12 +235,12 @@ def _validator(name, pin, jwks_uri, pod_uid, pod_ip, leaf):
         "validatorId": name,
         "deploymentName": name,
         "deploymentUid": pin.deployment_uid,
-        "selector": pin.selector,
+        "selector": dict(pin.selector),
         "replicas": 1,
         "containerName": name,
         "image": pin.image,
         "jwksUri": jwks_uri,
-        "maxCacheAgeSeconds": 60,
+        "maxCacheAgeSeconds": INSTALLED_VALIDATOR_CACHE_AGE_SECONDS,
         "profiles": profiles,
         "receiverServiceUri": f"spiffe://firemud/ns/dev/sa/{name}",
         "receiverPort": 6565,

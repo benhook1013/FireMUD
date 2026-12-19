@@ -19,6 +19,21 @@ IMAGE = "example.invalid/fixture@" + PIN
 
 
 class FixtureApplicationCustodyTest(unittest.TestCase):
+    def test_quarantine_is_scoped_to_an_owned_mutation_and_stays_closed(self):
+        custody = FixtureInstallationCustody("run", PIN)
+        calls = []
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.quarantine_uncertain_mutation()
+        custody.mutate_installation(custody.quarantine_uncertain_mutation)
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.mutate_installation(lambda: calls.append("unexpected mutation"))
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.seal("operation", ARTIFACT, lambda: calls.append("unexpected seal"))
+        with self.assertRaises(FixtureCustodyUnavailable):
+            custody.cleanup(lambda: calls.append("unexpected proof"), lambda: calls.append("unexpected cleanup"))
+        FixtureInstallationCustody("separate", PIN).mutate_installation(lambda: calls.append("separate install"))
+        self.assertEqual(calls, ["separate install"])
+
     def test_install_seal_current_terminal_cleanup(self):
         custody = FixtureInstallationCustody("run", PIN)
         calls = []
@@ -32,7 +47,8 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
         with self.assertRaises(FixtureCustodyUnavailable):
             custody.cleanup(lambda: ("other", PIN, "committed"), lambda: calls.append("unexpected teardown"))
         with self.assertRaises(FixtureCustodyUnavailable):
-            other_digest = "0" * 64 if PIN != "0" * 64 else "1" * 64
+            other_digest = "sha256:" + PIN[7:-1] + ("0" if PIN[-1] != "0" else "1")
+            self.assertNotEqual(other_digest, PIN)
             custody.cleanup(
                 lambda: ("operation", other_digest, "committed"),
                 lambda: calls.append("unexpected teardown"),

@@ -6,6 +6,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
+import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
@@ -26,6 +27,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -573,6 +575,7 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     String uri = "spiffe://firemud/ns/" + BINDING.namespace() + "/sa/account-service";
     String authority = AccountFixtureOwnPodReadinessClient.authority(BINDING.namespace());
     Path store = tempDirectory.resolve("readiness-loopback.p12");
+    Path diagnostic = tempDirectory.resolve("readiness-keytool.log");
     var keytool =
         new ProcessBuilder(
                 Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
@@ -596,13 +599,9 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 "-validity",
                 "1")
             .redirectErrorStream(true)
+            .redirectOutput(diagnostic.toFile())
             .start();
-    assertThat(
-            new String(
-                keytool.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8))
-        .describedAs("keytool diagnostic")
-        .isNotNull();
-    assertThat(keytool.waitFor()).isZero();
+    ReadinessKeytoolSetup.await(keytool, () -> keytoolFailureCategory(diagnostic));
     var keys = java.security.KeyStore.getInstance("PKCS12");
     try (var input = Files.newInputStream(store)) {
       keys.load(input, "fixture-only".toCharArray());
@@ -688,7 +687,13 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     guard, new AccountJwtReadinessProbeOwnerProtoMapper(), engine))
             .build()
             .start();
-    try {
+    try (AutoCloseable shutdown =
+        () -> {
+          if (!server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)) {
+            throw new AssertionError(
+                "Account readiness canary server failed to terminate within 5 seconds");
+          }
+        }) {
       var inventoryContext =
           inTransaction(
               context,
@@ -836,16 +841,91 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     issued.plannedIssuedAtEpochSecond(),
                     issued.expiresAtEpochSecond(),
                     pod.target());
-            var result =
-                new AccountFixtureOwnPodInvocationPort(client, () -> {}, ignored -> identityWire)
-                    .invoke(invocation);
+            AuthenticatedAcceptance result;
+            try {
+              result =
+                  new AccountFixtureOwnPodInvocationPort(client, () -> {}, ignored -> identityWire)
+                      .invoke(invocation);
+            } catch (StatusRuntimeException deliveryFailure) {
+              throw new AssertionError(
+                  "Account readiness canary delivery failed: "
+                      + deliveryFailure.getStatus().getCode());
+            }
             assertThat(result.verifiedKid()).isEqualTo(issued.targetKid());
             assertThat(result.podUid()).isEqualTo(pod.target().podUid());
             reader.recordPodAcceptance(BINDING, owner.trust(), issued, pod, result);
-            assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(1L);
+            assertThat(result.receiverAuthenticated()).isTrue();
+            var storedReceipt =
+                context
+                    .dsl()
+                    .fetchSingle(
+                        "SELECT receipt_sha256 FROM account_jwt_readiness_pod_receipts "
+                            + "WHERE rotation_operation_id = ? AND plan_digest = ? AND jti = ? "
+                            + "AND pod_uid = ?",
+                        plan.operationId(),
+                        plan.planDigest(),
+                        issued.jti(),
+                        UUID.fromString(pod.target().podUid()));
+            assertThat(storedReceipt.get("receipt_sha256", String.class))
+                .isEqualTo(receiverAuthenticatedReceiptDigest(issued, pod, result));
           });
-    } finally {
-      server.shutdownNow().awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
+    }
+  }
+
+  private static String keytoolFailureCategory(Path diagnostic) throws java.io.IOException {
+    // Never print arbitrary child output or paths; report only a fixed diagnostic category.
+    try (var output = Files.newInputStream(diagnostic)) {
+      String prefix =
+          new String(output.readNBytes(4096), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+      if (prefix.contains("accessdenied")
+          || prefix.contains("access is denied")
+          || prefix.contains("permission denied")) {
+        return "keystore access denied";
+      }
+      if (prefix.contains("filenotfound") || prefix.contains("no such file")) {
+        return "keystore path not found";
+      }
+      if (prefix.contains("already exists")) {
+        return "keystore entry already exists";
+      }
+      if (prefix.contains("keytool error")) {
+        return "keytool reported an error (raw output omitted)";
+      }
+      return prefix.isBlank() ? "no diagnostic output" : "unclassified output omitted";
+    }
+  }
+
+  private static String receiverAuthenticatedReceiptDigest(
+      ProbeEntry issued, ExpectedPod pod, AuthenticatedAcceptance observed) {
+    assertThat(issued.expectedActive()).isEmpty();
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("domain", "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2");
+    fields.put("rotationOperationId", issued.rotationOperationId().toString());
+    fields.put("planDigest", issued.planDigest());
+    fields.put("validatorId", issued.validatorId());
+    fields.put("tokenProfile", issued.tokenProfile());
+    fields.put("audience", issued.audience());
+    fields.put("probeKind", issued.probeKind().name());
+    fields.put("podUid", pod.target().podUid());
+    fields.put("jti", issued.jti().toString());
+    fields.put("sourceEntryVersion", issued.entryVersion());
+    fields.put("compactTokenSha256", issued.compactTokenSha256().orElseThrow());
+    fields.put("targetGeneration", issued.targetGeneration());
+    fields.put("targetKid", issued.targetKid());
+    fields.put("expectedActive", Map.of("present", false));
+    fields.put("outcome", observed.result().name());
+    fields.put("observedPodUid", observed.podUid());
+    fields.put("image", observed.image());
+    fields.put("verifierConfigSha256", observed.verifierConfigSha256());
+    fields.put("verifiedKid", observed.verifiedKid());
+    fields.put("receiverEndpoint", observed.actualPodEndpoint());
+    fields.put("receiverServiceUri", observed.actualServiceUri());
+    fields.put("receiverPeerSpkiSha256", observed.actualPeerSpkiSha256());
+    fields.put("observedAtEpochSecond", observed.observedAtEpochSecond());
+    try {
+      return sha256(Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(fields)));
+    } catch (java.io.IOException failure) {
+      throw new AssertionError("Could not canonicalize the expected receiver receipt", failure);
     }
   }
 

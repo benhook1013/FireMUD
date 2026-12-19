@@ -1817,8 +1817,10 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
             ? COMMAND_TIMEOUT_MILLIS
             : remainingCommandMillis.getAsLong();
     if (operationDeadline != null) {
-      remaining =
-          Math.min(remaining, TimeUnit.NANOSECONDS.toMillis(operationDeadline.remainingNanos()));
+      long operationWaitMillis =
+          TimeUnit.NANOSECONDS.toMillis(operationDeadline.remainingNanos());
+      if (operationWaitMillis <= 0) throw new OperationCommandBudgetExpired();
+      remaining = Math.min(remaining, operationWaitMillis);
     }
     if (remaining <= 0) throw unavailable();
     return Math.min(COMMAND_TIMEOUT_MILLIS, remaining);
@@ -2105,8 +2107,18 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
       values.values().forEach(CanonicalGameplayOriginalNewFinalAdmissionRedisOwner::wipe);
   }
 
+  private static final String UNAVAILABLE_MESSAGE =
+      "Original NEW final admission Redis readback is unavailable";
+
   private static IllegalStateException unavailable() {
-    return new IllegalStateException("Original NEW final admission Redis readback is unavailable");
+    return new IllegalStateException(UNAVAILABLE_MESSAGE);
+  }
+
+  /** The existing command wait has no whole millisecond left on the operation deadline. */
+  static final class OperationCommandBudgetExpired extends IllegalStateException {
+    private OperationCommandBudgetExpired() {
+      super(UNAVAILABLE_MESSAGE);
+    }
   }
 
   private record Keys(

@@ -14,6 +14,7 @@ from kind_coordination_live_readback import (
     RetainedAofReceipt,
 )
 from kind_coordination_tls import (
+    GAME_SESSION_PREFIX,
     PRIMARY_HOST,
     REDIS_IMAGE,
     REDIS_ROOT,
@@ -50,7 +51,12 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
         self.events = []
         self.backing = {}
         self.transport = CoordinationTransport(REDIS_IMAGE, COMMAND, "a" * 64, "b" * 64, "c" * 64,
-                                               {"redis.conf": b"primary"}, {"redis.conf": b"replica"}, {})
+                                               {"redis.conf": b"primary"}, {"redis.conf": b"replica"}, {
+                                                   "game-session-service": {
+                                                       f"{GAME_SESSION_PREFIX}PROTECTED_BINDING_ID":
+                                                           SCOPE.protected_binding_id,
+                                                   },
+                                               })
         native = LiveRedisState("1" * 40, "2" * 40, "3" * 40, "3" * 40, "master", "slave", 1, "10.8.0.2",
                                 PRIMARY_HOST, 6379, "up", True, True, "b" * 64, "c" * 64, "a" * 64)
         receipt = RetainedAofReceipt(EPOCH, "1" * 40, "2" * 40, "3" * 40, 12, 12, (1, 1), "d" * 64, "d" * 64)
@@ -166,6 +172,13 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
         self.assertIsInstance(first, UUID)
         self.assertNotEqual(first, second)
         self.assertEqual(self.events, ["exclusion", first, "exclusion", "exclusion", second, "exclusion"])
+
+    def test_refuses_a_different_receiver_binding_before_readback(self):
+        with self.assertRaisesRegex(ValueError, "receiver binding"):
+            replace(self.owner, protection=replace(PROTECTION, scope=replace(
+                SCOPE, protected_binding_id="other-fixture-binding",
+            )))()
+        self.assertEqual(self.events, ["exclusion"])
 
     def test_wrong_epoch_cluster_or_stale_challenge_refuses(self):
         for patch in ({"dispatch_epoch": UUID(int=4)}, {"cluster_uid": UUID(int=5)}):

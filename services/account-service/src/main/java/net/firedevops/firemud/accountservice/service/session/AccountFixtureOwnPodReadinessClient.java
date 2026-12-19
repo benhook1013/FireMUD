@@ -16,9 +16,7 @@ import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.account.v1.AccountFixtureJwtReadinessReceiverServiceGrpc;
-import net.firedevops.firemud.account.v1.AccountPodTargetBinding;
 import net.firedevops.firemud.account.v1.GetCurrentReadinessProbeOwnerResponse;
-import net.firedevops.firemud.account.v1.ReadinessProbeCoordinates;
 import net.firedevops.firemud.account.v1.ReceiveOwnPodReadinessProbeRequest;
 import net.firedevops.firemud.account.v1.ReceiveOwnPodReadinessProbeResponse;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.PodTarget;
@@ -80,7 +78,8 @@ final class AccountFixtureOwnPodReadinessClient {
     var expected = sent.getExactProbe();
     var observed = result.getVerifiedOwner();
     var coords = expected.getExpectedCoordinates();
-    if (!observed.getOwnerRecordFound()
+    if (target.expectation() != ProbeExpectation.ACCEPT
+        || !observed.getOwnerRecordFound()
         || observed.getSchemaVersion() != expected.getSchemaVersion()
         || observed.getCurrentState() != GetCurrentReadinessProbeOwnerResponse.ProbeState.ISSUED
         || !observed.getCurrentCoordinates().equals(coords)
@@ -89,37 +88,13 @@ final class AccountFixtureOwnPodReadinessClient {
         || result.getObservedAtEpochSeconds() < coords.getIssuedAtEpochSeconds()
         || result.getObservedAtEpochSeconds() >= coords.getExpiresAtEpochSeconds()
         || result.getObservedAtEpochSeconds() > now + 5
-        || !observed.getCurrentPodTarget().equals(wireTarget(target))
+        || !observed
+            .getCurrentPodTarget()
+            .equals(AccountJwtReadinessProbeOwnerProtoMapper.toPodBinding(target))
         || !result.getUnknownFields().asMap().isEmpty()
         || !observed.getUnknownFields().asMap().isEmpty()) {
       throw new ReceiverUnavailableException();
     }
-  }
-
-  private static AccountPodTargetBinding wireTarget(PodTarget target) {
-    return AccountPodTargetBinding.newBuilder()
-        .setInventorySnapshotDigest(target.inventorySnapshotDigest())
-        .setEnvironmentId(target.environmentId())
-        .setClusterId(target.clusterId())
-        .setClusterIncarnationUid(target.clusterIncarnationUid())
-        .setNamespace(target.namespace())
-        .setNamespaceUid(target.namespaceUid())
-        .setApiBindingRevision(target.apiBindingRevision())
-        .setApiBindingDigest(target.apiBindingDigest())
-        .setInventoryBindingRevision(target.inventoryBindingRevision())
-        .setInventoryBindingDigest(target.inventoryBindingDigest())
-        .setValidatorId(target.validatorId())
-        .setDeploymentUid(target.deploymentUid())
-        .setPodUid(target.podUid())
-        .setPodIp(target.podIp())
-        .setImage(target.image())
-        .setVerifierConfigSha256(target.verifierConfigSha256())
-        .setApplicabilityMatrixDigest(target.applicabilityMatrixDigest())
-        .setExpectedOutcome(ReadinessProbeCoordinates.ExpectedOutcome.ACCEPT)
-        .setDirectPodEndpoint(target.exactPodEndpoint().orElseThrow().toString())
-        .setCanonicalServiceUri(target.canonicalServiceUri().orElseThrow())
-        .setServerLeafSpkiSha256(target.podLeafSpkiSha256().orElseThrow())
-        .build();
   }
 
   /** gRPC does not release request bytes until this TLS-session check accepts. */

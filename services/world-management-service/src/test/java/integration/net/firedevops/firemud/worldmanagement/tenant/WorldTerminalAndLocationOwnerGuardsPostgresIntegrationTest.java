@@ -52,6 +52,9 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
   private static final String OPERATION_TRUNCATE_TRIGGER =
       "trg_world_reject_initial_location_operation_truncate";
 
+  private static final String OPERATION_TRUNCATE_FUNCTION =
+      "world_reject_initial_location_operation_truncate";
+
   @Container
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
@@ -73,6 +76,7 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
       TerminalFunctionMetadata terminal = terminalFunctionMetadata(dsl, schema);
       assertThat(terminal.publicExecuteGrant()).isFalse();
       assertThat(terminal.securityDefiner()).isTrue();
+      assertThat(terminal.triggerEnabled()).isEqualTo("O");
       exerciseTerminalAffectedUnitProbe(source, schema, terminal.functionSource());
 
       LocationFunctionMetadata location = locationFunctionMetadata(dsl, schema);
@@ -88,6 +92,17 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
           source, schema, location.functionSource(), false, true, true, true);
 
       assertLocationRetentionGuards(dsl, schema);
+      TriggerMetadata operationTruncate =
+          triggerMetadata(
+              dsl,
+              schema,
+              "world_canonical_initial_player_location_operation",
+              OPERATION_TRUNCATE_TRIGGER);
+      assertThat(operationTruncate.enabled()).isEqualTo("O");
+      assertThat(operationTruncate.functionOid())
+          .isEqualTo(functionOid(dsl, schema, OPERATION_TRUNCATE_FUNCTION));
+      assertThat(operationTruncate.definition()).contains("BEFORE TRUNCATE");
+      exerciseOperationTruncateProbe(source, schema);
       assertSqlState(
           source,
           "TRUNCATE TABLE \""
@@ -894,14 +909,17 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
         row.get("definition", String.class));
   }
 
+  private static long functionOid(DSLContext dsl, String schema, String function) {
+    return dsl.fetchSingle(
+            "SELECT p.oid::bigint FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+                + "WHERE n.nspname=? AND p.proname=? AND pg_get_function_identity_arguments(p.oid)=''",
+            schema,
+            function)
+        .get(0, Long.class);
+  }
+
   private static void assertLocationRetentionGuards(DSLContext dsl, String schema) {
-    long sharedFunctionOid =
-        dsl.fetchSingle(
-                "SELECT p.oid::bigint FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
-                    + "WHERE n.nspname=? AND p.proname=? AND pg_get_function_identity_arguments(p.oid)=''",
-                schema,
-                LOCATION_RETENTION_FUNCTION)
-            .get(0, Long.class);
+    long sharedFunctionOid = functionOid(dsl, schema, LOCATION_RETENTION_FUNCTION);
     TriggerMetadata delete =
         triggerMetadata(dsl, schema, "character_location", LOCATION_DELETE_TRIGGER);
     TriggerMetadata truncate =
@@ -912,6 +930,37 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
     assertThat(truncate.enabled()).isEqualTo("O");
     assertThat(truncate.functionOid()).isEqualTo(sharedFunctionOid);
     assertThat(truncate.definition()).contains("BEFORE TRUNCATE");
+  }
+
+  private static void exerciseOperationTruncateProbe(DriverManagerDataSource source, String schema)
+      throws SQLException {
+    // The production table has an incoming character_location foreign key. Copy only
+    // the installed trigger binding onto an empty temporary table so neither that FK
+    // nor character_location's own guard can explain the observed refusal.
+    try (Connection connection = source.getConnection();
+        Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        statement.execute("CREATE TEMP TABLE operation_truncate_probe (id INTEGER) ON COMMIT DROP");
+        statement.execute(
+            "CREATE TRIGGER operation_probe_guard BEFORE TRUNCATE ON operation_truncate_probe "
+                + "FOR EACH STATEMENT EXECUTE FUNCTION \""
+                + schema
+                + "\"."
+                + OPERATION_TRUNCATE_FUNCTION
+                + "()");
+        try {
+          statement.execute("TRUNCATE TABLE operation_truncate_probe");
+          throw new AssertionError("Expected the installed operation TRUNCATE guard to refuse");
+        } catch (SQLException failure) {
+          assertThat(failure.getSQLState()).isEqualTo("55000");
+          assertThat(failure.getMessage())
+              .contains("World initial-location operation evidence cannot be truncated");
+        }
+      } finally {
+        connection.rollback();
+      }
+    }
   }
 
   private static void assertSqlState(
@@ -966,7 +1015,8 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
                 + "FROM pg_proc p JOIN pg_namespace pn ON pn.oid=p.pronamespace "
                 + "JOIN pg_language l ON l.oid=p.prolang JOIN pg_trigger t ON t.tgfoid=p.oid "
                 + "JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace tn ON tn.oid=c.relnamespace "
-                + "WHERE pn.nspname=? AND tn.nspname=? AND p.proname=? AND t.tgname=?",
+                + "WHERE pn.nspname=? AND tn.nspname=? AND p.proname=? AND t.tgname=? "
+                + "AND c.relname='world_draft_terminal_outcome' AND NOT t.tgisinternal",
             schema,
             schema,
             TERMINAL_FUNCTION,
