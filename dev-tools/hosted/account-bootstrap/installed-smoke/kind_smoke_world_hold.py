@@ -109,6 +109,28 @@ def application_endpoint_witness(resource, services, pods, node):
     return witness
 
 
+def _delete_uncommitted_fence(run, kube, fence, fence_identities, encoded):
+    first_failure = None
+    for definition, pin in reversed(tuple(zip(fence, fence_identities))):
+        group = "admissionregistration.k8s.io/v1"
+        resource = {
+            "ValidatingAdmissionPolicy": "validatingadmissionpolicies",
+            "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings",
+        }[definition["kind"]]
+        name = definition["metadata"]["name"]
+        try:
+            run(
+                kube + ["delete", "--raw", f"/apis/{group}/{resource}/{name}", "-f", "-"],
+                encoded({"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": pin.uid}}),
+            )
+        except (OSError, subprocess.SubprocessError) as failure:
+            if first_failure is not None:
+                raise RuntimeError("Both uncommitted fence deletions failed") from first_failure
+            first_failure = failure
+    if first_failure is not None:
+        raise first_failure
+
+
 def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -872,14 +894,4 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         return termination
     finally:
         if not (home / "expected-digest").exists():
-            for definition, pin in reversed(tuple(zip(fence, fence_identities))):
-                group = "admissionregistration.k8s.io/v1"
-                resource = {
-                    "ValidatingAdmissionPolicy": "validatingadmissionpolicies",
-                    "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings",
-                }[definition["kind"]]
-                name = definition["metadata"]["name"]
-                run(
-                    kube + ["delete", "--raw", f"/apis/{group}/{resource}/{name}", "-f", "-"],
-                    encoded({"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": pin.uid}}),
-                )
+            _delete_uncommitted_fence(run, kube, fence, fence_identities, encoded)

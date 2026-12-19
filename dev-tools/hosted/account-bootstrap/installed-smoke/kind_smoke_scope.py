@@ -87,6 +87,7 @@ def create_installed_smoke_scope(root, kind, node_image):
         "DOCKER_HOST": _DOCKER[2],
         "KIND_EXPERIMENTAL_PROVIDER": "docker",
     }
+    environment.pop("DOCKER_CONTEXT", None)
     subprocess.run(
         (
             str(kind),

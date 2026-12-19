@@ -116,13 +116,13 @@ class FixtureInstallationCustody:
         with self._scope_lock, self._lock:
             _require(self._phase == "sealed" and hold is self._world_hold
                      and not self._post_open_world_active, "post-OPEN World hold is unavailable")
-            initially_uncertain = hold.uncertain
+            _require(not hold.uncertain, "post-OPEN work requires a clean World release")
             self._post_open_world_active = True
         try:
             yield
         finally:
             with self._scope_lock, self._lock:
-                if not initially_uncertain and hold.uncertain:
+                if hold.uncertain:
                     self._post_open_world_uncertain = True
                 self._post_open_world_active = False
 

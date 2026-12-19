@@ -79,15 +79,25 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
         terminal.assert_not_called()
         remove.assert_not_called()
 
-    def test_clean_post_open_world_hold_preserves_exact_terminal_cleanup(self):
-        for initial_uncertainty in (False, True):
-            with self.subTest(initial_uncertainty=initial_uncertainty):
+    def test_post_open_world_entry_and_first_open_cleanup_use_separate_evidence(self):
+        for initially_uncertain in (False, True):
+            with self.subTest(initially_uncertain=initially_uncertain):
                 custody = FixtureInstallationCustody("run", PIN)
-                world = Mock(uncertain=initial_uncertainty)
+                world = Mock(uncertain=initially_uncertain)
                 with patch("kind_application_custody.KindInstallationHold", return_value=world):
                     hold = custody.seal("operation", ARTIFACT, lambda: None)
-                with custody.track_post_open_world_hold(hold):
-                    self.assertEqual(hold.uncertain, initial_uncertainty)
+                continued = Mock()
+                if initially_uncertain:
+                    with (
+                        self.assertRaisesRegex(FixtureCustodyUnavailable, "requires a clean World release"),
+                        custody.track_post_open_world_hold(hold),
+                    ):
+                        continued()
+                    continued.assert_not_called()
+                else:
+                    with custody.track_post_open_world_hold(hold):
+                        continued()
+                    continued.assert_called_once_with()
                 remove = Mock()
                 custody.cleanup(lambda: ("operation", PIN, "committed"), remove)
                 remove.assert_called_once_with()
