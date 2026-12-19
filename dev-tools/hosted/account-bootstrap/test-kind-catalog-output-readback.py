@@ -26,6 +26,32 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
             {"owner_fact"},
         )
 
+    def test_automation_roster_keeps_only_owner_classified_payload(self):
+        payload = {"familyId": "mapped_owner", "role": "RUNTIME_PAYLOAD",
+                   "stateClass": "S2", "freshDisposition": "NAMESPACE_MAPPING_BLOCKING"}
+        for role, disposition in (
+            ("SOURCE", "SOURCE_ONLY"), ("CONTROL", "CONTROL_ONLY"), ("AUDIT", "AUDIT_ONLY"),
+            ("PROVENANCE", "PROVENANCE_ONLY"), ("CATALOG", "CATALOG_ONLY"),
+        ):
+            with self.subTest(role=role):
+                retained = {"familyId": "retained_fact", "role": role,
+                            "stateClass": "NOT_PAYLOAD", "freshDisposition": disposition}
+                self.assertEqual(
+                    _catalog_family_ids("automation-scripting-service", {"families": [payload, retained]}),
+                    ({"mapped_owner"}, {"retained_fact"}, {"mapped_owner", "retained_fact"}, {"mapped_owner": "S2"}),
+                )
+
+    def test_automation_non_payload_does_not_hide_blocking_or_unknown_dispositions(self):
+        for role, disposition in (
+            ("AUDIT", "RUNTIME_EVIDENCE_BLOCKING"), ("CATALOG", "UNRECOGNIZED"),
+            ("AUDIT", "CATALOG_ONLY"), ("CATALOG", None),
+        ):
+            with self.subTest(role=role, disposition=disposition):
+                family = {"familyId": "retained_fact", "role": role,
+                          "stateClass": "NOT_PAYLOAD", "freshDisposition": disposition}
+                with self.assertRaisesRegex(ValueError, "blocking or unknown non-payload disposition"):
+                    _catalog_family_ids("automation-scripting-service", {"families": [family]})
+
     def test_entity_owner_binds_only_resolved_classes(self):
         families = [
             {"familyId": "owner_namespace", "stateClass": "S1", "freshDisposition": "PROVISIONAL_NAMESPACE"},
