@@ -56,7 +56,7 @@ RECEIVER_MARKER_PRESENT = f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER
 RECEIVER_IP_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"'
 RECEIVER_UID_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"'
 RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
-RUNTIME_CATALOG_JVM_OPTIONS = {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"}
+RUNTIME_CATALOG_JVM_OPTIONS = {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"}
 # These files are projected from the existing per-run, per-workload mount.
 _CATALOG_TLS_BUNDLE = "firemud-grpc"
 _CATALOG_TLS_CA = "/app/certs/ca.crt"
@@ -344,33 +344,28 @@ def preserve_local_fixture_default(projected):
     # An included profile is active in Spring Boot, so it makes Spring stop
     # using its defaults. Retain the explicitly selected local fixture only
     # when no authored active-profile selector was present.
+    scalar_keys = {"SPRING_PROFILES_DEFAULT", "spring.profiles.default"} & projected.keys()
+    indexed = {
+        key: value for key, value in projected.items()
+        if re.fullmatch(r"SPRING_PROFILES_DEFAULT_[0-9]+_?", key)
+    }
+    if len(scalar_keys) > 1 or (scalar_keys and indexed):
+        raise ValueError("Multiple fixture default-profile selectors")
+    defaults = []
+    if scalar_keys:
+        defaults = [profile.strip() for profile in projected[next(iter(scalar_keys))].split(",")]
+    elif indexed:
+        for index in range(len(indexed)):
+            values = [indexed[key] for key in (
+                f"SPRING_PROFILES_DEFAULT_{index}", f"SPRING_PROFILES_DEFAULT_{index}_",
+            ) if key in indexed]
+            if len(values) != 1:
+                raise ValueError("Fixture default-profile indexes must be contiguous and unique")
+            defaults.append(values[0].strip())
     normalized_keys = (re.sub(r"[_.\[\]-]", "", key).upper() for key in projected)
-    if not any(re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", key) for key in normalized_keys):
-        scalar_keys = {"SPRING_PROFILES_DEFAULT", "spring.profiles.default"} & projected.keys()
-        if len(scalar_keys) > 1:
-            raise ValueError("Multiple fixture default-profile selectors")
-        scalar = projected[next(iter(scalar_keys))] if scalar_keys else None
-        indexed = {
-            key: value for key, value in projected.items()
-            if re.fullmatch(r"SPRING_PROFILES_DEFAULT_[0-9]+_?", key)
-        }
-        if scalar is not None and not indexed:
-            defaults = [profile.strip() for profile in scalar.split(",")]
-        elif scalar is None and indexed:
-            # Only trust the contiguous, unambiguous list that Spring binds.
-            defaults = []
-            for index in range(len(indexed)):
-                values = [indexed[key] for key in (
-                    f"SPRING_PROFILES_DEFAULT_{index}", f"SPRING_PROFILES_DEFAULT_{index}_",
-                ) if key in indexed]
-                if len(values) != 1:
-                    defaults = []
-                    break
-                defaults.append(values[0].strip())
-        else:
-            defaults = []
-        return "local-fixture" in defaults
-    return False
+    return "local-fixture" in defaults and not any(
+        re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", key) for key in normalized_keys
+    )
 
 
 def _configure_runtime_catalog_reader(container, name, secret):

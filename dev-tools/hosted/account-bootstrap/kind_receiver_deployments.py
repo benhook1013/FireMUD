@@ -17,6 +17,7 @@ from kind_application_manifest import (
     RECEIVER_MARKER_PRESENT,
     RECEIVER_MOUNT,
     RECEIVER_UID_MATCH,
+    RUNTIME_CATALOG_JVM_OPTIONS,
     RUNTIME_CATALOG_PROFILE,
     incompatible_fixture_spring_profile,
     preserve_local_fixture_default,
@@ -337,11 +338,10 @@ def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False
                 "FIREMUD_KIND_POD_IP",
                 "FIREMUD_KIND_POD_UID",
                 "SPRING_APPLICATION_JSON",
-                "JAVA_TOOL_OPTIONS",
-                "JDK_JAVA_OPTIONS",
                 "FIREMUD_AUTH_JWT_SECRET",
                 "FIREMUD_AUTH_JWT_SECRET_PATH",
             }
+            or entry["name"] in RUNTIME_CATALOG_JVM_OPTIONS
             or (
                 entry["name"] in _CAPTURE_CONTROLS
                 and entry not in capture

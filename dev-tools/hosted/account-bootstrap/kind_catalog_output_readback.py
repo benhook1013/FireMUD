@@ -118,7 +118,7 @@ def _catalog_family_ids(owner, catalog):
     identifiers = set()
     non_payload = set()
     blocking = set()
-    resolved_entity_classes = {}
+    resolved_owner_classes = {}
     for family in families:
         identifier = family.get("familyId") if isinstance(family, dict) else None
         if not isinstance(identifier, str) or not identifier or identifier in seen:
@@ -135,7 +135,10 @@ def _catalog_family_ids(owner, catalog):
                 non_payload.add(identifier)
                 continue
             if state in ("S1", "S2", "S3"):
-                resolved_entity_classes[identifier] = state
+                resolved_owner_classes[identifier] = state
+        if (owner == "automation-scripting-service" and family.get("stateClass") == "S2"
+                and family.get("freshDisposition") == "NAMESPACE_MAPPING_BLOCKING"):
+            resolved_owner_classes[identifier] = "S2"
         if _blocks_s3(owner, family):
             blocking.add(identifier)
         # The authenticated owner catalog, not the installation's proposed
@@ -161,7 +164,7 @@ def _catalog_family_ids(owner, catalog):
                 non_payload.add(identifier)
                 continue
         identifiers.add(identifier)
-    return identifiers, non_payload, blocking, resolved_entity_classes
+    return identifiers, non_payload, blocking, resolved_owner_classes
 
 
 def _require_non_sql_qualification(owner, catalog):

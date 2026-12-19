@@ -340,6 +340,10 @@ def build_installed_play_manifest(
                 }
                 if any(incompatible_fixture_spring_profile(key, value, installed_signer=installed_signer) for key, value in env.items()):
                     raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
+                if not installed_signer:
+                    _require_retained_fixture_active_profile(
+                        env, receiver_inputs["game-session-service"].literal_env,
+                    )
                 if (
                     not installed_signer
                     and preserve_local_fixture_default(env)
@@ -482,7 +486,7 @@ def _verify_catalog_bindings(installation, request_id, captured):
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
     for workload, binding in captured_catalog_bindings(captured).items():
-        epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3, resolved_entity_classes = binding
+        epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3, resolved_owner_classes = binding
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -512,8 +516,8 @@ def _verify_catalog_bindings(installation, request_id, captured):
         ):
             raise ValueError(f"Installation {workload} S3 roster conflicts with its owner catalog")
         if any(
-            family["familyId"] in resolved_entity_classes
-            and family["replacementClass"] != resolved_entity_classes[family["familyId"]]
+            family["familyId"] in resolved_owner_classes
+            and family["replacementClass"] != resolved_owner_classes[family["familyId"]]
             for family in member["families"]
         ):
             raise ValueError(f"Installation {workload} family class conflicts with its owner catalog")
@@ -530,6 +534,32 @@ def _verify_catalog_bindings(installation, request_id, captured):
             for source_id in captured_source_ids
         ):
             raise ValueError("Installation World S3 roster must be covered by one exact captured catalog source")
+
+
+def _require_retained_fixture_active_profile(projected, literal_env):
+    """Require the existing authored active fixture selector in the independent pin."""
+    def active_selectors(entries):
+        selected = {}
+        for key, value in entries:
+            normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+            if re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", normalized):
+                if normalized in selected:
+                    raise ValueError("Multiple fixture active-profile selectors")
+                selected[normalized] = value
+        return selected
+
+    authored = active_selectors(projected.items())
+    if not any("local-fixture" in {item.strip() for item in value.split(",")} for value in authored.values()):
+        return
+    pinned = active_selectors(
+        (entry["name"], entry["value"])
+        for entry in (literal_env if isinstance(literal_env, list) else ())
+        if isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and isinstance(entry.get("value"), str)
+    )
+    if pinned != authored:
+        raise ValueError("Game Session catalog capture requires the authored local-fixture active selector in its pin")
 
 
 def _configure_world_late_pin(container, environment):
