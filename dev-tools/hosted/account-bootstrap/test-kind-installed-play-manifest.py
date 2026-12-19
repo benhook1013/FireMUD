@@ -69,7 +69,12 @@ from kind_installed_play_manifest import (
     stage_installed_fixture_websocket,
 )
 from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_DIRECTORY, SOCKET_PATH
-from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInput, catalog_capture_environment
+from kind_receiver_deployments import (
+    CATALOG_OUTPUT_PATH,
+    _STAGED_READINESS_PREFIX,
+    ReceiverDeploymentInput,
+    catalog_capture_environment,
+)
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
@@ -996,7 +1001,10 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                      "social-groups-service", "world-management-service")
         raw = json.dumps({"sources": dict.fromkeys(workloads, source)}).encode()
         digest = "sha256:" + sha256(raw).hexdigest()
-        writer = VerifiedGameSessionPod("dev", "writer", "writer-uid", "10.1.2.3", "runtime", "rs", "rs-uid")
+        writer = VerifiedGameSessionPod(
+            "dev", "writer", "writer-uid", "10.1.2.3", "runtime", "rs", "rs-uid",
+            ("/bin/sh", "-ec", "test -f /run/fixture/readiness"),
+        )
         capture = CatalogOutputReadback(request, writer, (2, 4), raw, digest)
         installation = {
             "inputBindings": {"configurations": [
@@ -1606,7 +1614,13 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
 
     def test_first_open_receiver_uses_a_separate_storage_boundary(self):
         entries = [{"name": name, "value": value} for name, value in first_open_storage_environment().items()]
-        container = {"env": entries, "readinessProbe": {"tcpSocket": {"port": 6565}, "periodSeconds": 2}}
+        container = {
+            "env": entries,
+            "readinessProbe": {
+                "exec": {"command": [*_STAGED_READINESS_PREFIX, "/bin/sh", "-ec", "true"]},
+                "periodSeconds": 2,
+            },
+        }
         deployment = {
             "metadata": {"namespace": "dev"}, "spec": {"template": {"spec": {"containers": [container]}}},
         }
@@ -1616,7 +1630,11 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         self.assertEqual(b64decode(secret["data"]["password"]), password)
         self.assertEqual(entries[-1]["valueFrom"]["secretKeyRef"]["name"], secret["metadata"]["name"])
         self.assertEqual(container["readinessProbe"], {
-            "httpGet": {"path": "/actuator/health/firstopen", "port": 8080}, "periodSeconds": 2,
+            "exec": {"command": [
+                *_STAGED_READINESS_PREFIX,
+                "/bin/sh", "-ec", "curl -fsS http://localhost:8080/actuator/health/firstopen >/dev/null",
+            ]},
+            "periodSeconds": 2,
         })
         with self.assertRaisesRegex(ValueError, "exact pinned Game Session storage environment"):
             stage_first_open_game_session_storage(deployment, password)
