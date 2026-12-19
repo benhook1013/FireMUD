@@ -35,10 +35,13 @@ class RunOwnedRuntimeCatalogOutputTest {
       """
           .getBytes(UTF_8);
 
-  @TempDir Path directory;
+  @TempDir Path fixtureDirectory;
+
+  private Path directory;
 
   @BeforeEach
   void setPrivatePermissions() throws IOException {
+    directory = fixtureDirectory.toRealPath();
     Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"));
   }
 
@@ -102,6 +105,22 @@ class RunOwnedRuntimeCatalogOutputTest {
     assertThat(Files.readAllBytes(path)).isEqualTo(original);
     assertThatThrownBy(
             () -> RunOwnedRuntimeCatalogOutput.publish(directory, new UUID(0, 9), captured))
+        .isInstanceOf(IOException.class)
+        .hasMessageContaining("Conflicting retained catalog capture");
+    var changedFrame =
+        new SourceSnapshot<>(
+            captured.gameSession().evidence(),
+            ByteString.copyFrom(new byte[] {56}),
+            captured.gameSession().catalogEpoch(),
+            captured.gameSession().catalogDigest());
+    var changed =
+        new Capture(
+            captured.world(),
+            captured.entity(),
+            captured.automation(),
+            captured.social(),
+            changedFrame);
+    assertThatThrownBy(() -> RunOwnedRuntimeCatalogOutput.publish(directory, REQUEST_ID, changed))
         .isInstanceOf(IOException.class)
         .hasMessageContaining("Conflicting retained catalog capture");
     assertThat(Files.readAllBytes(path)).isEqualTo(original);

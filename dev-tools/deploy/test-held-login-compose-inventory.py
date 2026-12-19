@@ -4,6 +4,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 FIXTURE = Path("/run/firemud-inventory-fixture")
+KIND_COMPILER = HERE.parent / "hosted" / "account-bootstrap"
+sys.path.insert(0, str(KIND_COMPILER))
+
+from kind_application_manifest import _readiness
 
 
 def isolated_compose_config(home, environ):
@@ -30,7 +35,12 @@ def isolated_compose_config(home, environ):
     directories = [Path(path) for path in extra if isinstance(path, str) and path] if isinstance(extra, list) else []
     for directory in [*directories, source / "cli-plugins"]:
         plugin = directory / "docker-compose"
-        if plugin.is_file() and os.access(plugin, os.X_OK):
+        # The pinned CLI validates the first candidate, not the first
+        # executable candidate. An invalid higher-priority file must not
+        # silently fall back to a different Compose binary.
+        if plugin.is_file() or (plugin.is_symlink() and plugin.exists()):
+            if not plugin.is_file() or not os.access(plugin, os.X_OK):
+                raise PermissionError(f"Selected Compose plugin is not executable: {plugin}")
             destination = isolated / "cli-plugins"
             destination.mkdir()
             (destination / "docker-compose").symlink_to(plugin.resolve())
@@ -106,8 +116,29 @@ def config_census(config):
     }
 
 
+def check_kind_healthchecks(config):
+    """Check effective values, which the declaration census does not retain."""
+    for name, service in config["services"].items():
+        try:
+            readiness = _readiness(service.get("healthcheck", {}))
+            if name == "game-session-service" and readiness is None:
+                raise ValueError("Game Session requires a readiness probe")
+        except ValueError as exc:
+            raise ValueError(f"{name} normalized healthcheck: {exc}") from exc
+
+
 class HeldLoginComposeInventoryTest(unittest.TestCase):
     maxDiff = None
+
+    def test_game_session_requires_a_readiness_probe(self):
+        with self.assertRaisesRegex(ValueError, "Game Session requires a readiness probe"):
+            check_kind_healthchecks({"services": {"game-session-service": {"healthcheck": {"test": ["NONE"]}}}})
+        check_kind_healthchecks({
+            "services": {
+                "game-session-service": {"healthcheck": {"test": ["CMD", "probe"]}},
+                "optional-fixture": {"healthcheck": {"test": ["NONE"]}},
+            },
+        })
 
     def test_isolation_exposes_only_selected_compose_plugin(self):
         for customized in (False, True):
@@ -141,10 +172,31 @@ class HeldLoginComposeInventoryTest(unittest.TestCase):
                 self.assertTrue(selected.is_symlink())
                 self.assertEqual(selected.resolve(), (extra if customized else usual) / "docker-compose")
 
+    def test_isolation_rejects_unusable_higher_priority_compose_plugin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "configured"
+            usual = source / "cli-plugins"
+            usual.mkdir(parents=True)
+            extra = root / "extra"
+            extra.mkdir()
+            (source / "config.json").write_text(json.dumps({"cliPluginsExtraDirs": [str(extra)]}))
+            for directory, mode in ((extra, 0o600), (usual, 0o700)):
+                candidate = directory / "docker-compose"
+                candidate.write_text("test candidate; never invoked")
+                candidate.chmod(mode)
+            isolated_home = root / "isolated"
+            isolated_home.mkdir()
+            with self.assertRaisesRegex(PermissionError, "Selected Compose plugin is not executable") as denied:
+                isolated_compose_config(isolated_home, {"DOCKER_CONFIG": str(source)})
+            self.assertIn(str(extra / "docker-compose"), str(denied.exception))
+            self.assertFalse((isolated_home / "docker-config" / "cli-plugins").exists())
+
     def test_authored_inputs_cover_the_normalized_compose_profile(self):
         inventory = json.loads((HERE / "held-login-compose-inventory.json").read_text())
         config = render(inventory["composeFiles"])
         self.assertEqual(config_census(config), inventory["renderedInventory"])
+        check_kind_healthchecks(config)
         self.assertEqual(set(config["services"]), set(inventory["workloadDeclarations"]))
         for declaration in inventory["workloadDeclarations"].values():
             self.assertTrue(declaration["responsibility"])

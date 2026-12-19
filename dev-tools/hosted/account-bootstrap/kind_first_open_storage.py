@@ -2,6 +2,8 @@
 
 from base64 import b64encode
 
+from kind_receiver_deployments import _STAGED_READINESS_PREFIX, _has_authored_readiness_probe
+
 FIRST_OPEN_DATABASE_ROLE = "game_session_first_open"
 _FIXTURE_SCHEMA = "game_session_first_open_fixture"
 _LOCK_ROUTINE = f"{_FIXTURE_SCHEMA}.lock_run_owned_first_open_admission_representations()"
@@ -38,6 +40,28 @@ GRANT EXECUTE ON FUNCTION {_LOCK_ROUTINE}
 TO game_session_first_open;
 """
 
+_FIRST_OPEN_WRITABLE_TABLES = (
+    'game_instances',
+    'game_session_authored_world_source_intake',
+    'game_session_authored_world_tenant_source_binding',
+    'game_session_canonical_initial_admission_attempt',
+    'game_session_canonical_initial_admission_intent',
+    'game_session_canonical_instance_launch',
+    'game_session_canonical_realm_catalog',
+    'game_session_fresh_tenant_association',
+    'game_session_run_owned_fixture_runtime_completion',
+    'game_session_runtime_family_catalog_snapshot',
+    'game_session_tenant_canonical_claim',
+    'game_session_tenant_scope_reservation',
+    'gameplay_admission_pointer',
+    'gameplay_admission_pointer_event',
+    'gameplay_tenant_shared_playable_state_namespace',
+)
+_FIRST_OPEN_GRANT_TABLES = ",\n".join(
+    f"    game_session_service.{name}" for name in _FIRST_OPEN_WRITABLE_TABLES
+)
+_FIRST_OPEN_WRITABLE_VALUES = ", ".join(f"('{name}')" for name in _FIRST_OPEN_WRITABLE_TABLES)
+
 FIRST_OPEN_ROLE_BOOTSTRAP = rf"""
 BEGIN;
 DO $fixture$
@@ -53,21 +77,7 @@ GRANT CONNECT ON DATABASE game_session_service TO game_session_first_open;
 GRANT USAGE ON SCHEMA game_session_service TO game_session_first_open;
 GRANT SELECT ON ALL TABLES IN SCHEMA game_session_service TO game_session_first_open;
 GRANT INSERT, UPDATE ON
-    game_session_service.game_instances,
-    game_session_service.game_session_authored_world_source_intake,
-    game_session_service.game_session_authored_world_tenant_source_binding,
-    game_session_service.game_session_canonical_initial_admission_attempt,
-    game_session_service.game_session_canonical_initial_admission_intent,
-    game_session_service.game_session_canonical_instance_launch,
-    game_session_service.game_session_canonical_realm_catalog,
-    game_session_service.game_session_fresh_tenant_association,
-    game_session_service.game_session_run_owned_fixture_runtime_completion,
-    game_session_service.game_session_runtime_family_catalog_snapshot,
-    game_session_service.game_session_tenant_canonical_claim,
-    game_session_service.game_session_tenant_scope_reservation,
-    game_session_service.gameplay_admission_pointer,
-    game_session_service.gameplay_admission_pointer_event,
-    game_session_service.gameplay_tenant_shared_playable_state_namespace
+{_FIRST_OPEN_GRANT_TABLES}
 TO game_session_first_open;
 GRANT USAGE ON SEQUENCE
     game_session_service.game_instances_id_seq,
@@ -93,7 +103,7 @@ WITH excluded(name) AS (VALUES
     ('gameplay_command'), ('player_command_history'), ('player_command_history_retention_sweep_state'),
     ('remote_command_coordinator'), ('remote_followup'), ('remote_followup_result'), ('resume_transcript_entry'),
     ('tick_batch'), ('tick_effect')
-)
+), writable(name) AS (VALUES {_FIRST_OPEN_WRITABLE_VALUES})
 SELECT current_user = :'role' AND session_user = current_user
     AND EXISTS (
         SELECT FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
@@ -140,6 +150,22 @@ SELECT current_user = :'role' AND session_user = current_user
             OR has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
             OR has_any_column_privilege(c.oid, 'INSERT,UPDATE')
     )
+    AND NOT EXISTS (
+        SELECT FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'game_session_service' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+            AND (
+                c.relowner = r.oid
+                OR has_table_privilege(c.oid, 'DELETE,TRUNCATE,TRIGGER')
+                OR (
+                    NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname)
+                    AND (
+                        has_table_privilege(c.oid, 'INSERT,UPDATE')
+                        OR has_any_column_privilege(c.oid, 'INSERT,UPDATE')
+                    )
+                )
+            )
+    )
 FROM pg_roles r WHERE r.rolname = current_user;
 """
 
@@ -164,6 +190,12 @@ def first_open_database_reference():
     }
 
 
+FIRST_OPEN_READINESS_COMMAND = (
+    *_STAGED_READINESS_PREFIX,
+    "/bin/sh", "-ec", "curl -fsS http://localhost:8080/actuator/health/firstopen >/dev/null",
+)
+
+
 def stage_first_open_game_session_storage(deployment, password):
     """Use the dedicated runtime role after the migration owner installs the schema."""
     if type(password) is not bytes or not 16 <= len(password) <= 256 or b"\0" in password:
@@ -175,11 +207,14 @@ def stage_first_open_game_session_storage(deployment, password):
         env.get(name) != value for name, value in _FIRST_OPEN_ENVIRONMENT.items()
     ):
         raise ValueError("First OPEN requires the exact pinned Game Session storage environment")
+    prefix_length = len(_STAGED_READINESS_PREFIX)
+    if not _has_authored_readiness_probe(container):
+        raise ValueError("First OPEN requires the staged Game Session exec readiness guard")
+    command = container["readinessProbe"]["exec"]["command"]
+    if tuple(command[:prefix_length]) != _STAGED_READINESS_PREFIX or len(command) <= prefix_length:
+        raise ValueError("First OPEN requires the staged Game Session exec readiness guard")
+    command[:] = FIRST_OPEN_READINESS_COMMAND
     container["env"].append(first_open_database_reference())
-    probe = container["readinessProbe"]
-    for action in ("exec", "tcpSocket", "grpc", "httpGet"):
-        probe.pop(action, None)
-    probe["httpGet"] = {"path": "/actuator/health/firstopen", "port": 8080}
     return {
         "apiVersion": "v1", "kind": "Secret", "metadata": {"name": _CREDENTIAL, "namespace": namespace},
         "immutable": True, "data": {"password": b64encode(password).decode("ascii")},

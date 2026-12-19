@@ -75,6 +75,13 @@ class FixtureInstallationCustody:
             finally:
                 self._active_mutations -= 1
 
+    def quarantine_uncertain_mutation(self) -> None:
+        """Refuse further authority when an owned mutation has no terminal result."""
+        with self._lock:
+            _require(self._phase == "installing" and self._active_mutations > 0,
+                     "no live installation mutation to quarantine")
+            self._phase = "quarantined"
+
     def seal(self, operation_id: str, artifact: bytes,
              verify_exclusive_installation: Callable[[], None], *,
              installation_digest: str | None = None) -> _GuardedHold:
@@ -159,7 +166,10 @@ class FixtureInstallationCustody:
             # Its receipt cannot prove a disconnected caller finished that work.
             _require(self._coordination_hold is None or not self._coordination_hold.uncertain,
                      "installation cannot be cleaned after an uncertain Coordination release")
-            operation_id, digest, outcome = verify_terminal()
+            terminal = verify_terminal()
+            _require(type(terminal) is tuple and len(terminal) == 3,
+                     "exact terminal evidence is required")
+            operation_id, digest, outcome = terminal
             try:
                 self._owner.record_terminal(operation_id, digest, outcome)
                 if self._phase != "removing":

@@ -28,6 +28,13 @@ _PROTECTED_PATHS = (
     TRUST_ROOT,
     "/etc/firemud/account-jwt-api",
 )
+def _canonical_runtime_mount(path):
+    """Compare only the established runtime-directory alias, without filesystem access."""
+    if path == "/var/run" or path.startswith("/var/run/"):
+        return path.removeprefix("/var")
+    return path
+
+
 TRUST_KEYS = {"binding.json", "serving-ca.pem", "validator-inventory.json"}
 _DNS = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -83,10 +90,13 @@ def verify_staged_account_api_projection(
     pin: AccountApiProjectionPin,
     effective_trust_sha256: Mapping[str, str],
 ):
-    """Verify immutable and effective trust against independent owner pins before seal.
+    """Check staged Account trust using independent live and effective readback.
 
-    The owner observes the regular files under /etc/firemud/account-jwt-api on
-    the pinned Pod, and passes their SHA-256 digests as effective readback.
+    The owner must call this successfully before sealing a fixture that uses
+    the staged Account projection. The owner observes the regular files under
+    /etc/firemud/account-jwt-api on the pinned Pod and passes their SHA-256
+    digests as effective readback. The generic manifest seal does not call
+    this verifier.
     """
     result = _verify_live_projection(pods, trust_config_map, pin, staged=True)
     _require(effective_trust_sha256 == pin.trust_sha256, "effective trust does not match the owner pins")
@@ -118,12 +128,34 @@ def verify_account_api_projection_plan(pods, trust_config_map, *, plan: AccountA
 def verify_account_api_projection_stage(pods, *, stage: AccountApiProjectionStage):
     """Return the render-time Pod name/volume pair for the isolated waiting launcher.
 
-    This only permits scheduling to observe Pod identity. The stage cannot seal
-    until verify_staged_account_api_projection checks pinned live and effective trust.
+    This only checks the render-time shape for scheduling and Pod observation.
+    The run owner must call verify_staged_account_api_projection before sealing
+    a fixture that uses this stage; this check provides no live trust readback.
     """
     _require(type(stage) is AccountApiProjectionStage, "expected a render-only stage")
     _verify_pods(pods, stage, pod_uid=None, staged=True)
     return stage.pod_name, stage.token_volume
+
+
+def _references_trust_config_map(spec, trust_name):
+    for volume in spec.get("volumes", []):
+        if volume.get("configMap", {}).get("name") == trust_name:
+            return True
+        if any(
+            source.get("configMap", {}).get("name") == trust_name
+            for source in volume.get("projected", {}).get("sources", [])
+        ):
+            return True
+    for group in ("containers", "initContainers", "ephemeralContainers"):
+        for container in spec.get(group, []):
+            if any(ref.get("configMapRef", {}).get("name") == trust_name for ref in container.get("envFrom", [])):
+                return True
+            if any(
+                env.get("valueFrom", {}).get("configMapKeyRef", {}).get("name") == trust_name
+                for env in container.get("env", [])
+            ):
+                return True
+    return False
 
 
 def _verify_pods(pods, pin, *, pod_uid, staged):
@@ -171,6 +203,10 @@ def _verify_pods(pods, pin, *, pod_uid, staged):
             _require(
                 not token_volumes and metadata.get("name") != pin.pod_name,
                 "unexpected projected API token or replaced Account Pod",
+            )
+            _require(
+                not _references_trust_config_map(spec, pin.trust_config_map),
+                "Account trust ConfigMap reference outside the pinned Pod",
             )
             continue
         _require(
@@ -230,7 +266,11 @@ def _verify_pods(pods, pin, *, pod_uid, staged):
                 for mount in container.get("volumeMounts", []):
                     path = mount.get("mountPath")
                     _require(is_canonical_mount_path(path), "noncanonical absolute mount path")
-                    overlaps = any(mount_paths_overlap(path, target) for target in _PROTECTED_PATHS)
+                    overlaps = any(
+                        mount_paths_overlap(path, target)
+                        or mount_paths_overlap(_canonical_runtime_mount(path), _canonical_runtime_mount(target))
+                        for target in _PROTECTED_PATHS
+                    )
                     if mount.get("name") in (pin.token_volume, pin.trust_volume) or overlaps:
                         mounts.append(mount)
                 expected = expected_mounts if group is containers and container.get("name") == ACCOUNT else []
@@ -263,7 +303,8 @@ def _verify_trust(trust_config_map, pin, *, trust_uid):
         and not trust_config_map.get("binaryData")
         and set(data) == TRUST_KEYS
         and all(
-            isinstance(value, str) and hashlib.sha256(value.encode()).hexdigest() == pin.trust_sha256[key]
+            isinstance(value, str) and bool(value)
+            and hashlib.sha256(value.encode()).hexdigest() == pin.trust_sha256[key]
             for key, value in data.items()
         ),
         "live immutable trust does not match the owner pins",

@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
+import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.FreshDisposition;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
@@ -482,10 +483,14 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       assertThat(f.retainedRows(HISTORY)).containsAll(retainedHistory);
       assertThatThrownBy(() -> catalog.readExact(historical.request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(current.families())
-          .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
-          .contains(
-              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack");
+      for (String ledgerFamily :
+          List.of(
+              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack")) {
+        assertThat(current.families())
+            .filteredOn(family -> family.familyId().equals(ledgerFamily))
+            .extracting(WorldRuntimeFamilyCatalog.Family::freshDisposition)
+            .containsExactly(FreshDisposition.PROVENANCE_ONLY);
+      }
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -680,6 +685,7 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
             table.endsWith("_snapshot")
                 ? "world_runtime_termination_snapshot_no_truncate"
                 : "world_runtime_termination_ack_no_truncate";
+        assertEnabledBeforeTruncateTrigger(f.dsl, table, trigger);
         assertEnabledBeforeTruncateTrigger(db, table, trigger);
         for (String statement :
             List.of(
@@ -696,12 +702,29 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
 
       Object[] firstWorldAck = acknowledgement.clone();
       firstWorldAck[9] = "world-management-service";
-      firstWorldAck[5] = 3L;
-      assertThatThrownBy(() -> db.fetchSingle(recordAck, firstWorldAck))
-          .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23503"));
-      assertThat(retainedRows(db, "world_runtime_termination_owner_ack")).isEqualTo(retained);
+      String[] foreignKeyFields = {
+        "target namespace",
+        "tenant",
+        "playable namespace",
+        "scope",
+        "epoch",
+        "termination request",
+        "registry revision",
+        "artifact digest"
+      };
+      int[] foreignKeyIndices = {1, 2, 3, 4, 5, 6, 7, 8};
+      for (int i = 0; i < foreignKeyFields.length; i++) {
+        var field = foreignKeyFields[i];
+        int index = foreignKeyIndices[i];
+        Object[] mismatched = firstWorldAck.clone();
+        mismatched[index] = conflictingValues[index];
+        assertThatThrownBy(() -> db.fetchSingle(recordAck, mismatched))
+            .satisfies(failure -> assertThat(sqlState(failure)).as(field).isEqualTo("23503"));
+        assertThat(retainedRows(db, "world_runtime_termination_owner_ack"))
+            .as(field)
+            .isEqualTo(retained);
+      }
 
-      firstWorldAck[5] = 2L;
       Object[] firstWorldBadDigest = firstWorldAck.clone();
       firstWorldBadDigest[11] = DIGEST;
       assertThatThrownBy(() -> db.fetchSingle(recordAck, firstWorldBadDigest))
@@ -934,11 +957,14 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
             dsl.fetchSingle(
                     """
                     SELECT count(*) FROM pg_trigger
+                    JOIN pg_class c ON c.oid = tgrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
                     WHERE tgrelid = to_regclass(?) AND tgname = ? AND NOT tgisinternal
                       AND tgenabled IN ('O', 'A') AND tgtype = 34
+                      AND tgfoid = to_regprocedure(
+                          format('%I.world_runtime_registry_immutable()', n.nspname))
                     """,
-                    table,
-                    trigger)
+                    table, trigger)
                 .get(0, Long.class))
         .as("%s has its own enabled statement-level BEFORE TRUNCATE trigger %s", table, trigger)
         .isEqualTo(1L);
@@ -1052,6 +1078,27 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
               .getValues(0, String.class)) {
         receiver.execute(definition.replace(schema, probe));
       }
+      assertThat(
+              dsl.fetchSingle(
+                      """
+                      SELECT count(*) FROM pg_trigger t
+                      JOIN pg_class c ON c.oid=t.tgrelid
+                      WHERE c.relnamespace=?::regnamespace AND NOT t.tgisinternal
+                          AND t.tgenabled='O'
+                          AND (c.relname, t.tgname) IN (
+                              ('world_runtime_termination_owner_snapshot',
+                               'world_runtime_termination_snapshot_exact'),
+                              ('world_runtime_termination_owner_snapshot',
+                               'world_runtime_termination_snapshot_immutable'),
+                              ('world_runtime_termination_owner_ack',
+                               'world_runtime_termination_ack_exact'),
+                              ('world_runtime_termination_owner_ack',
+                               'world_runtime_termination_ack_immutable'))
+                      """,
+                      schema)
+                  .get(0, Long.class))
+          .as("Installed termination ledger row guards fire in ordinary sessions")
+          .isEqualTo(4L);
       for (String definition :
           dsl.fetch(
                   """

@@ -7,12 +7,14 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from uuid import UUID
 
 from kind_coordination_tls import (
     ACCOUNT_PREFIX,
     ENDPOINT,
     GAME_SESSION_PREFIX,
+    PRIMARY_HOST,
     REDIS_ROOT,
     REPLICA_HOST,
     REPLICA_PRINCIPAL,
@@ -20,6 +22,7 @@ from kind_coordination_tls import (
     PinnedInputs,
     ReplicaInput,
     RunScope,
+    _verify_tls,
     render,
 )
 
@@ -66,6 +69,18 @@ def issue_leaf(directory, leaf, san=None, *, ca="ca"):
             "-keyout", f"{leaf}.key", "-out", f"{leaf}.csr")
     openssl(directory, "x509", "-req", "-in", f"{leaf}.csr", "-CA", f"{ca}.crt", "-CAkey",
             f"{ca}.key", "-CAcreateserial", "-out", f"{leaf}.crt", "-days", "1", "-extfile", "leaf.ext")
+
+
+class InstalledCaSizeTest(unittest.TestCase):
+    def test_receiver_encoded_size_bound(self):
+        from kind_coordination_tls import _encode_installed_ca
+
+        # Inert sizing bytes; TLS certificate verification is independent.
+        at_limit = b"x" * 12_288
+        self.assertEqual(b64decode(_encode_installed_ca(at_limit)), at_limit)
+        self.assertEqual(len(_encode_installed_ca(at_limit)), 16_384)
+        with self.assertRaisesRegex(ValueError, "installed TLS input size limit"):
+            _encode_installed_ca(at_limit + b"x")
 
 
 class CoordinationTransportTest(unittest.TestCase):
@@ -255,6 +270,38 @@ class CoordinationTransportTest(unittest.TestCase):
             self.assertIsNone(failure.exception.__cause__)
         with self.assertRaisesRegex(ValueError, "bounded"):
             self.render(command_timeout=1500)
+
+
+class CoordinationPublicKeyIdentityTest(unittest.TestCase):
+    def test_derived_public_key_identities_must_be_distinct_from_the_ca(self):
+        files = {
+            name: b"-----BEGIN CERTIFICATE-----\n" + label + b"\n-----END CERTIFICATE-----\n"
+            for name, label in (("ca.crt", b"CA"), ("tls.crt", b"PRIMARY"), ("replica.crt", b"REPLICA"))
+        }
+        files.update({"tls.key": b"inert primary fixture", "replica.key": b"inert replica fixture"})
+        for duplicate in (None, "tls", "replica"):
+            with self.subTest(duplicate=duplicate):
+                identities = {"ca": b"root identity", "tls": b"primary identity", "replica": b"replica identity"}
+                if duplicate:
+                    identities[duplicate] = identities["ca"]
+
+                def checked_metadata(_directory, *args, identities=identities):
+                    if args[0] == "verify":
+                        return b""
+                    if args[-1] == "basicConstraints":
+                        return b"CA:TRUE"
+                    if args[-1] == "subjectAltName":
+                        host = PRIMARY_HOST if args[2] == "tls.crt" else REPLICA_HOST
+                        return ("DNS:" + host).encode("ascii")
+                    self.assertIn(args[-1], ("-pubkey", "-pubout"))
+                    return identities[Path(args[2]).stem]
+
+                with patch("kind_coordination_tls._openssl", side_effect=checked_metadata):
+                    if duplicate:
+                        with self.assertRaisesRegex(ValueError, "requires its own matching private key"):
+                            _verify_tls(files)
+                    else:
+                        _verify_tls(files)
 
 
 if __name__ == "__main__":

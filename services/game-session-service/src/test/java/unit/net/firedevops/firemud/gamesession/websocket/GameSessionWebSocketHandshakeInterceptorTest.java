@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.websocket;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -8,9 +9,12 @@ import static org.mockito.Mockito.when;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.DosFileAttributeView;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
@@ -22,6 +26,7 @@ import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCo
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.data.RunOwnedCanonicalLaunchPreparationOwner;
 import net.firedevops.firemud.gamesession.data.RunOwnedInitialAdmissionLaunchEvidence;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
@@ -58,6 +63,15 @@ class GameSessionWebSocketHandshakeInterceptorTest {
 
   @TempDir Path bindingDirectory;
 
+  private final List<DosFileAttributeView> readOnlyDosBindings = new ArrayList<>();
+
+  @AfterEach
+  void clearDosReadOnlyBindings() throws Exception {
+    for (var binding : readOnlyDosBindings) {
+      binding.setReadOnly(false);
+    }
+  }
+
   @Test
   void installedFixtureRequiresExactCurrentRunBindingAndMutualTlsLeaf() throws Exception {
     byte[] leaf = {1, 2, 3};
@@ -67,16 +81,32 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     var configured =
         new GameSessionWebSocketHandshakeInterceptor(
             true, 8444, "dev", pin, installedEnvironment(), fixture, binding);
-    var attributes = new HashMap<String, Object>();
+    assertFixtureAccepted(configured, leaf);
 
+    setBindingReadOnly(binding, false);
+    try {
+      assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
+    } finally {
+      setBindingReadOnly(binding, true);
+    }
+    assertFixtureAccepted(configured, leaf);
+
+    var preparation = fixture.getObject();
+    var activeEvidence = preparation.loadFixedVerifiedEvidence();
+
+    when(preparation.loadFixedVerifiedEvidence())
+        .thenThrow(new IllegalStateException("synthetic evidence unavailable"))
+        .thenReturn(activeEvidence);
+    assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
+    var recoveredAttributes = new HashMap<String, Object>();
     assertThat(
             fixtureHandshake(
                 configured,
                 fixtureWebSocketRequest(8444, leaf),
-                attributes,
+                recoveredAttributes,
                 new MockHttpServletResponse()))
         .isTrue();
-    assertThat(attributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
+    assertThat(recoveredAttributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
         .isInstanceOf(AuthenticatedDirectTextIngress.class);
 
     assertFixtureRefused(configured, fixtureWebSocketRequest(8444, new byte[] {6}));
@@ -85,12 +115,19 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     noClientCertificate.removeAttribute("jakarta.servlet.request.X509Certificate");
     assertFixtureRefused(configured, noClientCertificate);
 
+    var activeCapability = activeEvidence.fixtureCapability();
+    when(activeCapability.runId()).thenReturn("next-synthetic-run");
+    assertFixtureRefused(configured, fixtureWebSocketRequest(8444, leaf));
+    when(activeCapability.runId()).thenReturn("active");
+    assertFixtureAccepted(configured, leaf);
+
     for (var invalid :
         List.of(
             bindingDirectory.resolve("absent"),
             writeBinding("stale", "project", "claim", pin),
             writeBinding("active", "stale", "claim", pin),
             writeBinding("active", "project", "stale", pin),
+            writeBinding("active", "project", "claim", pin, "{}\n"),
             writeBinding("active", "project", "claim", certificateDigest(new byte[] {6})))) {
       assertFixtureRefused(
           new GameSessionWebSocketHandshakeInterceptor(
@@ -130,6 +167,20 @@ class GameSessionWebSocketHandshakeInterceptorTest {
     verifyNoInteractions(fixture);
   }
 
+  private static void assertFixtureAccepted(
+      GameSessionWebSocketHandshakeInterceptor configured, byte[] leaf) throws Exception {
+    var attributes = new HashMap<String, Object>();
+    assertThat(
+            fixtureHandshake(
+                configured,
+                fixtureWebSocketRequest(8444, leaf),
+                attributes,
+                new MockHttpServletResponse()))
+        .isTrue();
+    assertThat(attributes.get(AuthenticatedDirectTextIngress.ATTRIBUTE))
+        .isInstanceOf(AuthenticatedDirectTextIngress.class);
+  }
+
   private static MockEnvironment installedEnvironment() {
     var environment = new MockEnvironment();
     environment.setActiveProfiles("installed-play-kind");
@@ -152,14 +203,36 @@ class GameSessionWebSocketHandshakeInterceptorTest {
   }
 
   private Path writeBinding(String run, String project, String claim, String pin) throws Exception {
+    return writeBinding(run, project, claim, pin, "");
+  }
+
+  private Path writeBinding(String run, String project, String claim, String pin, String trailing)
+      throws Exception {
     var binding = Files.createTempFile(bindingDirectory, "binding-", ".json");
     Files.writeString(
         binding,
         """
         {"runId":"%s","composeProjectName":"%s","claimDigest":"%s","fixtureWebSocketCertificateSha256":"%s"}%n\
         """
-            .formatted(run, project, claim, pin));
-    return Files.setPosixFilePermissions(binding, PosixFilePermissions.fromString("r--r--r--"));
+                .formatted(run, project, claim, pin)
+            + trailing);
+    var dos = Files.getFileAttributeView(binding, DosFileAttributeView.class);
+    if (Files.getFileAttributeView(binding, PosixFileAttributeView.class) == null && dos != null) {
+      readOnlyDosBindings.add(dos);
+    }
+    setBindingReadOnly(binding, true);
+    return binding;
+  }
+
+  private static void setBindingReadOnly(Path binding, boolean readOnly) throws Exception {
+    var posix = Files.getFileAttributeView(binding, PosixFileAttributeView.class);
+    if (posix != null) {
+      posix.setPermissions(PosixFilePermissions.fromString(readOnly ? "r--r--r--" : "rw-r--r--"));
+    } else {
+      var dos = Files.getFileAttributeView(binding, DosFileAttributeView.class);
+      assumeTrue(dos != null, "The binding fixture needs a read-only file attribute view");
+      dos.setReadOnly(readOnly);
+    }
   }
 
   private static void assertFixtureRefused(

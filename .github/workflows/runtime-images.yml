@@ -2,7 +2,7 @@ name: Build Runtime Images
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, labeled]
   workflow_run:
     workflows: ["CI — Validation"]
     types: [completed]
@@ -10,7 +10,7 @@ on:
     types: [pr-runtime-base-refresh]
   workflow_dispatch:
 
-run-name: Build Runtime Images ${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}
+run-name: Build Runtime Images ${{ (github.event_name == 'pull_request' || github.event_name == 'repository_dispatch') && format('pr-{0} base-{1} head-{2} merge-{3} mode-{4}', github.event_name == 'pull_request' && github.event.pull_request.number || github.event.client_payload.pr_number, github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.client_payload.base_sha, github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.client_payload.head_sha, github.event_name == 'pull_request' && github.sha || github.event.client_payload.merge_sha, github.event_name == 'pull_request' && ((github.event.action == 'edited' && github.event.changes.base.ref == null) || (github.event.action == 'labeled' && !(github.event.label.name == 'preview:priority' && !(github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) && 'metadata' || 'required') || github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && format('trusted-branch branch-{0} sha-{1}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha) || github.event_name == 'workflow_run' && format('base-refresh-only branch-{0} sha-{1} ci-{2}', github.event.workflow_run.head_branch, github.event.workflow_run.head_sha, github.event.workflow_run.conclusion) || github.ref_name }}
 
 permissions:
   contents: read
@@ -30,11 +30,11 @@ jobs:
     name: Detect Smoke-Relevant Changes
     runs-on: ubuntu-latest
     permissions:
+      actions: write # Cancel this PR's superseded runs.
       contents: read
       pull-requests: read
-    # Runs for every event except a metadata-only PR edit: a skipped ancestor
-    # would also skip later jobs whose conditions lack a status function.
-    if: ${{ github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base.ref != null }}
+    # Label activity only refreshes same-repository stacked priority previews.
+    if: ${{ github.event_name != 'pull_request' || (!(github.event.action == 'edited' && github.event.changes.base.ref == null) && !(github.event.action == 'labeled' && !(github.event.label.name == 'preview:priority' && !(github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop') && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository))) }}
     outputs:
       run_smoke_full: ${{ steps.compute.outputs.run_smoke_full }}
     steps:
@@ -43,6 +43,76 @@ jobs:
         with:
           egress-policy: audit
 
+      # The workflow group queues (queue: max cannot cancel), so a new push or
+      # base refresh cancels this PR's older runs here, but only while its own
+      # base, head and test merge still match the live PR. A typed refresh cancels only
+      # older refreshes, never a native run that reports Smoke Gate. Runs for
+      # the same merge stay: one may own the Smoke the others follow.
+      - name: Cancel superseded runs for this PR
+        continue-on-error: true # Best effort: a failed cancel never blocks this run.
+        if: ${{ (github.event_name == 'pull_request' && github.event.action != 'labeled') || (github.event_name == 'repository_dispatch' && github.event.action == 'pr-runtime-base-refresh') }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const pr = context.eventName === "pull_request"
+              ? context.payload.pull_request.number
+              : context.payload.client_payload?.pr_number;
+            const merge = context.eventName === "pull_request"
+              ? context.sha
+              : context.payload.client_payload?.merge_sha;
+            const native = context.eventName === "pull_request";
+            const head = native ? context.payload.pull_request.head.sha : context.payload.client_payload?.head_sha;
+            const base = native ? context.payload.pull_request.base.sha : context.payload.client_payload?.base_sha;
+            const baseRef = native ? context.payload.pull_request.base.ref : context.payload.client_payload?.base_ref;
+            const validSha = (sha) => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha);
+            if (!/^[1-9][0-9]*$/.test(String(pr ?? "")) || !Number.isSafeInteger(Number(pr)) ||
+                ![base, head, merge].every(validSha) || typeof baseRef !== "string" || !baseRef) return;
+            const repository = `${context.repo.owner}/${context.repo.repo}`.toLowerCase();
+            const sameRepo = (repo) => repo?.full_name?.toLowerCase() === repository;
+            async function currentMerge() {
+              const {data: live} = await github.rest.pulls.get({...context.repo, pull_number: Number(pr)});
+              if (live.state !== "open" || !sameRepo(live.base?.repo) ||
+                  (!native && !sameRepo(live.head?.repo)) ||
+                  live.head?.sha !== head || live.base?.ref !== baseRef || live.base?.sha !== base ||
+                  live.mergeable !== true || live.merge_commit_sha !== merge) return false;
+              // Cancel typed refreshes only while the live PR still qualifies for refresh.
+              if (!native && !["main", "develop"].includes(baseRef) &&
+                  !(live.labels ?? []).some((label) => label?.name === "preview:priority")) return false;
+              const {data: ref} = await github.rest.git.getRef({...context.repo, ref: `heads/${baseRef}`});
+              return ref.ref === `refs/heads/${baseRef}` && ref.object?.sha === base;
+            }
+            async function verifyCurrentMerge() {
+              if (await currentMerge()) return true;
+              core.info(`PR #${pr} has moved past this run; cancelling nothing further.`);
+              return false;
+            }
+            if (!await verifyCurrentMerge()) return;
+            const {data: commit} = await github.rest.git.getCommit({...context.repo, commit_sha: merge});
+            if (commit.sha !== merge || commit.parents?.length !== 2 ||
+                commit.parents[0]?.sha !== base || commit.parents[1]?.sha !== head) {
+              core.info(`PR #${pr} has no verified merge for this run; cancelling nothing.`);
+              return;
+            }
+            const title = new RegExp(`^Build Runtime Images pr-${pr} base-[0-9a-f]{40} head-[0-9a-f]{40} merge-([0-9a-f]{40}) mode-required$`);
+            for (const status of ["in_progress", "queued", "pending", "waiting"]) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                ...context.repo, workflow_id: "runtime-images.yml", status, per_page: 100,
+              });
+              for (const run of runs) {
+                const match = title.exec(run.display_title ?? "");
+                if (!match || match[1] === merge || run.id >= context.runId ||
+                    !(native ? ["pull_request", "repository_dispatch"] : ["repository_dispatch"]).includes(run.event)) continue;
+                // Listing runs can take time; confirm freshness again before each mutation.
+                if (!await verifyCurrentMerge()) return;
+                try {
+                  await github.rest.actions.cancelWorkflowRun({...context.repo, run_id: run.id});
+                  core.info(`Cancelled superseded run ${run.id} (${run.display_title}).`);
+                } catch (error) {
+                  core.warning(`Could not cancel run ${run.id}: ${error.message}`);
+                }
+              }
+            }
+
       - name: Compute smoke scope
         id: compute
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -50,6 +120,20 @@ jobs:
           script: |
             // Non-PR events classify nothing here; their own jobs decide scope.
             if (context.eventName !== "pull_request") {
+              core.setOutput("run_smoke_full", "true");
+              return;
+            }
+            // Smoke gates only main. Develop PRs and preview:priority PRs keep it
+            // because previews deploy their published images; stacked PRs skip it.
+            const pullRequest = context.payload.pull_request;
+            if (!["main", "develop"].includes(pullRequest.base.ref) &&
+                !(pullRequest.labels ?? []).some((label) => label?.name === "preview:priority")) {
+              core.setOutput("run_smoke_full", "false");
+              return;
+            }
+            if (context.payload.action === "labeled") {
+              // A newly eligible stacked preview needs its own verified merge image,
+              // even if the top PR only changes docs.
               core.setOutput("run_smoke_full", "true");
               return;
             }
@@ -121,7 +205,6 @@ jobs:
               ".env.sample",
               "dev-tools/certs/ensure-dev-certs.sh",
               "dev-tools/smoke/",
-              "dev-tools/hosted/account-bootstrap/installed-smoke/",
               "dev-tools/minio/",
             ];
             const fullRelevantFiles = new Set([
@@ -539,7 +622,6 @@ jobs:
                     "docker/",
                     "dev-tools/minio/",
                     "dev-tools/smoke/",
-                    "dev-tools/hosted/account-bootstrap/installed-smoke/",
                     "gradle/",
                     "protos/",
                     ".github/actions/load-workflow-tool-versions/",
@@ -708,7 +790,9 @@ jobs:
                 const receipt = metadata[0].steps.filter(step => step.name === `Admit native Smoke ${digest}`);
                 if (receipt.length !== 1 || receipt[0].status !== "completed" || receipt[0].conclusion !== "success") continue;
                 if (snapshot.jobs.some(job => {
-                  if (job.name === "Smoke Gate") return job.status === "completed" && job.conclusion !== "success";
+                  if (["Smoke Gate", "Optional stacked Smoke"].includes(job.name)) {
+                    return job.status === "completed" && job.conclusion !== "success";
+                  }
                   if (!/^PR (Full-Stack Smoke|Hosted Identity Controller Smoke)/.test(job.name)) return false;
                   return (job.status === "completed" && !["success", "skipped"].includes(job.conclusion)) ||
                     (!playTransition && (job.steps ?? []).some(step =>
@@ -757,7 +841,6 @@ jobs:
               "docker/",
               "dev-tools/minio/",
               "dev-tools/smoke/",
-              "dev-tools/hosted/account-bootstrap/installed-smoke/",
               "gradle/",
               "protos/",
               ".github/actions/load-workflow-tool-versions/",
@@ -1118,16 +1201,27 @@ jobs:
                 head_sha: tuple.headSha,
                 merge_sha: tuple.mergeSha,
               };
-              if (await hasRuntimeChange(pullRequest)) {
+              // Stacked PRs need no Smoke: only main gates on it, and only
+              // develop or preview:priority PRs publish images for previews.
+              const protectedBase = ["main", "develop"].includes(tuple.baseRef);
+              const smokeNeeded = protectedBase ||
+                (pullRequest.labels ?? []).some((label) => label?.name === "preview:priority");
+              const refreshNeeded = smokeNeeded && await hasRuntimeChange(pullRequest);
+              if (refreshNeeded) {
                 // The receiver's concurrency group collapses duplicates and it
                 // skips the build when the pr-merge tags already exist.
                 core.info(`Dispatching PR runtime refresh for #${tuple.prNumber} (${tuple.baseRef} / ${tuple.mergeSha}).`);
                 await dispatch("pr-runtime-base-refresh", target);
               } else {
-                core.info(`Skipping PR runtime image refresh for #${tuple.prNumber}: no runtime-changing files.`);
+                core.info(`Skipping PR runtime image refresh for #${tuple.prNumber}: no Smoke needed or no runtime-changing files.`);
               }
               if (!isPreviewEligible(pullRequest)) {
                 core.info(`Skipping preview deploy reconciliation for #${tuple.prNumber}: target is not preview-eligible.`);
+                continue;
+              }
+              // Only protected bases can reuse base images for an unchanged runtime.
+              if (!protectedBase && !refreshNeeded) {
+                core.info(`Skipping preview deploy reconciliation for #${tuple.prNumber}: no merge image refresh was selected.`);
                 continue;
               }
               core.info(`Dispatching preview deploy reconciliation for #${tuple.prNumber} (${tuple.baseSha} / ${tuple.headSha} / ${tuple.mergeSha}).`);
@@ -1796,29 +1890,6 @@ jobs:
           bash ./dev-tools/minio/build-and-smoke-images.sh \
             "$SMOKE_MINIO_SERVER_IMAGE" "$SMOKE_MINIO_CLIENT_IMAGE"
 
-      - name: Set up canonical kubectl for installed PR Smoke
-        if: ${{ github.event_name == 'pull_request' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
-        uses: ./.github/actions/setup-kubectl
-
-      - name: Install pinned Kind tooling for installed PR Smoke
-        if: ${{ github.event_name == 'pull_request' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
-        env:
-          KIND_VERSION: ${{ steps.workflow-tool-versions.outputs.kind-version }}
-          KIND_LINUX_AMD64_SHA256: ${{ steps.workflow-tool-versions.outputs.kind-linux-amd64-sha256 }}
-        run: |
-          set -euo pipefail
-          python3 -m pip install --disable-pip-version-check --require-hashes -r config/python/yaml-requirements.txt
-          python3 -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
-            -r config/python/installed-smoke-requirements.txt
-          python3 -c 'from cryptography import x509'
-          mkdir -m 0700 -- "${RUNNER_TEMP:?}/firemud-installed-smoke-tools"
-          kind_binary="$RUNNER_TEMP/firemud-installed-smoke-tools/kind"
-          curl -fsSL --retry 3 --retry-delay 2 --retry-max-time 30 \
-            --connect-timeout 10 --max-time 90 --max-filesize 134217728 \
-            "https://kind.sigs.k8s.io/dl/v${KIND_VERSION:?}/kind-linux-amd64" -o "$kind_binary"
-          printf '%s  %s\n' "${KIND_LINUX_AMD64_SHA256:?}" "$kind_binary" | sha256sum --check --status
-          chmod 0755 "$kind_binary"
-
       - name: Run credential-free full-stack smoke
         id: runtime-smoke
         # The terminal guard admits only the classified, labeled transition failure.
@@ -1831,17 +1902,7 @@ jobs:
             ${{ steps.minio-source.outputs.server_image_id }}
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.client_image_id }}
-          KIND_NODE_IMAGE: ${{ steps.workflow-tool-versions.outputs.kind-node-image }}
-          MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-              --repo "$GITHUB_WORKSPACE" --run-directory "$RUNNER_TEMP/firemud-installed-smoke" \
-              --kind-binary "$RUNNER_TEMP/firemud-installed-smoke-tools/kind" \
-              --node-image "$KIND_NODE_IMAGE" --image-tag "$SMOKE_IMAGE_TAG" --checkout-sha "$MERGE_SHA"
-          else
-            bash ./dev-tools/verify-smoke-images.sh --keep-running
-          fi
+        run: bash ./dev-tools/verify-smoke-images.sh --keep-running
 
       # A recomputed retarget merge differs from the run title's merge, so the
       # publisher could never select its archive; the typed refresh publishes it.
@@ -1949,7 +2010,6 @@ jobs:
       - name: Dump Docker Compose logs on failure
         if: >-
           ${{ always() && steps.runtime-smoke.outcome == 'failure' &&
-          github.event_name != 'pull_request' &&
           needs.image-meta.outputs.runtime_smoke_required == 'true' &&
           steps.minio-source.outputs.server_image_id != '' &&
           steps.minio-source.outputs.client_image_id != '' }}
@@ -1979,16 +2039,6 @@ jobs:
           SMOKE_MINIO_CLIENT_IMAGE_ID: >-
             ${{ steps.minio-source.outputs.client_image_id }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            cleanup_root="$RUNNER_TEMP/firemud-installed-smoke"
-            if [[ -f "$cleanup_root/smoke-cleanup-intent.json" && ! -e "$cleanup_root/smoke-cleanup-receipt.json" ]]; then
-              python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-                --resume-cleanup "$cleanup_root" || exit $?
-            fi
-            python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-              --verify-cleanup "$RUNNER_TEMP/firemud-installed-smoke"
-            exit
-          fi
           source ./dev-tools/smoke/run-owned-compose.sh
 
           # Parse the claimed gRPC mTLS project without mounting bind sources.
@@ -2003,22 +2053,6 @@ jobs:
             echo "Unable to prove or release the smoke Compose project; refusing unowned teardown." >&2
             exit 1
           fi
-
-      - name: Retain installed PR Smoke receipts
-        if: >-
-          ${{ always() && github.event_name == 'pull_request' &&
-          needs.image-meta.outputs.runtime_smoke_required == 'true' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: installed-pr-smoke-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/firemud-installed-smoke/first-open-terminal-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/catalog-provenance-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/held-player-smoke-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/first-open-termination-receipt.json
-            ${{ runner.temp }}/firemud-installed-smoke/smoke-cleanup-receipt.json
-          if-no-files-found: ignore
-          retention-days: 14
 
       # Canonical-transition diagnostic evidence, not runtime qualification. The
       # native smoke outcome remains failed; only the terminal guard, after a live
@@ -2168,7 +2202,7 @@ jobs:
           bash ./dev-tools/hosted/controller/smoke-paused-controller-image.sh "$CONTROLLER_IMAGE" >/dev/null
 
   smoke-gate:
-    name: ${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || 'Smoke Gate' }}
+    name: ${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' && 'Smoke duplicate follower' || (github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) && 'Smoke Gate' || 'Optional stacked Smoke' }}
     runs-on: ubuntu-latest
     permissions:
       checks: read # Preserve a prior successful required context on metadata-only edits.
@@ -2194,7 +2228,7 @@ jobs:
 
       - name: Classify smoke gate execution
         id: smoke_gate_context
-        if: ${{ steps.smoke_follower.outcome == 'skipped' }}
+        if: ${{ steps.smoke_follower.outcome == 'skipped' && !(github.event.action == 'labeled' && needs.changes.result == 'skipped') && (!(github.event.action == 'edited' && github.event.changes.base.ref == null) || (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop')) }}
         env:
           SMOKE_GATE_REQUIRED: ${{ github.event.action != 'edited' || github.event.changes.base.ref != null }}
           CHANGES_RESULT: ${{ needs.changes.result }}
@@ -2257,6 +2291,10 @@ jobs:
         run: |
           echo "Smoke change detection did not succeed: changes=$CHANGES_RESULT" >&2
           exit 1
+
+      - name: Record protected Smoke target ${{ github.event.pull_request.base.ref }}
+        if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && github.event.action != 'labeled' && (github.event.pull_request.base.ref == 'main' || github.event.pull_request.base.ref == 'develop') }}
+        run: echo "This substantive comparison targets a protected branch."
 
       - name: Record skipped runtime smoke
         if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full != 'true' }}

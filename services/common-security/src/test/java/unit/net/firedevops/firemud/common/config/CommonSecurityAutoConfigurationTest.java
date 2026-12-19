@@ -176,6 +176,22 @@ class CommonSecurityAutoConfigurationTest {
         });
   }
 
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "installed-play-kind,run-owned-kind-runtime-catalog",
+        "installed-play-kind,run-owned-kind-runtime-catalog,installed-play-first-open-only"
+      })
+  void installedGameSessionStartsWithoutASharedJwtSecret(String profiles) {
+    kindReceiverContext()
+        .withPropertyValues(
+            "spring.application.name=game-session-service", "spring.profiles.active=" + profiles)
+        .run(gameSession -> {
+          assertThat(gameSession).hasSingleBean(JwtUtil.class);
+          assertThat(gameSession.getBean(JwtAuthProperties.class).getJwtSecret()).isNull();
+        });
+  }
+
   @Test
   void kindReceiversUseDistinctInMemoryLegacyKeys() {
     kindReceiverContext()
@@ -187,15 +203,27 @@ class CommonSecurityAutoConfigurationTest {
           String token = accountJwt.generateToken("demo", Map.of());
           assertThat(accountJwt.parseToken(token).getPayload().getSubject()).isEqualTo("demo");
 
-          kindReceiverContext()
-              .withPropertyValues(
-                  "spring.application.name=game-session-service",
-                  "spring.profiles.active=installed-play-kind,run-owned-kind-runtime-catalog,installed-play-first-open-only")
-              .run(gameSession -> {
-                assertThat(gameSession).hasSingleBean(JwtUtil.class);
-                assertThatThrownBy(() -> gameSession.getBean(JwtUtil.class).parseToken(token))
-                    .isInstanceOf(SignatureException.class);
-              });
+          var firstOpenContexts =
+              kindReceiverContext()
+                  .withPropertyValues(
+                      "spring.application.name=game-session-service",
+                      "spring.profiles.active=installed-play-kind,run-owned-kind-runtime-catalog,installed-play-first-open-only");
+          firstOpenContexts.run(gameSession -> {
+            assertThat(gameSession).hasSingleBean(JwtUtil.class);
+            JwtUtil issuer = gameSession.getBean(JwtUtil.class);
+            assertThatThrownBy(() -> issuer.parseToken(token))
+                .isInstanceOf(SignatureException.class);
+            String syntheticFirstOpenToken = issuer.generateToken("fixture-subject", Map.of());
+            assertThat(issuer.parseToken(syntheticFirstOpenToken).getPayload().getSubject())
+                .isEqualTo("fixture-subject");
+
+            firstOpenContexts.run(second -> {
+              assertThat(second).hasSingleBean(JwtUtil.class);
+              assertThatThrownBy(
+                      () -> second.getBean(JwtUtil.class).parseToken(syntheticFirstOpenToken))
+                  .isInstanceOf(SignatureException.class);
+            });
+          });
         });
   }
 

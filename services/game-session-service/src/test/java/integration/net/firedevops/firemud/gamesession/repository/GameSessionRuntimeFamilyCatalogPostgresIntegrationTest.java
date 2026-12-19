@@ -1302,12 +1302,14 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       var before = f.rows(f.tables());
       before.remove(f.history);
       before.remove(EPOCHS);
-      before.remove("game_instances");
+      before.put("game_instances", f.gameInstanceRowsWithoutStopColumns());
       var history = f.historyRows(false);
 
       migration(f.source, f.schema, f.history, "1067").migrate();
 
-      assertThat(f.rows(before.keySet())).isEqualTo(before);
+      var after = f.rows(before.keySet());
+      after.put("game_instances", f.gameInstanceRowsWithoutStopColumns());
+      assertThat(after).isEqualTo(before);
       assertThat(f.historyRows(false)).hasSize(history.size() + 1);
       assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
       assertThat(f.evidence(original.request()))
@@ -1880,6 +1882,18 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 .get(0, String.class));
       }
       return result;
+    }
+
+    String gameInstanceRowsWithoutStopColumns() {
+      return dsl.fetchSingle(
+              """
+              SELECT coalesce(jsonb_agg(row_image ORDER BY row_image::text), '[]'::jsonb)::text
+              FROM (
+                SELECT to_jsonb(t) - 'stop_request_id' - 'stop_expected_active_epoch' AS row_image
+                FROM game_instances t
+              ) retained
+              """)
+          .get(0, String.class);
     }
 
     Map<String, String> classificationRows() {

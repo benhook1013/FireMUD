@@ -112,6 +112,25 @@ class FixedDemoSocialSqlCoveragePostgresIntegrationTest {
   }
 
   @Test
+  void legacyMailRowsRefuseEmptyRosterEvidence() {
+    try (var db = migratedFixture()) {
+      var limited = limitedLogin(db);
+      Request request = request();
+      assertThat(limited.coverage().observe(request))
+          .isEqualTo(new FixedDemoSocialSqlCoverage.Evidence(request, limited.installation()));
+      db.dsl()
+          .execute(
+              "INSERT INTO mail_messages (tenant_id, sender_account_id, recipient_account_id,"
+                  + " subject, content) VALUES (1, ?, ?, 'fixture', 'fixture')",
+              UUID.randomUUID(),
+              UUID.randomUUID());
+      assertThatThrownBy(() -> limited.coverage().observe(request))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("installed relation contains rows: mail_messages");
+    }
+  }
+
+  @Test
   void wrongNamespaceAndMissingSelectRefuse() {
     try (var db = migratedFixture()) {
       var limited = limitedLogin(db);

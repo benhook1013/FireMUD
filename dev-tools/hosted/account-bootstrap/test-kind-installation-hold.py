@@ -9,10 +9,23 @@ from pathlib import Path
 from threading import Thread
 from unittest.mock import MagicMock, patch
 
-from kind_installation_hold import KindInstallationHold, private_hold_socket
+from kind_installation_hold import KindInstallationHold, _scoped_command, private_hold_socket
 
 ARTIFACT = b'{"controlledFixture":true}\n'
 PIN = f"sha256:{hashlib.sha256(ARTIFACT).hexdigest()}"
+
+
+class ScopedCommandTest(unittest.TestCase):
+    def test_current_and_close_parse_canonical_tokens(self):
+        token = b"0123456789abcdef" * 2
+        for command in (b"CURRENT", b"CLOSE"):
+            self.assertEqual(_scoped_command(command + b" " + token + b"\n"), (command, token))
+
+    def test_invalid_command_format_is_not_accepted(self):
+        for line in (
+            b"", b"CURRENT\n", b"CLOSE\n", b"CURRENT invalid\n", b"STATUS 0123456789abcdef0123456789abcdef\n",
+        ):
+            self.assertIsNone(_scoped_command(line))
 
 
 class KindInstallationHoldTest(unittest.TestCase):
@@ -36,10 +49,10 @@ class KindInstallationHoldTest(unittest.TestCase):
                 client.sendall(b"ACQUIRE\n")
                 self.assertEqual(response.readline(), f"OK {len(ARTIFACT)}\n".encode())
                 self.assertEqual(response.read(len(ARTIFACT)), ARTIFACT)
-                client.sendall(b"CURRENT\n")
-                self.assertEqual(response.readline(), b"OK\n")
-                client.sendall(b"CLOSE\n")
-                self.assertEqual(response.readline(), b"OK\n")
+                client.sendall(b"CURRENT 00000000000000000000000000000001\n")
+                self.assertEqual(response.readline(), b"OK CURRENT 00000000000000000000000000000001\n")
+                client.sendall(b"CLOSE 00000000000000000000000000000002\n")
+                self.assertEqual(response.readline(), b"OK CLOSE 00000000000000000000000000000002\n")
             worker.join(3)
             self.assertFalse(worker.is_alive())
         self.assertEqual(len(observations), 6)
@@ -71,7 +84,7 @@ class KindInstallationHoldTest(unittest.TestCase):
             self.assertEqual(response.readline(), f"OK {len(ARTIFACT)}\n".encode())
             self.assertEqual(response.read(len(ARTIFACT)), ARTIFACT)
             ready = False
-            client.sendall(b"CURRENT\n")
+            client.sendall(b"CURRENT 00000000000000000000000000000001\n")
             self.assertEqual(response.readline(), b"UNAVAILABLE\n")
         worker.join(3)
         ready = True

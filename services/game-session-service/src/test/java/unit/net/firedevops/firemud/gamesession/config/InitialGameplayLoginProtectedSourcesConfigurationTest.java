@@ -10,11 +10,14 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.SslOptions;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.HexFormat;
 import net.firedevops.firemud.common.config.InstalledPlayCoordinationTls;
+import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
@@ -23,9 +26,12 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinati
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding;
 import net.firedevops.firemud.gamesession.service.LettuceInitialGameplayLoginConnectionProvider;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.mock.env.MockEnvironment;
 
@@ -40,27 +46,72 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
 
   @Test
   void installedCoordinationTrustUsesPinnedCaOnlyInTheHeldKindScope() throws Exception {
-    byte[] pem;
-    try (var resource = getClass().getResourceAsStream("/certs/dev-ca.pem")) {
-      assertThat(resource).isNotNull();
-      pem = resource.readAllBytes();
-    }
+    var ca = LoopbackMtlsTestPki.createInProcess("Coordination Test CA").caCertificate();
+    String derBase64 = Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(ca.getEncoded());
+    byte[] pem =
+        ("-----BEGIN CERTIFICATE-----\n" + derBase64 + "\n-----END CERTIFICATE-----\n")
+            .getBytes(StandardCharsets.US_ASCII);
     var environment = new MockEnvironment().withProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "dev");
     environment.setActiveProfiles("installed-play-kind");
+    String configuredUri = "rediss://gamesession_coord_app:password@redis-coord:6379/0";
     var uri =
         InitialGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
-            "rediss://gamesession_coord_app:password@redis-coord:6379/0", 500);
+            configuredUri, 500);
     String encoded = Base64.getEncoder().encodeToString(pem);
     String pin = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pem));
     var options = InstalledPlayCoordinationTls.options(uri, environment, encoded, pin);
     assertThat(options.orElseThrow().createSslContextBuilder().build()).isNotNull();
     assertThat(uri.isVerifyPeer()).isTrue();
 
+    String wrongPin = (pin.startsWith("0") ? "1" : "0") + pin.substring(1);
+    var waivers = new DefaultListableBeanFactory().getBeanProvider(PreV1GateWaivers.class);
+    var client = mock(PinnedRedisClient.class);
+    try (var factory = mockStatic(PinnedRedisClient.class)) {
+      factory
+          .when(() -> PinnedRedisClient.create(any(RedisURI.class), any(SslOptions.class)))
+          .thenReturn(client);
+
+      assertThatThrownBy(() ->
+              configuration.initialGameplayLoginCoordinationConnections(
+                  configuredUri, 500, encoded, wrongPin, environment, waivers))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Protected Game Session initial LOGIN sources required")
+          .hasNoCause();
+      environment.setActiveProfiles("dev");
+      assertThatThrownBy(() ->
+              configuration.initialGameplayLoginCoordinationConnections(
+                  configuredUri, 500, encoded, pin, environment, waivers))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Protected Game Session initial LOGIN sources required")
+          .hasNoCause();
+      factory.verifyNoInteractions();
+
+      environment.setActiveProfiles("installed-play-kind");
+      try (var provider =
+          configuration.initialGameplayLoginCoordinationConnections(
+              configuredUri, 500, encoded, pin, environment, waivers)) {
+        assertThat(provider).isNotNull();
+        var deliveredUri = ArgumentCaptor.forClass(RedisURI.class);
+        var deliveredOptions = ArgumentCaptor.forClass(SslOptions.class);
+        factory.verify(
+            () -> PinnedRedisClient.create(deliveredUri.capture(), deliveredOptions.capture()));
+        assertThat(deliveredUri.getValue().getHost()).isEqualTo("redis-coord");
+        assertThat(deliveredUri.getValue().getPort()).isEqualTo(6379);
+        assertThat(deliveredUri.getValue().isVerifyPeer()).isTrue();
+        assertThat(deliveredOptions.getValue().createSslContextBuilder().build()).isNotNull();
+        factory.verifyNoMoreInteractions();
+      }
+    }
+    verify(client).shutdown();
+
     environment.setProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "other");
     assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, encoded, pin))
         .isInstanceOf(IllegalArgumentException.class)
         .hasNoCause();
-    assertThat(InstalledPlayCoordinationTls.options(uri, environment, "", "")).isEmpty();
+    assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, "", ""))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Installed PLAY Coordination CA trust is invalid")
+        .hasNoCause();
   }
 
   @Test
