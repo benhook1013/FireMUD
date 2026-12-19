@@ -270,7 +270,6 @@ class KindApplicationManifestTest(unittest.TestCase):
              ["run-owned-kind-runtime-catalog", "local-fixture"]),
             ({"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_1_": "local-fixture"},
              ["run-owned-kind-runtime-catalog", "local-fixture"]),
-            ({"SPRING_PROFILES_DEFAULT_1": "local-fixture"}, ["run-owned-kind-runtime-catalog"]),
             ({"SPRING_PROFILES_DEFAULT": "local-fixture", "SPRING_PROFILES_ACTIVE": "default"},
              ["run-owned-kind-runtime-catalog"]),
             ({"SPRING_PROFILES_ACTIVE_0": "local-fixture"}, ["run-owned-kind-runtime-catalog"]),
@@ -281,6 +280,16 @@ class KindApplicationManifestTest(unittest.TestCase):
                 settings = json.loads(container["env"][0]["value"])
                 self.assertEqual(settings["spring"]["profiles"]["include"], included)
                 self.assertEqual(settings["spring"]["grpc"]["server"]["ssl"]["client-auth"], "REQUIRE")
+
+    def test_catalog_reader_refuses_sparse_or_ambiguous_default_selectors(self):
+        for profiles in (
+            {"SPRING_PROFILES_DEFAULT_1": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_2_": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_0": "default", "SPRING_PROFILES_DEFAULT_0_": "local-fixture"},
+            {"SPRING_PROFILES_DEFAULT_1": "local-fixture", "SPRING_PROFILES_ACTIVE": "default"},
+        ):
+            with self.subTest(profiles=profiles), self.assertRaisesRegex(ValueError, "contiguous and unique"):
+                _configure_runtime_catalog_reader({}, "world-management-service", {"stringData": profiles})
 
     def test_catalog_reader_requires_the_owned_verified_mtls_settings(self):
         for service in (
@@ -335,6 +344,7 @@ class KindApplicationManifestTest(unittest.TestCase):
             ("SPRING_PROFILES_INCLUDE", "other", "settings collide"),
             ("JDK_JAVA_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
             ("JAVA_TOOL_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
+            ("_JAVA_OPTIONS", "-Duser.timezone=UTC", "activation must come from the explicit fixture opt-in"),
             ("SPRING_PROFILES_ACTIVE_0", "prod", "settings collide"),
             ("SPRING_PROFILES_DEFAULT_0", "prod", "settings collide"),
             ("FIREMUD_AUTH_GRPC_INTERCEPTOR_ENABLED", "false", "settings collide"),

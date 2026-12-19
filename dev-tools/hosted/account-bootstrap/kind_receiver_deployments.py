@@ -17,6 +17,7 @@ from kind_application_manifest import (
     RECEIVER_MARKER_PRESENT,
     RECEIVER_MOUNT,
     RECEIVER_UID_MATCH,
+    RUNTIME_CATALOG_JVM_OPTIONS,
     RUNTIME_CATALOG_PROFILE,
     incompatible_fixture_spring_profile,
     preserve_local_fixture_default,
@@ -329,15 +330,13 @@ def _verify_literal_environment(name, pin, capture=None):
         or len({entry["name"] for entry in env}) != len(env)
         or not any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in env)
         or any(
-            (entry["name"] in {
+            (entry["name"] in ({
                 "FIREMUD_KIND_POD_IP",
                 "FIREMUD_KIND_POD_UID",
                 "SPRING_APPLICATION_JSON",
-                "JAVA_TOOL_OPTIONS",
-                "JDK_JAVA_OPTIONS",
                 "FIREMUD_AUTH_JWT_SECRET",
                 "FIREMUD_AUTH_JWT_SECRET_PATH",
-            } and entry != capture)
+            } | RUNTIME_CATALOG_JVM_OPTIONS) and entry != capture)
             or "JWT_HMAC" in entry["name"]
             or "JWT_SIGNING_KEY" in entry["name"]
             for entry in env

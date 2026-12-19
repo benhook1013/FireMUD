@@ -18,6 +18,8 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -60,16 +62,21 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
   void returnsPinnedExactBytesAndUsesANewConnectionForEachHold() throws Exception {
     runWithOwner(
         server -> {
+          var exchangeIds = new ArrayList<String>();
           for (int i = 0; i < 2; i++) {
             try (var connection = server.accept()) {
               var input = input(connection);
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               sendArtifact(connection);
-              acknowledge(connection, input, "CURRENT");
-              acknowledge(connection, input, "CLOSE");
+              for (String command : List.of("CURRENT", "CLOSE")) {
+                String challenge = readScopedCommand(input, command);
+                exchangeIds.add(challenge.substring(command.length() + 1));
+                send(connection, "OK " + challenge + "\n");
+              }
               assertThat(input.readLine()).isNull();
             }
           }
+          assertThat(exchangeIds).hasSize(4).doesNotHaveDuplicates();
         },
         path -> {
           var source = new LocalKindProtectedInstallationSource(path, PIN);
