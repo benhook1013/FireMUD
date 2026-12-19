@@ -294,20 +294,24 @@ def build_kind_manifest(
 
 def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
     def uses_catalog_settings(path, value):
-        normalized = re.sub(r"[_.\[\]-]", "", path).upper()
-        if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED" or (
-            name == "game-session-service" and normalized in {
-                "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREENABLED",
-                "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREREQUESTID",
-            }
-        ):
-            return True
-        if normalized.startswith("SPRINGPROFILES") and isinstance(value, str):
-            return RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in value.split(",")}
-        if isinstance(value, dict):
-            return any(uses_catalog_settings(f"{path}.{key}", item) for key, item in value.items())
-        if isinstance(value, list):
-            return any(uses_catalog_settings(path, item) for item in value)
+        pending = [(path, value)]
+        while pending:
+            path, value = pending.pop()
+            normalized = re.sub(r"[_.\[\]-]", "", path).upper()
+            if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED" or (
+                name == "game-session-service" and normalized in {
+                    "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREENABLED",
+                    "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREREQUESTID",
+                }
+            ):
+                return True
+            if normalized.startswith("SPRINGPROFILES") and isinstance(value, str):
+                if RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in value.split(",")}:
+                    return True
+            elif isinstance(value, dict):
+                pending.extend((f"{path}.{key}", item) for key, item in value.items())
+            elif isinstance(value, list):
+                pending.extend((path, item) for item in value)
         return False
 
     for key, value in environment.items():
@@ -316,7 +320,7 @@ def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
         if re.sub(r"[_.-]", "", key).upper() == "SPRINGAPPLICATIONJSON":
             try:
                 value = json.loads(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise ValueError(f"{name} requires a valid Spring application input") from None
             key = ""
         if uses_catalog_settings(key, value):
