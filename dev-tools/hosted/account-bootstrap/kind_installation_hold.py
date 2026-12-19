@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import socket
 import stat
 from contextlib import contextmanager
@@ -10,7 +11,14 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
-MAX_COMMAND_BYTES = 16
+_MAX_ACQUIRE_BYTES = 16
+_MAX_COMMAND_BYTES = len(b"CURRENT ") + 32 + 1
+_SCOPED_COMMAND = re.compile(rb"(CURRENT|CLOSE) ([0-9a-f]{32})\n")
+
+
+def _scoped_command(line):
+    match = _SCOPED_COMMAND.fullmatch(line)
+    return match.groups() if match else None
 
 
 @contextmanager
@@ -93,23 +101,22 @@ class KindInstallationHold:
             issued = False
             closed = False
             try:
-                if requests.readline(MAX_COMMAND_BYTES) != b"ACQUIRE\n":
+                if requests.readline(_MAX_ACQUIRE_BYTES) != b"ACQUIRE\n":
                     connection.sendall(b"UNAVAILABLE\n")
                     return
                 self._require_sealed_current()
                 issued = True
                 connection.sendall(f"OK {len(self._artifact)}\n".encode("ascii") + self._artifact)
                 while True:
-                    command = requests.readline(MAX_COMMAND_BYTES)
-                    if command == b"CLOSE\n":
-                        self._require_sealed_current()
-                        connection.sendall(b"OK\n")
+                    scoped = _scoped_command(requests.readline(_MAX_COMMAND_BYTES + 1))
+                    if scoped is None:
+                        return
+                    command, exchange_id = scoped
+                    self._require_sealed_current()
+                    connection.sendall(b"OK " + command + b" " + exchange_id + b"\n")
+                    if command == b"CLOSE":
                         closed = True
                         return
-                    if command != b"CURRENT\n":
-                        return
-                    self._require_sealed_current()
-                    connection.sendall(b"OK\n")
             except Exception:  # noqa: BLE001 -- verifier failure denies the handle without leaking its inputs
                 try:
                     connection.sendall(b"UNAVAILABLE\n")

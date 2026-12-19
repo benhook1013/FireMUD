@@ -2,8 +2,11 @@ import hashlib
 import json
 import socket
 import unittest
+from collections import namedtuple
 from contextlib import nullcontext
 from hashlib import sha256
+from io import BytesIO
+from itertools import chain, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -12,7 +15,7 @@ from uuid import UUID
 
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
 from kind_first_open_lifecycle import read_committed_first_open
-from kind_installation_hold import private_hold_socket
+from kind_installation_hold import KindInstallationHold, private_hold_socket
 from kind_serial_hold import (
     TerminalHoldUnavailable,
     _observe_terminal,
@@ -90,25 +93,69 @@ class SerialHoldTest(unittest.TestCase):
             exact,
         )
 
-    def test_two_legitimate_scopes_then_exact_terminal(self):
-        hold = Hold()
+    def test_terminal_evidence_distinguishes_plain_tuple_from_named_tuple(self):
+        Terminal = namedtuple("Terminal", "operation_id digest outcome")
         exact = ("op", "digest", "committed")
-        def observe():
-            return exact if hold.scopes == ["register", "launch"] else None
+        with self.assertRaisesRegex(TerminalHoldUnavailable, "terminal evidence does not match"):
+            _serve_serial(Listener(), Hold(), "op", "digest", lambda: Terminal(*exact), 1, 0.25)
+        self.assertEqual(
+            _serve_serial(Listener(), Hold(), "op", "digest", lambda: exact, 1, 0.25),
+            exact,
+        )
 
+    def test_two_clean_scopes_on_one_listener_then_exact_terminal(self):
+        artifact = b"exact inert fixture bytes"
+        digest = "sha256:" + hashlib.sha256(artifact).hexdigest()
+        exact = ("op", digest, "committed")
+        committed = Event()
+
+        class ScriptedConnection:
+            def __init__(self, challenge, on_close=None):
+                self.challenge = challenge
+                self.on_close = on_close
+                self.replies = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def settimeout(self, value):
+                pass
+
+            def makefile(self, mode):
+                return BytesIO(b"ACQUIRE\nCURRENT " + self.challenge + b"\nCLOSE " + self.challenge + b"\n")
+
+            def sendall(self, reply):
+                self.replies.append(reply)
+                if reply.startswith(b"OK CLOSE ") and self.on_close is not None:
+                    self.on_close()
+
+        register = ScriptedConnection(b"0" * 31 + b"1")
+        launch = ScriptedConnection(b"0" * 31 + b"2", committed.set)
+        hold = KindInstallationHold(artifact, digest, lambda: None)
         self.assertEqual(
             _serve_serial(
-                Listener(nullcontext("register"), nullcontext("launch")),
+                Listener(register, launch),
                 hold,
                 "op",
-                "digest",
-                observe,
+                digest,
+                lambda: exact if committed.is_set() else None,
                 3,
                 1,
             ),
             exact,
         )
-        self.assertEqual(hold.scopes, ["register", "launch"])
+        for scope in (register, launch):
+            self.assertEqual(
+                scope.replies,
+                [
+                    f"OK {len(artifact)}\n".encode() + artifact,
+                    b"OK CURRENT " + scope.challenge + b"\n",
+                    b"OK CLOSE " + scope.challenge + b"\n",
+                ],
+            )
 
     def test_uses_the_open_listener_after_the_owner_seals_its_inode(self):
         exact = ("op", "digest", "committed")
@@ -214,9 +261,10 @@ class SerialHoldTest(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(TerminalHoldUnavailable):
                 _serve_serial(Listener(), Hold(), "op", "digest", lambda value=invalid: value, 3, 1)
         with (
-            patch("kind_serial_hold.time.monotonic", side_effect=[0, 0, 0, 0, 4]),
+            patch("kind_serial_hold.time") as clock,
             self.assertRaises(TerminalHoldUnavailable),
         ):
+            clock.monotonic.side_effect = chain((0, 0, 0, 0), repeat(4))
             _serve_serial(Listener(), Hold(), "op", "digest", lambda: None, 3, 1)
 
     def test_preserves_the_verified_world_socket_through_the_post_open_continuation(self):
@@ -225,7 +273,7 @@ class SerialHoldTest(unittest.TestCase):
         exact = ("op", digest, "committed")
         custody = FixtureInstallationCustody("run")
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "installation.sock"
+            path = Path(directory).resolve() / "installation.sock"
             seen = []
 
             def verify_installation(observed, socket_path):
@@ -244,10 +292,12 @@ class SerialHoldTest(unittest.TestCase):
                         receiver.sendall(b"ACQUIRE\n")
                         self.assertEqual(stream.readline(), f"OK {len(artifact)}\n".encode())
                         self.assertEqual(stream.read(len(artifact)), artifact)
-                        receiver.sendall(b"CURRENT\n")
-                        self.assertEqual(stream.readline(), b"OK\n")
-                        receiver.sendall(b"CLOSE\n")
-                        self.assertEqual(stream.readline(), b"OK\n")
+                        current = b"0" * 31 + b"1"
+                        close = b"0" * 31 + b"2"
+                        receiver.sendall(b"CURRENT " + current + b"\n")
+                        self.assertEqual(stream.readline(), b"OK CURRENT " + current + b"\n")
+                        receiver.sendall(b"CLOSE " + close + b"\n")
+                        self.assertEqual(stream.readline(), b"OK CLOSE " + close + b"\n")
 
             self.assertEqual(serve_late_pinned_installation(
                 path, custody, artifact, operation_id="op", digest=digest,

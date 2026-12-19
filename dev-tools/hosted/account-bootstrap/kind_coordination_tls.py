@@ -181,7 +181,7 @@ def _verify_tls(files):
         constraints = _openssl(directory, "x509", "-in", "ca.crt", "-noout", "-ext", "basicConstraints")
         if not constraints or re.fullmatch(rb"CA:TRUE(?:, pathlen:\d+)?", constraints.splitlines()[-1].strip()) is None:
             raise ValueError("Coordination trust input must be a dedicated CA")
-        public_keys = set()
+        public_keys = {_openssl(directory, "x509", "-in", "ca.crt", "-noout", "-pubkey")}
         for stem, host in identities:
             cert = f"{stem}.crt"
             _openssl(directory, *verify, "-purpose", "sslserver", "-verify_hostname", host, cert)
@@ -210,6 +210,14 @@ def _password(uri, principal):
     except (UnicodeError, ValueError):
         raise ValueError("Exact protected rediss Coordination URI required") from None
     return secret.encode()
+
+
+def _encode_installed_ca(pem: bytes) -> str:
+    encoded = b64encode(pem)
+    # Match the receiving InstalledPlayCoordinationTls input bound.
+    if len(encoded) > 16_384:
+        raise ValueError("Coordination CA exceeds the installed TLS input size limit")
+    return encoded.decode("ascii")
 
 
 def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client_uris: dict[str, str],
@@ -249,6 +257,7 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
                 owner_probe.replica_password.encode()}) != 5
     ):
         raise ValueError("Coordination owner observer requires independent scoped credentials")
+    encoded_ca = _encode_installed_ca(files["ca.crt"])
     _verify_tls(files)
 
     acl = ["user default reset off"]
@@ -263,7 +272,7 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
             f"{prefix}REQUIRED_LOCAL_AOF_COUNT": "1",
             f"{prefix}REQUIRED_REPLICA_AOF_COUNT": "1",
             f"{prefix}ACKNOWLEDGEMENT_TIMEOUT_MILLIS": str(acknowledgement_timeout_ms),
-            f"{prefix}INSTALLED_CA_PEM_BASE64": b64encode(files["ca.crt"]).decode("ascii"),
+            f"{prefix}INSTALLED_CA_PEM_BASE64": encoded_ca,
             f"{prefix}INSTALLED_CA_SHA256": pins.sha256_by_name["ca.crt"],
         }
     env["game-session-service"].update({

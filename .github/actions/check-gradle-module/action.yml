@@ -35,6 +35,13 @@ runs:
           find build/reports/profile -maxdepth 1 -type f -name 'profile-*.html' -delete
         fi
 
+    - name: Record TCP test start for optional diagnostics
+      id: tcp-check-clock
+      if: ${{ inputs.module == 'tcp-proxy-service' }}
+      continue-on-error: true
+      shell: bash
+      run: echo "tcp-check-start-ns=$(date +%s%N)" >> "$GITHUB_OUTPUT"
+
     # Cached negative Spring Boot 4.1.1 resolution requires metadata revalidation (CI 37847761035).
     - name: 🧪 Run Gradle Checks
       id: checks
@@ -94,6 +101,14 @@ runs:
       with:
         name: jacoco-${{ inputs.module }}-${{ inputs.partition }}-report-${{ github.sha }}-attempt-${{ github.run_attempt }}
         path: ${{ inputs.module == 'load-testing' && 'dev-tools/load-testing/build/reports/jacoco/test/' || format('services/{0}/build/reports/jacoco/test/', inputs.module) }}
+
+    - name: Summarize TCP test JVM crash
+      if: ${{ !cancelled() && inputs.module == 'tcp-proxy-service' && steps.checks.outcome == 'failure' && steps.tcp-check-clock.outputs.tcp-check-start-ns != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        TCP_CHECK_START_NS: ${{ steps.tcp-check-clock.outputs.tcp-check-start-ns }}
+      run: timeout 5s python3 .github/scripts/summarize-tcp-test-jvm-crash.py "$TCP_CHECK_START_NS"
 
     - name: 📤 Upload Test Logs if Failed
       if: ${{ failure() || cancelled() }}

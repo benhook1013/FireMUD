@@ -62,16 +62,18 @@ class ScriptScheduleReplacementCensusPostgresIntegrationTest {
     save("tenant", "other-instance", "a", "patch", 17L, 9);
     var current = save("tenant", "origin", "a", "patch", 17L, 9);
     var foreignBase = save("tenant", "origin", "c", "patch", 18L, 9);
+    var differentRequest = save("tenant", "origin", "d", "patch", 17L, 9, "other-pin-request");
     var before =
         dsl.selectFrom(SCRIPT_SCHEDULE_INSTANCES).orderBy(SCRIPT_SCHEDULE_INSTANCES.ID).fetch();
 
-    var census = repository.readReplacementSourceScheduleCensus("tenant", "origin", PIN, 4);
+    var census = repository.readReplacementSourceScheduleCensus("tenant", "origin", PIN, 5);
     assertThat(census)
         .containsExactly(
             new ReplacementSourceSchedule(displacedPatch, false),
             new ReplacementSourceSchedule(oldEpoch, false),
             new ReplacementSourceSchedule(current, true),
-            new ReplacementSourceSchedule(foreignBase, false));
+            new ReplacementSourceSchedule(foreignBase, false),
+            new ReplacementSourceSchedule(differentRequest, false));
     var row = census.get(2).row();
     assertThat(row.getPointerVersion()).isEqualTo("pointer-12");
     assertThat(row.getRuntimeRegionId()).isEqualTo("region-4");
@@ -107,13 +109,24 @@ class ScriptScheduleReplacementCensusPostgresIntegrationTest {
 
   private ScriptScheduleInstance save(
       String tenant, String instance, String definition, String patch, Long baseId, long epoch) {
+    return save(tenant, instance, definition, patch, baseId, epoch, "pin-" + epoch);
+  }
+
+  private ScriptScheduleInstance save(
+      String tenant,
+      String instance,
+      String definition,
+      String patch,
+      Long baseId,
+      long epoch,
+      String requestId) {
     var row = new ScriptScheduleInstance();
     row.setTenantId(tenant);
     row.setGameInstanceId(instance);
     row.setScriptPatchVersion(patch);
     row.setScriptPatchBaseVersionId(baseId);
     row.setScriptPinEpoch(epoch);
-    row.setLastObservedControlPlaneRequestId("pin-" + epoch);
+    row.setLastObservedControlPlaneRequestId(requestId);
     row.setScriptId("script");
     row.setPlayableStateScope("SHARED");
     row.setWorldSlug("world");

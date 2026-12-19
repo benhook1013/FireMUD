@@ -264,7 +264,13 @@ public final class AccountJwtReadinessProbeService {
       UUID operationId,
       DeliveryClaim claim,
       AccountFixtureReadinessReceiverRouter receiver) {
-    Objects.requireNonNull(receiver).requireAvailable();
+    Objects.requireNonNull(receiver);
+    try {
+      receiver.requireAvailable();
+    } catch (AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException unavailable) {
+      abortUnstartedClaim(binding, trust, operationId, claim, unavailable);
+      throw unavailable;
+    }
     var plan = inTransaction(() -> repository.readCurrentPlan(binding, trust, operationId));
     if (!plan.validatorInventoryComplete()
         || plan.planVersion() != AccountJwtReadinessProbeRepository.INVENTORY_PLAN_VERSION) {
@@ -398,6 +404,7 @@ public final class AccountJwtReadinessProbeService {
               current.plannedIssuedAtEpochSecond(),
               current.expiresAtEpochSecond());
 
+      boolean[] callbackEntered = {false};
       SignedProbeDigest signed;
       try {
         signed =
@@ -409,6 +416,7 @@ public final class AccountJwtReadinessProbeService {
                 identity,
                 spec,
                 (digest, exactCompactJwt) -> {
+                  callbackEntered[0] = true;
                   try {
                     pinBeforeDelivery(binding, trust, digest);
                     ProbeEntry issued =
@@ -428,6 +436,11 @@ public final class AccountJwtReadinessProbeService {
                 });
       } catch (DeliveryQuarantinedException ex) {
         throw ex;
+      } catch (RuntimeException failure) {
+        if (!callbackEntered[0]) {
+          abortUnstartedClaim(binding, trust, operationId, claim, failure);
+        }
+        throw failure;
       }
       try {
         ProbeEntry delivered = currentEntry(binding, trust, operationId, current);
@@ -474,6 +487,36 @@ public final class AccountJwtReadinessProbeService {
               binding, trust, digest, Instant.ofEpochSecond(nowEpochSecond())));
     } catch (RuntimeException failure) {
       throw new SigningAttemptConflict();
+    }
+  }
+
+  private void abortUnstartedClaim(
+      Binding binding,
+      TrustFence trust,
+      UUID operationId,
+      DeliveryClaim claim,
+      RuntimeException failure) {
+    try {
+      inTransaction(() -> {
+        var current = repository.readCurrentPlan(binding, trust, operationId);
+        var now = Instant.ofEpochSecond(nowEpochSecond());
+        var persisted =
+            repository.requireCurrentDeliveryClaim(binding, trust, current, claim, now);
+        if (claim.equals(persisted)
+            && !current.entries().isEmpty()
+            && current.entries().stream()
+                .allMatch(entry ->
+                    entry.state() == ProbeState.PLANNED
+                        && entry.compactTokenSha256().isEmpty()
+                        && entry.verificationReceipt().isEmpty())) {
+          repository.abortCurrent(binding, trust, operationId, now);
+        }
+        return null;
+      });
+    } catch (RuntimeException cleanupFailure) {
+      if (cleanupFailure != failure) {
+        failure.addSuppressed(cleanupFailure);
+      }
     }
   }
 

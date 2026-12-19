@@ -13,6 +13,7 @@ import json
 import re
 from uuid import UUID
 
+from kind_application_manifest import INTERNAL_TCP_PORTS
 from kind_receiver_lineage import VerifiedGameSessionPod
 
 REQUIRED_PORTS = {
@@ -117,7 +118,7 @@ def _named_ports(value, name, number):
     return ports
 
 
-def _pin(raw, minimum):
+def _pin(raw, required_ports):
     raw = _object(raw)
     _require(
         set(raw) == {"serviceUid", "clusterIp", "podUid", "podIp", "ports"},
@@ -129,7 +130,7 @@ def _pin(raw, minimum):
     ports = _object(raw["ports"])
     _require(
         len(ports) <= 16
-        and minimum in ports.values()
+        and required_ports.issubset(ports.values())
         and all(
             type(port) is int and 1 <= port <= 65535 and key == f"tcp-{port}"
             for key, port in ports.items()
@@ -239,7 +240,9 @@ def _verify_endpoint_slice(resource, namespace, name, pin, node_name, pod_name, 
             }.items()
         )
         and condition.get("ready") is ready
-        and condition.get("serving", ready) is ready
+        # Discovery v1 treats omitted serving as true; held proof requires
+        # the controller to have explicitly reported serving=false.
+        and condition.get("serving", True) is ready
         and condition.get("terminating", False) is False,
         f"{name} endpoint address, Pod ownership or readiness differs",
     )
@@ -270,7 +273,13 @@ def verify_kind_internal_endpoint_readback(
         set(_object(pins)) == set(REQUIRED_PORTS) == set(_object(services)),
         "owner pins and API reads must cover exactly the required internal endpoints",
     )
-    pins = {name: _pin(pins[name], port) for name, port in REQUIRED_PORTS.items()}
+    pins = {
+        name: _pin(
+            pins[name],
+            {port, *INTERNAL_TCP_PORTS["game-session-service"]} if name == "game-session-service" else {port},
+        )
+        for name, port in REQUIRED_PORTS.items()
+    }
     for fields in (("serviceUid", "podUid"), ("clusterIp", "podIp")):
         distinct = {pin[key] for pin in pins.values() for key in fields}
         _require(len(distinct) == 2 * len(pins), "independent endpoint identities alias")

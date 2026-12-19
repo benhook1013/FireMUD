@@ -405,6 +405,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         // Expiry does not prove dispatch. The exact retained SQL and Redis receipts
         // below must still prove it completed; do not retry a potentially issued fence.
       } catch (
+          CanonicalGameplayOriginalNewFinalAdmissionRedisOwner.OperationCommandBudgetExpired expired) {
+        // Redis command waits require a whole millisecond. This exact refusal still does not
+        // prove dispatch; the same SQL and Redis receipt assertions below remain mandatory.
+      } catch (
           CanonicalGameplayProtectedIncarnationReceiver.ObservationRejectedException rejected) {
         // The signed whole-millisecond cutoff may elapse before the monotonic deadline.
         // Accept only a proven expiry from this advance; the exact SQL and Redis receipts

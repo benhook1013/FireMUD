@@ -127,7 +127,8 @@ class KindApplicationInputsTest(unittest.TestCase):
         values = self.rendered["services"]["account-service"]["environment"]
         for key in values:
             values[key] = ""
-        values["BYTE_BUDGET"] = "é" * (512 * 1024)
+        for number in range(16):
+            values[f"BYTE_BUDGET_{number}"] = "é" * (32 * 1024)
         self.resolve()
         values["OTHER_FIELD"] = "!"
         with self.assertRaises(ValueError) as raised:
@@ -135,6 +136,15 @@ class KindApplicationInputsTest(unittest.TestCase):
         self.assertEqual(
             str(raised.exception), "Generated environment Secret for account-service payload exceeds 1 MiB"
         )
+
+    def test_environment_entry_limit_counts_utf8_name_and_terminator(self):
+        values = self.rendered["services"]["account-service"]["environment"]
+        key = "BUDGET"
+        values[key] = "é" * ((128 * 1024 - len(key) - 2) // 2)
+        self.resolve()
+        values[key] += "x"
+        with self.assertRaisesRegex(ValueError, "entry for account-service exceeds 128 KiB"):
+            self.resolve()
 
     def test_cover_requires_both_exact_services_and_declared_environment(self):
         account = self.rendered["services"].pop("account-service")
@@ -168,12 +178,18 @@ class KindApplicationInputsTest(unittest.TestCase):
         storage = request["spec"]["resources"]["requests"]
         self.bindings["volume:minio-data"] = {"emptyDir": {}}
         empty_dir = self.bindings["volume:minio-data"]["emptyDir"]
-        for value in ("1k", "1Ki", "1e6", "1E+0006", "1e-3"):
+        for value in (1, 9223372036854775807, "1n", "1k", "1Ki", "1Gi", "1.5Gi", "7.5Ei", "9E", "0.001u", "1e6", "1e9", "1E+0006", "1e-3", "1.0e-9", "9223372036854775807e0"):
             with self.subTest(value=value):
                 storage["storage"] = value
                 empty_dir["sizeLimit"] = value
                 self.resolve()
-        for invalid in ("1K", "1e9223372036854775808", "1E-9223372036854775809"):
+        for invalid in (
+            9223372036854775808, "9223372036854775808", "9223372036854775807.1",
+            "8Ei", "9.3E", "0.1n", "0.000001u", "0.0000000001",
+            "1K", "1e9223372036854775808", "1E-9223372036854775809",
+            "1e4294967297", "1E-4294967295", "1e2147483647", "1e-2147483648",
+            "1.1e-9", "1e19", "9.3e18", "9223372036854775807.01e0",
+        ):
             with self.subTest(invalid=invalid):
                 empty_dir["sizeLimit"] = "1Ki"
                 storage["storage"] = invalid
@@ -254,6 +270,31 @@ class KindApplicationInputsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Only named"):
             self.bindings[ref]["projected"]["sources"].append({"serviceAccountToken": {"path": "token"}})
             self.resolve()
+
+    def test_selected_path_utf8_limits_apply_to_all_supported_input_shapes(self):
+        config = resource("ConfigMap", "fixture-length", immutable=True, data={"fixture": "inert"})
+        secret = resource("Secret", "fixture-length", immutable=True, stringData={"fixture": "inert"})
+        self.resources.extend([config, secret])
+        ref = "run:initial-admission-capability.json"
+        selected = {"key": "fixture", "path": "tls/client.crt"}
+        name_and_items = {"name": "fixture-length", "items": [selected]}
+        for binding in (
+            {"configMap": name_and_items},
+            {"secret": {"secretName": "fixture-length", "items": [selected]}},
+            {"projected": {"sources": [{"configMap": name_and_items}]}},
+            {"projected": {"sources": [{"secret": name_and_items}]}},
+        ):
+            with self.subTest(binding=next(iter(binding))):
+                self.bindings[ref] = binding
+                # The longest fixture path must leave room for the kubelet's
+                # absolute AtomicWriter directory. Count UTF-8 bytes, not characters.
+                for valid in ("tls/client.crt", "é" * 127 + "x", "p/" * 1791 + "ok", "p/" * 1791 + "é"):
+                    selected["path"] = valid
+                    self.resolve()
+                for invalid in ("x" * 256, "é" * 128, "p/" * 1791 + "éx", "p/" * 2047 + "ok"):
+                    selected["path"] = invalid
+                    with self.assertRaisesRegex(ValueError, "confined relative file path"):
+                        self.resolve()
 
     def test_projected_file_conflicts_are_component_based(self):
         ref = "run:initial-admission-capability.json"

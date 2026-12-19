@@ -2,17 +2,25 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from ipaddress import ip_address
+from types import MappingProxyType
 
 from kind_application_custody import matches_pinned_runtime_image
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV
 from kind_coordination_tls import receiver_coordination_prefix, receiver_coordination_reference
-from kind_first_open_storage import first_open_database_reference, first_open_storage_environment
+from kind_first_open_storage import (
+    FIRST_OPEN_READINESS_COMMAND,
+    first_open_database_reference,
+    first_open_storage_environment,
+)
 from kind_receiver_deployments import (
-    FIRST_OPEN_PROFILE,
+    _STAGED_READINESS_PREFIX,
+    FIRST_OPEN_CAPTURE_SELECTOR,
+    _has_authored_readiness_probe,
     has_signer_reader_gid,
+    selects_first_open_profile,
     stage_protected_pod_uid,
     valid_receiver_startup_projection,
 )
@@ -46,14 +54,22 @@ class VerifiedGameSessionPod:
     container_id: str
     replica_set: str
     replica_set_uid: str
+    readiness_command: tuple[str, ...]
 
     def matches(self, pod):
         try:
             metadata = _object(pod, "v1", "Pod", self.namespace, self.name, self.uid)
             _controller(metadata, "ReplicaSet", self.replica_set, self.replica_set_uid)
             status = pod["status"]
+            containers = pod["spec"]["containers"]
             return (
-                status.get("phase") == "Running"
+                isinstance(containers, list)
+                and len(containers) == 1
+                and isinstance(containers[0], dict)
+                and containers[0].get("name") == "game-session-service"
+                and bool(self.readiness_command)
+                and _readiness_command(containers[0]) == self.readiness_command
+                and status.get("phase") == "Running"
                 and status.get("podIP") == self.ip
                 and any(
                     row.get("name") == "game-session-service"
@@ -70,6 +86,28 @@ class VerifiedGameSessionPod:
 class VerifiedReceiverLineages:
     pods: dict[str, dict[str, tuple[str, str]]]
     staged_game_session: dict[str, VerifiedGameSessionPod]
+    namespace: str
+    namespace_uid: str
+    node: str
+    node_uid: str
+    pins: dict[str, ReceiverPin]
+
+    def __post_init__(self):
+        object.__setattr__(self, "pods", MappingProxyType({
+            name: MappingProxyType(dict(pods)) for name, pods in self.pods.items()
+        }))
+        object.__setattr__(self, "staged_game_session", MappingProxyType(dict(self.staged_game_session)))
+        object.__setattr__(self, "pins", MappingProxyType({
+            name: _snapshot_pin(pin) for name, pin in self.pins.items()
+        }))
+
+
+def _snapshot_pin(pin):
+    _require(type(pin) is ReceiverPin)
+    return replace(
+        pin, selector=MappingProxyType(dict(pin.selector)),
+        pods=MappingProxyType({uid: tuple(identity) for uid, identity in pin.pods.items()}),
+    )
 
 
 def _require(ok):
@@ -101,6 +139,23 @@ def _controller(metadata, kind, name, uid):
         and owner.get("controller") is True
         and owner.get("name") == name
         and owner.get("uid") == uid
+    )
+
+
+def _readiness_command(container):
+    if not _has_authored_readiness_probe(container):
+        return None
+    return tuple(container["readinessProbe"]["exec"]["command"])
+
+
+def _has_staged_readiness_guard(container):
+    command = _readiness_command(container)
+    prefix_size = len(_STAGED_READINESS_PREFIX)
+    return (
+        command is not None
+        and command[:prefix_size] == _STAGED_READINESS_PREFIX
+        and len(command) > prefix_size
+        and bool(command[prefix_size])
     )
 
 
@@ -142,6 +197,7 @@ def _verify_container(spec, workload, pin):
             env[:2] == RECEIVER_IDENTITY_ENV
             and not container.get("args")
             and valid_receiver_startup_projection(spec, container)
+            and _has_staged_readiness_guard(container)
         )
     _require(all(isinstance(entry, dict) for entry in env))
     _require(len({entry.get("name") for entry in env if isinstance(entry.get("name"), str)}) == len(env))
@@ -159,7 +215,7 @@ def _verify_container(spec, workload, pin):
     if pin.coordination_credential:
         expected_references.append(receiver_coordination_reference(workload))
     if pin.first_open_credential:
-        _require(staged)
+        _require(staged and _readiness_command(container) == FIRST_OPEN_READINESS_COMMAND)
         expected_references.append(first_open_database_reference())
     if expected_references:
         count = len(expected_references)
@@ -181,8 +237,9 @@ def _verify_container(spec, workload, pin):
     literals = [{"name": entry["name"], "value": entry.get("value", "")} for entry in literals]
     _require(any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in literals))
     environment = {entry["name"]: entry["value"] for entry in literals}
-    profiles = environment.get("SPRING_PROFILES_INCLUDE", "").split(",")
-    _require((FIRST_OPEN_PROFILE in profiles) == pin.first_open_credential)
+    first_open_selectors = [entry for entry in literals if selects_first_open_profile(entry)]
+    expected_selector = {"name": "SPRING_PROFILES_INCLUDE", "value": FIRST_OPEN_CAPTURE_SELECTOR}
+    _require(first_open_selectors == ([expected_selector] if pin.first_open_credential else []))
     if pin.first_open_credential:
         _require(all(environment.get(name) == value for name, value in first_open_storage_environment().items()))
     if workload == "account-service":
@@ -212,6 +269,10 @@ def verify_receiver_lineages(
     Its owner must continue holding that authority through World commit.
     """
     _require(bool(namespace_uid) and bool(node_uid) and set(pins) == _RECEIVERS and set(observed) == _RECEIVERS)
+    pins = {name: _snapshot_pin(pin) for name, pin in pins.items()}
+    _require(namespace == "dev" or not any(
+        pin.coordination_credential or pin.first_open_credential for pin in pins.values()
+    ))
     deployments = frozenset(pin.deployment_uid for pin in pins.values())
     _require(len(deployments) == 2 and all(deployments))
 
@@ -246,6 +307,7 @@ def verify_receiver_lineages(
         )
         _controller(rs, "Deployment", workload, pin.deployment_uid)
         staged = None
+        readiness_command = None
         for obj, labels in (
             (deployment, pin.selector),
             (
@@ -268,6 +330,10 @@ def verify_receiver_lineages(
             template_staged = _verify_container(template["spec"], workload, pin)
             _require(staged is None or template_staged == staged)
             staged = template_staged
+            if staged:
+                command = _readiness_command(template["spec"]["containers"][0])
+                _require(readiness_command is None or command == readiness_command)
+                readiness_command = command
         found = {}
         for pod in pods:
             metadata, spec, status = pod["metadata"], pod["spec"], pod["status"]
@@ -284,6 +350,8 @@ def verify_receiver_lineages(
             )
             _controller(metadata, "ReplicaSet", pin.replica_set, pin.replica_set_uid)
             _require(_verify_container(spec, workload, pin) == staged)
+            if staged:
+                _require(_readiness_command(spec["containers"][0]) == readiness_command)
             ip = str(ip_address(status["podIP"]))
             statuses = status["containerStatuses"]
             _require(
@@ -317,8 +385,9 @@ def verify_receiver_lineages(
                     container,
                     pin.replica_set,
                     pin.replica_set_uid,
+                    readiness_command,
                 )
         _require(found == pin.pods)
         result[workload] = found
     held()
-    return VerifiedReceiverLineages(result, staged_game_session)
+    return VerifiedReceiverLineages(result, staged_game_session, namespace, namespace_uid, node, node_uid, pins)

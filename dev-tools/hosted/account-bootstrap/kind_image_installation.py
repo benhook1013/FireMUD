@@ -59,6 +59,17 @@ def install_verified_oci_image(
     }
     docker = ("docker", "--host", _DOCKER_TARGET)
 
+    def run_mutator(command, timeout):
+        try:
+            return _run(command, environment, timeout)
+        except (
+            subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyboardInterrupt, UnicodeDecodeError,
+        ):
+            # Text decoding can fail after launch and before checking exit
+            # status. None of these errors prove the node operation stopped.
+            custody.quarantine_uncertain_mutation()
+            raise
+
     def load_and_readback():
         # Kind reopens its input by pathname. Only pass a snapshot owned
         # by this invocation, never the producer's original pathname.
@@ -67,10 +78,9 @@ def install_verified_oci_image(
             _snapshot_archive(archive, snapshot)
             image = verify_local_oci_archive(snapshot, source_reference, platform_manifest_digest)
             _require_node(docker, environment, node)
-            _run(
+            run_mutator(
                 (str(kind_binary), "load", "image-archive", str(snapshot),
                  "--name", node.cluster_name, "--nodes", node.node_name),
-                environment,
                 180,
             )
         _require_node(docker, environment, node)
@@ -82,7 +92,7 @@ def install_verified_oci_image(
             # index only. Bind the missing platform alias to its verified tag.
             if not _image_digest(rows, source_reference, platform_manifest_digest):
                 raise ValueError("Fixture Kind node did not retain the verified source tag")
-            _run((*images, "tag", source_reference, image.image_reference), environment, 15)
+            run_mutator((*images, "tag", source_reference, image.image_reference), 15)
             _require_node(docker, environment, node)
             rows = _run((*images, "list"), environment, 15)
             if not _image_digest(rows, image.image_reference, platform_manifest_digest):
@@ -91,24 +101,26 @@ def install_verified_oci_image(
         cri = (*docker, "exec", node.container_id, "crictl",
                "--image-endpoint", "unix:///run/containerd/containerd.sock",
                "inspecti", "--output", "json", image.image_reference)
-        _read_cri_image(cri, docker, environment, node, image, recently_tagged=needs_alias)
+        _read_cri_image(cri, docker, environment, node, image)
         _require_node(docker, environment, node)
         return image
 
     return custody.mutate_installation(load_and_readback)
 
 
-def _read_cri_image(command, docker, environment, node, image, *, recently_tagged):
+def _read_cri_image(command, docker, environment, node, image):
     deadline = time.monotonic() + 15
-    for attempt in range(3):
+    delay = 0.25
+    while True:
         try:
             raw = _run(command, environment, _cri_time_left(deadline))
         except subprocess.CalledProcessError as exc:
-            if not recently_tagged or attempt == 2 or not _cri_image_is_absent(exc, image.image_reference):
+            if not _cri_image_is_absent(exc, image.image_reference):
                 raise
             # containerd updates its separate CRI index from image events.
             # Only the native exact absence can warrant waiting for that index.
-            time.sleep(min(0.25 * (attempt + 1), _cri_time_left(deadline)))
+            time.sleep(min(delay, _cri_time_left(deadline)))
+            delay = min(delay + 0.25, 1.0)
             _require_node(docker, environment, node, _cri_time_left(deadline))
             continue
         _cri_time_left(deadline)
@@ -160,7 +172,13 @@ def _image_digest(rows, reference, expected):
 
 
 def _snapshot_archive(archive, snapshot):
-    with os.fdopen(os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as incoming:
+    descriptor = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        incoming = os.fdopen(descriptor, "rb", buffering=0)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with incoming:
         initial = os.fstat(incoming.fileno())
         if not stat.S_ISREG(initial.st_mode) or not 0 < initial.st_size <= _MAX_ARCHIVE:
             raise ValueError("expected a bounded regular OCI archive")

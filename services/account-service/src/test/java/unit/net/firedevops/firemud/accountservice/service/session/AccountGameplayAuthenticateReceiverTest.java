@@ -111,7 +111,14 @@ class AccountGameplayAuthenticateReceiverTest {
 
   @ParameterizedTest
   @ValueSource(
-      strings = {"missing-leaf", "wrong-leaf", "wrong-workload", "stale-owner", "matching"})
+      strings = {
+        "missing-leaf",
+        "wrong-leaf",
+        "wrong-workload",
+        "stale-owner",
+        "wrong-pin",
+        "matching"
+      })
   void installedFixtureRequiresCurrentCapabilityAndExactTlsPeer(String evidence, @TempDir Path dir)
       throws Exception {
     String workload = RunOwnedInitialAdmissionFixtureWireCodec.GAME_SESSION_URI_SAN;
@@ -148,6 +155,9 @@ class AccountGameplayAuthenticateReceiverTest {
     Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("r--------"));
     String capabilitySha =
         HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(capability));
+    if (evidence.equals("wrong-pin")) {
+      capabilitySha = (capabilitySha.charAt(0) == '0' ? "1" : "0") + capabilitySha.substring(1);
+    }
 
     var api = mock(AccountJwtJwksApiBinding.class);
     var materializer = mock(AccountJwtSignerMaterializerTrustBinding.class);
@@ -202,6 +212,21 @@ class AccountGameplayAuthenticateReceiverTest {
       context.run(() -> adapter.authenticate(matching, observed));
       assertThat(observed.failure).isNull();
       assertThat(observed.completed).isTrue();
+      assertThat(observed.responses.size()).isEqualTo(1);
+      var response = observed.responses.getFirst();
+      assertThat(response.hasError()).isFalse();
+      assertThat(
+              response
+                  .getAuthToken()
+                  .equals(new String(authenticated.compactJwtBytes(), StandardCharsets.US_ASCII)))
+          .isTrue();
+      when(materializerOwner.expectedNamespaceUid()).thenReturn(REQUEST_ID.toString());
+      var stale = new Observed();
+      context.run(() -> adapter.authenticate(request, stale));
+      assertFailure(stale, Status.Code.PERMISSION_DENIED, "PERMISSION_DENIED");
+      verify(request, never()).getEmail();
+      verify(request, never()).getPassword();
+
       var captured = ArgumentCaptor.forClass(CanonicalGameplayLoginRequest.class);
       verify(owner).authenticate(captured.capture(), eq(workload), eq(verifier));
       assertThat(captured.getValue().sourceContext().transportClass())
