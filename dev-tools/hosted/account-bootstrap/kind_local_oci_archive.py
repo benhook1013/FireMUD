@@ -130,6 +130,17 @@ def _schema(document: dict, media_type: str) -> None:
         if not isinstance(subject, dict):
             raise TypeError("OCI subject descriptor must be an object")
         _descriptor_field_spelling(subject)
+        # Subject describes a relationship, so verify its descriptor shape
+        # without consuming or treating that referenced blob as image input.
+        media_type_value = subject.get("mediaType")
+        digest = subject.get("digest")
+        size = subject.get("size")
+        if not isinstance(media_type_value, str) or not media_type_value.strip():
+            raise ValueError("OCI subject descriptor requires mediaType")
+        if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+            raise ValueError("OCI subject descriptor requires an exact SHA-256 digest")
+        if type(size) is not int or size < 0:
+            raise ValueError("OCI subject descriptor requires a nonnegative size")
     if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 2:
         raise ValueError("unsupported OCI schema version")
     if document.get("mediaType", media_type) != media_type:

@@ -211,6 +211,39 @@ class KindApplicationManifestTest(unittest.TestCase):
             self.assertEqual(before, after)
         self.assertEqual(observed, readers)
 
+    def test_enabled_catalog_reader_preserves_default_from_generated_secret(self):
+        workload = "entity-management-service"
+        for resource in self.inputs["resources"]:
+            resource["metadata"]["namespace"] = "dev"
+        service = self.rendered["services"][workload]
+        service["environment"]["SPRING_PROFILES_DEFAULT"] = "local-fixture"
+        generated = resolve_kind_inputs(
+            "dev",
+            {"services": {workload: service}},
+            {"workloads": {workload: dict(self.mapping["workloads"][workload], mounts=[])}, "volumes": {}},
+            {},
+        )
+        (secret,) = generated["resources"]
+        self.assertIn("SPRING_PROFILES_DEFAULT", secret["data"])
+        self.assertNotIn("stringData", secret)
+        previous = self.inputs["environment"][workload]
+        self.inputs["resources"] = [
+            item for item in self.inputs["resources"]
+            if (item["kind"], item["metadata"]["name"]) != ("Secret", previous)
+        ] + [secret]
+        self.inputs["environment"][workload] = generated["environment"][workload]
+        enabled = build_kind_manifest(
+            "dev", self.rendered, self.mapping, self.inputs,
+            repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
+        )
+        (reader,) = [item for item in enabled if (item["kind"], item["metadata"]["name"]) == ("Pod", workload)]
+        (entry,) = reader["spec"]["containers"][0]["env"]
+        self.assertEqual(entry["name"], "SPRING_APPLICATION_JSON")
+        self.assertEqual(
+            json.loads(entry["value"])["spring"]["profiles"]["include"],
+            ["run-owned-kind-runtime-catalog", "local-fixture"],
+        )
+
     def test_catalog_activation_must_not_be_authored_in_any_reader_secret(self):
         readers = {
             "automation-scripting-service", "entity-management-service",

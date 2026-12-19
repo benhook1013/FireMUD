@@ -1027,6 +1027,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         installed = custody.mutate_installation(lambda: stages)
         listening = Event()
         committed = Event()
+        terminal_observed = Event()
         active_receiver_join = Event()
         abort_test = Event()
         observed = []
@@ -1050,7 +1051,9 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 if abort_test.is_set():
                     raise RuntimeError("Fixture test stopped before obtaining terminal evidence")
                 if committed.is_set():
-                    return "operation", pin.read_text().strip(), "committed"
+                    terminal = ("operation", pin.read_text().strip(), "committed")
+                    terminal_observed.set()
+                    return terminal
                 return None
 
             class ObserveReceiverJoin(ThreadPoolExecutor):
@@ -1061,7 +1064,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     def observe_result(*args, **kwargs):
                         # The serial loop has left its polling loop and is joining
                         # the still-active receiver, not merely reading terminal.
-                        if committed.is_set() and not receiver.done():
+                        if terminal_observed.is_set() and not receiver.done():
                             active_receiver_join.set()
                         return result(*args, **kwargs)
 
