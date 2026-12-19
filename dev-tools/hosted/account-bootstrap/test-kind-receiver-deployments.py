@@ -226,6 +226,18 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             writer["containers"][0]["volumeMounts"],
         )
         self.assertEqual(writer["containers"][0]["env"], RECEIVER_IDENTITY_ENV + env)
+        capture_json = [
+            entry["value"] for entry in writer["containers"][0]["env"]
+            if entry["name"] == "SPRING_APPLICATION_JSON"
+        ]
+        self.assertEqual(len(capture_json), 1)
+        config = json.loads(capture_json[0])
+        profiles = config["spring"]["profiles"]["include"]
+        self.assertIn("run-owned-kind-runtime-catalog", profiles)
+        self.assertNotIn("prod", profiles)
+        capture = config["firemud"]["smoke"]["kind-runtime-catalog"]
+        self.assertIs(capture["capture-enabled"], True)
+        self.assertEqual(capture["capture-request-id"], str(request))
         other = deployments["account-service"]["spec"]["template"]["spec"]
         self.assertFalse(any(volume["name"] == CATALOG_OUTPUT_CLAIM for volume in other["volumes"]))
         with self.assertRaisesRegex(ValueError, "pinned literal environment entries"):
@@ -268,6 +280,21 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "authored fixed Pod template"):
             build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
 
+
+    def test_catalog_capture_pin_render_is_idempotent(self):
+        request = UUID(int=1)
+        for key in ("SPRING_PROFILES_DEFAULT", "SPRING_PROFILES_DEFAULT_0"):
+            with self.subTest(key=key):
+                authored = [{"name": key, "value": "local-fixture"}]
+                generated = catalog_capture_environment(request, environment=authored)
+                self.assertIn(
+                    {"name": "SPRING_PROFILES_INCLUDE", "value": "run-owned-kind-runtime-catalog,local-fixture"},
+                    generated,
+                )
+                self.assertEqual(
+                    catalog_capture_environment(request, environment=[*authored, *generated]),
+                    generated,
+                )
 
     def test_catalog_writer_uses_kubernetes_uid_bound(self):
         for pod in self.pods.values():

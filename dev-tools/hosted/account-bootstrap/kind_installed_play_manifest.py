@@ -25,6 +25,7 @@ from kind_application_manifest import (
     RECEIVER_IDENTITY_ENV,
     RECEIVER_MARKER,
     build_kind_manifest,
+    fixture_profile_selector,
     incompatible_fixture_spring_profile,
     preserve_local_fixture_default,
 )
@@ -43,7 +44,11 @@ from kind_login_coordination_hold import (
     mount_coordination_owner,
     serve_coordination_during_play,
 )
-from kind_receiver_deployments import ReceiverDeploymentInput, build_receiver_deployments
+from kind_receiver_deployments import (
+    ReceiverDeploymentInput,
+    build_receiver_deployments,
+    receiver_preserves_local_fixture_default,
+)
 from kind_serial_hold import serve_late_pinned_installation
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
@@ -138,7 +143,7 @@ class InstalledPlayManifest:
     catalog_capture_request_id: UUID | None = None
     late_config_maps: tuple[tuple[str, str], ...] = ()
 
-    def rendered_bytes(self, applied_stages: tuple[bytes, ...]) -> bytes:
+    def rendered_bytes(self, applied_stages: tuple[bytes, ...], *, limit: int | None = None) -> bytes:
         """Retain exact stage bytes in actual apply order, including late owner inputs."""
         required = (self.input_stage, *self.workload_stages.values())
         if any(applied_stages.count(stage) != 1 for stage in required) or any(
@@ -146,16 +151,23 @@ class InstalledPlayManifest:
             for stage in applied_stages
         ):
             raise ValueError("Applied stream must contain each assembled input and workload stage exactly once")
+        if limit is not None and (
+            sum(map(len, self.retained_stages)) + sum(map(len, applied_stages)) > limit
+        ):
+            raise ValueError("rendered manifest too large")
         return b"".join((*self.retained_stages, *applied_stages))
 
     def sealing_bytes(self, applied_stages: tuple[bytes, ...], *, loader, limit: int) -> bytes:
-        raw = self.rendered_bytes(applied_stages)
-        if len(raw) > limit:
-            raise ValueError("rendered manifest too large")
+        raw = self.rendered_bytes(applied_stages, limit=limit)
         assembled = (self.input_stage, *self.workload_stages.values())
         expected = set(self.late_config_maps)
         seen = set()
-        for stage in applied_stages:
+        receiver_positions = {
+            receiver: applied_stages.index(stage)
+            for receiver, stage in self.workload_stages.items()
+            if receiver in _RECEIVERS
+        }
+        for position, stage in enumerate(applied_stages):
             if stage in assembled:
                 continue
             for obj in yaml.load_all(stage, Loader=loader):
@@ -170,6 +182,9 @@ class InstalledPlayManifest:
                     raise ValueError("Late owner ConfigMap is outside the declared roster")
                 if (namespace, name) in seen:
                     raise ValueError(f"Applied stream repeats required late ConfigMap {namespace}/{name}")
+                receiver = "game-session-service" if name == RECEIVER_MARKER else "account-service"
+                if receiver not in receiver_positions or position <= receiver_positions[receiver]:
+                    raise ValueError(f"Late owner ConfigMap {namespace}/{name} must follow {receiver}")
                 seen.add((namespace, name))
         if missing := expected - seen:
             names = ", ".join(f"{namespace}/{name}" for namespace, name in sorted(missing))
@@ -213,7 +228,7 @@ def serve_installed_play_fixture(
     else:
         if len(applied_stages) != 1 + len(manifest.workload_stages):
             raise ValueError("Only assembled stages may be sealed without declared late ConfigMaps")
-        raw = manifest.rendered_bytes(applied_stages)
+        raw = manifest.rendered_bytes(applied_stages, limit=inventory["MAX_MANIFEST_BYTES"])
     artifact = inventory["produce"](raw, declarations_bytes)
     installation = json.loads(artifact)
     if installation["environment"] != "local-dev" or installation["namespace"] != "dev":
@@ -234,6 +249,7 @@ def serve_installed_play_fixture(
                 raise ValueError("Installed fixture owner catalog publication changed")
             verify_installation(artifact, path)
     else:
+        _verify_no_catalog_capture_binding(installation)
         verify_current = verify_installation
     digest = "sha256:" + sha256(artifact).hexdigest()
 
@@ -349,6 +365,9 @@ def build_installed_play_manifest(
         if any(kind == "PersistentVolumeClaim" and claim not in prebound_claims
                for kind, claim in _inputs_for(old)):
             raise ValueError(f"{name} retained storage requires an exact prebound claim witness")
+        if any(kind in {"Secret", "ConfigMap"} and (kind, dependency) not in retained
+               for kind, dependency in _inputs_for(old)):
+            raise ValueError(f"{name} backing requires its inputs in the already-applied retained stages")
         expected = pods.pop(name)["spec"]["containers"][0]
         if (
             old["restartPolicy"] != "Never"
@@ -377,6 +396,16 @@ def build_installed_play_manifest(
                 }
                 if any(incompatible_fixture_spring_profile(key, value, installed_signer=installed_signer) for key, value in env.items()):
                     raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
+                if not installed_signer:
+                    _require_retained_fixture_active_profile(
+                        env, receiver_inputs["game-session-service"].literal_env,
+                    )
+                if (
+                    not installed_signer
+                    and preserve_local_fixture_default(env)
+                    and not receiver_preserves_local_fixture_default(receiver_inputs["game-session-service"].literal_env)
+                ):
+                    raise ValueError("Game Session catalog capture requires the authored local-fixture default in its pin")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
@@ -510,6 +539,17 @@ def build_installed_play_manifest(
     )
 
 
+_CATALOG_CAPTURE_BINDING = "run-owned-runtime-family-catalog-capture"
+
+
+def _verify_no_catalog_capture_binding(installation):
+    if any(
+        binding["name"] == _CATALOG_CAPTURE_BINDING
+        for binding in installation["inputBindings"]["configurations"]
+    ):
+        raise ValueError("Installation catalog capture binding requires an applied capture request")
+
+
 def _verify_catalog_bindings(installation, request_id, captured):
     if (
         type(captured) is not CatalogOutputReadback
@@ -518,14 +558,14 @@ def _verify_catalog_bindings(installation, request_id, captured):
     ):
         raise ValueError("Installation catalog readback does not match the applied capture request")
     binding = {
-        "name": "run-owned-runtime-family-catalog-capture",
+        "name": _CATALOG_CAPTURE_BINDING,
         "version": str(request_id),
         "digest": captured.digest,
     }
     if binding not in installation["inputBindings"]["configurations"]:
         raise ValueError("Installation must bind the exact catalog publication")
     for workload, binding in captured_catalog_bindings(captured).items():
-        epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3, resolved_entity_classes = binding
+        epoch, digest, captured_family_ids, _non_payload_ids, blocked_s3, resolved_owner_classes = binding
         owners = [
             member for member in installation["members"]
             if member["workloadName"] == workload and member["containerName"] == workload
@@ -555,8 +595,8 @@ def _verify_catalog_bindings(installation, request_id, captured):
         ):
             raise ValueError(f"Installation {workload} S3 roster conflicts with its owner catalog")
         if any(
-            family["familyId"] in resolved_entity_classes
-            and family["replacementClass"] != resolved_entity_classes[family["familyId"]]
+            family["familyId"] in resolved_owner_classes
+            and family["replacementClass"] != resolved_owner_classes[family["familyId"]]
             for family in member["families"]
         ):
             raise ValueError(f"Installation {workload} family class conflicts with its owner catalog")
@@ -573,6 +613,37 @@ def _verify_catalog_bindings(installation, request_id, captured):
             for source_id in captured_source_ids
         ):
             raise ValueError("Installation World S3 roster must be covered by one exact captured catalog source")
+
+
+def _require_retained_fixture_active_profile(projected, literal_env):
+    """Require the existing authored active fixture selector in the independent pin."""
+    def active_selectors(entries):
+        selected = {}
+        for key, value in entries:
+            selector = fixture_profile_selector(key, "active")
+            if selector is None:
+                # Keep ambiguous active-like spellings fail-closed; they cannot prove this pin.
+                normalized = re.sub(r"[_.\[\]-]", "", key).upper()
+                if re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", normalized):
+                    raise ValueError("Game Session catalog capture requires an effective active selector in its pin")
+                continue
+            if selector in selected:
+                raise ValueError("Multiple fixture active-profile selectors")
+            selected[selector] = value
+        return selected
+
+    authored = active_selectors(projected.items())
+    if not authored:
+        return
+    pinned = active_selectors(
+        (entry["name"], entry["value"])
+        for entry in (literal_env if isinstance(literal_env, list) else ())
+        if isinstance(entry, dict)
+        and isinstance(entry.get("name"), str)
+        and isinstance(entry.get("value"), str)
+    )
+    if pinned != authored:
+        raise ValueError("Game Session catalog capture requires the authored active selector in its pin")
 
 
 
@@ -924,10 +995,19 @@ def _uses_catalog_output_claim(spec):
 
 def _inputs_for(spec):
     for env in spec["containers"][0].get("envFrom", []):
-        yield "Secret", env["secretRef"]["name"]
+        refs = [
+            (kind, env[key]["name"])
+            for key, kind in (("secretRef", "Secret"), ("configMapRef", "ConfigMap"))
+            if key in env
+        ]
+        if len(refs) != 1:
+            raise ValueError("Expected exactly one environment input reference")
+        yield refs[0]
     for env in spec["containers"][0].get("env", []):
-        if ref := env.get("valueFrom", {}).get("secretKeyRef"):
-            yield "Secret", ref["name"]
+        source = env.get("valueFrom", {})
+        for key, kind in (("secretKeyRef", "Secret"), ("configMapKeyRef", "ConfigMap")):
+            if key in source:
+                yield kind, source[key]["name"]
     for volume in spec.get("volumes", []):
         for source in volume.get("projected", {}).get("sources", [volume]):
             for key, kind, field in (

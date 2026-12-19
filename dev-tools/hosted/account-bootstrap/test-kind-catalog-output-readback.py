@@ -5,10 +5,11 @@ import os
 import struct
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
-from kind_catalog_output_readback import _catalog_family_ids, read_catalog_output
+from kind_catalog_output_readback import _catalog_family_ids, _verify_frame, read_catalog_output
 from kind_receiver_lineage import VerifiedGameSessionPod
 
 
@@ -24,6 +25,62 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
             _catalog_family_ids("entity-management-service", {"families": [family]})[2],
             {"owner_fact"},
         )
+
+    def test_automation_roster_keeps_only_owner_classified_payload(self):
+        payload = {"familyId": "mapped_owner", "role": "RUNTIME_PAYLOAD",
+                   "stateClass": "S2", "freshDisposition": "NAMESPACE_MAPPING_BLOCKING"}
+        for role, disposition in (
+            ("SOURCE", "SOURCE_ONLY"), ("CONTROL", "CONTROL_ONLY"), ("AUDIT", "AUDIT_ONLY"),
+            ("PROVENANCE", "PROVENANCE_ONLY"), ("CATALOG", "CATALOG_ONLY"),
+        ):
+            with self.subTest(role=role):
+                retained = {"familyId": "retained_fact", "role": role,
+                            "stateClass": "NOT_PAYLOAD", "freshDisposition": disposition}
+                self.assertEqual(
+                    _catalog_family_ids("automation-scripting-service", {"families": [payload, retained]}),
+                    ({"mapped_owner"}, {"retained_fact"}, {"mapped_owner", "retained_fact"}, {"mapped_owner": "S2"}),
+                )
+
+    def test_automation_non_payload_does_not_hide_blocking_or_unknown_dispositions(self):
+        for role, disposition in (
+            ("AUDIT", "RUNTIME_EVIDENCE_BLOCKING"), ("CATALOG", "UNRECOGNIZED"),
+            ("AUDIT", "CATALOG_ONLY"), ("CATALOG", None),
+        ):
+            with self.subTest(role=role, disposition=disposition):
+                family = {"familyId": "retained_fact", "role": role,
+                          "stateClass": "NOT_PAYLOAD", "freshDisposition": disposition}
+                with self.assertRaisesRegex(ValueError, "blocking or unknown non-payload disposition"):
+                    _catalog_family_ids("automation-scripting-service", {"families": [family]})
+
+    def test_social_catalog_only_is_retained_but_not_replacement_payload(self):
+        owner = "social-groups-service"
+        fact = {"familyId": "owner_fact", "role": "CATALOG",
+                "freshDisposition": "CATALOG_ONLY", "targetOwner": "NONE"}
+        original = dict(fact)
+        self.assertEqual(_catalog_family_ids(owner, {"families": [fact]}),
+                         (set(), {"owner_fact"}, {"owner_fact"}, {}))
+        self.assertEqual(fact, original)
+        for contradictory in ({"role": "PLAYER_HISTORY"}, {"targetOwner": "ACCOUNT_SERVICE"},
+                              {"freshDisposition": "UNKNOWN"}):
+            with (
+                self.subTest(contradictory=contradictory),
+                self.assertRaisesRegex(ValueError, "contradicts its owner classification"),
+            ):
+                _catalog_family_ids(owner, {"families": [{**fact, **contradictory}]})
+
+    def test_social_unresolved_owner_blocks_replacement_qualification(self):
+        for role, disposition in (
+            ("GUILD_DEFINITION_ACL", "GUILD_SUBJECT_TYPE_UNSUPPORTED"),
+            ("GUILD_MEMBERSHIP_ACL", "GUILD_SUBJECT_TYPE_UNSUPPORTED"),
+            ("OPERATIONAL_EVIDENCE", "SAGA_ADOPTER_UNRESOLVED"),
+        ):
+            family = {"familyId": "owner_fact", "role": role, "freshDisposition": disposition,
+                      "targetOwner": "NONE"}
+            original = dict(family)
+            with self.subTest(role=role, disposition=disposition):
+                with self.assertRaisesRegex(ValueError, "Installed Social catalog requires owner resolution"):
+                    _catalog_family_ids("social-groups-service", {"families": [family]})
+                self.assertEqual(family, original)
 
     def test_entity_owner_binds_only_resolved_classes(self):
         families = [
@@ -98,13 +155,13 @@ class CatalogOutputReadbackTest(unittest.TestCase):
             },
         }
 
-    def source(self, owner, tag, request_id=None):
+    def source(self, owner, tag, request_id=None, *, digest_label=None):
         def field(data):
             return struct.pack(">I", len(data)) + data
 
         request = tag + b"CR1" + (request_id or self.request).bytes + field(b"dev")
         payload = json.dumps({"owner": owner, "catalogEpoch": "1"}).encode()
-        digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+        digest = digest_label if digest_label is not None else "sha256:" + hashlib.sha256(payload).hexdigest()
         exact = tag + b"CE1" + field(request) + UUID(int=1).bytes + field(digest.encode()) + field(payload)
         return {"catalogEpoch": 1, "catalogDigest": digest, "exactFrame": base64.b64encode(exact).decode()}
 
@@ -161,6 +218,22 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exact world-management-service request"):
             self.read()
 
+    def test_frame_digest_must_match_the_exact_payload_bytes(self):
+        owner = "world-management-service"
+        original = self.source(owner, b"W")
+        wrong_label = "sha256:" + "0" * 64
+        self.assertNotEqual(original["catalogDigest"], wrong_label)
+        changed = self.source(owner, b"W", digest_label=wrong_label)
+        original_frame = base64.b64decode(original["exactFrame"])
+        changed_frame = base64.b64decode(changed["exactFrame"])
+        self.assertEqual(
+            changed_frame,
+            original_frame.replace(original["catalogDigest"].encode(), wrong_label.encode(), 1),
+        )
+        self.assertEqual(_verify_frame(owner, self.request, original, original_frame)["owner"], owner)
+        with self.assertRaisesRegex(ValueError, "Runtime catalog frame digest differs"):
+            _verify_frame(owner, self.request, changed, changed_frame)
+
     def test_foreign_mode_and_symlink_never_supply_an_observation(self):
         self.publish()
         self.path.chmod(0o644)
@@ -170,6 +243,18 @@ class CatalogOutputReadbackTest(unittest.TestCase):
         self.path.symlink_to("foreign")
         with self.assertRaises(OSError):
             self.read()
+
+    def test_writer_replacement_refuses_the_unchanged_publication(self):
+        raw = self.publish()
+        before = self.path.stat()
+        replaced_writer = replace(self.writer, container_id="containerd://replacement")
+        observations = iter((self.writer, replaced_writer))
+
+        with self.assertRaisesRegex(ValueError, "changed during readback"):
+            self.read(lambda: next(observations))
+
+        self.assertEqual(self.path.stat().st_ino, before.st_ino)
+        self.assertEqual(self.path.read_bytes(), raw)
 
     def test_replacement_after_open_never_supplies_an_observation(self):
         raw = self.publish()

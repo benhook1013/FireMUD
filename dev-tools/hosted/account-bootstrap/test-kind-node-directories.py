@@ -11,6 +11,15 @@ from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 
+class SignerReaderGidValidationTest(unittest.TestCase):
+    def test_rejects_unsupported_signer_gid_before_touching_backing(self):
+        def no_node_access():
+            self.fail("invalid signer GID reached node authority")
+
+        with self.assertRaisesRegex(ValueError, "non-root signer reader group"):
+            HeldNodeDirectories(-1, "dev", "fixture-node", "fixture-uid", no_node_access, signer_reader_gid=1_000_000_000)
+
+
 class HeldNodeDirectoriesTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -92,6 +101,7 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
         directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
         self.assertEqual(identity[1][1], directory.stat().st_ino)
         self.assertEqual(directory.stat().st_uid, writer)
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
         output = scope.open_catalog_output()
         fd = output.__enter__()
         try:

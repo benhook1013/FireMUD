@@ -64,6 +64,34 @@ class LocalOciArchiveTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "noncanonical field"):
                 _schema({"schemaVersion": 2, "subject": {"MediaType": _INDEX}}, media_type)
 
+    def test_present_subject_requires_complete_descriptor_shape(self):
+        subject = {"mediaType": MANIFEST, "digest": "sha256:" + "a" * 64, "size": 1}
+        for media_type in (_INDEX, MANIFEST):
+            _schema({"schemaVersion": 2}, media_type)
+            _schema({"schemaVersion": 2, "subject": subject}, media_type)
+            for key, message in (("mediaType", "mediaType"), ("digest", "digest"), ("size", "size")):
+                candidate = {k: v for k, v in subject.items() if k != key}
+                with (
+                    self.subTest(media_type=media_type, missing=key),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    _schema({"schemaVersion": 2, "subject": candidate}, media_type)
+            for key, invalid in (("mediaType", ""), ("digest", 1), ("size", True), ("size", -1)):
+                with (
+                    self.subTest(media_type=media_type, field=key, invalid=invalid),
+                    self.assertRaisesRegex(ValueError, "OCI subject descriptor requires"),
+                ):
+                    _schema({"schemaVersion": 2, "subject": {**subject, key: invalid}}, media_type)
+
+    def test_subject_size_fits_oci_descriptor_int64(self):
+        subject = {"mediaType": MANIFEST, "digest": "sha256:" + "a" * 64}
+        for media_type in (_INDEX, MANIFEST):
+            for size in (0, (1 << 63) - 1):
+                with self.subTest(media_type=media_type, size=size):
+                    _schema({"schemaVersion": 2, "subject": {**subject, "size": size}}, media_type)
+            with self.subTest(media_type=media_type), self.assertRaisesRegex(ValueError, "signed 64-bit size"):
+                _schema({"schemaVersion": 2, "subject": {**subject, "size": 1 << 63}}, media_type)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -206,6 +234,19 @@ class LocalOciArchiveTest(unittest.TestCase):
                 self.assertEqual(result.config_digest, config["digest"])
                 self.assertEqual(result.archive_digest, digest(self.archive.read_bytes()))
 
+    def test_public_verifier_rejects_pax_timestamp_metadata(self):
+        files, manifest, _, _ = self.fixture()
+        with tarfile.open(self.archive, "w", format=tarfile.PAX_FORMAT) as tar:
+            for name, raw in files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(raw)
+                if name == "oci-layout":
+                    member.pax_headers = {"mtime": "1.25"}
+                tar.addfile(member, io.BytesIO(raw))
+
+        with self.assertRaisesRegex(ValueError, "unsupported header type"):
+            verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
+
     def test_outer_extensions_stop_before_payload_dispatch(self):
         # Model only decoded header objects; no extension payload is needed.
         for header_type in (
@@ -262,7 +303,12 @@ class LocalOciArchiveTest(unittest.TestCase):
             lambda document: _schema({"schemaVersion": 2, **document}, _INDEX),
             lambda document: _schema({"schemaVersion": 2, **document}, MANIFEST),
             _descriptor_field_spelling,
-            lambda document: _schema({"schemaVersion": 2, "subject": document}, _INDEX),
+            lambda document: _schema(
+                {"schemaVersion": 2, "subject": {
+                    "mediaType": MANIFEST, "digest": "sha256:" + "a" * 64, "size": 1, **document,
+                }},
+                _INDEX,
+            ),
         )
         for validate in validators:
             validate({})
@@ -336,12 +382,13 @@ class LocalOciArchiveTest(unittest.TestCase):
             verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"])
 
     def test_manifest_config_and_layer_require_exact_bytes_and_size(self):
-        baseline, manifest, config, layer = self.fixture()
+        baseline, manifest, config, _ = self.fixture()
+        layers = json.loads(baseline[blob_path(manifest)])["layers"]
         self.write_archive(baseline)
         self.assertEqual(
             verify_local_oci_archive(self.archive, REFERENCE, manifest["digest"]).config_digest, config["digest"]
         )
-        for entry in (manifest, config, layer):
+        for entry in (manifest, config, *layers):
             name = blob_path(entry)
             for failure in ("missing", "size", "digest"):
                 with self.subTest(name=name, failure=failure):
@@ -350,7 +397,7 @@ class LocalOciArchiveTest(unittest.TestCase):
                         del files[name]
                     elif failure == "size":
                         files[name] += b"x"
-                    elif entry == layer:
+                    elif entry in layers:
                         files[name] = b"x" + files[name][1:]
                     else:
                         files[name] = files[name].replace(b": ", b":\t", 1)

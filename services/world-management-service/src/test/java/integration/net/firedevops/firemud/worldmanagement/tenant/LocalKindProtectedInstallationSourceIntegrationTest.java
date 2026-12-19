@@ -18,6 +18,9 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -60,16 +63,21 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
   void returnsPinnedExactBytesAndUsesANewConnectionForEachHold() throws Exception {
     runWithOwner(
         server -> {
+          var exchangeIds = new ArrayList<String>();
           for (int i = 0; i < 2; i++) {
             try (var connection = server.accept()) {
               var input = input(connection);
               assertThat(input.readLine()).isEqualTo("ACQUIRE");
               sendArtifact(connection);
-              acknowledge(connection, input, "CURRENT");
-              acknowledge(connection, input, "CLOSE");
+              for (String command : List.of("CURRENT", "CLOSE")) {
+                String challenge = readScopedCommand(input, command);
+                exchangeIds.add(challenge.substring(command.length() + 1));
+                send(connection, "OK " + challenge + "\n");
+              }
               assertThat(input.readLine()).isNull();
             }
           }
+          assertThat(exchangeIds).hasSize(4).doesNotHaveDuplicates();
         },
         path -> {
           var source = new LocalKindProtectedInstallationSource(path, PIN);
@@ -87,7 +95,8 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
 
   @ParameterizedTest
   @ValueSource(strings = {"rw-------", "r--------"})
-  void permitsDatabaseStartupBeforeOwnerPinAndRefusesReplacement(String permissions) throws Exception {
+  void permitsDatabaseStartupBeforeOwnerPinAndRefusesReplacement(String permissions)
+      throws Exception {
     runWithOwner(
         server -> {
           try (var connection = server.accept()) {
@@ -111,7 +120,11 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
           Path replacement = runDir.resolve("expected-digest.next");
           Files.writeString(replacement, "sha256:" + "f".repeat(64) + "\n");
           Files.setPosixFilePermissions(replacement, PosixFilePermissions.fromString(permissions));
-          Files.move(replacement, pin, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+          Files.move(
+              replacement,
+              pin,
+              StandardCopyOption.ATOMIC_MOVE,
+              StandardCopyOption.REPLACE_EXISTING);
           assertThatThrownBy(source::acquireCurrent)
               .isInstanceOf(RegistryUnavailableException.class)
               .hasRootCauseMessage("Artifact pin changed after acquisition");
@@ -300,19 +313,38 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
 
   private void runWithOwner(Owner owner, Client client) throws Exception {
     Path path = runDir.resolve("owner.sock");
-    try (var executor = Executors.newVirtualThreadPerTaskExecutor();
-        var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
+    try (var server = ServerSocketChannel.open(StandardProtocolFamily.UNIX)) {
       server.bind(UnixDomainSocketAddress.of(path));
-      var completed =
-          executor.submit(() -> {
-            owner.run(server);
-            return null;
-          });
-      try {
+      var executor = Executors.newVirtualThreadPerTaskExecutor();
+      var exchanges = new ExecutorCompletionService<Void>(executor);
+      var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      var ownerCompleted = exchanges.submit(() -> {
+        owner.run(server);
+        return null;
+      });
+      var clientCompleted = exchanges.submit(() -> {
         client.run(path);
-        completed.get(10, TimeUnit.SECONDS);
+        return null;
+      });
+      try {
+        for (int i = 0; i < 2; i++) {
+          var completed = exchanges.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+          if (completed == null) {
+            throw new AssertionError("Owner/client exchanges exceeded the shared test deadline");
+          }
+          completed.get();
+        }
       } finally {
-        completed.cancel(true);
+        clientCompleted.cancel(true);
+        ownerCompleted.cancel(true);
+        try {
+          server.close();
+        } finally {
+          executor.shutdownNow();
+          assertThat(executor.awaitTermination(2, TimeUnit.SECONDS))
+              .as("owner/client callbacks terminated after interruption and listener close")
+              .isTrue();
+        }
       }
     }
   }

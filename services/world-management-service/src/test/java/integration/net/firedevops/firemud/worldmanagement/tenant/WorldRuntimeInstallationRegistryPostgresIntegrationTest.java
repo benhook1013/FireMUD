@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog;
+import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.FreshDisposition;
 import net.firedevops.firemud.common.world.WorldRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
@@ -418,10 +419,14 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
       assertThat(f.retainedRows(HISTORY)).containsAll(retainedHistory);
       assertThatThrownBy(() -> catalog.readExact(historical.request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(current.families())
-          .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
-          .contains(
-              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack");
+      for (String ledgerFamily :
+          List.of(
+              "world_runtime_termination_owner_snapshot", "world_runtime_termination_owner_ack")) {
+        assertThat(current.families())
+            .filteredOn(family -> family.familyId().equals(ledgerFamily))
+            .extracting(WorldRuntimeFamilyCatalog.Family::freshDisposition)
+            .containsExactly(FreshDisposition.PROVENANCE_ONLY);
+      }
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -633,12 +638,29 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
 
       Object[] firstWorldAck = acknowledgement.clone();
       firstWorldAck[9] = "world-management-service";
-      firstWorldAck[5] = 3L;
-      assertThatThrownBy(() -> db.fetchSingle(recordAck, firstWorldAck))
-          .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23503"));
-      assertThat(retainedRows(db, "world_runtime_termination_owner_ack")).isEqualTo(retained);
+      String[] foreignKeyFields = {
+        "target namespace",
+        "tenant",
+        "playable namespace",
+        "scope",
+        "epoch",
+        "termination request",
+        "registry revision",
+        "artifact digest"
+      };
+      int[] foreignKeyIndices = {1, 2, 3, 4, 5, 6, 7, 8};
+      for (int i = 0; i < foreignKeyFields.length; i++) {
+        var field = foreignKeyFields[i];
+        int index = foreignKeyIndices[i];
+        Object[] mismatched = firstWorldAck.clone();
+        mismatched[index] = conflictingValues[index];
+        assertThatThrownBy(() -> db.fetchSingle(recordAck, mismatched))
+            .satisfies(failure -> assertThat(sqlState(failure)).as(field).isEqualTo("23503"));
+        assertThat(retainedRows(db, "world_runtime_termination_owner_ack"))
+            .as(field)
+            .isEqualTo(retained);
+      }
 
-      firstWorldAck[5] = 2L;
       Object[] firstWorldBadDigest = firstWorldAck.clone();
       firstWorldBadDigest[11] = DIGEST;
       assertThatThrownBy(() -> db.fetchSingle(recordAck, firstWorldBadDigest))

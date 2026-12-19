@@ -601,33 +601,7 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             .redirectErrorStream(true)
             .redirectOutput(diagnostic.toFile())
             .start();
-    try {
-      assertThat(keytool.waitFor(20, TimeUnit.SECONDS))
-          .describedAs("readiness keytool must finish within 20 seconds")
-          .isTrue();
-      if (keytool.exitValue() != 0) {
-        assertThat(keytool.exitValue())
-            .describedAs("readiness keytool setup: %s", keytoolFailureCategory(diagnostic))
-            .isZero();
-      }
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      throw interrupted;
-    } finally {
-      if (keytool.isAlive()) {
-        keytool.destroyForcibly();
-        if (!Thread.currentThread().isInterrupted()) {
-          try {
-            assertThat(keytool.waitFor(5, TimeUnit.SECONDS))
-                .describedAs("readiness keytool must stop after forced termination")
-                .isTrue();
-          } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw interrupted;
-          }
-        }
-      }
-    }
+    ReadinessKeytoolSetup.await(keytool, () -> keytoolFailureCategory(diagnostic));
     var keys = java.security.KeyStore.getInstance("PKCS12");
     try (var input = Files.newInputStream(store)) {
       keys.load(input, "fixture-only".toCharArray());
@@ -713,7 +687,13 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     guard, new AccountJwtReadinessProbeOwnerProtoMapper(), engine))
             .build()
             .start();
-    try {
+    try (AutoCloseable shutdown =
+        () -> {
+          if (!server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)) {
+            throw new AssertionError(
+                "Account readiness canary server failed to terminate within 5 seconds");
+          }
+        }) {
       var inventoryContext =
           inTransaction(
               context,
@@ -889,8 +869,6 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             assertThat(storedReceipt.get("receipt_sha256", String.class))
                 .isEqualTo(receiverAuthenticatedReceiptDigest(issued, pod, result));
           });
-    } finally {
-      server.shutdownNow().awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
     }
   }
 

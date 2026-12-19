@@ -56,7 +56,7 @@ RECEIVER_MARKER_PRESENT = f"test -s {RECEIVER_MOUNT}/pod-ip && test -s {RECEIVER
 RECEIVER_IP_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-ip)" = "$FIREMUD_KIND_POD_IP"'
 RECEIVER_UID_MATCH = f'test "$(cat {RECEIVER_MOUNT}/pod-uid)" = "$FIREMUD_KIND_POD_UID"'
 RUNTIME_CATALOG_PROFILE = "run-owned-kind-runtime-catalog"
-RUNTIME_CATALOG_JVM_OPTIONS = {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS"}
+RUNTIME_CATALOG_JVM_OPTIONS = {"JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS"}
 # These files are projected from the existing per-run, per-workload mount.
 _CATALOG_TLS_BUNDLE = "firemud-grpc"
 _CATALOG_TLS_CA = "/app/certs/ca.crt"
@@ -296,24 +296,33 @@ def build_kind_manifest(
 
 def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
     def uses_catalog_settings(path, value):
-        normalized = re.sub(r"[_.\[\]-]", "", path).upper()
-        if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED":
-            return True
-        if normalized.startswith("SPRINGPROFILES") and isinstance(value, str):
-            return RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in value.split(",")}
-        if isinstance(value, dict):
-            return any(uses_catalog_settings(f"{path}.{key}", item) for key, item in value.items())
-        if isinstance(value, list):
-            return any(uses_catalog_settings(path, item) for item in value)
+        pending = [(path, value)]
+        while pending:
+            path, value = pending.pop()
+            normalized = re.sub(r"[_.\[\]-]", "", path).upper()
+            if normalized == "FIREMUDSMOKEKINDRUNTIMECATALOGENABLED" or (
+                name == "game-session-service" and normalized in {
+                    "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREENABLED",
+                    "FIREMUDSMOKEKINDRUNTIMECATALOGCAPTUREREQUESTID",
+                }
+            ):
+                return True
+            if normalized.startswith("SPRINGPROFILES") and isinstance(value, str):
+                if RUNTIME_CATALOG_PROFILE in {profile.strip() for profile in value.split(",")}:
+                    return True
+            elif isinstance(value, dict):
+                pending.extend((f"{path}.{key}", item) for key, item in value.items())
+            elif isinstance(value, list):
+                pending.extend((path, item) for item in value)
         return False
 
     for key, value in environment.items():
-        if name in RUNTIME_CATALOG_READERS and key in RUNTIME_CATALOG_JVM_OPTIONS:
+        if key in RUNTIME_CATALOG_JVM_OPTIONS:
             raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
         if re.sub(r"[_.-]", "", key).upper() == "SPRINGAPPLICATIONJSON":
             try:
                 value = json.loads(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 raise ValueError(f"{name} requires a valid Spring application input") from None
             key = ""
         if uses_catalog_settings(key, value):
@@ -336,35 +345,41 @@ def incompatible_fixture_spring_profile(key: str, value: str, *, installed_signe
     return False
 
 
+def fixture_profile_selector(key: str, profile: str) -> str | None:
+    """Recognize the fixture's supported Spring Boot property spellings."""
+    if key == f"spring.profiles.{profile}":
+        return ""
+    # Preserve Boot's property element boundaries; compressed tokens are not aliases.
+    env = f"SPRING_PROFILES_{profile.upper()}"
+    if re.fullmatch(env, key, re.IGNORECASE | re.ASCII):
+        return ""
+    match = re.fullmatch(env + r"_([0-9]+)_?", key, re.IGNORECASE | re.ASCII)
+    if not match:
+        match = re.fullmatch(r"spring\.profiles\." + profile + r"\[([0-9]+)\]", key)
+    return match.group(1) if match else None
+
+
 def preserve_local_fixture_default(projected):
     """Whether adding a fixture include would otherwise hide the authored default."""
     # An included profile is active in Spring Boot, so it makes Spring stop
     # using its defaults. Retain the explicitly selected local fixture only
     # when no authored active-profile selector was present.
-    normalized_keys = (re.sub(r"[_.\[\]-]", "", key).upper() for key in projected)
-    if not any(re.fullmatch(r"SPRINGPROFILESACTIVE[0-9]*", key) for key in normalized_keys):
-        scalar = projected.get("SPRING_PROFILES_DEFAULT")
-        indexed = {
-            key: value for key, value in projected.items()
-            if re.fullmatch(r"SPRING_PROFILES_DEFAULT_[0-9]+_?", key)
-        }
-        if scalar is not None and not indexed:
-            defaults = [profile.strip() for profile in scalar.split(",")]
-        elif scalar is None and indexed:
-            # Only trust the contiguous, unambiguous list that Spring binds.
-            defaults = []
-            for index in range(len(indexed)):
-                values = [indexed[key] for key in (
-                    f"SPRING_PROFILES_DEFAULT_{index}", f"SPRING_PROFILES_DEFAULT_{index}_",
-                ) if key in indexed]
-                if len(values) != 1:
-                    defaults = []
-                    break
-                defaults.append(values[0].strip())
-        else:
-            defaults = []
-        return "local-fixture" in defaults
-    return False
+    selectors = [(fixture_profile_selector(key, "default"), value) for key, value in projected.items()]
+    scalar = [value for index, value in selectors if index == ""]
+    indexed = [(index, value) for index, value in selectors if index not in (None, "")]
+    if len(scalar) > 1 or (scalar and indexed):
+        raise ValueError("Multiple fixture default-profile selectors")
+    defaults = []
+    if scalar:
+        defaults = [profile.strip() for profile in scalar[0].split(",")]
+    elif indexed:
+        values = dict(indexed)
+        if len(values) != len(indexed) or set(values) != {str(index) for index in range(len(indexed))}:
+            raise ValueError("Fixture default-profile indexes must be contiguous and unique")
+        defaults = [value.strip() for value in values.values()]
+    return "local-fixture" in defaults and not any(
+        fixture_profile_selector(key, "active") is not None for key in projected
+    )
 
 
 def _configure_runtime_catalog_reader(container, name, secret):
