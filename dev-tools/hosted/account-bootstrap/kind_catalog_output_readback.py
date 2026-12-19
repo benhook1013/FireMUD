@@ -166,6 +166,16 @@ def _catalog_family_ids(owner, catalog):
                 continue
             if state == "S2" and disposition == "NAMESPACE_MAPPING_BLOCKING":
                 resolved_owner_classes[identifier] = "S2"
+        if owner == "social-groups-service" and (
+            family.get("role") == "CATALOG" or family.get("freshDisposition") == "CATALOG_ONLY"
+        ):
+            if (family.get("role"), family.get("freshDisposition"), family.get("targetOwner")) != (
+                "CATALOG", "CATALOG_ONLY", "NONE",
+            ):
+                raise ValueError("Installed Social catalog-only family contradicts its owner classification")
+            non_payload.add(identifier)
+            blocking.add(identifier)
+            continue
         if owner == "social-groups-service" and family.get("freshDisposition") in (
             "GUILD_SUBJECT_TYPE_UNSUPPORTED",
             "SAGA_ADOPTER_UNRESOLVED",

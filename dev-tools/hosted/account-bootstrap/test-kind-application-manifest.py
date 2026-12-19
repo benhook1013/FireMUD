@@ -3,6 +3,7 @@
 
 import json
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,8 @@ from kind_application_manifest import (
     _configure_runtime_catalog_reader,
     _reject_authored_catalog_activation,
     build_kind_manifest,
+    fixture_profile_selector,
+    preserve_local_fixture_default,
     receiver_address_marker,
     volume_name,
 )
@@ -188,19 +191,23 @@ class KindApplicationManifestTest(unittest.TestCase):
         baseline = build_kind_manifest(
             "dev", self.rendered, self.mapping, self.inputs, repo_root="/fixture/repo", run_root="/fixture/run"
         )
+        baseline_snapshot = deepcopy(baseline)
         enabled = build_kind_manifest(
             "dev", self.rendered, self.mapping, self.inputs,
             repo_root="/fixture/repo", run_root="/fixture/run", enable_runtime_catalog_reads=True,
         )
-        self.assertEqual(len(baseline), len(enabled))
+        self.assertEqual(baseline, baseline_snapshot)
+        self.assertEqual(len(baseline_snapshot), len(enabled))
         readers = {
             "automation-scripting-service", "entity-management-service",
             "social-groups-service", "world-management-service",
         }
         observed = set()
-        for before, after in zip(baseline, enabled, strict=True):
+        for before, rendered in zip(baseline_snapshot, enabled, strict=True):
+            after = deepcopy(rendered)
             if after["kind"] == "Pod" and after["metadata"]["name"] in readers:
                 observed.add(after["metadata"]["name"])
+                self.assertNotIn("env", before["spec"]["containers"][0])
                 environment = after["spec"]["containers"][0].pop("env")
                 self.assertEqual([entry["name"] for entry in environment], ["SPRING_APPLICATION_JSON"])
                 self.assertEqual(
@@ -312,6 +319,16 @@ class KindApplicationManifestTest(unittest.TestCase):
                     self.assertEqual(override["name"], "SPRING_APPLICATION_JSON")
                     settings = json.loads(override["value"])
                     self.assertIs(settings["spring"]["grpc"]["server"]["ssl"]["enabled"], True)
+
+    def test_mixed_case_environment_profile_selectors_keep_their_boundaries(self):
+        self.assertEqual(fixture_profile_selector("Spring_Profiles_Active", "active"), "")
+        self.assertEqual(fixture_profile_selector("Spring_Profiles_Default", "default"), "")
+        self.assertIsNone(fixture_profile_selector("SpringProfiles_Active", "active"))
+        self.assertIsNone(fixture_profile_selector("Spring.Profiles.Active", "active"))
+        self.assertTrue(preserve_local_fixture_default({"Spring_Profiles_Default": "local-fixture"}))
+        self.assertFalse(preserve_local_fixture_default({
+            "Spring_Profiles_Active": "default", "SPRING_PROFILES_DEFAULT": "local-fixture",
+        }))
 
     def test_catalog_reader_preserves_explicit_default_only_fixture_profile(self):
         for profiles, included in (
