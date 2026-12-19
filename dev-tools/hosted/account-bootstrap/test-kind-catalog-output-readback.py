@@ -52,6 +52,20 @@ class GameSessionFreshEligibilityTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "blocking or unknown non-payload disposition"):
                     _catalog_family_ids("automation-scripting-service", {"families": [family]})
 
+    def test_social_unresolved_owner_blocks_replacement_qualification(self):
+        for role, disposition in (
+            ("GUILD_DEFINITION_ACL", "GUILD_SUBJECT_TYPE_UNSUPPORTED"),
+            ("GUILD_MEMBERSHIP_ACL", "GUILD_SUBJECT_TYPE_UNSUPPORTED"),
+            ("OPERATIONAL_EVIDENCE", "SAGA_ADOPTER_UNRESOLVED"),
+        ):
+            family = {"familyId": "owner_fact", "role": role, "freshDisposition": disposition,
+                      "targetOwner": "NONE"}
+            original = dict(family)
+            with self.subTest(role=role, disposition=disposition):
+                with self.assertRaisesRegex(ValueError, "Installed Social catalog requires owner resolution"):
+                    _catalog_family_ids("social-groups-service", {"families": [family]})
+                self.assertEqual(family, original)
+
     def test_entity_owner_binds_only_resolved_classes(self):
         families = [
             {"familyId": "owner_namespace", "stateClass": "S1", "freshDisposition": "PROVISIONAL_NAMESPACE"},
