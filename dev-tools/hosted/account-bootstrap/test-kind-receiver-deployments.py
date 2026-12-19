@@ -277,6 +277,21 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
 
 
+    def test_catalog_capture_pin_render_is_idempotent(self):
+        request = UUID(int=1)
+        for key in ("SPRING_PROFILES_DEFAULT", "SPRING_PROFILES_DEFAULT_0"):
+            with self.subTest(key=key):
+                authored = [{"name": key, "value": "local-fixture"}]
+                generated = catalog_capture_environment(request, environment=authored)
+                self.assertEqual(
+                    json.loads(generated["value"])["spring"]["profiles"]["include"],
+                    ["run-owned-kind-runtime-catalog", "local-fixture"],
+                )
+                self.assertEqual(
+                    catalog_capture_environment(request, environment=[*authored, generated]),
+                    generated,
+                )
+
     def test_catalog_writer_uses_kubernetes_uid_bound(self):
         for pod in self.pods.values():
             pod["metadata"]["namespace"] = "dev"

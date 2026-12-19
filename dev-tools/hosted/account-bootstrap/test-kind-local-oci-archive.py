@@ -64,6 +64,21 @@ class LocalOciArchiveTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "noncanonical field"):
                 _schema({"schemaVersion": 2, "subject": {"MediaType": _INDEX}}, media_type)
 
+    def test_present_subject_requires_complete_descriptor_shape(self):
+        subject = {"mediaType": MANIFEST, "digest": "sha256:" + "a" * 64, "size": 1}
+        for media_type in (_INDEX, MANIFEST):
+            _schema({"schemaVersion": 2}, media_type)
+            _schema({"schemaVersion": 2, "subject": subject}, media_type)
+            for key, message in (("mediaType", "mediaType"), ("digest", "digest"), ("size", "size")):
+                candidate = {k: v for k, v in subject.items() if k != key}
+                with self.subTest(media_type=media_type, missing=key):
+                    with self.assertRaisesRegex(ValueError, message):
+                        _schema({"schemaVersion": 2, "subject": candidate}, media_type)
+            for key, invalid in (("mediaType", ""), ("digest", 1), ("size", True), ("size", -1)):
+                with self.subTest(media_type=media_type, field=key, invalid=invalid):
+                    with self.assertRaisesRegex(ValueError, "OCI subject descriptor requires"):
+                        _schema({"schemaVersion": 2, "subject": {**subject, key: invalid}}, media_type)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -275,7 +290,12 @@ class LocalOciArchiveTest(unittest.TestCase):
             lambda document: _schema({"schemaVersion": 2, **document}, _INDEX),
             lambda document: _schema({"schemaVersion": 2, **document}, MANIFEST),
             _descriptor_field_spelling,
-            lambda document: _schema({"schemaVersion": 2, "subject": document}, _INDEX),
+            lambda document: _schema(
+                {"schemaVersion": 2, "subject": {
+                    "mediaType": MANIFEST, "digest": "sha256:" + "a" * 64, "size": 1, **document,
+                }},
+                _INDEX,
+            ),
         )
         for validate in validators:
             validate({})

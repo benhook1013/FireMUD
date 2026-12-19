@@ -26,6 +26,16 @@ _OWNERS = {
 }
 
 
+# The owner catalog explicitly distinguishes these retained facts from payload.
+_AUTOMATION_NON_PAYLOAD = {
+    "SOURCE": "SOURCE_ONLY",
+    "CONTROL": "CONTROL_ONLY",
+    "AUDIT": "AUDIT_ONLY",
+    "PROVENANCE": "PROVENANCE_ONLY",
+    "CATALOG": "CATALOG_ONLY",
+}
+
+
 @dataclass(frozen=True)
 class CatalogOutputReadback:
     request_id: UUID
@@ -141,9 +151,21 @@ def _catalog_family_ids(owner, catalog):
                 continue
             if state in ("S1", "S2", "S3"):
                 resolved_owner_classes[identifier] = state
-        if (owner == "automation-scripting-service" and family.get("stateClass") == "S2"
-                and family.get("freshDisposition") == "NAMESPACE_MAPPING_BLOCKING"):
-            resolved_owner_classes[identifier] = "S2"
+        if owner == "automation-scripting-service":
+            state = family.get("stateClass")
+            disposition = family.get("freshDisposition")
+            if state == "NOT_PAYLOAD":
+                role = family.get("role")
+                expected = _AUTOMATION_NON_PAYLOAD.get(role) if isinstance(role, str) else None
+                if expected is None or disposition != expected:
+                    raise ValueError("Installed Automation catalog contains a blocking or unknown non-payload disposition")
+                # Keep this fact in its exact source frame, not the replacement
+                # roster. No declarative label can turn it into payload or S3.
+                non_payload.add(identifier)
+                blocking.add(identifier)
+                continue
+            if state == "S2" and disposition == "NAMESPACE_MAPPING_BLOCKING":
+                resolved_owner_classes[identifier] = "S2"
         if _blocks_s3(owner, family):
             blocking.add(identifier)
         # The authenticated owner catalog, not the installation's proposed
