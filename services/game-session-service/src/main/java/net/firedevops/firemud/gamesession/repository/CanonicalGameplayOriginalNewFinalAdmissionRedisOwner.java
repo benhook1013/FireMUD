@@ -1817,8 +1817,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionRedisOwner {
             ? COMMAND_TIMEOUT_MILLIS
             : remainingCommandMillis.getAsLong();
     if (operationDeadline != null) {
-      long operationWaitMillis =
-          TimeUnit.NANOSECONDS.toMillis(operationDeadline.remainingNanos());
+      long operationWaitMillis = TimeUnit.NANOSECONDS.toMillis(operationDeadline.remainingNanos());
       if (operationWaitMillis <= 0) throw new OperationCommandBudgetExpired();
       remaining = Math.min(remaining, operationWaitMillis);
     }

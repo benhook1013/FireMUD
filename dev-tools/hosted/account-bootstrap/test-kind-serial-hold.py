@@ -1,4 +1,5 @@
 import hashlib
+import os
 import socket
 import unittest
 from collections import namedtuple
@@ -19,6 +20,11 @@ from kind_serial_hold import (
     serve_bound_until_terminal,
     serve_late_pinned_installation,
 )
+
+
+def _socket_test_directory():
+    # Keep the AF_UNIX path short without sharing a socket directory.
+    return TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
 
 
 class Listener:
@@ -97,6 +103,63 @@ class SerialHoldTest(unittest.TestCase):
             exact,
         )
 
+    def test_completion_while_accepting_does_not_dispatch_a_new_scope(self):
+        finished = Event()
+        exact = ("op", "digest", "committed")
+
+        class CompletingListener(Listener):
+            def accept(self):
+                finished.set()
+                return super().accept()
+
+        hold = Hold()
+        self.assertEqual(
+            _serve_serial(
+                CompletingListener(nullcontext()), hold, "op", "digest",
+                lambda: exact if finished.is_set() else None, 2, 0.25,
+                stop_admission=finished,
+            ),
+            exact,
+        )
+        self.assertEqual(hold.scopes, [])
+
+    def test_completion_stops_fresh_scope_but_drains_issued_scope(self):
+        artifact = b"ordinary inert fixture bytes"
+        digest = "sha256:" + sha256(artifact).hexdigest()
+        challenge = b"0" * 31 + b"1"
+
+        for finish_during_verification in (True, False):
+            with self.subTest(finish_during_verification=finish_during_verification):
+                finished = Event()
+                replies = []
+
+                class ScriptedConnection(nullcontext):
+                    def settimeout(self, value):
+                        pass
+
+                    def makefile(self, mode):
+                        return BytesIO(b"ACQUIRE\nCURRENT " + challenge + b"\nCLOSE " + challenge + b"\n")
+
+                    def sendall(self, reply):
+                        replies.append(reply)
+                        if not finish_during_verification and reply.startswith(b"OK "):
+                            finished.set()
+
+                def require_current():
+                    if finish_during_verification:
+                        finished.set()
+
+                hold = KindInstallationHold(artifact, digest, require_current)
+                hold.serve(ScriptedConnection(), stop_admission=finished)
+                self.assertTrue(finished.is_set())
+                self.assertFalse(hold.uncertain)
+                expected = [b"UNAVAILABLE\n"] if finish_during_verification else [
+                    f"OK {len(artifact)}\n".encode() + artifact,
+                    b"OK CURRENT " + challenge + b"\n",
+                    b"OK CLOSE " + challenge + b"\n",
+                ]
+                self.assertEqual(replies, expected)
+
     def test_two_clean_scopes_on_one_listener_then_exact_terminal(self):
         artifact = b"exact inert fixture bytes"
         digest = "sha256:" + hashlib.sha256(artifact).hexdigest()
@@ -153,7 +216,7 @@ class SerialHoldTest(unittest.TestCase):
 
     def test_uses_the_open_listener_after_the_owner_seals_its_inode(self):
         exact = ("op", "digest", "committed")
-        with TemporaryDirectory() as directory:
+        with _socket_test_directory() as directory:
             path = Path(directory).resolve() / "installation.sock"
             with private_hold_socket(path) as listener:
                 sealed_inode = path.lstat().st_ino
@@ -191,7 +254,7 @@ class SerialHoldTest(unittest.TestCase):
                 self._assert_quarantine_terminal(artifact, digest, exact, proof)
 
     def _assert_quarantine_terminal(self, artifact, digest, exact, proof):
-        with TemporaryDirectory() as directory:
+        with _socket_test_directory() as directory:
             path = Path(directory) / "installation.sock"
             custody = FixtureInstallationCustody("run", digest)
             reads = iter((True, False))
@@ -266,7 +329,7 @@ class SerialHoldTest(unittest.TestCase):
         digest = "sha256:" + sha256(artifact).hexdigest()
         exact = ("op", digest, "committed")
         custody = FixtureInstallationCustody("run")
-        with TemporaryDirectory() as directory:
+        with _socket_test_directory() as directory:
             path = Path(directory).resolve() / "installation.sock"
             seen = []
 

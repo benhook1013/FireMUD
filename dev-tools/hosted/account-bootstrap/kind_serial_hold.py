@@ -33,7 +33,7 @@ def serve_until_terminal(path, hold, *, operation_id, digest, verify_terminal, t
 
 
 def serve_bound_until_terminal(
-    listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5
+    listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5, stop_admission=None,
 ):
     """Serve the same private listener that the run owner verified before sealing.
 
@@ -41,7 +41,9 @@ def serve_bound_until_terminal(
     with the rest of the installed bindings before supplying the sealed hold.
     """
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
-    return _serve_serial(listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds)
+    return _serve_serial(
+        listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds, stop_admission=stop_admission,
+    )
 
 
 def serve_late_pinned_installation(
@@ -91,6 +93,7 @@ def serve_late_pinned_installation(
                         serve_bound_until_terminal,
                         listener, hold, operation_id=operation_id, digest=digest,
                         verify_terminal=lambda: terminal if finished.is_set() else None,
+                        stop_admission=finished,
                         total_seconds=total_seconds, idle_seconds=idle_seconds,
                     )
                     try:
@@ -120,7 +123,7 @@ def _observe_terminal(verify_terminal, operation_id, digest, deadline):
     return terminal
 
 
-def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, idle):
+def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, idle, *, stop_admission=None):
     deadline = time.monotonic() + total
     # Join the sole receiver worker before its socket or custody goes out of scope.
     # Socket interruption bounds exchanges, not a verifier doing external I/O.
@@ -138,13 +141,16 @@ def _serve_serial(listener, hold, operation_id, digest, verify_terminal, total, 
             except TimeoutError:
                 continue
             with connection:
+                if stop_admission is not None and stop_admission.is_set():
+                    continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 timer = Timer(remaining, _interrupt, args=(connection,))
                 timer.daemon = True
                 timer.start()
-                receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining))
+                admission = {} if stop_admission is None else {'stop_admission': stop_admission}
+                receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining), **admission)
                 try:
                     while terminal is None:
                         remaining = deadline - time.monotonic()
