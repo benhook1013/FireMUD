@@ -561,20 +561,56 @@ jobs:
               const prior = listings.flatMap(({data}) => data.workflow_runs ?? [])
                 .filter(run => run.id !== context.runId && run.display_title === title &&
                   run.path === ".github/workflows/runtime-images.yml" && run.status === "completed" &&
-                  run.repository?.full_name === `${context.repo.owner}/${context.repo.repo}`)
-                .sort((a, b) => a.created_at.localeCompare(b.created_at));
-              // Oldest first: later matches are often refreshes this step skipped.
-              for (const run of prior.slice(0, 20)) {
-                const {data} = await github.rest.actions.listJobsForWorkflowRun({
-                  ...context.repo, run_id: run.id, filter: "latest", per_page: 100,
+                  run.repository?.full_name === `${context.repo.owner}/${context.repo.repo}`);
+              // Do not suppress a refresh if the bounded inventory is ambiguous or incomplete.
+              const attempts = new Map();
+              for (const run of prior) {
+                if (!Number.isSafeInteger(run.id) || run.id <= 0 ||
+                    !Number.isSafeInteger(run.run_attempt) || run.run_attempt <= 0) return;
+                const previous = attempts.get(run.id);
+                if (previous && (previous.run_attempt !== run.run_attempt || previous.conclusion !== run.conclusion)) return;
+                attempts.set(run.id, run);
+              }
+              const candidates = [...attempts.values()].filter(run =>
+                run.conclusion === "success" || run.conclusion === "failure");
+              if (candidates.length > 20) return;
+              let latest;
+              for (const run of candidates) {
+                const {data} = await github.rest.actions.listJobsForWorkflowRunAttempt({
+                  ...context.repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100,
                   request: {signal: AbortSignal.timeout(10000)},
                 });
-                const smoke = (data.jobs ?? []).filter(job => /^PR Full-Stack Smoke /.test(job.name ?? ""));
-                if (smoke.length === 1 && smoke[0].status === "completed" && smoke[0].conclusion === "failure") {
-                  core.setOutput("failed_run", String(run.id));
-                  core.notice(`Exact merge ${merge} already failed full-stack Smoke in run ${run.id}; skipping this refresh. Re-run this run to force fresh proof.`);
-                  return;
-                }
+                if (!Array.isArray(data.jobs) || data.total_count !== data.jobs.length) return;
+                const jobs = data.jobs.filter(job => job.name === "PR Full-Stack Smoke (runtime-required=true)");
+                if (jobs.length !== 1) return;
+                const job = jobs[0];
+                if (job.run_id !== run.id || job.status !== "completed") return;
+                if (job.conclusion === "skipped" || job.conclusion === "cancelled") continue;
+                if (job.conclusion !== "success" && job.conclusion !== "failure") return;
+                if (!Array.isArray(job.steps)) return;
+                const step = name => {
+                  const matches = job.steps.filter(candidate => candidate.name === name);
+                  return matches.length === 1 && matches[0].status === "completed" ? matches[0] : undefined;
+                };
+                // The smoke step can be reported successful after continue-on-error.
+                // Use the downstream guards, not the enclosing job or raw step conclusion:
+                // export starts only after positive runtime qualification; diagnostics
+                // run only after the actual required runtime-smoke outcome is failure.
+                const smoke = step("Run credential-free full-stack smoke");
+                const exportStep = step("Export fixed-tag preview image artifact");
+                const diagnostics = step("Dump Docker Compose logs on failure");
+                const positive = ["success", "failure"].includes(exportStep?.conclusion);
+                const failed = job.conclusion === "failure" && diagnostics?.conclusion === "success";
+                if (job.conclusion === "success" && smoke?.conclusion === "skipped" && !positive && !failed) continue;
+                if (!smoke || !["success", "failure"].includes(smoke.conclusion) || positive === failed) return;
+                const completed = Date.parse(smoke.completed_at);
+                if (!Number.isFinite(completed)) return;
+                if (!latest || completed > latest.completed) latest = {run, completed, failed};
+                else if (completed === latest.completed && failed !== latest.failed) return;
+              }
+              if (latest?.failed) {
+                core.setOutput("failed_run", String(latest.run.id));
+                core.notice(`Exact merge ${merge} already failed full-stack Smoke in run ${latest.run.id}; skipping this refresh. Re-run this run to force fresh proof.`);
               }
             } catch (error) {
               core.warning(`Could not read earlier Smoke verdicts; running this refresh: ${error.message}`);
