@@ -294,6 +294,9 @@ def build_installed_play_manifest(
         if any(kind == "PersistentVolumeClaim" and claim not in prebound_claims
                for kind, claim in _inputs_for(old)):
             raise ValueError(f"{name} retained storage requires an exact prebound claim witness")
+        if any(kind in {"Secret", "ConfigMap"} and (kind, dependency) not in retained
+               for kind, dependency in _inputs_for(old)):
+            raise ValueError(f"{name} backing requires its inputs in the already-applied retained stages")
         expected = pods.pop(name)["spec"]["containers"][0]
         if (
             old["restartPolicy"] != "Never"
