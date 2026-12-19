@@ -217,6 +217,9 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
                           AND version IS DISTINCT FROM '1070'
                           AND version IS DISTINCT FROM '1070.1'
                           AND version IS DISTINCT FROM '1070.2'
+                          AND version IS DISTINCT FROM '1070.3'
+                          AND version IS DISTINCT FROM '1070.4'
+                          AND version IS DISTINCT FROM '1070.5'
                       ORDER BY installed_rank
                       """)
                   .getValues(0, String.class))

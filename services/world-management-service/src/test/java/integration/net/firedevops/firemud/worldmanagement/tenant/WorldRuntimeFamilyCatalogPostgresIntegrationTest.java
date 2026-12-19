@@ -84,7 +84,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       var evidence = f.owner().read(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(8);
+      assertThat(catalog.catalogEpoch()).isEqualTo(11);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -271,7 +271,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
         migration(f.source, f.schema, null).migrate();
         Request read = request();
         var original = f.owner().read(read);
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(8);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(11);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_option_probe"))
@@ -321,7 +321,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(8);
+      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(11);
     }
   }
 
@@ -330,7 +330,9 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = independentlyMigratedCurrentFixture()) {
       var catalog = f.owner().read(request()).catalog();
       for (String version :
-          List.of("1046", "1047", "1048", "1049", "1050", "1070", "1070.1", "1070.2")) {
+          List.of(
+              "1046", "1047", "1048", "1049", "1050", "1070", "1070.1", "1070.2", "1070.3",
+              "1070.4", "1070.5")) {
         for (String column : List.of("success", "script")) {
           Request read = request();
           var evidence = new Evidence(read, UUID.randomUUID(), catalog);
@@ -434,7 +436,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       Request read = request();
       var original = f.owner().read(read);
       long installedEpoch = original.catalog().catalogEpoch();
-      assertThat(installedEpoch).isEqualTo(8);
+      assertThat(installedEpoch).isEqualTo(11);
       long installedRows = f.count("world_runtime_family_catalog_epoch");
       assertThat(installedRows).isEqualTo(installedEpoch);
       long futureEpoch = installedEpoch + 1;

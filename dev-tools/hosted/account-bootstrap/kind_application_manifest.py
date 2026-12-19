@@ -69,7 +69,7 @@ RUNTIME_CATALOG_READERS = {
     "world-management-service",
 }
 RECEIVER_ENTRYPOINT = f"""attempt=0
-while [ "$attempt" -lt 240 ]; do
+while [ "$attempt" -lt 420 ]; do
   if {RECEIVER_MARKER_PRESENT} &&
     {RECEIVER_IP_MATCH} &&
     {RECEIVER_UID_MATCH}; then

@@ -190,6 +190,7 @@
           "ASSET_STORE_ENDPOINT",
           "ASSET_STORE_REGION",
           "ASSET_STORE_SECRET_KEY",
+          "FIREMUD_ACCOUNT_CANONICAL_REALM_ADMISSION_ENABLED",
           "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_ACKNOWLEDGEMENT_TIMEOUT_MILLIS",
           "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_COMMAND_TIMEOUT_MILLIS",
           "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_REQUIRED_LOCAL_AOF_COUNT",
@@ -227,6 +228,11 @@
           "FIREMUD_REDIS_COORD_PORT",
           "FIREMUD_REDIS_HOST",
           "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH",
+          "FIREMUD_SMOKE_COMPOSE_PROJECT_NAME",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+          "FIREMUD_SMOKE_RUN_ID",
           "FIREMUD_SMOKE_SEED_DEMO_ACCOUNT_ENABLED",
           "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
           "FLUENT_ELASTICSEARCH_HOST",
@@ -249,6 +255,18 @@
             "bind",
             "run:certificates/workloads/account-service",
             "/app/certs",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:authored-world-source",
+            "/app/run-owned-authored-world-source",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:initial-admission-capability.json",
+            "/app/run-owned-initial-admission-capability.json",
             "ro"
           ],
           [
@@ -405,6 +423,11 @@
           "FIREMUD_REDIS_COORD_PORT",
           "FIREMUD_REDIS_HOST",
           "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH",
+          "FIREMUD_SMOKE_COMPOSE_PROJECT_NAME",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+          "FIREMUD_SMOKE_RUN_ID",
           "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
           "FLUENT_ELASTICSEARCH_HOST",
           "FLUENT_ELASTICSEARCH_PORT",
@@ -424,6 +447,18 @@
             "bind",
             "run:certificates/workloads/entity-management-service",
             "/app/certs",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:authored-world-source",
+            "/app/run-owned-authored-world-source",
+            "ro"
+          ],
+          [
+            "bind",
+            "run:initial-admission-capability.json",
+            "/app/run-owned-initial-admission-capability.json",
             "ro"
           ]
         ],
@@ -552,6 +587,7 @@
           "FIREMUD_GRPC_CERT_CHAIN_PATH",
           "FIREMUD_GRPC_PLAINTEXT",
           "FIREMUD_GRPC_PRIVATE_KEY_PATH",
+          "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
           "FIREMUD_POSTGRES_DB",
           "FIREMUD_POSTGRES_HOST",
           "FIREMUD_POSTGRES_PASSWORD",
@@ -563,6 +599,7 @@
           "FIREMUD_REDIS_COORD_PORT",
           "FIREMUD_REDIS_HOST",
           "FIREMUD_REDIS_PORT",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
           "FIREMUD_SMOKE_SEED_DEMO_RUNTIME_ENABLED",
           "FLUENT_ELASTICSEARCH_HOST",
           "FLUENT_ELASTICSEARCH_PORT",
@@ -612,6 +649,7 @@
           "ASSET_STORE_SECRET_KEY",
           "FIREMUD_AUTH_JWT_SECRET",
           "FIREMUD_CANONICAL_GAMEPLAY_ROSTER_OWNER_READ_ENABLED",
+          "FIREMUD_CANONICAL_GAME_INSTANCE_LAUNCH_ASSOCIATION_OWNER_READ_ENABLED",
           "FIREMUD_DATABASE_ENABLED",
           "FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_ENABLED",
           "FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_PORT",

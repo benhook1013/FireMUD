@@ -103,7 +103,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(14);
+      assertThat(catalog.catalogEpoch()).isEqualTo(19);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -214,7 +214,12 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1065.2",
               "catalog-installation:1066",
               "catalog-installation:1066.1",
-              "catalog-installation:1067")
+              "catalog-installation:1067",
+              "catalog-installation:1070",
+              "catalog-installation:1071",
+              "catalog-installation:1071.1",
+              "catalog-installation:1071.2",
+              "catalog-installation:1071.3")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -229,7 +234,12 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1065.2:")
                   || identity.contains(":1066:")
                   || identity.contains(":1066.1:")
-                  || identity.contains(":1067:"));
+                  || identity.contains(":1067:")
+                  || identity.contains(":1070:")
+                  || identity.contains(":1071:")
+                  || identity.contains(":1071.1:")
+                  || identity.contains(":1071.2:")
+                  || identity.contains(":1071.3:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -345,7 +355,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(14);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(19);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -486,7 +496,12 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1065.2",
               "1066",
               "1066.1",
-              "1067")) {
+              "1067",
+              "1070",
+              "1071",
+              "1071.1",
+              "1071.2",
+              "1071.3")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -531,7 +546,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(14);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(19);
     }
   }
 
@@ -1323,6 +1338,112 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   && fact.identity().equals("catalog-installation:1067"));
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       migration(f.source, f.schema, f.history, "1067").validate();
+    }
+  }
+
+  @Test
+  void runOwnedFixtureAdmissionUpgradeRetainsPopulatedCatalogAndClassifiesCompletion() {
+    try (Fixture f = fixture("1066.1")) {
+      f.populatePredecessor();
+      String retainedInstances = f.rows(List.of("game_instances")).get("game_instances");
+
+      migration(f.source, f.schema, f.history, "1067").migrate();
+
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      """
+                      SELECT jsonb_agg(retained ORDER BY retained::text)::text
+                      FROM (
+                          SELECT to_jsonb(instance)-'stop_request_id'-'stop_expected_active_epoch' AS retained
+                          FROM game_instances instance
+                      ) retained_rows
+                      """)
+                  .get(0, String.class))
+          .isEqualTo(retainedInstances);
+      assertThat(
+              f.dsl.fetchCount(
+                  f.dsl
+                      .selectFrom("game_instances")
+                      .where(
+                          "stop_request_id IS NOT NULL OR stop_expected_active_epoch IS NOT NULL")))
+          .isZero();
+      var original = f.owner().capture(request());
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(14);
+      var before = f.rows(f.tables());
+      before.remove(f.history);
+      before.remove(CLASSIFICATIONS);
+      before.remove(EPOCHS);
+      before.remove("game_session_canonical_initial_admission_attempt");
+      var history = f.historyRows(false);
+      var classifications = f.classificationRows();
+      String priorEpochs =
+          "SELECT to_jsonb(e)::text||':'||xmin::text FROM "
+              + EPOCHS
+              + " e WHERE catalog_epoch<=14 ORDER BY catalog_epoch";
+      var epochs = f.dsl.fetch(priorEpochs).getValues(0, String.class);
+
+      migration(f.source, f.schema, f.history, "1070").migrate();
+
+      assertThat(f.rows(before.keySet())).isEqualTo(before);
+      assertThat(f.historyRows(false)).hasSize(history.size() + 1);
+      assertThat(f.historyRows(false).subList(0, history.size())).isEqualTo(history);
+      assertThat(f.classificationRows())
+          .containsAllEntriesOf(classifications)
+          .hasSize(classifications.size() + 1);
+      assertThat(f.dsl.fetch(priorEpochs).getValues(0, String.class)).isEqualTo(epochs);
+      assertThatThrownBy(() -> f.owner().readExact(original.request()))
+          .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+
+      var current = f.owner().capture(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(15);
+      assertThat(current.catalog().families())
+          .filteredOn(
+              item -> item.familyId().equals("game_session_run_owned_fixture_runtime_completion"))
+          .singleElement()
+          .satisfies(item -> {
+            assertThat(item.role()).isEqualTo(Role.PROVENANCE);
+            assertThat(item.stateClass()).isEqualTo(StateClass.NOT_PAYLOAD);
+            assertThat(item.freshDisposition()).isEqualTo(FreshDisposition.PROVENANCE_ONLY);
+            assertThat(item.retentionDisposition())
+                .isEqualTo(RetentionDisposition.OWNER_POLICY_RETAINED);
+          });
+      assertThat(f.count("game_session_run_owned_fixture_runtime_completion")).isZero();
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+      migration(f.source, f.schema, f.history, "1070").validate();
+    }
+  }
+
+  @Test
+  void remoteResultReceiptGuardRetainsTheInstalledRowsAndCatalogDispositions() {
+    try (Fixture f = fixture("1071.1")) {
+      f.dsl.execute(
+          """
+          INSERT INTO remote_followup_result (
+              tenant_id, result_id, coordinator_id, followup_id, origin_game_instance_id,
+              origin_region_id, origin_region_epoch, target_game_instance_id, target_region_id,
+              target_region_epoch, outcome, observed_at
+          ) VALUES (1, 'retained-result', 'coordinator', 'followup', 7, 'origin', 3,
+              9, 'target', 4, 'REMOTE_APPLIED', '2026-06-25T12:00:00Z')
+          """);
+      var original = f.owner().capture(request());
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(17);
+      var retained = f.rows(List.of("remote_followup_result"));
+      var dispositions = f.classificationRows();
+
+      migration(f.source, f.schema, f.history, "1071.2").migrate();
+
+      assertThat(f.rows(retained.keySet())).isEqualTo(retained);
+      assertThat(f.classificationRows()).isEqualTo(dispositions);
+      var current = f.owner().capture(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(18);
+      assertThat(current.catalog().schemaFacts())
+          .anyMatch(fact ->
+              fact.kind() == FactKind.TRIGGER
+                  && fact.identity()
+                      .equals("remote_followup_result.gs_remote_followup_result_immutable"));
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+      migration(f.source, f.schema, f.history, "1071.2").validate();
     }
   }
 

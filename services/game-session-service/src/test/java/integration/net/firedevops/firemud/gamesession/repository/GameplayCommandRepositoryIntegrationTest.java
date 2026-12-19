@@ -89,25 +89,16 @@ class GameplayCommandRepositoryIntegrationTest {
 
   @BeforeEach
   void cleanTable() {
-    String originalGuardState = humanRuntimeCompletionTruncateGuardState();
-    assertThat(originalGuardState).isIn("O", "A");
-
     transactionTemplate.executeWithoutResult(status -> {
-      dsl.execute(
-          "ALTER TABLE "
-              + HUMAN_RUNTIME_COMPLETION_TABLE
-              + " DISABLE TRIGGER "
-              + HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD);
-      assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo("D");
-      dsl.execute(
-          "TRUNCATE TABLE gameplay_command, gameplay_admission_pointer, tick_batch, tick_effect, "
-              + HUMAN_RUNTIME_COMPLETION_TABLE
-              + " RESTART IDENTITY CASCADE");
-      restoreHumanRuntimeCompletionTruncateGuard(originalGuardState);
-      assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo(originalGuardState);
+      dsl.deleteFrom(TICK_EFFECT).execute();
+      dsl.deleteFrom(TICK_BATCH).execute();
+      dsl.deleteFrom(GAMEPLAY_COMMAND).execute();
+      // Remove only this class's legacy pointers; canonical pointers are retained evidence.
+      dsl.deleteFrom(GAMEPLAY_ADMISSION_POINTER)
+          .where(DSL.field(DSL.name("representation_version"), Integer.class).eq(1))
+          .and(GAMEPLAY_ADMISSION_POINTER.LAST_UPDATED_BY.eq("test"))
+          .execute();
     });
-
-    assertThat(humanRuntimeCompletionTruncateGuardState()).isEqualTo(originalGuardState);
   }
 
   @Test
@@ -171,35 +162,24 @@ class GameplayCommandRepositoryIntegrationTest {
   }
 
   private String humanRuntimeCompletionTruncateGuardState() {
+    return truncateGuardState(
+        HUMAN_RUNTIME_COMPLETION_TABLE, HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD);
+  }
+
+  private String truncateGuardState(String table, String trigger) {
     List<String> states =
         dsl
             .fetch(
                 "SELECT tgenabled::text FROM pg_trigger "
                     + "WHERE tgrelid = CAST(? AS regclass) AND tgname = CAST(? AS name) "
                     + "AND NOT tgisinternal",
-                HUMAN_RUNTIME_COMPLETION_TABLE,
-                HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD)
+                table,
+                trigger)
             .stream()
             .map(record -> record.get(0, String.class))
             .toList();
     assertThat(states).hasSize(1);
     return states.getFirst();
-  }
-
-  private void restoreHumanRuntimeCompletionTruncateGuard(String state) {
-    String enableMode =
-        switch (state) {
-          case "O" -> "ENABLE";
-          case "A" -> "ENABLE ALWAYS";
-          default -> throw new IllegalArgumentException("Unsupported enabled trigger state");
-        };
-    dsl.execute(
-        "ALTER TABLE "
-            + HUMAN_RUNTIME_COMPLETION_TABLE
-            + " "
-            + enableMode
-            + " TRIGGER "
-            + HUMAN_RUNTIME_COMPLETION_TRUNCATE_GUARD);
   }
 
   @Test
