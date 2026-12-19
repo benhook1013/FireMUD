@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service;
 
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.util.Objects;
@@ -18,9 +19,21 @@ public final class LettuceInitialGameplayLoginConnectionProvider implements Auto
   private final AtomicBoolean closed = new AtomicBoolean();
 
   public LettuceInitialGameplayLoginConnectionProvider(RedisURI coordinationRedisUri) {
-    this.client =
+    this(
         PinnedRedisClient.create(
-            Objects.requireNonNull(coordinationRedisUri, "Explicit Coordination URI required"));
+            Objects.requireNonNull(coordinationRedisUri, "Explicit Coordination URI required")));
+  }
+
+  public LettuceInitialGameplayLoginConnectionProvider(
+      RedisURI coordinationRedisUri, SslOptions sslOptions) {
+    this(
+        PinnedRedisClient.create(
+            Objects.requireNonNull(coordinationRedisUri, "Explicit Coordination URI required"),
+            sslOptions));
+  }
+
+  private LettuceInitialGameplayLoginConnectionProvider(RedisClient client) {
+    this.client = Objects.requireNonNull(client);
   }
 
   public StatefulRedisConnection<byte[], byte[]> openPinnedConnection() {

@@ -7,6 +7,7 @@ import io.lettuce.core.RedisChannelHandler;
 import io.lettuce.core.RedisChannelWriter;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.SslOptions;
 import io.lettuce.core.StatefulRedisConnectionImpl;
 import io.lettuce.core.codec.RedisCodec;
 import io.lettuce.core.protocol.PushHandler;
@@ -29,8 +30,12 @@ import java.util.concurrent.TimeUnit;
 public class PinnedRedisClient extends RedisClient {
 
   protected PinnedRedisClient(ClientResources resources, RedisURI uri) {
+    this(resources, uri, SslOptions.builder().build());
+  }
+
+  private PinnedRedisClient(ClientResources resources, RedisURI uri, SslOptions sslOptions) {
     super(resources, uri);
-    setOptions(ClientOptions.builder().autoReconnect(false).build());
+    setOptions(ClientOptions.builder().autoReconnect(false).sslOptions(sslOptions).build());
   }
 
   private PinnedRedisClient() {
@@ -40,7 +45,12 @@ public class PinnedRedisClient extends RedisClient {
 
   /** A client with its own resources that connects to the given URI. */
   public static PinnedRedisClient create(RedisURI uri) {
-    return new PinnedRedisClient(null, Objects.requireNonNull(uri));
+    return create(uri, SslOptions.builder().build());
+  }
+
+  /** A client with its own resources and explicit TLS options for the given URI. */
+  public static PinnedRedisClient create(RedisURI uri, SslOptions sslOptions) {
+    return new PinnedRedisClient(null, Objects.requireNonNull(uri), sslOptions);
   }
 
   /** A client with its own resources; every connect names its URI. */

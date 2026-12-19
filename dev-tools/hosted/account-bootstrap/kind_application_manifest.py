@@ -70,9 +70,9 @@ RUNTIME_CATALOG_READERS = {
 }
 RECEIVER_ENTRYPOINT = f"""attempt=0
 while [ "$attempt" -lt 240 ]; do
-  if {RECEIVER_MARKER_PRESENT}; then
-    {RECEIVER_IP_MATCH}
-    {RECEIVER_UID_MATCH}
+  if {RECEIVER_MARKER_PRESENT} &&
+    {RECEIVER_IP_MATCH} &&
+    {RECEIVER_UID_MATCH}; then
     exec /usr/local/bin/start-service.sh
   fi
   attempt=$((attempt + 1))
@@ -327,8 +327,10 @@ def _reject_authored_catalog_activation(name: str, environment: dict) -> None:
             raise ValueError(f"{name} runtime catalog activation must come from the explicit fixture opt-in")
 
 
-def incompatible_fixture_spring_profile(key: str, value: str) -> bool:
+def incompatible_fixture_spring_profile(key: str, value: str, *, installed_signer: bool = False) -> bool:
     """Accept only the fixture's existing profile selectors, without rewriting them."""
+    if installed_signer and key == "SPRING_PROFILES_ACTIVE" and value == "installed-play-kind":
+        return False
     if key in RUNTIME_CATALOG_JVM_OPTIONS:
         return True
     normalized = re.sub(r"[_.\[\]-]", "", key).upper()

@@ -21,8 +21,15 @@ from uuid import UUID
 import yaml
 from kind_account_api_projection import AccountApiProjectionStage, verify_account_api_projection_stage
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
-from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_MARKER, RUNTIME_CATALOG_PROFILE, build_kind_manifest
+from kind_application_manifest import (
+    RECEIVER_COMMAND,
+    RECEIVER_IDENTITY_ENV,
+    RECEIVER_MARKER,
+    RUNTIME_CATALOG_PROFILE,
+    build_kind_manifest,
+)
 from kind_catalog_output_readback import CatalogOutputReadback, read_catalog_output
+from kind_fixed_demo_observers import FixedDemoObserverInput
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
@@ -33,6 +40,7 @@ from kind_installed_play_manifest import (
     _verify_catalog_bindings,
     _verify_no_catalog_capture_binding,
     build_installed_play_manifest,
+    installed_signer_environment,
     serve_installed_play_fixture,
 )
 from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInput, catalog_capture_environment
@@ -168,6 +176,149 @@ class InstalledPlayManifestTest(unittest.TestCase):
     def set_world_input(self, key, value):
         self.world_environment[key] = value
         self.rendered_world_environment[key] = value
+
+    def test_installed_signer_receivers_share_the_exact_immutable_claim(self):
+        capability = json.dumps(
+            {
+                "schema": "firemud.run-owned-initial-admission-fixture.v1",
+                "runId": "kind-run",
+                "composeProjectName": "owned-play",
+            }
+        ).encode()
+        spki = "b" * 64
+        environment = installed_signer_environment(capability, spki)
+        inputs = self.arguments["inputs"]
+        file = "initial-admission-capability.json"
+        (volume,) = [
+            volume for volume in inputs["podVolumes"]["game-session-service"]
+            if any(item["key"] == file for item in volume.get("secret", {}).get("items", []))
+        ]
+        (item,) = volume["secret"]["items"]
+        item["mode"] = 0o444
+        (source,) = [obj for obj in inputs["resources"] if obj["metadata"]["name"] == volume["name"]]
+        source.setdefault("stringData", {})[file] = capability.decode()
+        pins = self.arguments["receiver_inputs"]
+        for workload, fields in environment.items():
+            entries = [*pins[workload].literal_env, *({"name": key, "value": value} for key, value in fields.items())]
+            if workload == "game-session-service":
+                config = {
+                    "algorithm": "RS256", "jwksUri": "https://fixture.invalid/jwks",
+                    "maxCacheAgeSeconds": 60,
+                    "profiles": [{"tokenProfile": "game-session-account-delegation", "audience": "account-service"}],
+                }
+                entries[0] = {**entries[0], "value": json.dumps(config, sort_keys=True, separators=(",", ":"))}
+            digest = sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            pins[workload] = replace(pins[workload], literal_env=entries, literal_env_sha256=digest)
+
+        with self.assertRaisesRegex(ValueError, "independent run and Account leaf pins"):
+            build_installed_play_manifest(**self.arguments)
+        arguments = {**self.arguments, "signer_capability": capability, "account_leaf_spki_sha256": spki}
+        with self.assertRaisesRegex(ValueError, "retained, empty public JWKS ConfigMap"):
+            build_installed_play_manifest(**arguments)
+        public_jwks = {
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "jwt-jwks", "namespace": "dev"},
+            "data": {"jwks.json": '{"keys":[]}'},
+        }
+        arguments["retained_stages"] = (
+            *arguments["retained_stages"], yaml.safe_dump(public_jwks, explicit_start=True).encode(),
+        )
+        with self.assertRaisesRegex(ValueError, "Account reader group from its built image"):
+            build_installed_play_manifest(**arguments)
+        arguments["account_signer_reader_gid"] = 999
+        with self.assertRaisesRegex(ValueError, "differs from the pinned launcher environment"):
+            build_installed_play_manifest(**arguments)
+        arguments["account_signer_reader_gid"] = 27001
+        game_pin = pins["game-session-service"]
+        for value in (game_pin.literal_env[0]["value"].replace('"maxCacheAgeSeconds":60', '"maxCacheAgeSeconds":30'),
+                      "/app/fixture.json"):
+            entries = [{**game_pin.literal_env[0], "value": value}, *game_pin.literal_env[1:]]
+            digest = sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            invalid_receivers = {**pins, "game-session-service": replace(
+                game_pin, literal_env=entries, literal_env_sha256=digest,
+            )}
+            with self.assertRaisesRegex(ValueError, "verifier cache must match the inventory policy"):
+                build_installed_play_manifest(**{**arguments, "receiver_inputs": invalid_receivers})
+        account = pins["account-service"]
+        literals = [*account.literal_env, {"name": "SPRING_PROFILES_INCLUDE_0", "value": "local-fixture"}]
+        alternate = replace(
+            account, literal_env=literals,
+            literal_env_sha256=sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        )
+        with self.assertRaisesRegex(ValueError, "account-service installed signer requires its exact authored"):
+            build_installed_play_manifest(**{
+                **arguments, "receiver_inputs": {**pins, "account-service": alternate},
+            })
+        manifest = build_installed_play_manifest(**arguments)
+        receivers = {
+            name: yaml.safe_load(manifest.workload_stages[name])["spec"]["template"]["spec"]
+            for name in pins
+        }
+        self.assertEqual(receivers["account-service"]["securityContext"]["fsGroup"], 27001)
+        account = receivers["account-service"]
+        signer_mount, = [item for item in account["containers"][0]["volumeMounts"]
+                         if item["mountPath"] == "/var/run/secrets/firemud/jwt"]
+        signer_volume, = [item for item in account["volumes"] if item["name"] == signer_mount["name"]]
+        self.assertIs(signer_mount["readOnly"], True)
+        self.assertIs(signer_volume["persistentVolumeClaim"]["readOnly"], True)
+        source_volume, = [item for item in inputs["podVolumes"]["account-service"]
+                          if item["name"] == signer_mount["name"]]
+        self.assertEqual(
+            signer_volume["persistentVolumeClaim"]["claimName"], source_volume["persistentVolumeClaim"]["claimName"],
+        )
+        self.assertNotIn("readOnly", source_volume["persistentVolumeClaim"])
+        for workload, spec in receivers.items():
+            (container,) = spec["containers"]
+            self.assertEqual(container["env"][:2], RECEIVER_IDENTITY_ENV)
+            self.assertIn({"name": "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED", "value": "false"}, container["env"])
+            self.assertEqual(next(mount for mount in container["volumeMounts"] if mount["name"] == volume["name"]), {
+                "name": volume["name"], "mountPath": "/app/run-owned-initial-admission-capability.json",
+                "readOnly": True, "subPath": file,
+            })
+            self.assertEqual(next(item for item in spec["volumes"] if item["name"] == volume["name"]), volume, workload)
+            (public_mount,) = [
+                mount for mount in container["volumeMounts"] if mount["mountPath"] == "/var/run/secrets/firemud/jwks"
+            ]
+            self.assertEqual(next(item for item in spec["volumes"] if item["name"] == public_mount["name"]), {
+                "name": public_mount["name"], "configMap": {"name": "jwt-jwks", "defaultMode": 0o444},
+            })
+
+        request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
+        catalog_pv, catalog_claim = shared_backing_declarations("dev", "node", catalog_output=True)[-1]
+        game = pins["game-session-service"]
+        capture = catalog_capture_environment(request)
+        entries = [*game.literal_env, *(entry for entry in capture if entry not in game.literal_env)]
+        combined = dict(
+            arguments,
+            retained_stages=(*arguments["retained_stages"],
+                            yaml.safe_dump_all((catalog_pv, catalog_claim), explicit_start=True).encode()),
+            prebound_claims={**arguments["prebound_claims"], CATALOG_OUTPUT_CLAIM: PreboundClaim(
+                catalog_pv["metadata"]["name"], "catalog-pv-uid", "catalog-claim-uid", "node-uid",
+            )},
+            receiver_inputs={**pins, "game-session-service": replace(
+                game, literal_env=entries,
+                literal_env_sha256=sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+            )},
+            catalog_capture_request_id=request, world_socket_owner_uid=10001, catalog_writer_uid=10001,
+        )
+        staged = build_installed_play_manifest(**combined)
+        game_spec = yaml.safe_load(staged.workload_stages["game-session-service"])["spec"]["template"]["spec"]
+        game_env = game_spec["containers"][0]["env"]
+        self.assertTrue(all(entry in game_env for entry in capture))
+        self.assertIn({"name": "SPRING_PROFILES_ACTIVE", "value": "installed-play-kind"}, game_env)
+        self.assertTrue(_uses_catalog_output_claim(game_spec))
+        with self.assertRaisesRegex(ValueError, "fixture-only Spring profiles"):
+            build_installed_play_manifest(**{
+                key: value for key, value in combined.items()
+                if key not in {"signer_capability", "account_leaf_spki_sha256", "account_signer_reader_gid"}
+            })
+
+        source["stringData"][file] = capability.decode() + "\n"
+        with self.assertRaisesRegex(ValueError, "capability mode or bytes differ"):
+            build_installed_play_manifest(**arguments)
+        source["stringData"][file] = capability.decode()
+        item["mode"] = 0o644
+        with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
+            build_installed_play_manifest(**arguments)
 
     def test_stage_order_preserves_retained_and_application_bytes(self):
         manifest = build_installed_play_manifest(**self.arguments)
@@ -397,7 +548,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
         }
         receivers = dict(self.arguments["receiver_inputs"])
         previous = receivers["game-session-service"]
-        environment = [*previous.literal_env, catalog_capture_environment(request)]
+        environment = [*previous.literal_env, *catalog_capture_environment(request)]
         receivers["game-session-service"] = replace(
             previous,
             literal_env=environment,
@@ -449,7 +600,77 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 catalog_capture_request_id=request, world_socket_owner_uid=10001, catalog_writer_uid=10001,
             )
 
+        del config["SPRING_PROFILES_ACTIVE_0"]
+        del source["SPRING_PROFILES_ACTIVE_0"]
         self.assertFalse(_uses_catalog_output_claim(world["spec"]))
+
+        arguments = dict(
+            self.arguments, retained_stages=retained, prebound_claims=claims, receiver_inputs=receivers,
+            catalog_capture_request_id=request, world_socket_owner_uid=10001, catalog_writer_uid=10001,
+        )
+        observers = {}
+        for name in ("automation-scripting-service", "social-groups-service"):
+            raw = json.dumps({
+                "schema": "firemud-fixed-demo-catalog-observer/v1", "workload": name, "namespace": "dev",
+                "runId": "fixed-demo", "catalogRequestId": str(request),
+                "database": "firemud", "databaseId": 10, "sqlSchema": "public", "schemaId": 20,
+                "schemaOwnerId": 30, "login": "observer", "loginId": 40, "relationIds": {"example": 50},
+            }).encode()
+            observers[name] = FixedDemoObserverInput(
+                raw, {
+                    **dict.fromkeys(("ca.crt", "client.crt", "client.key"), "unit-test-data"),
+                    "password": "p" * 32,
+                },
+            )
+        automation = observers["automation-scripting-service"]
+        missing = json.loads(automation.binding)
+        del missing["databaseId"]
+        with self.assertRaisesRegex(ValueError, "binding does not match"):
+            build_installed_play_manifest(**arguments, fixed_demo_observers={
+                **observers, "automation-scripting-service": replace(automation, binding=json.dumps(missing).encode()),
+            })
+        social = observers["social-groups-service"]
+        with self.assertRaisesRegex(ValueError, "observer startup grammar"):
+            build_installed_play_manifest(**arguments, fixed_demo_observers={
+                **observers, "social-groups-service": replace(
+                    social, private_files={**social.private_files, "password": "p" * 32 + "\n"},
+                ),
+            })
+        fixed = build_installed_play_manifest(**arguments, fixed_demo_observers=observers)
+        self.assertEqual(fixed.workload_stages.keys(), manifest.workload_stages.keys())
+        staged_inputs = {
+            (obj["kind"], obj["metadata"]["name"]): obj for obj in yaml.safe_load_all(fixed.input_stage)
+        }
+        for name, source in observers.items():
+            original = yaml.safe_load(manifest.workload_stages[name])["spec"]
+            spec = yaml.safe_load(fixed.workload_stages[name])["spec"]
+            container, = spec["containers"]
+            self.assertEqual(container["image"], original["containers"][0]["image"])
+            port, = container["ports"]
+            self.assertEqual(port["containerPort"], 6565)
+            self.assertIn(port, original["containers"][0]["ports"])
+            endpoint, = staged_inputs["Service", name]["spec"]["ports"]
+            self.assertEqual(endpoint["targetPort"], port["name"])
+            self.assertNotIn("envFrom", container)
+            self.assertFalse(spec["automountServiceAccountToken"])
+            self.assertNotIn("serviceAccountName", spec)
+            self.assertEqual(
+                {vol["name"] for vol in spec["volumes"]}, {"configuration", "private-inputs", "temporary"},
+            )
+            self.assertIn(
+                {"name": "FIREMUD_SMOKE_FIXED_DEMO_OBSERVER_BINDING_SHA256",
+                 "value": "sha256:" + sha256(source.binding).hexdigest()}, container["env"],
+            )
+            self.assertTrue(staged_inputs["Secret", f"{name}-fixed-demo"]["immutable"])
+            self.assertNotIn(("Secret", self.arguments["inputs"]["environment"][name]), staged_inputs)
+        with self.assertRaisesRegex(ValueError, "requires both observers"):
+            build_installed_play_manifest(
+                **arguments, fixed_demo_observers={"automation-scripting-service": observers["automation-scripting-service"]},
+            )
+        with self.assertRaisesRegex(ValueError, "does not match the installation"):
+            build_installed_play_manifest(
+                **arguments, fixed_demo_observers=dict.fromkeys(observers, observers["automation-scripting-service"]),
+            )
 
     def test_world_socket_claim_validation_includes_retained_data_pods(self):
         with self.assertRaisesRegex(ValueError, "postgres.*exclusive World socket claim"):
@@ -844,9 +1065,9 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 if abort_test.is_set():
                     raise RuntimeError("Fixture test stopped before obtaining terminal evidence")
                 if committed.is_set():
-                    evidence = ("operation", pin.read_text().strip(), "committed")
+                    terminal = ("operation", pin.read_text().strip(), "committed")
                     terminal_observed.set()
-                    return evidence
+                    return terminal
                 return None
 
             class ObserveReceiverJoin(ThreadPoolExecutor):

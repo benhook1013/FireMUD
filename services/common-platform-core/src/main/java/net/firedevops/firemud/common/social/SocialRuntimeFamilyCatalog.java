@@ -35,7 +35,8 @@ public final class SocialRuntimeFamilyCatalog {
     ACCOUNT_IDENTITY_CARRIER,
     OPERATIONAL_EVIDENCE,
     MIGRATION_HISTORY,
-    CATALOG
+    CATALOG,
+    SOCIAL_FACTION_STATE
   }
 
   /**
@@ -53,13 +54,15 @@ public final class SocialRuntimeFamilyCatalog {
     ACCOUNT_IDENTITY_CARRIER_ONLY,
     SAGA_ADOPTER_UNRESOLVED,
     MIGRATION_HISTORY_ONLY,
-    CATALOG_ONLY
+    CATALOG_ONLY,
+    SOCIAL_FACTION_STORAGE_ADOPTION_UNPROVEN
   }
 
   public enum TargetOwner {
     NONE,
     ACCOUNT_SERVICE,
-    ENTITY_MANAGEMENT_SERVICE
+    ENTITY_MANAGEMENT_SERVICE,
+    SOCIAL_GROUPS_SERVICE
   }
 
   public enum ContractGap {
@@ -122,6 +125,7 @@ public final class SocialRuntimeFamilyCatalog {
             case SAGA_ADOPTER_UNRESOLVED -> Role.OPERATIONAL_EVIDENCE;
             case MIGRATION_HISTORY_ONLY -> Role.MIGRATION_HISTORY;
             case CATALOG_ONLY -> Role.CATALOG;
+            case SOCIAL_FACTION_STORAGE_ADOPTION_UNPROVEN -> Role.SOCIAL_FACTION_STATE;
           };
       if (role != expectedRole)
         throw new IllegalArgumentException("Contradictory family disposition");
@@ -129,6 +133,7 @@ public final class SocialRuntimeFamilyCatalog {
           switch (freshDisposition) {
             case ENTITY_VALUE_OWNERSHIP_DRIFT_BLOCKING -> TargetOwner.ENTITY_MANAGEMENT_SERVICE;
             case ACCOUNT_IDENTITY_CARRIER_ONLY -> TargetOwner.ACCOUNT_SERVICE;
+            case SOCIAL_FACTION_STORAGE_ADOPTION_UNPROVEN -> TargetOwner.SOCIAL_GROUPS_SERVICE;
             default -> TargetOwner.NONE;
           };
       if (targetOwner != expectedOwner) {
