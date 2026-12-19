@@ -25,6 +25,7 @@ import net.firedevops.firemud.gamesession.service.InitialAdmissionBindOwnerProof
 import net.firedevops.firemud.gamesession.service.InitialAdmissionBindOwnerService;
 import net.firedevops.firemud.gamesession.service.InitialAdmissionBindRequest;
 import net.firedevops.firemud.gamesession.service.RunOwnedInitialLaunchResult;
+import net.firedevops.firemud.gamesession.service.RunOwnedWorldActivationUncertainException;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.InitialAdmissionBindHold;
 import net.firedevops.firemud.worldmanagement.v1.InitialAdmissionBindHoldStatus;
@@ -54,6 +55,8 @@ public final class RunOwnedInitialAdmissionFixtureCoordinator {
   private final InitialAdmissionBindOwnerService ownerService;
   private final WorldManagementClient worldManagementClient;
   private final AtomicInteger attempts = new AtomicInteger();
+  // Accessed only by the scheduled invocation holding inProgress.
+  private boolean finalActivationRetryAllowed;
   private final AtomicBoolean inProgress = new AtomicBoolean();
   private final AtomicBoolean finished = new AtomicBoolean();
   private final AtomicReference<RunOwnedInitialAdmissionFixtureCapability> acceptedCapability =
@@ -89,7 +92,7 @@ public final class RunOwnedInitialAdmissionFixtureCoordinator {
       return;
     }
     int attempt = attempts.incrementAndGet();
-    if (attempt > MAX_ATTEMPTS) {
+    if (attempt > MAX_ATTEMPTS + (finalActivationRetryAllowed ? 1 : 0)) {
       finished.set(true);
       inProgress.set(false);
       return;
@@ -127,7 +130,12 @@ public final class RunOwnedInitialAdmissionFixtureCoordinator {
       }
     } catch (RuntimeException exception) {
       SafeDiagnostic diagnostic = safeDiagnostic(exception);
-      if (attempt >= MAX_ATTEMPTS) {
+      if (attempt == MAX_ATTEMPTS
+          && exception instanceof RunOwnedWorldActivationUncertainException) {
+        finalActivationRetryAllowed = true;
+        logger.warn(
+            "Final fixture activation response is uncertain; one exact scheduled retry remains.");
+      } else if (attempt >= MAX_ATTEMPTS) {
         finished.set(true);
         logger.error(
             "Run-owned initial-admission fixture did not reach a verified terminal result after"
@@ -148,6 +156,9 @@ public final class RunOwnedInitialAdmissionFixtureCoordinator {
             diagnostic.message());
       }
     } finally {
+      if (attempt > MAX_ATTEMPTS) {
+        finished.set(true);
+      }
       inProgress.set(false);
     }
   }
