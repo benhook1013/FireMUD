@@ -3,9 +3,9 @@ name: Cancel Superseded PR Runs
 # The required-gate workflows group PR runs by their exact PR/base/head tuple, so
 # a late or out-of-order event can never cancel the current comparison. That
 # grouping also stops a new push from cancelling the previous head's runs. This
-# workflow restores that: once a new head is the live PR head, it cancels the
-# older gate runs of earlier heads. It never cancels a run for the live head
-# (including same-head runs against another base), a push run, or a newer run.
+# workflow targets older PR gate runs for earlier heads, not push or newer runs.
+# The live-head recheck before each cancellation is best-effort: the head can
+# change between the read and the cancel, making the targeted head live again.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
