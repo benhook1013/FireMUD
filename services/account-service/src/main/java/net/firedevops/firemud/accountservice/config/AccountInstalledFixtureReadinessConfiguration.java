@@ -26,6 +26,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksTrust
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeService;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.InventoryUnavailableException;
+import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.security.GrpcAuthProperties;
@@ -39,6 +40,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
 import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -72,6 +74,10 @@ class AccountInstalledFixtureReadinessConfiguration {
           AccountJwtReadinessProbeOwnerServiceGrpc.getGetCurrentReadinessReceiverMetadataMethod()
               .getFullMethodName(),
           "game-session-service");
+
+  AccountInstalledFixtureReadinessConfiguration(Environment environment) {
+    CommonSecurityAutoConfiguration.requireInstalledAccountSignerFixture(environment);
+  }
 
   @Bean
   AccountInstalledFixtureScope accountInstalledFixtureScope(
