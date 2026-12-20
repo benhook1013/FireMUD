@@ -64,7 +64,8 @@ class AccountGameplayAdmissionOriginalAckReceiptCommitExecutorTest {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"0/0", "0/00000000", "00/12345678", "0/001", "0/012345678", "0/abc", " 0/1"})
+  @ValueSource(
+      strings = {"0/0", "0/00000000", "00/12345678", "0/001", "0/012345678", "0/abc", " 0/1"})
   void rejectsZeroAndInvalidPostgresWalFenceOutput(String fence) {
     assertThat(AccountGameplayAdmissionOriginalAckReceiptRepository.validWalUpperFence(fence))
         .isFalse();
