@@ -169,5 +169,4 @@ def build_coordination_owner(
         owned_backing,
         owner_images,
     )
-    owner()
     return owner

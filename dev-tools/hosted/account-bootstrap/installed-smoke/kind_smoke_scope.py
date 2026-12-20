@@ -120,7 +120,24 @@ def create_installed_smoke_scope(root, kind, node_image):
         raise RuntimeError("Installed Smoke did not create the expected native node")
     kubectl = ("kubectl", "--kubeconfig", str(kubeconfig), "--context", f"kind-{run}")
     status = _read_json((*kubectl, "get", "node", node, "-o", "json"))
-    namespace = _read_json((*kubectl, "create", "namespace", "dev", "-o", "json"))
+    try:
+        namespace = _read_json((*kubectl, "create", "namespace", "dev", "-o", "json"))
+    except Exception as namespace_error:
+        # Even an ambiguous reply cannot hand off ownership: no scope can
+        # leave this function until successful namespace creation and setup.
+        try:
+            container_id = observed["Id"]
+            if not isinstance(container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+                raise RuntimeError("Smoke setup did not capture an exact native node ID")
+            owner = {"cluster": run, "node": node, "containerId": container_id}
+            volume = capture_cleanup_volume(owner)
+            delete_completed_smoke_scope(owner, volume)
+            verify_smoke_scope_disposed(owner, volume)
+        except Exception as cleanup_error:
+            namespace_error.add_note(f"Native scope setup cleanup could not be confirmed ({type(cleanup_error).__name__}).")
+        else:
+            namespace_error.add_note("The runner-owned native scope was disposed before installation.")
+        raise
     scope = InstalledSmokeScope(
         root,
         kind,

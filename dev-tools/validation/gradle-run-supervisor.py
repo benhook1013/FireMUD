@@ -350,7 +350,8 @@ class Supervisor:
         if self.wait not in {"0", "1"}:
             raise ValueError("FIREMUD_LOCK_GRADLE_WAIT must be 0 or 1")
         self.wait_seconds = positive_env("FIREMUD_LOCK_GRADLE_WAIT_SECONDS", 300)
-        self.run_seconds = positive_env("FIREMUD_LOCK_GRADLE_RUN_SECONDS", 7200) if self.local else None
+        run_budget = "FIREMUD_LOCK_GRADLE_RUN_SECONDS" if self.local else "FIREMUD_LOCK_GRADLE_CI_RUN_SECONDS"
+        self.run_seconds = positive_env(run_budget, 7200) if self.local or run_budget in os.environ else None
         self.grace_seconds = positive_env("FIREMUD_LOCK_GRADLE_CANCEL_SECONDS", 30) if self.local else 30
         self.wrapper_start = args.wrapper_start
         if not self.wrapper_start.isdecimal() or not alive(args.wrapper_pid, self.wrapper_start):
