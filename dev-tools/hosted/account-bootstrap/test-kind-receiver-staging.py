@@ -1,9 +1,13 @@
 """Bounded safe visibility checks for already pinned receiver lineages."""
 
+import ast
+import hashlib
+import json
 import sys
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
@@ -208,6 +212,158 @@ class InitialReceiverStageTest(unittest.TestCase):
         bad["spec"]["template"]["metadata"]["finalizers"] = ["example.test/not-authored"]
         with self.assertRaisesRegex(ValueError, "ReplicaSet diverges"):
             InitialReceiverStage(self.workload).observe(self.deployment, [bad], [])
+
+class CatalogMarkerOrderingTest(unittest.TestCase):
+    def test_same_private_mount_and_receiver_are_rechecked_before_marker(self):
+        source = Path(__file__).with_name("installed-smoke") / "kind_smoke_receivers.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        # Load the actual callables without the launcher's top-level I/O.
+        names = {"qualify_lineages", "release_game_session"}
+        functions = [node for node in module.body if getattr(node, "name", None) in names]
+        self.assertEqual({node.name for node in functions}, names)
+        orchestrator = ast.parse(source.with_name("run_installed_smoke.py").read_text(encoding="utf-8"))
+        entry = next(node for node in orchestrator.body if getattr(node, "name", "") == "qualify_installed_smoke")
+        operations = [
+            (node.lineno, node.args[3].value)
+            for node in ast.walk(entry)
+            if isinstance(node, ast.Call)
+            and getattr(node.func, "id", None) == "stage_script"
+            and len(node.args) >= 4
+            and getattr(node.args[2], "value", None) == "kind_smoke_receivers.py"
+            and getattr(node.args[3], "value", None) in {"qualify", "release-game-session"}
+        ]
+        self.assertEqual([argument for _, argument in sorted(operations)], ["qualify", "release-game-session"])
+        account, game = "account-service", "game-session-service"
+        workloads = (account, game)
+        events, files = [], {}
+        catalog_path = "/var/lib/firemud-fixture/dev/runtime-catalog-output"
+        mount_path = "/run/firemud-kind-runtime-catalog"
+        jwks = json.dumps({"keys": ["inert-fixture"]})
+        catalog_mode = "2770"
+        pods = {
+            work: {
+                "metadata": {"name": work, "uid": work + "-pod", "ownerReferences": [
+                    {"uid": work + "-rs", "controller": True},
+                ]},
+                "status": {"podIP": ip, "containerStatuses": [
+                    {"containerID": work + "-container", "state": {"running": {}}, "ready": True},
+                ]},
+                "spec": {"nodeName": "fixture-node", "containers": [{"image": work + "-image"}]},
+            }
+            for work, ip in zip(workloads, ("192.0.2.1", "192.0.2.2"), strict=True)
+        }
+        files["images.json"] = json.dumps({work: work + "-image" for work in workloads})
+        files["env-digests.json"] = json.dumps(dict.fromkeys(workloads, "fixture-env"))
+        files["account-signer-scope.json"] = json.dumps({"expectedClusterIncarnationUid": "fixture"})
+        home = _RecordedFiles(files, events)
+
+        def get(*args):
+            kind, selector = args[-2:]
+            if kind == "namespace" or kind == "node":
+                return {"metadata": {"uid": kind + "-uid"}}
+            if kind == "deployment":
+                return {"metadata": {"uid": selector + "-dep", "generation": 1},
+                        "spec": {"selector": {"matchLabels": {"app": selector}}}}
+            if kind == "pvc":
+                return {"metadata": {"uid": "claim-uid"}, "spec": {"volumeName": "volume"},
+                        "status": {"phase": "Bound"}}
+            if kind == "pv":
+                return {"metadata": {"uid": "volume-uid"},
+                        "spec": {"local": {"path": catalog_path}, "claimRef": {"uid": "claim-uid"}}}
+            if kind == "pod" and selector == game:
+                events.append(("release-pod", pods[game]["metadata"]["uid"]))
+                return pods[game]
+            if kind == "configmap":
+                if selector == "kube-root-ca.crt":
+                    return {"data": {"ca.crt": "synthetic-ca"}}
+                if selector == "jwt-jwks":
+                    return {"data": {"jwks.json": jwks}}
+            if kind == "-l":
+                work = selector.split("=", 1)[1]
+                if args[-3] == "rs":
+                    return {"items": [{"metadata": {"name": work + "-rs", "uid": work + "-rs",
+                                                       "labels": {"pod-template-hash": "template"}},
+                                       "spec": {"replicas": 1}}]}
+                if args[-3] == "pods":
+                    return {"items": [pods[work]]}
+            self.fail(f"unexpected synthetic observation: {args!r}")
+
+        def run(command, *_args, **_kwargs):
+            nonlocal catalog_mode
+            if command[:2] == ["docker", "inspect"]:
+                return '[{"Id":"fixture-node","State":{"Running":true}}]'
+            if command[-3:-1] == ["chmod", "00700"] and command[-1] == catalog_path:
+                events.append(("restore", catalog_mode))
+                catalog_mode = "700"
+                return ""
+            if command[-1] in {catalog_path, mount_path} and "stat" in command:
+                events.append(("mount", catalog_mode, command[-1]))
+                return f"5:8:1000:10001:{catalog_mode}:directory\n"
+            if command[-2:] == ["catalog-absence", catalog_path]:
+                return "absent-directory-entry\n"
+            if command[-1].endswith("jwks.json"):
+                return jwks
+            if command[-1].endswith(("initial-login-coordination-hold", "firemud-kind-coordination")):
+                return "2:3:1000:700"
+            self.fail(f"unexpected synthetic process callback: {command!r}")
+
+        receiver = SimpleNamespace(name=game, uid=game + "-pod", readiness_command=())
+
+        def verify(*_args, **_kwargs):
+            events.append(("verified", receiver.uid))
+            return SimpleNamespace(staged_game_session={game: receiver})
+
+        def apply(resource):
+            if resource["kind"] == "ConfigMap":
+                events.append(("marker", resource["data"]["pod-uid"]))
+            return ""
+
+        namespace = {
+            "home": home, "services": workloads, "ns": "dev", "node": "fixture-node", "name": "fixture",
+            "docker": ["docker"], "kube": ["kubectl"], "get": get, "run": run, "json": json,
+            "hashlib": hashlib, "os": SimpleNamespace(getuid=lambda: 1000, environ={}),
+            "time": SimpleNamespace(monotonic=lambda: 0), "sys": SimpleNamespace(stderr=None),
+            "print": Mock(), "fixture": {"api_binding_digest": lambda _api: "fixture-binding"},
+            "stage": object(), "jwks_uri": "fixture-jwks", "leaf_inputs": lambda _work: "fixture-leaf",
+            "marker_name": "fixture-startup", "CATALOG_OUTPUT_CLAIM": "fixture-claim",
+            "PRIOR_ABSENCE_PROBE": "inert-probe",
+            "ReceiverPin": lambda dep, _gen, _rs, rs_uid, _label, _hash, _replicas, image, env, pod_map, **_kwargs:
+                SimpleNamespace(deployment_uid=dep, replica_set_uid=rs_uid, image=image, literal_env_sha256=env,
+                                pods=pod_map),
+            "wait_for_staged_receivers": lambda observe, *_args, **_kwargs: observe(),
+            "exact_staged_receiver": object(), "receiver_pod_cohort": lambda pods, **_kw: pods,
+            "verify_receiver_lineages": verify, "kind_account_receiver_access": lambda *_args: (),
+            "render_staged_account_trust": lambda *_args, **_kwargs: ({"kind": "FixtureTrust"}, {}),
+            "obj": lambda _api, kind, name, **kw: {"kind": kind, "name": name, **kw},
+            "apply": apply, "require_game_session_owner_listeners": Mock(),
+            "observe_game_session_start": lambda _gs, _cmd, marker: events.append(("observed", marker["pod-uid"])),
+        }
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
+        namespace["qualify_lineages"](dict.fromkeys(workloads, object()))
+        namespace["release_game_session"]()
+        self.assertEqual([event for event in events if event[0] == "marker"], [("marker", receiver.uid)])
+        start = events.index(("restore", "2770"))
+        self.assertEqual(events[start:], [
+            ("restore", "2770"), ("mount", "700", catalog_path), ("mount", "700", mount_path),
+            ("verified", receiver.uid), ("receipt", receiver.uid), ("release-pod", receiver.uid),
+            ("marker", receiver.uid), ("observed", receiver.uid),
+        ])
+
+
+class _RecordedFiles:
+    def __init__(self, files, events):
+        self.files, self.events = files, events
+
+    def __truediv__(self, name):
+        def write(raw):
+            self.files[name] = raw
+            if name == "game-session-catalog-private-mount.json":
+                self.events.append(("receipt", json.loads(raw)["podUid"]))
+
+        return SimpleNamespace(
+            read_text=lambda: self.files[name], read_bytes=lambda: self.files[name].encode(), write_text=write,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
