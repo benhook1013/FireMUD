@@ -284,6 +284,7 @@ def prove_held_clients(scope, gateway, proxy, gs):
         tcp_proxy=PodIdentity(proxy.name, proxy.uid, proxy.container_id),
         telnet_ca_file=keys / "ca.crt",
         telnet_hostname=TELNET_HOSTNAME,
+        cap_timeout=post_open_read_seconds,
     )
     post_open_read_seconds(20)
     write_json(
@@ -565,6 +566,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 root,
                 coordination_endpoint=coordination,
                 coordinate=bind_coordination,
+                held_login_storage=True,
                 after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
             )
     finally:

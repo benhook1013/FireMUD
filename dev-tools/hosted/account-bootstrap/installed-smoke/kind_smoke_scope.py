@@ -119,7 +119,14 @@ def create_installed_smoke_scope(root, kind, node_image):
     ):
         raise RuntimeError("Installed Smoke did not create the expected native node")
     kubectl = ("kubectl", "--kubeconfig", str(kubeconfig), "--context", f"kind-{run}")
-    status = _read_json((*kubectl, "get", "node", node, "-o", "json"))
+    try:
+        status = _read_json((*kubectl, "get", "node", node, "-o", "json"))
+    except (LookupError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
+        error.add_note(
+            "Native node inspection failed after Kind creation; setup residue may remain. "
+            "No automatic cleanup was attempted."
+        )
+        raise
     try:
         namespace = _read_json((*kubectl, "create", "namespace", "dev", "-o", "json"))
     except Exception as namespace_error:
@@ -148,19 +155,26 @@ def create_installed_smoke_scope(root, kind, node_image):
         namespace["metadata"]["uid"],
         kubeconfig,
     )
-    (root / "scope.json").write_text(
-        json.dumps(
-            {
-                "cluster": scope.name,
-                "directory": str(root),
-                "node": scope.node,
-                "containerId": scope.container_id,
-                "nodeUid": scope.node_uid,
-                "namespaceUid": scope.namespace_uid,
-            }
-        ),
-        encoding="utf-8",
-    )
+    try:
+        (root / "scope.json").write_text(
+            json.dumps(
+                {
+                    "cluster": scope.name,
+                    "directory": str(root),
+                    "node": scope.node,
+                    "containerId": scope.container_id,
+                    "nodeUid": scope.node_uid,
+                    "namespaceUid": scope.namespace_uid,
+                }
+            ),
+            encoding="utf-8",
+        )
+    except (OSError, TypeError, ValueError) as error:
+        error.add_note(
+            "Installed Smoke scope persistence failed; setup residue may remain. "
+            "No automatic cleanup was attempted."
+        )
+        raise
     return scope
 
 

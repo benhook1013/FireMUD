@@ -15,7 +15,7 @@ cluster = scope["cluster"]
 ns = "dev"
 kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", ns, "--request-timeout=10s"]
 sys.path.insert(0, str(repo / "dev-tools/hosted/account-bootstrap"))
-from kind_claimed_fixture_capability import serialize_kind_claimed_fixture_capability
+from kind_claimed_fixture_capability import KindClaimReadback, serialize_kind_claimed_fixture_capability
 
 
 def run(command, body=None):
@@ -130,6 +130,19 @@ for obj in objects:
 
 
 def current(readback):
+    if (
+        not isinstance(readback, KindClaimReadback)
+        or readback.run_id != cluster
+        or readback.project_id != cluster
+        or readback.namespace != ns
+        or readback.namespace_uid != namespace_uid
+        or readback.node != node
+        or readback.node_uid != node_uid
+        or readback.network_id != network
+        or readback.claim_bytes != claim_bytes
+        or readback.runtime_identity_receipt != owner_receipt
+    ):
+        return False
     observed = native_node()
     if (
         observed["Id"] != container_id
