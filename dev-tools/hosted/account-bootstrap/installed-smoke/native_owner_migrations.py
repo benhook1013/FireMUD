@@ -1,5 +1,7 @@
 """Run repository Flyway against the installed native Postgres owner databases."""
 
+import hashlib
+import json
 import os
 import subprocess
 import tempfile
@@ -12,6 +14,31 @@ GRADLE_LOCK_SECONDS = 30
 GRADLE_RUN_SECONDS = 230
 GRADLE_CANCEL_SECONDS = 30
 GRADLE_TOTAL_SECONDS = 300
+
+
+_FIRST_OPEN_OWNER_TARGETS = {
+    "game-session-service": ("game_session_service", "1071.3"),
+    "world-management-service": ("world_management_service", "1070.6"),
+}
+
+
+def first_open_migration_bindings(raw: bytes, postgres_pod_uid: str) -> list[dict[str, str]]:
+    receipt = json.loads(raw)
+    expected = {name: version for name, (_, version) in _FIRST_OPEN_OWNER_TARGETS.items()}
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("fresh") is not True
+        or not postgres_pod_uid
+        or receipt.get("postgresPodUid") != postgres_pod_uid
+        or receipt.get("ownerMigrations") != expected
+    ):
+        raise ValueError("First-OPEN owner migrations differ from the installed PostgreSQL receipt")
+    versions = receipt["ownerMigrations"]
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    return [
+        {"name": name, "version": versions[name], "digest": digest}
+        for name in ("world-management-service", "game-session-service")
+    ]
 
 
 def migrate_owners(repo, root, targets, receipt_name):
@@ -122,10 +149,7 @@ def migrate_first_open_owners(repo, root):
     return migrate_owners(
         repo,
         root,
-        {
-            "game-session-service": ("game_session_service", "1071.3"),
-            "world-management-service": ("world_management_service", "1070.6"),
-        },
+        _FIRST_OPEN_OWNER_TARGETS,
         "fresh-owner-migration-receipt.json",
     )
 

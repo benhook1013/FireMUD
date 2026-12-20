@@ -25,6 +25,7 @@ class ReceiverStagingTest(unittest.TestCase):
         self.dep = {
             "metadata": {"name": "account-service", "uid": "dep", "generation": 1},
             "spec": {"selector": {"matchLabels": {"app": "account"}}},
+            "status": {"observedGeneration": 1, "updatedReplicas": 1},
         }
         self.rs = {"metadata": {"uid": "rs", "ownerReferences": [
             {"controller": True, "kind": "Deployment", "uid": "dep"},
@@ -47,6 +48,23 @@ class ReceiverStagingTest(unittest.TestCase):
         ), expected)
         pause.assert_called_once_with(0.25)
         self.assertEqual([entry.args for entry in observe.call_args_list], [(2,), (2,)])
+
+    def test_running_pod_waits_for_both_deployment_status_facts(self):
+        ready = self.observation([self.pod])
+        observe = Mock(side_effect=[
+            {"account-service": ({**self.dep, "status": status}, self.rs, [self.pod])}
+            for status in (
+                {"observedGeneration": 0, "updatedReplicas": 1},
+                {"observedGeneration": 1, "updatedReplicas": 0},
+            )
+        ] + [ready])
+        pause = Mock()
+        self.assertEqual(wait_for_staged_receivers(
+            observe, self.expected, exact_staged_receiver, seconds=2,
+            clock=Mock(side_effect=[0, 0.25, 0.5, 0.75]), pause=pause,
+        ), ready)
+        self.assertEqual([entry.args for entry in observe.call_args_list], [(2,), (2,), (2,)])
+        self.assertEqual([entry.args for entry in pause.call_args_list], [(0.25,), (0.25,)])
 
     def test_changed_or_multiple_pods_refuse_without_retry(self):
         foreign = {"metadata": {**self.pod["metadata"], "uid": "foreign"}, "status": {"phase": "Pending"}}
