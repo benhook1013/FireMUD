@@ -1,4 +1,4 @@
-FROM postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+FROM postgres:19@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6
 USER root
 RUN apt-get update -y \
   && apt-get install -y --no-install-recommends cron \
