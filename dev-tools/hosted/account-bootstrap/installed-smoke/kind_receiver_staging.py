@@ -154,7 +154,10 @@ def exact_staged_receiver(workload, row, expected):
     pod = pods[0]
     if pod["metadata"].get("deletionTimestamp") or pod["status"].get("phase") != "Running":
         raise ValueError(f"Staged Pod is not the original Running receiver: {workload}")
-    return True
+    # The installed qualifier pins one replica for each of these workloads.
+    status = deployment.get("status", {})
+    return (status.get("observedGeneration") == expected["generation"]
+            and status.get("updatedReplicas") == 1)
 
 
 def wait_for_staged_receivers(observe, expected, check, *, seconds, clock=time.monotonic, pause=time.sleep):
