@@ -1350,9 +1350,10 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
-  void stopCanProceedAfterTheFixtureCompletesFirstAdmission() {
+  void ordinaryStopRefusesFixtureBeforeAndAfterFirstAdmission() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
     when(repository.hasPendingRunOwnedFixtureAdmission(1L, 10L)).thenReturn(true, false);
+    when(repository.isRunOwnedFixtureAssociated(1L, 10L)).thenReturn(true);
 
     LifecycleOutcomeException pending =
         assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
@@ -1364,10 +1365,33 @@ class GameInstanceServiceImplTest {
     assertNull(store.get(10L).getRunOwnedStartRequestId());
     assertNull(store.get(10L).getStopRequestId());
 
-    assertEquals("STOPPED", service.stopSession(10L).status());
-    verify(stateService, times(2)).deleteState(1L, 10L);
-    verify(worldManagementClient)
-        .terminateWorldInstance(eq(1L), eq(10L), eq(2L), anyString(), eq("session stop requested"));
+    LifecycleOutcomeException committed =
+        assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+
+    assertEquals("FIXTURE_DRAIN_REQUIRED", committed.code());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    assertNull(store.get(10L).getStopRequestId());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService, worldManagementClient);
+  }
+
+  @Test
+  void ordinaryReplacementRefusesFixtureAfterFirstAdmission() {
+    StartSessionRequest request = new StartSessionRequest(2L, 3L, "cp-2", 42L);
+    GameInstance fixture = persistExisting(7L, 2L, "v1", null, 42L, "RUNNING");
+    when(repository.findFirstByTenantIdAndOwnerAccountIdAndStatus(2L, 42L, "RUNNING"))
+        .thenReturn(Optional.of(fixture));
+    when(repository.isRunOwnedFixtureAssociated(2L, 7L)).thenReturn(true);
+
+    LifecycleOutcomeException committed =
+        assertThrows(LifecycleOutcomeException.class, () -> service.startSession(request, true));
+
+    assertEquals("FIXTURE_DRAIN_REQUIRED", committed.code());
+    assertEquals("RUNNING", store.get(7L).getStatus());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
   }
 
   @Test

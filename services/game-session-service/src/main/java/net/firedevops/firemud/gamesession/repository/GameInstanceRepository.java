@@ -501,6 +501,12 @@ public class GameInstanceRepository {
             .and(DSL.field(DSL.name("status"), String.class).eq("PENDING")));
   }
 
+  /** Reads launch provenance while the caller holds the exact runtime row lock. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public boolean isRunOwnedFixtureAssociated(long tenantId, long gameInstanceId) {
+    return hasRunOwnedFixtureAssociation(dsl, tenantId, gameInstanceId);
+  }
+
   private static boolean hasRunOwnedFixtureAssociation(
       DSLContext tx, long tenantId, long gameInstanceId) {
     return tx.fetchExists(

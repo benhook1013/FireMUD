@@ -133,7 +133,7 @@ def create_installed_smoke_scope(root, kind, node_image):
             volume = capture_cleanup_volume(owner)
             delete_completed_smoke_scope(owner, volume)
             verify_smoke_scope_disposed(owner, volume)
-        except Exception as cleanup_error:
+        except (LookupError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as cleanup_error:
             namespace_error.add_note(f"Native scope setup cleanup could not be confirmed ({type(cleanup_error).__name__}).")
         else:
             namespace_error.add_note("The runner-owned native scope was disposed before installation.")

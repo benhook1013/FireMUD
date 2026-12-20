@@ -7,7 +7,6 @@ import time
 
 from native_catalog_support import commands, postgres_pod, read_json, require, run, save_receipt
 
-
 # Keep setup, lock wait, work and cancellation inside the existing outer cap.
 GRADLE_LOCK_SECONDS = 30
 GRADLE_RUN_SECONDS = 230

@@ -473,7 +473,7 @@ public class GameInstanceServiceImpl implements GameInstanceService {
           throw new LifecycleOutcomeException(
               "SESSION_REPLACEMENT_CHANGED", "the previous running session changed");
         }
-        requireNoPendingFixtureAdmission(existingRunning);
+        requireOrdinaryStopAllowed(existingRunning);
         existingRunningState = snapshot(existingRunning);
         existingRunning.setStatus(STATUS_STOPPING);
         repository.save(existingRunning);
@@ -517,13 +517,13 @@ public class GameInstanceServiceImpl implements GameInstanceService {
 
   private StopAttempt stageStopSession(long sessionId) {
     GameInstance instance = lockSessionLifecycle(sessionId);
+    requireOrdinaryStopAllowed(instance);
     GameInstanceDto previous = snapshot(instance);
     if (STATUS_STOPPING.equals(previous.status())) {
       // Rows staged before this flow, and replacement stops, can already have an unknown request.
       return new StopAttempt(
           previous, instance.getStopRequestId(), instance.getStopExpectedActiveEpoch(), false);
     }
-    requireNoPendingFixtureAdmission(instance);
     UUID requestId = UUID.randomUUID();
     instance.setStatus(STATUS_STOPPING);
     instance.setStopRequestId(requestId);
@@ -589,11 +589,15 @@ public class GameInstanceServiceImpl implements GameInstanceService {
     return worldEpoch;
   }
 
-  private void requireNoPendingFixtureAdmission(GameInstance instance) {
+  private void requireOrdinaryStopAllowed(GameInstance instance) {
     if (repository.hasPendingRunOwnedFixtureAdmission(instance.getTenantId(), instance.getId())) {
       throw new LifecycleOutcomeException(
           "SESSION_INITIAL_ADMISSION_PENDING",
           "the run-owned fixture must finish first admission before stopping");
+    }
+    if (repository.isRunOwnedFixtureAssociated(instance.getTenantId(), instance.getId())) {
+      throw new LifecycleOutcomeException(
+          "FIXTURE_DRAIN_REQUIRED", "the run-owned fixture must use its dedicated drain");
     }
   }
 
