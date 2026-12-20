@@ -338,7 +338,7 @@ class CatalogMarkerOrderingTest(unittest.TestCase):
             "apply": apply, "require_game_session_owner_listeners": Mock(),
             "observe_game_session_start": lambda _gs, _cmd, marker: events.append(("observed", marker["pod-uid"])),
         }
-        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)  # noqa: S102
         namespace["qualify_lineages"](dict.fromkeys(workloads, object()))
         namespace["release_game_session"]()
         self.assertEqual([event for event in events if event[0] == "marker"], [("marker", receiver.uid)])
