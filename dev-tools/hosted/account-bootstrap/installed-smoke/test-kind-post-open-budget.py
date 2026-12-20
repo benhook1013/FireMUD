@@ -1,12 +1,18 @@
 """Offline post-OPEN callback budget witnesses; no transports are opened."""
 
+import sys
 import unittest
 from concurrent.futures import Future
+from importlib import import_module
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
-import kind_serial_hold as hold
-import smoke_common as smoke
+bootstrap = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(bootstrap))
+sys.path.insert(0, str(bootstrap.parents[1] / "smoke"))
+hold = import_module("kind_serial_hold")
+smoke = import_module("smoke_common")
 
 
 class PostOpenBudgetTest(unittest.TestCase):
