@@ -37,10 +37,17 @@ from kind_coordination_tls import (
     receiver_coordination_prefix,
     receiver_coordination_reference,
 )
+from kind_first_open_lifecycle import (
+    first_open_owner_families,
+    read_committed_first_open,
+    terminate_installed_first_open,
+)
 from kind_first_open_storage import (
     _ROLE_READBACK,
     FIRST_OPEN_ROLE_BOOTSTRAP,
+    first_open_storage_environment,
     require_first_open_game_session_storage,
+    stage_first_open_game_session_storage,
 )
 from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
 from kind_installed_play_manifest import (
@@ -56,11 +63,18 @@ from kind_installed_play_manifest import (
     _verify_no_catalog_capture_binding,
     build_installed_play_manifest,
     installed_coordination_receiver_environment,
+    installed_fixture_websocket_environment,
     installed_signer_environment,
     serve_installed_play_fixture,
+    stage_installed_fixture_websocket,
 )
 from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_DIRECTORY, SOCKET_PATH
-from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInput, catalog_capture_environment
+from kind_receiver_deployments import (
+    _STAGED_READINESS_PREFIX,
+    CATALOG_OUTPUT_PATH,
+    ReceiverDeploymentInput,
+    catalog_capture_environment,
+)
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
@@ -127,6 +141,8 @@ class NoCatalogCaptureBindingTest(unittest.TestCase):
                     "configurations": [{"name": "run-owned-runtime-family-catalog-capture"}],
                 },
             })
+
+
 
 
 class InstalledPlayManifestTest(unittest.TestCase):
@@ -217,6 +233,45 @@ class InstalledPlayManifestTest(unittest.TestCase):
         self.world_environment[key] = value
         self.rendered_world_environment[key] = value
 
+    def test_installed_admission_capability_has_exact_five_authored_consumers(self):
+        reference = "run:initial-admission-capability.json"
+        consumers = {
+            name for name, workload in self.arguments["mapping"]["workloads"].items()
+            if any(mount["volumeRef"] == reference for mount in workload["mounts"])
+        }
+        self.assertEqual(consumers, {
+            "account-service", "entity-management-service", "game-design-service",
+            "game-session-service", "world-management-service",
+        })
+
+    def test_installed_websocket_seals_the_client_pin_in_the_same_run(self):
+        pin = "a" * 64
+        binding = {"runId": "owned-run", "composeProjectName": "owned-project", "claimDigest": "b" * 64}
+        capability = json.dumps({
+            **binding, "schema": "firemud.run-owned-initial-admission-fixture.v1",
+        }).encode()
+        settings = {
+            **installed_signer_environment(capability, "c" * 64)["game-session-service"],
+            **installed_fixture_websocket_environment(pin),
+        }
+        spec = {
+            "volumes": [],
+            "containers": [{"env": [{"name": k, "value": v} for k, v in settings.items()], "volumeMounts": []}],
+        }
+        deployment = {"metadata": {"namespace": "dev", "name": "game-session-service"},
+                      "spec": {"template": {"spec": spec}}}
+        with self.assertRaisesRegex(ValueError, "protected receiver settings"):
+            stage_installed_fixture_websocket(deployment, capability, "d" * 64)
+        config = stage_installed_fixture_websocket(deployment, capability, pin)
+        name, = config["data"]
+        self.assertTrue(config["immutable"])
+        self.assertEqual(json.loads(config["data"][name]), {**binding, "fixtureWebSocketCertificateSha256": pin})
+        self.assertEqual(spec["containers"][0]["volumeMounts"][0], {
+            "name": config["metadata"]["name"], "mountPath": f"/app/{name}",
+            "subPath": name, "readOnly": True,
+        })
+        self.assertEqual(spec["volumes"][0]["configMap"]["defaultMode"], 0o444)
+
     def test_installed_signer_receivers_share_the_exact_immutable_claim(self):
         capability = json.dumps(
             {
@@ -289,6 +344,11 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 **arguments, "receiver_inputs": {**pins, "account-service": alternate},
             })
         manifest = build_installed_play_manifest(**arguments)
+        self.assertNotIn("pre-v1-kube-api", manifest.workload_stages)
+        self.assertFalse(any(
+            (item["kind"], item["metadata"]["name"]) == ("Service", "pre-v1-kube-api")
+            for item in yaml.safe_load_all(manifest.input_stage)
+        ))
         receivers = {
             name: yaml.safe_load(manifest.workload_stages[name])["spec"]["template"]["spec"]
             for name in pins
@@ -650,14 +710,14 @@ class InstalledPlayManifestTest(unittest.TestCase):
             "inputBindings": {"configurations": []},
             "members": [{"ownership": "RUNTIME_OWNER", "families": []}],
         }).encode())
-        callbacks = {"verify_installation": Mock(), "verify_terminal": Mock()}
+        callbacks = {"verify_installation": Mock(), "read_first_open_sql": Mock()}
         custody = Mock()
         socket_path = Path(WORLD_SOCKET_PATH)
 
         def serve(stages):
             return serve_installed_play_fixture(
                 custody, manifest, stages, b"fixture declarations", socket_path=socket_path,
-                operation_id="fixture-operation", **callbacks,
+                operation_id=UUID("11111111-1111-4111-8111-111111111111"), **callbacks,
             )
 
         with (
@@ -678,6 +738,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
             self.assertIs(serve(applied), hold.return_value)
             producer.assert_called_once_with(raw, b"fixture declarations")
             hold.assert_called_once()
+            callbacks["read_first_open_sql"].assert_not_called()
             served = hold.call_args.args[2]
             self.assertEqual(json.loads(served)["manifest_sha256"], sha256(raw).hexdigest())
             self.assertEqual(hold.call_args.kwargs["digest"], "sha256:" + sha256(served).hexdigest())
@@ -899,6 +960,155 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
+    def test_first_open_cleanup_rechecks_each_owner_and_committed_terminal(self):
+        operation = UUID("11111111-1111-4111-8111-111111111111")
+        request = UUID("22222222-2222-4222-8222-222222222222")
+        digest = "sha256:" + "a" * 64
+        owner_identity = {
+            "instance": str(operation), "tenant": str(operation), "realm": str(operation),
+            "playable_namespace": str(operation), "scope": "SHARED", "world_id": 23,
+            "private_instance": 76, "epoch": 2, "revision": 1, "digest": digest,
+        }
+        ack = b"committed Game Session acknowledgement"
+        ack_digest = "sha256:" + sha256(ack).hexdigest()
+        admission = {
+            "runtime_version": 5, "pointer_version": 1,
+            "admission_request": "run-owned-fixture-" + str(operation), "admission_digest": "b" * 64,
+            "hold_id": str(operation), "hold_fence": str(request), "hold_binding_digest": digest,
+            "admission_audit_event": 99,
+        }
+        read_sql = Mock(side_effect=(
+            json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "22", ack.hex(), "4",
+        ))
+        execute_sql = Mock(side_effect=("t", "TERMINATING", "t", ack_digest, digest, "TERMINATED"))
+        native = Mock()
+        native.attach_mock(read_sql, "read")
+        native.attach_mock(execute_sql, "write")
+        current = Mock()
+        self.assertEqual(terminate_installed_first_open(
+            read_sql, execute_sql, current, operation_id=operation, digest=digest, termination_request_id=request,
+        ), (str(request), digest, "terminated"))
+        self.assertEqual([call.args[0] for call in execute_sql.call_args_list], [
+            "game-session-service", "world-management-service", "game-session-service",
+            "world-management-service", "world-management-service", "world-management-service",
+        ])
+        self.assertEqual(current.call_count, 26)
+        # There is no script-pin write in the ordinary first-OPEN cleanup flow.
+        # Game Session's acknowledgement is recorded separately from World cleanup.
+        expected_writes = [
+            "gs_begin_run_owned_fixture_draining",
+            "world_begin_run_owned_fixture_termination",
+            "gs_ack_run_owned_first_open_cleanup",
+            "world_runtime_record_termination_owner_ack",
+            "world_cleanup_run_owned_fixed_preset",
+            "world_finish_run_owned_fixture_termination",
+        ]
+        for recorded, expected in zip(execute_sql.call_args_list, expected_writes, strict=True):
+            self.assertIn(expected + "(", recorded.args[1])
+        self.assertIn("'game-session-service'", execute_sql.call_args_list[3].args[1])
+        record_ack, cleanup, finish, terminal = native.mock_calls[-4:]
+        final_calls = (record_ack, cleanup, finish, terminal)
+        self.assertEqual([call[0] for call in final_calls], ["write", "write", "write", "read"])
+        self.assertEqual([call.args[0] for call in final_calls], ["world-management-service"] * 4)
+        self.assertIn("world_fixture_termination_completion", terminal.args[1])
+        hold_owner, hold_sql, hold_params = read_sql.call_args_list[2].args
+        self.assertEqual(hold_owner, "world-management-service")
+        self.assertIn("initial_admission_bind_hold", hold_sql)
+        self.assertEqual({key: hold_params[key] for key in admission}, admission)
+        execute_sql.reset_mock(side_effect=True)
+        for receipt in ("", "PENDING", "ABORTED"):
+            with self.subTest(receipt=receipt):
+                no_proof = Mock(side_effect=(json.dumps(owner_identity), json.dumps(admission), receipt))
+                with self.assertRaisesRegex(ValueError, "World has not settled|Required native world"):
+                    terminate_installed_first_open(
+                        no_proof, execute_sql, current,
+                        operation_id=operation, digest=digest, termination_request_id=request,
+                    )
+                self.assertEqual(no_proof.call_count, 3)
+                execute_sql.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "Required native world-management-service termination readback"):
+            terminate_installed_first_open(
+                Mock(return_value=""), execute_sql, current,
+                operation_id=operation, digest=digest, termination_request_id=request,
+            )
+        execute_sql.assert_not_called()
+        # Beginning termination does not authorize topology work without committed readback.
+        execute_sql.reset_mock(side_effect=True)
+        execute_sql.side_effect = ("t", "TERMINATING")
+        missing_snapshot = Mock(side_effect=(
+            json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "",
+        ))
+        with self.assertRaisesRegex(ValueError, "Required native world-management-service termination readback"):
+            terminate_installed_first_open(
+                missing_snapshot, execute_sql, current,
+                operation_id=operation, digest=digest, termination_request_id=request,
+            )
+        self.assertEqual(execute_sql.call_count, 2)
+        self.assertIn("gs_begin_run_owned_fixture_draining", execute_sql.call_args_list[0].args[1])
+        self.assertIn("world_begin_run_owned_fixture_termination", execute_sql.call_args_list[1].args[1])
+        self.assertEqual(missing_snapshot.call_count, 5)
+        self.assertIn("world_runtime_termination_owner_snapshot", missing_snapshot.call_args.args[1])
+
+        # Normal completed reruns verify terminal evidence without repeating cleanup.
+        execute_sql.reset_mock(side_effect=True)
+        execute_sql.side_effect = ("f", "TERMINATED")
+        terminal = Mock(side_effect=(json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "4"))
+        self.assertEqual(terminate_installed_first_open(
+            terminal, execute_sql, current, operation_id=operation, digest=digest, termination_request_id=request,
+        ), (str(request), digest, "terminated"))
+        self.assertEqual(execute_sql.call_count, 2)
+        self.assertIn("world_fixture_termination_completion", terminal.call_args.args[1])
+
+
+    def test_first_open_binding_requires_exact_observers_and_cleanup_contract(self):
+        request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
+        source = {"catalogEpoch": 2, "catalogDigest": "sha256:" + "b" * 64}
+        workloads = ("automation-scripting-service", "entity-management-service", "game-session-service",
+                     "social-groups-service", "world-management-service")
+        raw = json.dumps({"sources": dict.fromkeys(workloads, source)}).encode()
+        digest = "sha256:" + sha256(raw).hexdigest()
+        writer = VerifiedGameSessionPod(
+            "dev", "writer", "writer-uid", "10.1.2.3", "runtime", "rs", "rs-uid",
+            ("/bin/sh", "-ec", "test -f /run/fixture/readiness"),
+        )
+        capture = CatalogOutputReadback(request, writer, (2, 4), raw, digest)
+        installation = {
+            "inputBindings": {"configurations": [
+                {"name": "run-owned-runtime-family-catalog-capture", "version": str(request), "digest": digest},
+            ]},
+            "members": [
+                {
+                    "workloadName": workload, "containerName": workload, "ownership": "RUNTIME_OWNER",
+                    "catalogSources": [{
+                        "sourceId": "native-sql", "epoch": "2", "digest": source["catalogDigest"],
+                        "contract": "world-runtime-family-catalog/v1" if workload == "world-management-service" else (
+                            f"{workload.removesuffix('-service')}-runtime-family-catalog/v1"
+                        ),
+                    }],
+                } for workload in workloads
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "does not match the applied capture request"):
+            _verify_catalog_bindings(installation, request, replace(capture, exact_bytes=raw + b" "), first_open_only=True)
+        with self.assertRaisesRegex(ValueError, "first-OPEN catalog observer"):
+            _verify_catalog_bindings(installation, request, capture, first_open_only=True)
+        for member in installation["members"]:
+            if member["workloadName"] in (
+                "automation-scripting-service", "entity-management-service", "social-groups-service",
+            ):
+                member.update(ownership="NO_INSTANCE_STATE", catalogSources=[])
+            else:
+                member["families"] = first_open_owner_families(member["workloadName"], "native-sql")
+        _verify_catalog_bindings(installation, request, capture, first_open_only=True)
+        family = installation["members"][-1]["families"][0]
+        family["replacementClass"] = "S1"
+        with self.assertRaisesRegex(ValueError, "world-management-service first-OPEN cleanup contract"):
+            _verify_catalog_bindings(installation, request, capture, first_open_only=True)
+        family["replacementClass"] = "S3"
+        installation["members"][-1]["catalogSources"][0]["epoch"] = "3"
+        with self.assertRaisesRegex(ValueError, "world-management-service catalog"):
+            _verify_catalog_bindings(installation, request, capture, first_open_only=True)
+
     def captured_installation(
         self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED",
         automation_state=None, automation_disposition="STATE_CLASS_UNKNOWN_BLOCKING",
@@ -1212,6 +1422,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
 
     def test_applied_bytes_are_held_on_the_same_listener_until_terminal(self):
         manifest, stages, declarations = self.installed_inputs()
+        operation = UUID("11111111-1111-4111-8111-111111111111")
+        identity = json.dumps([str(operation)] * 5 + [1, 1, 2, "sha256:" + "1" * 64])
         custody = FixtureInstallationCustody("controlled-local-proof")
         installed = custody.mutate_installation(lambda: stages)
         listening = Event()
@@ -1235,15 +1447,22 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 )
                 observed.append((artifact, path.lstat().st_ino, pin.is_file()))
 
-            def read_terminal():
+            def read_first_open_sql(workload, sql, params):
+                self.assertEqual(params["operation"], str(operation))
+                if workload == "world-management-service":
+                    self.assertIn("world_runtime_required_owner_snapshot", sql)
+                    self.assertEqual(params["digest"], pin.read_text().strip())
+                else:
+                    self.assertEqual(workload, "game-session-service")
+                    self.assertIn("game_session_run_owned_fixture_runtime_completion", sql)
                 listening.set()
                 if abort_test.is_set():
                     raise RuntimeError("Fixture test stopped before obtaining terminal evidence")
                 if committed.is_set():
-                    terminal = ("operation", pin.read_text().strip(), "committed")
-                    terminal_observed.set()
-                    return terminal
-                return None
+                    if workload == "game-session-service":
+                        terminal_observed.set()
+                    return identity
+                return ""
 
             class ObserveReceiverJoin(ThreadPoolExecutor):
                 def submit(self, fn, /, *args, **kwargs):
@@ -1264,8 +1483,8 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             future = worker.submit(
                 serve_installed_play_fixture,
                 custody, manifest, installed, declarations,
-                socket_path=path, operation_id="operation",
-                verify_installation=verify, verify_terminal=read_terminal,
+                socket_path=path, operation_id=operation,
+                verify_installation=verify, read_first_open_sql=read_first_open_sql,
             )
             self.assertTrue(listening.wait(5), "Protected listener never published its pin")
             self.assertEqual(pin.stat().st_mode & 0o777, 0o400)
@@ -1289,7 +1508,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 )
                 client.sendall(b"CLOSE 00000000000000000000000000000002\n")
                 self.assertEqual(reader.readline(), b"OK CLOSE 00000000000000000000000000000002\n")
-            self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))
+            self.assertEqual(future.result(timeout=5), (str(operation), pin.read_text().strip(), "committed"))
             self.assertFalse(path.exists())
             self.assertTrue(pin.exists())
         self.assertFalse(observed[0][2])
@@ -1342,6 +1561,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() != 0, "requires a nonroot POSIX fixture writer")
     def test_capture_current_rejects_only_changed_publication_identity(self):
+        operation = UUID("11111111-1111-4111-8111-111111111111")
         installation, fixture = self.captured_installation()
         manifest, stages, declarations = self.captured_inventory_inputs(installation, fixture)
         raw_artifact = self.produce_captured_inventory(stages, declarations)
@@ -1382,19 +1602,19 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertEqual(artifact, raw_artifact)
                 self.assertEqual(mounted_socket, path)
 
-            def read_terminal():
+            def read_terminal(*_args):
                 listening.set()
                 if abort_test.is_set():
                     raise RuntimeError("Fixture test stopped before terminal evidence")
                 if committed.is_set():
-                    return "operation", pin.read_text().strip(), "committed"
-                return None
+                    return json.dumps([str(operation)] * 5 + [1, 1, 2, pin.read_text().strip()])
+                return ""
 
             initial = read_capture()
             future = worker.submit(
                 serve_installed_play_fixture, custody, manifest, installed, declarations,
-                socket_path=path, operation_id="operation", verify_installation=verify_installation,
-                verify_terminal=read_terminal, read_catalog_capture=read_served_capture,
+                socket_path=path, operation_id=operation, verify_installation=verify_installation,
+                read_first_open_sql=read_terminal, read_catalog_capture=read_served_capture,
             )
             self.assertTrue(listening.wait(5), "Capture-enabled listener never published its pin")
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client, client.makefile("rb") as reader:
@@ -1421,7 +1641,7 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertEqual(reader.readline(), b"UNAVAILABLE\n")
                 self.assertIn(changed.file_identity, served_file_identities)
             committed.set()
-            self.assertEqual(future.result(timeout=5), ("operation", pin.read_text().strip(), "committed"))
+            self.assertEqual(future.result(timeout=5), (str(operation), pin.read_text().strip(), "committed"))
 
     def test_does_not_publish_a_pin_for_unresolved_owner_or_failed_custody(self):
         for replacement, expected in (("UNRESOLVED", "runtime owners are unresolved"), ("S1", "owner_changed")):
@@ -1433,12 +1653,59 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                     serve_installed_play_fixture(
                         FixtureInstallationCustody("controlled-local-proof"),
                         manifest, stages, declarations,
-                        socket_path=path, operation_id="operation",
-                        verify_installation=verify, verify_terminal=Mock(),
+                        socket_path=path, operation_id=UUID("11111111-1111-4111-8111-111111111111"),
+                        verify_installation=verify, read_first_open_sql=Mock(),
                     )
                 self.assertFalse(path.exists())
                 self.assertFalse(path.with_name("expected-digest").exists())
                 self.assertEqual(verify.call_count, int(replacement != "UNRESOLVED"))
+
+    def test_first_open_does_not_accept_one_owner_or_disagreeing_instance(self):
+        operation = UUID("11111111-1111-4111-8111-111111111111")
+        digest = "sha256:" + "1" * 64
+        world = [str(operation)] * 5 + [1, 1, 2, digest]
+        different_game_session = ["22222222-2222-4222-8222-222222222222", *world[1:]]
+        read_sql = Mock(side_effect=(json.dumps(world), ""))
+        self.assertIsNone(read_committed_first_open(read_sql, operation, digest))
+        world_call, game_session_call = [call.args for call in read_sql.call_args_list]
+        self.assertEqual(world_call[0], "world-management-service")
+        self.assertIn("FROM world_management_service.world_canonical_instance_association", world_call[1])
+        self.assertEqual(world_call[2], {"operation": str(operation), "digest": digest})
+        self.assertEqual(game_session_call[0], "game-session-service")
+        self.assertIn("FROM game_session_service.game_session_run_owned_fixture_runtime_completion", game_session_call[1])
+        self.assertEqual(game_session_call[2], {"operation": str(operation)})
+        read_sql = Mock(side_effect=(json.dumps(world), json.dumps(different_game_session)))
+        with self.assertRaisesRegex(ValueError, "first-OPEN identities differ"):
+            read_committed_first_open(read_sql, operation, digest)
+
+    def test_first_open_receiver_uses_a_separate_storage_boundary(self):
+        entries = [{"name": name, "value": value} for name, value in first_open_storage_environment().items()]
+        container = {
+            "env": entries,
+            "readinessProbe": {
+                "exec": {"command": [*_STAGED_READINESS_PREFIX, "/bin/sh", "-ec", "true"]},
+                "periodSeconds": 2,
+            },
+        }
+        deployment = {
+            "metadata": {"namespace": "dev"}, "spec": {"template": {"spec": {"containers": [container]}}},
+        }
+        password = b"fixture-only-password"
+        secret = stage_first_open_game_session_storage(deployment, password)
+        self.assertTrue(secret["immutable"])
+        self.assertEqual(b64decode(secret["data"]["password"]), password)
+        self.assertEqual(entries[-1]["valueFrom"]["secretKeyRef"]["name"], secret["metadata"]["name"])
+        self.assertEqual(container["readinessProbe"], {
+            "exec": {"command": [
+                *_STAGED_READINESS_PREFIX,
+                "/bin/sh", "-ec", "curl -fsS http://localhost:8080/actuator/health/firstopen >/dev/null",
+            ]},
+            "periodSeconds": 2,
+        })
+        with self.assertRaisesRegex(ValueError, "exact pinned Game Session storage environment"):
+            stage_first_open_game_session_storage(deployment, password)
+        with self.assertRaisesRegex(ValueError, "outside the first-OPEN SQL boundary"):
+            require_first_open_game_session_storage(Mock(return_value="f"))
 
 
 
@@ -1458,6 +1725,31 @@ def _coordination_transport():
             for name in ("account-service", "game-session-service")
         },
     )
+
+
+
+
+class PostOpenStageDiagnosticTest(unittest.TestCase):
+    def test_outcomes_do_not_expose_exceptions_or_claim_completion(self):
+        import kind_installed_play_manifest as installed
+
+        with (
+            patch.object(installed.time, "monotonic_ns", side_effect=(1_000_000, 3_000_000, 4_000_000, 9_000_000)),
+            patch("builtins.print") as output,
+        ):
+            with installed._post_open_stage("post-client-custody"):
+                pass
+            with (
+                self.assertRaisesRegex(ValueError, "private-fixture-sentinel"),
+                installed._post_open_stage("native-termination-before-receiver-join"),
+            ):
+                raise ValueError("private-fixture-sentinel")
+        self.assertEqual([record.args[0] for record in output.call_args_list], [
+            "Installed post-OPEN stage=post-client-custody outcome=returned elapsed_ms=2",
+            "Installed post-OPEN stage=native-termination-before-receiver-join outcome=raised elapsed_ms=5",
+        ])
+
+
 
 
 if __name__ == "__main__":

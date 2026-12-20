@@ -507,6 +507,50 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void runOwnedInitialLaunchResumesRecordedPreparingEpochWithoutPreparingAgain() {
+    StartSessionRequest request =
+        new StartSessionRequest(
+            1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
+    var worldState = configureRunOwnedWorld(request);
+    doThrow(new IllegalStateException("lifecycle read temporarily unavailable"))
+        .doAnswer(invocation ->
+            GetWorldInstanceLifecycleResponse.newBuilder()
+                .setWorldInstance(worldState.get())
+                .build())
+        .when(worldManagementClient)
+        .getWorldInstanceLifecycle(1L, 10L);
+
+    assertThrows(
+        IllegalStateException.class,
+        () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
+    assertEquals("STARTING", store.get(10L).getStatus());
+    assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
+    assertNull(store.get(10L).getRunOwnedStartActiveEpoch());
+
+    var resumed = service.startRunOwnedInitialLaunch(request, launchEvidence(request));
+
+    assertEquals(10L, resumed.gameInstance().id());
+    assertEquals(2L, resumed.activeLifecycleEpoch());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verify(worldManagementClient, times(1))
+        .prepareWorldInstance(
+            anyLong(),
+            anyLong(),
+            anyLong(),
+            anyString(),
+            anyString(),
+            anyLong(),
+            any(),
+            any(),
+            anyString(),
+            anyLong(),
+            anyString(),
+            anyLong(),
+            any());
+    verify(worldManagementClient, times(1)).activatePreparedWorldInstance(1L, 10L, 1L);
+  }
+
+  @Test
   void runOwnedInitialLaunchRetryReconcilesAmbiguousActivationOnTheSameInstance() {
     StartSessionRequest request =
         new StartSessionRequest(
@@ -1306,6 +1350,51 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void ordinaryStopRefusesFixtureBeforeAndAfterFirstAdmission() {
+    persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
+    when(repository.hasPendingRunOwnedFixtureAdmission(1L, 10L)).thenReturn(true, false);
+    when(repository.isRunOwnedFixtureAssociated(1L, 10L)).thenReturn(true);
+
+    LifecycleOutcomeException pending =
+        assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+
+    assertEquals("SESSION_INITIAL_ADMISSION_PENDING", pending.code());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never()).getWorldInstanceLifecycle(anyLong(), anyLong());
+    assertNull(store.get(10L).getRunOwnedStartRequestId());
+    assertNull(store.get(10L).getStopRequestId());
+
+    LifecycleOutcomeException committed =
+        assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+
+    assertEquals("FIXTURE_DRAIN_REQUIRED", committed.code());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    assertNull(store.get(10L).getStopRequestId());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService, worldManagementClient);
+  }
+
+  @Test
+  void ordinaryReplacementRefusesFixtureAfterFirstAdmission() {
+    StartSessionRequest request = new StartSessionRequest(2L, 3L, "cp-2", 42L);
+    GameInstance fixture = persistExisting(7L, 2L, "v1", null, 42L, "RUNNING");
+    when(repository.findFirstByTenantIdAndOwnerAccountIdAndStatus(2L, 42L, "RUNNING"))
+        .thenReturn(Optional.of(fixture));
+    when(repository.isRunOwnedFixtureAssociated(2L, 7L)).thenReturn(true);
+
+    LifecycleOutcomeException committed =
+        assertThrows(LifecycleOutcomeException.class, () -> service.startSession(request, true));
+
+    assertEquals("FIXTURE_DRAIN_REQUIRED", committed.code());
+    assertEquals("RUNNING", store.get(7L).getStatus());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
   void stopSessionFinalizesLocallyWhenWorldIsAlreadyTerminated() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
     when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
@@ -1595,6 +1684,39 @@ class GameInstanceServiceImplTest {
     verify(worldManagementClient, never())
         .failPreparedWorldInstance(anyLong(), anyLong(), anyLong(), any());
     verify(repository, never()).deleteById(10L);
+  }
+
+  @Test
+  void restartOfAlreadyStoppedSessionStillRestoresRunningState() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPED");
+
+    service.restartSession(10L);
+
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verify(repository).findByTenantIdAndGameInstanceIdForUpdate(1L, 10L);
+    ArgumentCaptor<GameInstanceDto> restored = ArgumentCaptor.forClass(GameInstanceDto.class);
+    verify(stateService).saveState(restored.capture());
+    assertEquals("RUNNING", restored.getValue().status());
+  }
+
+  @Test
+  void stopRetryFinalizesRetainedStoppingAfterWorldConfirmedTermination() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenReturn(
+            worldLifecycleSnapshot(
+                "1",
+                "10",
+                3L,
+                WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED));
+
+    service.stopSession(10L);
+
+    assertEquals("STOPPED", store.get(10L).getStatus());
+    verify(stateService).deleteState(1L, 10L);
+    verify(stateService, never()).saveState(any(GameInstanceDto.class));
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
   }
 
   @Test

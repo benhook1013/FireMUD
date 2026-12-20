@@ -205,7 +205,9 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
               .fetch(
                   "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
               .getValues(0, String.class);
-      migration(f.dataSource, f.schema, null).migrate();
+      var upgraded = migration(f.dataSource, f.schema, null);
+      upgraded.migrate();
+      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1070.6");
       assertThat(f.rows()).isEqualTo(rows);
       assertThat(
               f.dsl
@@ -217,6 +219,10 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
                           AND version IS DISTINCT FROM '1070'
                           AND version IS DISTINCT FROM '1070.1'
                           AND version IS DISTINCT FROM '1070.2'
+                          AND version IS DISTINCT FROM '1070.3'
+                          AND version IS DISTINCT FROM '1070.4'
+                          AND version IS DISTINCT FROM '1070.5'
+                          AND version IS DISTINCT FROM '1070.6'
                       ORDER BY installed_rank
                       """)
                   .getValues(0, String.class))
