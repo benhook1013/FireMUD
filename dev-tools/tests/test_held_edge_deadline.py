@@ -13,7 +13,7 @@ SPEC = importlib.util.spec_from_file_location("installed_kind_held_edge_proof_de
 held_edge = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 with patch.dict(sys.modules, {SPEC.name: held_edge}), patch.object(
-    sys, "path", [str(DEV_TOOLS / "smoke"), *sys.path]
+    sys, "path", [str(TOOL.parent), str(DEV_TOOLS / "smoke"), *sys.path]
 ):
     SPEC.loader.exec_module(held_edge)
 

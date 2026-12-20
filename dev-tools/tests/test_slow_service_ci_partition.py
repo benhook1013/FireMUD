@@ -828,11 +828,7 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
 
     def test_pull_request_merge_source_is_distinct_from_native_api_head(self):
         module = "game-session-service"
-        matching_api_association = {
-            "number": 42,
-            "base_sha": PR_BASE_SHA,
-            "head_sha": PR_HEAD_SHA,
-        }
+        matching_api_association = {"number": 42, "head_sha": PR_HEAD_SHA}
         provenance = make_provenance(
             module,
             native_head=PR_HEAD_SHA,

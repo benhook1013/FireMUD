@@ -350,9 +350,12 @@ def run_transport_session(
             try:
                 close(session)
             except Exception as close_exc:
-                raise ProbeOperationalFailure(
+                failure = ProbeOperationalFailure(
                     f"Failed to close {session_label} after known PLAY refusal: {close_exc}"
-                ) from (primary if close_session is not None else close_exc)
+                )
+                if close_session is not None:
+                    raise failure from primary
+                raise failure from close_exc
             raise
         except retriable_exceptions as exc:
             try:

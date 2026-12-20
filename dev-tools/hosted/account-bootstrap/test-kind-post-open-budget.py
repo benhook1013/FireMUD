@@ -56,73 +56,76 @@ class BoundedWebSocketCloseTest(unittest.TestCase):
     def test_send_and_receive_share_one_close_deadline(self):
         for response_delay in (0.2, 0.8):
             with self.subTest(response_delay=response_delay):
-                now = [100.0]
-                timers = []
-                events = []
+                self._assert_close_deadline(response_delay)
 
-                class Timer:
-                    def __init__(self, seconds, callback):
-                        self.deadline = now[0] + seconds
-                        self.callback = callback
-                        self.active = False
-                        timers.append(self)
+    def _assert_close_deadline(self, response_delay):
+        now = [100.0]
+        timers = []
+        events = []
 
-                    def start(self):
-                        self.active = True
+        class Timer:
+            def __init__(self, seconds, callback):
+                self.deadline = now[0] + seconds
+                self.callback = callback
+                self.active = False
+                timers.append(self)
 
-                    def cancel(self):
-                        self.active = False
+            def start(self):
+                self.active = True
 
-                    def join(self):
-                        events.append("joined")
+            def cancel(self):
+                self.active = False
 
-                def advance(seconds):
-                    arrival = now[0] + seconds
-                    for timer in timers:
-                        if timer.active and timer.deadline <= arrival:
-                            now[0] = timer.deadline
-                            timer.callback()
-                            return
-                    now[0] = arrival
+            def join(self):
+                events.append("joined")
 
-                class Transport:
-                    def shutdown(self, how):
-                        self_test.assertEqual(how, smoke.socket.SHUT_RDWR)
-                        events.append("interrupted")
+        def advance(seconds):
+            arrival = now[0] + seconds
+            for timer in timers:
+                if timer.active and timer.deadline <= arrival:
+                    now[0] = timer.deadline
+                    timer.callback()
+                    return
+            now[0] = arrival
 
-                class WebSocket:
-                    sock = Transport()
+        class Transport:
+            def shutdown(self, how):
+                self_test.assertEqual(how, smoke.socket.SHUT_RDWR)
+                events.append("interrupted")
 
-                    def gettimeout(self):
-                        return 2
+        class WebSocket:
+            sock = Transport()
 
-                    def settimeout(self, timeout):
-                        self_test.assertEqual(timeout, 1)
+            def gettimeout(self):
+                return 2
 
-                    def close(self, timeout):
-                        self_test.assertEqual(timeout, 1)
-                        advance(0.6)  # Close frame send.
-                        advance(response_delay)  # Peer receive or deadline.
-                        events.append("closed")
+            def settimeout(self, timeout):
+                self_test.assertEqual(timeout, 1)
 
-                    def shutdown(self):
-                        events.append("cleaned")
+            def close(self, timeout):
+                self_test.assertEqual(timeout, 1)
+                advance(0.6)  # Close frame send.
+                advance(response_delay)  # Peer receive or deadline.
+                events.append("closed")
 
-                self_test = self
-                with (
-                    patch.object(smoke.time, "monotonic", side_effect=lambda: now[0]),
-                    patch.object(smoke.threading, "Timer", Timer),
-                ):
-                    if response_delay < 0.4:
-                        smoke._close_bounded_websocket(WebSocket(), lambda _: 1)
-                        self.assertEqual(events, ["closed", "joined"])
-                        self.assertAlmostEqual(now[0], 100.8)
-                    else:
-                        with self.assertRaisesRegex(smoke.ProbeCommandTimeout, "close deadline"):
-                            smoke._close_bounded_websocket(WebSocket(), lambda _: 1)
-                        self.assertEqual(events, ["interrupted", "closed", "joined", "cleaned"])
-                        self.assertEqual(now[0], 101)
-                self.assertFalse(timers[0].active)
+            def shutdown(self):
+                events.append("cleaned")
+
+        self_test = self
+        with (
+            patch.object(smoke.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(smoke.threading, "Timer", Timer),
+        ):
+            if response_delay < 0.4:
+                smoke._close_bounded_websocket(WebSocket(), lambda _: 1)
+                self.assertEqual(events, ["closed", "joined"])
+                self.assertAlmostEqual(now[0], 100.8)
+            else:
+                with self.assertRaisesRegex(smoke.ProbeCommandTimeout, "close deadline"):
+                    smoke._close_bounded_websocket(WebSocket(), lambda _: 1)
+                self.assertEqual(events, ["interrupted", "closed", "joined", "cleaned"])
+                self.assertEqual(now[0], 101)
+        self.assertFalse(timers[0].active)
 
 
 if __name__ == "__main__":

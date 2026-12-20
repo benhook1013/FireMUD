@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from kind_native_backing import require, run
+from kind_serial_hold import current_read_seconds
 
 
 def _api_client(scope):
@@ -124,7 +125,10 @@ def build_coordination_owner(
 
     def owned_backing(path):
         require(path in {member.backing_path for member in members.values()}, "Unexpected Redis backing directory")
-        observed = run(scope.dock + ["stat", "-c", "%d:%i:%u:%g:%a", path]).strip()
+        observed = run(
+            scope.dock + ["stat", "-c", "%d:%i:%u:%g:%a", path], timeout=current_read_seconds(50),
+        ).strip()
+        current_read_seconds(50)
         device, inode, owner, group, mode = observed.split(":")
         require((owner, group, mode) == ("999", "999", "700"), "Retained Redis directory ownership differs")
         return scope.node_uid, (int(device), int(inode))
