@@ -230,9 +230,7 @@ def fixture_websocket_probe(scope, gs, plan, *, timeout, cap_timeout=None, **che
 
     keys = scope.root / "keys"
     identity = keys / "firemud-play-websocket-smoke"
-    if cap_timeout is not None:
-        cap_timeout(timeout)
-    with port_forward(scope, gs, 8444) as active, redirect_stdout(StringIO()):
+    with port_forward(scope, gs, 8444, cap_timeout=cap_timeout) as active, redirect_stdout(StringIO()):
         try:
             return smoke.run_websocket_smoke_session(
                 lambda: websocket.create_connection(
