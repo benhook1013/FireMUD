@@ -566,6 +566,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 root,
                 coordination_endpoint=coordination,
                 coordinate=bind_coordination,
+                held_login_storage=True,
                 after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
             )
     finally:
