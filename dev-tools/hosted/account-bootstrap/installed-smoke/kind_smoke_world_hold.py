@@ -683,7 +683,6 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     )
     fence = render_fence(scope["cluster"] + "-world-hold", node, pv_names)
     fence_identities = []
-    result = None
     try:
         for definition in fence:
             resource = json.loads(run(kube + ["create", "-f", "-", "-o", "json"], encoded(definition)))

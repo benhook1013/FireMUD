@@ -12,7 +12,7 @@ from native_catalog_support import commands, postgres_pod, read_json, require, r
 # Exact final PLAY stack owner stages. Earlier comparisons may own older pins.
 FIRST_OPEN_OWNER_TARGETS = {
     "game-session-service": ("game_session_service", "1074"),
-    "world-management-service": ("world_management_service", "1070.5"),
+    "world-management-service": ("world_management_service", "1070.6"),
 }
 FIRST_OPEN_MIGRATION_RECEIPT = "fresh-owner-migration-receipt.json"
 

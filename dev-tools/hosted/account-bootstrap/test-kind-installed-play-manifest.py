@@ -1831,22 +1831,22 @@ class InstalledFenceCleanupTest(unittest.TestCase):
                 events = []
                 original = RuntimeError("synthetic held client refusal")
 
-                def record_first_open(result):
+                def record_first_open(result, events=events):
                     self.assertIs(result, first_open)
                     events.append("first-open")
 
-                def held_client(result):
+                def held_client(result, events=events, refuses=refuses, original=original):
                     self.assertIs(result, first_open)
                     events.append("held-client")
                     if refuses:
                         raise original
 
-                def serve(check_clients):
+                def serve(check_clients, events=events):
                     check_clients(first_open)
                     events.append("terminate")
                     return terminated
 
-                def retain_termination(result):
+                def retain_termination(result, events=events):
                     self.assertIs(result, terminated)
                     events.append("retain-termination")
                     return retained

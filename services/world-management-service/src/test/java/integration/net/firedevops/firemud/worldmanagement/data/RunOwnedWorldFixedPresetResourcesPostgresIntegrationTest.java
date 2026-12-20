@@ -1338,6 +1338,98 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void committedFixtureTerminationIntentAllowsNormalWorldCleanupAndExactReplay() throws Exception {
+    var evidence = controlledEvidence();
+    var service = nativeService(evidence);
+    prepareWithInstallation(service, evidence);
+    RunOwnedWorldFixtureLifecycleTestFactory.activate(
+        service, evidence, controlledInstallation, 1L);
+    var association =
+        associationRepository()
+            .readRunOwnedFixtureAssociation(
+                evidence, RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence));
+    var identity = association.identity();
+    var keys = association.worldPrivateKeys();
+    var instance = identity.canonicalGameInstanceId();
+    var request = UUID.randomUUID().toString();
+    var draining =
+        dsl.fetchSingle(
+                """
+                SELECT convert_to(jsonb_build_object(
+                    'schema','firemud.game-session-run-owned-fixture-draining/v1','namespace',?::text,
+                    'canonicalTenantId',?::uuid,'canonicalGameInstanceId',?::uuid,
+                    'gameSessionTenantId',?::bigint,'gameSessionGameInstanceId',?::bigint,
+                    'terminationRequestId',?::text,'status','STOPPING','worldLifecycleEpoch',2,
+                    'fixtureProvenanceDigest',?::text)::text,'UTF8')
+                """,
+                identity.targetNamespace(),
+                identity.canonicalTenantId(),
+                instance,
+                evidence.gameSessionAssociation().gameSessionTenantId(),
+                evidence.gameSessionAssociation().gameInstanceId(),
+                request,
+                evidence.gameSessionAssociation().fixturePolicySeal().evidenceDigest())
+            .get(0, byte[].class);
+    String begin =
+        "SELECT status FROM world_begin_run_owned_fixture_termination(?,?::bigint,?::varchar,?)";
+    var beginTransaction = new TransactionTemplate(transactionManager);
+    beginTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    String begun =
+        beginTransaction.execute(ignored ->
+            dsl.fetchSingle(begin, instance, 2L, request, draining).get(0, String.class));
+    assertThat(begun).isEqualTo("TERMINATING");
+
+    var snapshot =
+        dsl.fetchSingle(
+            """
+            SELECT lifecycle_epoch, registry_revision, artifact_digest
+            FROM world_runtime_termination_owner_snapshot WHERE canonical_game_instance_id=?
+            """,
+            instance);
+    assertThat(snapshot.get("lifecycle_epoch", Long.class)).isEqualTo(3L);
+    String cleanup =
+        """
+        SELECT evidence_digest, evidence_bytes FROM world_cleanup_run_owned_fixed_preset(
+            ?,?::varchar,?,?,?::varchar,?,?::varchar,?,?::varchar,?,?)
+        """;
+    Object[] parameters = {
+      instance,
+      identity.targetNamespace(),
+      identity.canonicalTenantId(),
+      identity.playableStateNamespaceId(),
+      identity.playableStateScope(),
+      3L,
+      request,
+      snapshot.get("registry_revision", Long.class),
+      snapshot.get("artifact_digest", String.class),
+      association.worldInstanceId(),
+      keys.gameInstanceId()
+    };
+    var acknowledgement = dsl.fetchSingle(cleanup, parameters);
+    var replay = dsl.fetchSingle(cleanup, parameters);
+    assertThat(replay.get("evidence_digest", String.class))
+        .isEqualTo(acknowledgement.get("evidence_digest", String.class));
+    assertThat(replay.get("evidence_bytes", byte[].class))
+        .containsExactly(acknowledgement.get("evidence_bytes", byte[].class));
+    for (String relation :
+        List.of("region_instance", "zone_instance", "room_instance", "room_instance_exit")) {
+      assertThat(
+              scalarLong(
+                  "SELECT count(*) FROM " + relation + " WHERE tenant_id=? AND game_instance_id=?",
+                  keys.tenantId(),
+                  keys.gameInstanceId()))
+          .as(relation)
+          .isZero();
+    }
+    assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id = ?",
+                instance))
+        .isEqualTo(1);
+  }
+
+  @Test
   void fixtureActivationMovesOriginalPreparingEpochToActiveOnceAndReplaysExactly()
       throws Exception {
     var evidence = controlledEvidence();

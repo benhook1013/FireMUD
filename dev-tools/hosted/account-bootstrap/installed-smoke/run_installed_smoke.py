@@ -339,14 +339,26 @@ def stage_installed_postgres(repo, scope, backing, install_postgres):
         # Synchronous setup is still before any World workload can start.
         # This is not a recovery path and does not produce authenticated receipts.
         try:
-            from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
+            from kind_smoke_scope import (
+                capture_cleanup_volume,
+                delete_completed_smoke_scope,
+                verify_smoke_scope_disposed,
+            )
 
             backing.check_scope()
             owner = {"cluster": scope.name, "node": scope.node, "containerId": scope.container_id}
             volume = capture_cleanup_volume(owner)
             delete_completed_smoke_scope(owner, volume)
             verify_smoke_scope_disposed(owner, volume)
-        except Exception as cleanup_error:
+        except (
+            ImportError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as cleanup_error:
             staging_error.add_note(f"Pre-OPEN fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
         else:
             staging_error.add_note("The runner-owned fixture was disposed before World startup.")
