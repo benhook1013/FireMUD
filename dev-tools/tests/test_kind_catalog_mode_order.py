@@ -4,7 +4,6 @@ import ast
 import unittest
 from pathlib import Path
 
-
 SMOKE = Path(__file__).resolve().parents[1] / "hosted" / "account-bootstrap" / "installed-smoke"
 
 

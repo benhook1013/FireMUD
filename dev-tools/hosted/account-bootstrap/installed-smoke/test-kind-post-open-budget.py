@@ -73,25 +73,27 @@ class PostOpenBudgetTest(unittest.TestCase):
             (lambda timeout: timeout, [("socket timeout", 1.5), ("close", {"timeout": 3})]),
         ):
             with self.subTest(expected=expected):
-                session = Session()
-                with (
-                    patch.object(smoke, "run_websocket_command_plan", return_value=["done"]),
-                    patch.object(smoke.time, "monotonic", return_value=100.0),
-                    patch.object(smoke.threading, "Timer") as timer,
-                ):
-                    self.assertEqual(
-                        smoke.run_websocket_smoke_session(lambda: session, [], 20, cap_timeout=cap),
-                        ["done"],
-                    )
-                self.assertEqual(session.calls, expected)
-                session.sock.shutdown.assert_not_called()
-                if cap is None:
-                    timer.assert_not_called()
-                else:
-                    timer.assert_called_once()
-                    timer.return_value.start.assert_called_once_with()
-                    timer.return_value.cancel.assert_called_once_with()
-                    timer.return_value.join.assert_called_once_with()
+                self._assert_websocket_close_budget(Session(), cap, expected)
+
+    def _assert_websocket_close_budget(self, session, cap, expected):
+        with (
+            patch.object(smoke, "run_websocket_command_plan", return_value=["done"]),
+            patch.object(smoke.time, "monotonic", return_value=100.0),
+            patch.object(smoke.threading, "Timer") as timer,
+        ):
+            self.assertEqual(
+                smoke.run_websocket_smoke_session(lambda: session, [], 20, cap_timeout=cap),
+                ["done"],
+            )
+        self.assertEqual(session.calls, expected)
+        session.sock.shutdown.assert_not_called()
+        if cap is None:
+            timer.assert_not_called()
+        else:
+            timer.assert_called_once()
+            timer.return_value.start.assert_called_once_with()
+            timer.return_value.cancel.assert_called_once_with()
+            timer.return_value.join.assert_called_once_with()
 
     def test_expired_websocket_close_shuts_down_and_preserves_primary_failure(self):
         class Session:

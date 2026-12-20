@@ -29,8 +29,12 @@ class ImageChainPlatformTest(unittest.TestCase):
             (_ROOT, indexed, (_ROOT, _LEAF)),
             (_ROOT, nested, (_ROOT, _NESTED, _LEAF)),
         ):
-            with self.subTest(chain=chain), patch.object(images, "_content", side_effect=lambda _, key: records[key]):
-                self.assertEqual(images.image_chain((), root), (chain, _LEAF, _CONFIG))
+            with self.subTest(chain=chain):
+                self._assert_image_chain(root, records, chain)
+
+    def _assert_image_chain(self, root, records, chain):
+        with patch.object(images, "_content", side_effect=lambda _, key: records[key]):
+            self.assertEqual(images.image_chain((), root), (chain, _LEAF, _CONFIG))
 
     def test_platformless_manifest_leaf_refuses_before_reading_identity(self):
         index = {"manifests": [{"digest": _LEAF, "mediaType": _MANIFEST}]}
