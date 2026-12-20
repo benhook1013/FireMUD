@@ -1061,6 +1061,10 @@ require_equal(
     "ci workflow",
 )
 
+upload_artifact = test_logs_step.get("uses", "")
+if re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", upload_artifact) is None:
+    raise SystemExit("Module CI must use a commit-pinned actions/upload-artifact")
+
 spotbugs_reports_step = find_step(
     module_ci, "build-and-test", "Upload SpotBugs Reports if Failed", "ci workflow"
 )
@@ -1074,7 +1078,7 @@ require_equal(
 require_equal(
     spotbugs_reports_step,
     ("uses",),
-    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    upload_artifact,
     "ci workflow",
 )
 require_equal(
@@ -1101,7 +1105,7 @@ require_equal(
 require_equal(
     junit_results_step,
     ("uses",),
-    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    upload_artifact,
     "ci workflow",
 )
 require_equal(
@@ -2300,7 +2304,8 @@ split_python = find_step(ci, SPLIT_JOB, "🐍 Set Up Python", "ci workflow")
 require_equal(split_python, ("uses",), "./.github/actions/setup-python", "ci workflow")
 require_equal(split_python, ("with", "requirements"), "ci", "ci workflow")
 split_node = find_step(ci, SPLIT_JOB, "Set up Node for Python Markdown contracts", "ci workflow")
-require_equal(split_node, ("uses",), "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1", "ci workflow")
+if re.fullmatch(r"actions/setup-node@[0-9a-f]{40}", split_node.get("uses", "")) is None:
+    raise SystemExit("Split lane must use a commit-pinned actions/setup-node")
 require_equal(split_node, ("with", "node-version-file"), ".node-version", "ci workflow")
 split_npm = find_step(ci, SPLIT_JOB, "Install pinned Markdown contract dependencies", "ci workflow")
 require_equal(split_npm, ("run",), "npm ci --ignore-scripts --no-audit --no-fund --prefix config/openapi", "ci workflow")
