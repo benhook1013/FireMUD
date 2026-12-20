@@ -182,6 +182,14 @@ public class CommonSecurityAutoConfiguration {
     return generated;
   }
 
+  /** The installed Account receiver must use the same eligibility as isolated key selection. */
+  public static void requireInstalledAccountSignerFixture(Environment environment) {
+    if (!"account-service".equals(environment.getProperty("spring.application.name", ""))
+        || !installedSignerFixture(environment)) {
+      throw new IllegalStateException("Installed Account signer fixture environment is unavailable");
+    }
+  }
+
   private static boolean installedSignerFixture(Environment environment) {
     Set<String> profiles = Set.copyOf(Arrays.asList(environment.getActiveProfiles()));
     String app = environment.getProperty("spring.application.name", "");
