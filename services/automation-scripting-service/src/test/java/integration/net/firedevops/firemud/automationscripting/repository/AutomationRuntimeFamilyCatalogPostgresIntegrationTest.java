@@ -7,9 +7,12 @@ import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -22,6 +25,7 @@ import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.F
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.FreshDisposition;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.GapId;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.Request;
+import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.RetentionDisposition;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalog.StateClass;
 import net.firedevops.firemud.common.automation.AutomationRuntimeFamilyCatalogCodec;
 import net.firedevops.firemud.common.automation.sourceintake.AutomationEmptySelectedSourceIntakeReceipt;
@@ -51,7 +55,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
   private static final String MIGRATIONS =
       "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize();
-  private static final String HISTORY = "flyway_schema_history_automation_scripting_service";
+  static final String HISTORY = "flyway_schema_history_automation_scripting_service";
 
   @Container
   static PostgreSQLContainer<?> postgres =
@@ -83,7 +87,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       throws Exception {
     try (Fixture f = fixture(null)) {
       var catalog = f.owner().read(request()).catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(2);
+      assertThat(catalog.catalogEpoch()).isEqualTo(4);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -114,7 +118,12 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
             assertThat(family.freshDisposition())
                 .isEqualTo(FreshDisposition.OWNERSHIP_DRIFT_BLOCKING);
             assertThat(family.ownerConsequence())
-                .contains("Social", "retained-row disposition", "not Automation FRESH ownership");
+                .contains(
+                    "Social",
+                    "retained-row disposition",
+                    "Automation FRESH ownership remains blocked");
+            assertThat(family.retentionDisposition())
+                .isEqualTo(RetentionDisposition.IMMUTABLE_RETAINED);
           })
           .anySatisfy(family -> {
             assertThat(family.familyId()).isEqualTo("script_schedule_instances");
@@ -143,7 +152,16 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
                   || family.familyId().equals("script_firing_claims"));
       assertThat(catalog.schemaFacts())
           .anyMatch(fact -> fact.kind() == FactKind.ROUTINE)
-          .anyMatch(fact -> fact.kind() == FactKind.MIGRATION)
+          .anyMatch(fact ->
+              fact.kind() == FactKind.MIGRATION
+                  && fact.identity().equals("catalog-installation:1006"))
+          .anyMatch(fact ->
+              fact.kind() == FactKind.MIGRATION
+                  && fact.identity().equals("catalog-installation:1007"))
+          .anyMatch(fact ->
+              fact.kind() == FactKind.TRIGGER
+                  && fact.identity()
+                      .equals("faction_standing.automation_faction_standing_retained"))
           .anyMatch(fact -> fact.kind() == FactKind.SEQUENCE);
       assertThat(
               f.dsl
@@ -211,6 +229,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
   void columnAddRemoveRenameConstraintsAndRoutineDriftCannotResampleSameEpoch() throws Exception {
     for (String change :
         List.of(
+            "ALTER TABLE faction_standing DISABLE TRIGGER automation_faction_standing_retained",
             "ALTER TABLE npc_memory ADD COLUMN future_state TEXT",
             "ALTER TABLE npc_memory RENAME COLUMN value TO later_value",
             "ALTER TABLE npc_memory DROP COLUMN value",
@@ -303,7 +322,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
           "INSERT INTO "
               + f.history
               + " (installed_rank,version,description,type,script,checksum,installed_by,execution_time,success)"
-              + " VALUES (10000,'1006','controlled later migration','SQL','V1006__probe.sql',1,current_user,0,true)");
+              + " VALUES (10000,'1008','controlled later migration','SQL','V1008__probe.sql',1,current_user,0,true)");
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class);
     }
@@ -318,8 +337,8 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       // Controlled owner revision installation only; no runtime mutation/registration API exists.
       f.dsl.execute(
           "INSERT INTO automation_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-              + " SELECT 3,bytes,'sha256:'||encode(sha256(bytes),'hex')"
-              + " FROM (SELECT automation_runtime_family_catalog_bytes(3) AS bytes) revised");
+              + " SELECT 5,bytes,'sha256:'||encode(sha256(bytes),'hex')"
+              + " FROM (SELECT automation_runtime_family_catalog_bytes(5) AS bytes) revised");
       assertThatThrownBy(() -> f.owner().readExact(read))
           .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(read))
@@ -332,9 +351,9 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
                   .get(0, byte[].class))
           .isEqualTo(AutomationRuntimeFamilyCatalogCodec.evidenceBytes(original));
       var revised = f.owner().read(request());
-      assertThat(revised.catalog().catalogEpoch()).isEqualTo(3);
+      assertThat(revised.catalog().catalogEpoch()).isEqualTo(5);
       assertThat(revised.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(f.count("automation_runtime_family_catalog_epoch")).isEqualTo(3);
+      assertThat(f.count("automation_runtime_family_catalog_epoch")).isEqualTo(5);
     }
   }
 
@@ -376,7 +395,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(() ->
               f.dsl.execute(
                   "INSERT INTO automation_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-                      + " SELECT 3,catalog_bytes,catalog_digest FROM automation_runtime_family_catalog_epoch WHERE catalog_epoch=2"))
+                      + " SELECT 5,catalog_bytes,catalog_digest FROM automation_runtime_family_catalog_epoch WHERE catalog_epoch=4"))
           .hasMessageContaining("exact classified installed schema");
       assertThatThrownBy(() ->
               f.dsl.execute(
@@ -437,7 +456,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
         migration(f.source, f.schema, f.history, null).migrate();
         Request read = request();
         var original = f.owner().read(read);
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(2);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(4);
         assertThat(original.catalog().schemaFacts())
             .anySatisfy(fact -> {
               assertThat(fact.kind()).isEqualTo(FactKind.VIEW);
@@ -481,8 +500,94 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
-  void bothExactSuccessfulCatalogInstallationsAreRequired() throws Exception {
-    for (String version : List.of("1004", "1005")) {
+  void flywayUpgradeSealsTheSameCatalogAcrossTimeZonesAndDateStyles() {
+    try (Fixture f = fixture("1003")) {
+      var auckland = catalogSession(f.schema, "Pacific/Auckland", "ISO, DMY");
+      var utc = catalogSession(f.schema, "UTC", "ISO, YMD");
+      var aucklandDsl =
+          DSL.using(new TransactionAwareDataSourceProxy(auckland), SQLDialect.POSTGRES);
+      var utcDsl = DSL.using(new TransactionAwareDataSourceProxy(utc), SQLDialect.POSTGRES);
+      var aucklandOwner =
+          new AutomationRuntimeFamilyCatalogRepository(
+              aucklandDsl, new DataSourceTransactionManager(auckland), f.schema, "test");
+      var utcOwner =
+          new AutomationRuntimeFamilyCatalogRepository(
+              utcDsl, new DataSourceTransactionManager(utc), f.schema, "test");
+      assertThat(aucklandDsl.fetchSingle("SHOW TimeZone").get(0, String.class))
+          .isEqualTo("Pacific/Auckland");
+      assertThat(aucklandDsl.fetchSingle("SHOW DateStyle").get(0, String.class))
+          .isEqualTo("ISO, DMY");
+      assertThat(utcDsl.fetchSingle("SHOW TimeZone").get(0, String.class)).isEqualTo("UTC");
+      assertThat(utcDsl.fetchSingle("SHOW DateStyle").get(0, String.class)).isEqualTo("ISO, YMD");
+
+      migration(auckland, f.schema, f.history, "1005").migrate();
+      var previous = aucklandOwner.read(request());
+      assertThat(previous.catalog().catalogEpoch()).isEqualTo(2);
+      String epochTable = "automation_runtime_family_catalog_epoch";
+      String snapshotTable = "automation_runtime_family_catalog_snapshot";
+      String previousEpochs = f.catalogRows(epochTable);
+      String previousSnapshots = f.catalogRows(snapshotTable);
+      List<String> previousHistory = f.historyRows(false);
+
+      assertThatThrownBy(() -> utcOwner.readExact(previous.request()))
+          .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class)
+          .hasMessageContaining("schema/classification drift");
+
+      migration(auckland, f.schema, f.history, "1006").migrate();
+      assertThat(f.catalogRows("(SELECT * FROM " + epochTable + " WHERE catalog_epoch<3) epochs"))
+          .isEqualTo(previousEpochs);
+      assertThat(f.catalogRows(snapshotTable)).isEqualTo(previousSnapshots);
+      assertThat(f.historyRows(false))
+          .hasSize(previousHistory.size() + 1)
+          .containsSubsequence(previousHistory);
+      assertThatThrownBy(() -> aucklandOwner.readExact(previous.request()))
+          .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class);
+
+      var current = aucklandOwner.read(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(3);
+      assertThat(utcOwner.readExact(current.request())).isEqualTo(current);
+      assertThat(utcOwner.read(request()).catalog()).isEqualTo(current.catalog());
+
+      migration(utc, f.schema, f.history, "1007").migrate();
+      var replacement = utcOwner.read(request());
+      assertThat(replacement.catalog().catalogEpoch()).isEqualTo(4);
+      assertThat(aucklandOwner.readExact(replacement.request())).isEqualTo(replacement);
+      assertThat(aucklandOwner.read(request()).catalog()).isEqualTo(replacement.catalog());
+    }
+  }
+
+  // Apply the test GUCs to each physical connection after pgJDBC chooses its defaults.
+  private static DriverManagerDataSource catalogSession(String schema, String zone, String style) {
+    var source =
+        new DriverManagerDataSource(
+            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()) {
+          @Override
+          protected Connection getConnectionFromDriver(Properties properties) throws SQLException {
+            Connection connection = super.getConnectionFromDriver(properties);
+            try (var apply =
+                connection.prepareStatement(
+                    "SELECT set_config('TimeZone', ?, false), set_config('DateStyle', ?, false)")) {
+              apply.setString(1, zone);
+              apply.setString(2, style);
+              apply.execute();
+            } catch (SQLException failure) {
+              try {
+                connection.close();
+              } catch (SQLException closeFailure) {
+                failure.addSuppressed(closeFailure);
+              }
+              throw failure;
+            }
+            return connection;
+          }
+        };
+    source.setSchema(schema);
+    return source;
+  }
+
+  @Test
+  void allExactSuccessfulCatalogInstallationsAreRequired() throws Exception {
+    for (String version : List.of("1004", "1005", "1006", "1007")) {
       for (String change : List.of("success=false", "script='wrong_catalog_installation.sql'")) {
         try (Fixture f = fixture(null)) {
           Request read = request();
@@ -510,7 +615,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
     return fixture(target, HISTORY);
   }
 
-  private static Flyway migration(
+  static Flyway migration(
       DriverManagerDataSource source, String schema, String history, String target) {
     var configuration =
         Flyway.configure()
@@ -525,6 +630,10 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   private static Fixture fixture(String target, String history) {
+    return fixture(postgres, target, history);
+  }
+
+  static Fixture fixture(PostgreSQLContainer<?> postgres, String target, String history) {
     String schema = "auto_catalog_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -540,7 +649,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
     }
   }
 
-  private record Fixture(
+  record Fixture(
       String schema,
       String history,
       DriverManagerDataSource source,

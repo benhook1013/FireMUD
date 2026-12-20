@@ -197,7 +197,7 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         name = "game-session-service"
         request = UUID("11f4457b-e228-4ac7-a056-4869f3bb335d")
         pin = self.inputs[name]
-        env = [*pin.literal_env, catalog_capture_environment(request)]
+        env = [*pin.literal_env, *catalog_capture_environment(request)]
         self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
         deployments = build_receiver_deployments(
             "dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001,
@@ -253,7 +253,7 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             with self.subTest(selector=selector):
                 prod = [*env, {"name": selector, "value": "local, prod"}]
                 self.inputs[name] = replace(pin, literal_env=prod, literal_env_sha256=pinned_digest(prod))
-                with self.assertRaisesRegex(ValueError, "requires fixture-only Spring profiles"):
+                with self.assertRaisesRegex(ValueError, "requires fixture-only Spring profiles|unambiguous pinned literal"):
                     build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
         allowed = [*env, {"name": "SPRING_PROFILES_ACTIVE_0", "value": "local-fixture"}]
         self.inputs[name] = replace(pin, literal_env=allowed, literal_env_sha256=pinned_digest(allowed))
@@ -262,7 +262,11 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             result[name]["spec"]["template"]["spec"]["containers"][0]["env"],
             RECEIVER_IDENTITY_ENV + allowed,
         )
-        ordinary = [*pin.literal_env, {"name": "SPRING_PROFILES_ACTIVE", "value": "prod"}]
+        ordinary = [
+            *pin.literal_env,
+            {"name": "SPRING_PROFILES_ACTIVE", "value": "prod"},
+            {"name": "SPRING_PROFILES_INCLUDE", "value": "observability"},
+        ]
         self.inputs[name] = replace(pin, literal_env=ordinary, literal_env_sha256=pinned_digest(ordinary))
         result = build_receiver_deployments("dev", self.pods, self.inputs)
         self.assertEqual(
@@ -283,12 +287,12 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             with self.subTest(key=key):
                 authored = [{"name": key, "value": "local-fixture"}]
                 generated = catalog_capture_environment(request, environment=authored)
-                self.assertEqual(
-                    json.loads(generated["value"])["spring"]["profiles"]["include"],
-                    ["run-owned-kind-runtime-catalog", "local-fixture"],
+                self.assertIn(
+                    {"name": "SPRING_PROFILES_INCLUDE", "value": "run-owned-kind-runtime-catalog,local-fixture"},
+                    generated,
                 )
                 self.assertEqual(
-                    catalog_capture_environment(request, environment=[*authored, generated]),
+                    catalog_capture_environment(request, environment=[*authored, *generated]),
                     generated,
                 )
 
@@ -298,7 +302,7 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         name = "game-session-service"
         request = UUID(int=1)
         pin = self.inputs[name]
-        env = [*pin.literal_env, catalog_capture_environment(request)]
+        env = [*pin.literal_env, *catalog_capture_environment(request)]
         self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
         for uid in (True, 0, 2**31):
             with self.subTest(uid=uid), self.assertRaisesRegex(ValueError, "retained nonroot writer UID"):
@@ -319,7 +323,7 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         request = UUID(int=1)
         for capture in (False, True):
             args = {"catalog_capture_request_id": request, "catalog_writer_uid": 10001} if capture else {}
-            base = [*pin.literal_env, catalog_capture_environment(request)] if capture else pin.literal_env
+            base = [*pin.literal_env, *catalog_capture_environment(request)] if capture else pin.literal_env
             for key, value in (
                 ("SPRING_PROFILES_ACTIVE", "local-fixture, run-owned-kind-runtime-catalog"),
                 ("SPRING_PROFILES_INCLUDE_0", "run-owned-kind-runtime-catalog"),
@@ -330,7 +334,12 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
                 with self.subTest(capture=capture, key=key):
                     env = [*base, {"name": key, "value": value}]
                     self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
-                    with self.assertRaisesRegex(ValueError, "explicit fixture opt-in"):
+                    expected = (
+                        "unambiguous pinned literal environment"
+                        if key == "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED"
+                        else "explicit fixture opt-in"
+                    )
+                    with self.assertRaisesRegex(ValueError, expected):
                         build_receiver_deployments("dev", self.pods, self.inputs, **args)
 
     def test_catalog_output_requires_canonical_existing_mounts(self):

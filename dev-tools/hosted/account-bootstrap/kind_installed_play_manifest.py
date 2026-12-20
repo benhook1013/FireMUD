@@ -5,6 +5,7 @@ import re
 import runpy
 from base64 import b64decode
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -18,8 +19,10 @@ from kind_account_api_projection import (
     account_owned_stage_command,
     verify_account_api_projection_stage,
 )
+from kind_account_validator_inventory import require_installed_game_session_verifier_cache
 from kind_application_manifest import (
     ANNOTATION_PREFIX,
+    RECEIVER_IDENTITY_ENV,
     RECEIVER_MARKER,
     build_kind_manifest,
     fixture_profile_selector,
@@ -27,6 +30,7 @@ from kind_application_manifest import (
     preserve_local_fixture_default,
 )
 from kind_catalog_output_readback import CatalogOutputReadback, captured_catalog_bindings
+from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
 from kind_receiver_deployments import (
     ReceiverDeploymentInput,
     build_receiver_deployments,
@@ -53,6 +57,13 @@ _CAPTURED_CATALOG_CONTRACTS = {
 }
 _DATA = {"postgres", "redis-coord", "redis-cache", "minio", "minio-setup"}
 _RECEIVERS = {"account-service", "game-session-service"}
+_SIGNER_CAPABILITY_PATH = "/app/run-owned-initial-admission-capability.json"
+_SIGNER_CAPABILITY_FILE = "initial-admission-capability.json"
+_SIGNER_BOOT_OPT_IN = "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED"
+_PUBLIC_JWKS_NAME = "jwt-jwks"
+_PUBLIC_JWKS_PATH = "/var/run/secrets/firemud/jwks"
+_SAFE_RUN_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _COMPOSE_ACCOUNT_MOUNTS = {TRUST_ROOT, "/pre-v1-fixtures/api-token", "/pre-v1/pre-v1-account-entrypoint.sh"}
 _RETAINED_KINDS = {
     "Pod",
@@ -73,6 +84,42 @@ class PreboundClaim:
     volume_uid: str
     claim_uid: str
     node_uid: str
+
+
+def installed_signer_environment(capability_bytes: bytes, account_leaf_spki_sha256: str) -> dict[str, dict[str, str]]:
+    """Give the run owner the exact values to include in its independent receiver pins."""
+    if type(capability_bytes) is not bytes or not 0 < len(capability_bytes) <= 16_384:
+        raise ValueError("Installed signer readiness requires bounded owner-issued capability bytes")
+    try:
+        capability = json.loads(capability_bytes)
+        run, project = capability["runId"], capability["composeProjectName"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError("Installed signer readiness capability is invalid") from exc
+    if (
+        capability.get("schema") != "firemud.run-owned-initial-admission-fixture.v1"
+        or not all(type(value) is str and _SAFE_RUN_NAME.fullmatch(value) for value in (run, project))
+        or type(account_leaf_spki_sha256) is not str
+        or not _SHA256.fullmatch(account_leaf_spki_sha256)
+    ):
+        raise ValueError("Installed signer readiness requires the exact run and Account leaf")
+    shared = {
+        _SIGNER_BOOT_OPT_IN: "true",
+        "FIREMUD_GRPC_WORKLOAD_NAMESPACE": "dev",
+        "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED": "false",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "true",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH": _SIGNER_CAPABILITY_PATH,
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_SHA256": sha256(capability_bytes).hexdigest(),
+        "FIREMUD_SMOKE_RUN_ID": run,
+        "FIREMUD_SMOKE_COMPOSE_PROJECT_NAME": project,
+    }
+    return {
+        "account-service": {**shared, "SPRING_PROFILES_ACTIVE": "local-fixture,installed-play-kind"},
+        "game-session-service": {
+            **shared,
+            "SPRING_PROFILES_ACTIVE": "installed-play-kind",
+            "FIREMUD_SMOKE_ACCOUNT_READINESS_LEAF_SPKI_SHA256": account_leaf_spki_sha256,
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -209,6 +256,10 @@ def build_installed_play_manifest(
     catalog_capture_request_id: UUID | None = None,
     world_socket_owner_uid: int | None = None,
     catalog_writer_uid: int | None = None,
+    signer_capability: bytes | None = None,
+    account_leaf_spki_sha256: str | None = None,
+    account_signer_reader_gid: int | None = None,
+    fixed_demo_observers: Mapping[str, FixedDemoObserverInput] | None = None,
 ) -> InstalledPlayManifest:
     """Render only the uninstalled objects while retaining the full installed workload roster.
 
@@ -280,6 +331,7 @@ def build_installed_play_manifest(
         raise ValueError("Game Session requires its authored, still-unpublished startup marker")
     if account_stage.trust_config_map == marker:
         raise ValueError("Account trust must not share the Game Session startup marker name")
+    installed_signer = any(value is not None for value in (signer_capability, account_leaf_spki_sha256, account_signer_reader_gid))
     if catalog_capture_request_id is not None:
         source = receiver_inputs["game-session-service"].environment_source
         for obj in baseline:
@@ -287,19 +339,44 @@ def build_installed_play_manifest(
                 env = obj.get("stringData", {}) | {
                     key: b64decode(value, validate=True).decode("utf-8") for key, value in obj.get("data", {}).items()
                 }
-                if any(incompatible_fixture_spring_profile(key, value) for key, value in env.items()):
+                if any(incompatible_fixture_spring_profile(key, value, installed_signer=installed_signer) for key, value in env.items()):
                     raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
-                _require_retained_fixture_active_profile(env, receiver_inputs["game-session-service"].literal_env)
-                if preserve_local_fixture_default(env) and not receiver_preserves_local_fixture_default(
-                    receiver_inputs["game-session-service"].literal_env
+                if not installed_signer:
+                    _require_retained_fixture_active_profile(
+                        env, receiver_inputs["game-session-service"].literal_env,
+                    )
+                if (
+                    not installed_signer
+                    and preserve_local_fixture_default(env)
+                    and not receiver_preserves_local_fixture_default(receiver_inputs["game-session-service"].literal_env)
                 ):
                     raise ValueError("Game Session catalog capture requires the authored local-fixture default in its pin")
     deployments = build_receiver_deployments(
         namespace, receiver_pods, receiver_inputs,
         catalog_capture_request_id=catalog_capture_request_id,
         catalog_writer_uid=catalog_writer_uid,
+        installed_signer=installed_signer,
     )
     _stage_account(deployments["account-service"], account_stage)
+    if installed_signer:
+        if retained.get(("ConfigMap", _PUBLIC_JWKS_NAME)) != {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": _PUBLIC_JWKS_NAME, "namespace": namespace},
+            "data": {"jwks.json": '{"keys":[]}'},
+        }:
+            raise ValueError("Installed signer requires the retained, empty public JWKS ConfigMap")
+        _stage_installed_signer(
+            deployments, baseline, signer_capability, account_leaf_spki_sha256, account_signer_reader_gid,
+        )
+    elif any(
+        entry["name"] == _SIGNER_BOOT_OPT_IN for pin in receiver_inputs.values() for entry in pin.literal_env
+    ):
+        raise ValueError("Signer readiness opt-in requires independent run and Account leaf pins")
+    if fixed_demo_observers is not None:
+        services = {obj["metadata"]["name"]: obj for obj in baseline if obj["kind"] == "Service"}
+        observer_inputs = stage_fixed_demo_observers(pods, services, fixed_demo_observers, node, catalog_capture_request_id)
+        baseline.extend(observer_inputs)
     verify_account_api_projection_stage(
         [
             *(retained["Pod", name] for name in sorted(_DATA)),
@@ -369,7 +446,10 @@ def build_installed_play_manifest(
             raise ValueError(f"{name} must be issued by the owner after Pod observation")
         inputs_to_apply.append(obj)
 
-    supplied = {*((obj["kind"], obj["metadata"]["name"]) for obj in inputs_to_apply), *retained}
+    authored = {(obj["kind"], obj["metadata"]["name"]) for obj in inputs_to_apply}
+    if len(authored) != len(inputs_to_apply):
+        raise ValueError("Application references duplicate input objects")
+    supplied = authored | retained.keys()
     if used - supplied != {("ConfigMap", marker), ("ConfigMap", account_stage.trust_config_map)}:
         raise ValueError("Application references missing or unbound input objects")
     return InstalledPlayManifest(
@@ -660,6 +740,114 @@ def _stage_account(deployment, stage):
             },
         },
     ]
+
+
+def _stage_installed_signer(deployments, baseline, capability_bytes, account_leaf_spki_sha256, reader_gid):
+    expected = installed_signer_environment(capability_bytes, account_leaf_spki_sha256)
+    account = deployments["account-service"]["spec"]["template"]["spec"]
+    game_session = deployments["game-session-service"]["spec"]["template"]["spec"]
+    if type(reader_gid) is not int or not 0 < reader_gid < 2**31:
+        raise ValueError("Installed signer requires the Account reader group from its built image")
+    if not any(
+        entry.get("name") == "FIREMUD_PRE_V1_SIGNER_READER_GID" and entry.get("value") == str(reader_gid)
+        for entry in account["containers"][0]["env"]
+    ):
+        raise ValueError("Account signer reader group differs from the pinned launcher environment")
+    security = account.setdefault("securityContext", {})
+    if security.get("fsGroup", reader_gid) != reader_gid:
+        raise ValueError("Account volume group differs from its built signer reader group")
+    verifier_literal = next(
+        entry["value"] for entry in game_session["containers"][0]["env"]
+        if entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG"
+    )
+    require_installed_game_session_verifier_cache(verifier_literal)
+    signer_mounts = [
+        mount for mount in account["containers"][0]["volumeMounts"]
+        if mount["mountPath"] == "/var/run/secrets/firemud/jwt"
+    ]
+    if len(signer_mounts) != 1 or signer_mounts[0].get("readOnly") is not True or signer_mounts[0].get("subPath"):
+        raise ValueError("Account requires its exact read-only signer directory mount")
+    signer_volumes = [volume for volume in account["volumes"] if volume["name"] == signer_mounts[0]["name"]]
+    if len(signer_volumes) != 1 or not signer_volumes[0].get("persistentVolumeClaim", {}).get("claimName"):
+        raise ValueError("Account signer directory requires its prebound claim")
+    # Kubelet's local-volume ownership step uses PVC-source readOnly, not the container mount flag.
+    signer_volumes[0]["persistentVolumeClaim"]["readOnly"] = True
+    security["fsGroup"] = reader_gid
+    for service, spec in (("account-service", account), ("game-session-service", game_session)):
+        literals = {entry["name"]: entry["value"] for entry in spec["containers"][0]["env"] if "value" in entry}
+        if any(literals.get(name) != value for name, value in expected[service].items()):
+            raise ValueError(f"{service} requires the exact independent installed signer environment")
+        _project_public_jwks(spec)
+
+    mounts = [
+        mount for mount in game_session["containers"][0]["volumeMounts"]
+        if mount["mountPath"] == _SIGNER_CAPABILITY_PATH and mount.get("readOnly") is True
+    ]
+    if len(mounts) != 1 or not mounts[0].get("subPath"):
+        raise ValueError("Installed signer requires the existing immutable Game Session capability file")
+    mount = mounts[0]
+    (volume,) = [vol for vol in game_session["volumes"] if vol["name"] == mount["name"]]
+    if not _has_exact_signer_capability(volume, mount["subPath"], baseline, capability_bytes):
+        raise ValueError("Installed signer capability mode or bytes differ from the owner's input")
+    account_container = account["containers"][0]
+    if any(item["mountPath"] == _SIGNER_CAPABILITY_PATH for item in account_container["volumeMounts"]) or any(
+        existing["name"] == volume["name"] for existing in account["volumes"]
+    ):
+        raise ValueError("Installed signer capability collides with an existing Account volume")
+    account_container["env"] = deepcopy(RECEIVER_IDENTITY_ENV) + account_container["env"]
+    account_container["volumeMounts"].append(deepcopy(mount))
+    account["volumes"].append(deepcopy(volume))
+
+
+def _project_public_jwks(spec):
+    mounts = spec["containers"][0]["volumeMounts"]
+    volumes = spec["volumes"]
+    (mount,) = [item for item in mounts if item["mountPath"] == _PUBLIC_JWKS_PATH]
+    (previous,) = [volume for volume in volumes if volume["name"] == mount["name"]]
+    if (
+        mount != {"name": previous["name"], "mountPath": _PUBLIC_JWKS_PATH, "readOnly": True}
+        or "persistentVolumeClaim" not in previous
+    ):
+        raise ValueError("Authentic signer requires the authored read-only public projection path")
+    volumes[volumes.index(previous)] = {
+        "name": previous["name"],
+        "configMap": {"name": _PUBLIC_JWKS_NAME, "defaultMode": 0o444},
+    }
+
+
+def _has_exact_signer_capability(volume, sub_path, baseline, capability_bytes):
+    projection = volume.get("projected")
+    if projection:
+        (source,) = projection["sources"]
+        kind, selected = next(iter(source.items()))
+    else:
+        kind, selected = next((key, volume[key]) for key in ("configMap", "secret") if key in volume)
+        projection = selected
+    (item,) = selected["items"]
+    if (
+        item["path"] != sub_path
+        or item["key"] != _SIGNER_CAPABILITY_FILE
+        or item.get("mode", projection.get("defaultMode", 0o644)) != 0o444
+    ):
+        return False
+    name = selected.get("name") or selected.get("secretName")
+    (resource,) = [
+        obj for obj in baseline if obj["metadata"]["name"] == name
+        and obj["kind"] == ("Secret" if kind == "secret" else "ConfigMap")
+    ]
+    if resource.get("immutable") is not True:
+        return False
+    key = item["key"]
+    if kind == "secret":
+        data = (
+            resource["stringData"][key].encode() if key in resource.get("stringData", {})
+            else b64decode(resource.get("data", {}).get(key, ""), validate=True)
+        )
+    elif key in resource.get("binaryData", {}):
+        data = b64decode(resource["binaryData"][key], validate=True)
+    else:
+        data = resource.get("data", {}).get(key, "").encode()
+    return data == capability_bytes
 
 
 def _uses_world_socket_claim(spec):

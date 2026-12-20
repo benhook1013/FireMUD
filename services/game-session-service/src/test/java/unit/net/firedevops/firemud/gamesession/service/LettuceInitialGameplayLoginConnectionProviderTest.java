@@ -9,6 +9,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.util.List;
@@ -20,6 +21,26 @@ import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import org.junit.jupiter.api.Test;
 
 class LettuceInitialGameplayLoginConnectionProviderTest {
+  @Test
+  void perClientTrustReachesPinnedClientWithoutReenablingReconnect() {
+    RedisURI uri = RedisURI.Builder.redis("redis-coord", 6379).withSsl(true).build();
+    var sslOptions = SslOptions.builder().build();
+    var client = PinnedRedisClient.create(uri, sslOptions);
+    try {
+      assertThat(client.getOptions().getSslOptions()).isSameAs(sslOptions);
+      assertThat(client.getOptions().isAutoReconnect()).isFalse();
+    } finally {
+      client.shutdown();
+    }
+    try (var factory = mockStatic(PinnedRedisClient.class)) {
+      var managed = mock(PinnedRedisClient.class);
+      factory.when(() -> PinnedRedisClient.create(uri, sslOptions)).thenReturn(managed);
+      new LettuceInitialGameplayLoginConnectionProvider(uri, sslOptions).close();
+      factory.verify(() -> PinnedRedisClient.create(uri, sslOptions));
+      verify(managed).shutdown();
+    }
+  }
+
   @Test
   void opensDedicatedBinaryConnectionAndOwnsClientLifecycle() {
     PinnedRedisClient client = mock(PinnedRedisClient.class);

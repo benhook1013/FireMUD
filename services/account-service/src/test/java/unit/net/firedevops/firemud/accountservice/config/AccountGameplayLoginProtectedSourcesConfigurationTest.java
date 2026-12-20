@@ -2,26 +2,107 @@ package net.firedevops.firemud.accountservice.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.lettuce.core.RedisURI;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import net.firedevops.firemud.accountservice.service.session.LettuceAccountCoordinationPinnedConnectionProvider;
+import net.firedevops.firemud.common.config.InstalledPlayCoordinationTls;
+import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.mock.env.MockEnvironment;
 
 /** Controlled configuration proof only; no production credentials or protected mounts are read. */
 class AccountGameplayLoginProtectedSourcesConfigurationTest {
   static final String API_PATH = "/etc/firemud/account-jwt-api/binding.json";
   private final AccountGameplayLoginProtectedSourcesConfiguration configuration =
       new AccountGameplayLoginProtectedSourcesConfiguration();
+
+  @Test
+  void installedCoordinationTrustUsesPinnedCaOnlyInTheHeldKindScope() throws Exception {
+    var ca = LoopbackMtlsTestPki.createInProcess("Coordination Test CA").caCertificate();
+    String derBase64 = Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(ca.getEncoded());
+    byte[] pem =
+        ("-----BEGIN CERTIFICATE-----\n" + derBase64 + "\n-----END CERTIFICATE-----\n")
+            .getBytes(StandardCharsets.US_ASCII);
+    var environment = new MockEnvironment().withProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "dev");
+    environment.setActiveProfiles("installed-play-kind");
+    String configuredUri = "rediss://account_coord_app:password@redis-coord:6379/0";
+    var uri =
+        AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+            configuredUri, 500);
+    String encoded = Base64.getEncoder().encodeToString(pem);
+    String pin = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pem));
+    var options = InstalledPlayCoordinationTls.options(uri, environment, encoded, pin);
+    assertThat(options.orElseThrow().createSslContextBuilder().build()).isNotNull();
+    assertThat(uri.isVerifyPeer()).isTrue();
+
+    var waivers = new StaticListableBeanFactory().getBeanProvider(PreV1GateWaivers.class);
+    var pinnedOptions = options.orElseThrow();
+    try (var trustOptions = mockStatic(InstalledPlayCoordinationTls.class);
+        var dedicatedProvider =
+            mockConstruction(
+                LettuceAccountCoordinationPinnedConnectionProvider.class,
+                (mock, context) -> {
+                  assertThat(context.arguments()).hasSize(2);
+                  assertThat(context.arguments().get(1)).isSameAs(pinnedOptions);
+                  var forwarded = (RedisURI) context.arguments().getFirst();
+                  assertThat(forwarded.getHost()).isEqualTo("redis-coord");
+                  assertThat(forwarded.isVerifyPeer()).isTrue();
+                })) {
+      trustOptions
+          .when(() ->
+              InstalledPlayCoordinationTls.options(
+                  any(RedisURI.class), eq(environment), eq(encoded), eq(pin)))
+          .thenReturn(options);
+      assertThat(
+              configuration.accountGameplayLoginCoordinationConnections(
+                  configuredUri, 500, encoded, pin, environment, waivers))
+          .isSameAs(dedicatedProvider.constructed().getFirst());
+    }
+
+    assertThatThrownBy(
+            () -> InstalledPlayCoordinationTls.options(uri, environment, encoded, "0".repeat(64)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasNoCause();
+    assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, encoded, ""))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasNoCause();
+    var plaintext =
+        AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+            "redis://account_coord_app:password@redis-coord:6379/0", 500, true);
+    assertThatThrownBy(
+            () -> InstalledPlayCoordinationTls.options(plaintext, environment, encoded, pin))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasNoCause();
+    environment.setActiveProfiles("installed-play-kind", "prod");
+    assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, encoded, pin))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasNoCause();
+    environment.setActiveProfiles("installed-play-kind");
+    assertThatThrownBy(() -> InstalledPlayCoordinationTls.options(uri, environment, "", ""))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Installed PLAY Coordination CA trust is invalid")
+        .hasNoCause();
+  }
 
   @Test
   void plaintextCoordinationIsAcceptedOnlyUnderPreV1Waiver() {

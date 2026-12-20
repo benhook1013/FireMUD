@@ -30,6 +30,10 @@ _RECEIVERS = {"account-service", "game-session-service"}
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_DIGEST = re.compile(r"[0-9a-f]{64}")
 CATALOG_OUTPUT_PATH = "/run/firemud-kind-runtime-catalog"
+_CAPTURE_PROFILE = "SPRING_PROFILES_INCLUDE"
+_CAPTURE_ENABLED = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED"
+_CAPTURE_REQUEST = "FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREREQUESTID"
+_CAPTURE_CONTROLS = {_CAPTURE_PROFILE, _CAPTURE_ENABLED, _CAPTURE_REQUEST}
 _SIGNER_READER_GID = "FIREMUD_PRE_V1_SIGNER_READER_GID"
 
 # Exact staged Deployment representation: this prefix is followed by the
@@ -64,6 +68,7 @@ def build_receiver_deployments(
     *,
     catalog_capture_request_id: UUID | None = None,
     catalog_writer_uid: int | None = None,
+    installed_signer: bool = False,
 ) -> dict[str, dict]:
     """Render the two authored fixed Pod templates with independently pinned literal settings.
 
@@ -134,13 +139,15 @@ def build_receiver_deployments(
         ):
             raise ValueError(f"{name} container differs from its pinned template")
         capture = (
-            catalog_capture_environment(catalog_capture_request_id, environment=pin.literal_env)
+            catalog_capture_environment(
+                catalog_capture_request_id, environment=pin.literal_env, installed_signer=installed_signer,
+            )
             if name == "game-session-service" and catalog_capture_request_id is not None
-            else None
+            else ()
         )
-        if capture is not None and (not staged or capture not in pin.literal_env):
+        if capture and (not staged or any(entry not in pin.literal_env for entry in capture)):
             raise ValueError("Game Session capture requires the staged receiver and its exact pinned inputs")
-        _verify_literal_environment(name, pin, capture)
+        _verify_literal_environment(name, pin, capture, installed_signer=installed_signer)
 
         template_spec = deepcopy(spec)
         template_spec["restartPolicy"] = "Always"
@@ -154,7 +161,7 @@ def build_receiver_deployments(
             # Preserve the already-escaped authored argv as positional
             # parameters, never as part of the marker-check shell body.
             probe["command"] = [*_STAGED_READINESS_PREFIX, *probe["command"]]
-        if capture is not None:
+        if capture:
             security = template_container.setdefault("securityContext", {})
             pod_user = template_spec.get("securityContext", {}).get("runAsUser")
             current = security.get("runAsUser", pod_user)
@@ -212,6 +219,8 @@ def valid_receiver_startup_projection(spec: dict, container: dict) -> bool:
         not items
         or (len(items) == len(required) and all({"key": name, "path": name} in items for name in required))
     )
+
+
 def receiver_preserves_local_fixture_default(environment) -> bool:
     # This projection selects the expected overlay, not whether the pin is valid.
     # The independent pin validator still rejects missing or malformed entries.
@@ -226,26 +235,21 @@ def receiver_preserves_local_fixture_default(environment) -> bool:
     })
 
 
-def catalog_capture_environment(request_id: UUID, *, environment=()) -> dict[str, str]:
-    """Render the exact opt-in that the installer must include in the receiver's literal pin."""
+def catalog_capture_environment(
+    request_id: UUID, *, environment=(), installed_signer=False,
+) -> tuple[dict[str, str], ...]:
+    """Render narrow capture properties compatible with the signer inventory's closed env."""
     if not isinstance(request_id, UUID) or request_id.int == 0:
         raise ValueError("Game Session catalog capture requires a nonnil UUID")
     profiles = [RUNTIME_CATALOG_PROFILE]
-    if receiver_preserves_local_fixture_default(environment):
+    if not installed_signer and receiver_preserves_local_fixture_default(environment):
         profiles.append("local-fixture")
-    configuration = {
-        "spring": {"profiles": {"include": profiles}},
-        "firemud": {
-            "grpc": {"workload-namespace": "dev"},
-            "smoke": {
-                "kind-runtime-catalog": {
-                    "capture-enabled": True,
-                    "capture-request-id": str(request_id),
-                },
-            },
-        },
-    }
-    return {"name": "SPRING_APPLICATION_JSON", "value": json.dumps(configuration, sort_keys=True)}
+    return (
+        {"name": _CAPTURE_PROFILE, "value": ",".join(profiles)},
+        {"name": "FIREMUD_GRPC_WORKLOAD_NAMESPACE", "value": "dev"},
+        {"name": _CAPTURE_ENABLED, "value": "true"},
+        {"name": _CAPTURE_REQUEST, "value": str(request_id)},
+    )
 
 
 def _mount_catalog_output(spec, container):
@@ -312,7 +316,7 @@ def _authored_catalog_activation(entry):
     )
 
 
-def _verify_literal_environment(name, pin, capture=None):
+def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False):
     env = pin.literal_env
     if (
         not isinstance(env, list)
@@ -330,13 +334,19 @@ def _verify_literal_environment(name, pin, capture=None):
         or len({entry["name"] for entry in env}) != len(env)
         or not any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in env)
         or any(
-            (entry["name"] in ({
+            entry["name"] in {
                 "FIREMUD_KIND_POD_IP",
                 "FIREMUD_KIND_POD_UID",
                 "SPRING_APPLICATION_JSON",
                 "FIREMUD_AUTH_JWT_SECRET",
                 "FIREMUD_AUTH_JWT_SECRET_PATH",
-            } | RUNTIME_CATALOG_JVM_OPTIONS) and entry != capture)
+            }
+            or entry["name"] in RUNTIME_CATALOG_JVM_OPTIONS
+            or (
+                entry["name"] in _CAPTURE_CONTROLS
+                and entry not in capture
+                and (entry["name"] != _CAPTURE_PROFILE or capture or installed_signer)
+            )
             or "JWT_HMAC" in entry["name"]
             or "JWT_SIGNING_KEY" in entry["name"]
             for entry in env
@@ -344,10 +354,21 @@ def _verify_literal_environment(name, pin, capture=None):
         or not _ENV_DIGEST.fullmatch(pin.literal_env_sha256)
     ):
         raise ValueError(f"{name} requires unambiguous pinned literal environment entries")
-    if any(entry != capture and _authored_catalog_activation(entry) for entry in env):
+    if any(entry not in capture and _authored_catalog_activation(entry) for entry in env):
         raise ValueError(f"{name} runtime catalog activation requires the explicit fixture opt-in")
-    if capture is not None and any(
-        entry != capture and incompatible_fixture_spring_profile(entry["name"], entry["value"]) for entry in env
+    # The signer stage independently validates the exact authored ACTIVE value.
+    # Do not let another Spring alias add a profile around that pinned value.
+    if installed_signer and any(
+        entry not in capture
+        and entry["name"] != "SPRING_PROFILES_ACTIVE"
+        and re.sub(r"[_.-]", "", entry["name"]).upper().startswith("SPRINGPROFILES")
+        for entry in env
+    ):
+        raise ValueError(f"{name} installed signer requires its exact authored Spring profile selectors")
+    if capture and any(
+        entry not in capture and incompatible_fixture_spring_profile(
+            entry["name"], entry["value"], installed_signer=installed_signer,
+        ) for entry in env
     ):
         raise ValueError("Game Session catalog capture requires fixture-only Spring profiles")
     encoded = json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
