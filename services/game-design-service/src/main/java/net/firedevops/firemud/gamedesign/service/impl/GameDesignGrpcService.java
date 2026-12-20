@@ -1084,7 +1084,10 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
   }
 
   private static boolean launchDescriptorStorageUnavailable(Exception failure) {
-    boolean resourceFailure = false;
+    return storageUnavailable(failure, false);
+  }
+
+  static boolean storageUnavailable(Exception failure, boolean resourceFailure) {
     int depth = 0;
     for (Throwable cause = failure;
         cause != null && depth < 32;
@@ -1218,10 +1221,15 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
         | DataAccessResourceFailureException
         | RecoverableDataAccessException
         | TransientDataAccessException unavailable) {
-      responseObserver.onError(
-          Status.UNAVAILABLE
-              .withDescription("Complete launch binding snapshot is unavailable")
-              .asRuntimeException());
+      Status status;
+      if (storageUnavailable(unavailable, true)) {
+        status =
+            Status.UNAVAILABLE.withDescription("Complete launch binding snapshot is unavailable");
+      } else {
+        GrpcAppErrors.internal(meterRegistry, logger, "GetCompleteLaunchBinding", unavailable);
+        status = Status.INTERNAL.withDescription("Complete launch binding read failed");
+      }
+      responseObserver.onError(status.asRuntimeException());
       return;
     } catch (org.jooq.exception.DataAccessException storageFailure) {
       String sqlState = storageFailure.sqlState();

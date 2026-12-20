@@ -1654,6 +1654,22 @@ class GameDesignGrpcServiceTest {
   }
 
   @Test
+  void completeLaunchBindingStorageClassifierPrefersWrappedSqlState() {
+    for (String state : List.of("42000", "23514", "57P01")) {
+      var sqlFailure = new java.sql.SQLException("fixture storage failure", state);
+      for (RuntimeException wrapper :
+          List.of(
+              new org.springframework.transaction.CannotCreateTransactionException(
+                  "fixture transaction", sqlFailure),
+              new org.springframework.dao.DataAccessResourceFailureException(
+                  "fixture resource", sqlFailure))) {
+        assertEquals(
+            state.equals("57P01"), GameDesignGrpcService.storageUnavailable(wrapper, true), state);
+      }
+    }
+  }
+
+  @Test
   void exactLaunchDescriptorReadOnlyRetriesSpecificStorageOutage() {
     List<RuntimeException> failures =
         List.of(
