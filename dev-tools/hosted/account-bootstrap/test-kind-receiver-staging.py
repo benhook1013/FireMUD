@@ -231,6 +231,30 @@ class InitialReceiverStageTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ReplicaSet diverges"):
             InitialReceiverStage(self.workload).observe(self.deployment, [bad], [])
 
+class ReadinessReceiptQueryTest(unittest.TestCase):
+    def test_receipt_read_binds_the_selected_operation(self):
+        source = Path(__file__).with_name("installed-smoke") / "kind_smoke_receivers.py"
+        module = ast.parse(source.read_text(encoding="utf-8"))
+        deliver = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "deliver")
+        receipt = next(
+            stmt.value for stmt in deliver.body
+            if isinstance(stmt, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "receipt" for target in stmt.targets
+            )
+        )
+        self.assertIsInstance(receipt, ast.Call)
+        self.assertEqual(ast.unparse(receipt.func), "sql")
+        [query] = receipt.args
+        self.assertIsInstance(query, ast.JoinedStr)
+        before, operation, after = query.values
+        self.assertIn("FROM account_jwt_readiness_probe_entries", before.value)
+        self.assertTrue(before.value.endswith("WHERE rotation_operation_id = '"))
+        self.assertIsInstance(operation, ast.FormattedValue)
+        self.assertEqual(ast.unparse(operation.value), "UUID(plan['operation_id'])")
+        self.assertTrue(after.value.startswith("'"))
+        self.assertIn("ORDER BY validator_id, token_profile, probe_kind", after.value)
+
+
 class CatalogMarkerOrderingTest(unittest.TestCase):
     def test_same_private_mount_and_receiver_are_rechecked_before_marker(self):
         source = Path(__file__).with_name("installed-smoke") / "kind_smoke_receivers.py"

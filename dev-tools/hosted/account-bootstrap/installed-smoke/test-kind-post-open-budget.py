@@ -3,7 +3,7 @@
 import unittest
 from concurrent.futures import Future
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import kind_serial_hold as hold
 import smoke_common as smoke
@@ -46,11 +46,11 @@ class PostOpenBudgetTest(unittest.TestCase):
         self.assertTrue(finished.is_set())
         self.assertEqual(hold.post_open_read_seconds(12), 12)
 
-
     def test_websocket_close_uses_remaining_budget_without_changing_uncapped_close(self):
         class Session:
             def __init__(self):
                 self.calls = []
+                self.sock = Mock(spec=["shutdown"])
 
             def gettimeout(self):
                 return 1.5
@@ -68,9 +68,24 @@ class PostOpenBudgetTest(unittest.TestCase):
         ):
             with self.subTest(expected=expected):
                 session = Session()
-                with patch.object(smoke, "run_websocket_command_plan", return_value=["done"]):
-                    self.assertEqual(smoke.run_websocket_smoke_session(lambda: session, [], 20, cap_timeout=cap), ["done"])
+                with (
+                    patch.object(smoke, "run_websocket_command_plan", return_value=["done"]),
+                    patch.object(smoke.time, "monotonic", return_value=100.0),
+                    patch.object(smoke.threading, "Timer") as timer,
+                ):
+                    self.assertEqual(
+                        smoke.run_websocket_smoke_session(lambda: session, [], 20, cap_timeout=cap),
+                        ["done"],
+                    )
                 self.assertEqual(session.calls, expected)
+                session.sock.shutdown.assert_not_called()
+                if cap is None:
+                    timer.assert_not_called()
+                else:
+                    timer.assert_called_once()
+                    timer.return_value.start.assert_called_once_with()
+                    timer.return_value.cancel.assert_called_once_with()
+                    timer.return_value.join.assert_called_once_with()
 
     def test_expired_websocket_close_shuts_down_and_preserves_primary_failure(self):
         class Session:
