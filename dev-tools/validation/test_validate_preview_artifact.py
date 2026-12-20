@@ -1482,15 +1482,15 @@ class PreviewArtifactTelnetInjectionTest(unittest.TestCase):
                 self.validator.validate_runtime_target(
                     prepared, "pr-42", 32000, "hosted-controller"
                 )
-            for annotations in (
+            for issuer_annotations in (
                 {"cert-manager.io/cluster-issuer": "attacker"},
                 {
                     "cert-manager.io/cluster-issuer": "letsencrypt-prod",
                     "unexpected": "value",
                 },
             ):
-                with self.subTest(annotations=annotations):
-                    result[1]["metadata"]["annotations"] = annotations
+                with self.subTest(annotations=issuer_annotations):
+                    result[1]["metadata"]["annotations"] = issuer_annotations
                     prepared.write_text(yaml.safe_dump_all(result), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "unsafe certificate issuer"):
                         self.validator.validate_runtime_target(
