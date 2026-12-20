@@ -9,7 +9,7 @@ DECLARE
         'account_gameplay_admission_original_ack_receipt_guard()');
 BEGIN
     IF current_setting('server_version_num')::integer < 180000
-        OR current_setting('server_version_num')::integer >= 190000 THEN
+        OR current_setting('server_version_num')::integer >= 200000 THEN
         RAISE EXCEPTION 'PostgreSQL 18 required for Account fresh original-ACK insert convergence';
     END IF;
     IF guard_oid IS NULL THEN
@@ -71,7 +71,7 @@ BEGIN
             USING ERRCODE = '23514', CONSTRAINT = 'account_admission_original_ack_receipt_transaction_required';
     END IF;
     version_num := current_setting('server_version_num')::integer;
-    IF version_num < 180000 OR version_num >= 190000
+    IF version_num < 180000 OR version_num >= 200000
         OR pg_is_in_recovery() OR current_setting('fsync') IS DISTINCT FROM 'on' THEN
         RAISE EXCEPTION 'Supported durable PostgreSQL 18 primary required for Account acknowledgement receipt'
             USING ERRCODE = '23514', CONSTRAINT = 'account_admission_original_ack_receipt_durable_primary';

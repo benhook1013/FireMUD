@@ -22,6 +22,22 @@ RUNTIME_DEPENDENCY_RE = re.compile(
 PLUGIN_RE = re.compile(r'(?:\bid|pluginManager\.apply)\(\s*"([^\"]+)"\s*\)')
 Snapshot = dict[str, bytes]
 
+# ADR 0185: the owner approved these pre-v1 Account PG19 guard updates for
+# clean, reseeded databases. This is not a runtime Flyway checksum exemption.
+ACCOUNT_MIGRATION_ROOT = "services/account-service/src/main/resources/db/migration/"
+PG19_GUARD_UPDATES = {
+    ACCOUNT_MIGRATION_ROOT + "V146__account_original_ack_pg18_fresh_insert.sql": (
+        (b"        OR current_setting('server_version_num')::integer >= 190000 THEN\n",
+         b"        OR current_setting('server_version_num')::integer >= 200000 THEN\n"),
+        (b"    IF version_num < 180000 OR version_num >= 190000\n",
+         b"    IF version_num < 180000 OR version_num >= 200000\n"),
+    ),
+    ACCOUNT_MIGRATION_ROOT + "V1013__account_original_ack_pg18_historical_recovery.sql": (
+        (b"            AND current_setting('server_version_num')::integer < 190000))\n",
+         b"            AND current_setting('server_version_num')::integer < 200000))\n"),
+    ),
+}
+
 
 @dataclasses.dataclass(frozen=True)
 class MigrationFile:
@@ -178,6 +194,18 @@ def effective_sets(snapshot: Snapshot) -> tuple[dict[str, list[MigrationFile]], 
     return grouped, migrations
 
 
+def is_pre_v1_pg19_guard_update(path: str, before: bytes, after: bytes) -> bool:
+    substitutions = PG19_GUARD_UPDATES.get(path)
+    if substitutions is None:
+        return False
+    expected = before
+    for old, new in substitutions:
+        if expected.count(old) != 1:
+            return False
+        expected = expected.replace(old, new, 1)
+    return expected == after
+
+
 def collect_issues(current: Snapshot, parent: Snapshot | None) -> tuple[list[str], int, int]:
     grouped, migrations = effective_sets(current)
     parent_grouped, parent_migrations = effective_sets(parent) if parent is not None else ({}, [])
@@ -215,12 +243,13 @@ def collect_issues(current: Snapshot, parent: Snapshot | None) -> tuple[list[str
             if item.path not in current_paths:
                 issues.append(f"services/{project}: historical effective migration no longer applied: {item.path}")
 
-    # Treat parent histories conservatively as applied; never rewrite their names/checksums.
+    # Preserve applied history except for the exact two pre-v1 guard updates above.
     for item in parent_migrations:
         if item.path not in current:
             issues.append(f"historical migration removed or renamed: {item.path}")
         elif parent is not None and current[item.path] != parent[item.path]:
-            issues.append(f"historical migration content changed: {item.path}")
+            if not is_pre_v1_pg19_guard_update(item.path, parent[item.path], current[item.path]):
+                issues.append(f"historical migration content changed: {item.path}")
     return issues, len(grouped), len(migrations)
 
 
@@ -299,6 +328,22 @@ def run_self_test() -> None:
     check("changed history", {**history, local + "V1__init.sql": b"-- rewritten"}, history, "content changed")
     check("removed history", {path: data for path, data in history.items() if path != local + "V1__init.sql"}, history, "removed or renamed")
     check("java/sql duplicate", {**history, "services/example-service/src/main/java/db/migration/V1__dup.java": b"// dup"}, history, "duplicate version V1")
+
+    for path, substitutions in PG19_GUARD_UPDATES.items():
+        prior = {**history, path: b"-- Account fixture\n" + b"".join(old for old, _ in substitutions)}
+        updated = {**history, path: b"-- Account fixture\n" + b"".join(new for _, new in substitutions)}
+        altered = {**updated, path: updated[path] + b"-- unrelated edit\n"}
+        changed = f"historical migration content changed: {path}"
+        check("approved pre-v1 PG19 guard update", updated, prior, None)
+        check("unrelated edit to excepted migration", altered, prior, changed)
+        check("rollback of excepted migration", prior, updated, changed)
+        check("removed excepted migration", history, prior, f"historical migration removed or renamed: {path}")
+        check("guard-only update to wrong path", {**history, local + "V9999__other.sql": updated[path]},
+              {**history, local + "V9999__other.sql": prior[path]}, "historical migration content changed")
+        # A repeated matching fragment is not an approved original migration.
+        duplicated = {**history, path: prior[path] + substitutions[0][0]}
+        check("ambiguous prior guard text", {**updated, path: updated[path] + substitutions[0][1]},
+              duplicated, changed)
 
     # Exercise the actual composed convention wiring and exclude test-only dependencies.
     conventions = {
