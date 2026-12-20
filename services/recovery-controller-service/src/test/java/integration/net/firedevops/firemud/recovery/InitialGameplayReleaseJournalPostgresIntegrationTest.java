@@ -2,6 +2,7 @@ package integration.net.firedevops.firemud.recovery;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -5612,6 +5613,12 @@ class InitialGameplayReleaseJournalPostgresIntegrationTest {
   })
   void handoffRetryRefreshesPreparationAcrossDefinitiveOutcomes(
       String scenario, String standardStrings) {
+    if ("off".equals(standardStrings)) {
+      // PostgreSQL 19 and later do not support setting this parameter to off.
+      int majorVersion =
+          dsl.connectionResult(connection -> connection.getMetaData().getDatabaseMajorVersion());
+      assumeTrue(majorVersion < 19, "Legacy string mode is only supported before PostgreSQL 19");
+    }
     dsl.execute(
         "off".equals(standardStrings)
             ? "SET standard_conforming_strings = off"
