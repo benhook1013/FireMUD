@@ -46,8 +46,8 @@ from kind_first_open_lifecycle import (
     terminate_installed_first_open,
 )
 from kind_first_open_storage import (
-    FIRST_OPEN_ROLE_BOOTSTRAP,
     _ROLE_READBACK,
+    FIRST_OPEN_ROLE_BOOTSTRAP,
     first_open_storage_environment,
     require_first_open_game_session_storage,
     stage_first_open_game_session_storage,
@@ -73,8 +73,8 @@ from kind_installed_play_manifest import (
 )
 from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_DIRECTORY, SOCKET_PATH
 from kind_receiver_deployments import (
-    CATALOG_OUTPUT_PATH,
     _STAGED_READINESS_PREFIX,
+    CATALOG_OUTPUT_PATH,
     ReceiverDeploymentInput,
     catalog_capture_environment,
 )
@@ -561,9 +561,8 @@ class InstalledPlayManifestTest(unittest.TestCase):
         wrong = workload("Deployment", "test-workload", "redis-coord-replica-data")
         _verify_coordination_data_claim_owners((primary, replica), transport_enabled=True)
         for invalid in ((primary,), (duplicate, replica), (primary, replica, wrong)):
-            with self.subTest(invalid=invalid):
-                with self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
-                    _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
+                _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
 
         def unused():
             raise AssertionError("disabled qualification must not inspect workloads")
@@ -1053,9 +1052,14 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         }
         ack = b"committed Game Session acknowledgement"
         ack_digest = "sha256:" + sha256(ack).hexdigest()
+        admission = {
+            "runtime_version": 5, "pointer_version": 1,
+            "admission_request": "run-owned-fixture-" + str(operation), "admission_digest": "b" * 64,
+            "hold_id": str(operation), "hold_fence": str(request), "hold_binding_digest": digest,
+            "admission_audit_event": 99,
+        }
         read_sql = Mock(side_effect=(
-            json.dumps(owner_identity), '{"runtime_version":5,"pointer_version":1}',
-            "11", "22", ack.hex(), "4",
+            json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "22", ack.hex(), "4",
         ))
         execute_sql = Mock(side_effect=("t", "TERMINATING", "t", ack_digest, digest, "TERMINATED"))
         current = Mock()
@@ -1066,14 +1070,55 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             "game-session-service", "world-management-service", "game-session-service",
             "world-management-service", "world-management-service", "world-management-service",
         ])
-        self.assertEqual(current.call_count, 24)
+        self.assertEqual(current.call_count, 26)
+        hold_owner, hold_sql, hold_params = read_sql.call_args_list[2].args
+        self.assertEqual(hold_owner, "world-management-service")
+        self.assertIn("initial_admission_bind_hold", hold_sql)
+        self.assertEqual({key: hold_params[key] for key in admission}, admission)
         execute_sql.reset_mock(side_effect=True)
+        for receipt in ("", "PENDING", "ABORTED"):
+            with self.subTest(receipt=receipt):
+                no_proof = Mock(side_effect=(json.dumps(owner_identity), json.dumps(admission), receipt))
+                with self.assertRaisesRegex(ValueError, "World has not settled|Required native world"):
+                    terminate_installed_first_open(
+                        no_proof, execute_sql, current,
+                        operation_id=operation, digest=digest, termination_request_id=request,
+                    )
+                self.assertEqual(no_proof.call_count, 3)
+                execute_sql.assert_not_called()
         with self.assertRaisesRegex(ValueError, "Required native world-management-service termination readback"):
             terminate_installed_first_open(
                 Mock(return_value=""), execute_sql, current,
                 operation_id=operation, digest=digest, termination_request_id=request,
             )
         execute_sql.assert_not_called()
+        # Beginning termination does not authorize topology work without committed readback.
+        execute_sql.reset_mock(side_effect=True)
+        execute_sql.side_effect = ("t", "TERMINATING")
+        missing_snapshot = Mock(side_effect=(
+            json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "",
+        ))
+        with self.assertRaisesRegex(ValueError, "Required native world-management-service termination readback"):
+            terminate_installed_first_open(
+                missing_snapshot, execute_sql, current,
+                operation_id=operation, digest=digest, termination_request_id=request,
+            )
+        self.assertEqual(execute_sql.call_count, 2)
+        self.assertIn("gs_begin_run_owned_fixture_draining", execute_sql.call_args_list[0].args[1])
+        self.assertIn("world_begin_run_owned_fixture_termination", execute_sql.call_args_list[1].args[1])
+        self.assertEqual(missing_snapshot.call_count, 5)
+        self.assertIn("world_runtime_termination_owner_snapshot", missing_snapshot.call_args.args[1])
+
+        # Normal completed reruns verify terminal evidence without repeating cleanup.
+        execute_sql.reset_mock(side_effect=True)
+        execute_sql.side_effect = ("f", "TERMINATED")
+        terminal = Mock(side_effect=(json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "4"))
+        self.assertEqual(terminate_installed_first_open(
+            terminal, execute_sql, current, operation_id=operation, digest=digest, termination_request_id=request,
+        ), (str(request), digest, "terminated"))
+        self.assertEqual(execute_sql.call_count, 2)
+        self.assertIn("world_fixture_termination_completion", terminal.call_args.args[1])
+
 
     def test_first_open_binding_requires_exact_observers_and_cleanup_contract(self):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
@@ -1774,6 +1819,50 @@ class InstalledFenceCleanupTest(unittest.TestCase):
                     (["validatingadmissionpolicies", "fixture-policy"], {"uid": "policy-uid"}),
                 ])
 
+    def test_held_client_failure_propagates_only_after_termination(self):
+        with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            from kind_smoke_world_hold import _complete_with_held_client_check
+
+        first_open = object()
+        terminated = object()
+        retained = object()
+        for refuses in (False, True):
+            with self.subTest(refuses=refuses):
+                events = []
+                original = RuntimeError("synthetic held client refusal")
+
+                def record_first_open(result):
+                    self.assertIs(result, first_open)
+                    events.append("first-open")
+
+                def held_client(result):
+                    self.assertIs(result, first_open)
+                    events.append("held-client")
+                    if refuses:
+                        raise original
+
+                def serve(check_clients):
+                    check_clients(first_open)
+                    events.append("terminate")
+                    return terminated
+
+                def retain_termination(result):
+                    self.assertIs(result, terminated)
+                    events.append("retain-termination")
+                    return retained
+
+                with patch("builtins.print"):
+                    if refuses:
+                        with self.assertRaises(RuntimeError) as caught:
+                            _complete_with_held_client_check(serve, record_first_open, held_client, retain_termination)
+                        self.assertIs(caught.exception, original)
+                    else:
+                        self.assertIs(
+                            _complete_with_held_client_check(serve, record_first_open, held_client, retain_termination),
+                            retained,
+                        )
+                self.assertEqual(events, ["first-open", "held-client", "terminate", "retain-termination"])
+
 
 class InstalledSmokeCleanupTest(unittest.TestCase):
     def setUp(self):
@@ -2161,6 +2250,82 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
                 kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
             invoke.assert_called_once_with(argv, timeout=2)
             self.assertEqual(calls, [expected])
+
+
+class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
+    def test_fixture_reserves_migration_time_inside_existing_total_cap(self):
+        from types import SimpleNamespace
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        repo = Path(__file__).resolve().parents[3]
+        supervisor_class = runpy.run_path(str(repo / "dev-tools/validation/gradle-run-supervisor.py"))["Supervisor"]
+        tunnel = Mock()
+        tunnel.__enter__ = Mock(return_value=tunnel)
+        tunnel.__exit__ = Mock(return_value=False)
+        tunnel.poll.return_value = None
+        clock = [100]
+
+        def run_fixture(_command, *, env, timeout, **_kwargs):
+            self.assertEqual(300, timeout)
+            args = SimpleNamespace(
+                root=repo, wrapper_pid=123, wrapper_start="1",
+                lock=["exclusive=world"], command=["inert-gradle"],
+            )
+            globals_ = supervisor_class.__init__.__globals__
+
+            def acquire(_path, _target, _shared):
+                clock[0] = 129
+                self.assertLess(clock[0], supervisor.deadline)
+                return True
+
+            with (
+                patch.dict(os.environ, {"CI": "true", "FIREMUD_LOCK_GRADLE_RUN_SECONDS": "44"}, clear=True),
+                patch.dict(globals_, {"alive": Mock(return_value=True), "report": Mock()}),
+                patch.object(migrations.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(os, "setsid"),
+                patch.object(globals_["signal"], "signal"),
+                patch.object(migrations.subprocess, "Popen", return_value=Mock()) as child,
+            ):
+                self.assertIsNone(supervisor_class(args).run_seconds)
+                with patch.dict(os.environ, env, clear=True):
+                    supervisor = supervisor_class(args)
+                    self.assertFalse(supervisor.local)
+                    self.assertEqual(130, supervisor.deadline)
+                    self.assertEqual(30, supervisor.grace_seconds)
+                    with (
+                        patch.object(supervisor, "acquire", side_effect=acquire),
+                        patch.object(supervisor, "supervise", return_value=0),
+                    ):
+                        self.assertEqual(0, supervisor.run())
+                    child.assert_called_once()
+                    self.assertEqual(359, supervisor.run_deadline)
+                    self.assertLessEqual(supervisor.run_deadline + supervisor.grace_seconds, 100 + timeout)
+            return SimpleNamespace(returncode=0)
+
+        with (
+            patch.dict(os.environ, {"CI": "true"}, clear=True),
+            patch.object(migrations, "commands", return_value=(None, ["kubectl"], None)),
+            patch.object(migrations, "read_json", side_effect=({"podUid": "fixture-pod"}, {"owners": {"world": "dummy"}})),
+            patch.object(migrations, "postgres_pod"),
+            patch.object(migrations, "bound_port", return_value=12345),
+            patch.object(migrations, "save_receipt", return_value="receipt") as receipt,
+            patch.object(migrations, "run", return_value="1070.5\n"),
+            patch.object(migrations.tempfile, "TemporaryFile", return_value=nullcontext(Mock())),
+            patch.object(migrations.subprocess, "Popen", return_value=tunnel),
+            patch.object(migrations.subprocess, "run", side_effect=run_fixture),
+        ):
+            self.assertEqual(
+                "receipt",
+                migrations.migrate_owners(repo, Path("/fixture"), {"world": ("world", "1070.5")}, "receipt.json"),
+            )
+        receipt.assert_called_once_with(
+            Path("/fixture"), "receipt.json",
+            {"ownerMigrations": {"world": "1070.5"}, "postgresPodUid": "fixture-pod", "fresh": True},
+        )
+        tunnel.terminate.assert_called_once_with()
+        tunnel.wait.assert_called_once_with(timeout=12)
 
 
 if __name__ == "__main__":

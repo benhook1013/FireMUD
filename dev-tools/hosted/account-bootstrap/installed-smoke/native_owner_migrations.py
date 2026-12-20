@@ -26,6 +26,13 @@ def first_open_migration_bindings(root):
     return [{"name": service, "version": versions[service], "digest": digest} for service in sorted(versions)]
 
 
+# Keep setup, lock wait, work and cancellation inside the existing outer cap.
+GRADLE_LOCK_SECONDS = 30
+GRADLE_RUN_SECONDS = 230
+GRADLE_CANCEL_SECONDS = 30
+GRADLE_TOTAL_SECONDS = 300
+
+
 def migrate_owners(repo, root, targets, receipt_name):
     _, kube, _ = commands(root)
     backing = read_json(root / "postgres-installation-receipt.json")
@@ -49,6 +56,10 @@ def migrate_owners(repo, root, targets, receipt_name):
                     FLYWAY_USER=schema,
                     FLYWAY_PASSWORD=credentials[schema],
                     FIREMUD_LOCK_GRADLE_WAIT="1",
+                    FIREMUD_LOCK_GRADLE_WAIT_SECONDS=str(GRADLE_LOCK_SECONDS),
+                    FIREMUD_LOCK_GRADLE_RUN_SECONDS=str(GRADLE_RUN_SECONDS),
+                    FIREMUD_LOCK_GRADLE_CI_RUN_SECONDS=str(GRADLE_RUN_SECONDS),
+                    FIREMUD_LOCK_GRADLE_CANCEL_SECONDS=str(GRADLE_CANCEL_SECONDS),
                 )
                 exercise = [
                     "bash",
@@ -68,7 +79,7 @@ def migrate_owners(repo, root, targets, receipt_name):
                     env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=300,
+                    timeout=GRADLE_TOTAL_SECONDS,
                     check=False,
                     pass_fds=session_fds,
                 )

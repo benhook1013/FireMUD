@@ -4,6 +4,7 @@ import json
 import secrets
 import sys
 
+from kind_smoke_scope import DOCKER_ARGV_PREFIX
 from native_catalog_support import (
     NAMESPACE,
     SOURCE_DIR,
@@ -67,7 +68,7 @@ def stage_game_design(repo, root, head):
     ]
     run(
         [
-            "docker",
+            *DOCKER_ARGV_PREFIX,
             "exec",
             scope["containerId"],
             "install",

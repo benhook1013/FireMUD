@@ -16,7 +16,7 @@ _OWNER_PATHS = {
     "coordination-hold": "/var/lib/firemud-fixture/dev/initial-login-coordination-hold",
 }
 _PINNED_NODE_IMAGE = re.compile(r"kindest/node(?::v[0-9]+\.[0-9]+\.[0-9]+)?@sha256:[0-9a-f]{64}")
-_DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+DOCKER_ARGV_PREFIX = ("docker", "--host", "unix:///var/run/docker.sock")
 _KIND_CLUSTER_LABEL = "io.x-k8s.kind.cluster"
 _VOLUME_PIN_FIELDS = ("Name", "Driver", "Scope", "Labels", "CreatedAt")
 _ANONYMOUS_VOLUME_NAME = re.compile(r"[0-9a-f]{64}")
@@ -51,7 +51,7 @@ def _read_json(command, *, timeout=15):
 
 
 def _container(node):
-    (observed,) = _read_json((*_DOCKER, "inspect", "--type", "container", node))
+    (observed,) = _read_json((*DOCKER_ARGV_PREFIX, "inspect", "--type", "container", node))
     return observed
 
 
@@ -84,7 +84,7 @@ def create_installed_smoke_scope(root, kind, node_image):
     config.write_text(json.dumps(configuration), encoding="utf-8")
     environment = {
         **os.environ,
-        "DOCKER_HOST": _DOCKER[2],
+        "DOCKER_HOST": DOCKER_ARGV_PREFIX[2],
         "KIND_EXPERIMENTAL_PROVIDER": "docker",
     }
     environment.pop("DOCKER_CONTEXT", None)
@@ -120,7 +120,24 @@ def create_installed_smoke_scope(root, kind, node_image):
         raise RuntimeError("Installed Smoke did not create the expected native node")
     kubectl = ("kubectl", "--kubeconfig", str(kubeconfig), "--context", f"kind-{run}")
     status = _read_json((*kubectl, "get", "node", node, "-o", "json"))
-    namespace = _read_json((*kubectl, "create", "namespace", "dev", "-o", "json"))
+    try:
+        namespace = _read_json((*kubectl, "create", "namespace", "dev", "-o", "json"))
+    except Exception as namespace_error:
+        # Even an ambiguous reply cannot hand off ownership: no scope can
+        # leave this function until successful namespace creation and setup.
+        try:
+            container_id = observed["Id"]
+            if not isinstance(container_id, str) or not re.fullmatch(r"[0-9a-f]{64}", container_id):
+                raise RuntimeError("Smoke setup did not capture an exact native node ID")
+            owner = {"cluster": run, "node": node, "containerId": container_id}
+            volume = capture_cleanup_volume(owner)
+            delete_completed_smoke_scope(owner, volume)
+            verify_smoke_scope_disposed(owner, volume)
+        except Exception as cleanup_error:
+            namespace_error.add_note(f"Native scope setup cleanup could not be confirmed ({type(cleanup_error).__name__}).")
+        else:
+            namespace_error.add_note("The runner-owned native scope was disposed before installation.")
+        raise
     scope = InstalledSmokeScope(
         root,
         kind,
@@ -148,7 +165,7 @@ def create_installed_smoke_scope(root, kind, node_image):
 
 
 def _docker_names(*args):
-    return subprocess.check_output((*_DOCKER, *args), text=True, timeout=15).splitlines()
+    return subprocess.check_output((*DOCKER_ARGV_PREFIX, *args), text=True, timeout=15).splitlines()
 
 
 def _cleanup_node(scope):
@@ -204,7 +221,7 @@ def _read_cleanup_volume(name):
         return None
     if matches != [name]:
         raise RuntimeError("Smoke cleanup found an ambiguous volume")
-    (observed,) = _read_json((*_DOCKER, "volume", "inspect", name))
+    (observed,) = _read_json((*DOCKER_ARGV_PREFIX, "volume", "inspect", name))
     volume = {field: observed[field] for field in _VOLUME_PIN_FIELDS}
     _validate_volume_pin(volume)
     if volume["Name"] != name:
@@ -240,7 +257,7 @@ def delete_completed_smoke_scope(scope: dict, volume: dict) -> None:
         removal_error = None
         try:
             subprocess.run(
-                (*_DOCKER, "container", "rm", "--force", "--volumes", scope["containerId"]),
+                (*DOCKER_ARGV_PREFIX, "container", "rm", "--force", "--volumes", scope["containerId"]),
                 check=True,
                 timeout=90,
             )
@@ -249,7 +266,7 @@ def delete_completed_smoke_scope(scope: dict, volume: dict) -> None:
         if _cleanup_node(scope) is not None:
             raise RuntimeError("Smoke cleanup could not confirm removal of the exact native node") from removal_error
     if _read_pinned_volume(volume) is not None:
-        subprocess.run((*_DOCKER, "volume", "rm", volume["Name"]), check=True, timeout=15)
+        subprocess.run((*DOCKER_ARGV_PREFIX, "volume", "rm", volume["Name"]), check=True, timeout=15)
 
 
 def verify_smoke_scope_disposed(scope: dict, volume: dict) -> None:

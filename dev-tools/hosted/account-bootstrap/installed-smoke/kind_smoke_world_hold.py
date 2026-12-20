@@ -29,6 +29,7 @@ from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
 from kind_smoke_fence_http import read_fence_status
+from kind_smoke_scope import DOCKER_ARGV_PREFIX
 from kind_world_socket_backing import (
     NODE_SOCKET_DIR,
     SOCKET_NAME,
@@ -136,6 +137,28 @@ def _delete_uncommitted_fence(run, kube, fence, fence_identities, encoded):
         raise first_failure
 
 
+def _complete_with_held_client_check(serve, before_check_clients, after_terminal, retain_termination):
+    """Retain the protected termination before propagating a held-client refusal."""
+    client_failure = None
+
+    def check_clients(terminal):
+        nonlocal client_failure
+        before_check_clients(terminal)
+        try:
+            if after_terminal is not None:
+                after_terminal(terminal)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as failure:
+            # Close the authenticated fixture while the same authority is held,
+            # then propagate the original failed client proof to the Smoke gate.
+            client_failure = failure
+            print(f"Installed held client failed: {type(failure).__name__}: {failure}", flush=True)
+
+    termination = retain_termination(serve(check_clients))
+    if client_failure is not None:
+        raise client_failure
+    return termination
+
+
 def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -150,7 +173,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
     if (home / "expected-digest").exists():
         raise RuntimeError("This run already issued an immutable World installation hold")
     kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", "dev", "--request-timeout=8s"]
-    node_exec = ["docker", "exec", scope["containerId"]]
+    node_exec = [*DOCKER_ARGV_PREFIX, "exec", scope["containerId"]]
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     assert re.fullmatch(r"[0-9a-f]{40}", head)
     cast = {
@@ -473,8 +496,12 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
         pin = saved_lineages["game-session-service"]
         uid = pod["metadata"]["uid"]
         pod_ip, container_id = pin["pods"][uid]
+        command = pin["readiness_command"]
+        if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+            raise ValueError("Qualified Game Session readiness command is unavailable")
         writer = VerifiedGameSessionPod(
             "dev", pod["metadata"]["name"], uid, pod_ip, container_id, reference["name"], pin["replica_set_uid"],
+            tuple(command),
         )
         pvc = items[("PersistentVolumeClaim", "dev", CATALOG_OUTPUT_CLAIM)]
         pv = items[("PersistentVolume", None, pvc["spec"]["volumeName"])]
@@ -810,8 +837,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
 
         def read_coordination_owner():
             nonlocal native_coordination
-            if native_coordination is None:
-                native_coordination = coordinate(
+            owner = native_coordination
+            if owner is None:
+                owner = coordinate(
                     custody,
                     digest((root / "consumed-installation.json").read_bytes()),
                     fence,
@@ -820,7 +848,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 )
             started = time.monotonic()
             try:
-                return native_coordination()
+                current = owner()
+                native_coordination = owner
+                return current
             except (OSError, RuntimeError, ValueError) as failure:
                 print(
                     f"Installed Coordination currentness refused: {type(failure).__name__}", file=sys.stderr, flush=True
@@ -833,10 +863,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                     flush=True,
                 )
 
-        client_failure = None
-
-        def check_clients(terminal):
-            nonlocal client_failure
+        def record_first_open(terminal):
             first_open = {
                 "operation": terminal[0],
                 "artifactDigest": terminal[1],
@@ -854,48 +881,43 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                     # Evidence retention must not change the already witnessed owner outcome.
                     print("Installed catalog provenance receipt unavailable.", file=sys.stderr)
             print(f"Installed World first OPEN {terminal[2]}: {terminal[0]} ({terminal[1]})", file=sys.stderr)
-            try:
-                if after_terminal is not None:
-                    after_terminal(terminal)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as failure:
-                # Close the authenticated fixture while the same authority is held,
-                # then propagate the original failed client proof to the Smoke gate.
-                client_failure = failure
-                print(f"Installed held client failed: {type(failure).__name__}: {failure}", flush=True)
 
-        result = serve_installed_play_fixture(
-            custody,
-            manifest,
-            (manifest.input_stage,),
-            declared_bytes,
-            socket_path=home / SOCKET_NAME,
-            operation_id=operation,
-            verify_installation=verify_installation,
-            read_first_open_sql=pg,
-            read_first_open_sql_until=lambda deadline, *args: pg(*args, deadline=deadline),
-            read_game_session_runtime_sql=lambda *args: pg(
-                *args, restricted=True, deadline=current_read_deadline(),
-            ),
-            read_catalog_capture=lambda: catalog(
-                actual_objects(current_scope=True), retained_backing=retained_catalog_backing,
-            ),
-            after_terminal=check_clients,
-            coordination_endpoint=coordination_endpoint,
-            read_coordination_owner=read_coordination_owner if coordinate is not None else None,
-            coordination_exchange_seconds=90,
-            termination_request_id=uuid4(),
-            execute_owner_sql=lambda *args: pg(*args, read_only=False),
-        )
-        termination = {
-            "operation": result[0],
-            "artifactDigest": result[1],
-            "outcome": result[2],
-            "fixture": scope["cluster"],
-        }
-        (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
-        if client_failure is not None:
-            raise client_failure
-        return termination
+        def serve(check_clients):
+            return serve_installed_play_fixture(
+                custody,
+                manifest,
+                (manifest.input_stage,),
+                declared_bytes,
+                socket_path=home / SOCKET_NAME,
+                operation_id=operation,
+                verify_installation=verify_installation,
+                read_first_open_sql=pg,
+                read_first_open_sql_until=lambda deadline, *args: pg(*args, deadline=deadline),
+                read_game_session_runtime_sql=lambda *args: pg(
+                    *args, restricted=True, deadline=current_read_deadline(),
+                ),
+                read_catalog_capture=lambda: catalog(
+                    actual_objects(current_scope=True), retained_backing=retained_catalog_backing,
+                ),
+                after_terminal=check_clients,
+                coordination_endpoint=coordination_endpoint,
+                read_coordination_owner=read_coordination_owner if coordinate is not None else None,
+                coordination_exchange_seconds=90,
+                termination_request_id=uuid4(),
+                execute_owner_sql=lambda *args: pg(*args, read_only=False),
+            )
+
+        def record_termination(result):
+            termination = {
+                "operation": result[0],
+                "artifactDigest": result[1],
+                "outcome": result[2],
+                "fixture": scope["cluster"],
+            }
+            (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
+            return termination
+
+        return _complete_with_held_client_check(serve, record_first_open, after_terminal, record_termination)
     finally:
         if not (home / "expected-digest").exists():
             _delete_uncommitted_fence(run, kube, fence, fence_identities, encoded)

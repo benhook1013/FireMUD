@@ -83,7 +83,10 @@ WHERE a.canonical_target_namespace='dev' AND a.canonical_authority_kind='RUN_OWN
 """
 
 _GAME_SESSION_LAUNCH = """
-SELECT jsonb_build_object('runtime_version',c.completed_running_row_version,'pointer_version',attempt.pointer_version)
+SELECT jsonb_build_object('runtime_version',c.completed_running_row_version,'pointer_version',attempt.pointer_version,
+    'admission_request',c.initial_admission_request_id,'admission_digest',c.request_digest,
+    'hold_id',c.hold_id,'hold_fence',c.hold_fence,'hold_binding_digest',c.hold_binding_digest,
+    'admission_audit_event',attempt.audit_event_id)
 FROM game_session_service.game_session_run_owned_fixture_runtime_completion c
 JOIN game_session_service.game_session_canonical_initial_admission_attempt attempt
     USING (target_namespace,initial_admission_request_id)
@@ -93,6 +96,27 @@ WHERE c.target_namespace='dev' AND c.control_plane_request_id=:'operation'
     AND c.playable_state_scope=:'scope' AND c.active_lifecycle_epoch=:'epoch'::bigint
     AND attempt.status='COMMITTED' AND attempt.pointer_version>0;
 """
+
+_WORLD_COMMITTED_ADMISSION_HOLD = """
+SELECT h.status
+FROM world_management_service.initial_admission_bind_hold h
+JOIN world_management_service.world_instance w
+    ON w.tenant_id=h.tenant_id AND w.game_instance_id=h.game_instance_id
+WHERE w.id=:'world_id'::bigint AND w.canonical_game_instance_id=:'instance'::uuid
+    AND w.canonical_authority_kind='RUN_OWNED_FIXTURE'
+    AND h.canonical_target_namespace='dev' AND h.canonical_tenant_id=:'tenant'::uuid
+    AND h.canonical_game_instance_id=:'instance'::uuid AND h.realm_uuid=:'realm'::uuid
+    AND h.playable_state_namespace_uuid=:'playable_namespace'::uuid
+    AND h.playable_state_scope=:'scope' AND h.active_lifecycle_epoch=:'epoch'::bigint
+    AND h.initial_admission_request_id=:'admission_request' AND h.request_digest=:'admission_digest'
+    AND h.hold_id=:'hold_id'::uuid AND h.hold_fence=:'hold_fence'::uuid
+    AND h.hold_binding_digest=:'hold_binding_digest'
+    AND h.owner_pointer_version=:'pointer_version'::bigint
+    AND h.owner_pointer_audit_id=:'admission_audit_event'
+    AND h.status='COMMITTED' AND h.terminal_at IS NOT NULL
+    AND h.canonical_owner_proof_bytes IS NOT NULL AND h.canonical_owner_proof_digest IS NOT NULL;
+"""
+
 
 _DRAIN_ARGUMENTS = """
     'dev', :'tenant'::uuid, :'realm'::uuid, :'instance'::uuid, :'epoch'::bigint,
@@ -257,6 +281,8 @@ def terminate_installed_first_open(
         raise ValueError("The retained World launch differs from the held first-OPEN fixture")
     params.update(world_identity, terminating_epoch=world_identity["epoch"] + 1)
     params.update(json.loads(read(_GAME_SESSION, _GAME_SESSION_LAUNCH)))
+    if read(_WORLD, _WORLD_COMMITTED_ADMISSION_HOLD) != "COMMITTED":
+        raise ValueError("World has not settled the exact first-OPEN admission hold")
     write(_GAME_SESSION, _START_DRAIN, lambda value: value in {"t", "f"})
     params["drain"] = read(_GAME_SESSION, _READ_DRAIN)
     status = write(_WORLD, _START_TERMINATION, lambda value: value in {"TERMINATING", "TERMINATED"})

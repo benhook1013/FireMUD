@@ -5,6 +5,8 @@ import json
 import re
 import subprocess
 
+from kind_smoke_scope import DOCKER_ARGV_PREFIX
+
 NAMESPACE = "dev"
 SOURCE_DIR = "/var/lib/firemud-fixture/dev/authored-world-source"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
@@ -43,7 +45,7 @@ def commands(root):
     require(re.fullmatch(r"[0-9a-f]{64}", node_id), "Native catalog node container ID is invalid")
     actual_node = run(
         [
-            "docker",
+            *DOCKER_ARGV_PREFIX,
             "inspect",
             "--type",
             "container",
@@ -56,7 +58,7 @@ def commands(root):
         actual_node == f"{node_id} /{node} {scope['cluster']} true",
         "Native catalog Kind container differs from its scope",
     )
-    ctr = ["docker", "exec", node_id, "ctr", "-n", "k8s.io"]
+    ctr = [*DOCKER_ARGV_PREFIX, "exec", node_id, "ctr", "-n", "k8s.io"]
     require(
         get(kube, "node", node)["metadata"]["uid"] == scope["nodeUid"], "Native catalog node UID differs from its scope"
     )

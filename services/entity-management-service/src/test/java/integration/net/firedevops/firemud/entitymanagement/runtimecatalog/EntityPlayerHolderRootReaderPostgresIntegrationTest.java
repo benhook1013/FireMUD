@@ -107,7 +107,7 @@ class EntityPlayerHolderRootReaderPostgresIntegrationTest {
                 RETURNING id
                 """,
                 holderRowId,
-                templateId,
+                containerTemplateId,
                 itemId)
             .get(0, Long.class);
     long stackId =

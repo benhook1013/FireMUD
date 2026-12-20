@@ -319,6 +319,38 @@ def prove_held_clients(scope, gateway, proxy, gs):
             "heldEdgeVerified": held_edges is not None,
         },
     )
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with Path(output).open("a", encoding="utf-8") as stream:
+            stream.write("held_play_phase=installed-first-open-held-refusal\n")
+
+
+def stage_installed_postgres(repo, scope, backing, install_postgres):
+    """Dispose a failed staging scope only while this runner is its sole owner."""
+    try:
+        postgres_source = next(
+            line.strip().removeprefix("image: ")
+            for line in (repo / "docker/docker-compose.yml").read_text().splitlines()
+            if line.strip().startswith("image: postgres:18@sha256:")
+        )
+        postgres_tag = f"{scope.name}-postgres:pinned"
+        install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
+    except Exception as staging_error:
+        # Synchronous setup is still before any World workload can start.
+        # This is not a recovery path and does not produce authenticated receipts.
+        try:
+            from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
+
+            backing.check_scope()
+            owner = {"cluster": scope.name, "node": scope.node, "containerId": scope.container_id}
+            volume = capture_cleanup_volume(owner)
+            delete_completed_smoke_scope(owner, volume)
+            verify_smoke_scope_disposed(owner, volume)
+        except Exception as cleanup_error:
+            staging_error.add_note(f"Pre-OPEN fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
+        else:
+            staging_error.add_note("The runner-owned fixture was disposed before World startup.")
+        raise
 
 
 def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
@@ -352,13 +384,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         docker_node_id=scope.container_id,
     )
     install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
-    postgres_source = next(
-        line.strip().removeprefix("image: ")
-        for line in (repo / "docker/docker-compose.yml").read_text().splitlines()
-        if line.strip().startswith("image: postgres:18@sha256:")
-    )
-    postgres_tag = f"{scope.name}-postgres:pinned"
-    install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
+    stage_installed_postgres(repo, scope, backing, install_postgres)
     coordination_ref = "docker.io/library/" + REDIS_IMAGE
     subprocess.run(
         (*backing.ctr, "images", "pull", "--platform", "linux/amd64", coordination_ref),

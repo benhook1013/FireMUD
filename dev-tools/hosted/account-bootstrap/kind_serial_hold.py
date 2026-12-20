@@ -130,7 +130,7 @@ def serve_late_pinned_installation(
                         listener, hold, operation_id=operation_id, digest=digest,
                         # Completion is a local no-argument sentinel, not a second native terminal read.
                         verify_terminal=lambda: terminal if finished.is_set() else None,
-                        stop_admission=finished,
+                        current_deadline=True, stop_admission=finished,
                         total_seconds=total_seconds, idle_seconds=idle_seconds,
                         current_deadline=terminal_deadline,
                     )
@@ -196,7 +196,7 @@ def _serve_serial(
                 timer.daemon = True
                 timer.start()
                 admission = {} if stop_admission is None else {'stop_admission': stop_admission}
-                if current_deadline or terminal_deadline:
+                if terminal_deadline or current_deadline:
                     receiver = executor.submit(_serve_current, hold, connection, min(idle, remaining), deadline, **admission)
                 else:
                     receiver = executor.submit(hold.serve, connection, idle_seconds=min(idle, remaining), **admission)
