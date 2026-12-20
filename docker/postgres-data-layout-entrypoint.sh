@@ -21,7 +21,7 @@ require_only_entry() {
   expected=$2
   for entry in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
     if [ -e "$entry" ] || [ -L "$entry" ]; then
-      [ "$entry" = "$expected" ] || refuse "unrecognized nonempty data layout at ${directory}; preserve it and restore a logical backup into a separate PostgreSQL 19 volume"
+      [ "$entry" = "$expected" ] || refuse "unrecognized nonempty data layout at ${directory}; preserve it and follow the ADR 0185 reset safety gate before starting with an empty PostgreSQL 19 volume and reseeding"
     fi
   done
 }
@@ -30,8 +30,8 @@ check_layout() {
   data_root=$1
   [ -d "$data_root" ] && [ -r "$data_root" ] && [ -x "$data_root" ] || refuse "cannot inspect mounted data directory ${data_root}"
 
-  [ ! -e "$data_root/PG_VERSION" ] && [ ! -L "$data_root/PG_VERSION" ] || refuse "legacy root PG_VERSION found at ${data_root}/PG_VERSION; preserve this volume and restore a logical backup into a separate PostgreSQL 19 volume"
-  [ ! -e "$data_root/pgdata/PG_VERSION" ] && [ ! -L "$data_root/pgdata/PG_VERSION" ] || refuse "legacy nested PG_VERSION found at ${data_root}/pgdata/PG_VERSION; preserve this volume and restore a logical backup into a separate PostgreSQL 19 volume"
+  [ ! -e "$data_root/PG_VERSION" ] && [ ! -L "$data_root/PG_VERSION" ] || refuse "legacy root PG_VERSION found at ${data_root}/PG_VERSION; preserve this volume and follow the ADR 0185 reset safety gate before starting with an empty PostgreSQL 19 volume and reseeding"
+  [ ! -e "$data_root/pgdata/PG_VERSION" ] && [ ! -L "$data_root/pgdata/PG_VERSION" ] || refuse "legacy nested PG_VERSION found at ${data_root}/pgdata/PG_VERSION; preserve this volume and follow the ADR 0185 reset safety gate before starting with an empty PostgreSQL 19 volume and reseeding"
 
   major_root="$data_root/19"
   data_directory="$major_root/docker"
@@ -49,7 +49,7 @@ check_layout() {
   fi
 
   if has_entries "$data_root"; then
-    refuse "unrecognized nonempty data layout at ${data_root}; preserve it and restore a logical backup into a separate PostgreSQL 19 volume"
+    refuse "unrecognized nonempty data layout at ${data_root}; preserve it and follow the ADR 0185 reset safety gate before starting with an empty PostgreSQL 19 volume and reseeding"
   fi
 }
 

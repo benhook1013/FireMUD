@@ -31,6 +31,10 @@ PG19_GUARD_UPDATES = {
          b"        OR current_setting('server_version_num')::integer >= 200000 THEN\n"),
         (b"    IF version_num < 180000 OR version_num >= 190000\n",
          b"    IF version_num < 180000 OR version_num >= 200000\n"),
+        (b"        RAISE EXCEPTION 'PostgreSQL 18 required for Account fresh original-ACK insert convergence';\n",
+         b"        RAISE EXCEPTION 'PostgreSQL 18 or 19 required for Account fresh original-ACK insert convergence';\n"),
+        (b"        RAISE EXCEPTION 'Supported durable PostgreSQL 18 primary required for Account acknowledgement receipt'\n",
+         b"        RAISE EXCEPTION 'A durable PostgreSQL 18 or 19 primary with fsync enabled is required for Account acknowledgement receipt'\n"),
     ),
     ACCOUNT_MIGRATION_ROOT + "V1013__account_original_ack_pg18_historical_recovery.sql": (
         (b"            AND current_setting('server_version_num')::integer < 190000))\n",
