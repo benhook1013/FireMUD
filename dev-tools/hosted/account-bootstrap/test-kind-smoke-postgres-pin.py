@@ -1,8 +1,13 @@
 """Inert Compose image pin tests for installed Smoke."""
 
+import sys
 import unittest
 
-from run_installed_smoke import pinned_postgres_source
+from importlib import import_module
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
+pinned_postgres_source = import_module("run_installed_smoke").pinned_postgres_source
 
 
 class InstalledSmokePostgresPinTest(unittest.TestCase):

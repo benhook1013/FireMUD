@@ -297,8 +297,9 @@ class RetainedPod:
     container_id: str
 
     @classmethod
-    def read(cls, scope, name):
-        result = subprocess.check_output(scope.kubectl("get", f"pod/{name}", "-o", "json"), timeout=15)
+    def read(cls, scope, name, *, cap_timeout=None):
+        timeout = 15 if cap_timeout is None else cap_timeout(15)
+        result = subprocess.check_output(scope.kubectl("get", f"pod/{name}", "-o", "json"), timeout=timeout)
         pod = json.loads(result)
         [observed] = pod["status"]["containerStatuses"]
         if (
@@ -319,12 +320,14 @@ class OwnedForward:
     target: RetainedPod
     process: subprocess.Popen
 
-    def require_current(self, scope):
-        if self.process.poll() is not None or self.target != RetainedPod.read(scope, self.target.name):
+    def require_current(self, scope, *, cap_timeout=None):
+        if self.process.poll() is not None or self.target != RetainedPod.read(
+            scope, self.target.name, cap_timeout=cap_timeout,
+        ):
             raise RuntimeError("Installed Smoke lost an exact Pod forward")
 
 
-def _port(pipe, remote_port):
+def _port(pipe, remote_port, *, cap_timeout=None):
     deadline = time.monotonic() + 15
     expected = re.compile(rf"(?m)^Forwarding from 127\.0\.0\.1:([0-9]{{1,5}}) -> {remote_port}\r?\n".encode())
     data = b""
@@ -332,7 +335,11 @@ def _port(pipe, remote_port):
         reader.register(pipe, selectors.EVENT_READ)
         while len(data) < 4096:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not reader.select(remaining):
+            if remaining <= 0:
+                break
+            if cap_timeout is not None:
+                remaining = cap_timeout(remaining)
+            if not reader.select(remaining):
                 break
             block = pipe.read(1024)
             if not block:
@@ -344,10 +351,36 @@ def _port(pipe, remote_port):
     raise RuntimeError("Installed Smoke could not acquire its owned loopback port")
 
 
+def _stop_owned_forward(process, cap_timeout, *, immediate=False):
+    if process.poll() is not None:
+        return
+    if immediate:
+        process.kill()
+        process.wait(timeout=5)
+        return
+    try:
+        grace = 5 if cap_timeout is None else cap_timeout(5)
+    except BaseException:
+        # Receiver loss forbids further probes, not disposal of our exact child.
+        process.kill()
+        process.wait(timeout=5)
+        raise
+    process.terminate()
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
 @contextmanager
-def port_forward(scope, pod, port):
-    if type(port) is not int or not 0 < port <= 65535 or pod != RetainedPod.read(scope, pod.name):
+def port_forward(scope, pod, port, *, cap_timeout=None):
+    if type(port) is not int or not 0 < port <= 65535 or pod != RetainedPod.read(
+        scope, pod.name, cap_timeout=cap_timeout,
+    ):
         raise ValueError("A known current Pod and valid fixture port are required")
+    if cap_timeout is not None:
+        cap_timeout(15)
     with subprocess.Popen(
         scope.kubectl("port-forward", "--address", "127.0.0.1", f"pod/{pod.name}", f":{port}"),
         stdout=subprocess.PIPE,
@@ -355,15 +388,15 @@ def port_forward(scope, pod, port):
         bufsize=0,
     ) as process:
         try:
-            forward = OwnedForward(_port(process.stdout, port), pod, process)
-            forward.require_current(scope)
+            forward = OwnedForward(_port(process.stdout, port, cap_timeout=cap_timeout), pod, process)
+            forward.require_current(scope, cap_timeout=cap_timeout)
             yield forward
-            forward.require_current(scope)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+            forward.require_current(scope, cap_timeout=cap_timeout)
+        except BaseException:
+            # Keep the originating failure if we can still reap our exact child.
+            _stop_owned_forward(process, cap_timeout, immediate=cap_timeout is not None)
+            raise
+        else:
+            _stop_owned_forward(process, cap_timeout)
+            if cap_timeout is not None:
+                cap_timeout(5)
