@@ -90,6 +90,26 @@ def _socket_test_directory():
     return tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
 
 
+class FirstOpenTableReadbackTest(unittest.TestCase):
+    def test_readback_requires_both_table_operations_from_the_authored_roster(self):
+        granted = FIRST_OPEN_ROLE_BOOTSTRAP.split("GRANT INSERT, UPDATE ON\n", 1)[1].split(
+            "\nTO game_session_first_open;", 1
+        )[0]
+        names = [entry.strip().removeprefix("game_session_service.") for entry in granted.split(",")]
+        self.assertIn("gameplay_admission_pointer_event", names)
+        expected_values = ", ".join(f"('{name}')" for name in names)
+        self.assertIn(f"writable(name) AS (VALUES {expected_values})", _ROLE_READBACK)
+        positive_readback = (
+            "SELECT FROM writable w\n"
+            "        LEFT JOIN pg_namespace n ON n.nspname = 'game_session_service'\n"
+            "        LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = w.name\n"
+            "        WHERE c.oid IS NULL\n"
+            "            OR NOT has_table_privilege(c.oid, 'INSERT')\n"
+            "            OR NOT has_table_privilege(c.oid, 'UPDATE')"
+        )
+        self.assertIn(positive_readback, _ROLE_READBACK)
+
+
 class FirstOpenSequenceReadbackTest(unittest.TestCase):
     def test_sequence_readback_uses_the_authored_grant_allowlist(self):
         granted = FIRST_OPEN_ROLE_BOOTSTRAP.split("GRANT USAGE ON SEQUENCE\n", 1)[1].split(
