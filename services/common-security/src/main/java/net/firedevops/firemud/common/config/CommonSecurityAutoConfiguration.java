@@ -186,7 +186,8 @@ public class CommonSecurityAutoConfiguration {
   public static void requireInstalledAccountSignerFixture(Environment environment) {
     if (!"account-service".equals(environment.getProperty("spring.application.name", ""))
         || !installedSignerFixture(environment)) {
-      throw new IllegalStateException("Installed Account signer fixture environment is unavailable");
+      throw new IllegalStateException(
+          "Installed Account signer fixture environment is unavailable");
     }
   }
 
