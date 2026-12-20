@@ -10,6 +10,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksPrepu
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeService;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtSignerBootstrapCoordinator;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource;
+import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -37,6 +38,15 @@ class AccountJwtSignerLifecycleComponents {
   @Bean
   AccountJwtValidatorInventorySource accountJwtValidatorInventory(
       AccountJwtJwksApiBinding api, Environment environment) {
+    return new AccountJwtValidatorInventorySource(
+        api,
+        new AccountJwtValidatorInventoryBinding(
+            true, AccountJwtValidatorInventoryBinding.PROTECTED_BINDING_PATH.toString()),
+        Clock.systemUTC(),
+        installedSignerInventory(environment));
+  }
+
+  static boolean installedSignerInventory(Environment environment) {
     boolean installedSigner =
         environment.acceptsProfiles(Profiles.of(AccountInstalledFixtureReadiness.PROFILE))
             && environment.getProperty(
@@ -44,12 +54,10 @@ class AccountJwtSignerLifecycleComponents {
             && environment.getProperty(
                 "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED", Boolean.class, false)
             && !PreV1GateWaivers.from(environment).enabled();
-    return new AccountJwtValidatorInventorySource(
-        api,
-        new AccountJwtValidatorInventoryBinding(
-            true, AccountJwtValidatorInventoryBinding.PROTECTED_BINDING_PATH.toString()),
-        Clock.systemUTC(),
-        installedSigner);
+    if (installedSigner) {
+      CommonSecurityAutoConfiguration.requireInstalledAccountSignerFixture(environment);
+    }
+    return installedSigner;
   }
 
   @Bean
