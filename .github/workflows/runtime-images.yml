@@ -2363,8 +2363,11 @@ jobs:
         if: >-
           ${{ always() && github.event_name == 'pull_request' &&
           needs.image-meta.outputs.runtime_smoke_required == 'true' &&
-          steps.runtime-smoke.outcome == 'failure' &&
-          steps.runtime-smoke-verdict.outcome == 'failure' }}
+          steps.runtime-smoke-verdict.outcome == 'failure' &&
+          (steps.runtime-smoke.outcome == 'failure' ||
+           (steps.runtime-smoke.outcome == 'success' &&
+            steps.runtime-cleanup.outcome == 'success' &&
+            steps.runtime-smoke.outputs.held_play_phase != '')) }}
         run: echo 'Installed required Smoke failed its terminal guard.'
 
   pr-controller-smoke:

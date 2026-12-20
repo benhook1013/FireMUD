@@ -31,7 +31,6 @@ from held_admission_qualification import (
     validate_out_of_service_response,
     validate_telnet_denial,
 )
-
 from kind_smoke_scope import _stop_owned_forward
 
 GATEWAY_CONTAINER = "spring-cloud-gateway"
