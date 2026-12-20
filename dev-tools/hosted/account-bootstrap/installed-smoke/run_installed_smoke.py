@@ -271,8 +271,8 @@ def diagnose_before_first_open(scope, gs):
 def prove_held_clients(scope, gateway, proxy, gs):
     import smoke_common as smoke
     from installed_kind_held_edge_proof import PodIdentity, prove_held_edges
-    from kind_smoke_ingress import TELNET_HOSTNAME
     from kind_serial_hold import post_open_read_seconds
+    from kind_smoke_ingress import TELNET_HOSTNAME
 
     # This read phase uses its existing independent bounded transport.
     post_open_read_seconds(10)

@@ -20,18 +20,19 @@ class PostOpenBudgetTest(unittest.TestCase):
             observed.append((label, seconds))
             now[0] += 3.0
 
-        with patch.object(hold.time, "monotonic", side_effect=lambda: now[0]), patch.object(
-            smoke, "send_websocket_command_and_expect", side_effect=send,
+        with (
+            patch.object(hold.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(smoke, "send_websocket_command_and_expect", side_effect=send),
+            self.assertRaisesRegex(hold.TerminalHoldUnavailable, "receiver deadline"),
         ):
-            with self.assertRaisesRegex(hold.TerminalHoldUnavailable, "receiver deadline"):
-                hold._check_post_open_clients(
-                    lambda _: smoke.run_websocket_command_plan(
-                        object(),
-                        [("first", [], "first", 5), ("second", [], "second", 100), ("third", [], "third")],
-                        20, cap_timeout=hold.post_open_read_seconds,
-                    ),
-                    object(), 106.0, receiver, finished,
-                )
+            hold._check_post_open_clients(
+                lambda _: smoke.run_websocket_command_plan(
+                    object(),
+                    [("first", [], "first", 5), ("second", [], "second", 100), ("third", [], "third")],
+                    20, cap_timeout=hold.post_open_read_seconds,
+                ),
+                object(), 106.0, receiver, finished,
+            )
         self.assertEqual(observed, [("first", 5), ("second", 3.0)])
         self.assertTrue(finished.is_set())
         self.assertEqual(hold.post_open_read_seconds(17), 17)
