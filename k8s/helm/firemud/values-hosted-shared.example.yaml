@@ -35,7 +35,7 @@ previewStack:
 
   seed:
     enabled: true
-    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    image: postgres:19@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6
 
   grpcTls:
     createSecret: false
@@ -55,7 +55,7 @@ previewStack:
     trustEnvironment: pr-preview
 
   postgres:
-    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    image: postgres:19@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6
     database: firemud
 
   redis:

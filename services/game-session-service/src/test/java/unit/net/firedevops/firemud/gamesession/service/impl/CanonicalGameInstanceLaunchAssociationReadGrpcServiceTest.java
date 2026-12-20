@@ -486,7 +486,14 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"08006, UNAVAILABLE", "42501, INTERNAL", "08P01, INTERNAL"})
+  @CsvSource({
+    "08006, UNAVAILABLE",
+    "57P01, UNAVAILABLE",
+    "57P02, UNAVAILABLE",
+    "57P03, UNAVAILABLE",
+    "42501, INTERNAL",
+    "08P01, INTERNAL"
+  })
   void launchOwnerReadsClassifyDriverStateWithoutReturningStorageDetail(
       String sqlState, Status.Code expected) {
     Fixture fixture = fixture();

@@ -210,7 +210,7 @@ public final class CanonicalGameInstanceLaunchAssociationReadGrpcService
         String state = sqlFailure.getSQLState();
         if (state != null && !state.isBlank() && !"00000".equals(state)) {
           return switch (state) {
-            case "08001", "08003", "08006" -> Status.UNAVAILABLE;
+            case "08001", "08003", "08006", "57P01", "57P02", "57P03" -> Status.UNAVAILABLE;
             default -> Status.INTERNAL;
           };
         }

@@ -222,7 +222,7 @@ def capture_signer_plan(scope):
     return json.loads(output) if output else None
 
 
-def fixture_websocket_probe(scope, gs, plan, *, timeout, **checks):
+def fixture_websocket_probe(scope, gs, plan, *, timeout, cap_timeout=None, **checks):
     import ssl
 
     import smoke_common as smoke
@@ -231,12 +231,14 @@ def fixture_websocket_probe(scope, gs, plan, *, timeout, **checks):
 
     keys = scope.root / "keys"
     identity = keys / "firemud-play-websocket-smoke"
+    if cap_timeout is not None:
+        cap_timeout(timeout)
     with port_forward(scope, gs, 8444) as active, redirect_stdout(StringIO()):
         try:
             return smoke.run_websocket_smoke_session(
                 lambda: websocket.create_connection(
                     f"wss://127.0.0.1:{active.port}{_FIXTURE_WS_PATH}",
-                    timeout=timeout,
+                    timeout=timeout if cap_timeout is None else cap_timeout(timeout),
                     http_no_proxy=["127.0.0.1"],
                     sslopt={
                         "ca_certs": str(keys / "ca.crt"),
@@ -249,6 +251,7 @@ def fixture_websocket_probe(scope, gs, plan, *, timeout, **checks):
                 ),
                 plan,
                 timeout,
+                cap_timeout=cap_timeout,
                 **checks,
             )
         except websocket.WebSocketException:
@@ -268,8 +271,11 @@ def diagnose_before_first_open(scope, gs):
 def prove_held_clients(scope, gateway, proxy, gs):
     import smoke_common as smoke
     from installed_kind_held_edge_proof import PodIdentity, prove_held_edges
+    from kind_serial_hold import post_open_read_seconds
     from kind_smoke_ingress import TELNET_HOSTNAME
 
+    # This read phase uses its existing independent bounded transport.
+    post_open_read_seconds(10)
     keys = scope.root / "keys"
     held_edges = prove_held_edges(
         kubeconfig=scope.kubeconfig,
@@ -279,6 +285,7 @@ def prove_held_clients(scope, gateway, proxy, gs):
         telnet_ca_file=keys / "ca.crt",
         telnet_hostname=TELNET_HOSTNAME,
     )
+    post_open_read_seconds(20)
     write_json(
         scope.root / "held-edge-smoke-receipt.json",
         {"gatewayPodUid": gateway.uid, "tcpProxyPodUid": proxy.uid, "heldEdgeVerified": held_edges is not None},
@@ -298,10 +305,12 @@ def prove_held_clients(scope, gateway, proxy, gs):
         gs,
         plan,
         timeout=20,
+        cap_timeout=post_open_read_seconds,
         step_results=rounds,
         discovery_selector=selector,
         discovery_response_contains_selector=smoke.fixture_worlds_response_contains_selector,
     )
+    post_open_read_seconds(20)
     if rounds[-1]["response"] != "ERROR ADMISSION_UNAVAILABLE Canonical gameplay admission unavailable":
         raise ValueError("Protected PLAY did not return its exact held admission refusal")
     print(

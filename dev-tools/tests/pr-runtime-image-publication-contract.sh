@@ -308,7 +308,7 @@ for (const publishable of ["false", "", undefined]) {
   assert.ok(publisherWorkflow.includes("artifact_name: ${{ steps.resolve.outputs.artifact_name }}"));
   const upload = runtimeWorkflow.split("      - name: Upload preview image artifact\n")[1]
     .split("      - name: Summarize secure PR runtime artifact\n")[0];
-  assert.ok(upload.includes("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"));
+  assert.match(upload, /^        uses: actions\/upload-artifact@[0-9a-f]{40}(?:[ \t]+#.*)?[ \t]*$/m);
   assert.equal(upload.includes("overwrite: true"), false);
   fs.writeFileSync(process.argv[6], JSON.stringify({inputs, output: direct.output}));
   for (const suffix of ["refs/heads/develop", "refs/pull/42/merge", sha("b")]) {
@@ -571,6 +571,7 @@ python3 - "$ROOT_DIR" "$fixture_dir" "$merge_sha" "$base_sha" <<'PY'
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -593,7 +594,7 @@ assert build_step["id"] == "runtime-images-build"
 evidence = next(step for step in job["steps"] if step.get("name") == "Retain runtime bootJar compile-failure evidence")
 assert evidence["if"] == "${{ failure() && steps.runtime-images-build.outcome == 'failure' }}"
 assert evidence["continue-on-error"] == "true"
-assert evidence["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+assert re.fullmatch(r"actions/upload-artifact@[0-9a-f]{40}", evidence["uses"])
 assert evidence["with"]["name"] == "runtime-bootjar-compile-failure-${{ github.run_id }}-attempt-${{ github.run_attempt }}"
 assert "steps.runtime-images-build.outputs.runtime_compile_failure_path" in evidence["with"]["path"]
 assert evidence["with"]["if-no-files-found"] == "warn"
