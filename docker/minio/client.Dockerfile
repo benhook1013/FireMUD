@@ -1,5 +1,5 @@
 # Build from the fixed MinIO Client source commit supplied as the build context.
-FROM golang:1.27.4-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
+FROM golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
 
 ENV CGO_ENABLED=0 \
     GOSUMDB=sum.golang.org \
@@ -13,7 +13,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     mkdir -p /out && go build -mod=readonly -tags=kqueue -trimpath -o /out/mc .
 
-FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 LABEL org.opencontainers.image.source="https://github.com/benhook1013/FireMUD" \
       org.opencontainers.image.title="FireMUD smoke MinIO client"
