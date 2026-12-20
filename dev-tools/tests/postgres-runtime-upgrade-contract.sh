@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 POSTGRES_LAYOUT_ENTRYPOINT="$ROOT_DIR/docker/postgres-data-layout-entrypoint.sh"
-POSTGRES16_IMAGE='postgres:16@sha256:65b16a8b326e0cfbdf33fa7e783f2a0cb352a61448616ccccfd616ef42aa0f65'
+POSTGRES18_SOURCE_IMAGE='postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328'
 POSTGRES_DUMP_DOCKERFILE="$ROOT_DIR/docker/pg-dump-cron.Dockerfile"
 
 fail() {
@@ -16,7 +16,7 @@ POSTGRES_DUMP_CLIENT_IMAGE="$(awk '$1 == "FROM" { print $2 }' "$POSTGRES_DUMP_DO
 
 [[ -x "$POSTGRES_LAYOUT_ENTRYPOINT" ]] || fail "PostgreSQL layout entrypoint must be executable"
 
-POSTGRES18_IMAGE="$(python3 - "$ROOT_DIR" "$POSTGRES_DUMP_CLIENT_IMAGE" <<'PY'
+POSTGRES19_IMAGE="$(python3 - "$ROOT_DIR" "$POSTGRES_DUMP_CLIENT_IMAGE" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -29,12 +29,12 @@ expected_dump_image = sys.argv[2]
 compose = yaml.safe_load((root / "docker/docker-compose.yml").read_text())
 postgres = compose["services"]["postgres"]
 expected_image = postgres.get("image")
-if not isinstance(expected_image, str) or not re.fullmatch(r"postgres:18@sha256:[0-9a-f]{64}", expected_image):
-    raise SystemExit("local Compose PostgreSQL image must be an exact digest-pinned PostgreSQL 18 reference")
+if not isinstance(expected_image, str) or not re.fullmatch(r"postgres:19@sha256:[0-9a-f]{64}", expected_image):
+    raise SystemExit("local Compose PostgreSQL image must be an exact digest-pinned PostgreSQL 19 reference")
 if postgres.get("entrypoint") != ["/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh"]:
     raise SystemExit("local Compose PostgreSQL must run its pre-entrypoint data-layout guard")
-if postgres.get("environment", {}).get("PGDATA") != "/var/lib/postgresql/18/docker":
-    raise SystemExit("local Compose PGDATA must use the PostgreSQL 18 image layout")
+if postgres.get("environment", {}).get("PGDATA") != "/var/lib/postgresql/19/docker":
+    raise SystemExit("local Compose PGDATA must use the PostgreSQL 19 image layout")
 if "postgres-data:/var/lib/postgresql" not in postgres.get("volumes", []):
     raise SystemExit("local Compose must preserve and remount its postgres-data volume at /var/lib/postgresql")
 if "./postgres-data-layout-entrypoint.sh:/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh:ro" not in postgres.get("volumes", []):
@@ -46,9 +46,9 @@ hosted_values = yaml.safe_load(
     (root / "k8s/helm/firemud/values-hosted-shared.example.yaml").read_text()
 )["previewStack"]
 if hosted_values["postgres"]["image"] != expected_image:
-    raise SystemExit("hosted preview PostgreSQL image does not use the pinned PostgreSQL 18 proposal")
+    raise SystemExit("hosted preview PostgreSQL image does not use the pinned PostgreSQL 19 proposal")
 if hosted_values["seed"]["image"] != expected_image:
-    raise SystemExit("hosted preview seed PostgreSQL image does not use the pinned PostgreSQL 18 proposal")
+    raise SystemExit("hosted preview seed PostgreSQL image does not use the pinned PostgreSQL 19 proposal")
 
 cronjob = next(
     document
@@ -58,7 +58,7 @@ cronjob = next(
 cronjob_container = cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]
 cron_image = cronjob_container["image"]
 if cron_image != expected_image:
-    raise SystemExit("scheduled PostgreSQL dump client does not use the pinned PostgreSQL 18 proposal")
+    raise SystemExit("scheduled PostgreSQL dump client does not use the pinned PostgreSQL 19 proposal")
 if cronjob_container.get("command") != ["/bin/bash", "/scripts/pg-dump.sh"]:
     raise SystemExit("scheduled PostgreSQL dump client must invoke its mounted ConfigMap script with bash")
 dump_script = next(
@@ -77,10 +77,12 @@ from_images = [
 ]
 if len(from_images) != 1:
     raise SystemExit("the Compose dump Dockerfile must have one unambiguous PostgreSQL base image")
+if from_images[0] != expected_image:
+    raise SystemExit("Compose PostgreSQL and its dump client must use the same pinned PostgreSQL 19 image")
 if from_images[0] != expected_dump_image:
     raise SystemExit("the Compose dump proof image must derive from the Dockerfile's exact FROM reference")
-if not re.fullmatch(r"postgres:18@sha256:[0-9a-f]{64}", expected_dump_image):
-    raise SystemExit("the Compose dump Dockerfile must pin its PostgreSQL 18 base image by digest")
+if not re.fullmatch(r"postgres:19@sha256:[0-9a-f]{64}", expected_dump_image):
+    raise SystemExit("the Compose dump Dockerfile must pin its PostgreSQL 19 base image by digest")
 
 for path in (
     "docker/docker-compose.yml",
@@ -88,8 +90,13 @@ for path in (
     "k8s/postgres/pg-dump-cronjob.yaml",
 ):
     content = (root / path).read_text()
-    if "postgres:16@sha256:" in content:
-        raise SystemExit(f"{path} retains a PostgreSQL 16 image ref in the converged local/preview slice")
+    if re.search(r"postgres:(16|18)@sha256:", content):
+        raise SystemExit(f"{path} retains an older PostgreSQL image ref in the converged local/preview slice")
+
+test_properties = root / "services/common-test-support/src/testFixtures/resources/net/firedevops/firemud/test/container-images.properties"
+test_image = next(line.split("=", 1)[1] for line in test_properties.read_text().splitlines() if line.startswith("postgres.image="))
+if test_image != expected_image or expected_image not in (root / "dev-tools/docs/generate-erd.sh").read_text():
+    raise SystemExit("shared Testcontainers and ERD generation must use the exact pinned PostgreSQL 19 image")
 
 print(expected_image)
 PY
@@ -113,23 +120,24 @@ assert_layout() {
       mkdir -p "$fixture_dir/pgdata"
       printf '16\n' >"$fixture_dir/pgdata/PG_VERSION"
       ;;
+    retained-postgres18) mkdir -p "$fixture_dir/18/docker"; printf '18\n' >"$fixture_dir/18/docker/PG_VERSION" ;;
     unknown) mkdir -p "$fixture_dir/lost-data" ;;
-    wrong-major|incomplete-postgres18|postgres18|postgres18-with-sibling|postgres18-with-global-symlink)
-      mkdir -p "$fixture_dir/18/docker"
-      printf '%s\n' "$([[ "$fixture" == wrong-major ]] && printf '16' || printf '18')" \
-        >"$fixture_dir/18/docker/PG_VERSION"
-      if [[ "$fixture" != incomplete-postgres18 ]]; then
-        mkdir -p "$fixture_dir/18/docker/base" "$fixture_dir/18/docker/global"
-        printf 'control\n' >"$fixture_dir/18/docker/global/pg_control"
+    wrong-major|incomplete-postgres19|postgres19|postgres19-with-sibling|postgres19-with-global-symlink)
+      mkdir -p "$fixture_dir/19/docker"
+      printf '%s\n' "$([[ "$fixture" == wrong-major ]] && printf '18' || printf '19')" \
+        >"$fixture_dir/19/docker/PG_VERSION"
+      if [[ "$fixture" != incomplete-postgres19 ]]; then
+        mkdir -p "$fixture_dir/19/docker/base" "$fixture_dir/19/docker/global"
+        printf 'control\n' >"$fixture_dir/19/docker/global/pg_control"
       fi
-      if [[ "$fixture" == postgres18-with-sibling ]]; then
+      if [[ "$fixture" == postgres19-with-sibling ]]; then
         touch "$fixture_dir/unexpected"
       fi
-      if [[ "$fixture" == postgres18-with-global-symlink ]]; then
-        mkdir -p "$fixture_dir/18/docker/other-global"
-        printf 'control\n' >"$fixture_dir/18/docker/other-global/pg_control"
-        rm -rf -- "$fixture_dir/18/docker/global"
-        ln -s other-global "$fixture_dir/18/docker/global"
+      if [[ "$fixture" == postgres19-with-global-symlink ]]; then
+        mkdir -p "$fixture_dir/19/docker/other-global"
+        printf 'control\n' >"$fixture_dir/19/docker/other-global/pg_control"
+        rm -rf -- "$fixture_dir/19/docker/global"
+        ln -s other-global "$fixture_dir/19/docker/global"
       fi
       ;;
     *) fail "unknown PostgreSQL data layout fixture: $fixture" ;;
@@ -154,12 +162,13 @@ assert_layout() {
 assert_layout "empty fresh storage" 0 empty ""
 assert_layout "legacy Compose root cluster" 1 legacy-root "legacy root PG_VERSION"
 assert_layout "legacy preview pgdata cluster" 1 legacy-preview "legacy nested PG_VERSION"
+assert_layout "retained PostgreSQL 18 versioned cluster" 1 retained-postgres18 "unrecognized nonempty data layout"
 assert_layout "unknown nonempty layout" 1 unknown "unrecognized nonempty data layout"
-assert_layout "wrong-major versioned child" 1 wrong-major "expected PostgreSQL major 18"
-assert_layout "incomplete PostgreSQL 18 child" 1 incomplete-postgres18 "is incomplete"
-assert_layout "PostgreSQL 18 child with unknown sibling" 1 postgres18-with-sibling "unrecognized nonempty data layout"
-assert_layout "PostgreSQL 18 child with symlinked global directory" 1 postgres18-with-global-symlink "unsafe cluster markers"
-assert_layout "valid PostgreSQL 18 child" 0 postgres18 ""
+assert_layout "wrong-major versioned child" 1 wrong-major "expected PostgreSQL major 19"
+assert_layout "incomplete PostgreSQL 19 child" 1 incomplete-postgres19 "is incomplete"
+assert_layout "PostgreSQL 19 child with unknown sibling" 1 postgres19-with-sibling "unrecognized nonempty data layout"
+assert_layout "PostgreSQL 19 child with symlinked global directory" 1 postgres19-with-global-symlink "unsafe cluster markers"
+assert_layout "valid PostgreSQL 19 child" 0 postgres19 ""
 
 run_docker_proof() (
   run_token=
@@ -190,11 +199,11 @@ run_docker_proof() (
 
   run_token="${GITHUB_RUN_ID:-local}-a${GITHUB_RUN_ATTEMPT:-0}-$(date -u +%Y%m%d%H%M%S)-$$-${RANDOM:-0}"
   run_token="$(printf '%s' "$run_token" | tr -cd 'A-Za-z0-9_.-')"
-  network_name="firemud-pg18-upgrade-${run_token}"
-  source_volume="firemud-pg18-source-${run_token}"
-  target_volume="firemud-pg18-target-${run_token}"
-  source_container="firemud-pg16-source-${run_token}"
-  target_container="firemud-pg18-target-${run_token}"
+  network_name="firemud-pg19-upgrade-${run_token}"
+  source_volume="firemud-pg19-source-${run_token}"
+  target_volume="firemud-pg19-target-${run_token}"
+  source_container="firemud-pg19-source-${run_token}"
+  target_container="firemud-pg19-target-${run_token}"
   cleanup_dir="$(mktemp -d)"
   backup_dir="$cleanup_dir/backups"
   helper_backup_dir="$cleanup_dir/helper-backups"
@@ -316,26 +325,28 @@ PY
     --name "$source_container" \
     --network "$network_name" \
     --network-alias postgres-source \
-    --volume "$source_volume:/var/lib/postgresql/data" \
+    --volume "$source_volume:/var/lib/postgresql" \
     --env POSTGRES_DB=firemud \
     --env POSTGRES_USER=firemud \
     --env "POSTGRES_PASSWORD=$password" \
-    "$POSTGRES16_IMAGE" >/dev/null
+    "$POSTGRES18_SOURCE_IMAGE" >/dev/null
   wait_for_postgres "$source_container" "$password"
   docker exec "$source_container" psql -v ON_ERROR_STOP=1 -U firemud -d firemud \
-    -c 'CREATE TABLE public.postgres18_upgrade_probe (id integer PRIMARY KEY, marker text NOT NULL)' \
-    -c "INSERT INTO public.postgres18_upgrade_probe (id, marker) VALUES (1, '$marker')" \
+    -c 'CREATE TABLE public.postgres19_upgrade_probe (id integer PRIMARY KEY, marker text NOT NULL)' \
+    -c "INSERT INTO public.postgres19_upgrade_probe (id, marker) VALUES (1, '$marker')" \
     >/dev/null
   source_version="$(docker exec "$source_container" psql -Atq -U firemud -d firemud -c 'SHOW server_version_num')"
-  [[ "$source_version" == 16* ]] || fail "the retained source container did not start PostgreSQL 16"
+  [[ "$source_version" == 18* ]] || fail "the retained source container did not start PostgreSQL 18"
+  [[ "$(docker exec "$source_container" psql -Atq -U firemud -d firemud -c 'SHOW data_directory')" == "/var/lib/postgresql/18/docker" ]] \
+    || fail "the retained PostgreSQL 18 source did not use its original versioned data directory"
 
   docker run --rm \
     --volume "$source_volume:/var/lib/postgresql:ro" \
     --volume "$POSTGRES_LAYOUT_ENTRYPOINT:/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh:ro" \
     --entrypoint /usr/local/bin/firemud-postgres-data-layout-entrypoint.sh \
-    "$POSTGRES18_IMAGE" --check-layout /var/lib/postgresql \
-    >"$cleanup_dir/legacy-guard.log" 2>&1 && fail "the PostgreSQL 18 guard accepted a retained PostgreSQL 16 root cluster"
-  grep -Fq "legacy root PG_VERSION" "$cleanup_dir/legacy-guard.log" || fail "the PostgreSQL 18 guard did not identify the retained root cluster"
+    "$POSTGRES19_IMAGE" --check-layout /var/lib/postgresql \
+    >"$cleanup_dir/legacy-guard.log" 2>&1 && fail "the PostgreSQL 19 guard accepted a retained PostgreSQL 18 versioned cluster"
+  grep -Fq "unrecognized nonempty data layout" "$cleanup_dir/legacy-guard.log" || fail "the PostgreSQL 19 guard did not identify the retained root cluster"
 
   # This executes the helper against the Dockerfile's exact PostgreSQL base image; it does not build or prove the cron image's packaging layers.
   # Both dump-only clients use the runner identity so run-owned artifacts remain host-readable and removable.
@@ -359,7 +370,7 @@ PY
   [[ -n "$helper_dump" && -s "$helper_dump" ]] || fail "the Compose dump helper did not publish a gzip artifact"
   gzip -t "$helper_dump" || fail "the Compose dump helper artifact is not valid gzip"
   gzip -cd "$helper_dump" >"$helper_sql"
-  grep -Fq -- "$marker" "$helper_sql" || fail "the Compose dump helper artifact omitted the seeded PostgreSQL 16 row"
+  grep -Fq -- "$marker" "$helper_sql" || fail "the Compose dump helper artifact omitted the seeded PostgreSQL 18 row"
 
   docker run --rm \
     --user "$proof_user" \
@@ -371,7 +382,7 @@ PY
     --env FIREMUD_POSTGRES_DB=firemud \
     --env "PGPASSWORD=$password" \
     --entrypoint /bin/bash \
-    "$POSTGRES18_IMAGE" /scripts/pg-dump.sh \
+    "$POSTGRES19_IMAGE" /scripts/pg-dump.sh \
     >"$cleanup_dir/k8s-cronjob-backup.log" 2>&1 || {
       report_client_failure "Kubernetes PostgreSQL dump" "$cleanup_dir/k8s-cronjob-backup.log"
       fail "the actual Kubernetes PostgreSQL dump ConfigMap script did not complete in its pinned image"
@@ -380,14 +391,14 @@ PY
   [[ -n "$good_dump" && -s "$good_dump" ]] || fail "the Kubernetes dump script did not publish a gzip artifact"
   gzip -t "$good_dump" || fail "the Kubernetes dump script artifact is not valid gzip"
   gzip -cd "$good_dump" >"$cronjob_sql"
-  grep -Fq -- "$marker" "$cronjob_sql" || fail "the Kubernetes dump script artifact omitted the seeded PostgreSQL 16 row"
+  grep -Fq -- "$marker" "$cronjob_sql" || fail "the Kubernetes dump script artifact omitted the seeded PostgreSQL 18 row"
   good_key="15min/${good_dump##*/}"
 
   docker stop "$source_container" >/dev/null
 
   cat >"$cleanup_dir/failed-import.sql" <<'SQL'
-CREATE TABLE public.postgres18_failed_import (marker text NOT NULL);
-INSERT INTO public.postgres18_failed_import (marker) VALUES ('partial');
+CREATE TABLE public.postgres19_failed_import (marker text NOT NULL);
+INSERT INTO public.postgres19_failed_import (marker) VALUES ('partial');
 SELECT 1 / 0;
 SQL
   gzip -c "$cleanup_dir/failed-import.sql" >"$bad_dump"
@@ -422,17 +433,17 @@ AWS
     --env POSTGRES_DB=firemud \
     --env POSTGRES_USER=firemud \
     --env "POSTGRES_PASSWORD=$password" \
-    "$POSTGRES18_IMAGE" postgres -c max_connections=200 >/dev/null
+    "$POSTGRES19_IMAGE" postgres -c max_connections=200 >/dev/null
   wait_for_postgres "$target_container" "$password"
   target_data_directory="$(docker exec "$target_container" psql -Atq -U firemud -d firemud -c 'SHOW data_directory')"
-  [[ "$target_data_directory" == "/var/lib/postgresql/18/docker" ]] || fail "the PostgreSQL 18 target did not use its versioned data directory"
+  [[ "$target_data_directory" == "/var/lib/postgresql/19/docker" ]] || fail "the PostgreSQL 19 target did not use its versioned data directory"
 
   docker run --rm \
     --volume "$target_volume:/var/lib/postgresql:ro" \
     --volume "$POSTGRES_LAYOUT_ENTRYPOINT:/usr/local/bin/firemud-postgres-data-layout-entrypoint.sh:ro" \
     --entrypoint /usr/local/bin/firemud-postgres-data-layout-entrypoint.sh \
-    "$POSTGRES18_IMAGE" --check-layout /var/lib/postgresql \
-    >"$cleanup_dir/current-guard.log" 2>&1 || fail "the PostgreSQL 18 guard rejected a complete versioned target cluster"
+    "$POSTGRES19_IMAGE" --check-layout /var/lib/postgresql \
+    >"$cleanup_dir/current-guard.log" 2>&1 || fail "the PostgreSQL 19 guard rejected a complete versioned target cluster"
 
   bad_restore_log="$cleanup_dir/restore-${bad_key##*/}.log"
   if run_logical_restore "$network_name" "$bad_key" "$aws_stub" "$backup_dir" "$cleanup_dir" "$password"; then
@@ -442,26 +453,26 @@ AWS
     report_client_failure "deliberately invalid PostgreSQL import" "$bad_restore_log"
     fail "the invalid-import proof did not reach its intended PostgreSQL SQL error"
   fi
-  failed_table_missing="$(docker exec "$target_container" psql -Atq -U firemud -d firemud -c "SELECT to_regclass('public.postgres18_failed_import') IS NULL")"
+  failed_table_missing="$(docker exec "$target_container" psql -Atq -U firemud -d firemud -c "SELECT to_regclass('public.postgres19_failed_import') IS NULL")"
   [[ "$failed_table_missing" == "t" ]] || fail "the failed target import left partial database changes"
 
   docker start "$source_container" >/dev/null
   wait_for_postgres "$source_container" "$password"
-  actual_marker="$(docker exec "$source_container" psql -Atq -U firemud -d firemud -c 'SELECT marker FROM public.postgres18_upgrade_probe WHERE id = 1')"
-  [[ "$actual_marker" == "$marker" ]] || fail "the original PostgreSQL 16 source no longer contains its seeded data after a failed target import"
+  actual_marker="$(docker exec "$source_container" psql -Atq -U firemud -d firemud -c 'SELECT marker FROM public.postgres19_upgrade_probe WHERE id = 1')"
+  [[ "$actual_marker" == "$marker" ]] || fail "the original PostgreSQL 18 source no longer contains its seeded data after a failed target import"
   docker stop "$source_container" >/dev/null
 
   good_restore_log="$cleanup_dir/restore-${good_key##*/}.log"
   if ! run_logical_restore "$network_name" "$good_key" "$aws_stub" "$backup_dir" "$cleanup_dir" "$password"; then
     report_client_failure "canonical scheduled PostgreSQL logical restore" "$good_restore_log"
-    fail "the canonical scheduled logical restore did not import into the separate PostgreSQL 18 target"
+    fail "the canonical scheduled logical restore did not import into the separate PostgreSQL 19 target"
   fi
-  actual_marker="$(docker exec "$target_container" psql -Atq -U firemud -d firemud -c 'SELECT marker FROM public.postgres18_upgrade_probe WHERE id = 1')"
-  [[ "$actual_marker" == "$marker" ]] || fail "the PostgreSQL 18 target did not retain the logical backup's seeded data"
+  actual_marker="$(docker exec "$target_container" psql -Atq -U firemud -d firemud -c 'SELECT marker FROM public.postgres19_upgrade_probe WHERE id = 1')"
+  [[ "$actual_marker" == "$marker" ]] || fail "the PostgreSQL 19 target did not retain the logical backup's seeded data"
   [[ "$(docker inspect --format '{{.State.Running}}' "$source_container")" == false ]] \
-    || fail "the PostgreSQL 16 source should remain stopped while the PostgreSQL 18 target is validated"
+    || fail "the PostgreSQL 18 source should remain stopped while the PostgreSQL 19 target is validated"
 
-  echo "PostgreSQL runtime proof passed: the Compose dump helper on its pinned PostgreSQL base image and the Kubernetes PostgreSQL 18 client produced seeded gzip/plain-SQL backups; the original PostgreSQL 16 source stayed intact while the separate PostgreSQL 18 target was restored."
+  echo "PostgreSQL runtime proof passed: the Compose dump helper on its pinned PostgreSQL base image and the Kubernetes PostgreSQL 19 client produced seeded gzip/plain-SQL backups; the original PostgreSQL 18 source stayed intact while the separate PostgreSQL 19 target was restored."
 )
 
 assert_proof_cleanup_lifecycle() (
@@ -505,9 +516,9 @@ MKTEMP
     fi
     [[ "$actual_status" -eq "$expected_status" ]] || fail "PostgreSQL proof $lifecycle_case lifecycle returned $actual_status; expected $expected_status"
     [[ "$(wc -l <"$docker_log")" -eq 3 ]] || fail "PostgreSQL proof $lifecycle_case lifecycle did not run all three cleanup commands"
-    grep -Eq '^rm -f firemud-pg16-source-[^ ]+ firemud-pg18-target-[^ ]+$' "$docker_log" || fail "PostgreSQL proof $lifecycle_case lifecycle did not remove both fixture containers"
-    grep -Eq '^network rm firemud-pg18-upgrade-[^ ]+$' "$docker_log" || fail "PostgreSQL proof $lifecycle_case lifecycle did not remove its isolated network"
-    grep -Eq '^volume rm firemud-pg18-source-[^ ]+ firemud-pg18-target-[^ ]+$' "$docker_log" || fail "PostgreSQL proof $lifecycle_case lifecycle did not remove both fixture volumes"
+    grep -Eq '^rm -f firemud-pg19-source-[^ ]+ firemud-pg19-target-[^ ]+$' "$docker_log" || fail "PostgreSQL proof $lifecycle_case lifecycle did not remove both fixture containers"
+    grep -Eq '^network rm firemud-pg19-upgrade-[^ ]+$' "$docker_log" || fail "PostgreSQL proof $lifecycle_case lifecycle did not remove its isolated network"
+    grep -Eq '^volume rm firemud-pg19-source-[^ ]+ firemud-pg19-target-[^ ]+$' "$docker_log" || fail "PostgreSQL proof $lifecycle_case lifecycle did not remove both fixture volumes"
     [[ -z "$(find "$proof_tmpdir" -mindepth 1 -maxdepth 1 -print -quit)" ]] || fail "PostgreSQL proof $lifecycle_case lifecycle leaked its temporary directory"
   done
 

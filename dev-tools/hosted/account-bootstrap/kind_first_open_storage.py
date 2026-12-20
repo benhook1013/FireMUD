@@ -180,6 +180,14 @@ SELECT current_user = :'role' AND session_user = current_user
             )
     )
     AND NOT EXISTS (
+        SELECT FROM writable w
+        LEFT JOIN pg_namespace n ON n.nspname = 'game_session_service'
+        LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = w.name
+        WHERE c.oid IS NULL
+            OR NOT has_table_privilege(c.oid, 'INSERT')
+            OR NOT has_table_privilege(c.oid, 'UPDATE')
+    )
+    AND NOT EXISTS (
         SELECT FROM allowed_sequence a
         WHERE NOT EXISTS (
             SELECT FROM game_session_sequences s

@@ -56,6 +56,21 @@ class AccountGameplayAdmissionOriginalAckReceiptCommitExecutorTest {
     TransactionSynchronizationManager.clear();
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"0/31CFA58", "0/031CFA58", "1/00000000", "FFFFFFFF/FFFFFFFF"})
+  void acceptsNonzeroPostgresWalFenceOutput(String fence) {
+    assertThat(AccountGameplayAdmissionOriginalAckReceiptRepository.validWalUpperFence(fence))
+        .isTrue();
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"0/0", "0/00000000", "00/12345678", "0/001", "0/012345678", "0/abc", " 0/1"})
+  void rejectsZeroAndInvalidPostgresWalFenceOutput(String fence) {
+    assertThat(AccountGameplayAdmissionOriginalAckReceiptRepository.validWalUpperFence(fence))
+        .isFalse();
+  }
+
   @Test
   void physicalReceiptCommitPrecedesNewConnectionAndExactHistoricalRead() throws Exception {
     var fixture = new Fixture();

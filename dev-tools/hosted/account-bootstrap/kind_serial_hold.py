@@ -11,6 +11,7 @@ from kind_application_owner import is_exact_terminal_evidence
 from kind_installation_hold import hold_digest_identity, private_hold_socket, publish_hold_digest
 
 _CURRENT_DEADLINE = ContextVar("fixture_current_owner_deadline", default=None)
+_POST_OPEN_RECEIVER = ContextVar("fixture_post_open_receiver", default=None)
 
 
 def current_read_deadline():
@@ -46,6 +47,30 @@ def terminal_read_seconds(deadline, cap):
     return min(cap, remaining)
 
 
+def post_open_read_seconds(cap):
+    """Keep installed read phases inside their ordinary post-OPEN receiver lifetime."""
+    context = _POST_OPEN_RECEIVER.get()
+    if context is None:
+        return cap
+    deadline, receiver = context
+    if receiver.done():
+        receiver.result()
+        raise TerminalHoldUnavailable("World receiver stopped before held-client checks completed")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TerminalHoldUnavailable("World receiver deadline elapsed before held-client check")
+    return min(cap, remaining)
+
+
+def _check_post_open_clients(callback, terminal, deadline, receiver, finished):
+    token = _POST_OPEN_RECEIVER.set((deadline, receiver))
+    try:
+        callback(terminal)
+    finally:
+        finished.set()
+        _POST_OPEN_RECEIVER.reset(token)
+
+
 def _interrupt(connection):
     try:
         connection.shutdown(socket.SHUT_RDWR)
@@ -66,7 +91,7 @@ def serve_until_terminal(path, hold, *, operation_id, digest, verify_terminal, t
 
 def serve_bound_until_terminal(
     listener, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5,
-    terminal_deadline=False, current_deadline=False, stop_admission=None,
+    terminal_deadline=False, current_deadline=False, stop_admission=None, _end_by=None,
 ):
     """Serve the same private listener that the run owner verified before sealing.
 
@@ -76,7 +101,7 @@ def serve_bound_until_terminal(
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
     return _serve_serial(listener, hold, operation_id, digest, verify_terminal, total_seconds, idle_seconds,
                          terminal_deadline=terminal_deadline, current_deadline=current_deadline,
-                         stop_admission=stop_admission)
+                         stop_admission=stop_admission, end_by=_end_by)
 
 
 def serve_late_pinned_installation(
@@ -124,25 +149,24 @@ def serve_late_pinned_installation(
             # First OPEN is not the end of the owner's protected World operations.
             with custody.track_post_open_world_hold(hold):
                 finished = Event()
+                post_open_deadline = time.monotonic() + total_seconds
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-world-hold") as executor:
                     receiver = executor.submit(
                         serve_bound_until_terminal,
                         listener, hold, operation_id=operation_id, digest=digest,
-                        # Completion is a local no-argument sentinel, not a second native terminal read.
                         verify_terminal=lambda: terminal if finished.is_set() else None,
                         current_deadline=True, stop_admission=finished,
-                        total_seconds=total_seconds, idle_seconds=idle_seconds,
+                        total_seconds=total_seconds, idle_seconds=idle_seconds, _end_by=post_open_deadline,
                     )
                     try:
-                        after_terminal(terminal)
+                        _check_post_open_clients(after_terminal, terminal, post_open_deadline, receiver, finished)
                     finally:
-                        finished.set()
+                        # Receiver settlement remains authoritative even when the client callback fails.
                         receiver.result()
-                if hold.uncertain:
-                    raise TerminalHoldUnavailable("World did not release an issued installation hold")
+                        if hold.uncertain:
+                            raise TerminalHoldUnavailable("World did not release an issued installation hold")
             custody.require_current()
-            # No further World scopes are served. Keep the exact installation sealed
-            # through the separate owner stage and revalidate custody before returning.
+            # Keep the same installation sealed through the separate owner stage.
             if after_receiver is not None:
                 after_receiver(terminal)
                 custody.require_current()
@@ -167,9 +191,9 @@ def _observe_terminal(verify_terminal, operation_id, digest, deadline, *, termin
 
 def _serve_serial(
     listener, hold, operation_id, digest, verify_terminal, total, idle, *,
-    terminal_deadline=False, current_deadline=False, stop_admission=None,
+    terminal_deadline=False, current_deadline=False, stop_admission=None, end_by=None,
 ):
-    deadline = time.monotonic() + total
+    deadline = end_by if end_by is not None else time.monotonic() + total
     # Join the sole receiver worker before its socket or custody goes out of scope.
     # Socket interruption bounds exchanges, not a verifier doing external I/O.
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-hold-receiver") as executor:
