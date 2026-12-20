@@ -1773,6 +1773,50 @@ class InstalledFenceCleanupTest(unittest.TestCase):
                     (["validatingadmissionpolicies", "fixture-policy"], {"uid": "policy-uid"}),
                 ])
 
+    def test_held_client_failure_propagates_only_after_termination(self):
+        with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            from kind_smoke_world_hold import _complete_with_held_client_check
+
+        first_open = object()
+        terminated = object()
+        retained = object()
+        for refuses in (False, True):
+            with self.subTest(refuses=refuses):
+                events = []
+                original = RuntimeError("synthetic held client refusal")
+
+                def record_first_open(result):
+                    self.assertIs(result, first_open)
+                    events.append("first-open")
+
+                def held_client(result):
+                    self.assertIs(result, first_open)
+                    events.append("held-client")
+                    if refuses:
+                        raise original
+
+                def serve(check_clients):
+                    check_clients(first_open)
+                    events.append("terminate")
+                    return terminated
+
+                def retain_termination(result):
+                    self.assertIs(result, terminated)
+                    events.append("retain-termination")
+                    return retained
+
+                with patch("builtins.print"):
+                    if refuses:
+                        with self.assertRaises(RuntimeError) as caught:
+                            _complete_with_held_client_check(serve, record_first_open, held_client, retain_termination)
+                        self.assertIs(caught.exception, original)
+                    else:
+                        self.assertIs(
+                            _complete_with_held_client_check(serve, record_first_open, held_client, retain_termination),
+                            retained,
+                        )
+                self.assertEqual(events, ["first-open", "held-client", "terminate", "retain-termination"])
+
 
 class InstalledSmokeCleanupTest(unittest.TestCase):
     def setUp(self):
