@@ -279,7 +279,7 @@ final class AccountGameplayAdmissionOriginalCommitExecutor {
             if (!settings.next()) throw denied();
             int version = settings.getInt(1);
             if (version < 180000
-                || version >= 190000
+                || version >= 200000
                 || settings.getBoolean(2)
                 || !"on".equals(settings.getString(3))
                 || !"on".equals(settings.getString(4))

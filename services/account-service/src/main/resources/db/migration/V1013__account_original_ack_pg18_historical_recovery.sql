@@ -37,7 +37,7 @@ BEGIN
     IF NOT ((current_setting('server_version_num')::integer >= 160000
             AND current_setting('server_version_num')::integer < 170000)
         OR (current_setting('server_version_num')::integer >= 180000
-            AND current_setting('server_version_num')::integer < 190000))
+            AND current_setting('server_version_num')::integer < 200000))
         OR pg_is_in_recovery() OR current_setting('fsync') IS DISTINCT FROM 'on' THEN
         RAISE EXCEPTION 'Supported durable PostgreSQL 16 or 18 primary required for Account acknowledgement receipt read'
             USING ERRCODE = '23514', CONSTRAINT = 'account_admission_original_ack_receipt_durable_primary';

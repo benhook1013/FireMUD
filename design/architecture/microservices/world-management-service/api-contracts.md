@@ -351,7 +351,7 @@ Termination owner-set and registry-revision snapshot semantics are defined by [I
 - `FAILED_PRE_ACTIVATION` is admission-terminal but does not imply cleanup completion; its cleanup progress is read separately from lifecycle status.
 - Scheduled expiry jobs must start or signal the lifecycle workflow and must not directly delete world rows for a still-unconfirmed termination.
 - Lifecycle fencing is mandatory. Every transition is a storage-level compare-and-set against expected state and epoch; if activation and termination race, only the winning CAS advances the row and stale callers reread authoritative state.
-- Game Session finalizes runtime `game_instances` termination only after World reports `TERMINATED`.
+- In the ordinary runtime lifecycle, Game Session finalizes `game_instances` termination only after World reports `TERMINATED`. The installed first-OPEN run-owned fixture is a separate cleanup path: World reaches `TERMINATED`, while Game Session retains the immutable `STOPPING` row and cleanup receipt. The fixture has no current runtime target; the fixture cleanup result does not imply a Game Session `STOPPED` transition.
 
 Current implementation notes:
 
