@@ -84,6 +84,8 @@ def build_receiver_deployments(
         raise ValueError("Game Session catalog capture requires the disposable dev namespace")
     if first_open_only and catalog_capture_request_id is None:
         raise ValueError("First OPEN requires the exact installed catalog capture")
+    if first_open_only and not installed_signer:
+        raise ValueError("First OPEN requires the installed-play-kind profile")
 
     if catalog_capture_request_id is not None:
         if type(catalog_writer_uid) is not int or not 0 < catalog_writer_uid < 2**31:
@@ -154,6 +156,10 @@ def build_receiver_deployments(
         if capture and (not staged or any(entry not in pin.literal_env for entry in capture)):
             raise ValueError("Game Session capture requires the staged receiver and its exact pinned inputs")
         _verify_literal_environment(name, pin, capture, installed_signer=installed_signer)
+        if first_open_only and capture and {
+            "name": "SPRING_PROFILES_ACTIVE", "value": "installed-play-kind",
+        } not in pin.literal_env:
+            raise ValueError("First OPEN requires the pinned installed-play-kind profile")
 
         template_spec = deepcopy(spec)
         template_spec["restartPolicy"] = "Always"

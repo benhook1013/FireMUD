@@ -226,18 +226,12 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
             writer["containers"][0]["volumeMounts"],
         )
         self.assertEqual(writer["containers"][0]["env"], RECEIVER_IDENTITY_ENV + env)
-        capture_json = [
-            entry["value"] for entry in writer["containers"][0]["env"]
-            if entry["name"] == "SPRING_APPLICATION_JSON"
-        ]
-        self.assertEqual(len(capture_json), 1)
-        config = json.loads(capture_json[0])
-        profiles = config["spring"]["profiles"]["include"]
-        self.assertIn("run-owned-kind-runtime-catalog", profiles)
-        self.assertNotIn("prod", profiles)
-        capture = config["firemud"]["smoke"]["kind-runtime-catalog"]
-        self.assertIs(capture["capture-enabled"], True)
-        self.assertEqual(capture["capture-request-id"], str(request))
+        # Capture controls are retained as the exact independently pinned literals.
+        literals = {entry["name"]: entry["value"] for entry in writer["containers"][0]["env"] if "value" in entry}
+        self.assertEqual(literals["SPRING_PROFILES_INCLUDE"], "run-owned-kind-runtime-catalog")
+        self.assertEqual(literals["FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREENABLED"], "true")
+        self.assertEqual(literals["FIREMUD_SMOKE_KINDRUNTIMECATALOG_CAPTUREREQUESTID"], str(request))
+        self.assertNotIn("SPRING_APPLICATION_JSON", literals)
         other = deployments["account-service"]["spec"]["template"]["spec"]
         self.assertFalse(any(volume["name"] == CATALOG_OUTPUT_CLAIM for volume in other["volumes"]))
         with self.assertRaisesRegex(ValueError, "pinned literal environment entries"):
@@ -280,6 +274,35 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "authored fixed Pod template"):
             build_receiver_deployments("dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001)
 
+
+    def test_first_open_requires_the_exact_installed_active_profile(self):
+        for pod in self.pods.values():
+            pod["metadata"]["namespace"] = "dev"
+        name = "game-session-service"
+        request = UUID(int=7)
+        pin = self.inputs[name]
+        env = [*pin.literal_env, *catalog_capture_environment(request, first_open_only=True)]
+        self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+        kwargs = {
+            "catalog_capture_request_id": request,
+            "catalog_writer_uid": 10001,
+            "first_open_only": True,
+        }
+        with self.assertRaisesRegex(ValueError, "requires the installed-play-kind profile"):
+            build_receiver_deployments("dev", self.pods, self.inputs, **kwargs)
+        with self.assertRaisesRegex(ValueError, "requires the pinned installed-play-kind profile"):
+            build_receiver_deployments("dev", self.pods, self.inputs, installed_signer=True, **kwargs)
+
+        active = {"name": "SPRING_PROFILES_ACTIVE", "value": "installed-play-kind"}
+        env = [*env, active]
+        self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+        deployments = build_receiver_deployments("dev", self.pods, self.inputs, installed_signer=True, **kwargs)
+        actual = deployments[name]["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertIn(active, actual)
+        self.assertIn(
+            {"name": "SPRING_PROFILES_INCLUDE", "value": "run-owned-kind-runtime-catalog,installed-play-first-open-only"},
+            actual,
+        )
 
     def test_catalog_capture_pin_render_is_idempotent(self):
         request = UUID(int=1)
