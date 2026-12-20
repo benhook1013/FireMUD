@@ -39,7 +39,6 @@ def migrate_owners(repo, root, targets, receipt_name):
                     FIREMUD_LOCK_GRADLE_WAIT="1",
                     FIREMUD_LOCK_GRADLE_WAIT_SECONDS=str(GRADLE_LOCK_SECONDS),
                     FIREMUD_LOCK_GRADLE_RUN_SECONDS=str(GRADLE_RUN_SECONDS),
-                    FIREMUD_LOCK_GRADLE_CI_RUN_SECONDS=str(GRADLE_RUN_SECONDS),
                     FIREMUD_LOCK_GRADLE_CANCEL_SECONDS=str(GRADLE_CANCEL_SECONDS),
                 )
                 exercise = [
@@ -125,7 +124,7 @@ def migrate_first_open_owners(repo, root):
         root,
         {
             "game-session-service": ("game_session_service", "1071.3"),
-            "world-management-service": ("world_management_service", "1070.5"),
+            "world-management-service": ("world_management_service", "1070.6"),
         },
         "fresh-owner-migration-receipt.json",
     )

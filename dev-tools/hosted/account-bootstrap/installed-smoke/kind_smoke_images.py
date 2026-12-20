@@ -5,6 +5,8 @@ import json
 import re
 import subprocess
 
+from native_catalog_support import _INDEX_TYPES, linux_amd64
+
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REPOSITORY = re.compile(r"[a-z0-9][a-z0-9./:_-]*[a-z0-9]")
 _TAG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
@@ -46,14 +48,18 @@ def image_chain(ctr, root):
             if not _DIGEST.fullmatch(config):
                 raise ValueError("Native image config does not have an exact digest")
             return tuple(chain), digest, config
+        descriptors = content["manifests"]
         matches = [
-            item["digest"]
-            for item in content["manifests"]
-            if (item.get("platform", {}).get("os"), item.get("platform", {}).get("architecture")) == _SELECTED_PLATFORM
+            item
+            for item in descriptors
+            if linux_amd64(item.get("platform", {}))
+            or ("platform" not in item and item.get("mediaType") in _INDEX_TYPES)
         ]
-        if not matches and len(content["manifests"]) == 1:
-            matches = [content["manifests"][0]["digest"]]
-        (digest,) = matches
+        # Do not accept a platformless manifest leaf or expand the old
+        # singleton fallback beyond a nested index the runtime can verify.
+        if len(matches) != 1 or ("platform" not in matches[0] and len(descriptors) != 1):
+            raise ValueError("Native image index has no unique Linux/amd64 route")
+        digest = matches[0]["digest"]
     raise ValueError("Native image digest chain exceeded its bound")
 
 

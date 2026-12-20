@@ -1,8 +1,8 @@
 """Check installed catalogue staging order without importing either launcher."""
 
 import ast
-from pathlib import Path
 import unittest
+from pathlib import Path
 
 
 SMOKE = Path(__file__).resolve().parents[1] / "hosted" / "account-bootstrap" / "installed-smoke"
@@ -54,7 +54,7 @@ class InstalledCatalogueModeOrderTest(unittest.TestCase):
                 if isinstance(node, ast.If)
                 and ast.unparse(node.test) == f"sys.argv[3] == {mode!r}"
             )
-            statement_index(branch.body, lambda stmt: has_call(stmt, expected_callback))
+            statement_index(branch.body, lambda stmt, expected_callback=expected_callback: has_call(stmt, expected_callback))
 
         qualify = function(receiver, "qualify_lineages")
         restore = statement_index(qualify.body, lambda stmt: has_call(stmt, "run", "00700"))

@@ -233,7 +233,9 @@ def _readiness(kind: _Kind, pod: PodIdentity, container: str, component: str) ->
     return code
 
 
-def _telnet_denial(port: int, tls: ssl.SSLContext, hostname: str, timeout: int) -> bytes:
+def _telnet_denial(
+    port: int, tls: ssl.SSLContext, hostname: str, timeout: int, *, cap_timeout=None,
+) -> bytes:
     deadline = time.monotonic() + timeout
     response = bytearray()
 
@@ -241,7 +243,7 @@ def _telnet_denial(port: int, tls: ssl.SSLContext, hostname: str, timeout: int) 
         value = deadline - time.monotonic()
         if value <= 0:
             raise TimeoutError("held Telnet deadline expired")
-        return value
+        return value if cap_timeout is None else min(value, cap_timeout(value))
 
     try:
         with socket.create_connection((LOOPBACK, port), timeout=remaining()) as raw:
@@ -257,6 +259,8 @@ def _telnet_denial(port: int, tls: ssl.SSLContext, hostname: str, timeout: int) 
                         raise QualificationFailure("Telnet held-admission response was oversized")
     except OSError as exc:
         raise QualificationFailure(f"Verified Telnet TLS probe failed: {exc}") from exc
+    if cap_timeout is not None:
+        remaining()
     validate_telnet_denial(bytes(response), closed=True)
     return bytes(response)
 
@@ -270,6 +274,7 @@ def prove_held_edges(
     telnet_ca_file: Path,
     telnet_hostname: str,
     timeout_seconds: int = 10,
+    cap_timeout=None,
 ) -> HeldEdgeObservation:
     """Observe held admission before the installed run's first-OPEN transition."""
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 120:
@@ -308,6 +313,6 @@ def prove_held_edges(
     trust, handshake = parse_gateway_container_probe_output(output.decode("ascii", errors="replace"))
     validate_gateway_container_first_party_result(trust, handshake)
     with kind.proxy_forward(tcp_proxy, TELNET_PORT) as port:
-        denial = _telnet_denial(port, tls, telnet_hostname, timeout_seconds)
+        denial = _telnet_denial(port, tls, telnet_hostname, timeout_seconds, cap_timeout=cap_timeout)
     kind.check_pod(gateway, GATEWAY_CONTAINER)
     return HeldEdgeObservation(gateway, tcp_proxy, gateway_status, proxy_status, trust, handshake, denial)

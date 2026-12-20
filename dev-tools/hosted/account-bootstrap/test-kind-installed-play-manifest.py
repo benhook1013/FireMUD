@@ -1828,6 +1828,47 @@ def _coordination_transport():
     )
 
 
+class HeldLoginStorageReadbackContractTest(unittest.TestCase):
+    def test_strict_first_open_query_is_unchanged(self):
+        read_sql = Mock(return_value="t")
+        require_first_open_game_session_storage(read_sql)
+
+        workload, query, variables = read_sql.call_args.args
+        self.assertEqual(workload, "game-session-service")
+        self.assertEqual(variables["role"], "game_session_first_open")
+        self.assertEqual(
+            sha256(query.encode()).hexdigest(),
+            "c13f6b45bf1b01857ecf62f09b204b868779409221c822a7326ffc24cb609465",
+        )
+
+    def test_held_login_query_checks_exact_operations_and_refuses_false_readback(self):
+        read_sql = Mock(return_value="t")
+        require_first_open_game_session_storage(read_sql, held_login=True)
+
+        _, query, _ = read_sql.call_args.args
+        operations = query.partition("writable(name, can_update) AS (VALUES ")[2].partition(
+            "),\nallowed_sequence"
+        )[0]
+        self.assertIn("('game_session_initial_gameplay_login_journal', TRUE)", operations)
+        self.assertIn("('game_session_direct_text_authenticated_lobby_current', TRUE)", operations)
+        self.assertIn("('game_session_direct_text_authenticated_lobby_scope', FALSE)", operations)
+        for table in ("gameplay_command", "tick_batch", "game_session_direct_text_authenticated_lobby_join"):
+            self.assertNotIn(f"('{table}',", operations)
+        for clause in (
+            "NOT has_table_privilege(c.oid, 'INSERT')",
+            "w.can_update AND NOT has_table_privilege(c.oid, 'UPDATE')",
+            "NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname AND w.can_update)",
+            "has_any_column_privilege(c.oid, 'INSERT')",
+            "has_any_column_privilege(c.oid, 'UPDATE')",
+        ):
+            self.assertIn(clause, query)
+
+        # The readback adapter reports false for missing required or forbidden extra operations.
+        read_sql.return_value = "f"
+        with self.assertRaisesRegex(ValueError, "outside the first-OPEN SQL boundary"):
+            require_first_open_game_session_storage(read_sql, held_login=True)
+
+
 class InstalledFenceCleanupTest(unittest.TestCase):
     def test_fence_cleanup_attempts_both_owned_deletions_and_reports_failure(self):
         from types import SimpleNamespace

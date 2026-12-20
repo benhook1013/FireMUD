@@ -360,7 +360,9 @@ def apply_receivers():
                 mounts.append({"name": v, "mountPath": path, "readOnly": True})
                 volumes.append({"name": v, "emptyDir": {}})
             container["command"] = ["/bin/bash", "/pre-v1/pre-v1-account-entrypoint.sh"]
-            volumes.append({"name": "signer-bundle", "persistentVolumeClaim": {"claimName": "pre-v1-jwt-secret"}})
+            volumes.append(
+                {"name": "signer-bundle", "persistentVolumeClaim": {"claimName": "pre-v1-jwt-secret", "readOnly": True}}
+            )
             mounts.append({"name": "signer-bundle", "mountPath": "/var/run/secrets/firemud/jwt", "readOnly": True})
             for setting, value in accounts.items():
                 file = "binding.properties" if "binding" in setting else "keyring"

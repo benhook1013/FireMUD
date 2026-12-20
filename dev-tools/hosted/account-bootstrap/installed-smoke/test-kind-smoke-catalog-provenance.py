@@ -14,6 +14,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from kind_catalog_output_readback import CatalogOutputReadback
+from kind_first_open_storage import FIRST_OPEN_READINESS_COMMAND
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_smoke_catalog_provenance import PRIOR_ABSENCE_PROBE, RECEIPT_NAME, write_catalog_provenance
 from kind_smoke_catalog_publication import Publication
@@ -29,7 +30,7 @@ class CatalogProvenanceTest(unittest.TestCase):
         }
         self.writer = VerifiedGameSessionPod(
             "dev", "test-pod", str(uuid4()), "192.0.2.10", "containerd://" + "a" * 64,
-            "test-replica", str(uuid4()),
+            "test-replica", str(uuid4()), readiness_command=FIRST_OPEN_READINESS_COMMAND,
         )
         self.container_digest = "sha256:" + hashlib.sha256(self.writer.container_id.encode("ascii")).hexdigest()
         self.mount = {
