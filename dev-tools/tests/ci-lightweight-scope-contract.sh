@@ -9,7 +9,8 @@ ZAP_WORKFLOW="$ROOT_DIR/.github/workflows/zap-baseline.yml"
 CLASSIFIER="$ROOT_DIR/.github/scripts/classify-change-scope.cjs"
 MODULE_CHECK_WRAPPER="$ROOT_DIR/.github/scripts/run-gradle-module-checks.sh"
 
-node --test "$ROOT_DIR/.github/scripts/classify-change-scope.test.cjs"
+node --test "$ROOT_DIR/.github/scripts/classify-change-scope.test.cjs" \
+  "$ROOT_DIR/dev-tools/tests/cancel-superseded-pr-runs.test.cjs"
 
 GITHUB_WORKSPACE="$ROOT_DIR" node - "$CI_WORKFLOW" "$CLASSIFIER" <<'JS_SCOPE'
 const assert = require("node:assert/strict");
@@ -1457,6 +1458,10 @@ async function runFor(embedded, options = {}) {
       { eventName: "pull_request" },
       { eventName: "pull_request", runName: "CI — Validation",
         apiPullRequests: [{ number: 42, base: { sha: baseSha }, head: { sha: nativeHead } }] },
+      // The association base follows the live base branch, so a base that moved
+      // after the event still binds through the canonical title.
+      { eventName: "pull_request", runName: "CI — Validation",
+        apiPullRequests: [{ number: 42, base: { sha: wrongSha }, head: { sha: nativeHead } }] },
       { eventName: "push", refName: "develop" },
       { eventName: "workflow_dispatch", refName: "release/2026", runName: "CI — Validation" },
       { eventName: "pull_request", runAttempt: 2 },
@@ -1522,8 +1527,6 @@ async function runFor(embedded, options = {}) {
       { label: "wrong run head", options: { eventName: "pull_request", runHead: wrongSha } },
       { label: "wrong PR number", options: { eventName: "pull_request",
         apiPullRequests: [{ number: 43, base: { sha: baseSha }, head: { sha: nativeHead } }] } },
-      { label: "wrong PR base", options: { eventName: "pull_request",
-        apiPullRequests: [{ number: 42, base: { sha: wrongSha }, head: { sha: nativeHead } }] } },
       { label: "wrong PR head", options: { eventName: "pull_request",
         apiPullRequests: [{ number: 42, base: { sha: baseSha }, head: { sha: wrongSha } }] } },
       { label: "ambiguous PR association", options: { eventName: "pull_request",

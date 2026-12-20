@@ -91,15 +91,16 @@ async function captureSlowServiceProvenance({
     if (!Array.isArray(run.pull_requests) || run.pull_requests.length > 1) {
       throw new Error("Current workflow pull-request association is unavailable or ambiguous.");
     }
+    // GitHub reports the association's base as the live base branch tip, which
+    // moves whenever the base branch advances during the run. The canonical run
+    // title already binds the event base, so the association binds PR and head.
     apiPullRequests = run.pull_requests.map(association => ({
       number: association.number,
-      base_sha: association.base?.sha,
       head_sha: association.head?.sha,
     }));
     if (
       apiPullRequests.length === 1 &&
       (apiPullRequests[0].number !== pullRequest.number ||
-        apiPullRequests[0].base_sha !== pullRequest.base_sha ||
         apiPullRequests[0].head_sha !== pullRequest.head_sha)
     ) {
       throw new Error("Current workflow pull-request association does not match the event.");
