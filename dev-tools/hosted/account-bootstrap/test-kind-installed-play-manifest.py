@@ -981,6 +981,9 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "22", ack.hex(), "4",
         ))
         execute_sql = Mock(side_effect=("t", "TERMINATING", "t", ack_digest, digest, "TERMINATED"))
+        native = Mock()
+        native.attach_mock(read_sql, "read")
+        native.attach_mock(execute_sql, "write")
         current = Mock()
         self.assertEqual(terminate_installed_first_open(
             read_sql, execute_sql, current, operation_id=operation, digest=digest, termination_request_id=request,
@@ -990,6 +993,24 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             "world-management-service", "world-management-service", "world-management-service",
         ])
         self.assertEqual(current.call_count, 26)
+        # There is no script-pin write in the ordinary first-OPEN cleanup flow.
+        # Game Session's acknowledgement is recorded separately from World cleanup.
+        expected_writes = [
+            "gs_begin_run_owned_fixture_draining",
+            "world_begin_run_owned_fixture_termination",
+            "gs_ack_run_owned_first_open_cleanup",
+            "world_runtime_record_termination_owner_ack",
+            "world_cleanup_run_owned_fixed_preset",
+            "world_finish_run_owned_fixture_termination",
+        ]
+        for recorded, expected in zip(execute_sql.call_args_list, expected_writes, strict=True):
+            self.assertIn(expected + "(", recorded.args[1])
+        self.assertIn("'game-session-service'", execute_sql.call_args_list[3].args[1])
+        record_ack, cleanup, finish, terminal = native.mock_calls[-4:]
+        final_calls = (record_ack, cleanup, finish, terminal)
+        self.assertEqual([call[0] for call in final_calls], ["write", "write", "write", "read"])
+        self.assertEqual([call.args[0] for call in final_calls], ["world-management-service"] * 4)
+        self.assertIn("world_fixture_termination_completion", terminal.args[1])
         hold_owner, hold_sql, hold_params = read_sql.call_args_list[2].args
         self.assertEqual(hold_owner, "world-management-service")
         self.assertIn("initial_admission_bind_hold", hold_sql)
