@@ -971,9 +971,14 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         }
         ack = b"committed Game Session acknowledgement"
         ack_digest = "sha256:" + sha256(ack).hexdigest()
+        admission = {
+            "runtime_version": 5, "pointer_version": 1,
+            "admission_request": "run-owned-fixture-" + str(operation), "admission_digest": "b" * 64,
+            "hold_id": str(operation), "hold_fence": str(request), "hold_binding_digest": digest,
+            "admission_audit_event": 99,
+        }
         read_sql = Mock(side_effect=(
-            json.dumps(owner_identity), '{"runtime_version":5,"pointer_version":1}',
-            "11", "22", ack.hex(), "4",
+            json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "22", ack.hex(), "4",
         ))
         execute_sql = Mock(side_effect=("t", "TERMINATING", "t", ack_digest, digest, "TERMINATED"))
         current = Mock()
@@ -984,8 +989,22 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
             "game-session-service", "world-management-service", "game-session-service",
             "world-management-service", "world-management-service", "world-management-service",
         ])
-        self.assertEqual(current.call_count, 24)
+        self.assertEqual(current.call_count, 26)
+        hold_owner, hold_sql, hold_params = read_sql.call_args_list[2].args
+        self.assertEqual(hold_owner, "world-management-service")
+        self.assertIn("initial_admission_bind_hold", hold_sql)
+        self.assertEqual({key: hold_params[key] for key in admission}, admission)
         execute_sql.reset_mock(side_effect=True)
+        for receipt in ("", "PENDING", "ABORTED"):
+            with self.subTest(receipt=receipt):
+                no_proof = Mock(side_effect=(json.dumps(owner_identity), json.dumps(admission), receipt))
+                with self.assertRaisesRegex(ValueError, "World has not settled|Required native world"):
+                    terminate_installed_first_open(
+                        no_proof, execute_sql, current,
+                        operation_id=operation, digest=digest, termination_request_id=request,
+                    )
+                self.assertEqual(no_proof.call_count, 3)
+                execute_sql.assert_not_called()
         with self.assertRaisesRegex(ValueError, "Required native world-management-service termination readback"):
             terminate_installed_first_open(
                 Mock(return_value=""), execute_sql, current,
