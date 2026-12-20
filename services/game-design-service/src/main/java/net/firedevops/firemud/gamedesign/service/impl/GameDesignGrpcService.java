@@ -1075,6 +1075,14 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     return peer != null && peer.isService("world-management-service");
   }
 
+  static boolean sqlStateStorageUnavailable(String state) {
+    return state != null
+        && (state.startsWith("08")
+            || "57P01".equals(state)
+            || "57P02".equals(state)
+            || "57P03".equals(state));
+  }
+
   private static boolean launchDescriptorStorageUnavailable(Exception failure) {
     boolean resourceFailure = false;
     int depth = 0;
@@ -1082,11 +1090,7 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
         cause != null && depth < 32;
         cause = cause.getCause(), depth++) {
       if (cause instanceof java.sql.SQLException sql && sql.getSQLState() != null) {
-        String state = sql.getSQLState();
-        return state.startsWith("08")
-            || "57P01".equals(state)
-            || "57P02".equals(state)
-            || "57P03".equals(state);
+        return sqlStateStorageUnavailable(sql.getSQLState());
       }
       resourceFailure |=
           cause instanceof DataAccessResourceFailureException
@@ -1222,7 +1226,7 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
     } catch (org.jooq.exception.DataAccessException storageFailure) {
       String sqlState = storageFailure.sqlState();
       Status status;
-      if (sqlState != null && sqlState.startsWith("08")) {
+      if (sqlStateStorageUnavailable(sqlState)) {
         status =
             Status.UNAVAILABLE.withDescription("Complete launch binding snapshot is unavailable");
       } else {

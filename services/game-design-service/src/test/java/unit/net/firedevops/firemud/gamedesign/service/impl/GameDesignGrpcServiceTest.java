@@ -1641,6 +1641,19 @@ class GameDesignGrpcServiceTest {
   }
 
   @Test
+  void sqlStateStorageClassifierRecognizesOnlyOutageStates() {
+    for (String state : List.of("08006", "57P01", "57P02", "57P03")) {
+      var failure = new java.sql.SQLException("fixture storage unavailable", state);
+      assertTrue(GameDesignGrpcService.sqlStateStorageUnavailable(failure.getSQLState()), state);
+    }
+    for (String state : List.of("23514", "42000", "57014")) {
+      var failure = new java.sql.SQLException("fixture non-outage error", state);
+      assertFalse(GameDesignGrpcService.sqlStateStorageUnavailable(failure.getSQLState()), state);
+    }
+    assertFalse(GameDesignGrpcService.sqlStateStorageUnavailable(null));
+  }
+
+  @Test
   void exactLaunchDescriptorReadOnlyRetriesSpecificStorageOutage() {
     List<RuntimeException> failures =
         List.of(
