@@ -132,7 +132,6 @@ def serve_late_pinned_installation(
                         verify_terminal=lambda: terminal if finished.is_set() else None,
                         current_deadline=True, stop_admission=finished,
                         total_seconds=total_seconds, idle_seconds=idle_seconds,
-                        current_deadline=terminal_deadline,
                     )
                     try:
                         after_terminal(terminal)
