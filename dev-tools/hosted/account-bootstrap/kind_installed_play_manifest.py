@@ -382,10 +382,11 @@ def serve_installed_play_fixture(
     def check_players(terminal):
         if terminal[2] != "committed":
             raise ValueError("Protected PLAY requires an independently committed first OPEN")
-        protection = read_coordination_owner()
-        hold = custody.bind_initial_login_coordination(
-            coordination_endpoint, protection, read_coordination_owner,
-        )
+        with _post_open_stage("coordination-setup"):
+            protection = read_coordination_owner()
+            hold = custody.bind_initial_login_coordination(
+                coordination_endpoint, protection, read_coordination_owner,
+            )
         with _post_open_stage("held-client-and-coordination"), serve_coordination_during_play(
             coordination_endpoint, hold, exchange_seconds=coordination_exchange_seconds,
         ):

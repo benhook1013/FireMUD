@@ -308,7 +308,9 @@ def run_transport_session(
     retry_window_seconds=0,
     retry_interval_seconds=2,
     retriable_exceptions=(OSError,),
+    *, close_session=None,
 ):
+    close = close_session if close_session is not None else lambda session: session.close()
     deadline = time.time() + retry_window_seconds if retry_window_seconds > 0 else None
     while True:
         try:
@@ -326,10 +328,12 @@ def run_transport_session(
 
         try:
             result = execute_session(session)
-        except TransientUpstreamSmokeFailure:
+        except TransientUpstreamSmokeFailure as primary:
             try:
-                session.close()
+                close(session)
             except Exception as exc:
+                if close_session is not None:
+                    raise primary from exc
                 raise ProbeOperationalFailure(f"Failed to close {session_label}: {exc}") from exc
             if deadline is None:
                 raise
@@ -340,18 +344,18 @@ def run_transport_session(
             if time.time() >= deadline:
                 raise
             continue
-        except PlayEntitlementUnavailable:
+        except PlayEntitlementUnavailable as primary:
             # The temporary CI classification also requires a clean transport close.
             try:
-                session.close()
+                close(session)
             except Exception as close_exc:
                 raise ProbeOperationalFailure(
                     f"Failed to close {session_label} after known PLAY refusal: {close_exc}"
-                ) from close_exc
+                ) from (primary if close_session is not None else close_exc)
             raise
         except retriable_exceptions as exc:
             try:
-                session.close()
+                close(session)
             except Exception as close_exc:  # noqa: BLE001 - transport close failures vary by client
                 raise ProbeOperationalFailure(
                     f"Failed during {session_label}: {exc}; close failed: {close_exc}"
@@ -360,11 +364,11 @@ def run_transport_session(
         except Exception:
             # A secondary close failure must not hide the primary command failure.
             with contextlib.suppress(Exception):
-                session.close()
+                close(session)
             raise
         else:
             try:
-                session.close()
+                close(session)
             except Exception as exc:
                 raise ProbeOperationalFailure(f"Failed to close {session_label}: {exc}") from exc
             return result
@@ -1080,6 +1084,21 @@ def run_websocket_command_plan(
     return responses
 
 
+def _close_bounded_websocket(ws, cap_timeout):
+    # websocket-client uses its own close-frame wait, separate from the
+    # socket's existing timeout for the outbound close frame.
+    try:
+        timeout = cap_timeout(3)
+        current = ws.gettimeout()
+        ws.settimeout(timeout if current is None else min(current, timeout))
+        ws.close(timeout=timeout)
+    except Exception:
+        # An expired receiver still owns this transport until local cleanup.
+        with contextlib.suppress(Exception):
+            ws.shutdown()
+        raise
+
+
 def run_websocket_smoke_session(
     open_session,
     steps,
@@ -1108,4 +1127,5 @@ def run_websocket_smoke_session(
         retry_window_seconds=retry_window_seconds,
         retry_interval_seconds=retry_interval_seconds,
         retriable_exceptions=retriable_exceptions,
+        close_session=None if cap_timeout is None else lambda ws: _close_bounded_websocket(ws, cap_timeout),
     )
