@@ -1563,7 +1563,7 @@ async function runFor(embedded, options = {}) {
       eventName: "pull_request", incompleteArtifactsPage: 2,
     });
     assert.equal(incompleteArtifacts.ok, false, `${embedded.module} accepted incomplete artifact pagination`);
-    assert.match(incompleteArtifacts.error, /two consecutive identical complete workflow artifact snapshots/);
+    assert.match(incompleteArtifacts.error, /two consecutive identical complete [a-z-]+ partition artifact snapshots/);
     assert.deepEqual(
       incompleteArtifacts.calls.map(([kind]) => kind),
       ["run", "jobs", "jobs", ...Array(8).fill("artifacts")],
@@ -1622,8 +1622,10 @@ async function runFor(embedded, options = {}) {
       artifactRows.length,
     );
 
+    // Change this module's own partition artifact; only those must be stable.
+    const ownIndex = artifactRows.findIndex(artifact => artifact.name.endsWith(`-${embedded.module}-partition-1`));
     const changedMetadataRows = artifactRows.map(artifact => ({ ...artifact }));
-    changedMetadataRows[0] = { ...changedMetadataRows[0], size_in_bytes: 2048 };
+    changedMetadataRows[ownIndex] = { ...changedMetadataRows[ownIndex], size_in_bytes: 2048 };
     const changesBetweenSnapshots = await runFor(embedded, {
       eventName: "pull_request",
       artifactResponse(round, request) {
@@ -1639,11 +1641,11 @@ async function runFor(embedded, options = {}) {
       changesBetweenSnapshots.calls.filter(([kind]) => kind === "artifacts").map(([, request]) => request.page),
       [1, 2, 1, 2, 1, 2],
     );
-    assert.equal(changesBetweenSnapshots.provenance.artifacts.items[0].size_in_bytes, 2048);
+    assert.equal(changesBetweenSnapshots.provenance.artifacts.items[ownIndex].size_in_bytes, 2048);
     assert.deepEqual(changesBetweenSnapshots.snapshotWaits, [[1000, 2], [1000, 4]]);
 
     const changedIdentityRows = artifactRows.map(artifact => ({ ...artifact }));
-    changedIdentityRows[0] = { ...changedIdentityRows[0], id: 9000 };
+    changedIdentityRows[ownIndex] = { ...changedIdentityRows[ownIndex], id: 9000 };
     const changedIdsBetweenSnapshots = await runFor(embedded, {
       eventName: "pull_request",
       artifactResponse(round, request) {
@@ -1660,7 +1662,7 @@ async function runFor(embedded, options = {}) {
       [1, 2, 1, 2, 1, 2],
     );
     assert.equal(changedIdsBetweenSnapshots.provenance.artifacts.total_count, artifactRows.length);
-    assert.equal(changedIdsBetweenSnapshots.provenance.artifacts.items[0].id, 9000);
+    assert.equal(changedIdsBetweenSnapshots.provenance.artifacts.items[ownIndex].id, 9000);
 
     const neverStable = await runFor(embedded, {
       eventName: "pull_request",
@@ -1673,9 +1675,25 @@ async function runFor(embedded, options = {}) {
       },
     });
     assert.equal(neverStable.ok, false, `${embedded.module} accepted snapshots that never stabilized`);
-    assert.match(neverStable.error, /two consecutive identical complete workflow artifact snapshots/);
+    assert.match(neverStable.error, /two consecutive identical complete [a-z-]+ partition artifact snapshots/);
     assert.equal(neverStable.calls.filter(([kind]) => kind === "artifacts").length, 8);
     assert.equal(neverStable.writes.length, 0);
+
+    // Other jobs keep uploading while the aggregate lists: a listing that
+    // grows by an unrelated artifact every time still converges at once.
+    const othersUploading = await runFor(embedded, {
+      eventName: "pull_request",
+      artifactResponse(round, request) {
+        const rows = artifactRows.concat(Array.from({ length: round + 1 }, (_, index) => ({
+          id: 5000 + index, name: `uploading-artifact-${index}`, expired: false,
+          size_in_bytes: 512, created_at: "2026-10-30T02:00:00Z",
+          workflow_run: { id: runId, head_sha: nativeHead },
+        })));
+        return { total_count: rows.length, artifacts: rowsForPage(rows, request) };
+      },
+    });
+    assert.equal(othersUploading.ok, true, `${embedded.module} failed while unrelated artifacts were uploading: ${othersUploading.error}`);
+    assert.equal(othersUploading.calls.filter(([kind]) => kind === "artifacts").length, 4);
 
     const providerError = await runFor(embedded, {
       eventName: "pull_request", artifactProviderError: "provider unavailable",

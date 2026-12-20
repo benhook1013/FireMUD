@@ -195,6 +195,12 @@ async function captureSlowServiceProvenance({
     throw new Error("Exceeded the workflow artifact pagination bound.");
   }
 
+  // Only this module's partition artifacts must be stable across listings:
+  // they come from finished jobs this aggregate waits for. Other jobs of the
+  // run keep uploading artifacts meanwhile, so requiring the whole listing to
+  // repeat failed whenever an unrelated job uploaded during the check.
+  const ownPartitionArtifact = new RegExp(`^slow-service-ci-partition-.*-${module}-partition-[0-9]+$`);
+
   async function listStableArtifactSnapshot() {
     let previousFingerprint;
     for (let attempt = 1; attempt <= ARTIFACT_SNAPSHOT_ATTEMPTS; attempt += 1) {
@@ -204,15 +210,14 @@ async function captureSlowServiceProvenance({
         previousFingerprint = undefined;
         continue;
       }
-      const fingerprint = canonicalJson({
-        total_count: snapshot.total_count,
-        items: snapshot.items.map(artifactMetadata),
-      });
+      const fingerprint = canonicalJson(
+        snapshot.items.filter(artifact => ownPartitionArtifact.test(artifact.name ?? "")).map(artifactMetadata),
+      );
       if (previousFingerprint === fingerprint) return snapshot;
       previousFingerprint = fingerprint;
     }
     throw new Error(
-      `Could not obtain two consecutive identical complete workflow artifact snapshots within ${ARTIFACT_SNAPSHOT_ATTEMPTS} listings.`,
+      `Could not obtain two consecutive identical complete ${module} partition artifact snapshots within ${ARTIFACT_SNAPSHOT_ATTEMPTS} listings.`,
     );
   }
 
