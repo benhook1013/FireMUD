@@ -37,6 +37,7 @@ from kind_world_socket_backing import (
     OwnerSocketWitness,
     verify_world_socket_backing,
 )
+from native_owner_migrations import first_open_migration_bindings
 
 _HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
 
@@ -750,6 +751,10 @@ def hold_installed_world(
             for key, value in sorted(lineage.items())
             if key[0] == "ConfigMap"
         )
+        owner_migrations = first_open_migration_bindings(
+            (root / "fresh-owner-migration-receipt.json").read_bytes(),
+            json.loads((root / "postgres-installation-receipt.json").read_bytes())["podUid"],
+        )
         bindings = {
             "configurations": configurations,
             "secretContracts": [
@@ -767,14 +772,7 @@ def hold_installed_world(
                     "digest": digest((root / "coordination/same-run-coordination-receipt.json").read_bytes()),
                 }
             ],
-            "migrations": [
-                {
-                    "name": service,
-                    "version": version,
-                    "digest": digest((root / "fresh-owner-migration-receipt.json").read_bytes()),
-                }
-                for service, version in (("world-management-service", "1070.5"), ("game-session-service", "1071.3"))
-            ],
+            "migrations": owner_migrations,
         }
         classifications = sorted(
             {(obj["apiVersion"], obj["kind"]) for key, obj in expected.items() if key[0] not in ("Pod", "Deployment")}

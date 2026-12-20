@@ -29,7 +29,6 @@ WORKLOADS = (
 )
 _POD_BUDGET = 170
 _DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
-_POSTGRES = "postgres:18"
 _FIXTURE_WS_PATH = "/ws/game/run-owned-fixture"
 
 
@@ -335,14 +334,21 @@ def prove_held_clients(scope, gateway, proxy, gs):
             stream.write("held_play_phase=installed-first-open-held-refusal\n")
 
 
+def pinned_postgres_source(compose):
+    candidates = [
+        line.strip().removeprefix("image: ")
+        for line in compose.splitlines()
+        if line.strip().startswith("image: postgres:")
+    ]
+    if len(candidates) != 1 or not re.fullmatch(r"postgres:(?:18|19)@sha256:[0-9a-f]{64}", candidates[0]):
+        raise ValueError("Installed Smoke requires exactly one PostgreSQL 18 or 19 SHA-256 image pin in Compose")
+    return candidates[0]
+
+
 def stage_installed_postgres(repo, scope, backing, install_postgres):
     """Dispose a failed staging scope only while this runner is its sole owner."""
     try:
-        postgres_source = next(
-            line.strip().removeprefix("image: ")
-            for line in (repo / "docker/docker-compose.yml").read_text().splitlines()
-            if line.strip().startswith("image: postgres:18@sha256:")
-        )
+        postgres_source = pinned_postgres_source((repo / "docker/docker-compose.yml").read_text())
         postgres_tag = f"{scope.name}-postgres:pinned"
         install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
     except Exception as staging_error:
