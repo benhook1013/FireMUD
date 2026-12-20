@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from kind_node_directories import HeldNodeDirectories
+from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_shared_backing import CATALOG_OUTPUT_CLAIM
 
 
@@ -111,6 +112,35 @@ class HeldNodeDirectoriesTest(unittest.TestCase):
             raise
         with self.assertRaisesRegex(ValueError, "backing policy"):
             output.__exit__(None, None, None)
+
+
+    @unittest.skipIf(os.geteuid() == 0, "this test needs an ordinary nonroot fixture writer")
+    def test_restores_only_the_unpublished_catalog_mount_of_the_staged_writer(self):
+        scope = HeldNodeDirectories(
+            self.fd, "dev", "kind-node", "node-1", lambda: self.held,
+            signer_reader_gid=self.signer_gid, catalog_writer_uid=os.geteuid(),
+        )
+        self.addCleanup(scope.close)
+        directory = Path(self.temp.name, "dev", CATALOG_OUTPUT_CLAIM)
+        writer = VerifiedGameSessionPod(
+            "dev", "game-session-a", "uid", "10.0.0.2", "container", "rs", "rs-uid", ("/bin/check-ready",),
+        )
+        identity = directory.stat().st_dev, directory.stat().st_ino
+        os.chmod(directory, 0o2770)
+        with self.assertRaisesRegex(ValueError, "retained backing"):
+            scope.restore_private_catalog_mode(
+                writer, observe_mount=lambda _: (0, 0), verify_staged_writer=lambda: writer,
+            )
+        result = scope.restore_private_catalog_mode(
+            writer, observe_mount=lambda _: identity, verify_staged_writer=lambda: writer,
+        )
+        self.assertEqual(result, ("node-1", identity))
+        self.assertEqual(directory.stat().st_mode & 0o7777, 0o700)
+        (directory / "catalogs.json").touch()
+        with self.assertRaisesRegex(ValueError, "already published"):
+            scope.restore_private_catalog_mode(
+                writer, observe_mount=lambda _: identity, verify_staged_writer=lambda: writer,
+            )
 
 
 class HeldNodeDirectoriesMockTest(unittest.TestCase):

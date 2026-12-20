@@ -10,6 +10,8 @@ from unittest.mock import patch
 from kind_application_inputs import decode_interpolated_compose_json, resolve_kind_inputs
 from kind_application_manifest import (
     FILE_REFERENCES,
+    GAME_DESIGN_TLS_FILES,
+    GAME_DESIGN_TLS_REFERENCE,
     INITIAL_ADMISSION_CAPABILITY,
     RECEIVER_MARKER,
     _configure_runtime_catalog_reader,
@@ -103,7 +105,19 @@ def _profile():
                 }
             )
             identifier = volume_name(reference)
-            if reference in FILE_REFERENCES:
+            if reference == GAME_DESIGN_TLS_REFERENCE:
+                items = [{"key": filename, "path": filename, "mode": 0o444} for filename in GAME_DESIGN_TLS_FILES]
+                volume = {"name": identifier, "secret": {"secretName": identifier, "items": items}}
+                inputs["resources"].append(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {"name": identifier, "namespace": NAMESPACE},
+                        "immutable": True,
+                        "stringData": dict.fromkeys(GAME_DESIGN_TLS_FILES, "inert"),
+                    }
+                )
+            elif reference in FILE_REFERENCES:
                 basename = Path(source).name
                 capability = reference == INITIAL_ADMISSION_CAPABILITY
                 mode = 0o444 if capability else 0o555
@@ -473,7 +487,7 @@ class KindApplicationManifestTest(unittest.TestCase):
                 bindings[reference] = {
                     key: value for key, value in by_name[volume_name(reference)].items() if key != "name"
                 }
-        resources = [resource for resource in self.inputs["resources"] if resource["kind"] != "Secret"]
+        resources = deepcopy(self.inputs["resources"])
         for resource in resources:
             if resource["kind"] == "PersistentVolumeClaim":
                 resource["spec"]["storageClassName"] = "disposable-local"
@@ -511,13 +525,15 @@ class KindApplicationManifestTest(unittest.TestCase):
             for mount in container.get("volumeMounts", [])
             if mount["name"] == volume_name(reference)
         }
-        self.assertEqual(
-            mounts,
-            {
-                name: ("capability.json", "/app/run-owned-initial-admission-capability.json", True)
-                for name in ("game-design-service", "game-session-service", "world-management-service")
-            },
-        )
+        authored = json.loads(INVENTORY.read_text())["renderedInventory"]["workloads"]
+        expected = {
+            workload: ("capability.json", target, mode == "ro")
+            for workload, row in authored.items()
+            for mount_type, source, target, mode in row.get("mounts", [])
+            if mount_type == "bind" and source == reference
+        }
+        self.assertTrue(expected, "authored workload census must contain fixture capability consumers")
+        self.assertEqual(mounts, expected)
 
     def test_capability_projection_checks_item_mode_before_volume_default(self):
         identifier = volume_name(INITIAL_ADMISSION_CAPABILITY)
@@ -809,6 +825,9 @@ class KindApplicationManifestTest(unittest.TestCase):
             declared_mounts = {
                 mount["target"]: mount["readOnly"] for mount in self.mapping["workloads"][name]["mounts"]
             }
+            if name == "game-design-service":
+                del declared_mounts["/app/certs"]
+                declared_mounts.update({f"/app/certs/{filename}": True for filename in GAME_DESIGN_TLS_FILES})
             for path in self.rendered["services"][name].get("tmpfs", []):
                 declared_mounts[path] = False
             if name == "game-session-service":
@@ -879,6 +898,53 @@ class KindApplicationManifestTest(unittest.TestCase):
             json.loads(annotations["firemud.dev/compose-start-dependencies"]), {"postgres": "service_started"}
         )
         self.assertIn("firemud.dev/compose-build", pods["pg-dump-cron"]["metadata"]["annotations"])
+
+    def test_game_design_pins_immutable_regular_tls_files(self):
+        identifier = volume_name(GAME_DESIGN_TLS_REFERENCE)
+        pod = next(
+            obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"
+        )
+        mounts = pod["spec"]["containers"][0]["volumeMounts"]
+        self.assertEqual(
+            [mount for mount in mounts if mount["name"] == identifier],
+            [
+                {"name": identifier, "mountPath": f"/app/certs/{filename}", "readOnly": True, "subPath": filename}
+                for filename in GAME_DESIGN_TLS_FILES
+            ],
+        )
+
+        volume = next(item for item in self.inputs["podVolumes"]["game-design-service"] if item["name"] == identifier)
+        source = next(
+            resource for resource in self.inputs["resources"] if resource["metadata"]["name"] == identifier
+        )
+        ca = next(item for item in volume["secret"]["items"] if item["path"] == "ca.crt")
+        source["stringData"]["root-ca"] = source["stringData"].pop("ca.crt")
+        ca["key"] = "root-ca"
+        renamed = next(
+            obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"
+        )
+        self.assertEqual(
+            [mount["subPath"] for mount in renamed["spec"]["containers"][0]["volumeMounts"] if mount["name"] == identifier],
+            list(GAME_DESIGN_TLS_FILES),
+        )
+        ca["mode"] = 0o400
+        with self.assertRaisesRegex(ValueError, "requires readable projected mTLS files"):
+            self.build()
+        ca["mode"] = 0o644
+        with self.assertRaisesRegex(ValueError, "requires a read-only projected TLS file"):
+            self.build()
+        source["stringData"]["ca.crt"] = source["stringData"].pop("root-ca")
+        del volume["secret"]["items"]
+        with self.assertRaisesRegex(ValueError, "set the projection defaultMode or item mode to 0444"):
+            self.build()
+        volume["secret"]["defaultMode"] = 0o444
+        implicit = next(
+            obj for obj in self.build() if obj["kind"] == "Pod" and obj["metadata"]["name"] == "game-design-service"
+        )
+        self.assertEqual(
+            [mount["subPath"] for mount in implicit["spec"]["containers"][0]["volumeMounts"] if mount["name"] == identifier],
+            list(GAME_DESIGN_TLS_FILES),
+        )
 
     def test_refuses_missing_and_unsafe_inputs(self):
         for name, break_inputs, expected in (

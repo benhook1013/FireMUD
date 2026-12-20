@@ -254,6 +254,8 @@ class SignerPreflightTest(unittest.TestCase):
             shared = [str(out), str(ca), "--account-leaf", str(account), "--validator-leaf", str(session)]
             with patch("sys.argv", ["fixtures", *shared, "--validator-ip", "172.30.0.20"]):
                 fixtures.main()
+            self.assertFalse((out / "world-runtime-installation").exists())
+
             def snapshot():
                 return {
                     path.relative_to(out): (info.st_mtime_ns, stat.S_IMODE(info.st_mode))

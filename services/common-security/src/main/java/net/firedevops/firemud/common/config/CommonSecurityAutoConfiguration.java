@@ -37,8 +37,14 @@ import org.springframework.grpc.server.GlobalServerInterceptor;
 public class CommonSecurityAutoConfiguration {
   private static final Logger logger = LoggingUtil.getLogger(CommonSecurityAutoConfiguration.class);
   private static final SecureRandom FIXTURE_KEY_RANDOM = new SecureRandom();
+  private static final String FIRST_OPEN_ONLY = "installed-play-first-open-only";
   private static final Set<String> INSTALLED_SIGNER_PROFILES =
-      Set.of("installed-play-kind", "dev", "local-fixture", "run-owned-kind-runtime-catalog");
+      Set.of(
+          "installed-play-kind",
+          "dev",
+          "local-fixture",
+          "run-owned-kind-runtime-catalog",
+          FIRST_OPEN_ONLY);
 
   @Bean
   @ConditionalOnMissingBean(JwtAuthProperties.class)
@@ -176,12 +182,22 @@ public class CommonSecurityAutoConfiguration {
     return generated;
   }
 
+  /** The installed Account receiver must use the same eligibility as isolated key selection. */
+  public static void requireInstalledAccountSignerFixture(Environment environment) {
+    if (!"account-service".equals(environment.getProperty("spring.application.name", ""))
+        || !installedSignerFixture(environment)) {
+      throw new IllegalStateException(
+          "Installed Account signer fixture environment is unavailable");
+    }
+  }
+
   private static boolean installedSignerFixture(Environment environment) {
     Set<String> profiles = Set.copyOf(Arrays.asList(environment.getActiveProfiles()));
     String app = environment.getProperty("spring.application.name", "");
     return profiles.contains("installed-play-kind")
         && INSTALLED_SIGNER_PROFILES.containsAll(profiles)
         && ("account-service".equals(app) || "game-session-service".equals(app))
+        && (!profiles.contains(FIRST_OPEN_ONLY) || "game-session-service".equals(app))
         && "dev".equals(environment.getProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE"))
         && environment.getProperty(
             "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED", Boolean.class, false)

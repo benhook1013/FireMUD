@@ -26,6 +26,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksTrust
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeService;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.InventoryUnavailableException;
+import net.firedevops.firemud.common.config.CommonSecurityAutoConfiguration;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.security.GrpcAuthProperties;
@@ -39,6 +40,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
 import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -73,9 +75,35 @@ class AccountInstalledFixtureReadinessConfiguration {
               .getFullMethodName(),
           "game-session-service");
 
+  AccountInstalledFixtureReadinessConfiguration(Environment environment) {
+    CommonSecurityAutoConfiguration.requireInstalledAccountSignerFixture(environment);
+  }
+
+  @Bean
+  AccountInstalledFixtureScope accountInstalledFixtureScope(
+      AccountJwtJwksApiBinding api,
+      AccountJwtSignerMaterializerTrustBinding materializer,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
+      @Value("${spring.grpc.server.ssl.enabled:false}") boolean tls,
+      @Value("${spring.grpc.server.ssl.client-auth:NONE}") String clientAuth,
+      @Value("${FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH:}") String capability,
+      @Value("${FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_SHA256:}") String capabilitySha256,
+      @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId,
+      @Value("${FIREMUD_SMOKE_COMPOSE_PROJECT_NAME:}") String project) {
+    if (!tls
+        || !"REQUIRE".equalsIgnoreCase(clientAuth)
+        || capability.isBlank()
+        || runId.isBlank()
+        || project.isBlank()) {
+      throw new IllegalStateException("Installed Account fixture requires the run and mTLS");
+    }
+    return new AccountInstalledFixtureScope(
+        api, materializer, namespace, runId, project, Path.of(capability), capabilitySha256);
+  }
+
   @Bean
   AccountInstalledFixtureReadiness accountInstalledFixtureReadiness(
-      AccountJwtJwksApiBinding api,
+      AccountInstalledFixtureScope scope,
       AccountJwtReadinessProbeService probes,
       AccountJwtReadinessProbeRepository repository,
       AccountJwtValidatorInventorySource inventory,
@@ -88,26 +116,12 @@ class AccountInstalledFixtureReadinessConfiguration {
       @Value("${FIREMUD_KIND_POD_UID:}") String podUid,
       @Value("${FIREMUD_KIND_POD_IP:}") String podIp,
       @Value("${spring.grpc.server.port:6565}") int port,
-      @Value("${spring.grpc.server.ssl.enabled:false}") boolean tls,
-      @Value("${spring.grpc.server.ssl.client-auth:NONE}") String clientAuth,
-      @Value("${FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH:}") String capability,
-      @Value("${FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_SHA256:}") String capabilitySha256,
-      @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId,
-      @Value("${FIREMUD_SMOKE_COMPOSE_PROJECT_NAME:}") String project,
       @Value("${FIREMUD_GRPC_CERT_CHAIN_PATH:}") String certificate,
       @Value("${FIREMUD_GRPC_PRIVATE_KEY_PATH:}") String privateKey,
       @Value("${FIREMUD_GRPC_CA_CERT_PATH:}") String ca)
       throws IOException, GeneralSecurityException {
-    if (!tls
-        || !"REQUIRE".equalsIgnoreCase(clientAuth)
-        || capability.isBlank()
-        || runId.isBlank()
-        || project.isBlank()) {
-      throw new IllegalStateException("Installed signer readiness requires the run and mTLS");
-    }
     return new AccountInstalledFixtureReadiness(
-        new AccountInstalledFixtureScope(
-            api, materializer, namespace, runId, project, Path.of(capability), capabilitySha256),
+        scope,
         probes,
         repository,
         inventory,

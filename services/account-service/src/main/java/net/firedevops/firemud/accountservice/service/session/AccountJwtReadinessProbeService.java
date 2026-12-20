@@ -148,10 +148,24 @@ public final class AccountJwtReadinessProbeService {
       return inTransaction(
           () -> repository.planCurrent(binding, trust, Instant.ofEpochSecond(nowEpochSecond())));
     }
+    return planCurrentWithInventory(binding, trust, false);
+  }
+
+  ReadinessProbePlan planCurrentWithReadyInventory(Binding binding, TrustFence trust) {
+    if (inventorySource == null) {
+      throw new AccountJwtValidatorInventorySource.InventoryUnavailableException();
+    }
+    return planCurrentWithInventory(binding, trust, true);
+  }
+
+  private ReadinessProbePlan planCurrentWithInventory(
+      Binding binding, TrustFence trust, boolean requireReady) {
     ObservationContext observationContext =
         inTransaction(() -> repository.readCurrentInventoryObservationContext(binding, trust));
     AccountJwtValidatorInventorySource.InventorySnapshot snapshot =
-        inventorySource.observe(observationContext);
+        requireReady
+            ? inventorySource.observeReady(observationContext)
+            : inventorySource.observe(observationContext);
     return inTransaction(() ->
         repository.planCurrent(binding, trust, Instant.ofEpochSecond(nowEpochSecond()), snapshot));
   }

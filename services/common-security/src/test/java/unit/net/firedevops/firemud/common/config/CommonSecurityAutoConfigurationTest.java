@@ -176,8 +176,29 @@ class CommonSecurityAutoConfigurationTest {
         });
   }
 
-  @Test
-  void kindReceiversUseDistinctInMemoryLegacyKeys() {
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "installed-play-kind,run-owned-kind-runtime-catalog",
+        "installed-play-kind,run-owned-kind-runtime-catalog,installed-play-first-open-only"
+      })
+  void installedGameSessionStartsWithoutASharedJwtSecret(String profiles) {
+    kindReceiverContext()
+        .withPropertyValues(
+            "spring.application.name=game-session-service", "spring.profiles.active=" + profiles)
+        .run(gameSession -> {
+          assertThat(gameSession).hasSingleBean(JwtUtil.class);
+          assertThat(gameSession.getBean(JwtAuthProperties.class).getJwtSecret()).isNull();
+        });
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "installed-play-kind,run-owned-kind-runtime-catalog",
+        "installed-play-kind,run-owned-kind-runtime-catalog,installed-play-first-open-only"
+      })
+  void kindReceiversUseDistinctInMemoryLegacyKeys(String profiles) {
     kindReceiverContext()
         .withPropertyValues("spring.profiles.active=installed-play-kind,local-fixture")
         .run(account -> {
@@ -187,13 +208,27 @@ class CommonSecurityAutoConfigurationTest {
           String token = accountJwt.generateToken("demo", Map.of());
           assertThat(accountJwt.parseToken(token).getPayload().getSubject()).isEqualTo("demo");
 
-          kindReceiverContext()
-              .withPropertyValues("spring.application.name=game-session-service")
-              .run(gameSession -> {
-                assertThat(gameSession).hasSingleBean(JwtUtil.class);
-                assertThatThrownBy(() -> gameSession.getBean(JwtUtil.class).parseToken(token))
-                    .isInstanceOf(SignatureException.class);
-              });
+          var gameSessionContexts =
+              kindReceiverContext()
+                  .withPropertyValues(
+                      "spring.application.name=game-session-service",
+                      "spring.profiles.active=" + profiles);
+          gameSessionContexts.run(gameSession -> {
+            assertThat(gameSession).hasSingleBean(JwtUtil.class);
+            JwtUtil issuer = gameSession.getBean(JwtUtil.class);
+            assertThatThrownBy(() -> issuer.parseToken(token))
+                .isInstanceOf(SignatureException.class);
+            String syntheticGameSessionToken = issuer.generateToken("fixture-subject", Map.of());
+            assertThat(issuer.parseToken(syntheticGameSessionToken).getPayload().getSubject())
+                .isEqualTo("fixture-subject");
+
+            gameSessionContexts.run(second -> {
+              assertThat(second).hasSingleBean(JwtUtil.class);
+              assertThatThrownBy(
+                      () -> second.getBean(JwtUtil.class).parseToken(syntheticGameSessionToken))
+                  .isInstanceOf(SignatureException.class);
+            });
+          });
         });
   }
 
@@ -206,6 +241,7 @@ class CommonSecurityAutoConfigurationTest {
         "FIREMUD_JWT_VERIFIER_CONFIG=",
         "spring.application.name=world-management-service",
         "spring.profiles.active=installed-play-kind,prod",
+        "spring.profiles.active=installed-play-kind,installed-play-first-open-only",
         "spring.profiles.active=dev"
       })
   void kindReceiverLegacyKeyRequiresEveryFixtureCondition(String overridingProperty) {

@@ -11,6 +11,7 @@ _OBSERVERS = {
     "automation-scripting-service": ("automationscripting", "Automation"),
     "social-groups-service": ("socialgroups", "Social"),
 }
+_ENTITY = {"entity-management-service": ("entitymanagement", "Entity")}
 _ROOT = "/run/firemud-fixed-demo"
 _PRIVATE_FILES = ("ca.crt", "client.crt", "client.key", "password")
 
@@ -27,12 +28,17 @@ def stage_fixed_demo_observers(
     observers: Mapping[str, FixedDemoObserverInput],
     node: str,
     request: UUID | None,
+    *,
+    include_entity: bool = False,
 ) -> tuple[dict, ...]:
-    if set(observers) != _OBSERVERS.keys() or not isinstance(request, UUID) or request.int == 0:
+    workloads = {**_OBSERVERS, **_ENTITY} if include_entity else _OBSERVERS
+    if set(observers) != workloads.keys() or not isinstance(request, UUID) or request.int == 0:
+        if include_entity:
+            raise ValueError("Fixed Demo first OPEN requires all three observers and one nonnil request")
         raise ValueError("Fixed Demo catalog staging requires both observers and one nonnil request")
     sources = []
     run = None
-    for name in _OBSERVERS:
+    for name in workloads:
         source = observers[name]
         if type(source) is not FixedDemoObserverInput or type(source.binding) is not bytes:
             raise ValueError("Expected an immutable fixed Demo owner binding")
@@ -47,7 +53,7 @@ def stage_fixed_demo_observers(
         sources.append((name, source))
     inputs = []
     for name, source in sources:
-        package, service = _OBSERVERS[name]
+        package, service = workloads[name]
         pod = pods[name]
         if pod["metadata"]["namespace"] != "dev":
             raise ValueError("Fixed Demo observers require the isolated dev namespace")

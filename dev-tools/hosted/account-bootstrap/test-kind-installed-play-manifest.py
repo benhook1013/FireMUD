@@ -8,7 +8,7 @@ import socket
 import struct
 import tempfile
 import unittest
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
@@ -29,23 +29,40 @@ from kind_application_manifest import (
     build_kind_manifest,
 )
 from kind_catalog_output_readback import CatalogOutputReadback, read_catalog_output
-from kind_fixed_demo_observers import FixedDemoObserverInput
+from kind_coordination_installation import coordination_backing, coordination_data_resources
+from kind_coordination_tls import (
+    REDIS_IMAGE,
+    REDIS_ROOT,
+    CoordinationTransport,
+    receiver_coordination_prefix,
+    receiver_coordination_reference,
+)
+from kind_first_open_storage import (
+    _ROLE_READBACK,
+    FIRST_OPEN_ROLE_BOOTSTRAP,
+    require_first_open_game_session_storage,
+)
+from kind_fixed_demo_observers import FixedDemoObserverInput, stage_fixed_demo_observers
 from kind_installed_play_manifest import (
     InstalledPlayManifest,
     PreboundClaim,
     _configure_world_late_pin,
     _inputs_for,
     _require_retained_fixture_active_profile,
+    _stage_coordination_receivers,
     _uses_catalog_output_claim,
     _verify_catalog_bindings,
+    _verify_coordination_data_claim_owners,
     _verify_no_catalog_capture_binding,
     build_installed_play_manifest,
+    installed_coordination_receiver_environment,
     installed_signer_environment,
     serve_installed_play_fixture,
 )
+from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_DIRECTORY, SOCKET_PATH
 from kind_receiver_deployments import CATALOG_OUTPUT_PATH, ReceiverDeploymentInput, catalog_capture_environment
 from kind_receiver_lineage import VerifiedGameSessionPod
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
 from kind_world_socket_backing import CLAIM_NAME, SOCKET_NAME, WORLD_SOCKET_DIR, WORLD_SOCKET_PATH, world_socket_backing
 
@@ -54,6 +71,29 @@ def _socket_test_directory():
     # AF_UNIX limits the encoded path, and CI TMPDIR can be deeply nested.
     # TemporaryDirectory still creates an exclusive private directory.
     return tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
+
+
+class FirstOpenSequenceReadbackTest(unittest.TestCase):
+    def test_sequence_readback_uses_the_authored_grant_allowlist(self):
+        granted = FIRST_OPEN_ROLE_BOOTSTRAP.split("GRANT USAGE ON SEQUENCE\n", 1)[1].split(
+            "\nTO game_session_first_open;", 1
+        )[0]
+        names = [entry.strip().removeprefix("game_session_service.") for entry in granted.split(",")]
+        expected_values = ", ".join(f"('{name}')" for name in names)
+        self.assertIn("gameplay_admission_pointer_id_seq", names)
+        self.assertIn(f"allowed_sequence(name) AS (VALUES {expected_values})", _ROLE_READBACK)
+        self.assertIn("s.relname = a.name AND has_sequence_privilege(s.oid, 'USAGE')", _ROLE_READBACK)
+        self.assertIn("has_sequence_privilege(s.oid, 'UPDATE')", _ROLE_READBACK)
+
+    def test_sequence_readback_does_not_accept_a_failed_owner_verdict(self):
+        read = Mock(return_value="t")
+        require_first_open_game_session_storage(read)
+        self.assertEqual(read.call_args.args[:2], ("game-session-service", _ROLE_READBACK))
+        for unavailable in ("f", ""):
+            with self.subTest(unavailable=unavailable):
+                read.return_value = unavailable
+                with self.assertRaisesRegex(ValueError, "first-OPEN SQL boundary"):
+                    require_first_open_game_session_storage(read)
 
 
 class RetainedEnvironmentInputsTest(unittest.TestCase):
@@ -319,6 +359,119 @@ class InstalledPlayManifestTest(unittest.TestCase):
         item["mode"] = 0o644
         with self.assertRaisesRegex(ValueError, "capability file with mode 0444"):
             build_installed_play_manifest(**arguments)
+
+    def test_coordination_socket_requires_prebound_owner_stage_and_exact_receiver_literals(self):
+        receivers = self.arguments["receiver_inputs"]
+        previous = receivers["game-session-service"]
+        literal_env = [
+            *previous.literal_env,
+            {"name": HOLD_ENABLED, "value": "true"},
+            {"name": HOLD_SOCKET, "value": SOCKET_PATH},
+        ]
+        digest = sha256(json.dumps(literal_env, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        receivers["game-session-service"] = replace(previous, literal_env=literal_env, literal_env_sha256=digest)
+        with self.assertRaisesRegex(ValueError, "opt-in requires"):
+            build_installed_play_manifest(**self.arguments)
+        with self.assertRaisesRegex(ValueError, "exact retained socket backing"):
+            build_installed_play_manifest(**self.arguments, coordination_socket_owner_uid=999)
+
+        pv, claim = shared_backing_declarations("dev", "node", coordination_hold=True)[-1]
+        arguments = {
+            **self.arguments,
+            "retained_stages": (
+                *self.arguments["retained_stages"], yaml.safe_dump_all((pv, claim), explicit_start=True).encode(),
+            ),
+            "prebound_claims": {
+                **self.arguments["prebound_claims"],
+                COORDINATION_HOLD_CLAIM: PreboundClaim(pv["metadata"]["name"], "hold-pv", "hold-claim", "node-uid"),
+            },
+        }
+        manifest = build_installed_play_manifest(**arguments, coordination_socket_owner_uid=999)
+        spec = yaml.safe_load(manifest.workload_stages["game-session-service"])["spec"]["template"]["spec"]
+        (container,) = spec["containers"]
+        self.assertEqual(container["securityContext"]["runAsUser"], 999)
+        self.assertIn({
+            "name": COORDINATION_HOLD_CLAIM, "mountPath": SOCKET_DIRECTORY, "readOnly": True,
+        }, container["volumeMounts"])
+
+        competing = self.retained_postgres_with_claim(COORDINATION_HOLD_CLAIM, arguments["retained_stages"])
+        with self.assertRaisesRegex(ValueError, "Only the staged Game Session"):
+            build_installed_play_manifest(
+                **dict(arguments, retained_stages=competing["retained_stages"]), coordination_socket_owner_uid=999,
+            )
+
+    def test_coordination_claim_requires_its_enabled_receiver(self):
+        competing = self.retained_postgres_with_claim(COORDINATION_HOLD_CLAIM)
+        with self.assertRaisesRegex(ValueError, "Only the staged Game Session"):
+            build_installed_play_manifest(**competing)
+
+    def test_coordination_data_claims_have_one_exact_owner(self):
+        def workload(kind, name, *claims):
+            spec = {"containers": [{}], "volumes": [
+                {"persistentVolumeClaim": {"claimName": claim}} for claim in claims
+            ]}
+            if kind == "Deployment":
+                spec = {"template": {"spec": spec}}
+            return {"kind": kind, "metadata": {"name": name}, "spec": spec}
+
+        primary = workload("Pod", "redis-coord", "redis-coord-data")
+        replica = workload("Pod", "redis-coord-replica", "redis-coord-replica-data")
+        duplicate = workload("Pod", "redis-coord", "redis-coord-data", "redis-coord-data")
+        wrong = workload("Deployment", "test-workload", "redis-coord-replica-data")
+        _verify_coordination_data_claim_owners((primary, replica), transport_enabled=True)
+        for invalid in ((primary,), (duplicate, replica), (primary, replica, wrong)):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
+                _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
+
+        def unused():
+            raise AssertionError("disabled qualification must not inspect workloads")
+            yield
+        _verify_coordination_data_claim_owners(unused(), transport_enabled=False)
+
+    def test_coordination_data_pair_requires_distinct_exact_retained_stages(self):
+        transport = _coordination_transport()
+        namespace = self.arguments["namespace"]
+        node = self.arguments["node"]
+        left, right = coordination_backing(namespace, node)
+        self.assertNotEqual(left[0]["spec"]["local"]["path"], right[0]["spec"]["local"]["path"])
+        resources = coordination_data_resources(namespace, transport)
+        pods = {obj["metadata"]["name"]: obj for obj in resources if obj["kind"] == "Pod"}
+        primary, replica = pods["redis-coord"], pods["redis-coord-replica"]
+        self.assertEqual(primary["spec"]["containers"][0]["ports"][0]["name"], "tcp-6379")
+        self.assertNotIn("ports", replica["spec"]["containers"][0])
+        for name, pod in pods.items():
+            spec = pod["spec"]
+            self.assertEqual(spec["securityContext"]["runAsUser"], 999)
+            self.assertEqual(spec["securityContext"]["fsGroup"], 999)
+            self.assertEqual(spec["volumes"][0]["persistentVolumeClaim"]["claimName"], f"{name}-data")
+            self.assertEqual(spec["volumes"][1]["secret"]["defaultMode"], 0o440)
+        with self.assertRaisesRegex(ValueError, "backing workload roster"):
+            build_installed_play_manifest(**self.arguments, coordination_transport=transport)
+
+    def test_coordination_credentials_are_distinct_immutable_inputs_and_never_literals(self):
+        transport = _coordination_transport()
+        environment = installed_coordination_receiver_environment(transport)
+        deployments = {
+            name: {"spec": {"template": {"spec": {"containers": [{"env": [
+                {"name": field, "value": value} for field, value in variables.items()
+            ]}]}}}}
+            for name, variables in environment.items()
+        }
+        with self.assertRaisesRegex(ValueError, "pinned protected transport"):
+            _stage_coordination_receivers("dev", deployments, None, None, None)
+        with self.assertRaisesRegex(ValueError, "retained hold and signer"):
+            _stage_coordination_receivers("dev", deployments, transport, 999, None)
+        secrets = _stage_coordination_receivers("dev", deployments, transport, 999, b"pinned")
+        for (name, deployment), secret in zip(deployments.items(), secrets, strict=True):
+            (container,) = deployment["spec"]["template"]["spec"]["containers"]
+            ref = receiver_coordination_reference(name)
+            self.assertEqual(container["env"][-1], ref)
+            self.assertEqual(secret["metadata"]["name"], ref["valueFrom"]["secretKeyRef"]["name"])
+            self.assertTrue(secret["immutable"])
+            credential = transport.client_env[name][ref["name"]]
+            self.assertEqual(b64decode(secret["data"]["uri"]).decode(), credential)
+            self.assertNotIn(credential, json.dumps(container))
+        self.assertEqual(len({secret["data"]["uri"] for secret in secrets}), 2)
 
     def test_stage_order_preserves_retained_and_application_bytes(self):
         manifest = build_installed_play_manifest(**self.arguments)
@@ -671,6 +824,28 @@ class InstalledPlayManifestTest(unittest.TestCase):
             build_installed_play_manifest(
                 **arguments, fixed_demo_observers=dict.fromkeys(observers, observers["automation-scripting-service"]),
             )
+
+        entity = "entity-management-service"
+        raw = json.loads(observers["social-groups-service"].binding)
+        raw["workload"] = entity
+        candidate = {
+            **observers,
+            entity: FixedDemoObserverInput(json.dumps(raw).encode(), observers["social-groups-service"].private_files),
+        }
+        pods = {name: yaml.safe_load(manifest.workload_stages[name]) for name in candidate}
+        services = {
+            obj["metadata"]["name"]: obj
+            for obj in yaml.safe_load_all(manifest.input_stage) if obj["kind"] == "Service"
+        }
+        with self.assertRaisesRegex(ValueError, "requires both observers"):
+            stage_fixed_demo_observers(pods, services, candidate, "node", request)
+        stage_fixed_demo_observers(pods, services, candidate, "node", request, include_entity=True)
+        container, = pods[entity]["spec"]["containers"]
+        self.assertIn(
+            "-Dloader.main=net.firedevops.firemud.entitymanagement.runtimecatalog.InstalledFixedDemoEntityObserver",
+            container["command"],
+        )
+        self.assertFalse(pods[entity]["spec"]["automountServiceAccountToken"])
 
     def test_world_socket_claim_validation_includes_retained_data_pods(self):
         with self.assertRaisesRegex(ValueError, "postgres.*exclusive World socket claim"):
@@ -1264,6 +1439,25 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 self.assertFalse(path.exists())
                 self.assertFalse(path.with_name("expected-digest").exists())
                 self.assertEqual(verify.call_count, int(replacement != "UNRESOLVED"))
+
+
+
+def _coordination_transport():
+    ca = b"independent public fixture CA"
+    digest = sha256(ca).hexdigest()
+    return CoordinationTransport(
+        REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), digest, "a" * 64, "b" * 64,
+        {name: ca for name in ("ca.crt", "tls.crt", "tls.key", "redis.conf", "users.acl")},
+        {name: ca for name in ("ca.crt", "tls.crt", "tls.key", "redis.conf", "users.acl")},
+        {
+            name: {
+                receiver_coordination_prefix(name) + "INSTALLED_CA_PEM_BASE64": b64encode(ca).decode(),
+                receiver_coordination_prefix(name) + "INSTALLED_CA_SHA256": digest,
+                receiver_coordination_prefix(name) + "URI": f"rediss://{name}:fixture@redis-coord:6379/0",
+            }
+            for name in ("account-service", "game-session-service")
+        },
+    )
 
 
 if __name__ == "__main__":
