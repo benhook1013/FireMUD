@@ -58,7 +58,6 @@ def migrate_owners(repo, root, targets, receipt_name):
                     FIREMUD_LOCK_GRADLE_WAIT="1",
                     FIREMUD_LOCK_GRADLE_WAIT_SECONDS=str(GRADLE_LOCK_SECONDS),
                     FIREMUD_LOCK_GRADLE_RUN_SECONDS=str(GRADLE_RUN_SECONDS),
-                    FIREMUD_LOCK_GRADLE_CI_RUN_SECONDS=str(GRADLE_RUN_SECONDS),
                     FIREMUD_LOCK_GRADLE_CANCEL_SECONDS=str(GRADLE_CANCEL_SECONDS),
                 )
                 exercise = [

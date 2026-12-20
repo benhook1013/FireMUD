@@ -159,7 +159,9 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
     return termination
 
 
-def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None):
+def hold_installed_world(
+    repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
+):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
     world_socket = json.loads((root / "world-backing-receipt.json").read_bytes())
@@ -892,6 +894,7 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 verify_installation=verify_installation,
                 read_first_open_sql=pg,
                 read_first_open_sql_until=lambda deadline, *args: pg(*args, deadline=deadline),
+                held_login_storage=held_login_storage,
                 read_game_session_runtime_sql=lambda *args: pg(
                     *args, restricted=True, deadline=current_read_deadline(),
                 ),
