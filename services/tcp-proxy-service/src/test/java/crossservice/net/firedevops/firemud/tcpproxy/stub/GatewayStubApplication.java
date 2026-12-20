@@ -20,6 +20,7 @@ import org.springframework.web.reactive.socket.client.ReactorNettyWebSocketClien
 import org.springframework.web.reactive.socket.client.WebSocketClient;
 import org.springframework.web.reactive.socket.server.support.WebSocketHandlerAdapter;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 
 /**
  * Minimal WebFlux application that exposes only the /ws/game WebSocket route required by the tcp
@@ -109,14 +110,21 @@ public class GatewayStubApplication {
           targetUri,
           outboundHeaders,
           outbound -> {
-            Mono<Void> inboundToTarget =
-                outbound
-                    .send(
-                        inbound
-                            .receive()
-                            .map(WebSocketMessage::getPayloadAsText)
-                            .map(outbound::textMessage))
+            // Relay through a sink so a target-side close cannot cancel inbound.receive():
+            // Reactor Netty answers that cancel with an empty close frame (1005), which would
+            // race ahead of the target's close status relayed below.
+            Sinks.Many<String> toTarget = Sinks.many().unicast().onBackpressureBuffer();
+            Mono<Void> readInbound =
+                inbound
+                    .receive()
+                    .map(WebSocketMessage::getPayloadAsText)
+                    .doOnNext(toTarget::tryEmitNext)
+                    .doOnTerminate(toTarget::tryEmitComplete)
                     .then(propagateClose(inbound, outbound));
+            Mono<Void> writeTarget =
+                outbound
+                    .send(toTarget.asFlux().map(outbound::textMessage))
+                    .onErrorResume(error -> Mono.empty());
 
             Mono<Void> targetToInbound =
                 inbound
@@ -127,7 +135,7 @@ public class GatewayStubApplication {
                             .map(inbound::textMessage))
                     .then(propagateClose(outbound, inbound));
 
-            return Mono.when(inboundToTarget, targetToInbound);
+            return Mono.when(readInbound, writeTarget, targetToInbound);
           });
     }
 
