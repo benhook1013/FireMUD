@@ -247,9 +247,12 @@ def collect_issues(current: Snapshot, parent: Snapshot | None) -> tuple[list[str
     for item in parent_migrations:
         if item.path not in current:
             issues.append(f"historical migration removed or renamed: {item.path}")
-        elif parent is not None and current[item.path] != parent[item.path]:
-            if not is_pre_v1_pg19_guard_update(item.path, parent[item.path], current[item.path]):
-                issues.append(f"historical migration content changed: {item.path}")
+        elif (
+            parent is not None
+            and current[item.path] != parent[item.path]
+            and not is_pre_v1_pg19_guard_update(item.path, parent[item.path], current[item.path])
+        ):
+            issues.append(f"historical migration content changed: {item.path}")
     return issues, len(grouped), len(migrations)
 
 
