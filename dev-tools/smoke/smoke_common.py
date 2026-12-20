@@ -1031,9 +1031,12 @@ def send_websocket_command_and_expect(
 
 def run_websocket_command_plan(
     ws, steps, timeout_seconds, step_results=None, discovery_selector=None,
-    discovery_response_contains_selector=worlds_response_contains_selector,
+    discovery_response_contains_selector=worlds_response_contains_selector, cap_timeout=None,
 ):
     responses = []
+
+    def bound(timeout):
+        return timeout if cap_timeout is None else cap_timeout(timeout)
 
     def execute(line, expected_substrings, label, timeout):
         return send_websocket_command_and_expect(
@@ -1042,7 +1045,7 @@ def run_websocket_command_plan(
             line,
             expected_substrings,
             label,
-            timeout_seconds if timeout is None else timeout,
+            bound(timeout_seconds if timeout is None else timeout),
             step_results,
             retry_upstream_failure=discovery_selector is None,
         )
@@ -1054,7 +1057,7 @@ def run_websocket_command_plan(
             command,
             expected,
             label,
-            remaining,
+            bound(remaining),
             step_results,
             retry_upstream_failure=True,
             retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
@@ -1064,7 +1067,7 @@ def run_websocket_command_plan(
         return wait_for_world_discovery(
             discovery_selector,
             expected_substrings,
-            timeout_seconds,
+            bound(timeout_seconds),
             send_discovery_worlds,
             discovery_response_contains_selector,
         )
@@ -1088,6 +1091,7 @@ def run_websocket_smoke_session(
     step_results=None,
     discovery_selector=None,
     discovery_response_contains_selector=worlds_response_contains_selector,
+    cap_timeout=None,
 ):
     return run_transport_session(
         open_session,
@@ -1098,6 +1102,7 @@ def run_websocket_smoke_session(
             step_results=step_results,
             discovery_selector=discovery_selector,
             discovery_response_contains_selector=discovery_response_contains_selector,
+            cap_timeout=cap_timeout,
         ),
         session_label,
         retry_window_seconds=retry_window_seconds,
