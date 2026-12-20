@@ -16,6 +16,8 @@ const newer = 'd'.repeat(40);
 const base = 'c'.repeat(40);
 const otherBase = 'e'.repeat(40);
 const repo = { owner: 'example', repo: 'game' };
+const repository = { id: 101 };
+const prEvent = { number: 17, base: { repo: repository }, head: { sha: head, ref: 'feature/x', repo: repository } };
 const live = { state: 'open', head: { sha: head } };
 const titles = {
   'ci.yml': 'CI — Validation',
@@ -27,6 +29,8 @@ const titles = {
 function makeRun(id, workflow, sha, { pr = 17, runBase = base, title } = {}) {
   return {
     id, head_sha: sha, workflow,
+    repository, head_repository: repository,
+    pull_requests: [{ number: pr, base: { repo: repository }, head: { repo: repository } }],
     display_title: title ?? `${titles[workflow]} pr-${pr} base-${runBase} head-${sha}`,
   };
 }
@@ -66,7 +70,7 @@ async function evaluate({ pulls = [live], runs = defaultRuns, payload } = {}) {
   };
   await runStep({
     repo, runId: 20, eventName: 'pull_request',
-    payload: payload ?? { pull_request: { number: 17, head: { sha: head, ref: 'feature/x' } } },
+    payload: payload ?? { repository, pull_request: prEvent },
   }, github, { info() {}, warning() {} });
   return cancellations;
 }
@@ -90,8 +94,29 @@ test('malformed events cancel nothing', async () => {
     { number: 17, head: { sha: 'short', ref: 'feature/x' } },
     { number: 17, head: { sha: head, ref: '' } },
   ]) {
-    assert.deepEqual(await evaluate({ payload: { pull_request: pullRequest } }), []);
+    assert.deepEqual(await evaluate({ payload: { repository, pull_request: { ...prEvent, ...pullRequest, head: { ...prEvent.head, ...pullRequest.head } } } }), []);
   }
+});
+
+test('requires an unambiguous native repository and PR association', async () => {
+  const run = makeRun(11, 'ci.yml', older);
+  const [association] = run.pull_requests;
+  const otherRepository = { id: 202 };
+  for (const missingOrNonmatching of [
+    { repository: undefined },
+    { head_repository: otherRepository },
+    { pull_requests: undefined },
+    { pull_requests: [] },
+    { pull_requests: [association, association] },
+    { pull_requests: [{ ...association, number: 18 }] },
+    { pull_requests: [{ ...association, base: { repo: otherRepository } }] },
+    { pull_requests: [{ ...association, head: { repo: otherRepository } }] },
+    { pull_requests: [null] },
+  ]) {
+    assert.deepEqual(await evaluate({ runs: [{ ...run, ...missingOrNonmatching }] }), []);
+  }
+  assert.deepEqual(await evaluate({ runs: [run] }), [11]);
+  assert.deepEqual(await evaluate({ runs: [run], payload: { pull_request: prEvent } }), []);
 });
 
 test('the workflow is limited to same-repository PR pushes with narrow permissions', () => {
