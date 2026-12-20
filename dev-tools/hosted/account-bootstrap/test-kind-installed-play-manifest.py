@@ -2162,5 +2162,81 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
             self.assertEqual(calls, [expected])
 
 
+class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
+    def test_fixture_reserves_migration_time_inside_existing_total_cap(self):
+        from types import SimpleNamespace
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        repo = Path(__file__).resolve().parents[3]
+        supervisor_class = runpy.run_path(str(repo / "dev-tools/validation/gradle-run-supervisor.py"))["Supervisor"]
+        tunnel = Mock()
+        tunnel.__enter__ = Mock(return_value=tunnel)
+        tunnel.__exit__ = Mock(return_value=False)
+        tunnel.poll.return_value = None
+        clock = [100]
+
+        def run_fixture(_command, *, env, timeout, **_kwargs):
+            self.assertEqual(300, timeout)
+            args = SimpleNamespace(
+                root=repo, wrapper_pid=123, wrapper_start="1",
+                lock=["exclusive=world"], command=["inert-gradle"],
+            )
+            globals_ = supervisor_class.__init__.__globals__
+
+            def acquire(_path, _target, _shared):
+                clock[0] = 129
+                self.assertLess(clock[0], supervisor.deadline)
+                return True
+
+            with (
+                patch.dict(os.environ, {"CI": "true", "FIREMUD_LOCK_GRADLE_RUN_SECONDS": "44"}, clear=True),
+                patch.dict(globals_, {"alive": Mock(return_value=True), "report": Mock()}),
+                patch.object(migrations.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(os, "setsid"),
+                patch.object(globals_["signal"], "signal"),
+                patch.object(migrations.subprocess, "Popen", return_value=Mock()) as child,
+            ):
+                self.assertIsNone(supervisor_class(args).run_seconds)
+                with patch.dict(os.environ, env, clear=True):
+                    supervisor = supervisor_class(args)
+                    self.assertFalse(supervisor.local)
+                    self.assertEqual(130, supervisor.deadline)
+                    self.assertEqual(30, supervisor.grace_seconds)
+                    with (
+                        patch.object(supervisor, "acquire", side_effect=acquire),
+                        patch.object(supervisor, "supervise", return_value=0),
+                    ):
+                        self.assertEqual(0, supervisor.run())
+                    child.assert_called_once()
+                    self.assertEqual(359, supervisor.run_deadline)
+                    self.assertLessEqual(supervisor.run_deadline + supervisor.grace_seconds, 100 + timeout)
+            return SimpleNamespace(returncode=0)
+
+        with (
+            patch.dict(os.environ, {"CI": "true"}, clear=True),
+            patch.object(migrations, "commands", return_value=(None, ["kubectl"], None)),
+            patch.object(migrations, "read_json", side_effect=({"podUid": "fixture-pod"}, {"owners": {"world": "dummy"}})),
+            patch.object(migrations, "postgres_pod"),
+            patch.object(migrations, "bound_port", return_value=12345),
+            patch.object(migrations, "save_receipt", return_value="receipt") as receipt,
+            patch.object(migrations, "run", return_value="1070.5\n"),
+            patch.object(migrations.tempfile, "TemporaryFile", return_value=nullcontext(Mock())),
+            patch.object(migrations.subprocess, "Popen", return_value=tunnel),
+            patch.object(migrations.subprocess, "run", side_effect=run_fixture),
+        ):
+            self.assertEqual(
+                "receipt",
+                migrations.migrate_owners(repo, Path("/fixture"), {"world": ("world", "1070.5")}, "receipt.json"),
+            )
+        receipt.assert_called_once_with(
+            Path("/fixture"), "receipt.json",
+            {"ownerMigrations": {"world": "1070.5"}, "postgresPodUid": "fixture-pod", "fresh": True},
+        )
+        tunnel.terminate.assert_called_once_with()
+        tunnel.wait.assert_called_once_with(timeout=12)
+
+
 if __name__ == "__main__":
     unittest.main()
