@@ -821,8 +821,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
 
         def read_coordination_owner():
             nonlocal native_coordination
-            if native_coordination is None:
-                native_coordination = coordinate(
+            owner = native_coordination
+            if owner is None:
+                owner = coordinate(
                     custody,
                     digest((root / "consumed-installation.json").read_bytes()),
                     fence,
@@ -831,7 +832,9 @@ def hold_installed_world(repo, root, *, coordination_endpoint=None, coordinate=N
                 )
             started = time.monotonic()
             try:
-                return native_coordination()
+                current = owner()
+                native_coordination = owner
+                return current
             except (OSError, RuntimeError, ValueError) as failure:
                 print(
                     f"Installed Coordination currentness refused: {type(failure).__name__}", file=sys.stderr, flush=True
