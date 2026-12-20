@@ -226,6 +226,33 @@ jobs:
               "config/python/installed-smoke-requirements.txt",
               "config/python/yaml-requirements.txt",
               ".github/actions/setup-kubectl/action.yml",
+              "dev-tools/hosted/account-bootstrap/kind_account_api_projection.py",
+              "dev-tools/hosted/account-bootstrap/kind_account_validator_inventory.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_custody.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_inputs.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_manifest.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_mapping.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_owner.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_prototype.py",
+              "dev-tools/hosted/account-bootstrap/kind_catalog_output_readback.py",
+              "dev-tools/hosted/account-bootstrap/kind_claimed_fixture_capability.py",
+              "dev-tools/hosted/account-bootstrap/kind_coordination_installation.py",
+              "dev-tools/hosted/account-bootstrap/kind_coordination_live_readback.py",
+              "dev-tools/hosted/account-bootstrap/kind_coordination_native.py",
+              "dev-tools/hosted/account-bootstrap/kind_coordination_tls.py",
+              "dev-tools/hosted/account-bootstrap/kind_endpoint_readback.py",
+              "dev-tools/hosted/account-bootstrap/kind_first_open_lifecycle.py",
+              "dev-tools/hosted/account-bootstrap/kind_first_open_storage.py",
+              "dev-tools/hosted/account-bootstrap/kind_fixed_demo_observers.py",
+              "dev-tools/hosted/account-bootstrap/kind_installation_hold.py",
+              "dev-tools/hosted/account-bootstrap/kind_installed_play_manifest.py",
+              "dev-tools/hosted/account-bootstrap/kind_login_coordination_hold.py",
+              "dev-tools/hosted/account-bootstrap/kind_play_mutation_fence.py",
+              "dev-tools/hosted/account-bootstrap/kind_receiver_deployments.py",
+              "dev-tools/hosted/account-bootstrap/kind_receiver_lineage.py",
+              "dev-tools/hosted/account-bootstrap/kind_serial_hold.py",
+              "dev-tools/hosted/account-bootstrap/kind_shared_backing.py",
+              "dev-tools/hosted/account-bootstrap/kind_world_socket_backing.py",
               "dev-tools/build-compose-service-jars.sh",
               "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
               "dev-tools/validation/run-locked-gradle.sh",
@@ -598,13 +625,15 @@ jobs:
                 };
                 // The smoke step can be reported successful after continue-on-error.
                 // Use the downstream guards, not the enclosing job or raw step conclusion:
-                // export starts only after positive runtime qualification; diagnostics
-                // run only after the actual required runtime-smoke outcome is failure.
+                // export starts only after positive runtime qualification; the failure
+                // markers cover an actual Smoke failure on the Compose or installed path.
                 const smoke = step("Run credential-free full-stack smoke");
                 const exportStep = step("Export fixed-tag preview image artifact");
                 const diagnostics = step("Dump Docker Compose logs on failure");
+                const nativeFailure = step("Record failed installed PR Smoke");
                 const positive = ["success", "failure"].includes(exportStep?.conclusion);
-                const failed = job.conclusion === "failure" && diagnostics?.conclusion === "success";
+                const failed = job.conclusion === "failure" &&
+                  (diagnostics?.conclusion === "success" || nativeFailure?.conclusion === "success");
                 if (job.conclusion === "success" && smoke?.conclusion === "skipped" && !positive && !failed) continue;
                 if (!smoke || !["success", "failure"].includes(smoke.conclusion) || positive === failed) return;
                 const completed = Date.parse(smoke.completed_at);
@@ -736,6 +765,33 @@ jobs:
                     "config/python/installed-smoke-requirements.txt",
                     "config/python/yaml-requirements.txt",
                     ".github/actions/setup-kubectl/action.yml",
+                    "dev-tools/hosted/account-bootstrap/kind_account_api_projection.py",
+                    "dev-tools/hosted/account-bootstrap/kind_account_validator_inventory.py",
+                    "dev-tools/hosted/account-bootstrap/kind_application_custody.py",
+                    "dev-tools/hosted/account-bootstrap/kind_application_inputs.py",
+                    "dev-tools/hosted/account-bootstrap/kind_application_manifest.py",
+                    "dev-tools/hosted/account-bootstrap/kind_application_mapping.py",
+                    "dev-tools/hosted/account-bootstrap/kind_application_owner.py",
+                    "dev-tools/hosted/account-bootstrap/kind_application_prototype.py",
+                    "dev-tools/hosted/account-bootstrap/kind_catalog_output_readback.py",
+                    "dev-tools/hosted/account-bootstrap/kind_claimed_fixture_capability.py",
+                    "dev-tools/hosted/account-bootstrap/kind_coordination_installation.py",
+                    "dev-tools/hosted/account-bootstrap/kind_coordination_live_readback.py",
+                    "dev-tools/hosted/account-bootstrap/kind_coordination_native.py",
+                    "dev-tools/hosted/account-bootstrap/kind_coordination_tls.py",
+                    "dev-tools/hosted/account-bootstrap/kind_endpoint_readback.py",
+                    "dev-tools/hosted/account-bootstrap/kind_first_open_lifecycle.py",
+                    "dev-tools/hosted/account-bootstrap/kind_first_open_storage.py",
+                    "dev-tools/hosted/account-bootstrap/kind_fixed_demo_observers.py",
+                    "dev-tools/hosted/account-bootstrap/kind_installation_hold.py",
+                    "dev-tools/hosted/account-bootstrap/kind_installed_play_manifest.py",
+                    "dev-tools/hosted/account-bootstrap/kind_login_coordination_hold.py",
+                    "dev-tools/hosted/account-bootstrap/kind_play_mutation_fence.py",
+                    "dev-tools/hosted/account-bootstrap/kind_receiver_deployments.py",
+                    "dev-tools/hosted/account-bootstrap/kind_receiver_lineage.py",
+                    "dev-tools/hosted/account-bootstrap/kind_serial_hold.py",
+                    "dev-tools/hosted/account-bootstrap/kind_shared_backing.py",
+                    "dev-tools/hosted/account-bootstrap/kind_world_socket_backing.py",
                     "dev-tools/build-compose-service-jars.sh",
                     "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
                     "dev-tools/validation/run-locked-gradle.sh",
@@ -959,6 +1015,33 @@ jobs:
               "config/python/installed-smoke-requirements.txt",
               "config/python/yaml-requirements.txt",
               ".github/actions/setup-kubectl/action.yml",
+              "dev-tools/hosted/account-bootstrap/kind_account_api_projection.py",
+              "dev-tools/hosted/account-bootstrap/kind_account_validator_inventory.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_custody.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_inputs.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_manifest.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_mapping.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_owner.py",
+              "dev-tools/hosted/account-bootstrap/kind_application_prototype.py",
+              "dev-tools/hosted/account-bootstrap/kind_catalog_output_readback.py",
+              "dev-tools/hosted/account-bootstrap/kind_claimed_fixture_capability.py",
+              "dev-tools/hosted/account-bootstrap/kind_coordination_installation.py",
+              "dev-tools/hosted/account-bootstrap/kind_coordination_live_readback.py",
+              "dev-tools/hosted/account-bootstrap/kind_coordination_native.py",
+              "dev-tools/hosted/account-bootstrap/kind_coordination_tls.py",
+              "dev-tools/hosted/account-bootstrap/kind_endpoint_readback.py",
+              "dev-tools/hosted/account-bootstrap/kind_first_open_lifecycle.py",
+              "dev-tools/hosted/account-bootstrap/kind_first_open_storage.py",
+              "dev-tools/hosted/account-bootstrap/kind_fixed_demo_observers.py",
+              "dev-tools/hosted/account-bootstrap/kind_installation_hold.py",
+              "dev-tools/hosted/account-bootstrap/kind_installed_play_manifest.py",
+              "dev-tools/hosted/account-bootstrap/kind_login_coordination_hold.py",
+              "dev-tools/hosted/account-bootstrap/kind_play_mutation_fence.py",
+              "dev-tools/hosted/account-bootstrap/kind_receiver_deployments.py",
+              "dev-tools/hosted/account-bootstrap/kind_receiver_lineage.py",
+              "dev-tools/hosted/account-bootstrap/kind_serial_hold.py",
+              "dev-tools/hosted/account-bootstrap/kind_shared_backing.py",
+              "dev-tools/hosted/account-bootstrap/kind_world_socket_backing.py",
               "dev-tools/build-compose-service-jars.sh",
               "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
               "dev-tools/validation/run-locked-gradle.sh",
@@ -2230,6 +2313,7 @@ jobs:
           echo 'LOGIN succeeded; direct backend PLAY failed: ERROR ENTITLEMENT_UNAVAILABLE. Held-admission qualification and authenticated cleanup passed. No runtime qualification, image export, or publication.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Require successful runtime smoke and authenticated cleanup
+        id: runtime-smoke-verdict
         if: ${{ always() }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
@@ -2274,6 +2358,14 @@ jobs:
               return;
             }
             core.warning("CI passed under the canonical PLAY transition exception. Runtime qualification and image publication remain blocked.");
+
+      - name: Record failed installed PR Smoke
+        if: >-
+          ${{ always() && github.event_name == 'pull_request' &&
+          needs.image-meta.outputs.runtime_smoke_required == 'true' &&
+          steps.runtime-smoke.outcome == 'failure' &&
+          steps.runtime-smoke-verdict.outcome == 'failure' }}
+        run: echo 'Installed required Smoke failed its terminal guard.'
 
   pr-controller-smoke:
     name: PR Hosted Identity Controller Smoke

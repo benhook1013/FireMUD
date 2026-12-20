@@ -83,7 +83,7 @@ def _import_owned_archive(export, command, *, import_timeout, export_timeout, er
     # A Popen context would wait without a deadline when its body raises.
     try:
         try:
-            imported = subprocess.run(
+            imported = subprocess.run(  # noqa: PLW1510 - caller supplies check in run_options
                 command, stdin=export.stdout, stdout=subprocess.DEVNULL,
                 timeout=import_timeout, **run_options,
             )

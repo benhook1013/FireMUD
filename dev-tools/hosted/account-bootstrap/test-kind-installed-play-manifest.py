@@ -46,8 +46,8 @@ from kind_first_open_lifecycle import (
     terminate_installed_first_open,
 )
 from kind_first_open_storage import (
-    FIRST_OPEN_ROLE_BOOTSTRAP,
     _ROLE_READBACK,
+    FIRST_OPEN_ROLE_BOOTSTRAP,
     first_open_storage_environment,
     require_first_open_game_session_storage,
     stage_first_open_game_session_storage,
@@ -73,8 +73,8 @@ from kind_installed_play_manifest import (
 )
 from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_DIRECTORY, SOCKET_PATH
 from kind_receiver_deployments import (
-    CATALOG_OUTPUT_PATH,
     _STAGED_READINESS_PREFIX,
+    CATALOG_OUTPUT_PATH,
     ReceiverDeploymentInput,
     catalog_capture_environment,
 )
@@ -561,9 +561,8 @@ class InstalledPlayManifestTest(unittest.TestCase):
         wrong = workload("Deployment", "test-workload", "redis-coord-replica-data")
         _verify_coordination_data_claim_owners((primary, replica), transport_enabled=True)
         for invalid in ((primary,), (duplicate, replica), (primary, replica, wrong)):
-            with self.subTest(invalid=invalid):
-                with self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
-                    _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "one exact Redis Pod owner"):
+                _verify_coordination_data_claim_owners(invalid, transport_enabled=True)
 
         def unused():
             raise AssertionError("disabled qualification must not inspect workloads")

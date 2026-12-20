@@ -500,8 +500,7 @@ public final class AccountJwtReadinessProbeService {
       inTransaction(() -> {
         var current = repository.readCurrentPlan(binding, trust, operationId);
         var now = Instant.ofEpochSecond(nowEpochSecond());
-        var persisted =
-            repository.requireCurrentDeliveryClaim(binding, trust, current, claim, now);
+        var persisted = repository.requireCurrentDeliveryClaim(binding, trust, current, claim, now);
         if (claim.equals(persisted)
             && !current.entries().isEmpty()
             && current.entries().stream()
