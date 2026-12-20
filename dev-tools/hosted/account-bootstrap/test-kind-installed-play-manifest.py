@@ -1011,6 +1011,33 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
                 operation_id=operation, digest=digest, termination_request_id=request,
             )
         execute_sql.assert_not_called()
+        # Beginning termination does not authorize topology work without committed readback.
+        execute_sql.reset_mock(side_effect=True)
+        execute_sql.side_effect = ("t", "TERMINATING")
+        missing_snapshot = Mock(side_effect=(
+            json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "",
+        ))
+        with self.assertRaisesRegex(ValueError, "Required native world-management-service termination readback"):
+            terminate_installed_first_open(
+                missing_snapshot, execute_sql, current,
+                operation_id=operation, digest=digest, termination_request_id=request,
+            )
+        self.assertEqual(execute_sql.call_count, 2)
+        self.assertIn("gs_begin_run_owned_fixture_draining", execute_sql.call_args_list[0].args[1])
+        self.assertIn("world_begin_run_owned_fixture_termination", execute_sql.call_args_list[1].args[1])
+        self.assertEqual(missing_snapshot.call_count, 5)
+        self.assertIn("world_runtime_termination_owner_snapshot", missing_snapshot.call_args.args[1])
+
+        # Normal completed reruns verify terminal evidence without repeating cleanup.
+        execute_sql.reset_mock(side_effect=True)
+        execute_sql.side_effect = ("f", "TERMINATED")
+        terminal = Mock(side_effect=(json.dumps(owner_identity), json.dumps(admission), "COMMITTED", "11", "4"))
+        self.assertEqual(terminate_installed_first_open(
+            terminal, execute_sql, current, operation_id=operation, digest=digest, termination_request_id=request,
+        ), (str(request), digest, "terminated"))
+        self.assertEqual(execute_sql.call_count, 2)
+        self.assertIn("world_fixture_termination_completion", terminal.call_args.args[1])
+
 
     def test_first_open_binding_requires_exact_observers_and_cleanup_contract(self):
         request = UUID("c4c43eb3-7359-473f-880c-166192a8c922")
