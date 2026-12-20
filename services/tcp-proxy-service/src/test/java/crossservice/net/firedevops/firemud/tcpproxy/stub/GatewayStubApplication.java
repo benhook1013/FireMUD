@@ -106,40 +106,45 @@ public class GatewayStubApplication {
         }
       });
 
-      return client.execute(
-          targetUri,
-          outboundHeaders,
-          outbound -> {
-            // Relay through a sink so a target-side close cannot cancel inbound.receive():
-            // Reactor Netty answers that cancel with an empty close frame (1005), which would
-            // race ahead of the target's close status relayed below.
-            Sinks.Many<String> toTarget = Sinks.many().unicast().onBackpressureBuffer();
-            Mono<Void> readInbound =
-                inbound
-                    .receive()
-                    .map(WebSocketMessage::getPayloadAsText)
-                    .doOnNext(toTarget::tryEmitNext)
-                    .doOnTerminate(toTarget::tryEmitComplete)
-                    .then(propagateClose(inbound, outbound));
-            Mono<Void> writeTarget =
-                outbound
-                    .send(toTarget.asFlux().map(outbound::textMessage))
-                    .onErrorResume(error -> Mono.empty());
+      // Each side is read into a sink and written from it. Messages that arrive before the
+      // target connects are queued instead of lost, and closing one side cannot cancel the
+      // other side's receive(): Reactor Netty answers that cancel with an empty close frame
+      // (1005), which would race ahead of the close status relayed after the writes.
+      Sinks.Many<String> toTarget = Sinks.many().unicast().onBackpressureBuffer();
+      Mono<Void> readInbound = readInto(inbound, toTarget);
 
-            Mono<Void> targetToInbound =
-                inbound
-                    .send(
-                        outbound
-                            .receive()
-                            .map(WebSocketMessage::getPayloadAsText)
-                            .map(inbound::textMessage))
-                    .then(propagateClose(outbound, inbound));
+      Mono<Void> relay =
+          client.execute(
+              targetUri,
+              outboundHeaders,
+              outbound -> {
+                Sinks.Many<String> toInbound = Sinks.many().unicast().onBackpressureBuffer();
+                return Mono.when(
+                    readInto(outbound, toInbound),
+                    writeThenRelayClose(toTarget, outbound, inbound),
+                    writeThenRelayClose(toInbound, inbound, outbound));
+              });
 
-            return Mono.when(readInbound, writeTarget, targetToInbound);
-          });
+      return Mono.when(readInbound, relay);
     }
 
-    private Mono<Void> propagateClose(WebSocketSession from, WebSocketSession to) {
+    private static Mono<Void> readInto(WebSocketSession from, Sinks.Many<String> sink) {
+      return from.receive()
+          .map(WebSocketMessage::getPayloadAsText)
+          .doOnNext(sink::tryEmitNext)
+          .doOnTerminate(sink::tryEmitComplete)
+          .then();
+    }
+
+    /** Writes every queued message to {@code to}, then relays {@code from}'s close status. */
+    private static Mono<Void> writeThenRelayClose(
+        Sinks.Many<String> queued, WebSocketSession to, WebSocketSession from) {
+      return to.send(queued.asFlux().map(to::textMessage))
+          .onErrorResume(error -> Mono.empty())
+          .then(propagateClose(from, to));
+    }
+
+    private static Mono<Void> propagateClose(WebSocketSession from, WebSocketSession to) {
       return from.closeStatus().defaultIfEmpty(CloseStatus.NORMAL).flatMap(to::close);
     }
   }
