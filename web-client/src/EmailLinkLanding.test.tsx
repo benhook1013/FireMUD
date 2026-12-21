@@ -100,3 +100,26 @@ it('captures replacement reset links in the same document and resets the form', 
     }
   );
 });
+
+it('does not retain reset form state after Back to a tokenless entry', async () => {
+  const request = await openLanding('/reset-password');
+  screen.getByText(/this link is invalid/i);
+
+  // Apply the destination then deliver the browser's ordered events
+  // synchronously, without loading a page or relying on traversal timers.
+  window.history.pushState(null, '', '/reset-password#token=synthetic-next');
+  fireEvent(window, new PopStateEvent('popstate'));
+  const firstInput = screen.getByLabelText<HTMLInputElement>('New password');
+  expect(window.location.hash).toBe('');
+  fireEvent.change(firstInput, { target: { value: 'unsent-password' } });
+  fireEvent(window, new HashChangeEvent('hashchange'));
+  expect(screen.getByLabelText('New password')).toBe(firstInput);
+  expect(firstInput.value).toBe('unsent-password');
+
+  window.history.replaceState(null, '', '/reset-password');
+  fireEvent(window, new PopStateEvent('popstate'));
+  fireEvent(window, new HashChangeEvent('hashchange'));
+  screen.getByText(/this link is invalid/i);
+  expect(screen.queryByLabelText('New password')).toBeNull();
+  expect(request).not.toHaveBeenCalled();
+});
