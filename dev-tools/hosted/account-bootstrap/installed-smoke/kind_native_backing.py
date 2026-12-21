@@ -259,7 +259,12 @@ class KindBacking:
 
 
 def install_world_backing(scope, *, world_hold, coordination_hold, coordination_owner_uid=None):
-    from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM, declarations
+    from kind_shared_backing import (
+        ACCOUNT_SIGNER_READER_GID,
+        CATALOG_OUTPUT_CLAIM,
+        COORDINATION_HOLD_CLAIM,
+        declarations,
+    )
     from kind_world_socket_backing import CLAIM_NAME, NODE_SOCKET_DIR, world_socket_backing
 
     scope.check_scope()
@@ -270,7 +275,7 @@ def install_world_backing(scope, *, world_hold, coordination_hold, coordination_
     require(type(hold_uid) is int and 0 < hold_uid < 2**31, "Expected a nonroot Coordination hold owner")
     backing = {
         "authored-world-source": (10001, 10001, "0700"),
-        "pre-v1-jwt-secret": (0, 999, "0750"),
+        "pre-v1-jwt-secret": (0, ACCOUNT_SIGNER_READER_GID, "0750"),
         CATALOG_OUTPUT_CLAIM: (hold_uid, 10001, "0700"),
         COORDINATION_HOLD_CLAIM: (hold_uid, hold_uid, "0700"),
     }

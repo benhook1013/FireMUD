@@ -561,9 +561,15 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 **dict(arguments, retained_stages=competing["retained_stages"]), coordination_socket_owner_uid=999,
             )
 
-    def test_coordination_claim_requires_its_enabled_receiver(self):
+    def test_coordination_claim_requires_its_selected_owner(self):
         competing = self.retained_postgres_with_claim(COORDINATION_HOLD_CLAIM)
-        with self.assertRaisesRegex(ValueError, "Only the staged Game Session"):
+        pv, claim = shared_backing_declarations("dev", "node", coordination_hold=True)[-1]
+        competing["retained_stages"] += (yaml.safe_dump_all((pv, claim), explicit_start=True).encode(),)
+        competing["prebound_claims"] = {
+            **competing["prebound_claims"],
+            COORDINATION_HOLD_CLAIM: PreboundClaim(pv["metadata"]["name"], "hold-pv", "hold-claim", "node-uid"),
+        }
+        with self.assertRaisesRegex(ValueError, "Unexpected Coordination socket backing without its selected owner UID"):
             build_installed_play_manifest(**competing)
 
     def test_coordination_data_claims_have_one_exact_owner(self):

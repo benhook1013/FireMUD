@@ -25,6 +25,7 @@ from kind_account_api_projection import (
     verify_account_api_projection_stage,
     verify_staged_account_api_projection,
 )
+from kind_shared_backing import ACCOUNT_SIGNER_READER_GID
 
 
 class AccountProjectionTest(unittest.TestCase):
@@ -172,22 +173,22 @@ refresh_bearer
             script = (
                 """
 set -euo pipefail
-export FIREMUD_PRE_V1_SIGNER_READER_GID=27001
-metadata=27001:750
+export FIREMUD_PRE_V1_SIGNER_READER_GID="$2"
+metadata="$2:750"
 fixture_lookup_status=2
 stat() { printf '%s\n' "$metadata"; }
 getent() { return "$fixture_lookup_status"; }
-id() { printf '%s\n' '1000 1001'; }
+id() { printf '%s\n' '999 1001'; }
 signer_groups() {"""
                 + groups
                 + """
 }
-[[ "$(signer_groups "$1/slot")" == "1000,1001,27001" ]]
+[[ "$(signer_groups "$1/slot")" == "999,1001,$2" ]]
 if signer_groups "$1/alias"; then exit 1; fi
-for metadata in 27002:750 27001:770; do
+for metadata in 999:750 "$2:770"; do
   if signer_groups "$1/slot"; then exit 1; fi
 done
-metadata=27001:750
+metadata="$2:750"
 for fixture_lookup_status in 0 1; do
   if signer_groups "$1/slot"; then exit 1; fi
 done
@@ -197,7 +198,7 @@ if (signer_groups "$1/slot"); then exit 1; fi
 """
             )
             completed = subprocess.run(
-                ["bash", "-c", script, "signer-group-fixture", str(root)],
+                ["bash", "-c", script, "signer-group-fixture", str(root), str(ACCOUNT_SIGNER_READER_GID)],
                 check=False,
                 capture_output=True,
                 text=True,

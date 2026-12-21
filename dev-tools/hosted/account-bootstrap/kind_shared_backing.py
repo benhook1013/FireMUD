@@ -3,6 +3,8 @@
 from kind_application_inputs import valid_kind_namespace, valid_kind_node_name
 
 NAMES = ("authored-world-source", "pre-v1-jwt-secret", "pre-v1-jwks-projection")
+# The Account image uses 999 for firemud. Keep the disposable signer reader distinct.
+ACCOUNT_SIGNER_READER_GID = 27001
 CATALOG_OUTPUT_CLAIM = "runtime-catalog-output"
 COORDINATION_HOLD_CLAIM = "initial-login-coordination-hold"
 COORDINATION_DATA_CLAIMS = ("redis-coord-data", "redis-coord-replica-data")

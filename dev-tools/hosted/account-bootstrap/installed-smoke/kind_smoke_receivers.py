@@ -36,7 +36,7 @@ from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_PATH,
 from kind_receiver_deployments import _mount_catalog_output, catalog_capture_environment, stage_protected_pod_uid
 from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
 from kind_receiver_staging import exact_staged_receiver, receiver_pod_cohort, wait_for_staged_receivers
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import ACCOUNT_SIGNER_READER_GID, CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
 from kind_smoke_catalog_provenance import PRIOR_ABSENCE_PROBE
 
@@ -45,7 +45,6 @@ fixture = runpy.run_path(str(repo / "dev-tools/smoke/pre-v1-signer-fixtures.py")
 ns = "dev"
 trust_name = os.environ.get("PLAY_OWNED_ACCOUNT_TRUST_CONFIG", "installed-account-api-trust-current-world-owner")
 marker_name = RECEIVER_MARKER
-_SIGNER_READER_GID = "999"
 services = ("account-service", "game-session-service")
 stage = AccountApiProjectionStage(
     ns,
@@ -177,7 +176,7 @@ def apply_receivers():
         if claim["metadata"]["name"] in {CATALOG_OUTPUT_CLAIM, "pre-v1-jwt-secret"}:
             directory = pv["spec"]["local"]["path"]
             uid = str(os.getuid()) if claim["metadata"]["name"] == CATALOG_OUTPUT_CLAIM else "0"
-            gid = "10001" if uid != "0" else _SIGNER_READER_GID
+            gid = "10001" if uid != "0" else str(ACCOUNT_SIGNER_READER_GID)
             run(
                 docker
                 + [
@@ -262,7 +261,7 @@ def apply_receivers():
             env["FIREMUD_POSTGRES_PASSWORD"] = passwords[db]
             env.update(
                 FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_ENABLED="true",
-                FIREMUD_PRE_V1_SIGNER_READER_GID=_SIGNER_READER_GID,
+                FIREMUD_PRE_V1_SIGNER_READER_GID=str(ACCOUNT_SIGNER_READER_GID),
                 FIREMUD_SMOKE_SEED_DEMO_ACCOUNT_ENABLED="true",
                 FIREMUD_ACCOUNT_PUBLIC_JWKS_READ_ENABLED="true",
                 FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REGISTRY_CLEANUP_MARGIN_MILLIS="60000",
@@ -346,7 +345,7 @@ def apply_receivers():
             "automountServiceAccountToken": False,
             "enableServiceLinks": False,
             "restartPolicy": "Always",
-            "securityContext": {"fsGroup": 999 if is_account else 10001},
+            "securityContext": {"fsGroup": ACCOUNT_SIGNER_READER_GID if is_account else 10001},
             "containers": [container],
             "volumes": volumes,
         }
@@ -828,7 +827,7 @@ def materializer():
                         "--ca=/credentials/ca.crt",
                         "--secret-dir=/secret",
                     ],
-                    "env": [{"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": _SIGNER_READER_GID}],
+                    "env": [{"name": "FIREMUD_PRE_V1_SIGNER_READER_GID", "value": str(ACCOUNT_SIGNER_READER_GID)}],
                     "readinessProbe": {
                         "exec": {"command": ["test", "-f", "/tmp/firemud-signer-promoted"]},
                         "periodSeconds": 2,
