@@ -8,7 +8,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 import kind_smoke_fence_http as fence
@@ -18,17 +18,33 @@ class FenceHttpTest(unittest.TestCase):
     def test_success_and_http_error_return_the_exact_body(self):
         body = b'{"kind":"Status","code":403}'
         refusal = urllib.error.HTTPError("unused", 403, "Forbidden", {}, io.BytesIO(body))
-        with patch.object(fence.urllib.request, "urlopen", return_value=io.BytesIO(body)):
-            self.assertEqual(fence._read_body(object(), object()), body)
-        with patch.object(fence.urllib.request, "urlopen", side_effect=refusal):
-            self.assertEqual(fence._read_body(object(), object()), body)
+        for result in (io.BytesIO(body), refusal):
+            opener = Mock()
+            if isinstance(result, Exception):
+                opener.open.side_effect = result
+            else:
+                opener.open.return_value = result
+            request, tls = object(), object()
+            with (
+                patch.object(fence.urllib.request, "build_opener", return_value=opener),
+                patch.object(fence.urllib.request, "urlopen", side_effect=AssertionError("unexpected urlopen")) as direct,
+            ):
+                self.assertEqual(fence._read_body(request, tls), body)
+            opener.open.assert_called_once_with(request, timeout=fence._FENCE_SECONDS)
+            direct.assert_not_called()
 
     def test_body_above_cap_is_never_emitted(self):
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(b"x" * (fence._RESULT_LIMIT + 1))
+        request, tls = object(), object()
         with (
-            patch.object(fence.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * (fence._RESULT_LIMIT + 1))),
+            patch.object(fence.urllib.request, "build_opener", return_value=opener),
+            patch.object(fence.urllib.request, "urlopen", side_effect=AssertionError("unexpected urlopen")) as direct,
             self.assertRaisesRegex(ValueError, "invalid response size"),
         ):
-            fence._read_body(object(), object())
+            fence._read_body(request, tls)
+        opener.open.assert_called_once_with(request, timeout=fence._FENCE_SECONDS)
+        direct.assert_not_called()
 
     def test_parent_bounds_and_validates_result_and_removes_credentials_on_failure(self):
         config = {
