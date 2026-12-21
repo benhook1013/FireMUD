@@ -65,18 +65,16 @@ public final class ConnectTokenReceiptClassifier {
    */
   public State classify(Lookup lookup) {
     Objects.requireNonNull(lookup);
-    return dsl.connectionResult(
-        connection -> {
-          if (connection.getAutoCommit()) {
-            throw new IllegalStateException(
-                "Receipt classification requires an existing Account transaction");
-          }
-          return classifyLocked(
-              org.jooq.impl.DSL.using(
-                  dsl.configuration()
-                      .derive(new org.jooq.impl.DefaultConnectionProvider(connection))),
-              lookup);
-        });
+    return dsl.connectionResult(connection -> {
+      if (connection.getAutoCommit()) {
+        throw new IllegalStateException(
+            "Receipt classification requires an existing Account transaction");
+      }
+      return classifyLocked(
+          org.jooq.impl.DSL.using(
+              dsl.configuration().derive(new org.jooq.impl.DefaultConnectionProvider(connection))),
+          lookup);
+    });
   }
 
   private State classifyLocked(DSLContext transaction, Lookup lookup) {

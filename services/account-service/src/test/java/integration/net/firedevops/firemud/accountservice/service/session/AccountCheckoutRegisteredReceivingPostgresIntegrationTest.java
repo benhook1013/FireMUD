@@ -217,18 +217,12 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         // throttle phase. The shared source bucket is still exercised by both phases.
         denied.put("email", otherAccount.getEmail());
         denied.put("secret", "wrong-secret");
-        long earlierWindow = abuse.awaitAdmissionWindowHeadroom();
+        abuse.awaitAdmissionWindowHeadroom();
         assertThat(receiving.request("POST", "/api/account/auth/login", null, denied).statusCode())
             .isEqualTo(401);
-        // Clear the earlier shared-source credit at a Redis window boundary, before issuance.
-        // Keep the original response-recovery window untouched by this wait.
-        long windowWaitDeadline = System.nanoTime() + Duration.ofSeconds(65).toNanos();
-        while (abuse.admissionWindow() <= earlierWindow) {
-          assertThat(System.nanoTime()).isLessThan(windowWaitDeadline);
-          Thread.sleep(25);
-        }
+        // Sample after the request: it may have completed in a different Redis window.
+        awaitFreshAdmissionWindow(abuse);
         receiving.resetIngressObservations();
-        abuse.awaitAdmissionWindowHeadroom();
         var signedIn =
             receiving.request(
                 "POST",
@@ -310,8 +304,8 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         // can restart the fixture phase, never an unexplained unavailable response.
         denied.put("email", account.getEmail());
         HttpResponse<String> throttled = null;
+        long window = abuse.awaitAdmissionWindowHeadroom();
         for (int phase = 0; phase < 2 && throttled == null; phase++) {
-          long window = abuse.awaitAdmissionWindowHeadroom();
           long failurePhaseDeadline = System.nanoTime() + Duration.ofSeconds(50).toNanos();
           boolean rolledOver = false;
           // Admission precedes failure accounting: the first three requests fail credentials
@@ -334,6 +328,11 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
             if (attempt == 3) throttled = response;
           }
           if (!rolledOver) break;
+          if (phase == 0) {
+            // The last request may already have charged the new window. Headroom alone
+            // does not make it clean, so wait for a later one before repeating the counts.
+            window = awaitFreshAdmissionWindow(abuse);
+          }
         }
         assertThat(throttled)
             .as("Shared Cache throttles within the bounded retry phase")
@@ -573,6 +572,17 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                 org.mockito.ArgumentMatchers.eq(List.of("20", "40", "", "1")));
       }
     }
+  }
+
+  private static long awaitFreshAdmissionWindow(AccountCredentialAbuseCacheFixture abuse)
+      throws InterruptedException {
+    long completedWindow = abuse.admissionWindow();
+    long stop = System.nanoTime() + Duration.ofSeconds(65).toNanos();
+    while (abuse.admissionWindow() <= completedWindow) {
+      assertThat(System.nanoTime()).isLessThan(stop);
+      Thread.sleep(25);
+    }
+    return abuse.awaitAdmissionWindowHeadroom();
   }
 
   private static Map<String, Object> billingReauthentication(

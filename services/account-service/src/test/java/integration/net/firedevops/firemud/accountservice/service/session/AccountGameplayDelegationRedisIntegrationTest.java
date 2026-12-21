@@ -797,18 +797,17 @@ class AccountGameplayDelegationRedisIntegrationTest {
         AtomicInteger interleavings = new AtomicInteger();
         TrackedProvider staleProvider = new TrackedProvider(writer);
         var staleRedis =
-            redisClient(
-                () -> {
-                  assertThat(interleavings.incrementAndGet()).isEqualTo(1);
-                  assertThat(
-                          org.springframework.transaction.support.TransactionSynchronizationManager
-                              .isActualTransactionActive())
-                      .isFalse();
-                  commitPasswordResetAuthorityChange(
-                      database, dsl, authorities, outbox, sources, accountId);
-                  stable.publishCurrent(accountId);
-                  return staleProvider.openPinnedConnection();
-                });
+            redisClient(() -> {
+              assertThat(interleavings.incrementAndGet()).isEqualTo(1);
+              assertThat(
+                      org.springframework.transaction.support.TransactionSynchronizationManager
+                          .isActualTransactionActive())
+                  .isFalse();
+              commitPasswordResetAuthorityChange(
+                  database, dsl, authorities, outbox, sources, accountId);
+              stable.publishCurrent(accountId);
+              return staleProvider.openPinnedConnection();
+            });
         var stale =
             new AccountGameplayDelegationAuthorityProjection(
                 sources, database.manager(), staleRedis);
@@ -998,23 +997,20 @@ class AccountGameplayDelegationRedisIntegrationTest {
         java.util.concurrent.atomic.AtomicBoolean authenticationRefused =
             new java.util.concurrent.atomic.AtomicBoolean();
         var deniedRedis =
-            redisClient(
-                () -> {
-                  deniedAttempts.incrementAndGet();
-                  try {
-                    var unexpectedConnection = denied.connect(ByteArrayCodec.INSTANCE);
-                    unexpectedConnection.close();
-                    throw new AssertionError(
-                        "Invalid fixture credentials unexpectedly authenticated");
-                  } catch (RuntimeException failure) {
-                    assertThat(failure)
-                        .hasRootCauseInstanceOf(
-                            io.lettuce.core.RedisCommandExecutionException.class)
-                        .hasStackTraceContaining("WRONGPASS");
-                    authenticationRefused.set(true);
-                    throw failure;
-                  }
-                });
+            redisClient(() -> {
+              deniedAttempts.incrementAndGet();
+              try {
+                var unexpectedConnection = denied.connect(ByteArrayCodec.INSTANCE);
+                unexpectedConnection.close();
+                throw new AssertionError("Invalid fixture credentials unexpectedly authenticated");
+              } catch (RuntimeException failure) {
+                assertThat(failure)
+                    .hasRootCauseInstanceOf(io.lettuce.core.RedisCommandExecutionException.class)
+                    .hasStackTraceContaining("WRONGPASS");
+                authenticationRefused.set(true);
+                throw failure;
+              }
+            });
         var unavailable =
             new AccountGameplayDelegationAuthorityProjection(
                 sources, database.manager(), deniedRedis);
@@ -1107,10 +1103,8 @@ class AccountGameplayDelegationRedisIntegrationTest {
     try (var connection = writer.connect(ByteArrayCodec.INSTANCE)) {
       var commands = connection.sync();
       assertThat(commands.aclWhoami()).isEqualTo(ACCOUNT_IDENTITY);
-      assertThatThrownBy(
-              () ->
-                  commands.eval(
-                      "return 1", io.lettuce.core.ScriptOutputType.INTEGER, new byte[0][]))
+      assertThatThrownBy(() ->
+              commands.eval("return 1", io.lettuce.core.ScriptOutputType.INTEGER, new byte[0][]))
           .isInstanceOf(io.lettuce.core.RedisCommandExecutionException.class)
           .hasMessageContaining("NOPERM");
       assertThat(commands.ping()).isEqualTo("PONG");
@@ -1345,10 +1339,8 @@ class AccountGameplayDelegationRedisIntegrationTest {
       byte[] malformedIssuerBytes = JSON.writeValueAsBytes(malformedIssuer);
       admin.set(ascii(issuerKey), malformedIssuerBytes);
       int malformedIssuerConnection = writerProvider.openedConnections();
-      assertThatThrownBy(
-              () ->
-                  redis.publishAuthorityProjections(
-                      accountId, newerProjection[0], newerProjection[1]))
+      assertThatThrownBy(() ->
+              redis.publishAuthorityProjections(accountId, newerProjection[0], newerProjection[1]))
           .isInstanceOf(
               AccountGameplayDelegationRedisClient.AccountCoordinationRedisException.class);
       assertThat(writerProvider.trace(malformedIssuerConnection))
@@ -1360,10 +1352,8 @@ class AccountGameplayDelegationRedisIntegrationTest {
 
       admin.pexpire(ascii(issuerKey), 60_000L);
       Long originalIssuerExpiry = admin.pexpiretime(ascii(issuerKey));
-      assertThatThrownBy(
-              () ->
-                  redis.publishAuthorityProjections(
-                      accountId, newerProjection[0], newerProjection[1]))
+      assertThatThrownBy(() ->
+              redis.publishAuthorityProjections(accountId, newerProjection[0], newerProjection[1]))
           .isInstanceOf(
               AccountGameplayDelegationRedisClient.AccountCoordinationRedisException.class);
       assertProjectionBytes(admin, issuerKey, accountKey, initialProjection);
@@ -1405,10 +1395,9 @@ class AccountGameplayDelegationRedisIntegrationTest {
       // A corrupt or expiring stored projection is not permission to replace it.
       byte[] malformedAccountProjection = ascii("{not-a-canonical-projection}");
       admin.set(ascii(accountKey), malformedAccountProjection);
-      assertThatThrownBy(
-              () ->
-                  redis.publishAuthorityProjections(
-                      accountId, initialProjection[0], initialProjection[1]))
+      assertThatThrownBy(() ->
+              redis.publishAuthorityProjections(
+                  accountId, initialProjection[0], initialProjection[1]))
           .isInstanceOf(
               AccountGameplayDelegationRedisClient.AccountCoordinationRedisException.class);
       assertThat(admin.get(ascii(accountKey))).containsExactly(malformedAccountProjection);
@@ -1417,10 +1406,9 @@ class AccountGameplayDelegationRedisIntegrationTest {
       admin.pexpire(ascii(accountKey), 60_000L);
       Long originalAccountProjectionExpiry = admin.pexpiretime(ascii(accountKey));
       assertThat(admin.pttl(ascii(accountKey))).isPositive();
-      assertThatThrownBy(
-              () ->
-                  redis.publishAuthorityProjections(
-                      accountId, initialProjection[0], initialProjection[1]))
+      assertThatThrownBy(() ->
+              redis.publishAuthorityProjections(
+                  accountId, initialProjection[0], initialProjection[1]))
           .isInstanceOf(
               AccountGameplayDelegationRedisClient.AccountCoordinationRedisException.class);
       assertProjectionBytes(admin, issuerKey, accountKey, initialProjection);

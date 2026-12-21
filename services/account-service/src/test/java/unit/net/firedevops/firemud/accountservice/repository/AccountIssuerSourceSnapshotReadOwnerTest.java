@@ -57,12 +57,11 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
   @BeforeEach
   void installTransactionManagerBehavior() {
     when(transactionManager.getTransaction(any()))
-        .thenAnswer(
-            invocation -> {
-              TransactionSynchronizationManager.setActualTransactionActive(true);
-              TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
-              return transactionStatus;
-            });
+        .thenAnswer(invocation -> {
+          TransactionSynchronizationManager.setActualTransactionActive(true);
+          TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
+          return transactionStatus;
+        });
     doAnswer(
             invocation -> {
               clearTransactionMarkers();
@@ -183,14 +182,13 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
         ArgumentCaptor.forClass(TransactionDefinition.class);
     verify(transactionManager, times(6)).getTransaction(definitions.capture());
     assertThat(definitions.getAllValues())
-        .allSatisfy(
-            definition -> {
-              assertThat(definition.getPropagationBehavior())
-                  .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-              assertThat(definition.getIsolationLevel())
-                  .isEqualTo(TransactionDefinition.ISOLATION_SERIALIZABLE);
-              assertThat(definition.isReadOnly()).isFalse();
-            });
+        .allSatisfy(definition -> {
+          assertThat(definition.getPropagationBehavior())
+              .isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+          assertThat(definition.getIsolationLevel())
+              .isEqualTo(TransactionDefinition.ISOLATION_SERIALIZABLE);
+          assertThat(definition.isReadOnly()).isFalse();
+        });
     verify(transactionManager, times(4)).commit(transactionStatus);
     verify(transactionManager, times(2)).rollback(transactionStatus);
   }
@@ -272,13 +270,11 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
     var current = sourceSnapshot(3, Optional.of(latest), Optional.of(latest));
     when(sourceRepository.readExactCanonicalIssuerEvent(
             ISSUER, 1L, selected.eventId(), selected.eventDigest()))
-        .thenAnswer(
-            invocation -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-              assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly())
-                  .isFalse();
-              return new CanonicalIssuerEventReadback(current, selected);
-            });
+        .thenAnswer(invocation -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly()).isFalse();
+          return new CanonicalIssuerEventReadback(current, selected);
+        });
     UUID operation = UUID.randomUUID();
     var result = peer().call(() -> owner.readExactEvent(exactRequest(operation)));
     assertThat(result.authenticatedCallerWorkload()).isEqualTo(CALLER);
@@ -361,15 +357,14 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
             9L,
             null);
     Optional<Event> latest =
-        eventForOutbox.map(
-            sourceEvent ->
-                new Event(
-                    STREAM,
-                    sourceEvent.requestId(),
-                    sequence,
-                    sourceEvent.eventId(),
-                    sourceEvent.eventDigest(),
-                    sourceEvent.canonicalJsonUtf8()));
+        eventForOutbox.map(sourceEvent ->
+            new Event(
+                STREAM,
+                sourceEvent.requestId(),
+                sequence,
+                sourceEvent.eventId(),
+                sourceEvent.eventDigest(),
+                sourceEvent.canonicalJsonUtf8()));
     return new AccountAuthoritySourceEvidenceRepository.CanonicalIssuerSourceSnapshot(
         current, latest);
   }
