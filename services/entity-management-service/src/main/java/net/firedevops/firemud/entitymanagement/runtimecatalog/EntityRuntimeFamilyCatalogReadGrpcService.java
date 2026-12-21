@@ -3,6 +3,8 @@ package net.firedevops.firemud.entitymanagement.runtimecatalog;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
+import java.util.function.Function;
+import net.firedevops.firemud.common.entity.EntityRuntimeFamilyCatalog.Evidence;
 import net.firedevops.firemud.common.entity.EntityRuntimeFamilyCatalog.Request;
 import net.firedevops.firemud.common.entity.EntityRuntimeFamilyCatalogCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -16,12 +18,17 @@ import net.firedevops.firemud.entitymanagement.v1.ReadEntityRuntimeFamilyCatalog
 public final class EntityRuntimeFamilyCatalogReadGrpcService
     extends EntityRuntimeFamilyCatalogReadServiceGrpc
         .EntityRuntimeFamilyCatalogReadServiceImplBase {
-  private final EntityRuntimeFamilyCatalogRepository repository;
+  private final Function<Request, Evidence> ownerRead;
   private final String namespace;
 
   public EntityRuntimeFamilyCatalogReadGrpcService(
       EntityRuntimeFamilyCatalogRepository repository, String namespace) {
-    this.repository = Objects.requireNonNull(repository, "repository");
+    this(Objects.requireNonNull(repository, "repository")::read, namespace);
+  }
+
+  EntityRuntimeFamilyCatalogReadGrpcService(
+      Function<Request, Evidence> ownerRead, String namespace) {
+    this.ownerRead = Objects.requireNonNull(ownerRead, "ownerRead");
     if (!GrpcPeerIdentity.isValidNamespace(namespace))
       throw new IllegalArgumentException("Fixed workload namespace required");
     this.namespace = namespace;
@@ -61,7 +68,7 @@ public final class EntityRuntimeFamilyCatalogReadGrpcService
     }
     ReadEntityRuntimeFamilyCatalogResponse response;
     try {
-      response = EntityRuntimeFamilyCatalogCodec.toResponse(request, repository.read(request));
+      response = EntityRuntimeFamilyCatalogCodec.toResponse(request, ownerRead.apply(request));
     } catch (EntityRuntimeFamilyCatalogRepository.CatalogConflictException
         | IllegalArgumentException invalid) {
       refuse(

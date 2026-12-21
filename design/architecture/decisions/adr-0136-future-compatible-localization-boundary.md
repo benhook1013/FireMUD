@@ -6,9 +6,7 @@ Accepted
 
 ## Implementation Status
 
-Current implementation is partial. Built-in keyed output and renderer locale selection cover a bounded subset of Game Session behavior. Locale-tagged room prose and adjacent-room naming are present on authoritative room views, with some alternate-locale renderer and integration proof. Broader world and item content, first-party browser consumption, creator review workflows, coverage reporting, publication-wide validation, and external localization-tool integration remain future work.
-
-Strict malformed-tag handling and its focused coverage are not yet proven. The already-recorded implementation drift that can select an arbitrary regional sibling also remains. These are implementation obligations within this ADR's boundary, not new product scope.
+Localization covers built-in output and room prose only; broader content, browser consumption, creator workflows, validation, and tool integration are future work, and strict malformed-tag handling and regional-sibling drift remain open. Status and proof: [Player experience tracker](../../project-management/implementation-tracking/player-experience-commands-and-communication.md).
 
 ## Decision Record
 

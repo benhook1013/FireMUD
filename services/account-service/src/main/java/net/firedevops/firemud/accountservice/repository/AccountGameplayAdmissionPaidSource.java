@@ -1,9 +1,12 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import io.grpc.Deadline;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.accountservice.client.StripeHostingSubscriptionObserver;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReadFence;
 import net.firedevops.firemud.accountservice.repository.AccountHostingSubscriptionLifecycleRepository.ReconciliationLimits;
@@ -25,6 +28,7 @@ import tools.jackson.databind.json.JsonMapper;
  * Provider observation runs only outside SQL. This component registers no route or provider write.
  */
 public final class AccountGameplayAdmissionPaidSource {
+  private static final Duration FRESHNESS_LIMIT = Duration.ofSeconds(15);
   private static final JsonMapper BILLING_HINT_JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -33,6 +37,7 @@ public final class AccountGameplayAdmissionPaidSource {
   private static final String BILLING_SCHEMA_VERSION = "account-hosting-subscription-event/v1";
   private final AccountHostingPlanCatalog plans;
   private final Clock clock;
+  private final Duration maxClockSkew;
   private final ReconciliationLimits limits;
   private final AccountHostingSubscriptionLifecyclePolicy policy;
   private final StripeHostingSubscriptionObserver observer;
@@ -42,6 +47,7 @@ public final class AccountGameplayAdmissionPaidSource {
   public AccountGameplayAdmissionPaidSource(
       AccountHostingPlanCatalog plans,
       Clock clock,
+      Duration maxClockSkew,
       ReconciliationLimits limits,
       AccountHostingSubscriptionLifecyclePolicy policy,
       StripeHostingSubscriptionObserver observer,
@@ -49,6 +55,12 @@ public final class AccountGameplayAdmissionPaidSource {
       boolean livemode) {
     this.plans = Objects.requireNonNull(plans);
     this.clock = Objects.requireNonNull(clock);
+    if (maxClockSkew == null
+        || maxClockSkew.isNegative()
+        || maxClockSkew.compareTo(FRESHNESS_LIMIT) >= 0) {
+      throw new IllegalArgumentException("Entitlement clock skew must be in [0, 15 seconds)");
+    }
+    this.maxClockSkew = maxClockSkew;
     this.limits = Objects.requireNonNull(limits);
     this.policy = Objects.requireNonNull(policy);
     this.observer = Objects.requireNonNull(observer);
@@ -59,9 +71,11 @@ public final class AccountGameplayAdmissionPaidSource {
     this.livemode = livemode;
   }
 
-  Preparation prepare(DSLContext exactDsl, String expectedNamespace, UUID tenantId) {
+  Preparation prepare(
+      DSLContext exactDsl, String expectedNamespace, UUID tenantId, ObservationBudget budget) {
     requireNamespace(expectedNamespace);
-    return new Preparation(this, reader(exactDsl).prepareCurrentRead(tenantId));
+    return new Preparation(
+        this, reader(exactDsl).prepareCurrentRead(tenantId, budget != null), budget);
   }
 
   /**
@@ -102,7 +116,17 @@ public final class AccountGameplayAdmissionPaidSource {
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException("Paid NEW observation requires no ambient Account SQL");
     }
-    return new Observation(preparation, observer.observe(preparation.fence.binding()));
+    StripeHostingSubscriptionObserver.Result result =
+        preparation.budget == null
+            ? observer.observe(preparation.fence.binding())
+            : observer.observe(
+                preparation.fence.binding(),
+                preparation.budget.restrict(
+                    preparation.fence.observationLimit(),
+                    preparation.fence.receiptValidUntil(),
+                    clock,
+                    System.nanoTime()));
+    return new Observation(preparation, result);
   }
 
   AccountHostingSubscriptionCurrentReceipt readCurrent(
@@ -112,14 +136,53 @@ public final class AccountGameplayAdmissionPaidSource {
       throw new IllegalStateException("Original paid NEW source observation required");
     }
     var receipt = reader(exactDsl).readCurrent(observation.preparation.fence, observation.result);
+    requireReceiptStillCurrent(receipt);
+    return receipt;
+  }
+
+  CommitDeadline requireReceiptStillCurrent(AccountHostingSubscriptionCurrentReceipt receipt) {
     Instant now = clock.instant();
-    if (receipt.evaluatedAt() == null
-        || receipt.validUntil() == null
-        || now.isBefore(receipt.evaluatedAt())
-        || !now.isBefore(receipt.validUntil())) {
+    Instant evaluatedAt = receipt.evaluatedAt();
+    Instant validUntil = receipt.validUntil();
+    if (evaluatedAt == null || validUntil == null || evaluatedAt.isAfter(now.plus(maxClockSkew))) {
       throw new IllegalStateException("Current paid NEW source has expired");
     }
-    return receipt;
+    Instant freshUntil = evaluatedAt.plus(FRESHNESS_LIMIT.minus(maxClockSkew));
+    Instant deadline = freshUntil.isBefore(validUntil) ? freshUntil : validUntil;
+    if (!now.isBefore(deadline)) {
+      throw new IllegalStateException("Current paid NEW source has expired");
+    }
+    return new CommitDeadline(clock, deadline);
+  }
+
+  static final class CommitDeadline {
+    private final Clock clock;
+    private final Instant deadline;
+
+    private CommitDeadline(Clock clock, Instant deadline) {
+      this.clock = clock;
+      this.deadline = deadline;
+    }
+
+    long toEpochMilli() {
+      return deadline.toEpochMilli();
+    }
+
+    void requireStillCurrent() {
+      requireBefore(clock.instant(), deadline);
+    }
+
+    void requireStillCurrent(long originalLeaseExpiresAtMs) {
+      Instant now = clock.instant();
+      requireBefore(now, deadline);
+      requireBefore(now, Instant.ofEpochMilli(originalLeaseExpiresAtMs));
+    }
+
+    private static void requireBefore(Instant now, Instant cutoff) {
+      if (!now.isBefore(cutoff)) {
+        throw new IllegalStateException("Original paid NEW commit deadline has elapsed");
+      }
+    }
   }
 
   private AccountHostingSubscriptionLifecycleRepository reader(DSLContext exactDsl) {
@@ -139,13 +202,71 @@ public final class AccountGameplayAdmissionPaidSource {
     }
   }
 
+  /** One invocation's monotonic provider deadline, restricted by every exact paid receipt. */
+  static final class ObservationBudget {
+    private final long startedAtNanos;
+    private long deadlineNanos;
+
+    ObservationBudget(long startedAtNanos, long deadlineNanos) {
+      this.startedAtNanos = startedAtNanos;
+      this.deadlineNanos = deadlineNanos;
+    }
+
+    static ObservationBudget fromCutoffs(
+        long startedAtNanos,
+        long sampledAtNanos,
+        Deadline callerDeadline,
+        long wallRemainingNanos) {
+      long wallDeadlineNanos = sampledAtNanos + Math.max(0L, wallRemainingNanos);
+      if (callerDeadline == null) {
+        return new ObservationBudget(startedAtNanos, wallDeadlineNanos);
+      }
+      // The wall bound is conservatively anchored before sampling its clock. The RPC's remaining
+      // time is relative to a new monotonic sample, not to the start of that earlier clock read.
+      long rpcSampledAtNanos = System.nanoTime();
+      long rpcRemainingNanos = callerDeadline.timeRemaining(TimeUnit.NANOSECONDS);
+      long remainingNanos = Math.min(wallDeadlineNanos - rpcSampledAtNanos, rpcRemainingNanos);
+      return new ObservationBudget(startedAtNanos, rpcSampledAtNanos + remainingNanos);
+    }
+
+    long restrict(Duration policyLimit, Instant receiptValidUntil, Clock clock, long nowNanos) {
+      Instant now = clock.instant();
+      if (policyLimit == null
+          || policyLimit.isZero()
+          || policyLimit.isNegative()
+          || receiptValidUntil == null
+          || !now.isBefore(receiptValidUntil)) {
+        throw new IllegalStateException("Paid NEW observation requires current retained bounds");
+      }
+      long elapsed = nowNanos - startedAtNanos;
+      long remaining = deadlineNanos - nowNanos;
+      if (elapsed < 0 || remaining <= 0) {
+        throw new IllegalStateException("Paid NEW observation deadline expired");
+      }
+      // Compare durations first so large retained values never overflow nanosecond conversion.
+      Duration timeLeft = Duration.ofNanos(remaining);
+      Duration policyLeft = policyLimit.minusNanos(elapsed);
+      Duration receiptLeft = Duration.between(now, receiptValidUntil);
+      if (policyLeft.compareTo(timeLeft) <= 0) timeLeft = policyLeft.minusNanos(1);
+      if (receiptLeft.compareTo(timeLeft) <= 0) timeLeft = receiptLeft.minusNanos(1);
+      if (timeLeft.isZero() || timeLeft.isNegative()) {
+        throw new IllegalStateException("Paid NEW observation deadline expired");
+      }
+      deadlineNanos = nowNanos + timeLeft.toNanos();
+      return deadlineNanos;
+    }
+  }
+
   static final class Preparation {
     private final AccountGameplayAdmissionPaidSource owner;
     private final ReadFence fence;
+    private final ObservationBudget budget;
 
-    private Preparation(AccountGameplayAdmissionPaidSource owner, ReadFence fence) {
+    private Preparation(
+        AccountGameplayAdmissionPaidSource owner, ReadFence fence, ObservationBudget budget) {
       this.owner = owner;
       this.fence = Objects.requireNonNull(fence);
+      this.budget = budget;
     }
   }
 

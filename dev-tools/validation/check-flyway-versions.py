@@ -13,12 +13,34 @@ from pathlib import Path
 
 VERSION_RE = re.compile(r"^V(?P<version>[0-9]+(?:[._][0-9]+)*)__.+\.(?:java|sql)$")
 MIGRATION_PATH_RE = re.compile(r"^services/([^/]+)/src/main/(?:resources|java)/db/migration/")
+RECOVERY_PROJECT = "recovery-controller-service"
+RECOVERY_MIGRATION_ROOT = f"services/{RECOVERY_PROJECT}/src/main/resources/db/recovery-control-migration/"
 RUNTIME_DEPENDENCY_RE = re.compile(
     r'(?:implementation|api|runtimeOnly)\s*\(\s*project\(\s*":([^\"]+)"'
     r'|dependencies\.add\(\s*"(?:implementation|api|runtimeOnly)"\s*,\s*project\.project\(\s*":([^\"]+)"'
 )
 PLUGIN_RE = re.compile(r'(?:\bid|pluginManager\.apply)\(\s*"([^\"]+)"\s*\)')
 Snapshot = dict[str, bytes]
+
+# ADR 0185: the owner approved these pre-v1 Account PG19 guard updates for
+# clean, reseeded databases. This is not a runtime Flyway checksum exemption.
+ACCOUNT_MIGRATION_ROOT = "services/account-service/src/main/resources/db/migration/"
+PG19_GUARD_UPDATES = {
+    ACCOUNT_MIGRATION_ROOT + "V146__account_original_ack_pg18_fresh_insert.sql": (
+        (b"        OR current_setting('server_version_num')::integer >= 190000 THEN\n",
+         b"        OR current_setting('server_version_num')::integer >= 200000 THEN\n"),
+        (b"    IF version_num < 180000 OR version_num >= 190000\n",
+         b"    IF version_num < 180000 OR version_num >= 200000\n"),
+        (b"        RAISE EXCEPTION 'PostgreSQL 18 required for Account fresh original-ACK insert convergence';\n",
+         b"        RAISE EXCEPTION 'PostgreSQL 18 or 19 required for Account fresh original-ACK insert convergence';\n"),
+        (b"        RAISE EXCEPTION 'Supported durable PostgreSQL 18 primary required for Account acknowledgement receipt'\n",
+         b"        RAISE EXCEPTION 'A durable PostgreSQL 18 or 19 primary with fsync enabled is required for Account acknowledgement receipt'\n"),
+    ),
+    ACCOUNT_MIGRATION_ROOT + "V1013__account_original_ack_pg18_historical_recovery.sql": (
+        (b"            AND current_setting('server_version_num')::integer < 190000))\n",
+         b"            AND current_setting('server_version_num')::integer < 200000))\n"),
+    ),
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -40,20 +62,37 @@ def version_label(version_key: tuple[int, ...]) -> str:
     return ".".join(str(part) for part in version_key)
 
 
+def migration_project(path: str) -> str | None:
+    if path.startswith(RECOVERY_MIGRATION_ROOT) and path.endswith(".sql"):
+        return RECOVERY_PROJECT
+    match = MIGRATION_PATH_RE.match(path)
+    return match.group(1) if match else None
+
+
 def relevant_path(path: str) -> bool:
-    return bool(MIGRATION_PATH_RE.match(path)) or (
+    return migration_project(path) is not None or (
         path.startswith("services/")
         and (path.endswith("/build.gradle.kts") or re.search(r"/src/main/resources/application[^/]*\.ya?ml$", path))
     ) or (path.startswith("buildSrc/") and path.endswith((".kt", ".kts")))
 
 
 def current_snapshot(repo_root: Path) -> Snapshot:
+    if (repo_root / RECOVERY_MIGRATION_ROOT).is_symlink():
+        raise ValueError(f"Recovery migration root must be a directory: {RECOVERY_MIGRATION_ROOT}")
     paths = [*repo_root.glob("services/*/build.gradle.kts"),
              *repo_root.glob("services/*/src/main/resources/application*.y*ml"),
              *repo_root.glob("services/*/src/main/resources/db/migration/**/*"),
              *repo_root.glob("services/*/src/main/java/db/migration/**/*"),
+             *repo_root.glob(RECOVERY_MIGRATION_ROOT + "**/*.sql"),
              *repo_root.glob("buildSrc/**/*.kt"), *repo_root.glob("buildSrc/**/*.kts")]
-    return {path.relative_to(repo_root).as_posix(): path.read_bytes() for path in paths if path.is_file()}
+    snapshot = {}
+    for path in paths:
+        name = path.relative_to(repo_root).as_posix()
+        if migration_project(name) == RECOVERY_PROJECT and path.is_symlink():
+            raise ValueError(f"Recovery migration must be a regular file: {name}")
+        if path.is_file():
+            snapshot[name] = path.read_bytes()
+    return snapshot
 
 
 def git(repo_root: Path, *args: str) -> bytes:
@@ -73,18 +112,31 @@ def parent_snapshot(repo_root: Path, base_ref: str) -> Snapshot:
         raise ValueError(f"immutable receiving parent commit is unavailable: {base_ref}; fetch that exact SHA") from error
     if commit.lower() != base_ref.lower():
         raise ValueError("--base-ref must identify a commit directly")
-    paths = git(repo_root, "ls-tree", "-r", "--name-only", commit, "services", "buildSrc").decode().splitlines()
-    return {path: git(repo_root, "show", f"{commit}:{path}") for path in paths if relevant_path(path)}
+    tree = git(repo_root, "ls-tree", "-r", "-z", commit, "services", "buildSrc")
+    snapshot = {}
+    for entry in tree.decode("utf-8", errors="surrogateescape").split("\0"):
+        if not entry:
+            continue
+        metadata, path = entry.split("\t", 1)
+        symlink = metadata.split(" ", 1)[0] == "120000"
+        if symlink and path == RECOVERY_MIGRATION_ROOT.rstrip("/"):
+            raise ValueError(f"Recovery migration root must be a directory: {path}")
+        if not relevant_path(path):
+            continue
+        if symlink and migration_project(path) == RECOVERY_PROJECT:
+            raise ValueError(f"Recovery migration must be a regular file: {path}")
+        snapshot[path] = git(repo_root, "show", f"{commit}:{path}")
+    return snapshot
 
 
 def discover_migration_files(snapshot: Snapshot) -> list[MigrationFile]:
     discovered = []
     for path in sorted(snapshot):
-        project_match = MIGRATION_PATH_RE.match(path)
+        project = migration_project(path)
         version_match = VERSION_RE.match(Path(path).name)
-        if project_match and version_match:
+        if project and version_match:
             text = version_match.group("version")
-            discovered.append(MigrationFile(path, project_match.group(1), text, normalize_version(text)))
+            discovered.append(MigrationFile(path, project, text, normalize_version(text)))
     return discovered
 
 
@@ -146,10 +198,28 @@ def effective_sets(snapshot: Snapshot) -> tuple[dict[str, list[MigrationFile]], 
     return grouped, migrations
 
 
+def is_pre_v1_pg19_guard_update(path: str, before: bytes, after: bytes) -> bool:
+    substitutions = PG19_GUARD_UPDATES.get(path)
+    if substitutions is None:
+        return False
+    expected = before
+    for old, new in substitutions:
+        if expected.count(old) != 1:
+            return False
+        expected = expected.replace(old, new, 1)
+    return expected == after
+
+
 def collect_issues(current: Snapshot, parent: Snapshot | None) -> tuple[list[str], int, int]:
     grouped, migrations = effective_sets(current)
     parent_grouped, parent_migrations = effective_sets(parent) if parent is not None else ({}, [])
-    issues = []
+    issues = [
+        f"Recovery migration must use {RECOVERY_MIGRATION_ROOT}: {path}"
+        for path in sorted(current)
+        if migration_project(path) == RECOVERY_PROJECT
+        and not path.startswith(RECOVERY_MIGRATION_ROOT)
+        and path.endswith((".java", ".sql"))
+    ]
     for project, items in sorted(grouped.items()):
         seen: dict[tuple[int, ...], MigrationFile] = {}
         for item in items:
@@ -177,11 +247,15 @@ def collect_issues(current: Snapshot, parent: Snapshot | None) -> tuple[list[str
             if item.path not in current_paths:
                 issues.append(f"services/{project}: historical effective migration no longer applied: {item.path}")
 
-    # Treat parent histories conservatively as applied; never rewrite their names/checksums.
+    # Preserve applied history except for the exact two pre-v1 guard updates above.
     for item in parent_migrations:
         if item.path not in current:
             issues.append(f"historical migration removed or renamed: {item.path}")
-        elif parent is not None and current[item.path] != parent[item.path]:
+        elif (
+            parent is not None
+            and current[item.path] != parent[item.path]
+            and not is_pre_v1_pg19_guard_update(item.path, parent[item.path], current[item.path])
+        ):
             issues.append(f"historical migration content changed: {item.path}")
     return issues, len(grouped), len(migrations)
 
@@ -262,6 +336,22 @@ def run_self_test() -> None:
     check("removed history", {path: data for path, data in history.items() if path != local + "V1__init.sql"}, history, "removed or renamed")
     check("java/sql duplicate", {**history, "services/example-service/src/main/java/db/migration/V1__dup.java": b"// dup"}, history, "duplicate version V1")
 
+    for path, substitutions in PG19_GUARD_UPDATES.items():
+        prior = {**history, path: b"-- Account fixture\n" + b"".join(old for old, _ in substitutions)}
+        updated = {**history, path: b"-- Account fixture\n" + b"".join(new for _, new in substitutions)}
+        altered = {**updated, path: updated[path] + b"-- unrelated edit\n"}
+        changed = f"historical migration content changed: {path}"
+        check("approved pre-v1 PG19 guard update", updated, prior, None)
+        check("unrelated edit to excepted migration", altered, prior, changed)
+        check("rollback of excepted migration", prior, updated, changed)
+        check("removed excepted migration", history, prior, f"historical migration removed or renamed: {path}")
+        check("guard-only update to wrong path", {**history, local + "V9999__other.sql": updated[path]},
+              {**history, local + "V9999__other.sql": prior[path]}, "historical migration content changed")
+        # A repeated matching fragment is not an approved original migration.
+        duplicated = {**history, path: prior[path] + substitutions[0][0]}
+        check("ambiguous prior guard text", {**updated, path: updated[path] + substitutions[0][1]},
+              duplicated, changed)
+
     # Exercise the actual composed convention wiring and exclude test-only dependencies.
     conventions = {
         "buildSrc/build.gradle.kts": b'id = "base"\nimplementationClass = "example.Base"\nid = "composed"\nimplementationClass = "example.Composed"',
@@ -292,9 +382,30 @@ def run_self_test() -> None:
             or any("services/second-service:" in issue for issue in membership_issues)):
         raise AssertionError(f"one adopter removal affected the wrong project histories: {membership_issues}")
 
+    journal = RECOVERY_MIGRATION_ROOT + "V3__journál.sql"
+    recovery_history = {journal: b"-- journal\n"}
+    check("duplicate versions in the dedicated Recovery location", {
+        **recovery_history, RECOVERY_MIGRATION_ROOT + "V3_0__duplicate.sql": b"-- duplicate",
+    }, None, "duplicate version V3 in")
+    foreign_journal = journal.replace(RECOVERY_PROJECT, "example-service")
+    if discover_migration_files({foreign_journal: b"-- unrelated"}):
+        raise AssertionError("another service's similarly named directory is outside the Recovery location")
+    check("changing historical Recovery migration bytes", {journal: b"-- changed\n"},
+          recovery_history, f"historical migration content changed: {journal}")
+    check("moving a historical Recovery migration", {
+        journal.replace("recovery-control-migration", "migration"): recovery_history[journal],
+    }, recovery_history, f"historical migration removed or renamed: {journal}")
+    forward_recovery = RECOVERY_MIGRATION_ROOT + "V4__receipt_index.sql"
+    check("misplaced forward Recovery migration", {
+        **recovery_history, forward_recovery.replace("recovery-control-migration", "migration"): b"-- index",
+    }, recovery_history, "Recovery migration must use")
+    check("forward Recovery migration in the dedicated directory", {
+        **recovery_history, forward_recovery: b"-- index",
+    }, recovery_history, None)
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        for path, data in history.items():
+        for path, data in {**history, **recovery_history}.items():
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
@@ -304,12 +415,45 @@ def run_self_test() -> None:
         base = git(root, "rev-parse", "HEAD").decode().strip()
         make_fixture(root, [local + "V2__new.sql"])
         check("immutable git parent and worktree addition", current_snapshot(root), parent_snapshot(root, base), "frontier V1002")
+        make_fixture(root, [RECOVERY_MIGRATION_ROOT + "V2__low.sql"])
+        check("immutable parent includes the dedicated Recovery frontier",
+              current_snapshot(root), parent_snapshot(root, base),
+              "V2__low.sql (V2) must exceed effective parent frontier V3")
         try:
             parent_snapshot(root, "HEAD")
         except ValueError:
             pass
         else:
             raise AssertionError("mutable base ref was accepted")
+        alias = root / (RECOVERY_MIGRATION_ROOT + "V4__alias.sql")
+        alias.symlink_to(Path(journal).name)
+        git(root, "add", "--", str(alias))
+        git(root, "-c", "user.name=Flyway fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "linked migration")
+        linked_base = git(root, "rev-parse", "HEAD").decode().strip()
+        for snapshot in (lambda: current_snapshot(root), lambda: parent_snapshot(root, linked_base)):
+            try:
+                snapshot()
+            except ValueError as error:
+                if "Recovery migration must be a regular file" not in str(error):
+                    raise
+            else:
+                raise AssertionError("Recovery migration symlink was accepted")
+
+        directory = root / RECOVERY_MIGRATION_ROOT
+        redirected = directory.rename(root / "redirected-recovery-migrations")
+        directory.symlink_to(redirected, target_is_directory=True)
+        git(root, "add", "-A", "--", RECOVERY_MIGRATION_ROOT.rstrip("/"))
+        git(root, "-c", "user.name=Flyway fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "linked migration root")
+        linked_base = git(root, "rev-parse", "HEAD").decode().strip()
+        for snapshot in (lambda: current_snapshot(root), lambda: parent_snapshot(root, linked_base)):
+            try:
+                snapshot()
+            except ValueError as error:
+                if "Recovery migration root must be a directory" not in str(error):
+                    raise
+            else:
+                raise AssertionError("Recovery migration root symlink was accepted")
 
     with tempfile.TemporaryDirectory() as tmp:
         git(Path(tmp), "init", "-q")

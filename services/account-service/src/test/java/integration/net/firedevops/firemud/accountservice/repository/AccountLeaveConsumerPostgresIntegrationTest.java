@@ -110,12 +110,11 @@ class AccountLeaveConsumerPostgresIntegrationTest {
         c.in(status -> c.hosting.lifecycleRepository().prepareCurrentRead(c.scope.tenantId()));
     var freshObserved = c.hosting.observer().observe(freshFence.binding());
     var snapshot =
-        c.in(
-            status ->
-                c.snapshots.requalifyPaidAcquisition(
-                    c.scope.accountId(),
-                    c.scope.tenantId(),
-                    c.hosting.lifecycleRepository().readCurrent(freshFence, freshObserved)));
+        c.in(status ->
+            c.snapshots.requalifyPaidAcquisition(
+                c.scope.accountId(),
+                c.scope.tenantId(),
+                c.hosting.lifecycleRepository().readCurrent(freshFence, freshObserved)));
     assertThat(snapshot.issuanceFence()).isEqualTo("2");
     var retained =
         c.in(status -> c.outbox.findEvent(c.stream(), previousSequence + 1L).orElseThrow());
@@ -129,12 +128,11 @@ class AccountLeaveConsumerPostgresIntegrationTest {
         .isEqualTo(snapshot.membershipAuthorityGeneration());
     assertThat(c.securityRows()).isEqualTo(securityBefore);
     var replay =
-        c.in(
-            status ->
-                c.snapshots.requalifyPaidAcquisition(
-                    c.scope.accountId(),
-                    c.scope.tenantId(),
-                    c.hosting.lifecycleRepository().readCurrent(freshFence, freshObserved)));
+        c.in(status ->
+            c.snapshots.requalifyPaidAcquisition(
+                c.scope.accountId(),
+                c.scope.tenantId(),
+                c.hosting.lifecycleRepository().readCurrent(freshFence, freshObserved)));
     assertThat(replay).isEqualTo(snapshot);
     Long replaySequence =
         c.in(status -> c.outbox.readCheckpoint(c.stream()).orElseThrow().outboxSequence());
@@ -175,11 +173,10 @@ class AccountLeaveConsumerPostgresIntegrationTest {
                     intent.requestId())
                 .get(0, Long.class))
         .isEqualTo(2L);
-    assertThatThrownBy(
-            () ->
-                c.hosting
-                    .transaction()
-                    .executeWithoutResult(status -> issuance.beginPending(c.intent(before))))
+    assertThatThrownBy(() ->
+            c.hosting
+                .transaction()
+                .executeWithoutResult(status -> issuance.beginPending(c.intent(before))))
         .isInstanceOf(AccountGameplayDelegationIssuanceRepository.StaleAuthorityException.class);
 
     var pendingBefore =
@@ -189,17 +186,15 @@ class AccountLeaveConsumerPostgresIntegrationTest {
                 "SELECT row_to_json(p)::text AS image, xmin::text AS row_xmin FROM account_gameplay_delegation_issuance_operations p WHERE request_id = ?",
                 intent.requestId())
             .intoMap();
-    assertThatThrownBy(
-            () ->
-                c.hosting
-                    .transaction()
-                    .executeWithoutResult(
-                        status ->
-                            c.hosting
-                                .dsl()
-                                .execute(
-                                    "UPDATE account_gameplay_delegation_issuance_operations SET issuance_fence = 1, issuance_fence_source_version = 1 WHERE request_id = ?",
-                                    intent.requestId())))
+    assertThatThrownBy(() ->
+            c.hosting
+                .transaction()
+                .executeWithoutResult(status ->
+                    c.hosting
+                        .dsl()
+                        .execute(
+                            "UPDATE account_gameplay_delegation_issuance_operations SET issuance_fence = 1, issuance_fence_source_version = 1 WHERE request_id = ?",
+                            intent.requestId())))
         .rootCause()
         .isInstanceOf(org.postgresql.util.PSQLException.class)
         .hasMessageContaining("Account gameplay delegation authority snapshot is stale or missing");
@@ -336,55 +331,50 @@ class AccountLeaveConsumerPostgresIntegrationTest {
               now.plusSeconds(120).toString());
       hosting
           .transaction()
-          .executeWithoutResult(
-              status -> {
-                var source = fresh.read(hosting.tenantId()).orElseThrow();
-                sources.initializeIssuerIfAbsent("firemud-account-service");
-                generations.initialize(
-                    AccountAuthorityGenerationRepository.AuthorityScope.membership(
-                        player.getAccountUuid(), hosting.tenantId()));
-                scopes.insertCanonical(
-                    player.getId(),
-                    scope,
-                    new VerifiedTenantProvenance(
-                        null,
-                        TenantProvenanceKind.FRESH_GAME_DESIGN,
-                        source.operationId(),
-                        source.evidenceDigest()));
-                operations.insertCanonicalIntent(requestId, scope, CALLER);
-              });
+          .executeWithoutResult(status -> {
+            var source = fresh.read(hosting.tenantId()).orElseThrow();
+            sources.initializeIssuerIfAbsent("firemud-account-service");
+            generations.initialize(
+                AccountAuthorityGenerationRepository.AuthorityScope.membership(
+                    player.getAccountUuid(), hosting.tenantId()));
+            scopes.insertCanonical(
+                player.getId(),
+                scope,
+                new VerifiedTenantProvenance(
+                    null,
+                    TenantProvenanceKind.FRESH_GAME_DESIGN,
+                    source.operationId(),
+                    source.evidenceDigest()));
+            operations.insertCanonicalIntent(requestId, scope, CALLER);
+          });
       fence =
           Objects.requireNonNull(
               in(status -> hosting.lifecycleRepository().prepareCurrentRead(hosting.tenantId())));
       observed = hosting.observer().observe(fence.binding());
       hosting
           .transaction()
-          .executeWithoutResult(
-              status -> {
-                var receipt = hosting.lifecycleRepository().readCurrent(fence, observed);
-                operations.bindCanonicalPolicyEvidence(
-                    requestId,
-                    scope,
-                    CALLER,
-                    receipt.allowPublicJoin(),
-                    receipt.entitlementVersion() + (wrongPolicy ? 1 : 0));
-              });
+          .executeWithoutResult(status -> {
+            var receipt = hosting.lifecycleRepository().readCurrent(fence, observed);
+            operations.bindCanonicalPolicyEvidence(
+                requestId,
+                scope,
+                CALLER,
+                receipt.allowPublicJoin(),
+                receipt.entitlementVersion() + (wrongPolicy ? 1 : 0));
+          });
     }
 
     private AccountJoinOperationRepository.CanonicalJoinTerminalProof commit(
         StripeHostingSubscriptionObserver.Result result) {
       return Objects.requireNonNull(
-          in(
-              status ->
-                  coordinator.commitPaidCanonicalFirstJoin(
-                      scope, requestId, CALLER, hosting.lifecycleRepository(), fence, result)));
+          in(status ->
+              coordinator.commitPaidCanonicalFirstJoin(
+                  scope, requestId, CALLER, hosting.lifecycleRepository(), fence, result)));
     }
 
     private AccountAuthoritySourceEvidenceRepository.IssuerAccountSourceSnapshot currentSources() {
-      return in(
-          status ->
-              sources.readCurrentIssuerAccountSources(
-                  "firemud-account-service", scope.accountId()));
+      return in(status ->
+          sources.readCurrentIssuerAccountSources("firemud-account-service", scope.accountId()));
     }
 
     private List<Map<String, Object>> securityRows() {
@@ -405,24 +395,22 @@ class AccountLeaveConsumerPostgresIntegrationTest {
       String next = UUID.randomUUID().toString();
       hosting
           .transaction()
-          .executeWithoutResult(
-              status -> {
-                operations.lockAccount(
-                    hosting
-                        .dsl()
-                        .fetchSingle(
-                            "SELECT id FROM accounts WHERE account_uuid = ?", scope.accountId())
-                        .get(0, Long.class));
-                operations.insertCanonicalIntent(next, scope, CALLER);
-                var receipt = hosting.lifecycleRepository().readCurrent(fence, observed);
-                operations.bindCanonicalPolicyEvidence(
-                    next, scope, CALLER, receipt.allowPublicJoin(), receipt.entitlementVersion());
-              });
+          .executeWithoutResult(status -> {
+            operations.lockAccount(
+                hosting
+                    .dsl()
+                    .fetchSingle(
+                        "SELECT id FROM accounts WHERE account_uuid = ?", scope.accountId())
+                    .get(0, Long.class));
+            operations.insertCanonicalIntent(next, scope, CALLER);
+            var receipt = hosting.lifecycleRepository().readCurrent(fence, observed);
+            operations.bindCanonicalPolicyEvidence(
+                next, scope, CALLER, receipt.allowPublicJoin(), receipt.entitlementVersion());
+          });
       var restored =
-          in(
-              status ->
-                  coordinator.commitCanonicalJoin(
-                      scope, next, CALLER, hosting.lifecycleRepository(), fence, observed));
+          in(status ->
+              coordinator.commitCanonicalJoin(
+                  scope, next, CALLER, hosting.lifecycleRepository(), fence, observed));
       assertThat(restored.membershipVersion()).isEqualTo(4L);
     }
 

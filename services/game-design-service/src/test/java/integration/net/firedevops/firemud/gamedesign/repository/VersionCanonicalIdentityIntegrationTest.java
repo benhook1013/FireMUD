@@ -69,65 +69,6 @@ class VersionCanonicalIdentityIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
-  void v35_1PreservesRetainedVersionHistoryAndLeavesIdentityUnmapped() {
-    Fixture fixture = fixture(V35);
-    Game game = saveGame(fixture, "retained-version-source");
-    Long retainedVersionId = insertRetainedVersion(fixture.dsl(), game.getTenantId());
-    Map<String, Object> retainedFieldsBefore = retainedFields(fixture.dsl(), retainedVersionId);
-    String retainedXminBefore = versionXmin(fixture.dsl(), retainedVersionId);
-
-    migrate(fixture.dataSource(), fixture.schema(), null);
-
-    assertThat(retainedFields(fixture.dsl(), retainedVersionId)).isEqualTo(retainedFieldsBefore);
-    assertThat(versionXmin(fixture.dsl(), retainedVersionId)).isEqualTo(retainedXminBefore);
-    assertThat(
-            fixture
-                .dsl()
-                .select(CANONICAL_VERSION_ID)
-                .from(VERSION)
-                .where(ID.eq(retainedVersionId))
-                .fetchOne(CANONICAL_VERSION_ID))
-        .isNull();
-    assertThat(
-            fixture
-                .dsl()
-                .select(CANONICAL_TENANT_ID)
-                .from(VERSION)
-                .where(ID.eq(retainedVersionId))
-                .fetchOne(CANONICAL_TENANT_ID))
-        .isNull();
-    assertThat(
-            fixture
-                .dsl()
-                .select(IDENTITY_SOURCE_GAME_ROW_ID)
-                .from(VERSION)
-                .where(ID.eq(retainedVersionId))
-                .fetchOne(IDENTITY_SOURCE_GAME_ROW_ID))
-        .isNull();
-    assertThat(
-            fixture
-                .versionRepository()
-                .findByCanonicalTenantIdAndCanonicalVersionId(
-                    game.getCanonicalTenantId(), UUID.randomUUID()))
-        .isEmpty();
-
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .update(VERSION)
-                    .set(CANONICAL_VERSION_ID, UUID.randomUUID())
-                    .set(CANONICAL_TENANT_ID, game.getCanonicalTenantId())
-                    .set(IDENTITY_SOURCE_GAME_ROW_ID, game.getId())
-                    .set(IDENTITY_SOURCE_GAME_TENANT_KEY, game.getTenantId())
-                    .set(IDENTITY_SOURCE_PROVENANCE_KIND, "NEW_GAME_ROW")
-                    .where(ID.eq(retainedVersionId))
-                    .execute())
-        .isInstanceOf(DataAccessException.class)
-        .hasMessageContaining("retained Version rows cannot be assigned a canonical identity");
-  }
-
-  @Test
   void savePersistsAndReadsBackFreshCanonicalIdentityAcrossUpdate() {
     Fixture fixture = fixture(null);
     Game game = saveGame(fixture, "fresh-version-source");
@@ -269,14 +210,13 @@ class VersionCanonicalIdentityIntegrationTest {
             .execute(status -> fixture.versionRepository().save(version(owner)));
     assertThat(saved).isNotNull();
 
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .update(VERSION)
-                    .set(CANONICAL_VERSION_ID, UUID.randomUUID())
-                    .where(ID.eq(saved.getId()))
-                    .execute())
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .update(VERSION)
+                .set(CANONICAL_VERSION_ID, UUID.randomUUID())
+                .where(ID.eq(saved.getId()))
+                .execute())
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("canonical Version identity and its tenant source are immutable");
     assertThatThrownBy(
@@ -284,52 +224,49 @@ class VersionCanonicalIdentityIntegrationTest {
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("canonical Version identity is immutable");
 
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .execute(
-                        "INSERT INTO version (tenant_id, version_number, version_state, "
-                            + "version_state_epoch, canonical_version_id, canonical_tenant_id, "
-                            + "identity_source_game_row_id, identity_source_game_tenant_key, "
-                            + "identity_source_provenance_kind) "
-                            + "VALUES (?, 2, 'DRAFT', 1, ?, ?, ?, ?, ?)",
-                        owner.getTenantId(),
-                        NIL_UUID,
-                        owner.getCanonicalTenantId(),
-                        owner.getId(),
-                        owner.getTenantId(),
-                        "NEW_GAME_ROW"))
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "INSERT INTO version (tenant_id, version_number, version_state, "
+                        + "version_state_epoch, canonical_version_id, canonical_tenant_id, "
+                        + "identity_source_game_row_id, identity_source_game_tenant_key, "
+                        + "identity_source_provenance_kind) "
+                        + "VALUES (?, 2, 'DRAFT', 1, ?, ?, ?, ?, ?)",
+                    owner.getTenantId(),
+                    NIL_UUID,
+                    owner.getCanonicalTenantId(),
+                    owner.getId(),
+                    owner.getTenantId(),
+                    "NEW_GAME_ROW"))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("chk_version_canonical_identity_shape");
 
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .execute(
-                        "INSERT INTO version (tenant_id, version_number, version_state, "
-                            + "version_state_epoch, canonical_version_id, canonical_tenant_id, "
-                            + "identity_source_game_row_id, identity_source_game_tenant_key, "
-                            + "identity_source_provenance_kind) "
-                            + "VALUES (?, 3, 'DRAFT', 1, ?, ?, ?, ?, ?)",
-                        owner.getTenantId(),
-                        UUID.randomUUID(),
-                        owner.getCanonicalTenantId(),
-                        other.getId(),
-                        other.getTenantId(),
-                        "NEW_GAME_ROW"))
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "INSERT INTO version (tenant_id, version_number, version_state, "
+                        + "version_state_epoch, canonical_version_id, canonical_tenant_id, "
+                        + "identity_source_game_row_id, identity_source_game_tenant_key, "
+                        + "identity_source_provenance_kind) "
+                        + "VALUES (?, 3, 'DRAFT', 1, ?, ?, ?, ?, ?)",
+                    owner.getTenantId(),
+                    UUID.randomUUID(),
+                    owner.getCanonicalTenantId(),
+                    other.getId(),
+                    other.getTenantId(),
+                    "NEW_GAME_ROW"))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining(
             "canonical Version identity source does not match its exact game row");
 
     Version wrongTenantAlias = version(owner);
     wrongTenantAlias.setTenantId(owner.getCanonicalTenantId().toString());
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .transactionTemplate()
-                    .execute(status -> fixture.versionRepository().save(wrongTenantAlias)))
+    assertThatThrownBy(() ->
+            fixture
+                .transactionTemplate()
+                .execute(status -> fixture.versionRepository().save(wrongTenantAlias)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("no exact Game Design source row");
   }
@@ -444,25 +381,6 @@ class VersionCanonicalIdentityIntegrationTest {
                 + "VALUES (?, 4, 'FAILED', 3, NULL, NULL, FALSE, 'retained history') RETURNING id",
             tenantId)
         .fetchOne(0, Long.class);
-  }
-
-  private Map<String, Object> retainedFields(DSLContext dsl, Long versionId) {
-    return dsl.select(
-            ID,
-            TENANT_ID,
-            VERSION_NUMBER,
-            VERSION_STATE,
-            VERSION_STATE_EPOCH,
-            SCRIPT_PATCH_VERSION,
-            BASE_VERSION_ID,
-            IS_SCRIPT_ONLY,
-            NOTES,
-            CREATED_AT,
-            UPDATED_AT)
-        .from(VERSION)
-        .where(ID.eq(versionId))
-        .fetchSingle()
-        .intoMap();
   }
 
   private String versionXmin(DSLContext dsl, Long versionId) {

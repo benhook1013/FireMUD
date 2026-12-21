@@ -49,6 +49,9 @@ service GameSessionControlPlaneService {
   rpc GetCanonicalGameInstanceLaunchAssociation(
       GetCanonicalGameInstanceLaunchAssociationRequest)
       returns (GetCanonicalGameInstanceLaunchAssociationResponse);
+  // Private Game Design verifier; no launch evidence is returned to this caller.
+  rpc VerifyPendingWorldLaunchRead(GetCanonicalGameInstanceLaunchAssociationRequest)
+      returns (VerifyPendingWorldLaunchReadResponse);
   // Fixed default-off run-owned fixture allocation read; exact World workload only.
   rpc GetRunOwnedFixtureLaunchAssociation(GetRunOwnedFixtureLaunchAssociationRequest)
       returns (GetRunOwnedFixtureLaunchAssociationResponse);
@@ -630,6 +633,10 @@ message GetCanonicalGameInstanceLaunchAssociationRequest {
   string expected_owner_mutation_id = 12;
   string expected_owner_attempt_id = 13;
   int64 expected_owner_fence = 14;
+}
+
+message VerifyPendingWorldLaunchReadResponse {
+  string read_request_id = 1;
 }
 
 message GetCanonicalGameInstanceLaunchAssociationResponse {

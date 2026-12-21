@@ -79,7 +79,7 @@ jobs:
       CLIENT_IMAGE: ghcr.io/benhook1013/minio-client:build-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: audit
 
@@ -87,6 +87,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - name: Configure Docker Hub mirror
+        uses: ./.github/actions/docker-hub-mirror
 
       - name: Set up canonical Python
         uses: ./.github/actions/setup-python

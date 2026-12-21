@@ -6,18 +6,11 @@ import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.ExpiredWorldSelectionException;
-import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.StaleWorldSelectionException;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.UnknownWorldSelectorException;
-import net.firedevops.firemud.gamesession.command.text.GameplayWorldCatalog.AuthorityPointerUnavailableException;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
-import net.firedevops.firemud.gamesession.presentation.BriefRenderPolicy;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
-import net.firedevops.firemud.gamesession.presentation.PlayerOutputKind;
-import net.firedevops.firemud.gamesession.presentation.ReplayPolicy;
-import net.firedevops.firemud.gamesession.presentation.TextMessageOutput;
-import net.firedevops.firemud.gamesession.repository.PreV1CanonicalPlayAdmissionOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import org.springframework.beans.factory.ObjectProvider;
@@ -31,19 +24,16 @@ public final class AuthenticatedDirectTextCommandReceiver {
   private final ObjectProvider<InitialGameplayLoginOwner> logins;
   private final ObjectProvider<DirectTextWorldSelectionService> selections;
   private final ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies;
-  private final ObjectProvider<PreV1CanonicalPlayAdmissionOwner> admissions;
 
   public AuthenticatedDirectTextCommandReceiver(
       AuthenticatedDirectTextSessions sessions,
       ObjectProvider<InitialGameplayLoginOwner> logins,
       ObjectProvider<DirectTextWorldSelectionService> selections,
-      ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies,
-      ObjectProvider<PreV1CanonicalPlayAdmissionOwner> admissions) {
+      ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies) {
     this.sessions = sessions;
     this.logins = logins;
     this.selections = selections;
     this.lobbies = lobbies;
-    this.admissions = admissions;
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
@@ -80,17 +70,14 @@ public final class AuthenticatedDirectTextCommandReceiver {
               || request.worldSelector() == null
               || request.worldSelector().isBlank())
             yield failure("INVALID_ARGUMENT", "Usage: REALMS <world>");
-          yield connection.withLogin(
-              (original, result) -> {
-                if (connection.menu == null)
-                  return failure("INVALID_ARGUMENT", "Run WORLDS before REALMS <world>");
-                connection.selectedScope =
-                    required(lobbies)
-                        .realms(
-                            original, result, connection, connection.menu, request.worldSelector());
-                var realm = connection.selectedScope.publicTarget();
-                return success(realm.realmDisplayName() + " (" + realm.realmSlug() + ")");
-              });
+          yield connection.withLogin((original, result) -> {
+            if (connection.menu == null)
+              return failure("INVALID_ARGUMENT", "Run WORLDS before REALMS <world>");
+            connection.selectedScope =
+                required(lobbies)
+                    .realms(original, result, connection, connection.menu, request.worldSelector());
+            return success(connection.selectedScope.publicTarget().realmDisplayName());
+          });
         }
         case JOIN -> {
           var request = command.joinRequestPayload().orElse(null);
@@ -99,49 +86,35 @@ public final class AuthenticatedDirectTextCommandReceiver {
               || request.worldSelector() == null
               || request.worldSelector().isBlank())
             yield failure("INVALID_ARGUMENT", "Usage: JOIN <world>");
-          yield connection.withLogin(
-              (original, result) -> {
-                if (connection.menu == null || connection.selectedScope == null)
-                  return failure(
-                      "INVALID_ARGUMENT", "Run WORLDS and REALMS <world> before JOIN <world>");
-                var selected =
-                    required(selections)
-                        .resolve(connection.menu, request.worldSelector())
-                        .orElseThrow();
-                if (!selected.equals(connection.selectedScope.publicTarget()))
-                  return failure(
-                      "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
-                var observation = required(lobbies).join(original, result, connection);
-                if (observation.status()
-                        != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
-                    || observation.currentReply().isEmpty()) throw new IllegalStateException();
-                return new TextCommandInterpretationResult(
-                    CommandEnqueueResult.success(),
-                    List.of(
-                        new PlayerOutput(
-                            PlayerOutputKind.MESSAGE,
-                            new TextMessageOutput(
-                                "Joined public production realm",
-                                "message.gameplay.received",
-                                Map.of()),
-                            ReplayPolicy.NO_REPLAY,
-                            BriefRenderPolicy.ALWAYS_SHOW)));
-              });
+          yield connection.withLogin((original, result) -> {
+            if (connection.menu == null || connection.selectedScope == null)
+              return failure(
+                  "INVALID_ARGUMENT", "Run WORLDS and REALMS <world> before JOIN <world>");
+            var selected =
+                required(selections)
+                    .resolve(connection.menu, request.worldSelector())
+                    .orElseThrow();
+            if (!selected.equals(connection.selectedScope.publicTarget()))
+              return failure(
+                  "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
+            var observation = required(lobbies).join(original, result, connection);
+            if (observation.status()
+                    != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
+                || observation.currentReply().isEmpty()) throw new IllegalStateException();
+            return success("Joined public production realm");
+          });
         }
-        case HELP -> joinHelp(command);
-        case PLAY -> play(connection, command);
-        case LOOK -> look(connection, command);
+        // LOGIN and JOIN are not admission. Until the canonical binding owner is qualified, the
+        // retired numeric entitlement route must never be selected by this protected receiver.
+        case PLAY -> failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
         case LOGOUT -> success("Logged out");
         default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
       };
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
-      return failure("LOGIN_REQUIRED", "Use LOGIN <email> <password> to authenticate");
+      return failure("LOGIN_REQUIRED", "Use LOGIN <email> <password> before REALMS or JOIN");
     } catch (ExpiredWorldSelectionException expiredSelection) {
       return failure(
           "INVALID_ARGUMENT", "World menu expired. Run WORLDS and choose a listed selector again.");
-    } catch (StaleWorldSelectionException staleSelection) {
-      return failure(
-          "SELECTION_STALE", "World selection changed. Run WORLDS, then REALMS <world> again.");
     } catch (UnknownWorldSelectorException unknownSelector) {
       return failure(
           "INVALID_ARGUMENT",
@@ -158,101 +131,9 @@ public final class AuthenticatedDirectTextCommandReceiver {
             failure(rejected.code(), "Login rejected");
         default -> failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
       };
-    } catch (AuthorityPointerUnavailableException unavailable) {
-      return unavailable.authorityUnavailable()
-          ? failure("AUTH_UNAVAILABLE", "Realm routing authority is temporarily unavailable.")
-          : failure("ADMISSION_POINTER_UNAVAILABLE", "Realm routing evidence is unavailable.");
     } catch (RuntimeException unavailable) {
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
     }
-  }
-
-  private TextCommandInterpretationResult play(
-      AuthenticatedDirectTextSessions.Connection connection, TextCommand command) {
-    var owner = admissions.getIfAvailable();
-    if (owner == null || !owner.ready()) return admissionUnavailable();
-    var request = command.playRequestPayload().orElse(null);
-    if (request == null
-        || request.worldSelector() == null
-        || request.worldSelector().isBlank()
-        || request.characterSelector() != null) {
-      return failure("INVALID_ARGUMENT", "Usage: PLAY <world> [realm]");
-    }
-    return connection.withLogin(
-        (original, login) -> {
-          var scope = connection.selectedScope;
-          if (connection.menu == null || scope == null) {
-            return failure("INVALID_ARGUMENT", "Run WORLDS and REALMS <world> before PLAY <world>");
-          }
-          var selected =
-              required(selections).resolve(connection.menu, request.worldSelector()).orElseThrow();
-          if (!selected.equals(scope.publicTarget())
-              || request.realmSelector() != null
-                  && !request.realmSelector().equalsIgnoreCase(selected.realmSlug())) {
-            return failure("INVALID_ARGUMENT", "Select the current world and realm before PLAY");
-          }
-          return required(lobbies)
-              .withCurrentScope(
-                  original,
-                  login,
-                  connection,
-                  scope,
-                  transport -> {
-                    if (!connection.beginPlay()) return admissionUnavailable();
-                    try {
-                      connection.admitted =
-                          owner.play(
-                              scope,
-                              original,
-                              login,
-                              transport,
-                              () -> connection.isCurrent() && connection.selectedScope == scope);
-                      return success("Entered world: " + selected.worldSlug());
-                    } catch (IllegalStateException unavailable) {
-                      return admissionUnavailable();
-                    }
-                  });
-        });
-  }
-
-  private TextCommandInterpretationResult look(
-      AuthenticatedDirectTextSessions.Connection connection, TextCommand command) {
-    if (!command.args().isEmpty()) return failure("INVALID_ARGUMENT", "Usage: LOOK");
-    return connection.withLogin(
-        (original, login) -> {
-          var admitted = connection.admitted;
-          if (admitted == null) return failure("PLAY_REQUIRED", "Use PLAY to enter a world");
-          if (!connection.isCurrent()) return admissionUnavailable();
-          var owner = admissions.getIfAvailable();
-          if (owner == null) return admissionUnavailable();
-          try {
-            var result = owner.look(admitted);
-            if (!connection.isCurrent() || connection.admitted != admitted) {
-              return admissionUnavailable();
-            }
-            return new TextCommandInterpretationResult(
-                CommandEnqueueResult.success(), List.of(result));
-          } catch (PreV1CanonicalPlayAdmissionOwner.LookAdmissionUnavailableException unavailable) {
-            return admissionUnavailable();
-          } catch (RuntimeException unavailable) {
-            return failure("ROOM_UNAVAILABLE", "The current room is unavailable");
-          }
-        });
-  }
-
-  private static TextCommandInterpretationResult joinHelp(TextCommand command) {
-    if (command.args().size() != 1 || !"JOIN".equalsIgnoreCase(command.args().getFirst())) {
-      return failure("FEATURE_UNAVAILABLE", "Command unavailable");
-    }
-    return success(
-        "JOIN <world>\n"
-            + "After LOGIN, run WORLDS and REALMS <world>.\n"
-            + "Use JOIN <world> when the selected public-production realm requires membership"
-            + " before PLAY.");
-  }
-
-  private static TextCommandInterpretationResult admissionUnavailable() {
-    return failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
   }
 
   private static <T> T required(ObjectProvider<T> provider) {

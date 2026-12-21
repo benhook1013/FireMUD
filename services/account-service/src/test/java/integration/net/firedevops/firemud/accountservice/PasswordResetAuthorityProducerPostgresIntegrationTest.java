@@ -11,7 +11,6 @@ import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -57,14 +56,12 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.Ow
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
-import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
-import org.junit.jupiter.api.AfterAll;
-import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -74,22 +71,13 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 class PasswordResetAuthorityProducerPostgresIntegrationTest {
-  private static final String SCHEMA_PREFIX = "password_reset_source_proof";
   private static final String STREAM_PREFIX = "account:auth-authority:v1:account/";
   private static final String REQUEST_PREFIX = "account-password-reset-request-v1:";
   private static final String EVENT_PREFIX = "account-password-reset-event-v1:";
-  private static final AccountPostgresIntegrationFixture POSTGRES =
-      new AccountPostgresIntegrationFixture();
 
-  @BeforeAll
-  static void startPostgres() {
-    POSTGRES.start();
-  }
-
-  @AfterAll
-  static void stopPostgres() {
-    POSTGRES.stop();
-  }
+  @RegisterExtension
+  final AccountPostgresIntegrationFixture.ForkDatabaseCases databases =
+      new AccountPostgresIntegrationFixture.ForkDatabaseCases();
 
   @Test
   void commitsPasswordTokenAuthorityFenceClosedEventAndImmutableReceiptTogether() {
@@ -173,22 +161,20 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     assertThat(countReceipts(fixture, seed.accountId())).isEqualTo(1L);
     assertThat(countEvents(fixture, streamKey)).isEqualTo(1L);
     byte[] tokenHashBytes = HexFormat.of().parseHex(tokenHash(seed.rawToken()));
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "UPDATE account_password_reset_operation_receipts "
-                            + "SET request_digest = request_digest WHERE token_hash = ?",
-                        tokenHashBytes))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "UPDATE account_password_reset_operation_receipts "
+                        + "SET request_digest = request_digest WHERE token_hash = ?",
+                    tokenHashBytes))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "DELETE FROM account_password_reset_operation_receipts WHERE token_hash = ?",
-                        tokenHashBytes))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "DELETE FROM account_password_reset_operation_receipts WHERE token_hash = ?",
+                    tokenHashBytes))
         .isInstanceOf(DataAccessException.class);
     assertThat(countReceipts(fixture, seed.accountId())).isEqualTo(1L);
   }
@@ -361,16 +347,20 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     CountDownLatch ready = new CountDownLatch(2);
     CountDownLatch start = new CountDownLatch(1);
     ExecutorService executor = Executors.newFixedThreadPool(2);
-    try {
+    try (AutoCloseable terminateWorkers =
+        () -> {
+          start.countDown();
+          executor.shutdownNow();
+          assertThat(executor.awaitTermination(20, TimeUnit.SECONDS))
+              .as("password reset test workers terminated before database cleanup")
+              .isTrue();
+        }) {
       var first = executor.submit(() -> concurrentReset(fixture, seed, ready, start));
       var second = executor.submit(() -> concurrentReset(fixture, seed, ready, start));
       assertThat(ready.await(20, TimeUnit.SECONDS)).isTrue();
       start.countDown();
       first.get(45, TimeUnit.SECONDS);
       second.get(45, TimeUnit.SECONDS);
-    } finally {
-      start.countDown();
-      executor.shutdownNow();
     }
 
     StoredState state = snapshot(fixture, seed);
@@ -423,14 +413,13 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     assertThat(waitingVerifier).isNotBlank();
     assertThat(verifierDigest).hasSize(32);
     assertThat(sha256Hex(waitingVerifier)).isEqualTo(HexFormat.of().formatHex(verifierDigest));
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "UPDATE account_password_reset_draft_source_changes "
-                            + "SET password_verifier = NULL WHERE token_hash = ?",
-                        HexFormat.of().parseHex(tokenHash(seed.rawToken()))))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "UPDATE account_password_reset_draft_source_changes "
+                        + "SET password_verifier = NULL WHERE token_hash = ?",
+                    HexFormat.of().parseHex(tokenHash(seed.rawToken()))))
         .isInstanceOf(DataAccessException.class);
     var persistedTokenBinding =
         Objects.requireNonNull(
@@ -529,15 +518,14 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
     assertThat(committedResetIntent.get("request_payload", byte[].class)).isEqualTo(requestBytes);
     assertThat(committedResetIntent.get("source_change_binding", byte[].class))
         .isEqualTo(changeBinding);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "UPDATE account_password_reset_draft_source_changes "
-                            + "SET password_verifier_digest = password_verifier_digest "
-                            + "WHERE token_hash = ?",
-                        HexFormat.of().parseHex(tokenHash(seed.rawToken()))))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "UPDATE account_password_reset_draft_source_changes "
+                        + "SET password_verifier_digest = password_verifier_digest "
+                        + "WHERE token_hash = ?",
+                    HexFormat.of().parseHex(tokenHash(seed.rawToken()))))
         .isInstanceOf(DataAccessException.class);
     var committedV76Change =
         Objects.requireNonNull(
@@ -603,24 +591,23 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
                     .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException
                     .class);
         // The current owner must also refuse an explicit no-mutation terminal while mixed.
-        assertThatThrownBy(
-                () ->
-                    transaction(
-                        fixture.transaction(),
-                        () -> {
-                          var pending =
-                              fixture
-                                  .sourceChanges()
-                                  .findByTokenHash(tokenHash(seed.rawToken()))
-                                  .orElseThrow();
+        assertThatThrownBy(() ->
+                transaction(
+                    fixture.transaction(),
+                    () -> {
+                      var pending =
                           fixture
                               .sourceChanges()
-                              .markSourceAborted(
-                                  pending,
-                                  DraftAuthorizationFenceRepository.SourceChangeAbortReason
-                                      .DEFINITIVE_ABORT);
-                          return null;
-                        }))
+                              .findByTokenHash(tokenHash(seed.rawToken()))
+                              .orElseThrow();
+                      fixture
+                          .sourceChanges()
+                          .markSourceAborted(
+                              pending,
+                              DraftAuthorizationFenceRepository.SourceChangeAbortReason
+                                  .DEFINITIVE_ABORT);
+                      return null;
+                    }))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Owner outcomes unresolved");
         assertThat(snapshot(fixture, seed)).isEqualTo(sourceBefore);
@@ -956,26 +943,21 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
                 HexFormat.of().parseHex(tokenHash));
     assertThat(beforeAbortedTransaction).hasSize(1);
     assertThat(beforeSourceAbort).hasSize(1);
-    assertThatThrownBy(
-            () ->
-                transaction(
-                    fixture.transaction(),
-                    () -> {
-                      var intent = fixture.sourceChanges().findByTokenHash(tokenHash).orElseThrow();
-                      fixture
-                          .sourceChanges()
-                          .markSourceAborted(
-                              intent,
-                              DraftAuthorizationFenceRepository.SourceChangeAbortReason.EXPIRED);
-                      assertThat(
-                              fixture
-                                  .sourceChanges()
-                                  .findByTokenHash(tokenHash)
-                                  .orElseThrow()
-                                  .status())
-                          .isEqualTo("SOURCE_ABORTED");
-                      throw new IllegalStateException("deliberate failure after source abort");
-                    }))
+    assertThatThrownBy(() ->
+            transaction(
+                fixture.transaction(),
+                () -> {
+                  var intent = fixture.sourceChanges().findByTokenHash(tokenHash).orElseThrow();
+                  fixture
+                      .sourceChanges()
+                      .markSourceAborted(
+                          intent,
+                          DraftAuthorizationFenceRepository.SourceChangeAbortReason.EXPIRED);
+                  assertThat(
+                          fixture.sourceChanges().findByTokenHash(tokenHash).orElseThrow().status())
+                      .isEqualTo("SOURCE_ABORTED");
+                  throw new IllegalStateException("deliberate failure after source abort");
+                }))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("deliberate failure after source abort");
     assertThat(
@@ -1026,23 +1008,21 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
         .isEqualTo(waitingIntent.get("request_payload", byte[].class));
     assertThat(abortedIntent.get("source_change_binding", byte[].class))
         .isEqualTo(waitingIntent.get("source_change_binding", byte[].class));
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "UPDATE account_password_reset_draft_source_changes "
-                            + "SET status = 'WAITING' WHERE token_hash = ?",
-                        HexFormat.of().parseHex(tokenHash)))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "UPDATE account_password_reset_draft_source_changes "
+                        + "SET status = 'WAITING' WHERE token_hash = ?",
+                    HexFormat.of().parseHex(tokenHash)))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "DELETE FROM account_password_reset_draft_source_changes "
-                            + "WHERE token_hash = ?",
-                        HexFormat.of().parseHex(tokenHash)))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "DELETE FROM account_password_reset_draft_source_changes "
+                        + "WHERE token_hash = ?",
+                    HexFormat.of().parseHex(tokenHash)))
         .isInstanceOf(DataAccessException.class);
 
     assertThatThrownBy(() -> reset(fixture, seed.rawToken(), "expired-password"))
@@ -1120,16 +1100,15 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
         };
     AccountServiceImpl service = newService(readbackFailure, hideInsertedReceipt);
 
-    assertThatThrownBy(
-            () ->
-                transaction(
-                    readbackFailure.transaction(),
-                    () -> {
-                      service.completePasswordReset(
-                          new CompletePasswordResetRequest(
-                              readbackSeed.rawToken(), "readback-failure-password"));
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            transaction(
+                readbackFailure.transaction(),
+                () -> {
+                  service.completePasswordReset(
+                      new CompletePasswordResetRequest(
+                          readbackSeed.rawToken(), "readback-failure-password"));
+                  return null;
+                }))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("receipt readback is missing");
     assertUnchangedAfterRollback(readbackFailure, readbackSeed, 1L, 1L);
@@ -1139,16 +1118,15 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
   void issuanceFenceRejectsAnUnbackedOverflowAdvance() {
     Fixture fixture = newFixture();
     Seed seed = seedAccountAndToken(fixture, "initial-password");
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "UPDATE account_authority_issuance_fences "
-                            + "SET issuance_fence = ?, source_version = ? WHERE account_uuid = ?",
-                        Long.MAX_VALUE,
-                        11L,
-                        seed.accountUuid()))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "UPDATE account_authority_issuance_fences "
+                        + "SET issuance_fence = ?, source_version = ? WHERE account_uuid = ?",
+                    Long.MAX_VALUE,
+                    11L,
+                    seed.accountUuid()))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining(
             "Account authority issuance fence and source version must advance by one");
@@ -1164,16 +1142,7 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
   }
 
   private Fixture newFixture() {
-    String schema = SCHEMA_PREFIX + "_" + UUID.randomUUID().toString().replace("-", "");
-    DriverManagerDataSource dataSource = POSTGRES.dataSource(schema);
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        .load()
-        .migrate();
+    DriverManagerDataSource dataSource = databases.checkout();
 
     DSLContext setupDsl = DSL.using(dataSource, SQLDialect.POSTGRES);
     DSLContext transactionDsl =

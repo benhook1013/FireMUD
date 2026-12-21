@@ -1,6 +1,8 @@
 package net.firedevops.firemud.accountservice.service.auth;
 
+import io.lettuce.core.RedisCommandExecutionException;
 import io.lettuce.core.RedisFuture;
+import io.lettuce.core.RedisNoScriptException;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.async.RedisAsyncCommands;
@@ -11,9 +13,12 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -41,11 +46,16 @@ public final class AccountCredentialAbuseRedisStore
   private static final Pattern PRESSURE =
       Pattern.compile(
           Pattern.quote(PREFIX) + "pressure:" + IDENTIFIER + ":" + IDENTIFIER + ":([0-9]{1,16})");
-  private final StatefulRedisConnection<byte[], byte[]> connection;
+  private final Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen;
+  // The invocation lock owns all connection and lifecycle state.
+  private StatefulRedisConnection<byte[], byte[]> connection;
+  private volatile boolean fenced; // State transitions still require invocation ownership.
+  private volatile boolean preparationTransportSuspect; // State transitions require the same lock.
+  private CompletableFuture<Void> retirement;
+  private CompletableFuture<StatefulRedisConnection<byte[], byte[]>> opening;
   private final RedisScriptCatalog catalog;
   private final LongSupplier monotonicNanos;
   private final ReentrantLock invocation = new ReentrantLock();
-  private final AtomicBoolean uncertain = new AtomicBoolean();
 
   /**
    * The composition must supply a private connection and retain its lifecycle, never an ambient
@@ -58,6 +68,27 @@ public final class AccountCredentialAbuseRedisStore
   /** Package-local monotonic clock seam for deterministic deadline tests, not policy input. */
   AccountCredentialAbuseRedisStore(
       StatefulRedisConnection<byte[], byte[]> connection, LongSupplier monotonicNanos) {
+    this(connection, monotonicNanos, null);
+  }
+
+  /**
+   * Recover only via the explicit owner of the initial dedicated connection. The nonblocking
+   * supplier opens a new pinned physical connection to the same qualified authority; its owner
+   * retains lifecycle responsibility for initial and replacement connections, including a
+   * connection delivered by an underlying transport after the owner's opening future was cancelled.
+   */
+  public static AccountCredentialAbuseRedisStore recovering(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen) {
+    return new AccountCredentialAbuseRedisStore(
+        connection, System::nanoTime, Objects.requireNonNull(reopen));
+  }
+
+  AccountCredentialAbuseRedisStore(
+      StatefulRedisConnection<byte[], byte[]> connection,
+      LongSupplier monotonicNanos,
+      Supplier<CompletableFuture<StatefulRedisConnection<byte[], byte[]>>> reopen) {
+    this.reopen = reopen;
     this.monotonicNanos = Objects.requireNonNull(monotonicNanos);
     this.connection =
         Objects.requireNonNull(connection, "Explicit credential-abuse connection required");
@@ -87,50 +118,176 @@ public final class AccountCredentialAbuseRedisStore
       AccountCredentialAbuseService.Buckets buckets,
       Instant now,
       boolean failure) {
+    try {
+      validate(policy, buckets, now);
+      return execute(
+          new DispatchLimits(
+              policy.decisionTimeout().toNanos(),
+              policy.maximumSignalSkew().toMillis(),
+              policy.maximumActiveSubjects(),
+              policy.maximumMemoryBytes(),
+              policy.maximumBucketMemoryBytes(),
+              policy.maximumCounter(),
+              policy.maximumAdmissionsPerWindow(),
+              policy.window().toMillis(),
+              policy.timeToLive().toMillis()),
+          new AccountCredentialAbuseSettlement.StoredBuckets(
+              buckets.source().redisKey(), buckets.source().collisionWitness(),
+              buckets.candidate().redisKey(), buckets.candidate().collisionWitness(),
+              buckets.pressure(), buckets.expiryEpochMillis()),
+          now,
+          failure);
+    } catch (RuntimeException unavailable) {
+      return null;
+    }
+  }
+
+  @Override
+  public boolean settleRetainedFailure(AccountCredentialAbuseSettlement facts, Instant now) {
+    if (facts == null || now == null || now.toEpochMilli() >= facts.buckets().expiryEpochMillis())
+      return false;
+    return execute(
+            new DispatchLimits(
+                java.time.Duration.ofMillis(facts.decisionTimeoutMillis()).toNanos(),
+                facts.maximumSignalSkewMillis(),
+                facts.maximumActiveSubjects(),
+                facts.maximumMemoryBytes(),
+                facts.maximumBucketMemoryBytes(),
+                facts.maximumCounter(),
+                facts.maximumAdmissionsPerWindow(),
+                facts.windowMillis(),
+                facts.ttlMillis()),
+            facts.buckets(),
+            now,
+            true)
+        != null;
+  }
+
+  @Override
+  public OptionalLong observeRetainedWindow(AccountCredentialAbuseSettlement facts, Instant now) {
+    if (facts == null || now == null) return OptionalLong.empty();
+    boolean locked = false;
+    try {
+      var attempt =
+          new Attempt(java.time.Duration.ofMillis(facts.decisionTimeoutMillis()).toNanos());
+      locked = invocation.tryLock(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
+      if (!locked || !recoverIfFenced(attempt) || !connection.isOpen()) return OptionalLong.empty();
+      var options = connection.getOptions();
+      if (options == null || options.isAutoReconnect()) return OptionalLong.empty();
+      attempt.remainingNanos();
+      attempt.commands = connection.async();
+      String principal = await(attempt.commands::aclWhoami, attempt, true);
+      if (!AccountCredentialAbuseRedisScriptContribution.PRINCIPAL.equals(principal)
+          || !hasInfoLine(
+              await(() -> attempt.commands.info("server"), attempt, true), "redis_version:8.10.3")
+          || !hasInfoLine(
+              await(() -> attempt.commands.info("cluster"), attempt, true), "cluster_enabled:0")
+          || !hasInfoLine(
+              await(() -> attempt.commands.info("replication"), attempt, true), "role:master")) {
+        return OptionalLong.empty();
+      }
+      List<byte[]> time = await(attempt.commands::time, attempt, true);
+      if (time == null || time.size() != 2) return OptionalLong.empty();
+      long seconds = parseTimePart(time.get(0));
+      long microseconds = parseTimePart(time.get(1));
+      if (microseconds > 999_999) return OptionalLong.empty();
+      long actual = Math.addExact(Math.multiplyExact(seconds, 1000L), microseconds / 1000L);
+      long expected = now.toEpochMilli();
+      long max = AccountCredentialAbusePolicy.MAX_EXACT_REDIS_INTEGER;
+      if (actual < 0
+          || actual > max
+          || expected < 0
+          || expected > max
+          || Math.abs(actual - expected) > facts.maximumSignalSkewMillis())
+        return OptionalLong.empty();
+      attempt.remainingNanos();
+      return OptionalLong.of(actual - actual % facts.windowMillis());
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      return OptionalLong.empty();
+    } catch (Exception unavailable) {
+      return OptionalLong.empty();
+    } finally {
+      if (locked) invocation.unlock();
+    }
+  }
+
+  private static boolean hasInfoLine(String info, String expected) {
+    return info != null && info.length() <= 32 * 1024 && info.lines().anyMatch(expected::equals);
+  }
+
+  private static long parseTimePart(byte[] value) {
+    if (value == null || value.length == 0 || value.length > 16) throw invalid();
+    String text = new String(value, StandardCharsets.US_ASCII);
+    if (!text.matches("0|[1-9][0-9]{0,15}")) throw invalid();
+    return Long.parseLong(text);
+  }
+
+  private record DispatchLimits(
+      long decisionTimeoutNanos,
+      long maximumSignalSkewMillis,
+      long maximumActiveSubjects,
+      long maximumMemoryBytes,
+      long maximumBucketMemoryBytes,
+      long maximumCounter,
+      long maximumAdmissionsPerWindow,
+      long windowMillis,
+      long ttlMillis) {}
+
+  private AccountCredentialAbusePolicy.Signals execute(
+      DispatchLimits limits,
+      AccountCredentialAbuseSettlement.StoredBuckets buckets,
+      Instant now,
+      boolean failure) {
     boolean locked = false;
     Attempt attempt = null;
     try {
-      validate(policy, buckets, now);
-      attempt = new Attempt(policy.decisionTimeout().toNanos());
+      attempt = new Attempt(limits.decisionTimeoutNanos());
       locked = invocation.tryLock(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
-      if (!locked
-          || uncertain.get()
-          || !connection.isOpen()
-          || connection.getOptions() == null
-          || connection.getOptions().isAutoReconnect()) return null;
+      if (!locked || !recoverIfFenced(attempt)) return null;
+      if (!connection.isOpen()) return null;
+      var options = connection.getOptions();
+      if (options == null || options.isAutoReconnect()) return null;
       attempt.remainingNanos();
       attempt.commands = connection.async();
       attempt.remainingNanos();
       String principal = await(attempt.commands::aclWhoami, attempt, true);
       if (!AccountCredentialAbuseRedisScriptContribution.PRINCIPAL.equals(principal)) return null;
+      String pressureSha =
+          loadVerifiedScript(AccountCredentialAbuseRedisScriptContribution.ADMISSION_ID, attempt);
+      if (pressureSha == null) return null;
       long[] pressure =
-          script(
-              AccountCredentialAbuseRedisScriptContribution.ADMISSION_ID,
+          evaluate(
+              pressureSha,
               buckets.pressure(),
               "pressure-v1",
-              policy,
+              limits,
               buckets,
               now,
               failure ? "FAIL" : "ADMIT",
               attempt);
       if (pressure == null) return null;
+      // Source and candidate use the same immutable script in this decision only.
+      String subjectSha =
+          loadVerifiedScript(AccountCredentialAbuseRedisScriptContribution.BUCKET_ID, attempt);
+      if (subjectSha == null) return null;
       long[] source =
-          script(
-              AccountCredentialAbuseRedisScriptContribution.BUCKET_ID,
-              buckets.source().redisKey(),
-              buckets.source().collisionWitness(),
-              policy,
+          evaluate(
+              subjectSha,
+              buckets.sourceKey(),
+              buckets.sourceWitness(),
+              limits,
               buckets,
               now,
               failure ? "FAIL" : "READ",
               attempt);
       if (source == null) return null;
       long[] candidate =
-          script(
-              AccountCredentialAbuseRedisScriptContribution.BUCKET_ID,
-              buckets.candidate().redisKey(),
-              buckets.candidate().collisionWitness(),
-              policy,
+          evaluate(
+              subjectSha,
+              buckets.candidateKey(),
+              buckets.candidateWitness(),
+              limits,
               buckets,
               now,
               failure ? "FAIL" : "READ",
@@ -141,27 +298,50 @@ public final class AccountCredentialAbuseRedisStore
       return signals;
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
-      if (attempt != null && attempt.inFlight) uncertain.set(true);
+      if (locked && attempt != null && attempt.inFlight) fenced = true;
       return null;
     } catch (Exception unavailable) {
       // Fence a dispatched command with an unknown outcome, never a queued/pre-dispatch refusal.
-      if (attempt != null && attempt.inFlight) uncertain.set(true);
+      if (locked && attempt != null && attempt.inFlight) fenced = true;
       return null;
     } finally {
       if (locked) invocation.unlock();
     }
   }
 
-  private long[] script(
-      String id,
-      String key,
-      String witness,
-      AccountCredentialAbusePolicy policy,
-      AccountCredentialAbuseService.Buckets buckets,
-      Instant now,
-      String operation,
-      Attempt attempt)
-      throws Exception {
+  private boolean recoverIfFenced(Attempt attempt) throws Exception {
+    if (!fenced && !preparationTransportSuspect && connection.isOpen()) return true;
+    if (reopen == null) return false;
+    // Start recovery on a fresh invocation only. Retirement proves local transport custody,
+    // not whether Redis applied the old command. Never replay, refund or settle that command.
+    attempt.remainingNanos();
+    if (retirement == null) retirement = Objects.requireNonNull(connection.closeAsync());
+    retirement.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
+    if (connection.isOpen()) return false;
+    attempt.remainingNanos();
+    if (opening == null) opening = Objects.requireNonNull(reopen.get());
+    StatefulRedisConnection<byte[], byte[]> replacement;
+    try {
+      replacement = opening.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
+    } catch (ExecutionException | CancellationException failure) {
+      // No connection was delivered to this store. Later independent requests may try opening
+      // again.
+      opening = null;
+      throw failure;
+    }
+    if (replacement == null || replacement == connection) {
+      opening = null;
+      return false;
+    }
+    connection = replacement;
+    retirement = null;
+    opening = null;
+    fenced = false;
+    preparationTransportSuspect = false;
+    return true;
+  }
+
+  private String loadVerifiedScript(String id, Attempt attempt) throws Exception {
     RedisScriptDescriptor descriptor = catalog.require(id);
     byte[] source;
     try (InputStream input =
@@ -173,21 +353,33 @@ public final class AccountCredentialAbuseRedisStore
         || source.length > 32 * 1024
         || !digest("SHA-256", source).equals(descriptor.sha256())) return null;
     String sha = await(() -> attempt.commands.scriptLoad(source), attempt, true);
-    if (!digest("SHA-1", source).equals(sha)) return null;
+    return digest("SHA-1", source).equals(sha) ? sha : null;
+  }
+
+  private long[] evaluate(
+      String sha,
+      String key,
+      String witness,
+      DispatchLimits limits,
+      AccountCredentialAbuseSettlement.StoredBuckets buckets,
+      Instant now,
+      String operation,
+      Attempt attempt)
+      throws Exception {
     byte[][] arguments = {
       ascii(now.toEpochMilli()),
       ascii(buckets.expiryEpochMillis()),
-      ascii(policy.maximumSignalSkew().toMillis()),
+      ascii(limits.maximumSignalSkewMillis()),
       // Every retained-window and pressure key consumes this conservative real-key ceiling.
-      ascii(policy.maximumActiveSubjects()),
-      ascii(policy.maximumMemoryBytes()),
-      ascii(policy.maximumBucketMemoryBytes()),
-      ascii(policy.maximumCounter()),
-      ascii(policy.maximumAdmissionsPerWindow()),
+      ascii(limits.maximumActiveSubjects()),
+      ascii(limits.maximumMemoryBytes()),
+      ascii(limits.maximumBucketMemoryBytes()),
+      ascii(limits.maximumCounter()),
+      ascii(limits.maximumAdmissionsPerWindow()),
       ascii(operation),
       ascii(witness),
-      ascii(policy.window().toMillis()),
-      ascii(policy.timeToLive().toMillis())
+      ascii(limits.windowMillis()),
+      ascii(limits.ttlMillis())
     };
     List<Object> result =
         await(
@@ -195,7 +387,7 @@ public final class AccountCredentialAbuseRedisStore
                 attempt.commands.evalsha(
                     sha, ScriptOutputType.MULTI, new byte[][] {ascii(key)}, arguments),
             attempt);
-    return decode(result, policy.maximumCounter());
+    return decode(result, limits.maximumCounter());
   }
 
   static long[] decode(List<Object> result, long maximumCounter) {
@@ -250,6 +442,14 @@ public final class AccountCredentialAbuseRedisStore
     }
   }
 
+  // Redis 8.10.3 rejects this exact dispatcher OOM before running the command.
+  private static final String DISPATCH_OOM =
+      "OOM command not allowed when used memory > 'maxmemory'.";
+
+  // Redis 8.10.3 scriptPrepareForRun returns this exact error before the Lua body runs.
+  private static final String PRE_EVAL_OOM =
+      "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'";
+
   private static <T> T await(Supplier<RedisFuture<T>> dispatch, Attempt attempt) throws Exception {
     return await(dispatch, attempt, false);
   }
@@ -262,12 +462,37 @@ public final class AccountCredentialAbuseRedisStore
     attempt.inFlight = !nonMutating;
     RedisFuture<T> future = dispatch.get();
     try {
-      T result = future.get(attempt.remainingNanos(), TimeUnit.NANOSECONDS);
-      // get(timeout) may return after the deadline when completion wins the timeout race.
-      attempt.remainingNanos();
+      long waitNanos;
+      TimeoutException expired = null;
+      try {
+        waitNanos = attempt.remainingNanos();
+      } catch (TimeoutException deadline) {
+        // Dispatch can complete before the caller gets to wait. Sample without blocking.
+        waitNanos = 0;
+        expired = deadline;
+      }
+      T result = future.get(waitNanos, TimeUnit.NANOSECONDS);
+      // A returned reply is known even when completion wins the deadline race.
       attempt.inFlight = false;
+      if (expired != null) throw expired;
+      attempt.remainingNanos();
       return result;
     } catch (Exception failure) {
+      if (nonMutating && failure instanceof TimeoutException && !hasCompletedReply(future)) {
+        attempt.markPreparationTransportSuspect();
+      }
+      if (failure instanceof InterruptedException && hasCompletedReply(future)) {
+        // Refuse this interrupted request, but a received reply settles its mutation outcome.
+        attempt.inFlight = false;
+        throw failure;
+      }
+      if (!nonMutating
+          && failure instanceof ExecutionException completed
+          && isPreExecutionRefusal(completed.getCause())) {
+        // Deny this attempt; earlier known script effects are retained, with no refund or replay.
+        attempt.inFlight = false;
+        return null;
+      }
       try {
         future.cancel(false);
       } catch (RuntimeException cancellationFailure) {
@@ -275,6 +500,26 @@ public final class AccountCredentialAbuseRedisStore
       }
       throw failure;
     }
+  }
+
+  private static boolean hasCompletedReply(RedisFuture<?> future) {
+    try {
+      var completed = future.toCompletableFuture();
+      return switch (completed.state()) {
+        case SUCCESS -> true;
+        case FAILED -> isPreExecutionRefusal(completed.exceptionNow());
+        default -> false;
+      };
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
+  }
+
+  private static boolean isPreExecutionRefusal(Throwable failure) {
+    return failure instanceof RedisCommandExecutionException refusal
+        && (refusal instanceof RedisNoScriptException
+            || PRE_EVAL_OOM.equals(refusal.getMessage())
+            || DISPATCH_OOM.equals(refusal.getMessage()));
   }
 
   private final class Attempt {
@@ -285,6 +530,13 @@ public final class AccountCredentialAbuseRedisStore
 
     private Attempt(long budget) {
       this.budget = budget;
+    }
+
+    private void markPreparationTransportSuspect() {
+      // A preparation timeout cannot have changed bucket custody. Only
+      // stores that own replacement can retire this suspect transport.
+      // The fixed connection remains caller-owned and this request refuses.
+      if (reopen != null) preparationTransportSuspect = true;
     }
 
     private long remainingNanos() throws TimeoutException, InterruptedException {

@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -215,8 +216,15 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
   }
 
   @Test
-  void firstCasStoresServerTimesAndExactReplayPreservesEveryPostimage() throws Exception {
-    ScriptCase testCase = seed();
+  void firstCasStoresSubmittedTimesAndExactReplayPreservesEveryPostimage() throws Exception {
+    ScriptCase seeded = seed();
+    byte[][] submitted = seeded.arguments().clone();
+    // Distinguish the submitted admission time from FINAL's execution clock.
+    long submittedAt =
+        Long.parseLong(new String(submitted[19], StandardCharsets.US_ASCII)) - 1_000L;
+    submitted[19] = ascii(Long.toString(submittedAt));
+    submitted[20] = ascii(Long.toString(submittedAt + DURATION_MILLIS));
+    ScriptCase testCase = new ScriptCase(seeded.keys(), submitted);
     Map<String, byte[]> accountFields = accountPhysicalFields();
     Map<String, byte[]> issuerFields = issuerPhysicalFields();
 
@@ -226,7 +234,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     var finalizedNode = JSON.readTree(new String(finalized, StandardCharsets.UTF_8));
     long admissionAt = Long.parseLong(finalizedNode.get("admissionAt").stringValue());
     long continuity = Long.parseLong(finalizedNode.get("continuityBindingExpiresAt").stringValue());
-    assertThat(admissionAt).isPositive();
+    assertThat(admissionAt)
+        .isEqualTo(Long.parseLong(new String(testCase.arguments()[19], StandardCharsets.US_ASCII)));
+    assertThat(continuity)
+        .isEqualTo(Long.parseLong(new String(testCase.arguments()[20], StandardCharsets.US_ASCII)));
+    assertThat(admin.hget(ascii(testCase.keys()[6]), ascii("admissionAt")))
+        .containsExactly(testCase.arguments()[19]);
+    assertThat(admin.hget(ascii(testCase.keys()[6]), ascii("continuityExpiresAt")))
+        .containsExactly(testCase.arguments()[20]);
     assertThat(continuity - admissionAt).isEqualTo(DURATION_MILLIS);
     assertThat(admin.pttl(ascii(testCase.keys()[0]))).isEqualTo(-1L);
     assertThat(admin.get(ascii(testCase.keys()[1]))).containsExactly(testCase.arguments()[9]);
@@ -235,15 +250,62 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertThat(admin.pttl(ascii(testCase.keys()[2]))).isEqualTo(-1L);
     assertThat(admin.pttl(ascii(testCase.keys()[3]))).isEqualTo(-1L);
 
-    assertThat(eval(testCase)).isEqualTo(2L);
+    var firstPostimages = new byte[testCase.keys().length][];
+    for (int i = 0; i < testCase.keys().length; i++) {
+      firstPostimages[i] =
+          CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+              admin, ascii(testCase.keys()[i]));
+    }
+    // The later seed pair is valid for the same request without changing its identity.
+    assertThat(eval(seeded)).isEqualTo(2L);
     assertThat(admin.get(ascii(testCase.keys()[0]))).containsExactly(finalized);
     assertHash(testCase.keys()[4], accountFields);
     assertHash(testCase.keys()[5], issuerFields);
+    for (int i = 0; i < testCase.keys().length; i++) {
+      assertThat(
+              CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                  admin, ascii(testCase.keys()[i])))
+          .containsExactly(firstPostimages[i]);
+    }
 
     byte[][] expiredArguments = testCase.arguments().clone();
-    expiredArguments[14] = ascii(Long.toString(System.currentTimeMillis() - 1L));
+    expiredArguments[14] = ascii(Long.toString(redisTimeMillis() - 1L));
     assertThat(eval(new ScriptCase(testCase.keys(), expiredArguments))).isEqualTo(-1L);
     assertThat(admin.get(ascii(testCase.keys()[0]))).containsExactly(finalized);
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      value = CommandType.class,
+      names = {"HSET", "SET"})
+  void finalRequiresBothWritePermissionsBeforeUpdatingEitherKey(CommandType revoked)
+      throws Exception {
+    ScriptCase original = seed();
+    byte[] sessionKey = ascii(original.keys()[0]);
+    byte[] executionKey = ascii(original.keys()[6]);
+    byte[] sessionBefore =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, sessionKey);
+    byte[] executionBefore =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, executionKey);
+
+    try {
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().removeCommand(revoked));
+      assertThat(eval(original)).isEqualTo(-1L);
+      assertThat(
+              CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                  admin, sessionKey))
+          .containsExactly(sessionBefore);
+      assertThat(
+              CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                  admin, executionKey))
+          .containsExactly(executionBefore);
+    } finally {
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().addCommand(revoked));
+    }
+
+    assertThat(eval(original)).isEqualTo(1L);
+    assertThat(admin.get(sessionKey)).isNotNull().isNotEqualTo(original.arguments()[8]);
+    assertThat(admin.hget(executionKey, ascii("state"))).containsExactly(ascii("COMMITTED"));
   }
 
   @Test
@@ -317,16 +379,24 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
   }
 
   @Test
-  void expiredDeadlineRefusesWithoutChangingCandidateOrAnyIndex() throws Exception {
-    ScriptCase testCase = seed();
-    byte[] candidate = admin.get(ascii(testCase.keys()[0]));
-    byte[][] arguments = testCase.arguments().clone();
-    arguments[14] = ascii(Long.toString(System.currentTimeMillis() - 1L));
+  void expiredOperationDeadlineRefusesInstallAndFinalWithoutChangingAnyKey() throws Exception {
+    ScriptCase original = seed(false);
+    ScriptCase install = action(original, "INSTALL");
+    Map<String, byte[]> beforeInstall = physicalImage(original);
+    byte[][] expiredInstall = install.arguments().clone();
+    expiredInstall[14] = ascii(Long.toString(redisTimeMillis()));
 
-    assertThat(eval(new ScriptCase(testCase.keys(), arguments))).isEqualTo(-1L);
-    assertThat(admin.get(ascii(testCase.keys()[0]))).containsExactly(candidate);
-    assertThat(admin.sismember(ascii(testCase.keys()[2]), ascii(SESSION))).isTrue();
-    assertThat(admin.sismember(ascii(testCase.keys()[3]), ascii(SESSION))).isTrue();
+    assertThat(eval(new ScriptCase(install.keys(), expiredInstall))).isEqualTo(-1L);
+    assertPhysicalImage(original, beforeInstall, original.keys().length);
+    assertThat(eval(install)).isEqualTo(3L);
+
+    Map<String, byte[]> beforeFinal = physicalImage(original);
+    byte[][] expiredFinal = original.arguments().clone();
+    expiredFinal[14] = ascii(Long.toString(redisTimeMillis()));
+
+    assertThat(eval(new ScriptCase(original.keys(), expiredFinal))).isEqualTo(-1L);
+    assertPhysicalImage(original, beforeFinal, original.keys().length);
+    assertThat(eval(original)).isEqualTo(1L);
   }
 
   @Test
@@ -366,7 +436,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
   @Test
   void authorizedFenceChangesOnlyStateAndEveryDelayedCurrentOrPinnedOldCallRefuses()
       throws Exception {
-    ScriptCase original = seed();
+    ScriptCase original = seed(false);
+    Map<String, byte[]> candidate = physicalImage(original);
+    assertThat(eval(preFenceScriptSha, action(original, "INSTALL"))).isEqualTo(3L);
+    assertPhysicalImage(original, candidate, 6);
     Map<String, byte[]> before = physicalImage(original);
 
     assertThat(eval(action(original, "INSTALL"))).isEqualTo(6L);
@@ -384,6 +457,16 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertThat(eval(action(original, "CLOSE"))).isEqualTo(-1L);
     assertThat(eval(action(original, "FENCE"))).isEqualTo(8L);
     assertThat(eval(expired(action(original, "FENCE")))).isEqualTo(8L);
+    // A different dispatch cannot claim this deny as its own outcome.
+    byte[][] otherDispatch = action(original, "FENCE").arguments().clone();
+    otherDispatch[15] = ascii(UUID.randomUUID().toString());
+    assertThat(eval(new ScriptCase(original.keys(), otherDispatch))).isEqualTo(-1L);
+    // A three-field deny without a dispatch identity is not a supported marker.
+    admin.hdel(ascii(original.keys()[6]), ascii("fenceDispatchId"));
+    Map<String, byte[]> malformed = physicalImage(original);
+    assertThat(eval(action(original, "FENCE"))).isEqualTo(-1L);
+    assertPhysicalImage(original, malformed, 7);
+    admin.hset(ascii(original.keys()[6]), ascii("fenceDispatchId"), fenceDispatchId(original));
     assertPhysicalImage(original, denied, 7);
     for (String key : original.keys()) assertThat(admin.pttl(ascii(key))).isEqualTo(-1L);
   }
@@ -495,11 +578,13 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
         case "extra-field" -> admin.hset(key, ascii("unexpected"), ascii("foreign"));
         case "missing-state" -> admin.hdel(key, ascii("state"));
         case "unknown-state" -> admin.hset(key, ascii("state"), ascii("FOREIGN"));
-        case "fenced-extra-field", "closed-extra-field" -> {
-          admin.hset(
-              key,
-              ascii("state"),
-              ascii(fault.equals("fenced-extra-field") ? "FENCED_INDETERMINATE" : "CLOSED"));
+        case "fenced-extra-field" -> {
+          assertThat(eval(action(original, "FENCE"))).isEqualTo(5L);
+          assertHash(original.keys()[6], capacityPhysicalFields(original, "FENCED_INDETERMINATE"));
+          admin.hset(key, ascii("unexpected"), ascii("foreign"));
+        }
+        case "closed-extra-field" -> {
+          admin.hset(key, ascii("state"), ascii("CLOSED"));
           admin.hset(key, ascii("unexpected"), ascii("foreign"));
         }
         case "committed-missing-fields" -> admin.hset(key, ascii("state"), ascii("COMMITTED"));
@@ -601,6 +686,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     byte[] value = new byte[] {2, 0, (byte) 0xfe};
     admin.hset(hash, field, value);
     Map<String, byte[]> before = physicalImage(original);
+    verifyRawEnumerationOrderIsNotPartOfTheImage(field, value);
     admin.hdel(hash, field);
     admin.hset(hash, field, value);
     assertPhysicalImage(original, before, 7);
@@ -619,6 +705,25 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertThat(physicalImage(original).get(original.keys()[2]))
         .isNotEqualTo(before.get(original.keys()[2]));
     for (String key : original.keys()) assertThat(admin.pttl(ascii(key))).isEqualTo(-1L);
+  }
+
+  private static void verifyRawEnumerationOrderIsNotPartOfTheImage(byte[] field, byte[] value) {
+    byte[] otherField = {0, (byte) 0xff, 2};
+    byte[] otherValue = {2, 0, (byte) 0xff};
+    byte[] firstHash =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.encodeSnapshot(
+            List.of(ascii("hash"), -1L, List.of(field, value, otherField, otherValue)));
+    assertThat(
+            CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.encodeSnapshot(
+                List.of(ascii("hash"), -1L, List.of(otherField, otherValue, field, value))))
+        .containsExactly(firstHash);
+    byte[] firstSet =
+        CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.encodeSnapshot(
+            List.of(ascii("set"), -1L, List.of(value, otherValue)));
+    assertThat(
+            CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.encodeSnapshot(
+                List.of(ascii("set"), -1L, List.of(otherValue, value))))
+        .containsExactly(firstSet);
   }
 
   private void assertPhysicalImage(
@@ -831,7 +936,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
           issuerBarrierKey,
           "session:game:capacity-execution:{" + TAG + "}:" + ATTEMPT
         };
-    long now = System.currentTimeMillis();
+    long now = redisTimeMillis();
     Map<String, Object> lease = leaseEvidence(now + 60_000L);
     Map<String, Object> candidate = candidate(lease);
     byte[] candidateBytes = canonicalBytes(candidate);
@@ -846,7 +951,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
                 + "\"}");
     byte[] capacityBytes = canonicalBytes(capacity(now + 60_000L));
     String capacityDigest = "sha256:" + HexFormatHolder.sha256(capacityBytes);
-    var sessionTemplate = template(candidate, lease);
+    var sessionTemplate = template(candidate, lease, now);
     sessionTemplate.put("capacityExecutionDigest", capacityDigest);
     byte[] templateBytes = canonicalBytes(sessionTemplate);
     Map<String, String> account = accountFields();
@@ -873,7 +978,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
           ISSUER_PAYLOAD.clone(),
           capacityBytes,
           ascii("FINAL"),
-          ascii(capacityDigest)
+          ascii(capacityDigest),
+          ascii(Long.toString(now)),
+          ascii(Long.toString(now + DURATION_MILLIS))
         };
 
     admin.set(ascii(sessionKey), candidateBytes);
@@ -919,6 +1026,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
   private static ScriptCase action(ScriptCase source, String action) {
     byte[][] arguments = source.arguments().clone();
     arguments[17] = ascii(action);
+    if (!"FINAL".equals(action)) {
+      arguments[19] = ascii("0");
+      arguments[20] = ascii("0");
+    }
     if ("FENCE".equals(action)) arguments[15] = fenceDispatchId(source);
     return new ScriptCase(source.keys(), arguments);
   }
@@ -938,7 +1049,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertThat(admin.hget(ascii(original.keys()[6]), ascii("sessionSha1")))
         .containsExactly(ascii(HexFormatHolder.sha1(actual)));
     byte[][] expiredClose = action(original, "CLOSE").arguments().clone();
-    expiredClose[14] = ascii(Long.toString(System.currentTimeMillis() - 1L));
+    expiredClose[14] = ascii(Long.toString(redisTimeMillis() - 1L));
     assertThat(eval(new ScriptCase(original.keys(), expiredClose))).isEqualTo(9L);
     assertThat(eval(original)).isEqualTo(2L);
     assertThat(admin.get(ascii(original.keys()[0]))).containsExactly(actual);
@@ -956,7 +1067,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
         .hgetall(ascii(original.keys()[6]))
         .forEach((field, value) -> execution.put(new String(field, StandardCharsets.UTF_8), value));
     byte[][] expired = action(original, "CLOSE").arguments().clone();
-    expired[14] = ascii(Long.toString(System.currentTimeMillis() - 1L));
+    expired[14] = ascii(Long.toString(redisTimeMillis() - 1L));
     var late = new ScriptCase(original.keys(), expired);
     assertThat(eval(late)).isEqualTo(-1L);
     assertHash(original.keys()[6], execution);
@@ -970,7 +1081,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertThat(admin.sismember(ascii(original.keys()[3]), ascii(SESSION))).isTrue();
     for (String key : original.keys()) assertThat(admin.pttl(ascii(key))).isEqualTo(-1L);
     byte[][] fresh = action(original, "CLOSE").arguments().clone();
-    fresh[14] = ascii(Long.toString(System.currentTimeMillis() + 5000L));
+    fresh[14] = ascii(Long.toString(redisTimeMillis() + 5000L));
     assertThat(eval(new ScriptCase(original.keys(), fresh))).isEqualTo(4L);
     execution.put("state", ascii("CLOSED"));
     assertHash(original.keys()[6], execution);
@@ -997,27 +1108,25 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     ScriptCase original = seed();
     var start = new java.util.concurrent.CountDownLatch(1);
     var finalized =
-        java.util.concurrent.CompletableFuture.supplyAsync(
-            () -> {
-              try {
-                start.await();
-                return eval(original);
-              } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException(interrupted);
-              }
-            });
+        java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+          try {
+            start.await();
+            return eval(original);
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(interrupted);
+          }
+        });
     var closed =
-        java.util.concurrent.CompletableFuture.supplyAsync(
-            () -> {
-              try {
-                start.await();
-                return eval(action(original, "CLOSE"));
-              } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException(interrupted);
-              }
-            });
+        java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+          try {
+            start.await();
+            return eval(action(original, "CLOSE"));
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(interrupted);
+          }
+        });
     start.countDown();
     long finalResult = finalized.get(5, java.util.concurrent.TimeUnit.SECONDS);
     long closeResult = closed.get(5, java.util.concurrent.TimeUnit.SECONDS);
@@ -1050,7 +1159,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     var staleTemplate = (tools.jackson.databind.node.ObjectNode) JSON.readTree(stale[10]);
     staleTemplate.put("capacityExecutionDigest", staleDigest);
     stale[10] = canonicalBytes(staleTemplate);
-    assertThat(eval(new ScriptCase(original.keys(), stale))).isEqualTo(-1L);
+    ScriptCase staleFence = new ScriptCase(original.keys(), stale);
+    assertThat(eval(staleFence)).isEqualTo(-1L);
+    assertThat(eval(action(staleFence, "CLOSE"))).isEqualTo(-1L);
+    assertThat(admin.get(ascii(original.keys()[0]))).containsExactly(candidate);
+    assertHash(original.keys()[6], capacityPhysicalFields(original, "AUTHORIZED"));
     admin.del(new byte[][] {ascii(original.keys()[6])});
     assertThat(eval(original)).isEqualTo(-1L);
     assertThat(eval(action(original, "CLOSE"))).isEqualTo(-1L);
@@ -1063,8 +1176,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     ScriptCase original = seed();
     // Replace only this controlled fixture's complete matching envelope before INSTALL.
     admin.del(new byte[][] {ascii(original.keys()[6])});
-    var capacity = new LinkedHashMap<>(capacity(System.currentTimeMillis() + 1000L));
+    long redisNow = redisTimeMillis();
+    long expiresAt = redisNow + 4000L;
+    long operationDeadline = redisNow + 20000L;
+    var capacity = new LinkedHashMap<>(capacity(expiresAt));
     byte[][] args = original.arguments().clone();
+    args[14] = ascii(Long.toString(operationDeadline));
+    args[19] = ascii(Long.toString(redisNow));
+    args[20] = ascii(Long.toString(redisNow + DURATION_MILLIS));
     args[16] = canonicalBytes(capacity);
     String digest = "sha256:" + HexFormatHolder.sha256(args[16]);
     args[18] = ascii(digest);
@@ -1072,15 +1191,50 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     ((tools.jackson.databind.node.ObjectNode) template).put("capacityExecutionDigest", digest);
     args[10] = canonicalBytes(template);
     ScriptCase expiring = new ScriptCase(original.keys(), args);
-    assertThat(eval(action(expiring, "INSTALL"))).isEqualTo(3L);
-    Thread.sleep(
-        Math.max(
-            1L,
-            Long.parseLong(capacity.get("expiresAtMillis")) - System.currentTimeMillis() + 20L));
-    assertThat(eval(expiring)).isEqualTo(-1L);
+    // A runner pause past expiry before INSTALL is inconclusive setup, not a script result.
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        redisTimeMillis() < expiresAt, "The reservation expired before INSTALL was dispatched");
+    long installed = eval(action(expiring, "INSTALL"));
+    long afterInstall = redisTimeMillis();
+    // Lua checks TIME when it runs. An expiry refusal (-1) whose call ended after the expiry
+    // may have executed past it, so it is inconclusive; -1 that ended before expiry, or any
+    // other code, is a real failure.
+    if (installed == -1L) {
+      org.junit.jupiter.api.Assumptions.assumeTrue(
+          afterInstall < expiresAt, "INSTALL may have executed after the reservation expired");
+    }
+    assertThat(installed).isEqualTo(3L);
+    long stopWaiting = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+    long observedTime = redisTimeMillis();
+    while (observedTime < expiresAt && System.nanoTime() < stopWaiting) {
+      Thread.sleep(25);
+      observedTime = redisTimeMillis();
+    }
+    assertThat(observedTime).isGreaterThanOrEqualTo(expiresAt);
+    // A runner pause past the operation window before FINAL is inconclusive setup.
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        observedTime < operationDeadline - 1000L, "FINAL window missed before dispatch");
+    Map<String, byte[]> beforeFinal = physicalImage(original);
+    long finalResult = eval(expiring);
+    // Any refusal, whatever its cause, must leave all seven keys unchanged; check that first.
+    assertThat(finalResult).isEqualTo(-1L);
+    assertPhysicalImage(original, beforeFinal, 7);
+    // Only then qualify whether this run isolated reservation expiry from the operation deadline.
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        redisTimeMillis() < operationDeadline, "FINAL may have run after the operation deadline");
     assertThat(admin.hget(ascii(original.keys()[6]), ascii("state")))
         .containsExactly(ascii("AUTHORIZED"));
-    assertThat(eval(action(expiring, "CLOSE"))).isEqualTo(4L);
+    // CLOSE gets a fresh operation deadline but keeps the same expired reservation.
+    byte[][] closeArgs = args.clone();
+    closeArgs[14] = ascii(Long.toString(redisTimeMillis() + 20000L));
+    assertThat(eval(action(new ScriptCase(original.keys(), closeArgs), "CLOSE"))).isEqualTo(4L);
+  }
+
+  private long redisTimeMillis() {
+    List<byte[]> time = admin.time();
+    assertThat(time).hasSize(2);
+    return Long.parseLong(new String(time.get(0), StandardCharsets.US_ASCII)) * 1000L
+        + Long.parseLong(new String(time.get(1), StandardCharsets.US_ASCII)) / 1000L;
   }
 
   private static Map<String, Object> candidate(Map<String, Object> lease) {
@@ -1113,7 +1267,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
   }
 
   private static Map<String, Object> template(
-      Map<String, Object> candidate, Map<String, Object> lease) {
+      Map<String, Object> candidate, Map<String, Object> lease, long redisNowMillis) {
     Map<String, Object> value = new LinkedHashMap<>();
     value.put("schemaVersion", 2);
     value.put("admissionState", "COMPLETE");
@@ -1124,7 +1278,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     value.put("regionBridgeState", "ACKNOWLEDGED");
     value.put("admissionAt", "__ORIGINAL_NEW_ADMISSION_AT_MS__");
     value.put("authTokenHash", "a".repeat(64));
-    long nowSeconds = System.currentTimeMillis() / 1000L;
+    long nowSeconds = redisNowMillis / 1000L;
     value.put("authTokenIssuedAt", Long.toString(nowSeconds - 10L));
     value.put("authTokenExpiresAt", Long.toString(nowSeconds + 290L));
     value.put("tokenGeneration", "1");
@@ -1197,7 +1351,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     byte[][] keyBytes = new byte[testCase.keys().length][];
     for (int index = 0; index < keyBytes.length; index++)
       keyBytes[index] = ascii(testCase.keys()[index]);
-    return owner.evalsha(sha, ScriptOutputType.INTEGER, keyBytes, testCase.arguments());
+    byte[][] arguments =
+        sha.equals(preFenceScriptSha)
+            ? java.util.Arrays.copyOf(testCase.arguments(), 19)
+            : testCase.arguments();
+    return owner.evalsha(sha, ScriptOutputType.INTEGER, keyBytes, arguments);
   }
 
   private RedisClient createClient(String username, String password) {
@@ -1205,7 +1363,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
         RedisURI.Builder.redis(REDIS.getHost(), REDIS.getMappedPort(PORT))
             .withTimeout(Duration.ofSeconds(3));
     if (username != null) builder.withAuthentication(username, password);
-    RedisClient client = RedisClient.create(builder.build());
+    RedisClient client = PinnedRedisClient.create(builder.build());
     client.setOptions(ClientOptions.builder().autoReconnect(false).build());
     return client;
   }

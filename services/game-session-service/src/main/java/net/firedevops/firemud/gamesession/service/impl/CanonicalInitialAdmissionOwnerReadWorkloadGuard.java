@@ -15,7 +15,11 @@ public final class CanonicalInitialAdmissionOwnerReadWorkloadGuard {
   }
 
   public void requireWorldManagementOwnerReadCaller() {
-    GrpcPeerIdentity peerIdentity = GrpcPeerIdentity.current();
+    requireWorldManagementTransportPeer(GrpcPeerIdentity.current());
+  }
+
+  /** Used before dispatch with the peer obtained directly from the TLS transport. */
+  public void requireWorldManagementTransportPeer(GrpcPeerIdentity peerIdentity) {
     if (!"game_session.v1.CanonicalInitialAdmissionOwnerProofReadService/GetCanonicalInitialAdmissionOwnerProof"
             .equals(
                 CanonicalInitialAdmissionOwnerProofReadServiceGrpc

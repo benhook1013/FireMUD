@@ -215,6 +215,23 @@ public final class AccountSubscriptionIntentRepository {
     return lockBinding(requestId, expectedRowVersion, true, true, InstrumentRequirement.RETAINED);
   }
 
+  /** The same binding observations, without taking wallet or lifecycle row locks. */
+  CheckoutBinding observeCheckoutBinding(UUID requestId, long expectedRowVersion) {
+    return checkoutBinding(
+        requestId, expectedRowVersion, true, true, InstrumentRequirement.RETAINED, false, true);
+  }
+
+  /** Same lifecycle binding and order; only the fresh checkout instrument read is nonblocking. */
+  CheckoutBinding lockForFreshCheckoutProof(UUID requestId, long expectedRowVersion) {
+    return checkoutBinding(
+        requestId, expectedRowVersion, true, true, InstrumentRequirement.RETAINED, true, false);
+  }
+
+  record CheckoutBinding(
+      AccountSubscriptionCurrentRecord subscription,
+      long instrumentVersion,
+      AccountPaymentInstrumentRecord.State instrumentState) {}
+
   /**
    * First-invoice dispatch requires the current observation of the retained method to be usable.
    */
@@ -251,6 +268,25 @@ public final class AccountSubscriptionIntentRepository {
       boolean allowProvisioning,
       boolean lifecycle,
       InstrumentRequirement instrumentRequirement) {
+    return checkoutBinding(
+            requestId,
+            expectedRowVersion,
+            allowProvisioning,
+            lifecycle,
+            instrumentRequirement,
+            false,
+            false)
+        .subscription();
+  }
+
+  private CheckoutBinding checkoutBinding(
+      UUID requestId,
+      long expectedRowVersion,
+      boolean allowProvisioning,
+      boolean lifecycle,
+      InstrumentRequirement instrumentRequirement,
+      boolean freshCheckoutProof,
+      boolean advisory) {
     requireWritableTransaction();
     AccountBillingCustomerRecord.requireUuid(requestId);
     if (expectedRowVersion < 1) {
@@ -260,12 +296,18 @@ public final class AccountSubscriptionIntentRepository {
         findCreation(requestId)
             .orElseThrow(() -> new ConflictException("Subscription create is absent"));
     var instrument =
-        instruments
-            .findByOwnerForUpdate(original.owner().accountUuid(), original.paymentInstrumentId())
+        (advisory
+                ? instruments.findByOwner(
+                    original.owner().accountUuid(), original.paymentInstrumentId())
+                : freshCheckoutProof
+                    ? instruments.findForFreshCheckoutProof(
+                        original.owner().accountUuid(), original.paymentInstrumentId())
+                    : instruments.findByOwnerForUpdate(
+                        original.owner().accountUuid(), original.paymentInstrumentId()))
             .orElseThrow(() -> new FenceRejectedException("Reserved instrument owner is absent"));
-    lockOwner(original.tenantId(), original.owner());
+    checkOwner(original.tenantId(), original.owner(), !advisory);
     var current =
-        currentForUpdate(original.tenantId())
+        current(original.tenantId(), !advisory)
             .orElseThrow(() -> new FenceRejectedException("Current subscription is absent"));
     boolean instrumentVersionAndStateMatch =
         instrument.rowVersion() >= original.reservedInstrumentVersion()
@@ -300,7 +342,8 @@ public final class AccountSubscriptionIntentRepository {
     Record hold =
         dsl.fetchOne(
             "SELECT r.* FROM subscription_instrument_reservations r "
-                + "JOIN subscription_create_outbox o USING (request_id, subscription_id) WHERE r.request_id = ? FOR UPDATE OF r",
+                + "JOIN subscription_create_outbox o USING (request_id, subscription_id) WHERE r.request_id = ?"
+                + (advisory ? "" : " FOR UPDATE OF r"),
             requestId);
     if (hold == null
         || (hold.get("released_at") != null
@@ -315,7 +358,7 @@ public final class AccountSubscriptionIntentRepository {
       throw new FenceRejectedException(
           "Exact durable operation/version reservation or work intent is absent");
     }
-    return current;
+    return new CheckoutBinding(current, instrument.rowVersion(), instrument.state());
   }
 
   /** Unknown/predecessor/conflicting IDs never repair, rebind, or choose billing authority. */
@@ -393,9 +436,14 @@ public final class AccountSubscriptionIntentRepository {
   }
 
   private void lockOwner(UUID tenantId, OwnerFence expected) {
+    checkOwner(tenantId, expected, true);
+  }
+
+  private void checkOwner(UUID tenantId, OwnerFence expected, boolean lock) {
     Record row =
         dsl.fetchOne(
-            "SELECT * FROM account_tenant_billing_owners WHERE tenant_uuid = ? FOR UPDATE",
+            "SELECT * FROM account_tenant_billing_owners WHERE tenant_uuid = ?"
+                + (lock ? " FOR UPDATE" : ""),
             tenantId);
     if (row == null
         || !expected.accountUuid().equals(row.get("owner_account_uuid", UUID.class))
@@ -407,9 +455,15 @@ public final class AccountSubscriptionIntentRepository {
   }
 
   private Optional<AccountSubscriptionCurrentRecord> currentForUpdate(UUID tenantId) {
+    return current(tenantId, true);
+  }
+
+  private Optional<AccountSubscriptionCurrentRecord> current(UUID tenantId, boolean lock) {
     Record row =
         dsl.fetchOne(
-            CURRENT_SELECT + "WHERE s.tenant_id = ? AND s.superseded_at IS NULL FOR UPDATE OF s",
+            CURRENT_SELECT
+                + "WHERE s.tenant_id = ? AND s.superseded_at IS NULL"
+                + (lock ? " FOR UPDATE OF s" : ""),
             tenantId);
     return row == null ? Optional.empty() : Optional.of(current(row));
   }

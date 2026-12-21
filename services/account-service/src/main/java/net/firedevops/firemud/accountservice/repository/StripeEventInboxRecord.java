@@ -1,18 +1,15 @@
 package net.firedevops.firemud.accountservice.repository;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
-import java.util.HexFormat;
 import java.util.Objects;
+import net.firedevops.firemud.accountservice.client.StripeVerifiedPaymentIntent;
 
 /**
  * Immutable retained webhook receipt; pending means no provider or billing correlation was made.
  */
 public record StripeEventInboxRecord(
     String providerEventId,
-    String rawPayload,
+    StripeVerifiedPaymentIntent successfulPaymentIntent,
     String payloadSha256,
     String eventType,
     long eventCreatedAtEpochSeconds,
@@ -24,28 +21,18 @@ public record StripeEventInboxRecord(
 
   public StripeEventInboxRecord {
     requireNonblank(providerEventId, "Stripe event ID");
-    Objects.requireNonNull(rawPayload, "raw Stripe payload is required");
     requireNonblank(payloadSha256, "Stripe payload digest");
     requireNonblank(eventType, "Stripe event type");
     Objects.requireNonNull(receivedAt, "local received timestamp is required");
     if (!PENDING.equals(processingStatus)) {
       throw new IllegalArgumentException("Stripe intake receipts must remain pending");
     }
-    if (!payloadSha256.equals(sha256(rawPayload))) {
-      throw new IllegalArgumentException(
-          "Stripe payload digest does not match exact payload bytes");
+    if (!payloadSha256.matches("sha256:[0-9a-f]{64}")) {
+      throw new IllegalArgumentException("Stripe payload digest has an invalid shape");
     }
-  }
-
-  static String sha256(String payload) {
-    try {
-      return "sha256:"
-          + HexFormat.of()
-              .formatHex(
-                  MessageDigest.getInstance("SHA-256")
-                      .digest(payload.getBytes(StandardCharsets.UTF_8)));
-    } catch (NoSuchAlgorithmException impossible) {
-      throw new IllegalStateException("SHA-256 is unavailable", impossible);
+    if (successfulPaymentIntent != null && !"payment_intent.succeeded".equals(eventType)) {
+      throw new IllegalArgumentException(
+          "Only a signed payment success retains PaymentIntent facts");
     }
   }
 
