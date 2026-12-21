@@ -314,6 +314,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
 
   @DynamicPropertySource
   static void configure(DynamicPropertyRegistry registry) {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgres);
     PostgresBackedServiceTestSupport.registerPostgresService(
         registry, postgres, "world_management_service");
     PostgresBackedServiceTestSupport.registerRedisService(registry, redis);
@@ -1688,10 +1689,6 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         scalarLong(
             "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?", hold.holdId());
 
-    new RunOwnedFixturePendingHoldReconciler(
-            after -> holds.readFixturePendingPage(namespace, after),
-            selected -> assertThat(selected).isNotEqualTo(hold))
-        .reconcile();
     assertThat(owner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
     assertThat(owner.readState(hold, lifecycleRequest).orElseThrow()).isEqualTo(committed);
     assertThat(

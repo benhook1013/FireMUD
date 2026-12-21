@@ -10,12 +10,14 @@ import static org.mockito.Mockito.when;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
@@ -48,6 +50,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCa
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalStartingInstanceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionFreshTenantAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
+import net.firedevops.firemud.gamesession.repository.HistoricalCatalogReadTestBridge;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialAdmissionWorldVerifier;
 import net.firedevops.firemud.gamesession.service.FreshGameSessionTenantAssociation;
 import net.firedevops.firemud.gamesession.service.GameSessionCanonicalLaunchPreparationService;
@@ -1851,8 +1854,19 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
       CanonicalInitialAdmissionLaunchTarget launch,
       CanonicalInitialAdmissionRequest request,
       net.firedevops.firemud.gamesession.dto.CanonicalClosedAdmissionPointerSnapshot origin) {
-    Instant terminalAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
     fixture.transactions.executeWithoutResult(status -> {
+      // Keep the historical terminal transition strictly after the database-owned reservation.
+      Instant terminalAt =
+          fixture
+              .dsl
+              .fetchSingle(
+                  "SELECT greatest(clock_timestamp(), updated_at + interval '1 microsecond') "
+                      + "FROM game_session_canonical_initial_admission_attempt "
+                      + "WHERE target_namespace = ? AND initial_admission_request_id = ?",
+                  NAMESPACE,
+                  request.initialAdmissionRequestId())
+              .get(0, OffsetDateTime.class)
+              .toInstant();
       long audit =
           new GameplayAdmissionPointerEventRepository(fixture.dsl)
               .appendCanonicalInitialAdmissionOpen(
@@ -2779,7 +2793,9 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     // catalog constraints, append-only event and original receipt readback remain in use.
     var historicalCatalog = mock(GameSessionCanonicalRealmCatalogRepository.class);
     when(historicalCatalog.readByRequest(NAMESPACE, CATALOG_REQUEST))
-        .thenReturn(java.util.Optional.of(prepared.catalog()));
+        .thenReturn(Optional.of(prepared.catalog()));
+    HistoricalCatalogReadTestBridge.stubImmutableByRequest(
+        historicalCatalog, NAMESPACE, CATALOG_REQUEST, prepared.catalog());
     when(historicalCatalog.lockExactInitialPublicProduction(
             NAMESPACE,
             TENANT,

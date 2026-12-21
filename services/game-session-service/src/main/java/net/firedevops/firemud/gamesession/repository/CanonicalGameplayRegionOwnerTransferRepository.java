@@ -40,7 +40,7 @@ final class CanonicalGameplayRegionOwnerTransferRepository
           + "r.lifecycle_row_version,r.lifecycle_request_bytes,r.capture_id,r.graph_sha256,"
           + "r.preparation_input_digest,r.executor_fence,r.lease_token_correlation,"
           + "r.owner_service,r.owner_instance_id,r.paused,r.last_committed_tick_batch_id,"
-          + "r.last_committed_tick_id,r.updated_at FROM ";
+          + "r.last_committed_tick_id,r.world_source_kind,r.updated_at FROM ";
   private static final String PENDING =
       " FROM game_session_original_new_capacity_execution e"
           + " JOIN game_session_canonical_binding_region_bridge_obligation b ON b.transition_id=e.transition_id"
@@ -1637,8 +1637,8 @@ final class CanonicalGameplayRegionOwnerTransferRepository
         || !source.canonicalRegionId().equals(prior.canonicalRegionId())
         || source.lifecycleEpoch() != prior.lifecycleEpoch()
         || source.lifecycleRowVersion() != prior.lifecycleRowVersion()
-        || !source.captureId().equals(prior.captureId())
-        || !source.graphSha256().equals(prior.graphSha256())
+        || !Objects.equals(source.captureId(), prior.captureId())
+        || !Objects.equals(source.graphSha256(), prior.graphSha256())
         || !source.preparationInputDigest().equals(prior.preparationInputDigest())
         || !CanonicalGameplayRegionRuntimeStatusRepository.sameLifecycleRequestExceptReadRequestId(
             source.lifecycleRequest(), prior.lifecycleRequest())) throw unavailable();

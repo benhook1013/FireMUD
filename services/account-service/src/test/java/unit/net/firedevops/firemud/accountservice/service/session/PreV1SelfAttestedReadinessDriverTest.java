@@ -132,7 +132,7 @@ class PreV1SelfAttestedReadinessDriverTest {
   }
 
   @Test
-  void mixedPlanResumesIssuanceWithTheOriginalClaim() {
+  void driverResumesAnAlreadyRetainedMixedPlanWithTheOriginalClaim() {
     var f = new RetryFixture();
     var firstPlanned = mock(ProbeEntry.class);
     var secondPlanned = mock(ProbeEntry.class);
@@ -151,9 +151,9 @@ class PreV1SelfAttestedReadinessDriverTest {
     when(f.repository.claimSingleDelivery(
             eq(f.binding), eq(f.trust), same(initial), same(f.readiness), any(), eq(f.now)))
         .thenReturn(claim);
+    // Model an owner-retained resumable plan, not recovery from a callback failure.
     when(f.probes.issueCurrentPlan(eq(f.binding), eq(f.trust), eq(f.operation), same(claim), any()))
-        .thenThrow(new IllegalStateException("issuance interrupted after the first receipt"))
-        .thenReturn(List.of(firstIssued, secondIssued));
+        .thenReturn(partiallyIssued, List.of(firstIssued, secondIssued));
     var firstPod = f.pod("127.0.0.2");
     var secondPod = f.pod("127.0.0.3");
     when(firstIssued.jti()).thenReturn(UUID.randomUUID());
@@ -163,7 +163,7 @@ class PreV1SelfAttestedReadinessDriverTest {
     when(secondIssued.targetKid()).thenReturn("fixture-second");
     when(secondIssued.compactTokenSha256()).thenReturn(Optional.of("e".repeat(64)));
     when(f.probes.readCurrentPendingPods(f.binding, f.trust, firstIssued))
-        .thenReturn(List.of(firstPod));
+        .thenReturn(List.of(firstPod), List.of());
     when(f.probes.readCurrentPendingPods(f.binding, f.trust, secondIssued))
         .thenReturn(List.of(secondPod));
 

@@ -17,7 +17,7 @@ GRADLE_TOTAL_SECONDS = 300
 
 
 _FIRST_OPEN_OWNER_TARGETS = {
-    "game-session-service": ("game_session_service", "1071.3"),
+    "game-session-service": ("game_session_service", "1074"),
     "world-management-service": ("world_management_service", "1070.6"),
 }
 

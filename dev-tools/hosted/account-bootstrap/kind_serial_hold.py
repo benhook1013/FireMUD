@@ -106,10 +106,12 @@ def serve_bound_until_terminal(
 
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
-    total_seconds=120, idle_seconds=5, after_terminal=None, terminal_deadline=False,
+    total_seconds=120, idle_seconds=5, after_terminal=None, after_receiver=None, terminal_deadline=False,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
+    if after_receiver is not None and after_terminal is None:
+        raise ValueError("Post-receiver work requires a bounded post-OPEN continuation")
     pin = path.with_name("expected-digest")
     if os.path.lexists(pin):
         raise TerminalHoldUnavailable("World installation pin already exists")
@@ -140,6 +142,7 @@ def serve_late_pinned_installation(
         terminal = serve_bound_until_terminal(
             listener, hold, operation_id=operation_id, digest=digest, verify_terminal=verify_terminal,
             total_seconds=total_seconds, idle_seconds=idle_seconds, terminal_deadline=terminal_deadline,
+            current_deadline=terminal_deadline,
         )
         if after_terminal is not None:
             custody.require_current()
@@ -155,11 +158,18 @@ def serve_late_pinned_installation(
                         current_deadline=True, stop_admission=finished,
                         total_seconds=total_seconds, idle_seconds=idle_seconds, _end_by=post_open_deadline,
                     )
-                    _check_post_open_clients(after_terminal, terminal, post_open_deadline, receiver, finished)
-                    receiver.result()
-                if hold.uncertain:
-                    raise TerminalHoldUnavailable("World did not release an issued installation hold")
+                    try:
+                        _check_post_open_clients(after_terminal, terminal, post_open_deadline, receiver, finished)
+                    finally:
+                        # Receiver settlement remains authoritative even when the client callback fails.
+                        receiver.result()
+                        if hold.uncertain:
+                            raise TerminalHoldUnavailable("World did not release an issued installation hold")
             custody.require_current()
+            # Keep the same installation sealed through the separate owner stage.
+            if after_receiver is not None:
+                after_receiver(terminal)
+                custody.require_current()
         return terminal
 
 

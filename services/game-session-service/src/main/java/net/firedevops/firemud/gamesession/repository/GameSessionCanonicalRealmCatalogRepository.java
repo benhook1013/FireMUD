@@ -305,6 +305,13 @@ public class GameSessionCanonicalRealmCatalogRepository {
       String targetNamespace, UUID requestId) {
     requireReadSelector(targetNamespace, requestId);
     requireCommittedRead();
+    return readImmutableByRequest(targetNamespace, requestId);
+  }
+
+  /** Reads historical immutable evidence on the caller's own connection. */
+  Optional<CanonicalRealmCatalogSnapshot> readImmutableByRequest(
+      String targetNamespace, UUID requestId) {
+    requireReadSelector(targetNamespace, requestId);
     Record record = findByRequest(targetNamespace, requestId);
     return record == null ? Optional.empty() : Optional.of(toSnapshot(record));
   }
@@ -447,6 +454,7 @@ public class GameSessionCanonicalRealmCatalogRepository {
   @Transactional(propagation = Propagation.MANDATORY)
   public CanonicalRealmCatalogSnapshot lockInitialAdmissionTarget(
       String targetNamespace, UUID canonicalTenantId, UUID realmId, long catalogRevision) {
+    requireWritableOwnerTransaction();
     Condition identity =
         initialAdmissionTargetCondition(
             targetNamespace, canonicalTenantId, realmId, catalogRevision);
@@ -459,6 +467,14 @@ public class GameSessionCanonicalRealmCatalogRepository {
   @Transactional(propagation = Propagation.MANDATORY)
   public CanonicalRealmCatalogSnapshot lockCurrentOpenAdmissionTargetForShare(
       String targetNamespace, UUID canonicalTenantId, UUID realmId, long catalogRevision) {
+    requireWritableOwnerTransaction();
+    return lockCurrentOpenAdmissionTargetInTransaction(
+        targetNamespace, canonicalTenantId, realmId, catalogRevision);
+  }
+
+  // Only for callers that already validated the transaction connection they own.
+  CanonicalRealmCatalogSnapshot lockCurrentOpenAdmissionTargetInTransaction(
+      String targetNamespace, UUID canonicalTenantId, UUID realmId, long catalogRevision) {
     Condition identity =
         initialAdmissionTargetCondition(
             targetNamespace, canonicalTenantId, realmId, catalogRevision);
@@ -469,7 +485,6 @@ public class GameSessionCanonicalRealmCatalogRepository {
 
   private Condition initialAdmissionTargetCondition(
       String targetNamespace, UUID canonicalTenantId, UUID realmId, long catalogRevision) {
-    requireWritableOwnerTransaction();
     requireReadSelector(targetNamespace, canonicalTenantId);
     requireNonNil(realmId, "realmId");
     if (catalogRevision <= 0L) {
