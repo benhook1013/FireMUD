@@ -73,7 +73,7 @@ public final class AccountIssuerAuthoritySourceClient
     }
     try {
       validateFileBackedMutualTls();
-      initReloadingClient();
+      initOnce("issuer-source client is closed", "issuer-source client is not initialized");
       initialized = true;
     } catch (IOException | RuntimeException | Error failure) {
       clientClosed = true;
@@ -91,9 +91,11 @@ public final class AccountIssuerAuthoritySourceClient
         AccountIssuerSourceSnapshotGrpcCodec.toRequest(
             request, configuredNamespace, clientWorkloadUri);
     AccountIssuerAuthoritySourceSnapshot wireResponse =
-        stub()
-            .withDeadlineAfter(RPC_DEADLINE.toMillis(), TimeUnit.MILLISECONDS)
-            .readCurrentIssuerAuthoritySource(wireRequest);
+        withPublishedInitializedStub(
+            "issuer-source client is not initialized",
+            stub ->
+                stub.withDeadlineAfter(RPC_DEADLINE.toMillis(), TimeUnit.MILLISECONDS)
+                    .readCurrentIssuerAuthoritySource(wireRequest));
     return decodeResponse(wireResponse, request, clientWorkloadUri);
   }
 
@@ -104,9 +106,11 @@ public final class AccountIssuerAuthoritySourceClient
         AccountIssuerSourceSnapshotGrpcCodec.toExactEventRequest(
             request, configuredNamespace, clientWorkloadUri);
     var wireResponse =
-        stub()
-            .withDeadlineAfter(RPC_DEADLINE.toMillis(), TimeUnit.MILLISECONDS)
-            .readExactIssuerAuthorityEvent(wireRequest);
+        withPublishedInitializedStub(
+            "issuer-source client is not initialized",
+            stub ->
+                stub.withDeadlineAfter(RPC_DEADLINE.toMillis(), TimeUnit.MILLISECONDS)
+                    .readExactIssuerAuthorityEvent(wireRequest));
     return AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
         wireResponse, request, clientWorkloadUri);
   }
@@ -167,7 +171,7 @@ public final class AccountIssuerAuthoritySourceClient
     if (clientClosed) {
       throw new IllegalStateException("issuer-source client is closed");
     }
-    if (!initialized || stub() == null) {
+    if (!initialized) {
       throw new IllegalStateException("issuer-source client is not initialized");
     }
   }
@@ -205,10 +209,9 @@ public final class AccountIssuerAuthoritySourceClient
       }
       GrpcPeerIdentity identity =
           GrpcPeerIdentity.fromCertificate(leaf)
-              .orElseThrow(
-                  () ->
-                      new IllegalStateException(
-                          "issuer-source client leaf must contain one canonical workload URI SAN"));
+              .orElseThrow(() ->
+                  new IllegalStateException(
+                      "issuer-source client leaf must contain one canonical workload URI SAN"));
       if (!clientWorkloadUri.equals(identity.uri())) {
         throw new IllegalStateException(
             "issuer-source client leaf SAN must match the configured Game Session workload");

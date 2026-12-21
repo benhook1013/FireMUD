@@ -606,32 +606,27 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     var registry = mock(AccountControlUiCoordination.class);
     var activated = new AtomicReference<AccountControlUiIssuanceRepository.Committed>();
     when(registry.registerPending(anyString(), any(byte[].class), anyLong()))
-        .thenAnswer(
-            call -> {
-              var candidate = f.tx(() -> operations.findRequest(f.request));
-              return new Transport(candidate)
-                  .client.registerPending(
-                      call.getArgument(0), call.getArgument(1), call.getArgument(2));
-            });
+        .thenAnswer(call -> {
+          var candidate = f.tx(() -> operations.findRequest(f.request));
+          return new Transport(candidate)
+              .client.registerPending(
+                  call.getArgument(0), call.getArgument(1), call.getArgument(2));
+        });
     when(registry.activate(any()))
-        .thenAnswer(
-            call -> {
-              var original =
-                  call.getArgument(0, AccountControlUiIssuanceRepository.Committed.class);
-              var receipt =
-                  new Transport(original.stored, original.activeRegistry())
-                      .client.activate(original);
-              activated.set(original);
-              return receipt;
-            });
+        .thenAnswer(call -> {
+          var original = call.getArgument(0, AccountControlUiIssuanceRepository.Committed.class);
+          var receipt =
+              new Transport(original.stored, original.activeRegistry()).client.activate(original);
+          activated.set(original);
+          return receipt;
+        });
     when(registry.readActive(anyString()))
-        .thenAnswer(
-            call -> {
-              var original = activated.get();
-              return original != null && original.tokenHash().equals(call.getArgument(0))
-                  ? original.activeRegistry()
-                  : null;
-            });
+        .thenAnswer(call -> {
+          var original = activated.get();
+          return original != null && original.tokenHash().equals(call.getArgument(0))
+              ? original.activeRegistry()
+              : null;
+        });
     return registry;
   }
 
@@ -661,23 +656,22 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             ready.countDown();
             if (!start.await(10, TimeUnit.SECONDS))
               throw new AssertionError("Owner selection start timed out");
-            return c.tx(
-                () -> {
-                  c.operations.lockReplayRequest(f.request);
-                  var existing = c.operations.findRequest(f.request);
-                  if (existing != null) return existing;
-                  return c.operations.prepare(
-                      f.request,
-                      "spiffe://test-only/control-ui",
-                      callerContext,
-                      "test-mac1",
-                      "c".repeat(64),
-                      f.primary,
-                      f.authority,
-                      f.signer,
-                      issuedAt,
-                      300_000L);
-                });
+            return c.tx(() -> {
+              c.operations.lockReplayRequest(f.request);
+              var existing = c.operations.findRequest(f.request);
+              if (existing != null) return existing;
+              return c.operations.prepare(
+                  f.request,
+                  "spiffe://test-only/control-ui",
+                  callerContext,
+                  "test-mac1",
+                  "c".repeat(64),
+                  f.primary,
+                  f.authority,
+                  f.signer,
+                  issuedAt,
+                  300_000L);
+            });
           };
       var first = workers.submit(attempt);
       var second = workers.submit(attempt);
@@ -725,10 +719,8 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     byte[] credential = bytes("test-only-control-ui-response-not-a-runtime-token");
     byte[] sealed = crypto.seal(credential, f.ownerBinding, prepared.recoveryExpiry);
     var candidate =
-        c.tx(
-            () ->
-                c.operations.bindCandidate(
-                    prepared, "d".repeat(64), sealed, f.ownerBinding, f.signer));
+        c.tx(() ->
+            c.operations.bindCandidate(prepared, "d".repeat(64), sealed, f.ownerBinding, f.signer));
     Transport transport = new Transport(candidate);
     var pending =
         transport.client.registerPending(
@@ -766,16 +758,14 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     assertThat(envelope.binding()).containsExactly(f.ownerBinding);
     assertThat(rotatedCrypto.open(envelope.encrypted(), envelope.binding(), reread.recoveryExpiry))
         .containsExactly(credential);
-    assertThatThrownBy(
-            () ->
-                rotatedCrypto.open(
-                    envelope.encrypted(), bytes("different-owner"), reread.recoveryExpiry))
+    assertThatThrownBy(() ->
+            rotatedCrypto.open(
+                envelope.encrypted(), bytes("different-owner"), reread.recoveryExpiry))
         .isInstanceOf(AccountResponseEnvelopeCryptography.IntegrityException.class);
     java.nio.file.Files.writeString(
         encryption.resolve("keyring"), header + "active enc-new " + newEncoded + "\n");
-    assertThatThrownBy(
-            () ->
-                rotatedCrypto.open(envelope.encrypted(), envelope.binding(), reread.recoveryExpiry))
+    assertThatThrownBy(() ->
+            rotatedCrypto.open(envelope.encrypted(), envelope.binding(), reread.recoveryExpiry))
         .isInstanceOf(AccountResponseEnvelopeKeyring.KeyUnavailableException.class);
     assertThat(
             c.dsl
@@ -809,16 +799,14 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     var pending =
         transport.client.registerPending(
             candidate.tokenHash, candidate.pendingRegistry, candidate.expiryMillis());
-    assertThatThrownBy(
-            () ->
-                c.tx(
-                    () -> {
-                      var committed = c.operations.commit(candidate, pending);
-                      assertThat(committed.stored.status).isEqualTo("COMMITTED");
-                      assertThat(c.operations.findRequest(candidate.requestId).status)
-                          .isEqualTo("COMMITTED");
-                      throw new IllegalStateException("deliberate rollback after issuance commit");
-                    }))
+    assertThatThrownBy(() ->
+            c.tx(() -> {
+              var committed = c.operations.commit(candidate, pending);
+              assertThat(committed.stored.status).isEqualTo("COMMITTED");
+              assertThat(c.operations.findRequest(candidate.requestId).status)
+                  .isEqualTo("COMMITTED");
+              throw new IllegalStateException("deliberate rollback after issuance commit");
+            }))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("deliberate rollback after issuance commit");
     assertThat(

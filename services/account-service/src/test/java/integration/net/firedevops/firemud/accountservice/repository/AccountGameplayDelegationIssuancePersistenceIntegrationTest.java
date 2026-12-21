@@ -456,11 +456,10 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
         mock(AccountGameplayDelegationResponseRecoveryOwner.class);
     String stopBeforeSigning = "Controlled stop before signing the replayable PENDING intent";
     when(commitOwner.commitPendingCandidate(requestId))
-        .thenAnswer(
-            invocation -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-              throw new IllegalStateException(stopBeforeSigning);
-            });
+        .thenAnswer(invocation -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          throw new IllegalStateException(stopBeforeSigning);
+        });
     AccountGameplayCredentialRequestDigestKeySource digestKeys = integrationDigestKeySource();
     AccountGameplayCanonicalLoginOwner loginOwner =
         new AccountGameplayCanonicalLoginOwner(
@@ -476,12 +475,11 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
     var executor = Executors.newFixedThreadPool(2);
     try {
       var first =
-          executor.submit(
-              () ->
-                  loginOwner.authenticate(
-                      request,
-                      CALLER_WORKLOAD,
-                      deterministicOtpCredentialVerifier(challenges, "123456")));
+          executor.submit(() ->
+              loginOwner.authenticate(
+                  request,
+                  CALLER_WORKLOAD,
+                  deterministicOtpCredentialVerifier(challenges, "123456")));
       assertThat(pendingWritten.await(10, TimeUnit.SECONDS)).isTrue();
       assertThat(firstIntent.get()).isNotNull();
       assertThat(readLoginIntent(dsl, requestId)).isNull();
@@ -2526,45 +2524,44 @@ class AccountGameplayDelegationIssuancePersistenceIntegrationTest {
           });
       when(commands.<Long>evalsha(
               anyString(), eq(ScriptOutputType.INTEGER), any(byte[][].class), any(byte[][].class)))
-          .thenAnswer(
-              invocation -> {
-                byte[][] keys = (byte[][]) invocation.getRawArguments()[2];
-                byte[][] arguments = (byte[][]) invocation.getRawArguments()[3];
-                String key = new String(keys[0], StandardCharsets.US_ASCII);
-                if (key.startsWith(AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX)) {
-                  if (arguments.length == 2) {
-                    pendingRecord.set(arguments[0].clone());
-                  } else if (arguments.length == 3) {
-                    // The activation CAS ARGV order is exact PENDING bytes, exact ACTIVE bytes,
-                    // and the original absolute deadline. Readback must see the ACTIVE record.
-                    pendingRecord.set(arguments[1].clone());
-                  } else {
-                    throw new AssertionError("Unexpected token-registry script arguments");
-                  }
-                  absoluteExpiryMillis.set(
-                      Long.parseLong(
-                          new String(arguments[arguments.length - 1], StandardCharsets.US_ASCII)));
-                } else if (key.equals(
-                    AccountGameplayDelegationAuthorityProjection.ISSUER_KEY_PREFIX
-                        + GameSessionAccountDelegationProfile.ISSUER)) {
-                  assertThat(arguments.length).isEqualTo(3);
-                  assertThat(arguments[1]).containsExactly(authorityProjectionBytes[0]);
-                  String mode = new String(arguments[0], StandardCharsets.US_ASCII);
-                  if ("VERIFY".equals(mode)) {
-                    assertThat(arguments[2]).isEmpty();
-                    return 0L;
-                  }
-                  assertThat(mode).isEqualTo("PRESENT");
-                  assertThat(arguments[2]).isNotEmpty();
-                  authorityProjectionBytes[0] = arguments[2].clone();
-                } else if (key.equals(
-                    AccountGameplayDelegationAuthorityProjection.ACCOUNT_KEY_PREFIX + accountId)) {
-                  if (arguments.length == 3 && arguments[2].length > 0) {
-                    authorityProjectionBytes[1] = arguments[2].clone();
-                  }
-                }
-                return 1L;
-              });
+          .thenAnswer(invocation -> {
+            byte[][] keys = (byte[][]) invocation.getRawArguments()[2];
+            byte[][] arguments = (byte[][]) invocation.getRawArguments()[3];
+            String key = new String(keys[0], StandardCharsets.US_ASCII);
+            if (key.startsWith(AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX)) {
+              if (arguments.length == 2) {
+                pendingRecord.set(arguments[0].clone());
+              } else if (arguments.length == 3) {
+                // The activation CAS ARGV order is exact PENDING bytes, exact ACTIVE bytes,
+                // and the original absolute deadline. Readback must see the ACTIVE record.
+                pendingRecord.set(arguments[1].clone());
+              } else {
+                throw new AssertionError("Unexpected token-registry script arguments");
+              }
+              absoluteExpiryMillis.set(
+                  Long.parseLong(
+                      new String(arguments[arguments.length - 1], StandardCharsets.US_ASCII)));
+            } else if (key.equals(
+                AccountGameplayDelegationAuthorityProjection.ISSUER_KEY_PREFIX
+                    + GameSessionAccountDelegationProfile.ISSUER)) {
+              assertThat(arguments.length).isEqualTo(3);
+              assertThat(arguments[1]).containsExactly(authorityProjectionBytes[0]);
+              String mode = new String(arguments[0], StandardCharsets.US_ASCII);
+              if ("VERIFY".equals(mode)) {
+                assertThat(arguments[2]).isEmpty();
+                return 0L;
+              }
+              assertThat(mode).isEqualTo("PRESENT");
+              assertThat(arguments[2]).isNotEmpty();
+              authorityProjectionBytes[0] = arguments[2].clone();
+            } else if (key.equals(
+                AccountGameplayDelegationAuthorityProjection.ACCOUNT_KEY_PREFIX + accountId)) {
+              if (arguments.length == 3 && arguments[2].length > 0) {
+                authorityProjectionBytes[1] = arguments[2].clone();
+              }
+            }
+            return 1L;
+          });
       when(commands.get(any(byte[].class)))
           .thenAnswer(invocation -> {
             String key = new String(invocation.getArgument(0), StandardCharsets.US_ASCII);
