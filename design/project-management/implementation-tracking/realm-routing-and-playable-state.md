@@ -89,6 +89,12 @@ Receiving proof278 qualifies the ordinary foreign-parent carry and forward [V105
 
 Proof280 passes all seventeen initial/preallocation PostgreSQL cases with the exact committed-allocation retry-after-expiry correction. The original identity, complete row bytes and `xmin` remain unchanged; replay stays non-admissible, a new allocation request is refused after expiry, changed lifecycle intent conflicts, and commit-time expiry guards still apply to new rows. Selected Game Session checks and documentation pass (2m40); main SpotBugs remains held. Proof285 reruns all seventy-five Common/catalog/preparation/current-selection cases on the corrected Social parent with no failures, errors or skips, plus selected checks (2m37). This corrects retained outcome recovery without introducing a runtime or renewing private authority.
 
+### Installed PLAY catalog source capture
+
+The [disposable Kind catalog capture](../../architecture/microservices/game-session-service/api-contracts.md#owner-local-runtime-family-catalog-clients) collects the original World, Entity, Automation, and Social catalog frames over exact-workload mTLS and performs an independent local Game Session catalog read. A pinned disposable Kind diagnostic captured all five sources under request `9581814a-ba44-4553-a480-a638a30e817e`. Each frame matched its committed PostgreSQL evidence byte for byte. The `catalogs.json` publication was 3,939,623 bytes with digest `sha256:00fb3fd3c870144efb0f30931c7c0a407c5aae4912f44319a70107c9f811341b`. The original World call timed out after commit and the exact request replay recovered the original snapshot. World later exhausted its diagnostic memory limit.
+
+The diagnostic used five service workloads and isolated backing. The full installed workload roster, retained owner dispositions and cleanup acknowledgements, protected first OPEN, and the Telnet and WebSocket player smoke remain unverified.
+
 ## Capability Status
 
 | Capability | Implementation | Verification | Design | Implementation anchors | Proof anchors | Secondary handoffs | Gap or decision |

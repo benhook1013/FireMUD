@@ -13,7 +13,7 @@ import tools.jackson.databind.json.JsonMapper;
 /** Passive descriptor contribution for the manually composed region binding bridge. */
 public final class CanonicalGameplayRegionBindingBridgeRedisScriptContribution
     implements RedisScriptContribution {
-  public static final String SCRIPT_ID = "game-session.region-session-binding-bridge.v1";
+  public static final String SCRIPT_ID = "game-session.region-session-binding-bridge.v2";
   public static final String SCRIPT_PATH =
       "redis/lua/game-session-region-session-binding-bridge.lua";
   private static final String DESCRIPTOR_PATH =

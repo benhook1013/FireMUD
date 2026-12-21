@@ -56,29 +56,28 @@ final class CanonicalGameplayOriginalNewAdmittedLogoutIntentRepository {
             candidate.transition().bindingGeneration(),
             receipt.finalSessionSha256(),
             sha1(observedFinalSession));
-    dsl.transaction(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          var retained = read(transaction, expected.executionDigest());
-          if (retained == null) {
-            transaction.execute(
-                """
-                INSERT INTO game_session_original_new_admitted_logout_intent
-                    (logout_id, execution_digest, transition_id, binding_generation,
-                     original_final_session_sha256, original_session_sha1)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (execution_digest) DO NOTHING
-                """,
-                expected.logoutId(),
-                expected.executionDigest(),
-                expected.transitionId(),
-                new BigDecimal(expected.bindingGeneration()),
-                expected.originalFinalSessionSha256(),
-                expected.originalSessionSha1());
-            retained = read(transaction, expected.executionDigest());
-          }
-          if (!expected.equals(retained)) throw conflict();
-        });
+    dsl.transaction(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      var retained = read(transaction, expected.executionDigest());
+      if (retained == null) {
+        transaction.execute(
+            """
+            INSERT INTO game_session_original_new_admitted_logout_intent
+                (logout_id, execution_digest, transition_id, binding_generation,
+                 original_final_session_sha256, original_session_sha1)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (execution_digest) DO NOTHING
+            """,
+            expected.logoutId(),
+            expected.executionDigest(),
+            expected.transitionId(),
+            new BigDecimal(expected.bindingGeneration()),
+            expected.originalFinalSessionSha256(),
+            expected.originalSessionSha1());
+        retained = read(transaction, expected.executionDigest());
+      }
+      if (!expected.equals(retained)) throw conflict();
+    });
     var committed = readExact(expected.executionDigest(), logoutId);
     if (!expected.equals(committed)) throw conflict();
     return committed;

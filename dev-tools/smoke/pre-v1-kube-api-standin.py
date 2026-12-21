@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pre-v1 stand-in for the Kubernetes API that Account's JWT signer lifecycle reads.
 
-Compose smoke only, under the pre-v1 gate waiver (ADR 0185). It serves the fixed endpoints in
+Compose smoke only; production trust and readiness are not qualified. It serves the fixed endpoints in
 AccountJwtJwksApiBinding.ApiCall over TLS with one bearer token: SelfSubjectReview, the
 kube-system and target namespaces, and the jwt-jwks ConfigMap with resourceVersion CAS. A real
 cluster API and its RBAC are owed before v1.
@@ -11,15 +11,20 @@ import argparse
 import hmac
 import json
 import os
+import re
 import shutil
 import ssl
+import stat
 import tempfile
 import threading
+import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONFIG_MAP_NAME = "jwt-jwks"
+CONFIG_MAP_DATA_KEYS = frozenset({"jwks.json", "jwt-generation.json"})
+PROJECTION_STATE_FILE = "..configmap-state.json"
 POD_TEMPLATE_HASH = "standin1"
 RUNTIME_CONFIG_ENV = "FIREMUD_JWT_VERIFIER_CONFIG"
 
@@ -206,39 +211,191 @@ class State:
         # Helm seeds the public ConfigMap with an empty key set; Account enrolls against it.
         self.data = {"jwks.json": json.dumps({"keys": []}, separators=(",", ":"))}
 
-    def project(self):
-        """Mirror ConfigMap data into a mounted directory with kubelet's AtomicWriter layout.
+    @staticmethod
+    def valid_data(data):
+        if not isinstance(data, dict) or "jwks.json" not in data or not data.keys() <= CONFIG_MAP_DATA_KEYS:
+            return False
+        if any(not isinstance(value, str) for value in data.values()):
+            return False
+        try:
+            jwks = json.loads(data["jwks.json"])
+            marker = json.loads(data["jwt-generation.json"]) if "jwt-generation.json" in data else {}
+        except ValueError:
+            return False
+        return isinstance(jwks, dict) and isinstance(jwks.get("keys"), list) and isinstance(marker, dict)
 
-        Each publication lands in a fresh root-owned ``..<version>`` directory; ``..data`` is
-        swapped to it atomically and every key is a ``key -> ..data/key`` symlink.
-        """
+    def identity(self):
+        return [self.cluster_uid, self.namespace_uid, self.namespace, self.config_map_uid]
+
+    def restore_or_seed(self):
+        if not self.projection_dir:
+            return
+        current = os.path.join(self.projection_dir, "..data")
+        if not os.path.lexists(current):
+            if not self._can_seed_projection():
+                raise ValueError(
+                    "Projected ConfigMap contains retained data without a current pointer; "
+                    "restore the projection before starting the stand-in"
+                )
+            self.project(self.data, self.resource_version)
+            return
+        generation = os.readlink(current)
+        if not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", generation):
+            raise ValueError("Unexpected projected ConfigMap generation")
+        with open(os.path.join(current, PROJECTION_STATE_FILE), encoding="utf-8") as handle:
+            retained = json.load(handle)
+        version = retained["version"]
+        data = retained["data"]
+        if (
+            retained["identity"] != self.identity()
+            or type(version) is not int
+            or str(version) != generation[2:].split("_", 1)[0]
+            or not self.valid_data(data)
+        ):
+            raise ValueError("Unexpected projected ConfigMap state")
+        for key, value in data.items():
+            link = os.path.join(self.projection_dir, key)
+            if not os.path.islink(link) or os.readlink(link) != os.path.join("..data", key):
+                raise ValueError("Unexpected projected ConfigMap key link")
+            # Compare the bytes projection actually represents, not universal-newline text.
+            with open(link, encoding="utf-8", newline="") as handle:
+                if handle.read() != value:
+                    raise ValueError("Projected ConfigMap data disagrees with retained state")
+        self.data, self.resource_version = data, version
+
+    def _can_seed_projection(self):
+        # mkdtemp creates a private directory before the first publication
+        # writes anything. A crash in that window may leave the empty
+        # directory behind. Ignore it without removing or traversing links.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root = os.open(self.projection_dir, flags)
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if not re.fullmatch(r"\.\.1_[a-z0-9_]{8}", entry.name) or not entry.is_dir(
+                        follow_symlinks=False
+                    ):
+                        return False
+                    directory = os.open(entry.name, flags, dir_fd=root)
+                    try:
+                        info = os.fstat(directory)
+                        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                            return False
+                        with os.scandir(directory) as children:
+                            if next(children, None) is not None:
+                                return False
+                    finally:
+                        os.close(directory)
+            return True
+        finally:
+            os.close(root)
+
+    def _owned_projection(self, root, name):
+        if not isinstance(name, str) or not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", name):
+            return None
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            directory = os.open(os.path.join(root, name), flags)
+            try:
+                info = os.fstat(directory)
+                if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o755:
+                    return None
+                fd = os.open(PROJECTION_STATE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(fd, encoding="utf-8") as handle:
+                    state_info = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(state_info.st_mode) or state_info.st_uid != os.geteuid():
+                        return None
+                    retained = json.load(handle)
+                if (
+                    not isinstance(retained, dict)
+                    or retained.get("identity") != self.identity()
+                    or str(retained.get("version")) != name[2:].split("_", 1)[0]
+                    or not self.valid_data(retained.get("data"))
+                ):
+                    return None
+                if set(os.listdir(directory)) != {PROJECTION_STATE_FILE, *retained["data"]}:
+                    return None
+                return retained, [name, info.st_dev, info.st_ino]
+            finally:
+                os.close(directory)
+        except (OSError, ValueError):
+            return None
+
+    def project(self, data, resource_version):
+        """Publish public files and retained CAS state with one AtomicWriter symlink swap."""
         if not self.projection_dir:
             return
         root = self.projection_dir
-        version = tempfile.mkdtemp(prefix=f"..{self.resource_version}_", dir=root)
-        os.chmod(version, 0o755)
-        for key, value in self.data.items():
-            path = os.path.join(version, key)
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(value)
-            os.chmod(path, 0o444)
-        data_tmp = os.path.join(root, "..data_tmp")
-        if os.path.lexists(data_tmp):
-            os.unlink(data_tmp)
-        os.symlink(os.path.basename(version), data_tmp)
-        previous = os.readlink(os.path.join(root, "..data")) if os.path.islink(
-            os.path.join(root, "..data")) else None
-        os.replace(data_tmp, os.path.join(root, "..data"))
-        for key in self.data:
-            link = os.path.join(root, key)
-            if not os.path.islink(link):
-                os.symlink(os.path.join("..data", key), link)
-        for entry in os.listdir(root):
-            link = os.path.join(root, entry)
-            if os.path.islink(link) and not entry.startswith("..") and entry not in self.data:
-                os.unlink(link)
-        if previous:
-            shutil.rmtree(os.path.join(root, previous), ignore_errors=True)
+        current = os.path.join(root, "..data")
+        previous = os.readlink(current) if os.path.lexists(current) else None
+        if previous is not None and not re.fullmatch(r"\.\.[1-9][0-9]*_[a-z0-9_]+", previous):
+            raise ValueError("Unexpected projected ConfigMap generation")
+        prior = self._owned_projection(root, previous)
+        expired = prior[0].get("previous") if prior else None
+        version = tempfile.mkdtemp(prefix=f"..{resource_version}_", dir=root)
+        generation = os.path.basename(version)
+        data_tmp = os.path.join(root, f"..data_tmp_{generation.removeprefix('..')}")
+        created_links = []
+        try:
+            for key, value in data.items():
+                with open(os.path.join(version, key), "w", encoding="utf-8", newline="") as handle:
+                    handle.write(value)
+                os.chmod(os.path.join(version, key), 0o444)
+            state_path = os.path.join(version, PROJECTION_STATE_FILE)
+            with open(state_path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "identity": self.identity(),
+                        "version": resource_version,
+                        "data": data,
+                        "previous": prior[1] if prior else None,
+                    },
+                    handle,
+                )
+            os.chmod(state_path, 0o600)
+            # Do not leave a readable empty generation if interrupted before the first write.
+            os.chmod(version, 0o755)
+            for key in data:
+                link = os.path.join(root, key)
+                target = os.path.join("..data", key)
+                if not os.path.lexists(link):
+                    os.symlink(target, link)
+                    created_links.append((link, target))
+                elif os.readlink(link) != target:
+                    raise ValueError("Unexpected projected ConfigMap key link")
+            os.symlink(generation, data_tmp)
+            created_links.append((data_tmp, generation))
+            os.replace(data_tmp, current)
+        except (OSError, ValueError):
+            # An I/O failure might make the result uncertain. Keep a published
+            # generation (or one that cannot be checked) rather than unlink it.
+            try:
+                unpublished = os.readlink(current) != generation
+            except FileNotFoundError:
+                unpublished = True
+            except OSError:
+                unpublished = False
+            if unpublished:
+                for link, target in reversed(created_links):
+                    try:
+                        if os.readlink(link) == target:
+                            os.unlink(link)
+                    except OSError:
+                        # Preserve the original failure; unresolved artifacts
+                        # make the next startup fail closed instead of reseeding.
+                        pass
+                shutil.rmtree(version, ignore_errors=True)
+            raise
+        # A reader may have resolved ..data immediately before its swap.
+        # Keep that entire generation; prune only our recorded older one.
+        if isinstance(expired, list) and len(expired) == 3 and expired[0] not in (previous, generation):
+            owned = self._owned_projection(root, expired[0])
+            try:
+                still_current = os.readlink(current) == generation
+            except OSError:
+                still_current = False
+            if still_current and owned is not None and owned[1] == expired:
+                shutil.rmtree(os.path.join(root, expired[0]), ignore_errors=True)
 
     def config_map(self):
         return {
@@ -270,11 +427,14 @@ def make_handler(state):
         def log_message(self, fmt, *args):
             return
 
-        def reply(self, status, body):
+        def reply(self, status, body, *, close=False):
             raw = json.dumps(body).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            if close:
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -283,8 +443,46 @@ def make_handler(state):
             return hmac.compare_digest(supplied, "Bearer " + state.token)
 
         def body(self):
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            return self.rfile.read(length) if length else b""
+            lengths = self.headers.get_all("Content-Length", [])
+            if (
+                self.headers.get_all("Transfer-Encoding")
+                or len(lengths) != 1
+                or not re.fullmatch(r"[1-9][0-9]{0,9}", lengths[0])
+            ):
+                self.reply(400, {"kind": "Status", "code": 400}, close=True)
+                return None
+            size = int(lengths[0])
+            if size > MAX_BODY_BYTES:
+                self.reply(413, {"kind": "Status", "code": 413}, close=True)
+                return None
+            deadline = time.monotonic() + BODY_TIMEOUT_SECONDS
+            previous_timeout = self.connection.gettimeout()
+            data = bytearray()
+            status = 400
+            try:
+                while len(data) < size:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    self.connection.settimeout(remaining if previous_timeout is None else min(remaining, previous_timeout))
+                    # read1 performs at most one raw read. Recalculate time
+                    # between reads rather than relying on inactivity alone.
+                    chunk = self.rfile.read1(min(size - len(data), 64 << 10))
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                if len(data) == size:
+                    return data
+            except TimeoutError:
+                status = 408
+            except OSError:
+                pass
+            finally:
+                self.connection.settimeout(previous_timeout)
+            self.reply(status, {"kind": "Status", "code": status}, close=True)
+            return None
 
         def do_GET(self):
             if not self.authorized():
@@ -295,7 +493,8 @@ def make_handler(state):
                 return self.reply(200, namespace_body(state.namespace, state.namespace_uid))
             if self.path == f"/api/v1/namespaces/{state.namespace}/configmaps/{CONFIG_MAP_NAME}":
                 with state.lock:
-                    return self.reply(200, state.config_map())
+                    snapshot = state.config_map()
+                return self.reply(200, snapshot)
             apps = f"/apis/apps/v1/namespaces/{state.namespace}/"
             found = None
             if self.path.startswith(apps + "deployments/"):
@@ -311,8 +510,9 @@ def make_handler(state):
 
         def do_POST(self):
             if not self.authorized():
-                return self.reply(401, {"kind": "Status", "code": 401})
-            self.body()
+                return self.reply(401, {"kind": "Status", "code": 401}, close=True)
+            if self.body() is None:
+                return
             if self.path == "/apis/authentication.k8s.io/v1/selfsubjectreviews":
                 return self.reply(
                     201,
@@ -326,32 +526,74 @@ def make_handler(state):
 
         def do_PATCH(self):
             if not self.authorized():
-                return self.reply(401, {"kind": "Status", "code": 401})
+                return self.reply(401, {"kind": "Status", "code": 401}, close=True)
             if self.path != f"/api/v1/namespaces/{state.namespace}/configmaps/{CONFIG_MAP_NAME}":
-                return self.reply(404, {"kind": "Status", "code": 404})
+                return self.reply(404, {"kind": "Status", "code": 404}, close=True)
             if self.headers.get("Content-Type") != "application/merge-patch+json":
-                return self.reply(415, {"kind": "Status", "code": 415})
+                return self.reply(415, {"kind": "Status", "code": 415}, close=True)
+            body = self.body()
+            if body is None:
+                return
             try:
-                patch = json.loads(self.body())
+                patch = json.loads(body)
             except ValueError:
                 return self.reply(400, {"kind": "Status", "code": 400})
-            metadata = patch.get("metadata") or {}
+            if not isinstance(patch, dict):
+                return self.reply(400, {"kind": "Status", "code": 400})
+            metadata = patch.get("metadata", {})
+            updates = patch.get("data")
+            if (not isinstance(metadata, dict) or not isinstance(updates, dict)
+                    or not updates or not updates.keys() <= CONFIG_MAP_DATA_KEYS):
+                return self.reply(400, {"kind": "Status", "code": 400})
             with state.lock:
-                if metadata.get("uid") not in (None, state.config_map_uid):
-                    return self.reply(409, {"kind": "Status", "code": 409})
-                expected = metadata.get("resourceVersion")
-                if expected is not None and expected != str(state.resource_version):
-                    return self.reply(409, {"kind": "Status", "code": 409})
-                for key, value in (patch.get("data") or {}).items():
-                    if value is None:
-                        state.data.pop(key, None)
-                    else:
-                        state.data[key] = value
-                state.resource_version += 1
-                state.project()
-                return self.reply(200, state.config_map())
+                status, response = self.apply_config_map_patch(metadata, updates)
+            return self.reply(status, response)
+
+        def apply_config_map_patch(self, metadata, updates):
+            """Build a response while holding the ConfigMap state lock."""
+            if metadata.get("uid") not in (None, state.config_map_uid):
+                return 409, {"kind": "Status", "code": 409}
+            expected = metadata.get("resourceVersion")
+            if expected != str(state.resource_version):
+                return 409, {"kind": "Status", "code": 409}
+            candidate = state.data | updates
+            if not state.valid_data(candidate):
+                return 400, {"kind": "Status", "code": 400}
+            version = state.resource_version + 1
+            try:
+                state.project(candidate, version)
+            except (OSError, ValueError):
+                return 500, {"kind": "Status", "code": 500}
+            state.data, state.resource_version = candidate, version
+            return 200, state.config_map()
 
     return Handler
+
+
+HANDSHAKE_TIMEOUT_SECONDS = 5
+HTTP_IO_TIMEOUT_SECONDS = 5
+BODY_TIMEOUT_SECONDS = 5
+MAX_BODY_BYTES = 1 << 20
+
+
+class TlsThreadingHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, request_handler, tls_context):
+        self.tls_context = tls_context
+        super().__init__(server_address, request_handler)
+
+    def process_request_thread(self, request, client_address):
+        # Accept the raw connection in the listener; the bounded TLS handshake
+        # belongs to this request's worker and cannot delay the next accept.
+        connection = request
+        try:
+            request.settimeout(HANDSHAKE_TIMEOUT_SECONDS)
+            connection = self.tls_context.wrap_socket(request, server_side=True)
+            # Bound fixture HTTP request/response I/O after TLS, too.
+            connection.settimeout(HTTP_IO_TIMEOUT_SECONDS)
+        except OSError:
+            connection.close()
+            return
+        super().process_request_thread(connection, client_address)
 
 
 def main():
@@ -369,12 +611,11 @@ def main():
     parser.add_argument("--inventory", help="protected validator inventory binding to serve")
     args = parser.parse_args()
     state = State(args)
-    state.project()
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(state))
+    state.restore_or_seed()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(args.cert, args.key)
-    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server = TlsThreadingHTTPServer(("0.0.0.0", args.port), make_handler(state), context)
     server.serve_forever()
 
 

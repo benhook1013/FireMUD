@@ -61,8 +61,8 @@ require_count "$job" 'steps.minio-source.outputs.client_image_id' 5
 require_count "$job" '-f docker/docker-compose.pr-local-minio.override.yml' 2
 require_contains "$job" "steps.minio-source.outputs.server_image_id != ''"
 require_contains "$job" "steps.minio-source.outputs.client_image_id != ''"
-require_contains "$job" 'run: bash ./dev-tools/verify-smoke-images.sh --keep-running'
-require_contains "$job" 'bash ./dev-tools/verify-smoke-images.sh'
+require_contains "$job" 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then'
+require_contains "$job" 'bash ./dev-tools/verify-smoke-images.sh --keep-running'
 
 trusted_publisher="$(<"$TRUSTED_PUBLISH_WORKFLOW")"
 require_contains "$trusted_publisher" 'docker image rm "$image_ref"'
@@ -93,9 +93,16 @@ require_contains "$trusted_builder" 'run: bash ./dev-tools/minio/build-and-smoke
 require_contains "$trusted_builder" 'if: github.event_name == '\''push'\'''
 require_contains "$trusted_builder" 'uses: actions/upload-artifact@'
 
-runtime_workflow="$(<"$WORKFLOW")"
-require_contains "$runtime_workflow" "      - 'dev-tools/minio/**'"
-require_count "$runtime_workflow" '"dev-tools/minio/"' 2
+# No paths filter: change detection, the PR smoke scope and the refresh
+# selector each name MinIO sources.
+python3 - "$WORKFLOW" <<'PY'
+import sys
+import yaml
+jobs = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["jobs"]
+for job in ("changes", "image-meta", "dispatch-pr-base-refreshes"):
+    if '"dev-tools/minio/"' not in str(jobs[job]):
+        sys.exit(f"{job} must classify dev-tools/minio/ changes")
+PY
 
 overlay="$(<"$OVERLAY")"
 require_contains "$overlay" 'minio:'

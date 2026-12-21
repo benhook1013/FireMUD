@@ -10,16 +10,16 @@ RUN_OWNED_COMPOSE_HELPER="$ROOT_DIR/dev-tools/smoke/run-owned-compose.sh"
 # The shared Smoke Compose stack consumes only the trusted, immutable MinIO
 # images. The PR-local workflow supplies its separately built images through
 # docker-compose.pr-local-minio.override.yml.
-grep -Fq 'image: ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a' "$ROOT_DIR/docker/docker-compose.yml"
+grep -Fq 'image: ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485' "$ROOT_DIR/docker/docker-compose.yml"
 grep -Fq 'image: ghcr.io/benhook1013/minio-client@sha256:28c57b6c6564fa6b39bb99a68cd61b3494a730b08938c9d97be14c2b6c9f1dcf' "$ROOT_DIR/docker/docker-compose.yml"
-grep -Fq 'image: ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a' "$ROOT_DIR/k8s/helm/firemud/values-hosted-shared.example.yaml"
-grep -Fq '"ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a"' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
+grep -Fq 'image: ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485' "$ROOT_DIR/k8s/helm/firemud/values-hosted-shared.example.yaml"
+grep -Fq '"ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485"' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
 grep -Fq '"ghcr.io/benhook1013/minio-client@sha256:28c57b6c6564fa6b39bb99a68cd61b3494a730b08938c9d97be14c2b6c9f1dcf"' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
 if grep -Fq 'quay.io/minio/' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"; then
     echo "preview validation must not allow Quay MinIO images" >&2
     exit 1
 fi
-grep -Fq '"ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a",' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
+grep -Fq '"ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485",' "$ROOT_DIR/dev-tools/hosted/preview/validate-preview-artifact.py"
 if grep -Eq 'image: quay\.io/minio/(minio|mc):' "$ROOT_DIR/docker/docker-compose.yml"; then
     echo "shared Smoke Compose must not pull MinIO from Quay" >&2
     exit 1
@@ -55,6 +55,119 @@ from smoke_common import (
     run_transport_session,
     run_websocket_smoke_session,
 )
+
+# A timed-out capped command wakes its exact fake socket and joins the
+# watchdog before returning, whether the command was sending or reading.
+class CommandClock:
+    now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class CommandTimer:
+    def __init__(self, remaining, callback):
+        self.deadline = command_clock.now + remaining
+        self.callback = callback
+        self.cancelled = self.joined = False
+        command_timers.append(self)
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        self.cancelled = True
+
+    def join(self):
+        assert self.cancelled
+        self.joined = True
+
+    def expire(self):
+        assert not self.cancelled
+        command_clock.now = self.deadline
+        self.callback()
+
+
+class CommandSocket:
+    def __init__(self, blocked_at=None):
+        self.sock = self
+        self.blocked_at = blocked_at
+        self.sent = []
+        self.interrupts = 0
+
+    def settimeout(self, timeout):
+        assert timeout > 0
+
+    def send(self, command):
+        self.sent.append(command)
+        self.interrupt_if_blocked("send")
+
+    def recv(self):
+        self.interrupt_if_blocked("read")
+        raise AssertionError("unexpected read")
+
+    def interrupt_if_blocked(self, phase):
+        if self.blocked_at == phase:
+            command_timers[-1].expire()
+            assert self.interrupts == 1
+            raise OSError("fake socket interrupted")
+
+    def shutdown(self, how):
+        assert how == socket.SHUT_RDWR
+        self.interrupts += 1
+
+
+for phase in ("send", "read"):
+    command_clock, command_timers = CommandClock(), []
+    ws = CommandSocket(phase)
+    results = []
+    with patch.object(smoke_common.time, "monotonic", command_clock.monotonic), patch.object(
+        smoke_common.threading, "Timer", CommandTimer
+    ):
+        try:
+            smoke_common.run_websocket_command_plan(
+                ws, [("LOOK", ["OK LOOK"], "LOOK"), ("LOOK", ["OK LOOK"], "LOOK")],
+                10, results, cap_timeout=lambda _: 2,
+            )
+        except smoke_common.ProbeCommandTimeout:
+            pass
+        else:
+            raise AssertionError("capped command did not time out")
+    assert ws.sent == ["LOOK"] and not results and ws.interrupts == 1
+    assert len(command_timers) == 1 and command_timers[0].joined
+
+# Discovery's ordinary retry must share the same absolute deadline.
+command_clock, command_timers = CommandClock(), []
+ws = CommandSocket()
+results = []
+budgets = []
+with patch.object(smoke_common.time, "monotonic", command_clock.monotonic), patch.object(
+    smoke_common.time, "sleep", command_clock.sleep
+), patch.object(smoke_common.threading, "Timer", CommandTimer), patch.object(
+    smoke_common, "wait_for_incremental_response", side_effect=["other world", "expected world"]
+), contextlib.redirect_stdout(io.StringIO()):
+    smoke_common.run_websocket_command_plan(
+        ws, [("WORLDS", ["world"], "WORLDS")], 10, results,
+        discovery_selector="expected world",
+        discovery_response_contains_selector=lambda response, selected: response == selected,
+        cap_timeout=lambda requested: budgets.append(requested) or 2,
+    )
+assert budgets == [10] and ws.sent == ["WORLDS", "WORLDS"]
+assert [timer.deadline for timer in command_timers] == [102.0, 102.0]
+assert all(timer.joined for timer in command_timers) and ws.interrupts == 0
+assert [result["response"] for result in results] == ["other world", "expected world"]
+
+# The default transport path neither needs a raw socket nor starts a timer.
+with patch.object(smoke_common.threading, "Timer", side_effect=AssertionError("uncapped watchdog")), patch.object(
+    smoke_common, "wait_for_incremental_response", return_value="OK LOOK"
+), contextlib.redirect_stdout(io.StringIO()):
+    ws = CommandSocket()
+    del ws.sock
+    smoke_common.run_websocket_command_plan(ws, [("LOOK", ["OK LOOK"], "LOOK")], 10)
+assert ws.sent == ["LOOK"] and ws.interrupts == 0
 
 # Typed evidence is command-local and requires successful LOGIN, not log matching.
 class ClassificationSocket:
@@ -93,23 +206,29 @@ for label, command, response, prior, expected_type in [
 held_branch_source = (root / "dev-tools/verify-smoke-images.sh").read_text().split(
     '  run_held_admission_qualification "${COMPOSE_FILES[@]}"', 1
 )[1]
-held_branch, closing_marker, trailing = held_branch_source.rpartition("\nfi\n")
-assert closing_marker and not trailing.strip(), "Held smoke branch closing marker changed"
-assert held_branch.strip() and "WS_SMOKE_SCRIPT" in held_branch
+assert "WS_SMOKE_SCRIPT" in held_branch_source
 with tempfile.TemporaryDirectory() as directory:
     probe = Path(directory) / "probe.sh"
     output = Path(directory) / "output"
-    for qualification_status, probe_status in [(0, 86), (1, 86), (0, 1), (0, 0)]:
+    for phase, qualification_status, probe_status, expected_output in [
+        ("", 0, 86, "known_play_failure=direct-backend-play-entitlement-unavailable-after-login\n"),
+        ("", 1, 86, ""),
+        ("", 0, 1, ""),
+        ("", 0, 0, "preview_artifact_qualified=true\n"),
+        ("login", 0, 0, "held_play_phase=login\n"),
+        ("login", 0, 86, ""),
+    ]:
         probe.write_text(f"exit {probe_status}\n")
         output.write_text("")
         code = (
             f"WS_SMOKE_SCRIPT={probe}; GITHUB_OUTPUT={output}; "
+            f"FIREMUD_SMOKE_HELD_PLAY_PHASE={phase}; "
             f"run_held_admission_qualification() {{ return {qualification_status}; }}; "
-            'run_held_admission_qualification;\n' + held_branch
+            'if false; then :; else\nrun_held_admission_qualification;\n' + held_branch_source
         )
         result = subprocess.run(["bash", "-e", "-c", code], capture_output=True, text=True, check=False)
         assert result.returncode == (qualification_status or probe_status), result
-        assert bool(output.read_text()) == (qualification_status == 0 and probe_status == 86)
+        assert output.read_text() == expected_output, result
 
 
 assert held_admission.format_success_message() == (
@@ -263,7 +382,7 @@ for status_code, headers, body in (
         raise AssertionError("missing or unexpected Gateway handshake result was accepted")
 
 gateway_probe_output = (
-    "SMOKE_GATEWAY_TRUST allow=true tls=false cidr0=172.16.0.0/12 extra_indexes=none\n"
+    "SMOKE_GATEWAY_TRUST allow=false tls=true cidr0=172.16.0.0/12 extra_indexes=none\n"
     "SMOKE_GATEWAY_RESULT local_ip=127.0.0.1 remote_ip=127.0.0.1 status=403 "
     "class=expected class_count=1 body_bytes=0 curl=ok headers=ok downloaded=0\n"
 )
@@ -280,10 +399,12 @@ for invalid_gateway_output in (
     gateway_probe_output.replace("class_count=1", "class_count=2"),
     gateway_probe_output.replace("body_bytes=0", "body_bytes=1"),
     gateway_probe_output.replace("extra_indexes=none", "extra_indexes=present"),
-    gateway_probe_output.replace("tls=false", "tls=unexpected"),
+    gateway_probe_output.replace("tls=true", "tls=unexpected"),
+    gateway_probe_output.replace("allow=false", "allow=true"),
+    gateway_probe_output.replace("tls=true", "tls=false"),
     gateway_probe_output.replace("downloaded=0", "downloaded=1"),
     gateway_probe_output.splitlines()[0] + "\n",
-    "SMOKE_GATEWAY_TRUST allow=true allow=true tls=false cidr0=172.16.0.0/12 extra_indexes=none\n"
+    "SMOKE_GATEWAY_TRUST allow=false allow=false tls=true cidr0=172.16.0.0/12 extra_indexes=none\n"
     + gateway_probe_output.splitlines()[1]
     + "\n",
     gateway_probe_output + "x" * held_admission.MAX_GATEWAY_PROBE_OUTPUT_BYTES,
@@ -334,7 +455,7 @@ trust_mismatch = subprocess.CompletedProcess(
     ["docker", "compose"],
     21,
     stdout=(
-        "SMOKE_GATEWAY_TRUST allow=true tls=false cidr0=unexpected extra_indexes=none\n"
+        "SMOKE_GATEWAY_TRUST allow=false tls=true cidr0=unexpected extra_indexes=none\n"
     ),
     stderr="",
 )
@@ -1211,21 +1332,6 @@ assert smoke_common.worlds_response_contains_selector(
 assert not smoke_common.worlds_response_contains_selector(
     "OK WORLDS\nWelcome to the demo world\n", "demo"
 )
-assert smoke_common.worlds_response_contains_selector(
-    "OK WORLDS\ndemo/demo\n", "demo"
-)
-assert smoke_common.worlds_response_contains_selector(
-    "OK WORLDS\ndemo/other-world\n", "DEMO/other-world"
-)
-assert not smoke_common.worlds_response_contains_selector(
-    "OK WORLDS\ndemo/other-world\n", "other-world"
-)
-try:
-    smoke_common.worlds_response_contains_selector("OK WORLDS\ndemo/world\ndemo/other\n", "demo")
-except smoke_common.ProbeOperationalFailure as exc:
-    assert "ambiguously" in str(exc)
-else:
-    raise AssertionError("A canonical tenant alias must match exactly one world")
 
 
 for transient_error in (
@@ -2031,20 +2137,167 @@ with patch(
         raise AssertionError("unrelated HTTP exception was incorrectly classified")
 
 
+telnet_steps = smoke_common.authenticated_telnet_login_steps(
+    "demo@example.com", "swordfish", "demo", "OK LOGIN"
+)
+assert [step[2] for step in telnet_steps] == ["LOGIN", "PLAY"]
+assert telnet_steps[1][:2] == ("PLAY demo", ["ERROR ADMISSION_UNAVAILABLE"])
+# A complete WebSocket message need not carry the Telnet line terminator.
+message = "ERROR ADMISSION_UNAVAILABLE"
+assert smoke_common.wait_for_incremental_response(
+    lambda: message, [], 0, telnet_steps[1][1], 1, "\n".join,
+    chunks_are_messages=True,
+) == message
+for ending in ("\r\n", " Canonical admission held\r\n"):
+    chunks = iter(("ERROR ADMISSION_UNAVAILABLE", ending))
+    assert smoke_common.wait_for_incremental_response(
+        lambda: next(chunks, None),
+        [], 0, telnet_steps[1][1], 1, "".join,
+    ) == "ERROR ADMISSION_UNAVAILABLE" + ending
+for initial, drained in (
+    ("OK PLAY\r\nERROR ADMISSION_UNAVAILABLE\r\n", ""),
+    ("ERROR ADMISSION_UNAVAILABLE\r\nOK PLAY Already admitted\r\n", ""),
+    ("ERROR ADMISSION_UNAVAILABLE\r\n", "OK PLAY Already admitted\r\n"),
+):
+    chunks = iter((initial,))
+    try:
+        smoke_common.wait_for_incremental_response(
+            lambda: next(chunks, None),
+            [], 0, telnet_steps[1][1], 1, "".join,
+            drain_remaining=lambda: drained,
+        )
+    except smoke_common.ExplicitProtocolFailure as exc:
+        assert "OK PLAY" in exc.response
+    else:
+        raise AssertionError("Mixed successful PLAY and denial incorrectly passed the proof")
+
+smoke_common.require_unopened_worlds_response(["OK WORLDS\r\n"])
+for unexpected in ([], ["OK WORLDS\nDemo World (demo)"], ["OK WORLDS", "OK LOGIN"]):
+    try:
+        smoke_common.require_unopened_worlds_response(unexpected)
+    except smoke_common.ProbeOperationalFailure:
+        pass
+    else:
+        raise AssertionError(f"Expected the first-OPEN guard to reject {unexpected!r}")
+
+held_steps = smoke_common.held_login_steps("demo@example.com", "swordfish", "demo")
+held_worlds = "OK WORLDS\nDemo World (demo)"
+held_login = "OK LOGIN account=demo"
+held_play = "ERROR ENTITLEMENT_UNAVAILABLE"
+for reply in (
+    held_play,
+    held_play + " Gameplay entitlement is temporarily unavailable. Retry PLAY shortly.\r\n",
+):
+    session = CommandResponseSession([held_worlds, held_login, reply])
+    with contextlib.redirect_stdout(io.StringIO()):
+        smoke_common.run_websocket_smoke_session(
+            lambda: session, held_steps, 1, step_results=[], discovery_selector="demo"
+        )
+    assert session.sent == ["WORLDS", "LOGIN demo@example.com swordfish", "PLAY demo"]
+    assert session.closed
+
+for responses, expected_commands in (
+    ([held_worlds, "ERROR LOGIN_FAILED", held_play], ["WORLDS", "LOGIN"]),
+    ([held_worlds, "OK LOGIN_PENDING", held_play], ["WORLDS", "LOGIN"]),
+    ([held_worlds, "INFO Waiting for OK LOGIN", held_play], ["WORLDS", "LOGIN"]),
+    ([held_worlds, held_login, "ERROR ADMISSION_UNAVAILABLE"], ["WORLDS", "LOGIN", "PLAY"]),
+    ([held_worlds, held_login, held_play + "_OTHER"], ["WORLDS", "LOGIN", "PLAY"]),
+    ([held_worlds, held_login, held_play + " unexpected detail"], ["WORLDS", "LOGIN", "PLAY"]),
+    ([held_worlds, held_login, [held_play, "OK PLAY"]], ["WORLDS", "LOGIN", "PLAY"]),
+    ([held_worlds, held_login, "OK PLAY"], ["WORLDS", "LOGIN", "PLAY"]),
+):
+    session = CommandResponseSession(responses)
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            smoke_common.run_websocket_smoke_session(
+                lambda: session, held_steps, 0.1, step_results=[], discovery_selector="demo"
+            )
+        except (smoke_common.ExplicitProtocolFailure, smoke_common.ProbeCommandTimeout):
+            pass
+        else:
+            raise AssertionError(f"Invalid held PLAY qualification passed for {responses!r}")
+    assert [command.split()[0] for command in session.sent] == expected_commands
+    assert session.closed
+
+
 fixture_steps = smoke_common.canonical_fixture_play_steps(
-    "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
-    startup_discovery_timeout=90,
+    "demo@example.com", "swordfish", "demo", "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK"
 )
 assert [step[2] for step in fixture_steps] == ["WORLDS", "LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
-assert fixture_steps[0] == ("WORLDS", ["OK WORLDS"], "WORLDS", 90)
-assert fixture_steps[3][:2] == ("REALMS demo", ["OK REALMS"])
-assert fixture_steps[4][:2] == ("JOIN demo", ["OK JOIN"])
-assert fixture_steps[5][:2] == ("PLAY demo", ["OK PLAY"])
-assert fixture_steps[6][:2] == ("LOOK", ["OK LOOK", "Candle-lit Antechamber"])
-for run_plan in (smoke_common.run_telnet_command_plan, smoke_common.run_websocket_command_plan):
-    with patch("smoke_common.wait_for_world_discovery") as fixture_discovery:
-        run_plan(None, fixture_steps[:1], 10, discovery_selector="demo")
-    assert fixture_discovery.call_args.args[:3] == ("demo", ["OK WORLDS"], 90)
+fixture_worlds = "OK WORLDS\nbuilder/sandbox\ndemo/demo"
+assert smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "demo")
+assert smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "builder/sandbox")
+assert not smoke_common.fixture_worlds_response_contains_selector(fixture_worlds, "sandbox")
+assert not smoke_common.worlds_response_contains_selector(fixture_worlds, "demo")
+assert smoke_common.worlds_response_contains_selector("OK WORLDS\nDemo World (demo)", "demo")
+
+
+# Execute the production Telnet command plan with readiness and transport
+# mocked, so the script must actually select the matcher for each mode.
+telnet_script = root / "services/tcp-proxy-service/telnet-login-look-smoke.sh"
+telnet_plan = telnet_script.read_text().split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+telnet_plan = compile(telnet_plan, str(telnet_script), "exec")
+ordinary_worlds = "OK WORLDS\nDemo (demo)"
+for admission_fixture, mutation, response, expected_matcher in (
+    (None, False, ordinary_worlds, smoke_common.worlds_response_contains_selector),
+    ("false", False, ordinary_worlds, smoke_common.worlds_response_contains_selector),
+    ("true", False, fixture_worlds, smoke_common.fixture_worlds_response_contains_selector),
+    ("false", True, ordinary_worlds, smoke_common.worlds_response_contains_selector),
+):
+    telnet_env = {
+        "FIREMUD_REPO_ROOT": str(root),
+        "SMOKE_MUTATION_EXTENSION": str(mutation).lower(),
+        "DEMO_SMOKE_EMAIL": "fixture@example.invalid",
+        "DEMO_SMOKE_PASSWORD": "not-a-credential",
+        "DEMO_SMOKE_WORLD": "demo",
+    }
+    if admission_fixture is not None:
+        telnet_env["FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED"] = admission_fixture
+    with (
+        patch.dict("os.environ", telnet_env, clear=True),
+        patch.object(socket, "create_connection", side_effect=AssertionError("no network permitted")),
+        patch.object(smoke_common, "http_readiness_up", return_value=True),
+        patch.object(smoke_common, "wait_for_account_schema"),
+        patch.object(smoke_common, "wait_for_http_readiness"),
+        patch.object(smoke_common, "verify_smoke_account"),
+        patch.object(smoke_common, "run_telnet_smoke_session") as telnet,
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        # Keep the script's mocked imports out of the harness globals.
+        exec(telnet_plan, {})
+    telnet.assert_called_once()
+    assert telnet.call_args.kwargs["discovery_selector"] == "demo"
+    matcher = telnet.call_args.kwargs["discovery_response_contains_selector"]
+    assert matcher is expected_matcher
+    assert matcher(response, "demo")
+    if admission_fixture == "true" and not mutation:
+        fixture_call = telnet.call_args
+        assert [
+            (step[2], step[1]) for step in fixture_call.args[2] if step[2] in ("PLAY", "LOOK")
+        ] == [("PLAY", ["OK PLAY"]), ("LOOK", ["OK LOOK"])]
+
+
+fixture_telnet = CommandResponseSession(
+    [
+        "OK WORLDS\r\nbuilder/sandbox\r\ndemo/demo\r\n",
+        "OK LOGIN\r\n",
+        "OK PLAY\r\n",
+        "OK LOOK\r\n",
+    ],
+)
+run_telnet_smoke_session(
+    "localhost",
+    2323,
+    fixture_call.args[2],
+    1,
+    open_session=lambda: fixture_telnet,
+    tls_enabled=False,
+    discovery_selector=fixture_call.kwargs["discovery_selector"],
+    discovery_response_contains_selector=fixture_call.kwargs["discovery_response_contains_selector"],
+)
+assert fixture_telnet.sent == [
+    "WORLDS\r\n", "LOGIN fixture@example.invalid not-a-credential\r\n", "PLAY demo\r\n", "LOOK\r\n",
+]
 
 
 item_steps = smoke_common.gameplay_item_container_equipment_steps(
@@ -2095,28 +2348,39 @@ grep -Fq 'discovery_selector=world' \
   "$ROOT_DIR/dev-tools/hosted/shared/hosted-login-look-smoke.sh" ||
   { echo "Hosted positive smoke must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
 
+for mutation in true 1; do
+  assert_command_rejects "Telnet mutation smoke is not supported with the canonical admission fixture." \
+    env SMOKE_MUTATION_EXTENSION="$mutation" FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true \
+    bash "$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"
+done
+
 for script in \
   "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh" \
   "$ROOT_DIR/services/tcp-proxy-service/telnet-login-look-smoke.sh"; do
   if [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]]; then
     grep -Fq 'discovery_selector = world' "$script" ||
       { echo "$script must gate the mutation extension on the configured WORLDS selector" >&2; exit 1; }
-    grep -Fq 'steps = canonical_fixture_play_steps(' "$script" ||
-      { echo "$script baseline must use the authenticated Telnet PLAY and LOOK plan" >&2; exit 1; }
+    grep -Fq 'steps = login_play_look_steps(' "$script" ||
+      { echo "$script baseline must require successful Telnet PLAY and LOOK" >&2; exit 1; }
   else
-    grep -Fq 'discovery_selector=world' "$script" ||
+    grep -Fq 'discovery_selector=None if before_first_open else world' "$script" ||
       { echo "$script must gate LOGIN on the configured WORLDS selector" >&2; exit 1; }
+    grep -Fq 'require_unopened_worlds_response(responses)' "$script" ||
+      { echo "$script must require the empty catalog before first OPEN" >&2; exit 1; }
+    assert_command_rejects \
+      "refusing held-admission qualification." \
+      env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=held SMOKE_MUTATION_EXTENSION=true bash "$script"
   fi
   assert_command_rejects \
     "SMOKE_MUTATION_EXTENSION must be boolean" \
-    env SMOKE_MUTATION_EXTENSION=invalid bash "$script"
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=invalid bash "$script"
   assert_command_rejects \
     "Mutation extension requires SMOKE_MUTATION_BOUNDARY=run-owned-compose" \
-    env SMOKE_MUTATION_EXTENSION=true bash "$script"
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true bash "$script"
   for project_name in docker smoke-full firemud-smoke- smoke-full--1 smoke-full-1- smoke-full-1-1-extra; do
     assert_command_rejects \
       "COMPOSE_PROJECT_NAME must exactly match firemud-smoke-contract-local" \
-      env SMOKE_MUTATION_EXTENSION=true \
+      env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
       SMOKE_MUTATION_BOUNDARY=run-owned-compose \
       GITHUB_ACTIONS=false \
       FIREMUD_SMOKE_RUN_ID=contract-local \
@@ -2124,7 +2388,7 @@ for script in \
   done
   assert_command_rejects \
     "SMOKE_MUTATION_BOUNDARY=restricted-synthetic is unavailable" \
-    env SMOKE_MUTATION_EXTENSION=true \
+    env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
     SMOKE_MUTATION_BOUNDARY=restricted-synthetic \
     GITHUB_ACTIONS=false \
     COMPOSE_PROJECT_NAME=firemud-smoke-contract bash "$script"
@@ -2137,7 +2401,7 @@ for script in \
   grep -q 'SMOKE_MUTATION_BOUNDARY=.*' "$script"
   grep -q 'require_smoke_mutation_boundary' "$script"
   grep -q 'run-owned-compose' "$script"
-  [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]] || grep -Eq 'login_play_look_steps|websocket_fail_closed_play_steps' "$script"
+  [[ "$script" == *"tcp-proxy-service/telnet-login-look-smoke.sh" ]] || grep -q 'steps = login_play_look_steps(' "$script"
   grep -q 'gameplay_item_container_equipment_steps' "$script"
   if [[ "$script" == *"game-session-service/websocket-login-look-smoke.sh" ]]; then
     grep -Fq -- 'venv_directory = repo_root / ".venv-smoke"' "$script" ||
@@ -2167,7 +2431,7 @@ for script in \
   fi
   helper_source_line="$(grep -n 'run-owned-compose.sh' "$script" | head -1 | cut -d: -f1)"
   mutation_gate_line="$(grep -n '^[[:space:]]*require_smoke_mutation_boundary$' "$script" | head -1 | cut -d: -f1)"
-  endpoint_guard_line="$(grep -n 'Mutation mode requires' "$script" | head -1 | cut -d: -f1)"
+  endpoint_guard_line="$(grep -nF 'refusing endpoint override.' "$script" | head -1 | cut -d: -f1)"
   service_guard_line="$(grep -n '^[[:space:]]*require_run_owned_compose_service' "$script" | head -1 | cut -d: -f1)"
   # shellcheck disable=SC2016 # Match the literal shell variable in the target script.
   python_line="$(grep -n '\$PYTHON.*<<' "$script" | head -1 | cut -d: -f1)"
@@ -2179,6 +2443,14 @@ for script in \
     || "$service_guard_line" -ge "$python_line" ]]; then
     echo "executable shared mutation gate and transport consequences are not ordered before Python in $script" >&2
     exit 1
+  fi
+  if [[ "$script" == *"game-session-service/websocket-login-look-smoke.sh" ]]; then
+    held_guard_line="$(grep -nF 'refusing held-admission qualification.' "$script" | head -1 | cut -d: -f1)"
+    if [[ -z "$held_guard_line" || "$helper_source_line" -ge "$held_guard_line" \
+      || "$held_guard_line" -ge "$mutation_gate_line" ]]; then
+      echo "held WebSocket smoke must refuse mutations before Compose and Python in $script" >&2
+      exit 1
+    fi
   fi
   if grep -q '^[[:space:]]*require_run_owned_compose_project$' "$script"; then
     echo "transport-local mutation guard still calls the shared project gate directly in $script" >&2
@@ -2194,7 +2466,12 @@ for script in \
     "independent transport identities/state are not proven" \
     env SMOKE_MUTATION_EXTENSION=true bash "$script"
   grep -q 'independent transport identities/state are not proven' "$script"
-  grep -q 'LOOK baseline proofs' "$script"
+  if [[ "$script" == */verify-smoke-images.sh ]]; then
+    grep -q 'the selected admission qualification' "$script"
+    grep -q 'both transports must complete LOGIN -> PLAY -> LOOK' "$script"
+  else
+    grep -q 'LOOK baseline proofs' "$script"
+  fi
 done
 
 for script in "$ROOT_DIR/dev-tools/verify-fresh-bootstrap.sh" "$ROOT_DIR/dev-tools/verify-smoke-images.sh"; do
@@ -2224,7 +2501,18 @@ for script in "$ROOT_DIR/dev-tools/verify-fresh-bootstrap.sh" "$ROOT_DIR/dev-too
   grep -Fq 'bash "$WS_SMOKE_SCRIPT"' "$script"
   grep -Fq 'public successful admission remains unproved' "$script"
 done
-grep -Fq 'FIREMUD_SMOKE_ADMISSION_QUALIFICATION: baseline' "$ROOT_DIR/.github/workflows/runtime-images.yml"
+phase_wrapper="$ROOT_DIR/dev-tools/verify-smoke-images.sh"
+assert_command_rejects \
+  "FIREMUD_SMOKE_HELD_PLAY_PHASE must be before-first-open, login, or unset" \
+  env FIREMUD_SMOKE_HELD_PLAY_PHASE=unknown bash "$phase_wrapper"
+for mode in baseline held; do
+  assert_command_rejects \
+    "requires the current PR's held local-image smoke fixture" \
+    env GITHUB_ACTIONS=false FIREMUD_SMOKE_ADMISSION_QUALIFICATION="$mode" \
+    FIREMUD_SMOKE_HELD_PLAY_PHASE=login bash "$phase_wrapper"
+done
+
+grep -Fq 'FIREMUD_SMOKE_ADMISSION_QUALIFICATION: held' "$ROOT_DIR/.github/workflows/runtime-images.yml"
 grep -Fq 'does not prove host-published ingress' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
 grep -Fq 'docker' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
 grep -Fq 'Confirmed Telnet startup_unavailable denial and closed connection.' "$ROOT_DIR/dev-tools/smoke/held_admission_qualification.py"
@@ -2236,6 +2524,26 @@ restart_script="$ROOT_DIR/dev-tools/verify-restart-state.sh"
 grep -q 'run-owned-compose.sh' "$restart_script"
 restart_helper_source_line="$(grep -n 'run-owned-compose.sh' "$restart_script" | head -1 | cut -d: -f1)"
 restart_guard_line="$(grep -n '^[[:space:]]*require_run_owned_compose_project$' "$restart_script" | head -1 | cut -d: -f1)"
+restart_traps_line="$(grep -n '^install_run_owned_compose_proof_traps stop_run_owned_mtls_compose_project$' "$restart_script" | cut -d: -f1)"
+restart_claimed_line="$(grep -n '^FIREMUD_SMOKE_PROOF_CLAIMED=true$' "$restart_script" | cut -d: -f1)"
+restart_validation_line="$(grep -nFx "bash \"\$ENSURE_ENV_SCRIPT\"" "$restart_script" | cut -d: -f1)"
+if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claimed_line" || -z "$restart_validation_line" \
+  || "$restart_traps_line" -ge "$restart_guard_line" || "$restart_guard_line" -ge "$restart_claimed_line" \
+  || "$restart_claimed_line" -ge "$restart_validation_line" ]]; then
+  echo "restart-state must install config-only teardown before the ownership guard and mark the proof claimed only after the guard, before validation" >&2
+  exit 1
+fi
+retained_checks=(
+  "bash \"\$ENSURE_CERTS_SCRIPT\" --compose-mtls \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
+  "ensure_run_owned_initial_admission_capability \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
+)
+for retained_check in "${retained_checks[@]}"; do
+  retained_check_line="$(grep -nFx "$retained_check" "$restart_script" | cut -d: -f1)"
+  if [[ ! "$retained_check_line" =~ ^[0-9]+$ ]] || ((restart_claimed_line >= retained_check_line)); then
+    echo "restart-state must record ownership before retained validation: $retained_check" >&2
+    exit 1
+  fi
+done
 restart_compose_line="$(grep -n '^[[:space:]]*docker compose' "$restart_script" | head -1 | cut -d: -f1)"
 if [[ -z "$restart_helper_source_line" || -z "$restart_guard_line" || -z "$restart_compose_line" \
   || "$restart_helper_source_line" -ge "$restart_guard_line" \
@@ -2288,6 +2596,9 @@ field_matches() {
 case "$command_name" in
   ps)
     [[ "${FAKE_DOCKER_FAIL_RESOURCE_INSPECTION:-false}" != true ]] || exit 42
+    if [[ "${FAKE_DOCKER_FAIL_INSPECTION_AFTER_DOWN:-false}" == true && -e "$state_dir/compose-down" ]]; then
+      exit 43
+    fi
     project=""
     service=""
     status=""
@@ -2374,12 +2685,28 @@ case "$command_name" in
       printf '%s\n' "$2" >"$state_dir/compose-down-project"
     fi
     saw_down=false
+    remove_volumes=false
     for argument in "$@"; do
-      [[ "$argument" != down ]] || saw_down=true
+      if [[ "$saw_down" == true ]]; then
+        case "$argument" in -v|--volumes) remove_volumes=true ;; esac
+      elif [[ "$argument" == down ]]; then
+        saw_down=true
+      fi
     done
     [[ "$saw_down" == true ]] || exit 99
+    if [[ "${FAKE_DOCKER_REQUIRE_PRE_V1_CONFIG:-false}" == true ]]; then
+      [[ "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" == /tmp/firemud-pre-v1-config-only &&
+         "${FIREMUD_PRE_V1_NAMESPACE_UID:-}" == config-only &&
+         "${FIREMUD_PRE_V1_CLUSTER_UID:-}" == config-only &&
+         "${FIREMUD_PRE_V1_CONFIG_MAP_UID:-}" == config-only &&
+         "${FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT:-}" == /tmp/firemud-compose-grpc-mtls-config-only &&
+         "${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH:-}" == /tmp/firemud-compose-authored-world-source-config-only ]] || exit 98
+    fi
     : >"$state_dir/compose-down"
-    rm -f "$state_dir/containers" "$state_dir/networks" "$state_dir/volumes"
+    rm -f "$state_dir/containers" "$state_dir/networks"
+    if [[ "$remove_volumes" == true ]]; then
+      rm -f "$state_dir/volumes"
+    fi
     ;;
   *)
     echo "unsupported fake docker command: $command_name" >&2
@@ -2543,6 +2870,20 @@ assert_command_rejects \
 rm -f "$FAKE_DOCKER_STATE/containers"
 run_owned_helper claim_run_owned_compose_project
 
+compose_cert_project_key="$(printf '%s' "$COMPOSE_PROJECT_NAME" | sha256sum | cut -d' ' -f1)"
+compose_cert_fixture="$OWNERSHIP_TEST_DIR/$compose_cert_project_key.grpc-mtls"
+bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$compose_cert_fixture" >/dev/null
+[[ "$(stat -c '%a' -- "$compose_cert_fixture/authority")" == 700 ]]
+bash "$ROOT_DIR/dev-tools/certs/ensure-dev-certs.sh" --compose-mtls "$compose_cert_fixture" reuse-only >/dev/null
+
+printf 'game-session|%s|game-session-service|running|8444/tcp=127.0.0.1:18444\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
+run_owned_helper require_run_owned_compose_service game-session-service 8444 18444 127.0.0.1
+printf 'game-session|%s|game-session-service|running|8444/tcp=127.0.0.1:18444,8444/tcp=0.0.0.0:18444\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
+assert_command_rejects \
+  "must publish 8444/tcp only on 127.0.0.1:18444" \
+  run_owned_helper require_run_owned_compose_service game-session-service 8444 18444 127.0.0.1
+run_owned_helper require_run_owned_compose_service game-session-service 8444 18444
+
 printf 'game-session|%s|game-session-service|running|8080/tcp=0.0.0.0:8086\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
 printf 'network|%s\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/networks"
 printf 'volume|%s\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/volumes"
@@ -2569,15 +2910,9 @@ run_owned_helper require_run_owned_compose_service tcp-proxy-service 2323 2323
 
 assert_command_rejects \
   "SMOKE_GAME_SESSION_WS_URL" \
-  env SMOKE_MUTATION_EXTENSION=true \
+  env FIREMUD_SMOKE_ADMISSION_QUALIFICATION=baseline SMOKE_MUTATION_EXTENSION=true \
   SMOKE_MUTATION_BOUNDARY=run-owned-compose \
   SMOKE_GAME_SESSION_WS_URL=ws://localhost:8085/ws \
-  bash "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"
-assert_command_rejects \
-  "run-owned loopback listener" \
-  env FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true \
-  FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256=fixture-test \
-  SMOKE_GAME_SESSION_WS_URL=wss://example.test/ws/game/run-owned-fixture \
   bash "$ROOT_DIR/services/game-session-service/websocket-login-look-smoke.sh"
 assert_command_rejects \
   "canonical Telnet endpoint" \
@@ -2619,6 +2954,13 @@ assert_command_rejects \
   bash -c "$RUN_OWNED_CHILD_BASH" _ \
   "$RUN_OWNED_COMPOSE_HELPER" stop_run_owned_compose_project -f docker-compose.yml
 [[ -e "$marker_path" ]]
+# Overrides must be rejected before Docker inspection or any change to the claim.
+for override in --project-name --project-name=other -p -pother; do
+  assert_command_rejects "uses only the authenticated project name" \
+    env FAKE_DOCKER_FAIL_RESOURCE_INSPECTION=true bash -c "$RUN_OWNED_CHILD_BASH" _ \
+    "$RUN_OWNED_COMPOSE_HELPER" stop_run_owned_compose_project -f docker-compose.yml "$override"
+  [[ -e "$marker_path" && ! -e "$FAKE_DOCKER_STATE/compose-down" ]]
+done
 run_owned_helper stop_run_owned_compose_project -f docker-compose.yml
 [[ ! -e "$marker_path" ]]
 [[ ! -e "$FAKE_DOCKER_STATE/compose-down" ]]
@@ -2636,6 +2978,9 @@ assert_command_rejects \
 # Existing project resources continue through the normal guarded Compose
 # teardown before the marker is released.
 printf 'game-session|%s|game-session-service|exited|\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
+assert_command_rejects "uses only the authenticated project name" \
+  run_owned_helper stop_run_owned_compose_project -f docker-compose.yml --project-name other
+[[ -e "$marker_path" && -s "$FAKE_DOCKER_STATE/containers" && ! -e "$FAKE_DOCKER_STATE/compose-down" ]]
 run_owned_helper stop_run_owned_compose_project -f docker-compose.yml
 [[ ! -e "$marker_path" ]]
 [[ -e "$FAKE_DOCKER_STATE/compose-down" ]]
@@ -2644,6 +2989,7 @@ run_owned_helper stop_run_owned_compose_project -f docker-compose.yml
 # The transport reset retains the original claim and removes only its generated receipt.
 run_owned_helper claim_run_owned_compose_project
 printf 'game-session|%s|game-session-service|running|\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
+printf 'transport-cache|%s\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/volumes"
 receipt_dir="${marker_path%.marker}.authored-world-source"
 mkdir -m 777 "$receipt_dir"
 chmod 777 "$receipt_dir"
@@ -2656,11 +3002,23 @@ reset_command=(
   reset_run_owned_fixture_for_next_transport -f docker-compose.yml
 )
 assert_command_rejects "authenticated project name" "${reset_command[@]}" --project-name=other
-[[ -e "$FAKE_DOCKER_STATE/containers" && -e "$receipt_dir/source-receipt.json" ]]
-"${reset_command[@]}"
-[[ -e "$marker_path" && ! -e "$receipt_dir/source-receipt.json" && -e "$receipt_dir/other-file" ]]
+[[ -e "$FAKE_DOCKER_STATE/containers" && -s "$FAKE_DOCKER_STATE/volumes" && -e "$receipt_dir/source-receipt.json" ]]
+rm -f "$FAKE_DOCKER_STATE/compose-down" "$FAKE_DOCKER_STATE/compose-down-project"
+assert_command_rejects "could not prove the claimed project is empty" \
+  env FAKE_DOCKER_FAIL_INSPECTION_AFTER_DOWN=true "${reset_command[@]}"
+[[ -e "$marker_path" && -e "$receipt_dir/source-receipt.json" ]]
 [[ ! -e "$FAKE_DOCKER_STATE/containers" ]]
 [[ "$(cat "$FAKE_DOCKER_STATE/compose-down-project")" == "$COMPOSE_PROJECT_NAME" ]]
+assert_command_rejects "ownership marker does not match" \
+  env FIREMUD_SMOKE_OWNERSHIP_TOKEN=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff \
+  "${reset_command[@]}"
+[[ -e "$marker_path" && -e "$receipt_dir/source-receipt.json" ]]
+rm -f "$FAKE_DOCKER_STATE/compose-down"
+# Seed only a named volume for the successful reset; it must trigger down -v.
+printf 'transport-cache|%s\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/volumes"
+"${reset_command[@]}"
+[[ -e "$marker_path" && ! -e "$receipt_dir/source-receipt.json" && -e "$receipt_dir/other-file" ]]
+[[ -e "$FAKE_DOCKER_STATE/compose-down" && ! -e "$FAKE_DOCKER_STATE/volumes" ]]
 run_owned_helper release_run_owned_compose_project
 
 echo "smoke script boundary contract checks passed"
@@ -2679,7 +3037,12 @@ else
   initialize_run_owned_compose_proof
 fi
 COMPOSE_FILES=(-f docker-compose.yml)
-install_run_owned_compose_proof_traps
+if [[ "$mode" == missing-signer-ca ]]; then
+  source "$ROOT_DIR/dev-tools/smoke/pre-v1-signer-fixtures.sh"
+  install_run_owned_compose_proof_traps stop_run_owned_pre_v1_compose_project
+else
+  install_run_owned_compose_proof_traps
+fi
 claim_run_owned_compose_project
 FIREMUD_SMOKE_PROOF_CLAIMED=true
 printf 'game-session|%s|game-session-service|running|\n' "$COMPOSE_PROJECT_NAME" >"$FAKE_DOCKER_STATE/containers"
@@ -2689,20 +3052,42 @@ case "$mode" in
   signal) kill -TERM "$$" ;;
   cleanup-failure) export FAKE_DOCKER_FAIL_RESOURCE_INSPECTION=true; exit 0 ;;
   both-fail) export FAKE_DOCKER_FAIL_RESOURCE_INSPECTION=true; exit 37 ;;
+  missing-signer-ca)
+    unset FIREMUD_PRE_V1_SIGNER_FIXTURES FIREMUD_PRE_V1_NAMESPACE_UID \
+      FIREMUD_PRE_V1_CLUSTER_UID FIREMUD_PRE_V1_CONFIG_MAP_UID \
+      FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_DIR_HOST_PATH
+    export FAKE_DOCKER_REQUIRE_PRE_V1_CONFIG=true
+    cert_root="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"
+    fixtures="$cert_root.pre-v1-signer"
+    mkdir -p "$fixtures"/{kube,account-jwt-api,api-token,materializer,materializer-binding,readiness-binding,keyrings/request-digest,keyrings/response-envelope}
+    for file in identity.json kube/tls.crt kube/tls.key kube/token \
+        account-jwt-api/binding.json account-jwt-api/validator-inventory.json api-token/token \
+        materializer/tls.crt materializer/tls.key materializer/ca.crt \
+        materializer-binding/binding.properties readiness-binding/binding.properties \
+        keyrings/request-digest/keyring keyrings/response-envelope/keyring; do
+      printf 'synthetic\n' >"$fixtures/$file"
+    done
+    prepare_pre_v1_signer_fixtures "$cert_root"
+    ;;
 esac
 EOF
-for lifecycle_case in success failure signal cleanup-failure both-fail keep; do
+for lifecycle_case in success failure signal cleanup-failure both-fail keep missing-signer-ca; do
   case "$lifecycle_case" in
     success|keep) expected_status=0 ;;
     failure|both-fail) expected_status=37 ;;
     signal) expected_status=143 ;;
-    cleanup-failure) expected_status=1 ;;
+    cleanup-failure|missing-signer-ca) expected_status=1 ;;
   esac
   actual_status=0
   CI=true bash "$TEST_ROOT/proof-lifecycle.sh" "$ROOT_DIR" "$lifecycle_case" \
     >"$TEST_ROOT/lifecycle.out" 2>"$TEST_ROOT/lifecycle.err" || actual_status=$?
   [[ "$actual_status" == "$expected_status" ]]
   case "$lifecycle_case" in
+    missing-signer-ca)
+      grep -Fq "Retained pre-v1 signer fixtures are incomplete" "$TEST_ROOT/lifecycle.err"
+      [[ ! -e "$marker_path" && ! -s "$FAKE_DOCKER_STATE/containers" ]]
+      [[ "$(cat "$FAKE_DOCKER_STATE/compose-down-project")" == "$COMPOSE_PROJECT_NAME" ]]
+      ;;
     cleanup-failure|both-fail|keep)
       [[ -e "$marker_path" && -e "$FAKE_DOCKER_STATE/containers" ]]
       run_owned_helper stop_run_owned_compose_project -f docker-compose.yml
@@ -2710,4 +3095,50 @@ for lifecycle_case in success failure signal cleanup-failure both-fail keep; do
     *) [[ ! -e "$marker_path" && ! -s "$FAKE_DOCKER_STATE/containers" ]] ;;
   esac
 done
+# Execute the exact tag-image EXIT trap with an inert stopper. The real
+# lifecycle gate must still decline unclaimed/explicitly retained projects.
+sed -n '/^cleanup() {$/,/^}$/p' "$ROOT_DIR/dev-tools/verify-smoke-images.sh" >"$TEST_ROOT/tag-image-cleanup-function.sh"
+cat >"$TEST_ROOT/tag-image-cleanup.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$1"
+source "$2/tag-image-cleanup-function.sh"
+mode="$3"
+COMPOSE_CONFIG_FILE=
+COMPOSE_START_ATTEMPTED=false
+DOCKER_ENV_FILE="$2/mock-docker-env"
+ROOT_ENV_FILE="$2/mock-root-env"
+ROOT_ENV_BACKUP=
+FIREMUD_SMOKE_PROOF_CLAIMED=true
+FIREMUD_SMOKE_KEEP_RUNNING=false
+FIREMUD_SMOKE_RUNTIME_DIGESTS=
+stop_run_owned_compose_project() { printf 'ordinary\n' >"$2"; }
+stop_run_owned_mtls_compose_project() {
+  [[ -z "${FIREMUD_PRE_V1_SIGNER_FIXTURES:-}" ]] || return 91
+  printf 'config-only\n' >"$2"
+}
+COMPOSE_FILES=(-f "$2/tag-image-stopper")
+unset FIREMUD_PRE_V1_SIGNER_FIXTURES
+case "$mode" in
+  digest) FIREMUD_SMOKE_RUNTIME_DIGESTS=synthetic-digest-set ;;
+  early) : ;;
+  unclaimed) FIREMUD_SMOKE_PROOF_CLAIMED=false ;;
+  keep) FIREMUD_SMOKE_KEEP_RUNNING=true ;;
+esac
+trap cleanup EXIT
+exit 37
+EOF
+for image_cleanup_case in tag digest early unclaimed keep; do
+  rm -f "$TEST_ROOT/tag-image-stopper"
+  image_cleanup_status=0
+  bash "$TEST_ROOT/tag-image-cleanup.sh" "$RUN_OWNED_COMPOSE_HELPER" "$TEST_ROOT" "$image_cleanup_case" ||
+    image_cleanup_status=$?
+  [[ "$image_cleanup_status" == 37 ]]
+  case "$image_cleanup_case" in
+    tag|early) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == config-only ]] ;;
+    digest) [[ "$(cat "$TEST_ROOT/tag-image-stopper")" == ordinary ]] ;;
+    unclaimed|keep) [[ ! -e "$TEST_ROOT/tag-image-stopper" ]] ;;
+  esac
+done
+
 echo "smoke proof lifecycle contract checks passed"

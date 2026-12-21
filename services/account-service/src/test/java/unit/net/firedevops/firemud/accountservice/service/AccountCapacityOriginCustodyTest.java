@@ -1,5 +1,6 @@
 package unit.net.firedevops.firemud.accountservice.service;
 
+import static net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Failure.CAPACITY_QUOTA_EXCEEDED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -52,14 +53,11 @@ class AccountCapacityOriginCustodyTest {
   @Test
   void unknownCannotCarryFabricatedDenialAndDenialRequiresPositiveReceipt() {
     var request = CapacityAdmissionTestFixture.playerRequest();
-    assertThatThrownBy(
-            () ->
-                new AccountCapacityOriginResolution(
-                    request, Status.UNKNOWN, null, UUID.randomUUID()))
+    assertThatThrownBy(() ->
+            new AccountCapacityOriginResolution(request, Status.UNKNOWN, null, UUID.randomUUID()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new AccountCapacityOriginResolution(request, Status.NO_ACCEPT_RETAINED, null, null))
+    assertThatThrownBy(() ->
+            new AccountCapacityOriginResolution(request, Status.NO_ACCEPT_RETAINED, null, null))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -87,10 +85,13 @@ class AccountCapacityOriginCustodyTest {
         .thenReturn(CapacityAdmissionDigest.preimage(request));
     when(row.get("decision_id", UUID.class)).thenReturn(denial);
     when(row.get("decision", String.class)).thenReturn("NO_ACCEPT");
+    when(row.get("refusal_code", String.class)).thenReturn(CAPACITY_QUOTA_EXCEEDED.name());
     when(dsl.fetchOne(anyString(), any(Object[].class))).thenReturn(row);
     var repository = new AccountCapacityOriginDecisionRepository(dsl);
-    assertThat(repository.refuse(request)).isEqualTo(denial);
-    assertThat(repository.refuse(request)).isEqualTo(denial);
+    assertThat(repository.refuse(request, CAPACITY_QUOTA_EXCEEDED).durableDenialId())
+        .isEqualTo(denial);
+    assertThat(repository.refuse(request, CAPACITY_QUOTA_EXCEEDED).durableDenialId())
+        .isEqualTo(denial);
     assertThatThrownBy(() -> repository.accept(request)).hasMessage("IDEMPOTENCY_CONFLICT");
     when(row.get("canonical_payload", byte[].class)).thenReturn(new byte[] {1});
     assertThatThrownBy(() -> repository.find(request)).hasMessage("IDEMPOTENCY_CONFLICT");
@@ -121,7 +122,9 @@ class AccountCapacityOriginCustodyTest {
     assertThat(
             recovery.attempt(request, CapacityAdmissionTestFixture.PEER, false, now.plusSeconds(5)))
         .isEqualTo(AccountCapacityOriginRecovery.Outcome.HELD_UNAVAILABLE);
-    verify(receiver).beginObservation(request, now.plusSeconds(5));
+    var admissionOrder = inOrder(receiver, owner);
+    admissionOrder.verify(receiver).beginObservation(request, now.plusSeconds(5));
+    admissionOrder.verify(owner).resolveOrigin(request, CapacityAdmissionTestFixture.PEER, false);
     verify(receiver, never()).receiveExact(any(), any());
     verify(owner, never()).commit(any(), anyString());
   }
@@ -239,15 +242,11 @@ class AccountCapacityOriginCustodyTest {
                 .orElseThrow()
                 .ordinal())
         .isEqualTo(9);
-    assertThatThrownBy(
-            () ->
-                AccountCapacityOriginContinuation.retained(
-                    request, result, deadline.plusSeconds(1)))
+    assertThatThrownBy(() ->
+            AccountCapacityOriginContinuation.retained(request, result, deadline.plusSeconds(1)))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new AccountCapacityOriginResolution(
-                    request, Status.RESERVATION_RETAINED, result, null))
+    assertThatThrownBy(() ->
+            new AccountCapacityOriginResolution(request, Status.RESERVATION_RETAINED, result, null))
         .isInstanceOf(NullPointerException.class);
   }
 }

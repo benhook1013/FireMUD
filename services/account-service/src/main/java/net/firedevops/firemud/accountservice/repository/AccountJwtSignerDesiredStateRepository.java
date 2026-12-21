@@ -407,10 +407,9 @@ public class AccountJwtSignerDesiredStateRepository {
     UUID operationId =
         state
             .generationOperationId()
-            .orElseThrow(
-                () ->
-                    new MissingGenerationOperationException(
-                        "Account has no owner-selected JWT generation operation"));
+            .orElseThrow(() ->
+                new MissingGenerationOperationException(
+                    "Account has no owner-selected JWT generation operation"));
     StoredGenerationOperation operation = selectGenerationOperation(operationId, true);
     if (operation == null) {
       throw new QuarantinedStateException("Account JWT signer generation operation is missing");
@@ -441,10 +440,9 @@ public class AccountJwtSignerDesiredStateRepository {
     UUID operationId =
         state
             .generationOperationId()
-            .orElseThrow(
-                () ->
-                    new MissingGenerationOperationException(
-                        "Account has no owner-selected JWT generation operation"));
+            .orElseThrow(() ->
+                new MissingGenerationOperationException(
+                    "Account has no owner-selected JWT generation operation"));
     StoredGenerationOperation operation = selectGenerationOperation(operationId, true);
     if (operation == null) {
       throw new QuarantinedStateException("Account JWT signer generation operation is missing");
@@ -531,6 +529,11 @@ public class AccountJwtSignerDesiredStateRepository {
     StoredPromotion promotion = selectPromotion(operationId, true);
     if (promotion == null || !"PREPARED".equals(promotion.status())) {
       throw new QuarantinedStateException("Account PREPARED JWT signer operation is missing");
+    }
+    if (!AccountJwtReadinessProbeRepository.hasAuthenticatedPodReceiptsForDispatch(
+        dsl, promotion.generationOperationId(), promotion.readinessPlanDigest())) {
+      throw new PromotionPrerequisitesIncompleteException(
+          "Every expected Pod requires authenticated receiver evidence for private dispatch");
     }
     int expectedReadinessProbeCount = 0;
     if (!promotion.privatePromotionDispatched()) {
@@ -723,10 +726,9 @@ public class AccountJwtSignerDesiredStateRepository {
     UUID promotionId =
         state
             .preparedOperationId()
-            .orElseThrow(
-                () ->
-                    new PromotionPrerequisitesIncompleteException(
-                        "Account has no PREPARED JWT signer promotion"));
+            .orElseThrow(() ->
+                new PromotionPrerequisitesIncompleteException(
+                    "Account has no PREPARED JWT signer promotion"));
     StoredPromotion promotion = selectPromotion(promotionId, true);
     if (promotion == null || !"PREPARED".equals(promotion.status())) {
       throw new QuarantinedStateException("Account PREPARED JWT signer operation is missing");
@@ -1321,10 +1323,9 @@ public class AccountJwtSignerDesiredStateRepository {
     UUID generationOperationId =
         state
             .generationOperationId()
-            .orElseThrow(
-                () ->
-                    new MissingGenerationOperationException(
-                        "Account has no current generation operation to promote"));
+            .orElseThrow(() ->
+                new MissingGenerationOperationException(
+                    "Account has no current generation operation to promote"));
     StoredGenerationOperation generation = selectGenerationOperation(generationOperationId, true);
     GenerationResult result = selectGenerationResult(generationOperationId, true);
     if (generation == null || result == null) {
@@ -1419,7 +1420,8 @@ public class AccountJwtSignerDesiredStateRepository {
       throw new IdempotencyConflictException(
           "Readiness recovery proof changed from the exact frozen PREPARED evidence");
     }
-    if (!plan.validatorInventoryComplete()
+    if (!proof.receiverAuthenticated()
+        || !plan.validatorInventoryComplete()
         || proof.inventoryEvidenceReference() == null
         || !proof.inventoryEvidenceReference().matches("[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}")
         || proof.inventoryEvidenceDigest() == null
@@ -1605,10 +1607,9 @@ public class AccountJwtSignerDesiredStateRepository {
     EnrollmentIdentity enrolled =
         state
             .enrollmentIdentity()
-            .orElseThrow(
-                () ->
-                    new QuarantinedStateException(
-                        "Account JWT signer state has no independently protected enrollment identity"));
+            .orElseThrow(() ->
+                new QuarantinedStateException(
+                    "Account JWT signer state has no independently protected enrollment identity"));
     if (!enrolled.expectedClusterIncarnationUid().equals(trust.expectedClusterIncarnationUid())
         || !enrolled.expectedNamespaceUid().equals(trust.expectedNamespaceUid())
         || !enrolled.materializerTrustBindingDigest().equals(trust.bindingDigest())
@@ -1932,11 +1933,10 @@ public class AccountJwtSignerDesiredStateRepository {
   private static Map<String, Object> activeMarker(Optional<ActiveSigner> active) {
     Map<String, Object> marker = new LinkedHashMap<>();
     marker.put("present", active.isPresent());
-    active.ifPresent(
-        signer -> {
-          marker.put("generation", signer.generation());
-          marker.put("kid", signer.kid());
-        });
+    active.ifPresent(signer -> {
+      marker.put("generation", signer.generation());
+      marker.put("kid", signer.kid());
+    });
     return marker;
   }
 
@@ -1997,12 +1997,11 @@ public class AccountJwtSignerDesiredStateRepository {
     Optional<PublicKeyIdentity> expectedPrevious =
         promotion
             .expectedPreviousActive()
-            .map(
-                active ->
-                    new PublicKeyIdentity(
-                        active.generation(),
-                        active.kid(),
-                        publicFingerprintForKid(promotion.expectedPublicJwksJson(), active.kid())));
+            .map(active ->
+                new PublicKeyIdentity(
+                    active.generation(),
+                    active.kid(),
+                    publicFingerprintForKid(promotion.expectedPublicJwksJson(), active.kid())));
     PublicKeyIdentity expectedCurrent =
         new PublicKeyIdentity(
             promotion.targetGeneration(),
@@ -4473,13 +4472,11 @@ public class AccountJwtSignerDesiredStateRepository {
       Optional<PublicKeyIdentity> previous =
           promotion
               .expectedPreviousActive()
-              .map(
-                  active ->
-                      new PublicKeyIdentity(
-                          active.generation(),
-                          active.kid(),
-                          publicFingerprintForKid(
-                              promotion.expectedPublicJwksJson(), active.kid())));
+              .map(active ->
+                  new PublicKeyIdentity(
+                      active.generation(),
+                      active.kid(),
+                      publicFingerprintForKid(promotion.expectedPublicJwksJson(), active.kid())));
       PrivatePromotionReceipt calculated =
           from(
               promotion,

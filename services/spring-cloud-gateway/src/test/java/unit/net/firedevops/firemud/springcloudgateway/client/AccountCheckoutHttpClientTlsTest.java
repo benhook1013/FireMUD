@@ -20,6 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -36,8 +37,27 @@ class AccountCheckoutHttpClientTlsTest {
   private static final String SUBSCRIPTION_PATH =
       "/billing/hosting/subscriptions/" + SUBSCRIPTION_ID + "/first-invoice";
   private static final String WEBHOOK_PATH = "/billing/hosting/webhook";
-  private static final byte[] JSON_RESPONSE =
-      "{\"status\":\"OK\"}".getBytes(StandardCharsets.UTF_8);
+  private static final String OWNER_INVOICE =
+      """
+      {
+        "subscriptionId":"__SUBSCRIPTION_ID__",
+        "invoiceId":"in_fixture",
+        "paymentIntentId":"pi_fixture",
+        "paymentInstrumentId":"e40c6b26-93d2-4e8a-94f5-5f243717720a",
+        "amount":"500",
+        "currency":"nzd",
+        "tupleDigest":"sha256:__TUPLE_DIGEST__",
+        "expectedRowVersion":1,
+        "state":"AWAITING_PAYMENT",
+        "expiresAt":"2026-12-11T01:00:00Z",
+        "confirmationRequestId":null,
+        "preRowOriginalRequestId":null,
+        "authorizationVersion":0
+      }
+      """
+          .replace("__SUBSCRIPTION_ID__", SUBSCRIPTION_ID)
+          .replace("__TUPLE_DIGEST__", "0".repeat(64));
+  private static final byte[] JSON_RESPONSE = OWNER_INVOICE.getBytes(StandardCharsets.UTF_8);
 
   @TempDir static Path temporaryDirectory;
   private static LoopbackMtlsTestPki.Pki pki;
@@ -51,7 +71,11 @@ class AccountCheckoutHttpClientTlsTest {
         LoopbackMtlsTestPki.create(
             temporaryDirectory,
             "Checkout HTTPS test CA",
-            new LoopbackMtlsTestPki.IdentitySpec("account-server", ACCOUNT_WORKLOAD, true));
+            new LoopbackMtlsTestPki.IdentitySpec("account-server", ACCOUNT_WORKLOAD, true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "other-workload",
+                "spiffe://firemud/ns/checkout-test/sa/entity-management-service",
+                true));
     serverIdentity = pki.identity("account-server");
   }
 
@@ -65,12 +89,30 @@ class AccountCheckoutHttpClientTlsTest {
   }
 
   @Test
+  void classifiesUnregisteredSubscriptionCheckoutWithoutChangingKnownAccountStatuses() {
+    String path =
+        "/billing/hosting/subscriptions/22222222-2222-4222-8222-222222222222/first-invoice/confirm";
+    assertThat(
+            AccountCheckoutHttpClient.downstreamErrorStatus(
+                HttpMethod.POST, path, HttpStatus.NOT_FOUND))
+        .isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(
+            AccountCheckoutHttpClient.downstreamErrorStatus(
+                HttpMethod.POST, path, HttpStatus.CONFLICT))
+        .isEqualTo(HttpStatus.CONFLICT);
+    assertThat(
+            AccountCheckoutHttpClient.downstreamErrorStatus(
+                HttpMethod.POST, path, HttpStatus.SERVICE_UNAVAILABLE))
+        .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+  }
+
+  @Test
   void forwardsOnlyNecessaryCheckoutHeadersAndUsesVerifiedHttps() throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
     AtomicInteger requests = startServer(200, JSON_RESPONSE, captured);
     client = newClient(pki.caCertificate(), server.port());
     HttpHeaders headers = new HttpHeaders();
-    headers.set(HttpHeaders.AUTHORIZATION, "Bearer caller-jwt");
+    headers.set(HttpHeaders.AUTHORIZATION, "bearer caller-jwt");
     headers.set("X-Forwarded-Proto", "https");
     headers.set("X-Firemud-Account-Id", "spoofed-account");
     headers.set("Cookie", "session=private");
@@ -86,10 +128,78 @@ class AccountCheckoutHttpClientTlsTest {
     assertThat(requests).hasValue(1);
     assertThat(captured.get().method()).isEqualTo("GET");
     assertThat(captured.get().path()).isEqualTo(SUBSCRIPTION_PATH);
-    assertThat(captured.get().authorization()).isEqualTo("Bearer caller-jwt");
+    assertThat(captured.get().authorization()).isEqualTo("bearer caller-jwt");
     assertThat(captured.get().forwardedProto()).isNull();
     assertThat(captured.get().accountIdentity()).isNull();
     assertThat(captured.get().cookie()).isNull();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void confirmationUsesItsOwnFiniteResponseBudget(boolean shortBudget) throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    byte[] completed =
+        "{\"status\":\"requires_action\",\"clientSecret\":\"controlled browser handoff\"}"
+            .getBytes(StandardCharsets.UTF_8);
+    AtomicInteger requests =
+        startServer(
+            200,
+            completed,
+            captured,
+            "application/json",
+            "127.0.0.1",
+            Duration.ofMillis(shortBudget ? 1800 : 5500));
+    client = newClient(pki.caCertificate(), server.port(), "127.0.0.1", shortBudget ? 600 : 20_000);
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+    var result =
+        client
+            .forward(
+                HttpMethod.POST, SUBSCRIPTION_PATH + "/confirm", headers, new byte[] {'{', '}'})
+            .block(Duration.ofSeconds(10));
+
+    assertThat(result).isNotNull();
+    assertThat(result.status()).isEqualTo(shortBudget ? HttpStatus.BAD_GATEWAY : HttpStatus.OK);
+    assertThat(result.body()).isEqualTo(shortBudget ? new byte[0] : completed);
+    assertThat(requests).hasValue(1);
+  }
+
+  @Test
+  void bodylessInvoiceReadIgnoresAndDoesNotForwardContentType() throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests = startServer(200, JSON_RESPONSE, captured);
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, headers, new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.OK);
+    assertThat(requests).hasValue(1);
+    assertThat(captured.get().contentType()).isNull();
+    assertThat(captured.get().body()).isEmpty();
+  }
+
+  @Test
+  void refusesNonConcreteUpstreamJsonMediaType() throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests = startServer(200, JSON_RESPONSE, captured, "application/*");
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = new HttpHeaders();
+    headers.set(HttpHeaders.AUTHORIZATION, "Bearer caller-jwt");
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, headers, new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(requests).hasValue(1);
   }
 
   @Test
@@ -168,7 +278,12 @@ class AccountCheckoutHttpClientTlsTest {
   @Test
   void preservesWebhookBytesAndForwardsOnlyContentTypeAndStripeSignature() throws Exception {
     var captured = new AtomicReference<CapturedRequest>();
-    AtomicInteger requests = startServer(202, JSON_RESPONSE, captured);
+    AtomicInteger requests =
+        startServer(
+            200,
+            "{\"state\":\"COMMITTED\",\"internalNote\":\"synthetic-only\"}"
+                .getBytes(StandardCharsets.UTF_8),
+            captured);
     client = newClient(pki.caCertificate(), server.port());
     byte[] rawPayload = "{\n  \"id\": \"evt_123\"\n}\n".getBytes(StandardCharsets.UTF_8);
     HttpHeaders headers = new HttpHeaders();
@@ -183,7 +298,9 @@ class AccountCheckoutHttpClientTlsTest {
             .block(Duration.ofSeconds(8));
 
     assertThat(response).isNotNull();
-    assertThat(response.status()).isEqualTo(HttpStatus.ACCEPTED);
+    assertThat(response.status()).isEqualTo(HttpStatus.OK);
+    assertThat(response.body())
+        .isEqualTo("{\"state\":\"COMMITTED\"}".getBytes(StandardCharsets.UTF_8));
     assertThat(requests).hasValue(1);
     assertThat(captured.get().body()).isEqualTo(rawPayload);
     assertThat(captured.get().contentType()).startsWith("application/json");
@@ -203,6 +320,50 @@ class AccountCheckoutHttpClientTlsTest {
             "Untrusted checkout HTTPS CA",
             new LoopbackMtlsTestPki.IdentitySpec("untrusted-server", ACCOUNT_WORKLOAD, true));
     client = newClient(otherPki.caCertificate(), server.port());
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, authorizationHeaders(), new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(requests).hasValue(0);
+    assertThat(captured.get()).isNull();
+  }
+
+  @Test
+  void verifiesWorkloadIdentityEvenWhenTheCaAndHostnameMatch() throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests =
+        startServer(
+            200,
+            JSON_RESPONSE,
+            captured,
+            MediaType.APPLICATION_JSON_VALUE,
+            "127.0.0.1",
+            Duration.ZERO,
+            pki.identity("other-workload"));
+    client = newClient(pki.caCertificate(), server.port());
+
+    var response =
+        client
+            .forward(HttpMethod.GET, SUBSCRIPTION_PATH, authorizationHeaders(), new byte[0])
+            .block(Duration.ofSeconds(8));
+
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(requests).hasValue(0);
+  }
+
+  @Test
+  void rejectsTrustedCertificateForDifferentConfiguredHttpsEndpoint() throws Exception {
+    // The fixture certificate names localhost and 127.0.0.1, not this second loopback IP.
+    String otherLoopback = "127.0.0.2";
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests =
+        startServer(200, JSON_RESPONSE, captured, MediaType.APPLICATION_JSON_VALUE, otherLoopback);
+    client = newClient(pki.caCertificate(), server.port(), otherLoopback);
 
     var response =
         client
@@ -236,8 +397,14 @@ class AccountCheckoutHttpClientTlsTest {
     server.disposeNow(Duration.ofSeconds(2));
     server = null;
     captured.set(null);
-    AtomicInteger oversizedRequests =
-        startServer(200, new byte[AccountCheckoutHttpClient.MAX_RESPONSE_BYTES + 1], captured);
+    String validJson = new String(JSON_RESPONSE, StandardCharsets.UTF_8);
+    byte[] justAboveLimit =
+        (validJson
+                + " "
+                    .repeat(
+                        AccountCheckoutHttpClient.MAX_RESPONSE_BYTES + 1 - JSON_RESPONSE.length))
+            .getBytes(StandardCharsets.UTF_8);
+    AtomicInteger oversizedRequests = startServer(200, justAboveLimit, captured);
     client = newClient(pki.caCertificate(), server.port());
     var oversizedResponse =
         client
@@ -298,6 +465,7 @@ class AccountCheckoutHttpClientTlsTest {
     return Stream.of(
         Arguments.of(HttpMethod.POST, "/reauthenticate", 400, "FIRST_INVOICE_INVALID_REQUEST"),
         Arguments.of(HttpMethod.GET, "", 401, "AUTH_SESSION_REVOKED"),
+        Arguments.of(HttpMethod.POST, "/reauthenticate", 401, "AUTH_SESSION_REVOKED"),
         Arguments.of(HttpMethod.POST, "/confirm", 409, "FIRST_INVOICE_EVIDENCE_REFUSED"),
         Arguments.of(HttpMethod.POST, "/confirm", 502, "FIRST_INVOICE_PROVIDER_UNCERTAIN"),
         Arguments.of(HttpMethod.POST, "/renew", 502, "FIRST_INVOICE_PROVIDER_UNCERTAIN"),
@@ -340,6 +508,46 @@ class AccountCheckoutHttpClientTlsTest {
     assertThat(requests).hasValue(1);
   }
 
+  @Test
+  void lostReauthenticationDenialBodyIsTemporaryRatherThanBearerRejection() throws Exception {
+    Path cert = writeCertificate(temporaryDirectory.resolve("account-server.crt"));
+    Path key = writePrivateKey(temporaryDirectory.resolve("account-server.key"));
+    var sslContext = SslContextBuilder.forServer(cert.toFile(), key.toFile()).build();
+    server =
+        HttpServer.create()
+            .host("127.0.0.1")
+            .port(0)
+            .secure(spec -> spec.sslContext(sslContext))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .then(
+                        response
+                            .status(401)
+                            .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                            .header(HttpHeaders.CONTENT_LENGTH, "64")
+                            .header(HttpHeaders.CONNECTION, "close")
+                            .sendString(Mono.just("{"))
+                            .then()))
+            .bindNow(Duration.ofSeconds(5));
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+
+    var result =
+        client
+            .forward(
+                HttpMethod.POST,
+                SUBSCRIPTION_PATH + "/reauthenticate",
+                headers,
+                "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+
+    assertThat(result).isNotNull();
+    assertThat(result.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(result.body()).isEmpty();
+  }
+
   private static Stream<Arguments> reauthenticationCredentialDenials() {
     return Stream.of(Arguments.of("AUTH_INVALID_CREDENTIALS"), Arguments.of("INVALID_CREDENTIALS"));
   }
@@ -364,7 +572,9 @@ class AccountCheckoutHttpClientTlsTest {
             .block(Duration.ofSeconds(8));
 
     assertThat(result).isNotNull();
-    assertThat(result.status()).isEqualTo(HttpStatus.UNAUTHORIZED);
+    assertThat(result.status())
+        .isEqualTo(
+            "/reauthenticate".equals(suffix) ? HttpStatus.BAD_GATEWAY : HttpStatus.UNAUTHORIZED);
     assertThat(result.body()).isEmpty();
     assertThat(requests).hasValue(1);
   }
@@ -381,6 +591,104 @@ class AccountCheckoutHttpClientTlsTest {
             "/reauthenticate",
             "{\"status\":\"ERROR\",\"data\":null,\"error\":{\"code\":\"INVALID_CREDENTIALS\",\"message\":\"Invalid credentials\",\"extra\":\"private\"}}"),
         Arguments.of("/reauthenticate", validShape + " ".repeat(1024)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("ownerResultResponses")
+  void checksExactOwnerResultWithoutRetry(
+      HttpMethod method, String suffix, int upstreamStatus, String rawBody, int expectedStatus)
+      throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    byte[] body = rawBody.getBytes(StandardCharsets.UTF_8);
+    AtomicInteger requests = startServer(upstreamStatus, body, captured);
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = authorizationHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+    var response =
+        client
+            .forward(
+                method,
+                SUBSCRIPTION_PATH + suffix,
+                headers,
+                method == HttpMethod.GET ? new byte[0] : "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+    assertThat(response).isNotNull();
+    assertThat(response.status().value()).isEqualTo(expectedStatus);
+    assertThat(response.body()).isEqualTo(expectedStatus == 200 ? body : new byte[0]);
+    assertThat(requests).hasValue(1);
+  }
+
+  private static Stream<Arguments> ownerResultResponses() {
+    return Stream.of(
+        Arguments.of(HttpMethod.POST, "/confirm", 200, "", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 200, " ", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 200, "{}", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 204, "", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 205, "", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 200, "{\"clientSecret\":null}", 502),
+        Arguments.of(HttpMethod.POST, "/confirm", 200, "{\"status\":\"requires_action\"}", 502),
+        Arguments.of(
+            HttpMethod.POST,
+            "/renew",
+            200,
+            "{\"status\":\"AUTHORIZED_NOT_CONFIRMED\",\"clientSecret\":\"unusable fixture\"}",
+            502),
+        Arguments.of(
+            HttpMethod.POST,
+            "/renew",
+            200,
+            "{\"status\":\"AUTHORIZED_NOT_CONFIRMED\",\"clientSecret\":null}",
+            200),
+        Arguments.of(
+            HttpMethod.POST,
+            "/confirm",
+            200,
+            "{\"status\":\"requires_action\",\"clientSecret\":\"fixture browser handoff\"}",
+            200),
+        Arguments.of(HttpMethod.POST, "/reauthenticate", 200, "{\"evidenceId\":null}", 502),
+        Arguments.of(
+            HttpMethod.POST,
+            "/reauthenticate",
+            200,
+            "{\"evidenceId\":\"e40c6b26-93d2-4e8a-94f5-5f243717720a\"}",
+            200),
+        Arguments.of(
+            HttpMethod.GET, "", 200, "{\"subscriptionId\":\"" + SUBSCRIPTION_ID + "\"}", 502),
+        Arguments.of(
+            HttpMethod.GET, "", 200, OWNER_INVOICE.replace("AWAITING_PAYMENT", "RECONCILING"), 200),
+        Arguments.of(
+            HttpMethod.GET, "", 200, OWNER_INVOICE.replace("AWAITING_PAYMENT", "COMMITTED"), 200),
+        Arguments.of(
+            HttpMethod.GET, "", 200, OWNER_INVOICE.replace("\"amount\":\"500\",", ""), 502));
+  }
+
+  @ParameterizedTest
+  @MethodSource("nonterminalSuccessfulWebhookResponses")
+  void refusesUnexpectedWebhookSuccessWithoutRetry(int status, String rawBody) throws Exception {
+    var captured = new AtomicReference<CapturedRequest>();
+    AtomicInteger requests =
+        startServer(status, rawBody.getBytes(StandardCharsets.UTF_8), captured);
+    client = newClient(pki.caCertificate(), server.port());
+    HttpHeaders headers = new HttpHeaders();
+    headers.setContentType(MediaType.APPLICATION_JSON);
+    headers.set("Stripe-Signature", "t=123,v1=signature");
+    var response =
+        client
+            .forward(HttpMethod.POST, WEBHOOK_PATH, headers, "{}".getBytes(StandardCharsets.UTF_8))
+            .block(Duration.ofSeconds(8));
+    assertThat(response).isNotNull();
+    assertThat(response.status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(response.body()).isEmpty();
+    assertThat(requests).hasValue(1);
+  }
+
+  private static Stream<Arguments> nonterminalSuccessfulWebhookResponses() {
+    return Stream.of(
+        Arguments.of(202, "{\"state\":\"COMMITTED\"}"),
+        Arguments.of(204, ""),
+        Arguments.of(200, ""),
+        Arguments.of(200, "{\"state\":\"RECONCILING\"}"),
+        Arguments.of(200, "{\"status\":\"OK\"}"));
   }
 
   @Test
@@ -440,32 +748,79 @@ class AccountCheckoutHttpClientTlsTest {
 
   private AtomicInteger startServer(
       int status, byte[] responseBody, AtomicReference<CapturedRequest> captured) throws Exception {
-    Path cert = writeCertificate(temporaryDirectory.resolve("account-server.crt"));
-    Path key = writePrivateKey(temporaryDirectory.resolve("account-server.key"));
+    return startServer(status, responseBody, captured, "application/json");
+  }
+
+  private AtomicInteger startServer(
+      int status,
+      byte[] responseBody,
+      AtomicReference<CapturedRequest> captured,
+      String contentType)
+      throws Exception {
+    return startServer(status, responseBody, captured, contentType, "127.0.0.1");
+  }
+
+  private AtomicInteger startServer(
+      int status,
+      byte[] responseBody,
+      AtomicReference<CapturedRequest> captured,
+      String contentType,
+      String host)
+      throws Exception {
+    return startServer(status, responseBody, captured, contentType, host, Duration.ZERO);
+  }
+
+  private AtomicInteger startServer(
+      int status,
+      byte[] responseBody,
+      AtomicReference<CapturedRequest> captured,
+      String contentType,
+      String host,
+      Duration delay)
+      throws Exception {
+    return startServer(status, responseBody, captured, contentType, host, delay, serverIdentity);
+  }
+
+  private AtomicInteger startServer(
+      int status,
+      byte[] responseBody,
+      AtomicReference<CapturedRequest> captured,
+      String contentType,
+      String host,
+      Duration delay,
+      LoopbackMtlsTestPki.Identity identity)
+      throws Exception {
+    Path cert =
+        writeCertificate(temporaryDirectory.resolve("account-server.crt"), identity.certificate());
+    Path key =
+        Files.writeString(
+            temporaryDirectory.resolve("account-server.key"),
+            pem("PRIVATE KEY", identity.privateKey().getEncoded()));
     var sslContext = SslContextBuilder.forServer(cert.toFile(), key.toFile()).build();
     AtomicInteger requests = new AtomicInteger();
     server =
         HttpServer.create()
-            .host("127.0.0.1")
+            .host(host)
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            body -> {
-                              requests.incrementAndGet();
-                              captured.set(capture(request, body));
-                              return response
-                                  .status(status)
-                                  .header(HttpHeaders.CONTENT_TYPE, "application/json")
-                                  .sendByteArray(Mono.just(responseBody))
-                                  .then();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(body -> {
+                      requests.incrementAndGet();
+                      captured.set(capture(request, body));
+                      return response
+                          .status(status)
+                          .header(HttpHeaders.CONTENT_TYPE, contentType)
+                          .sendByteArray(
+                              delay.isZero()
+                                  ? Mono.just(responseBody)
+                                  : Mono.delay(delay).thenReturn(responseBody))
+                          .then();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }
@@ -481,23 +836,21 @@ class AccountCheckoutHttpClientTlsTest {
             .host("127.0.0.1")
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            body -> {
-                              requests.incrementAndGet();
-                              captured.set(capture(request, body));
-                              return response
-                                  .status(302)
-                                  .header(HttpHeaders.LOCATION, "/other-location")
-                                  .send()
-                                  .then();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(body -> {
+                      requests.incrementAndGet();
+                      captured.set(capture(request, body));
+                      return response
+                          .status(302)
+                          .header(HttpHeaders.LOCATION, "/other-location")
+                          .send()
+                          .then();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }
@@ -512,32 +865,45 @@ class AccountCheckoutHttpClientTlsTest {
             .host("127.0.0.1")
             .port(0)
             .secure(spec -> spec.sslContext(sslContext))
-            .handle(
-                (request, response) ->
-                    request
-                        .receive()
-                        .aggregate()
-                        .asByteArray()
-                        .defaultIfEmpty(new byte[0])
-                        .flatMap(
-                            ignored -> {
-                              requests.incrementAndGet();
-                              response.withConnection(connection -> connection.channel().close());
-                              return Mono.<Void>never();
-                            }))
+            .handle((request, response) ->
+                request
+                    .receive()
+                    .aggregate()
+                    .asByteArray()
+                    .defaultIfEmpty(new byte[0])
+                    .flatMap(ignored -> {
+                      requests.incrementAndGet();
+                      response.withConnection(connection -> connection.channel().close());
+                      return Mono.<Void>never();
+                    }))
             .bindNow(Duration.ofSeconds(5));
     return requests;
   }
 
   private AccountCheckoutHttpClient newClient(
       java.security.cert.X509Certificate caCertificate, int port) throws Exception {
+    return newClient(caCertificate, port, "127.0.0.1");
+  }
+
+  private AccountCheckoutHttpClient newClient(
+      java.security.cert.X509Certificate caCertificate, int port, String host) throws Exception {
+    return newClient(caCertificate, port, host, 20_000);
+  }
+
+  private AccountCheckoutHttpClient newClient(
+      java.security.cert.X509Certificate caCertificate,
+      int port,
+      String host,
+      int confirmationResponseTimeoutMs)
+      throws Exception {
     Path ca =
         writeCertificate(temporaryDirectory.resolve("client-ca-" + port + ".crt"), caCertificate);
     var properties = new AccountCheckoutReceivingProperties();
     properties.setEnabled(true);
     properties.setWorkloadNamespace("checkout-test");
-    properties.setAccountHttpsBaseUrl("https://127.0.0.1:" + port);
+    properties.setAccountHttpsBaseUrl("https://" + host + ":" + port);
     properties.setAccountCaCertPath(ca.toString());
+    properties.setConfirmationResponseTimeoutMs(confirmationResponseTimeoutMs);
     return AccountCheckoutHttpClient.create(properties);
   }
 

@@ -130,11 +130,10 @@ public final class RunOwnedFixtureLookEntityGrpcService
       // without adopting a numeric tenant or guessing the ownership of any populated row.
       String game = room.getGameInstanceId();
       Boolean populated =
-          transaction.execute(
-              status -> {
-                dsl.execute("SET LOCAL statement_timeout = '1000ms'");
-                return (Boolean) dsl.fetchValue(GROUND_SOURCE_EXISTS, game, game, game, game);
-              });
+          transaction.execute(status -> {
+            dsl.execute("SET LOCAL statement_timeout = '1000ms'");
+            return (Boolean) dsl.fetchValue(GROUND_SOURCE_EXISTS, game, game, game, game);
+          });
       if (!Boolean.FALSE.equals(populated)
           || !verified.fixturePolicySeal().equals(readFixture().fixturePolicySeal())) {
         observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());

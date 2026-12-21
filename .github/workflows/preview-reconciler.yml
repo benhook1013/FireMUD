@@ -18,12 +18,10 @@ concurrency:
 jobs:
   reconcile-previews:
     name: Reconcile Open PR Previews
+    # GitHub-hosted runners need a separate cluster network path and credentials first.
+    if: ${{ vars.PREVIEW_GITHUB_HOSTED_CLUSTER_ACCESS == 'true' }}
     timeout-minutes: 60
-    runs-on:
-      - self-hosted
-      - preview
-      - linux
-      - x64
+    runs-on: ubuntu-latest
     environment: trusted-hosted-cluster
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -523,6 +521,8 @@ jobs:
                 --arg trusted_workflow_name "Trusted Hosted Identity Request" \
                 --arg default_branch "${DEFAULT_BRANCH}" \
                 --arg pr_title "PR preview ${pr_number}" \
+                --arg head_sha "${head_sha}" \
+                --argjson pr "${pr_number}" \
                 --arg run_name "Preview dispatch pr-${pr_number}-base-${base_sha}-head-${head_sha}-merge-${merge_sha}" '
                     if type != "array" then
                       error("workflow runs are not an array")
@@ -546,6 +546,15 @@ jobs:
                               or (.firemud_reconciler_branch_filtered == true and .head_branch == $default_branch)
                             )
                             and (.display_title == $run_name or .display_title == $pr_title)
+                            # Names and titles of pull_request runs come from PR-authored
+                            # YAML; only the GitHub association (or, when it is empty, the
+                            # native refs/pull path) binds such a run to this PR, and only a
+                            # run of the current head can render it.
+                            # The run must also be the canonical preview workflow file.
+                            and (.event != "pull_request" or (.head_sha == $head_sha
+                              and ((.path // "") | (. == ".github/workflows/preview.yml" or startswith(".github/workflows/preview.yml@"))) and (
+                              ((.pull_requests // []) | any(.number == $pr))
+                              or ((.pull_requests // []) == [] and .path == ".github/workflows/preview.yml@refs/pull/\($pr)/merge"))))
                             and (
                               .status == "requested"
                               or .status == "queued"
@@ -607,12 +616,12 @@ jobs:
           if [[ -n "$candidate_rows" ]]; then
             active_preview_run_sets=()
             for active_status in requested queued in_progress waiting pending; do
-              for active_run_scope in branch pull_request_target workflow_run; do
+              for active_run_scope in branch pull_request workflow_run; do
                 if [[ "$active_run_scope" == branch ]]; then
                   active_run_query="repos/${GITHUB_REPOSITORY}/actions/runs?branch=${DEFAULT_BRANCH}&status=${active_status}&per_page=100"
                   active_run_branch_filtered=true
-                elif [[ "$active_run_scope" == pull_request_target ]]; then
-                  active_run_query="repos/${GITHUB_REPOSITORY}/actions/runs?event=pull_request_target&status=${active_status}&per_page=100"
+                elif [[ "$active_run_scope" == pull_request ]]; then
+                  active_run_query="repos/${GITHUB_REPOSITORY}/actions/runs?event=pull_request&status=${active_status}&per_page=100"
                   active_run_branch_filtered=false
                 else
                   active_run_query="repos/${GITHUB_REPOSITORY}/actions/runs?event=workflow_run&status=${active_status}&per_page=100"

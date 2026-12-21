@@ -3,10 +3,13 @@ package integration.net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
@@ -19,12 +22,14 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorCli
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorGrpcCodec.GetRequest;
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.gamedesign.v1.GetLaunchDescriptorRequest;
 import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
+import net.firedevops.firemud.gamesession.data.RunOwnedInitialAdmissionLaunchEvidenceTestFixture;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionIntentSnapshot;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionLaunchTarget;
@@ -32,11 +37,13 @@ import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest;
 import net.firedevops.firemud.gamesession.dto.CanonicalRealmCatalogSnapshot;
 import net.firedevops.firemud.gamesession.dto.CreateCanonicalLaunchPreparationRequest;
 import net.firedevops.firemud.gamesession.dto.CreateCanonicalRealmCatalogRequest;
+import net.firedevops.firemud.gamesession.dto.StartSessionRequest;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionIntentRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionAuthoredWorldSourceRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionAuthoredWorldSourceRepository.IntakeReceipt;
+import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanceLaunchRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalLaunchPreparationRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalStartingInstanceRepository;
@@ -48,6 +55,7 @@ import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -108,10 +116,9 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
         Thread.sleep(10L);
       }
 
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().reserveHumanStarting(request, lifecycle)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(
+                  status -> target.intents().reserveHumanStarting(request, lifecycle)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("Exact canonical pins are required before STARTING");
       assertThat(
@@ -119,6 +126,114 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
                   DSL.table(DSL.name("game_session_canonical_initial_admission_intent"))))
           .isZero();
       assertNoAdmissionMutation(harness.dsl);
+    } finally {
+      harness.close();
+    }
+  }
+
+  @Test
+  void fixtureIntentRequiresExactWorldLifecycleRequestBytesAtInsert() throws Exception {
+    Harness harness = harness("1071");
+    try {
+      var source = fixtureSource();
+      String namespace = source.targetNamespace();
+      String operationId = RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId();
+      var fixtureInput = new StartSessionRequest(source.sourceGameRowId(), 301L, operationId, 401L);
+      var evidence = RunOwnedInitialAdmissionLaunchEvidenceTestFixture.create(fixtureInput, source);
+      var catalogs =
+          new GameSessionCanonicalRealmCatalogRepository(
+              harness.dsl, harness.transactionManager, namespace);
+      var launches = new CanonicalGameInstanceLaunchAssociationRepository(harness.dsl, namespace);
+      var launch =
+          new GameSessionCanonicalInstanceLaunchRepository(
+                  harness.dsl, harness.transactionManager, namespace, catalogs)
+              .createVerifiedFixtureStartingLaunch(evidence);
+      var catalog = launch.catalog().snapshot();
+      var retainedLaunch =
+          launches
+              .readForInitialAdmission(
+                  namespace, catalog.tenantId(), catalog.realmId(), launch.gameInstanceUuid())
+              .orElseThrow();
+      harness.migrateLatest();
+      assertThat(
+              launches.readForInitialAdmission(
+                  namespace, catalog.tenantId(), catalog.realmId(), launch.gameInstanceUuid()))
+          .contains(retainedLaunch);
+      var association = retainedLaunch.association();
+      var intents = new CanonicalInitialAdmissionIntentRepository(harness.dsl, catalogs, launches);
+      String requestId = "run-owned-fixture-" + operationId;
+      long activeEpoch = 2L;
+      String digest =
+          CanonicalInitialAdmissionRequest.computeRequestDigest(
+              namespace,
+              catalog.tenantId(),
+              catalog.worldSlug(),
+              catalog.realmId(),
+              catalog.playableStateNamespaceId(),
+              catalog.stateScope(),
+              launch.gameInstanceUuid(),
+              association.canonicalVersionId(),
+              activeEpoch,
+              catalog.catalogRevision(),
+              CanonicalInitialAdmissionRequest.OriginKind.NO_PRIOR_POINTER,
+              null,
+              requestId);
+      var hold =
+          new WorldCanonicalInitialAdmissionHold.Request(
+              namespace,
+              catalog.tenantId(),
+              catalog.worldSlug(),
+              catalog.realmId(),
+              catalog.playableStateNamespaceId(),
+              catalog.stateScope(),
+              launch.gameInstanceUuid(),
+              association.canonicalVersionId(),
+              activeEpoch,
+              requestId,
+              digest,
+              WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER,
+              catalog.catalogRevision(),
+              null);
+      var lifecycle =
+          new WorldCanonicalInstanceLifecycleEvidence.Request(
+              WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
+              uuid(433),
+              namespace,
+              catalog.tenantId(),
+              catalog.worldSlug(),
+              launch.gameInstanceUuid(),
+              catalog.playableStateNamespaceId(),
+              catalog.stateScope(),
+              true,
+              association.controlPlaneRequestId(),
+              association.canonicalVersionId(),
+              association.descriptor().requestDigest(),
+              association.descriptor().resultDigest(),
+              association.attestationDigest());
+
+      // Keep the typed selector intact and change only the bytes bound to the SQL INSERT.
+      var noncanonical = spy(lifecycle);
+      byte[] whitespacePrefixed =
+          (" " + new String(lifecycle.canonicalBytes(), StandardCharsets.UTF_8))
+              .getBytes(StandardCharsets.UTF_8);
+      doReturn(whitespacePrefixed).when(noncanonical).canonicalBytes();
+      assertThatThrownBy(() ->
+              harness.transactions.execute(
+                  status -> intents.reserveFixtureStarting(hold, noncanonical)))
+          .isInstanceOfSatisfying(
+              DataAccessException.class,
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23514");
+                assertThat(failure)
+                    .hasMessageContaining(
+                        "Fixture initial-admission intent must retain the exact lifecycle selector");
+              });
+      assertThat(intents.read(namespace, requestId)).isEmpty();
+
+      var reserved =
+          harness.transactions.execute(status -> intents.reserveFixtureStarting(hold, lifecycle));
+      assertThat(reserved.lifecycleRequest()).isEqualTo(lifecycle);
+      assertPendingIntentVisibleFromSeparateConnection(harness, hold, lifecycle);
     } finally {
       harness.close();
     }
@@ -135,10 +250,8 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
           new net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.HoldIdentity(
               request, uuid(411), uuid(412));
 
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().attach(request, identity)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(status -> target.intents().attach(request, identity)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("must commit before World hold identity attachment");
       assertNoAdmissionMutation(harness.dsl);
@@ -155,15 +268,14 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
               target.intents().read(target.targetNamespace(), request.initialAdmissionRequestId()))
           .contains(reserved);
 
-      harness.transactions.execute(
-          status -> {
-            harness.dsl.execute(
-                "UPDATE game_instances SET row_version = row_version + 1 "
-                    + "WHERE tenant_id = ? AND id = ?",
-                target.gameSessionTenantId(),
-                target.gameInstanceId());
-            return null;
-          });
+      harness.transactions.execute(status -> {
+        harness.dsl.execute(
+            "UPDATE game_instances SET row_version = row_version + 1 "
+                + "WHERE tenant_id = ? AND id = ?",
+            target.gameSessionTenantId(),
+            target.gameInstanceId());
+        return null;
+      });
       CanonicalInitialAdmissionIntentSnapshot retry =
           harness.transactions.execute(status -> target.intents().reserve(request, lifecycle));
       assertThat(retry).isEqualTo(reserved);
@@ -192,34 +304,30 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
           .isEqualTo(target.catalog().sourceIntakeReceipt().intakeRequestId());
       assertPendingIntentVisibleFromSeparateConnection(harness, request, lifecycle);
       var changedLifecycle = target.lifecycleRequest(uuid(413));
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().reserve(request, changedLifecycle)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(
+                  status -> target.intents().reserve(request, changedLifecycle)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("retained request or locked owner source binding");
 
       var changedDigest = withDigest(request, "b".repeat(64));
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().reserve(changedDigest, lifecycle)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(
+                  status -> target.intents().reserve(changedDigest, lifecycle)))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("does not bind the complete initial-admission input");
 
       var changedSource = withInstance(request, uuid(414));
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().reserve(changedSource, lifecycle)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(
+                  status -> target.intents().reserve(changedSource, lifecycle)))
           .isInstanceOf(IllegalStateException.class);
 
       var competingRequest = holdRequest(target, "intent-other-request");
       var competingLifecycle = target.lifecycleRequest(uuid(415));
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().reserve(competingRequest, competingLifecycle)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(
+                  status -> target.intents().reserve(competingRequest, competingLifecycle)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("already owns this realm");
 
@@ -240,10 +348,9 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
       var changedIdentity =
           new net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.HoldIdentity(
               request, uuid(416), uuid(417));
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().attach(request, changedIdentity)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(
+                  status -> target.intents().attach(request, changedIdentity)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("cannot accept a changed hold identity");
       assertThat(
@@ -331,68 +438,59 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
       var request = holdRequest(target, "intent-runtime-version");
       var lifecycle = target.lifecycleRequest(uuid(420));
 
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> {
-                        target.intents().reserve(request, lifecycle);
-                        throw new IllegalStateException("force owner rollback");
-                      }))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(status -> {
+                target.intents().reserve(request, lifecycle);
+                throw new IllegalStateException("force owner rollback");
+              }))
           .hasMessageContaining("force owner rollback");
       assertThat(
               target.intents().read(target.targetNamespace(), request.initialAdmissionRequestId()))
           .isEmpty();
       assertNoAdmissionMutation(harness.dsl);
 
-      harness.transactions.execute(
-          status -> {
-            harness.dsl.execute(
-                "UPDATE game_instances SET row_version = row_version + 1 "
-                    + "WHERE tenant_id = ? AND id = ?",
-                target.gameSessionTenantId(),
-                target.gameInstanceId());
-            return null;
-          });
+      harness.transactions.execute(status -> {
+        harness.dsl.execute(
+            "UPDATE game_instances SET row_version = row_version + 1 "
+                + "WHERE tenant_id = ? AND id = ?",
+            target.gameSessionTenantId(),
+            target.gameInstanceId());
+        return null;
+      });
       CanonicalInitialAdmissionIntentSnapshot reserved =
           harness.transactions.execute(status -> target.intents().reserve(request, lifecycle));
-      harness.transactions.execute(
-          status -> {
-            harness.dsl.execute(
-                "UPDATE game_instances SET row_version = row_version + 1 "
-                    + "WHERE tenant_id = ? AND id = ?",
-                target.gameSessionTenantId(),
-                target.gameInstanceId());
-            return null;
-          });
+      harness.transactions.execute(status -> {
+        harness.dsl.execute(
+            "UPDATE game_instances SET row_version = row_version + 1 "
+                + "WHERE tenant_id = ? AND id = ?",
+            target.gameSessionTenantId(),
+            target.gameInstanceId());
+        return null;
+      });
       CanonicalInitialAdmissionIntentSnapshot monotonicRetry =
           harness.transactions.execute(status -> target.intents().reserve(request, lifecycle));
       assertThat(monotonicRetry).isEqualTo(reserved);
       assertThat(monotonicRetry.sourceBinding().currentRowVersion())
           .isEqualTo(reserved.sourceBinding().currentRowVersion());
 
-      harness.transactions.execute(
-          status -> {
-            harness.dsl.execute(
-                "UPDATE game_instances SET row_version = ? WHERE tenant_id = ? AND id = ?",
-                reserved.sourceBinding().currentRowVersion() - 1,
-                target.gameSessionTenantId(),
-                target.gameInstanceId());
-            return null;
-          });
+      harness.transactions.execute(status -> {
+        harness.dsl.execute(
+            "UPDATE game_instances SET row_version = ? WHERE tenant_id = ? AND id = ?",
+            reserved.sourceBinding().currentRowVersion() - 1,
+            target.gameSessionTenantId(),
+            target.gameInstanceId());
+        return null;
+      });
 
       var identity =
           new net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.HoldIdentity(
               request, uuid(421), uuid(422));
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().reserve(request, lifecycle)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(status -> target.intents().reserve(request, lifecycle)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("retained request or locked owner source binding");
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().attach(request, identity)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(status -> target.intents().attach(request, identity)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("retained request or locked owner source binding");
       assertThat(
@@ -424,10 +522,9 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
           holdRequest(
               target, request.initialAdmissionRequestId(), target.catalog().catalogRevision() + 1);
 
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> target.intents().reserve(changedCatalogRequest, lifecycle)))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(
+                  status -> target.intents().reserve(changedCatalogRequest, lifecycle)))
           .isInstanceOf(
               GameSessionCanonicalRealmCatalogRepository.InvalidCatalogEvidenceException.class)
           .hasMessageContaining("missing or stale");
@@ -456,15 +553,13 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
                   target.gameSessionTenantId(),
                   target.gameInstanceId()));
 
-      assertThatThrownBy(
-              () ->
-                  harness.transactions.execute(
-                      status -> {
-                        harness.dsl.execute(
-                            updateSql, target.gameSessionTenantId(), target.gameInstanceId());
-                        target.intents().reserve(request, lifecycle);
-                        return null;
-                      }))
+      assertThatThrownBy(() ->
+              harness.transactions.execute(status -> {
+                harness.dsl.execute(
+                    updateSql, target.gameSessionTenantId(), target.gameInstanceId());
+                target.intents().reserve(request, lifecycle);
+                return null;
+              }))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("complete launch binding");
       Record runtimeSourceAfterRollback =
@@ -656,6 +751,54 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
     assertThat(
             dsl.fetchCount(DSL.table(DSL.name("game_session_canonical_initial_admission_attempt"))))
         .isZero();
+  }
+
+  private static AuthoredWorldSourceEvidence fixtureSource() {
+    UUID canonicalTenantId = TENANT;
+    UUID registrationRequestId =
+        UUID.fromString(RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId());
+    UUID sourceOperationId = SOURCE_OPERATION;
+    String namespace = RunOwnedInitialAdmissionFixtureWireCodec.SOURCE_TARGET_NAMESPACE;
+    long sourceGameRowId = 919L;
+    String sourceGameTenantKey = Long.toString(sourceGameRowId);
+    String tenantSlug = "run-owned-fixture-tenant";
+    String worldSlug = RunOwnedInitialAdmissionFixtureWireCodec.WORLD_SLUG;
+    String displayName = RunOwnedInitialAdmissionFixtureWireCodec.WORLD_DISPLAY_NAME;
+    String requestDigest =
+        AuthoredWorldSourceDigest.requestDigest(
+            namespace,
+            registrationRequestId,
+            canonicalTenantId,
+            tenantSlug,
+            worldSlug,
+            displayName);
+    String evidenceDigest =
+        AuthoredWorldSourceDigest.evidenceDigest(
+            namespace,
+            registrationRequestId,
+            sourceOperationId,
+            requestDigest,
+            canonicalTenantId,
+            tenantSlug,
+            worldSlug,
+            displayName,
+            sourceGameRowId,
+            sourceGameTenantKey,
+            "NEW_GAME_ROW");
+    return new AuthoredWorldSourceEvidence(
+        1,
+        namespace,
+        registrationRequestId,
+        sourceOperationId,
+        requestDigest,
+        canonicalTenantId,
+        tenantSlug,
+        worldSlug,
+        displayName,
+        sourceGameRowId,
+        sourceGameTenantKey,
+        "NEW_GAME_ROW",
+        evidenceDigest);
   }
 
   private static AuthoredWorldSourceEvidence freshSource() {
@@ -862,15 +1005,13 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
           Objects.requireNonNull(
               transactions.execute(
                   status -> sourceRepository.register(INTAKE_REQUEST, freshSource())));
-      transactions.execute(
-          status ->
-              new GameSessionFreshTenantAssociationRepository(dsl)
-                  .associateFresh(
-                      ASSOCIATION_OPERATION,
-                      NAMESPACE,
-                      source,
-                      CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(
-                          source.source())));
+      transactions.execute(status ->
+          new GameSessionFreshTenantAssociationRepository(dsl)
+              .associateFresh(
+                  ASSOCIATION_OPERATION,
+                  NAMESPACE,
+                  source,
+                  CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(source.source())));
       var preparedCatalog =
           catalogRepository.prepareInitialPublicProduction(
               catalogRequest(source), publishedPolicy(source));
@@ -932,33 +1073,32 @@ class CanonicalInitialAdmissionIntentRepositoryIntegrationTest {
       CanonicalHumanPublicationOwnerTestFixtures.pinLaunch(
           dsl, transactions, tuple, source.source(), publishedPolicy(source), binding, ownerLease);
       return Objects.requireNonNull(
-          transactions.execute(
-              status -> {
-                var association =
-                    new GameSessionFreshTenantAssociationRepository(dsl)
-                        .associateFresh(
-                            ASSOCIATION_OPERATION,
-                            NAMESPACE,
-                            source,
-                            CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(
-                                source.source()));
-                var starting =
-                    new GameSessionCanonicalStartingInstanceRepository(dsl, NAMESPACE)
-                        .createStarting(
-                            association,
-                            binding,
-                            ACTOR,
-                            tuple.controlPlaneRequestId(),
-                            tuple.mutationDigest(),
-                            tuple);
-                if (completeRunning) {
-                  dsl.execute(
-                      "UPDATE game_instances SET status = 'RUNNING' WHERE tenant_id = ? AND id = ?",
-                      association.legacyGameSessionTenantId(),
-                      starting.gameInstanceId());
-                }
-                return starting.gameInstanceUuid();
-              }),
+          transactions.execute(status -> {
+            var association =
+                new GameSessionFreshTenantAssociationRepository(dsl)
+                    .associateFresh(
+                        ASSOCIATION_OPERATION,
+                        NAMESPACE,
+                        source,
+                        CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(
+                            source.source()));
+            var starting =
+                new GameSessionCanonicalStartingInstanceRepository(dsl, NAMESPACE)
+                    .createStarting(
+                        association,
+                        binding,
+                        ACTOR,
+                        tuple.controlPlaneRequestId(),
+                        tuple.mutationDigest(),
+                        tuple);
+            if (completeRunning) {
+              dsl.execute(
+                  "UPDATE game_instances SET status = 'RUNNING' WHERE tenant_id = ? AND id = ?",
+                  association.legacyGameSessionTenantId(),
+                  starting.gameInstanceId());
+            }
+            return starting.gameInstanceUuid();
+          }),
           "Actual owner-allocated canonical instance UUID");
     }
 

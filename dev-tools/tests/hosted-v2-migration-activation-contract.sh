@@ -116,6 +116,20 @@ git -C "$repo" commit -qm "Account V25 migration"
 account_v25_sha="$(git -C "$repo" rev-parse HEAD)"
 assert_activation true push "$supported_v2_sha" "$account_v25_sha"
 
+git -C "$repo" switch -qc account-capacity-origin "$account_v25_sha"
+printf '%s\n' '-- capacity origin fixture' \
+  >"$repo/services/account-service/src/main/resources/db/migration/V1040.1__account_capacity_origin_decisions.sql"
+git -C "$repo" add .
+git -C "$repo" commit -qm "Account capacity origin migration"
+capacity_sha="$(git -C "$repo" rev-parse HEAD)"
+namespace_for_head "$account_v25_sha"
+if output="$(cd "$repo" && bash "$detector" push "$account_v25_sha" "$capacity_sha" dev 2>&1)" ||
+  ! grep -Fq 'Account capacity origin must pass the pre-v1 reset safety gate' <<<"$output"; then
+  echo "expected the Account capacity origin migration to be refused explicitly: $output" >&2
+  exit 1
+fi
+git -C "$repo" switch -q account-v25
+
 namespace_for_head "$account_v25_sha"
 echo '-- edited retained migration' >>"$repo/services/account-service/src/main/resources/db/migration/V25__scope_profile_identity.sql"
 git -C "$repo" add .

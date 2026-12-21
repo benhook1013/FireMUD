@@ -66,7 +66,7 @@ public final class CanonicalPublishedPlayerRouteReadService {
    */
   public CanonicalPublishedPlayerRoute readCurrent(CanonicalPlayableTarget expected) {
     Objects.requireNonNull(expected, "expected");
-    return requirePublished(readCurrent(expected, null));
+    return requirePublished(readCurrent(expected, null, false));
   }
 
   /**
@@ -77,7 +77,7 @@ public final class CanonicalPublishedPlayerRouteReadService {
   public CanonicalGameplayRosterOwnerReadEvidence readCurrent(
       CanonicalGameplayRosterOwnerReadEvidence.Request request) {
     Objects.requireNonNull(request, "request");
-    CanonicalPublishedPlayerRoute route = requirePublished(readCurrent(null, request));
+    CanonicalPublishedPlayerRoute route = requirePublished(readCurrent(null, request, false));
     return new CanonicalGameplayRosterOwnerReadEvidence(
         request,
         route.route().admissionPointerSnapshotDigest(),
@@ -93,7 +93,7 @@ public final class CanonicalPublishedPlayerRouteReadService {
   public AdmissionSource readCurrentAdmissionSource(
       CanonicalGameplayRosterOwnerReadEvidence.Request request) {
     Objects.requireNonNull(request, "request");
-    CurrentSource current = readCurrent(null, request);
+    CurrentSource current = readCurrent(null, request, true);
     if (current.published() != null) {
       CanonicalPublishedPlayerRoute route = current.published();
       return new AdmissionSource(
@@ -181,7 +181,9 @@ public final class CanonicalPublishedPlayerRouteReadService {
   }
 
   private CurrentSource readCurrent(
-      CanonicalPlayableTarget expected, CanonicalGameplayRosterOwnerReadEvidence.Request request) {
+      CanonicalPlayableTarget expected,
+      CanonicalGameplayRosterOwnerReadEvidence.Request request,
+      boolean allowFixtureSource) {
     if ((expected == null) == (request == null)) {
       throw new IllegalArgumentException("Exactly one canonical route selector is required");
     }
@@ -202,6 +204,10 @@ public final class CanonicalPublishedPlayerRouteReadService {
     }
     CanonicalRealmCatalogSnapshot catalogBefore = readCatalog(before);
     CanonicalInitialAdmissionLaunchTarget launchBefore = readLaunch(before);
+    if (launchBefore.association().isRunOwnedFixture() && !allowFixtureSource) {
+      throw new InvalidAuthorityException(
+          "Run-owned fixture launch has no canonical publication evidence");
+    }
     requireCurrentRouteBinding(before, catalogBefore, launchBefore);
     if (launchBefore.association().isRunOwnedFixture()) {
       return readCurrentFixture(expected, request, before, catalogBefore, launchBefore);
@@ -569,10 +575,9 @@ public final class CanonicalPublishedPlayerRouteReadService {
 
     var matches =
         complete.policies().stream()
-            .filter(
-                evidence ->
-                    evidence.policy().worldSlug().equals(route.worldSlug())
-                        && evidence.policy().realmSlug().equals(route.realmSlug()))
+            .filter(evidence ->
+                evidence.policy().worldSlug().equals(route.worldSlug())
+                    && evidence.policy().realmSlug().equals(route.realmSlug()))
             .toList();
     if (matches.size() != 1) {
       throw new InvalidAuthorityException("Published policy set lacks the exact current selector");

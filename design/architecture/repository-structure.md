@@ -9,6 +9,8 @@ The tree and summary below follow a Windows Explorer style sort: directories app
 
 ```text
 root
+├── .agents/
+├── .claude/
 ├── .codex/
 ├── .github/
 ├── buildSrc/
@@ -48,6 +50,7 @@ root
 ├── .pre-commit-config.yaml
 ├── AGENTS.md
 ├── build.gradle.kts
+├── CLAUDE.md
 ├── CODE_OF_CONDUCT.md
 ├── CONTRIBUTING.md
 ├── CONTRIBUTOR_LICENSE_AGREEMENT.md
@@ -68,8 +71,10 @@ root
 
 ## Directory summary
 
+- `.agents/` – Repository agent skills under `.agents/skills/`.
+- `.claude/` – Claude Code skills link (`.claude/skills` points to `.agents/skills/`).
 - `.codex/` – Project-scoped Codex settings.
-- `.github/` – GitHub Actions workflows and issue templates.
+- `.github/` – GitHub Actions workflows, composite actions and scripts, and issue and pull request templates.
 - `buildSrc/` – Shared Gradle convention plugins and build logic applied across modules.
 - `charts/` – Umbrella Helm chart for deploying all services together.
 - `config/` – Checkstyle, ESLint, git hooks, Hadolint, lychee link checker, Markdownlint, OpenAPI generator, protobuf (Buf), Redis, release automation, security scans, SpotBugs, and TypeScript configs.
@@ -87,8 +92,9 @@ root
 - `.gitignore` – Git ignore rules for build outputs, IDE files, and dependencies.
 - `.lycheeignore` – Ignore rules for the lychee link checker.
 - `.pre-commit-config.yaml` – Configuration for lightweight pre-commit formatting and file-scoped lint checks.
-- `AGENTS.md` – Always-on AI contributor safety and authority guidance, with links to conditional developer workflows.
+- `AGENTS.md` – Always-on AI contributor intent, safety, and roles, with links to conditional developer workflows.
 - `build.gradle.kts` – Root Gradle build file that aggregates all modules.
+- `CLAUDE.md` – Claude Code entry point; imports `AGENTS.md`.
 - `CODE_OF_CONDUCT.md` – Community conduct expectations.
 - `CONTRIBUTING.md` – Developer onboarding and contribution workflow.
 - `CONTRIBUTOR_LICENSE_AGREEMENT.md` – Contributor licence agreement for repository contributions.
