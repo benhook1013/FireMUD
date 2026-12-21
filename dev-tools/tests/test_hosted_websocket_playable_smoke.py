@@ -288,6 +288,39 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
         values.update(overrides)
         return MODULE.SmokeConfig(**values)
 
+    def test_endpoint_preflight_keeps_secure_remote_and_local_loopback(self):
+        for endpoints in (
+            ("https://preview.example", "wss://preview.example/ws/game", "https://preview.example/revoke"),
+            ("http://localhost:8080", "ws://127.0.0.1:8080/ws/game", "http://[::1]:8080/revoke"),
+        ):
+            with self.subTest(endpoints=endpoints):
+                config = self.config(auth_api_base=endpoints[0], websocket_url=endpoints[1], revoke_url=endpoints[2])
+                http = FakeHttp()
+                websocket = Mock(return_value=FakeWebSocket())
+                report = MODULE.run_smoke(config, http_request=http, websocket_factory=websocket)
+                self.assertEqual(report["steps"], ["LOGIN", "PLAY", "LOOK"])
+                self.assertEqual(websocket.call_args.args[0], endpoints[1])
+                self.assertEqual(http.calls[-1][1], endpoints[2])
+
+    def test_endpoint_preflight_refuses_remote_plaintext_before_any_transport(self):
+        for override, label in (
+            ({"auth_api_base": "http://preview.example"}, "authentication endpoint"),
+            ({"websocket_url": "ws://preview.example/ws/game"}, "WebSocket endpoint"),
+            ({"revoke_url": "http://preview.example/revoke"}, "revocation endpoint"),
+        ):
+            with self.subTest(label=label):
+                config = self.config(readiness_url="https://preview.example/ready", **override)
+                http, websocket = Mock(), Mock()
+                with (
+                    patch.object(MODULE.uuid, "uuid4") as request_id,
+                    self.assertRaisesRegex(MODULE.HostedWebSocketPlayableSmokeError, label) as error,
+                ):
+                    MODULE.run_smoke(config, http_request=http, websocket_factory=websocket)
+                http.assert_not_called()
+                websocket.assert_not_called()
+                request_id.assert_not_called()
+                self.assertNotIn("preview.example", str(error.exception))
+
     def make_bounded_wire_client(self, wire=b"", **socket_options):
         import websocket
 

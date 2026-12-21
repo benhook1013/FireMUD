@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import ipaddress
 import json
 import math
 import os
@@ -400,6 +401,32 @@ def _validate_origin(config: SmokeConfig) -> None:
             "a valid first-party Origin (for example https://frontend.example) is required",
             config,
         )
+
+
+def _validate_credential_endpoint(config: SmokeConfig, url: str, label: str, secure: str, local: str) -> None:
+    """Allow plaintext only for the explicit local diagnostic endpoint."""
+    try:
+        if not isinstance(url, str) or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+            raise ValueError
+        parsed = urllib.parse.urlsplit(url)
+        hostname = parsed.hostname
+        if not hostname or parsed.username is not None or parsed.password is not None or parsed.fragment:
+            raise ValueError
+        _ = parsed.port
+    except ValueError:
+        raise _fail(f"{label} must be a valid {secure.upper()} endpoint", config) from None
+
+    if parsed.scheme == secure:
+        return
+    if parsed.scheme == local:
+        if hostname == "localhost":
+            return
+        try:
+            if ipaddress.ip_address(hostname).is_loopback:
+                return
+        except ValueError:
+            pass
+    raise _fail(f"{label} requires {secure.upper()} outside local loopback", config)
 
 
 def _bootstrap(config: SmokeConfig, http_request: HttpRequest) -> str:
@@ -868,6 +895,10 @@ def run_smoke(
     if not math.isfinite(config.timeout_seconds) or config.timeout_seconds <= 0:
         raise _fail("diagnostic timeout must be finite and positive", config)
     _validate_origin(config)
+    _validate_credential_endpoint(config, config.auth_api_base, "authentication endpoint", "https", "http")
+    _validate_credential_endpoint(config, config.websocket_url, "WebSocket endpoint", "wss", "ws")
+    if config.revoke_url:
+        _validate_credential_endpoint(config, config.revoke_url, "revocation endpoint", "https", "http")
     _check_readiness(config, http_request)
     if websocket_factory is None:
         try:

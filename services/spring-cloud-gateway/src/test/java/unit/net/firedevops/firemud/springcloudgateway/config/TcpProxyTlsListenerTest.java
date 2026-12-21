@@ -452,6 +452,7 @@ class TcpProxyTlsListenerTest {
         new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate, tlsHealthy::get);
 
     for (String path : new String[] {"/ws/game/demo", "/actuator/health/readiness"}) {
+      delegated.set(false);
       MockServerHttpResponse healthyResponse = new MockServerHttpResponse();
       handler.handle(MockServerHttpRequest.get(path).build(), healthyResponse).block();
       assertThat(delegated).as("healthy delegate for %s", path).isTrue();
