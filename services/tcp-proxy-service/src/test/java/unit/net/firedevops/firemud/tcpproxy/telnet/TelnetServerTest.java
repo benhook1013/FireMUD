@@ -23,6 +23,7 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -349,12 +350,18 @@ class TelnetServerTest {
       X509Certificate initialCertificate = peerCertificate(existingConnection);
       assertGuidance(existingConnection.getInputStream()); // Drain the unsolicited greeting.
 
+      Field contextField = TelnetServer.class.getDeclaredField("sslContext");
+      contextField.setAccessible(true);
+      Object initialContext = contextField.get(server);
+      assertNotNull(initialContext);
+
       switchProjectedGeneration(
           mount,
           "..2026_09_24_00_00_01",
           "/certs/rotated-gateway-client.crt",
           "/certs/rotated-gateway-client.key");
-      assertEquals("SUCCEEDED", invokeWatcherReload(server));
+      // Only the filesystem watcher may install this valid generation.
+      awaitObservedContextReplacement(server, contextField, initialContext);
 
       java.math.BigInteger rotatedSerial;
       try (SSLSocket rotatedConnection = connectTls(server, clientContext)) {
@@ -465,6 +472,18 @@ class TelnetServerTest {
         mount.resolve("..data"),
         StandardCopyOption.ATOMIC_MOVE,
         StandardCopyOption.REPLACE_EXISTING);
+  }
+
+  private static void awaitObservedContextReplacement(
+      TelnetServer server, Field contextField, Object initialContext)
+      throws IllegalAccessException, InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (contextField.get(server) == initialContext) {
+      assertTrue(
+          System.nanoTime() - deadline < 0,
+          "The projected ..data swap did not replace the listener's TLS context");
+      Thread.sleep(25L);
+    }
   }
 
   private static String invokeWatcherReload(TelnetServer server) throws Exception {

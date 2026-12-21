@@ -62,6 +62,11 @@ def local_http_server():
         yield "http://offline.invalid", requests
 
 
+ADA_ID = "10000000-0000-4000-8000-000000000001"
+BEA_ID = "10000000-0000-4000-8000-000000000002"
+DEMO_TENANT = "demo-tenant"
+
+
 class FakeHttp:
     def __init__(
         self,
@@ -70,6 +75,7 @@ class FakeHttp:
         cookie_attributes="; HttpOnly; Secure; SameSite=Strict; Path=/ws/game; Max-Age=30",
         connect_token_metadata=None,
         readiness=None,
+        worlds=None,
         characters=None,
         character_rosters=None,
     ):
@@ -82,7 +88,9 @@ class FakeHttp:
             else {"issuedAt": "2026-01-01T00:00:00Z", "expiresAt": "2026-01-01T00:00:30Z"}
         )
         self.readiness = readiness
-        self.characters = characters if characters is not None else [{"characterName": "Ada"}]
+        self.worlds = worlds if worlds is not None else [{"tenantSlug": DEMO_TENANT, "worldSlug": "demo"}]
+        self.characters = characters if characters is not None else [{"characterId": ADA_ID, "characterName": "Ada"}]
+        self.realm_discovery_count = 0
         self.character_rosters = character_rosters
         self.character_discovery_count = 0
         self.connect_count = 0
@@ -94,14 +102,21 @@ class FakeHttp:
         if url.endswith("/auth/player-bootstrap"):
             return MODULE.HttpResponse(200, {}, {"data": {"bootstrapToken": "bootstrap"}})
         if url.endswith("/auth/bootstrap/worlds"):
-            return MODULE.HttpResponse(200, {}, {"data": [{"worldSlug": "demo"}]})
-        if url.endswith("/realms"):
+            return MODULE.HttpResponse(200, {}, {"data": self.worlds})
+        parsed = MODULE.urllib.parse.urlsplit(url)
+        query = MODULE.urllib.parse.parse_qs(parsed.query)
+        if parsed.path.endswith("/realms"):
+            if query != {"tenantSlug": [DEMO_TENANT]}:
+                raise AssertionError("realm discovery did not send the selected tenant")
+            self.realm_discovery_count += 1
             return MODULE.HttpResponse(
                 200,
                 {},
-                {"data": [{"realmSlug": "production", "connectScopeId": "scope-1"}]},
+                {"data": [{"realmSlug": "production", "connectScopeId": f"scope-{self.realm_discovery_count}"}]},
             )
-        if "/characters?" in url:
+        if parsed.path.endswith("/characters"):
+            if query != {"connectScopeId": [f"scope-{self.realm_discovery_count}"]}:
+                raise AssertionError("character discovery did not send the fresh realm scope")
             self.character_discovery_count += 1
             characters = self.characters
             if self.character_rosters is not None:
@@ -109,6 +124,8 @@ class FakeHttp:
                 characters = self.character_rosters[roster_index]
             return MODULE.HttpResponse(200, {}, {"data": characters})
         if url.endswith("/auth/connect-token"):
+            if payload.get("connectScopeId") != f"scope-{self.realm_discovery_count}":
+                raise AssertionError("connect-token issuance did not send the fresh realm scope")
             self.connect_count += 1
             cookie = self.cookie
             if self.connect_count > 1 and cookie == "Firemud-Connect-Token=token-1":
@@ -576,6 +593,26 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
             },
         )
 
+    def test_unqualified_or_ambiguous_world_stops_before_realm_discovery(self):
+        for worlds, message in (
+            ([{"worldSlug": "demo"}], "no tenant selector"),
+            (
+                [
+                    {"tenantSlug": DEMO_TENANT, "worldSlug": "demo"},
+                    {"tenantSlug": "other-tenant", "worldSlug": "demo"},
+                ],
+                "ambiguous",
+            ),
+        ):
+            with self.subTest(message=message):
+                http = FakeHttp(worlds=worlds)
+                factory = Mock()
+                with self.assertRaisesRegex(MODULE.HostedWebSocketPlayableSmokeError, message):
+                    MODULE.run_smoke(self.config(), http_request=http, websocket_factory=factory)
+                self.assertEqual(http.realm_discovery_count, 0)
+                self.assertEqual(http.connect_count, 0)
+                factory.assert_not_called()
+
     def test_ambiguous_character_discovery_fails_before_connect_token(self):
         http = FakeHttp(characters=[{"characterName": "Ada"}, {"characterName": "Bea"}])
 
@@ -601,6 +638,7 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
             [{"characterName": "   "}],
             [{"characterName": 7}],
             [{"characterName": malformed_name}],
+            [{"characterName": "Ada"}],
             [None],
         ):
             with self.subTest(roster=roster):
@@ -642,8 +680,8 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
     def test_reconnect_revalidates_character_before_issuing_fresh_token_or_socket(self):
         http = FakeHttp(
             character_rosters=[
-                [{"characterName": "Ada"}],
-                [{"characterName": " "}],
+                [{"characterId": ADA_ID, "characterName": "Ada"}],
+                [{"characterId": ADA_ID, "characterName": " "}],
             ]
         )
         socket_attempts = []
@@ -672,8 +710,31 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
         self.assertEqual(len(sockets), 1)
         self.assertEqual(len(socket_attempts), 2)
 
+    def test_reconnect_refuses_a_replacement_even_with_the_original_name(self):
+        for name in ("Bea", "Ada"):
+            with self.subTest(name=name):
+                http = FakeHttp(
+                    character_rosters=[
+                        [{"characterId": ADA_ID, "characterName": "Ada"}],
+                        [{"characterId": BEA_ID, "characterName": name}],
+                    ],
+                )
+                factory = Mock(side_effect=[LogoutUnavailableWebSocket(), FakeHandshakeRejected()])
+                with self.assertRaisesRegex(MODULE.HostedWebSocketPlayableSmokeError, "original character identity"):
+                    MODULE.run_smoke(self.config(exercise_reconnect=True), http_request=http, websocket_factory=factory)
+                self.assertEqual(http.connect_count, 1)
+                self.assertEqual(factory.call_count, 2)
+
     def test_default_reconnect_uses_fresh_cookie_and_rejects_replay_without_logout(self):
-        http = FakeHttp()
+        http = FakeHttp(
+            character_rosters=[
+                [{"characterId": ADA_ID, "characterName": "Ada"}],
+                [
+                    {"characterId": BEA_ID, "characterName": "Bea"},
+                    {"characterId": ADA_ID, "characterName": "Ada"},
+                ],
+            ],
+        )
         attempts = []
         sockets = []
 
