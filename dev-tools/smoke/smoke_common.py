@@ -261,10 +261,12 @@ def fixture_worlds_response_contains_selector(response, selector):
 def wait_for_world_discovery(
     selector, expected_substrings, timeout_seconds, execute_worlds,
     response_contains_selector=worlds_response_contains_selector,
+    *, monotonic_deadline=None,
 ):
-    deadline = time.time() + timeout_seconds
+    clock = time.time if monotonic_deadline is None else time.monotonic
+    deadline = clock() + timeout_seconds if monotonic_deadline is None else monotonic_deadline
     while True:
-        remaining = deadline - time.time()
+        remaining = deadline - clock()
         if remaining <= 0:
             raise ProbeOperationalFailure(
                 f"Configured smoke world selector {selector!r} was not listed in "
@@ -278,7 +280,7 @@ def wait_for_world_discovery(
                 f"WORLDS before the {timeout_seconds}s discovery deadline"
             ) from expired
         except TransientUpstreamSmokeFailure:
-            remaining = deadline - time.time()
+            remaining = deadline - clock()
             if remaining <= 0:
                 raise ProbeOperationalFailure(
                     f"Configured smoke world selector {selector!r} was not listed in "
@@ -286,14 +288,14 @@ def wait_for_world_discovery(
                 )
             time.sleep(min(WORLD_DISCOVERY_POLL_INTERVAL_SECONDS, remaining))
             continue
-        if time.time() >= deadline:
+        if clock() >= deadline:
             raise ProbeOperationalFailure(
                 f"Configured smoke world selector {selector!r} was not listed in "
                 f"WORLDS before the {timeout_seconds}s discovery deadline"
             )
         if response_contains_selector(response, selector):
             return response
-        remaining = deadline - time.time()
+        remaining = deadline - clock()
         if remaining <= 0:
             raise ProbeOperationalFailure(
                 f"Configured smoke world selector {selector!r} was not listed in "
@@ -972,6 +974,46 @@ def drain_available_websocket(ws, responses, quiet_timeout=0.25, *, deadline=Non
         responses.append(chunk)
 
 
+@contextlib.contextmanager
+def _interrupt_capped_websocket_io(ws, deadline, label):
+    if deadline is None:
+        yield
+        return
+
+    def timeout():
+        return ProbeCommandTimeout(f"Timed out during {label} at the command deadline")
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise timeout()
+    transport = ws.sock
+    if transport is None:
+        raise ProbeOperationalFailure("WebSocket command transport is unavailable")
+
+    def interrupt():
+        # Do not contend for websocket-client locks or close its object here.
+        # Wake the exact session transport; foreground teardown owns cleanup.
+        with contextlib.suppress(OSError):
+            transport.shutdown(socket.SHUT_RDWR)
+
+    timer = threading.Timer(remaining, interrupt)
+    timer.start()
+    try:
+        if time.monotonic() >= deadline:
+            raise timeout()
+        yield
+    except Exception as exc:
+        if time.monotonic() >= deadline:
+            raise timeout() from exc
+        raise
+    finally:
+        timer.cancel()
+        timer.join()
+
+    if time.monotonic() >= deadline:
+        raise timeout()
+
+
 def send_websocket_command_and_expect(
     ws,
     responses,
@@ -982,6 +1024,7 @@ def send_websocket_command_and_expect(
     step_results=None,
     retry_upstream_failure=True,
     retryable_upstream_prefixes=RETRYABLE_UPSTREAM_FAILURE_PREFIXES,
+    *, monotonic_deadline=None,
 ):
     line = _normalize_command_line(line)
     start_index = len(responses)
@@ -990,24 +1033,25 @@ def send_websocket_command_and_expect(
     remaining_timeout = command_deadline - time.time()
     if remaining_timeout <= 0:
         raise ProbeCommandTimeout(f"Timed out before sending {label}")
-    ws.settimeout(remaining_timeout)
-    ws.send(line)
-    remaining_timeout = max(0, command_deadline - time.time())
     try:
-        response = wait_for_incremental_response(
-            lambda: recv_optional_websocket_chunk(ws, f"{label} response chunk", deadline=command_deadline),
-            responses,
-            start_index,
-            expected_substrings,
-            remaining_timeout,
-            lambda parts: "\n".join(chunk for chunk in parts if chunk),
-            lambda: drain_available_websocket(ws, responses, deadline=command_deadline),
-            retry_upstream_failure=(retry_upstream_failure and label in RETRYABLE_STARTUP_COMMAND_LABELS),
-            sanitize_response=lambda value: redact_login_credential(value, line),
-            deadline=command_deadline,
-            retryable_upstream_prefixes=retryable_upstream_prefixes,
-            chunks_are_messages=True,
-        )
+        with _interrupt_capped_websocket_io(ws, monotonic_deadline, label):
+            ws.settimeout(remaining_timeout)
+            ws.send(line)
+            remaining_timeout = max(0, command_deadline - time.time())
+            response = wait_for_incremental_response(
+                lambda: recv_optional_websocket_chunk(ws, f"{label} response chunk", deadline=command_deadline),
+                responses,
+                start_index,
+                expected_substrings,
+                remaining_timeout,
+                lambda parts: "\n".join(chunk for chunk in parts if chunk),
+                lambda: drain_available_websocket(ws, responses, deadline=command_deadline),
+                retry_upstream_failure=(retry_upstream_failure and label in RETRYABLE_STARTUP_COMMAND_LABELS),
+                sanitize_response=lambda value: redact_login_credential(value, line),
+                deadline=command_deadline,
+                retryable_upstream_prefixes=retryable_upstream_prefixes,
+                chunks_are_messages=True,
+            )
     except ExplicitProtocolFailure as exc:
         if (label == "PLAY" and line.startswith("PLAY ")
                 and exc.response in LEGACY_PLAY_ENTITLEMENT_REFUSALS
@@ -1043,41 +1087,51 @@ def run_websocket_command_plan(
 ):
     responses = []
 
-    def bound(timeout):
-        return timeout if cap_timeout is None else cap_timeout(timeout)
+    def command_budget(timeout):
+        if cap_timeout is None:
+            return timeout, None
+        started_at = time.monotonic()
+        remaining = cap_timeout(timeout)
+        return remaining, started_at + remaining
 
     def execute(line, expected_substrings, label, timeout):
+        budget, deadline = command_budget(timeout_seconds if timeout is None else timeout)
         return send_websocket_command_and_expect(
             ws,
             responses,
             line,
             expected_substrings,
             label,
-            bound(timeout_seconds if timeout is None else timeout),
+            budget,
             step_results,
             retry_upstream_failure=discovery_selector is None,
-        )
-
-    def send_discovery_worlds(command, expected, label, remaining):
-        return send_websocket_command_and_expect(
-            ws,
-            responses,
-            command,
-            expected,
-            label,
-            bound(remaining),
-            step_results,
-            retry_upstream_failure=True,
-            retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
+            monotonic_deadline=deadline,
         )
 
     def precondition(_line, expected_substrings, _label, _timeout):
+        budget, deadline = command_budget(timeout_seconds)
+
+        def send_discovery_worlds(command, expected, label, remaining):
+            return send_websocket_command_and_expect(
+                ws,
+                responses,
+                command,
+                expected,
+                label,
+                remaining,
+                step_results,
+                retry_upstream_failure=True,
+                retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
+                monotonic_deadline=deadline,
+            )
+
         return wait_for_world_discovery(
             discovery_selector,
             expected_substrings,
-            bound(timeout_seconds),
+            budget,
             send_discovery_worlds,
             discovery_response_contains_selector,
+            monotonic_deadline=deadline,
         )
 
     run_command_plan(

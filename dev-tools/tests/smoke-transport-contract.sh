@@ -56,6 +56,119 @@ from smoke_common import (
     run_websocket_smoke_session,
 )
 
+# A timed-out capped command wakes its exact fake socket and joins the
+# watchdog before returning, whether the command was sending or reading.
+class CommandClock:
+    now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class CommandTimer:
+    def __init__(self, remaining, callback):
+        self.deadline = command_clock.now + remaining
+        self.callback = callback
+        self.cancelled = self.joined = False
+        command_timers.append(self)
+
+    def start(self):
+        pass
+
+    def cancel(self):
+        self.cancelled = True
+
+    def join(self):
+        assert self.cancelled
+        self.joined = True
+
+    def expire(self):
+        assert not self.cancelled
+        command_clock.now = self.deadline
+        self.callback()
+
+
+class CommandSocket:
+    def __init__(self, blocked_at=None):
+        self.sock = self
+        self.blocked_at = blocked_at
+        self.sent = []
+        self.interrupts = 0
+
+    def settimeout(self, timeout):
+        assert timeout > 0
+
+    def send(self, command):
+        self.sent.append(command)
+        self.interrupt_if_blocked("send")
+
+    def recv(self):
+        self.interrupt_if_blocked("read")
+        raise AssertionError("unexpected read")
+
+    def interrupt_if_blocked(self, phase):
+        if self.blocked_at == phase:
+            command_timers[-1].expire()
+            assert self.interrupts == 1
+            raise OSError("fake socket interrupted")
+
+    def shutdown(self, how):
+        assert how == socket.SHUT_RDWR
+        self.interrupts += 1
+
+
+for phase in ("send", "read"):
+    command_clock, command_timers = CommandClock(), []
+    ws = CommandSocket(phase)
+    results = []
+    with patch.object(smoke_common.time, "monotonic", command_clock.monotonic), patch.object(
+        smoke_common.threading, "Timer", CommandTimer
+    ):
+        try:
+            smoke_common.run_websocket_command_plan(
+                ws, [("LOOK", ["OK LOOK"], "LOOK"), ("LOOK", ["OK LOOK"], "LOOK")],
+                10, results, cap_timeout=lambda _: 2,
+            )
+        except smoke_common.ProbeCommandTimeout:
+            pass
+        else:
+            raise AssertionError("capped command did not time out")
+    assert ws.sent == ["LOOK"] and not results and ws.interrupts == 1
+    assert len(command_timers) == 1 and command_timers[0].joined
+
+# Discovery's ordinary retry must share the same absolute deadline.
+command_clock, command_timers = CommandClock(), []
+ws = CommandSocket()
+results = []
+budgets = []
+with patch.object(smoke_common.time, "monotonic", command_clock.monotonic), patch.object(
+    smoke_common.time, "sleep", command_clock.sleep
+), patch.object(smoke_common.threading, "Timer", CommandTimer), patch.object(
+    smoke_common, "wait_for_incremental_response", side_effect=["other world", "expected world"]
+), contextlib.redirect_stdout(io.StringIO()):
+    smoke_common.run_websocket_command_plan(
+        ws, [("WORLDS", ["world"], "WORLDS")], 10, results,
+        discovery_selector="expected world",
+        discovery_response_contains_selector=lambda response, selected: response == selected,
+        cap_timeout=lambda requested: budgets.append(requested) or 2,
+    )
+assert budgets == [10] and ws.sent == ["WORLDS", "WORLDS"]
+assert [timer.deadline for timer in command_timers] == [102.0, 102.0]
+assert all(timer.joined for timer in command_timers) and ws.interrupts == 0
+assert [result["response"] for result in results] == ["other world", "expected world"]
+
+# The default transport path neither needs a raw socket nor starts a timer.
+with patch.object(smoke_common.threading, "Timer", side_effect=AssertionError("uncapped watchdog")), patch.object(
+    smoke_common, "wait_for_incremental_response", return_value="OK LOOK"
+), contextlib.redirect_stdout(io.StringIO()):
+    ws = CommandSocket()
+    del ws.sock
+    smoke_common.run_websocket_command_plan(ws, [("LOOK", ["OK LOOK"], "LOOK")], 10)
+assert ws.sent == ["LOOK"] and ws.interrupts == 0
+
 # Typed evidence is command-local and requires successful LOGIN, not log matching.
 class ClassificationSocket:
     def settimeout(self, timeout):
