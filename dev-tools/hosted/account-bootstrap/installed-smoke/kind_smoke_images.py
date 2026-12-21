@@ -14,6 +14,10 @@ _DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 _SELECTED_PLATFORM = ("linux", "amd64")
 
 
+class _NativeImageRouteError(ValueError):
+    pass
+
+
 def _docker_image(reference):
     raw = subprocess.check_output((*_DOCKER, "image", "inspect", reference), timeout=12)
     (image,) = json.loads(raw)
@@ -58,7 +62,17 @@ def image_chain(ctr, root):
         # Do not accept a platformless manifest leaf or expand the old
         # singleton fallback beyond a nested index the runtime can verify.
         if len(matches) != 1 or ("platform" not in matches[0] and len(descriptors) != 1):
-            raise ValueError("Native image index has no unique Linux/amd64 route")
+            kind = content.get("mediaType")
+            if kind == "application/vnd.oci.image.index.v1+json":
+                media = "oci-index"
+            elif kind == "application/vnd.docker.distribution.manifest.list.v2+json":
+                media = "docker-list"
+            else:
+                media = "other-or-absent"
+            raise _NativeImageRouteError(
+                f"Native image index has no unique Linux/amd64 route "
+                f"(digest={digest}, media={media}, descriptors={len(descriptors)}, candidates={len(matches)})"
+            )
         digest = matches[0]["digest"]
     raise ValueError("Native image digest chain exceeded its bound")
 
@@ -138,7 +152,10 @@ def install_smoke_image(scope, reference, source_commit):
         if not alias.startswith("import-") or "@" not in alias or normalized in references:
             continue
         if digest not in chain:
-            _, alias_manifest, alias_config = image_chain(ctr, digest)
+            try:
+                _, alias_manifest, alias_config = image_chain(ctr, digest)
+            except _NativeImageRouteError as failure:
+                raise ValueError(f"Out-of-chain native import alias route refused: {failure}") from None
             if (alias_manifest, alias_config) != (manifest, config):
                 continue
         subprocess.run(
