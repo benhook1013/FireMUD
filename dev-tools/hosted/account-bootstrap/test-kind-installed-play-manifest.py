@@ -2382,8 +2382,10 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
                     ):
                         self.assertEqual(0, supervisor.run())
                     child.assert_called_once()
-                    self.assertEqual(359, supervisor.run_deadline)
-                    self.assertLessEqual(supervisor.run_deadline + supervisor.grace_seconds, 100 + timeout)
+                    self.assertIsNone(supervisor.run_deadline)
+                    self.assertEqual("230", env["FIREMUD_LOCK_GRADLE_RUN_SECONDS"])
+                    # In CI the subprocess owns the wall-clock cap, not the lock supervisor.
+                    self.assertLess(clock[0], 100 + timeout)
             return SimpleNamespace(returncode=0)
 
         with (
