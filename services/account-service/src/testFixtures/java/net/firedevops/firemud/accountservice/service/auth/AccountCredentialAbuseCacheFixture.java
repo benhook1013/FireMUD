@@ -85,6 +85,69 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
               "--cluster-enabled",
               "no");
     }
+
+    public SubjectInspector openSubjectInspector() {
+      if (!isRunning()) {
+        throw new IllegalStateException("Disposable Cache is not running");
+      }
+      var client =
+          RedisClient.create(
+              RedisURI.Builder.redis(getHost(), getMappedPort(6379))
+                  .withTimeout(Duration.ofSeconds(2))
+                  .withAuthentication("default", adminPassword)
+                  .build());
+      try {
+        return new SubjectInspector(client, client.connect());
+      } catch (RuntimeException | Error failure) {
+        try {
+          client.shutdown();
+        } catch (RuntimeException | Error cleanup) {
+          failure.addSuppressed(cleanup);
+        }
+        throw failure;
+      }
+    }
+  }
+
+  public static final class SubjectInspector implements AutoCloseable {
+    private static final String SUBJECT_PREFIX =
+        AccountCredentialAbuseSubjectKeys.PREFIX + "subject:";
+    private final RedisClient client;
+    private final StatefulRedisConnection<String, String> connection;
+
+    private SubjectInspector(
+        RedisClient client, StatefulRedisConnection<String, String> connection) {
+      this.client = client;
+      this.connection = connection;
+    }
+
+    public List<String> keys() {
+      return connection.sync().keys(SUBJECT_PREFIX + "*");
+    }
+
+    public String value(String key) {
+      return connection.sync().get(requireSubjectKey(key));
+    }
+
+    public long ttlMillis(String key) {
+      return connection.sync().pttl(requireSubjectKey(key));
+    }
+
+    private static String requireSubjectKey(String key) {
+      if (!key.startsWith(SUBJECT_PREFIX)) {
+        throw new IllegalArgumentException("Expected a subject key");
+      }
+      return key;
+    }
+
+    @Override
+    public void close() {
+      try {
+        connection.close();
+      } finally {
+        client.shutdown();
+      }
+    }
   }
 
   /** The test owns a separate container returned by container(); nothing starts implicitly. */

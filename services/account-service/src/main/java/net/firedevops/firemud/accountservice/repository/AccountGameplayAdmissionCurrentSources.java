@@ -252,6 +252,7 @@ public final class AccountGameplayAdmissionCurrentSources {
     } else {
       lockExactAccountFirst(accountId);
     }
+    if (AccountGlobalPendingIntentReader.hasPending(dsl, accountId)) throw unavailable();
     AccountHostingSubscriptionCurrentReceipt paidReceipt = null;
     if (hasPaidObservation) {
       paidReceipt =
