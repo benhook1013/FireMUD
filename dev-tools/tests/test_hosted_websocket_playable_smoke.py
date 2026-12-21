@@ -8,7 +8,8 @@ import time
 import unittest
 from collections import deque
 from email.message import Message
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 HELPER = pathlib.Path(__file__).parents[1] / "hosted/shared/hosted-websocket-playable-smoke.py"
 SPEC = importlib.util.spec_from_file_location("hosted_websocket_playable_smoke", HELPER)
@@ -528,6 +529,17 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
 
         self.assertEqual(response.status, 401)
         self.assertTrue(response_body.closed)
+
+    def test_default_websocket_adapter_does_not_follow_redirects(self):
+        socket = Mock(return_value=LogoutUnavailableWebSocket())
+        fake_client = SimpleNamespace(create_connection=socket)
+        with (
+            patch.dict(sys.modules, {"websocket": fake_client}),
+            patch.object(MODULE, "_bounded_websocket_client", return_value=object()),
+        ):
+            MODULE.run_smoke(self.config(), http_request=FakeHttp())
+        socket.assert_called_once()
+        self.assertEqual(socket.call_args.kwargs["redirect_limit"], 0)
 
     def test_default_first_party_cookie_bootstrap_runs_read_only_baseline(self):
         http = FakeHttp()

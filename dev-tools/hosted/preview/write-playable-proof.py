@@ -286,7 +286,8 @@ def _validate_pods(
     namespace_record: dict[str, object],
 ) -> list[dict[str, str]]:
     pod_list = _mapping(pods, "Pod list")
-    if pod_list.get("kind") != "PodList" or not isinstance(pod_list.get("items"), list):
+    envelope_kind = pod_list.get("kind")
+    if envelope_kind not in ("PodList", "List") or not isinstance(pod_list.get("items"), list):
         fail("pod input must be a Kubernetes Pod List")
     if len(pod_list["items"]) > MAX_APP_PODS:
         fail("pod list exceeds the bounded item limit")
@@ -295,7 +296,7 @@ def _validate_pods(
     services_seen: set[str] = set()
     for index, value in enumerate(pod_list["items"]):
         pod = _mapping(value, f"pod item {index}")
-        if pod.get("kind") not in (None, "Pod"):
+        if pod.get("kind") not in (None, "Pod") or (envelope_kind == "List" and pod.get("kind") != "Pod"):
             fail("pod list contains a non-Pod item")
         metadata = _metadata(pod, "Pod")
         pod_namespace = metadata.get("namespace")

@@ -831,6 +831,7 @@ def run_smoke(
                 url,
                 timeout=timeout,
                 class_=bounded_websocket,
+                redirect_limit=0,
                 header=[header for header in headers if not header.lower().startswith("origin:")],
                 origin=config.origin,
             )

@@ -127,6 +127,11 @@ def build(**overrides):
 
 
 class WritePlayableProofTests(unittest.TestCase):
+    def test_accepts_kubectl_list_envelope_with_typed_pods(self):
+        pods = make_pods()
+        pods["kind"] = "List"
+        self.assertEqual(build(pods=pods), build())
+
     def test_builds_bounded_record_from_ready_public_runtime(self):
         record = build()
 
