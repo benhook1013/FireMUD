@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -335,6 +336,56 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     }
   }
 
+  @Test
+  void protectedReadDeadlineReleasesTheBlockedPostgresTransaction() throws Exception {
+    var context = newTestContext();
+    initializeCanonicalIssuer(context);
+    var adapter = new AccountIssuerAuthoritySourceGrpcService(context.owner());
+    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var reader = Executors.newSingleThreadExecutor()) {
+      context
+          .transaction()
+          .executeWithoutResult(status -> {
+            context
+                .dsl()
+                .execute("LOCK TABLE account_authority_generations IN ACCESS EXCLUSIVE MODE");
+            int locker = context.dsl().fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+            var readPid = new CompletableFuture<Integer>();
+            context.sources().captureNextReadBackendPid(readPid);
+            var result =
+                reader.submit(() -> {
+                  try (var call =
+                      Context.current().withDeadlineAfter(2, TimeUnit.SECONDS, scheduler)) {
+                    return call.call(() ->
+                        withPeer(() -> {
+                          var observer = new RecordingObserver();
+                          adapter.readCurrentIssuerAuthoritySource(
+                              request(UUID.randomUUID()), observer);
+                          return observer;
+                        }));
+                  }
+                });
+            try {
+              awaitBlockedReader(context.dsl(), readPid.get(2, TimeUnit.SECONDS), locker);
+              var observer = result.get(4, TimeUnit.SECONDS);
+              assertThat(observer.error.getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
+              assertThat(observer.observedValue).isFalse();
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError("Issuer-read deadline test was interrupted", interrupted);
+            } catch (ExecutionException | java.util.concurrent.TimeoutException failed) {
+              throw new AssertionError(
+                  "Database read must finish while its blocker still holds the lock", failed);
+            }
+          });
+    }
+    assertThat(
+            withPeer(() -> context.owner().read(request(UUID.randomUUID())))
+                .evidence()
+                .issuerAuthGeneration())
+        .isEqualTo("1");
+  }
+
   private static void initializeCanonicalIssuer(TestContext context) {
     context
         .transaction()
@@ -359,7 +410,8 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     var generations = new AccountAuthorityGenerationRepository(dsl);
     var outbox = new AccountAuthorityOutboxRepository(dsl);
     var sources = new BackendPidCapturingSourceRepository(dsl, generations, outbox);
-    var owner = new AccountIssuerSourceSnapshotReadOwner(sources, transactionManager, NAMESPACE);
+    var owner =
+        new AccountIssuerSourceSnapshotReadOwner(sources, dsl, transactionManager, NAMESPACE);
     return new TestContext(dsl, transaction, sources, owner);
   }
 

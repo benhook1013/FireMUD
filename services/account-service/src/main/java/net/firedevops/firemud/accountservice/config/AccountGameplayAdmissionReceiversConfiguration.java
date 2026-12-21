@@ -14,6 +14,7 @@ import net.firedevops.firemud.accountservice.repository.AccountConnectScopeRepos
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayAdmissionLeaseOwner;
 import net.firedevops.firemud.accountservice.repository.AccountGameplayDelegationIssuanceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountIssuerSourceSnapshotReadOwner;
 import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository;
 import net.firedevops.firemud.accountservice.repository.AccountOriginalNewBoundGameplayCredentialOwner;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
@@ -23,8 +24,8 @@ import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipR
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
 import net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
+import net.firedevops.firemud.accountservice.service.impl.AccountIssuerAuthoritySourceGrpcService;
 import net.firedevops.firemud.accountservice.service.impl.AccountPlayerAdmissionEntitlementGrpcService;
-import net.firedevops.firemud.accountservice.service.impl.GameplayIssuerSourceReadGrpcService;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionLeaseManualFactory;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionLeaseWorkloadGuard;
@@ -68,12 +69,14 @@ public class AccountGameplayAdmissionReceiversConfiguration {
   }
 
   @Bean
-  BindableService gameplayIssuerSourceReceiver(
+  BindableService issuerAuthoritySourceReceiver(
       AccountAuthoritySourceEvidenceRepository sources,
       DSLContext dsl,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    var service = new GameplayIssuerSourceReadGrpcService(namespace, sources, dsl, transactions);
+    var sourceOwner =
+        new AccountIssuerSourceSnapshotReadOwner(sources, dsl, transactions, namespace);
+    var service = new AccountIssuerAuthoritySourceGrpcService(sourceOwner);
     return () -> ServerInterceptors.intercept(service, new GrpcPeerIdentityInterceptor());
   }
 

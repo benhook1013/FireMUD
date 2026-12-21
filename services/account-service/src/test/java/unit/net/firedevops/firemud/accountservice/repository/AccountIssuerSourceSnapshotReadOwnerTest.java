@@ -30,6 +30,7 @@ import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapsh
 import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
+import org.jooq.DSLContext;
 import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,7 +53,8 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
       mock(PlatformTransactionManager.class);
   private final TransactionStatus transactionStatus = mock(TransactionStatus.class);
   private final AccountIssuerSourceSnapshotReadOwner owner =
-      new AccountIssuerSourceSnapshotReadOwner(sourceRepository, transactionManager, NAMESPACE);
+      new AccountIssuerSourceSnapshotReadOwner(
+          sourceRepository, mock(DSLContext.class), transactionManager, NAMESPACE);
 
   @BeforeEach
   void installTransactionManagerBehavior() {
