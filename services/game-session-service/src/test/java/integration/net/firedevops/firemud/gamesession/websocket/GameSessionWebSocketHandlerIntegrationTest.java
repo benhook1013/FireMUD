@@ -610,31 +610,30 @@ class GameSessionWebSocketHandlerIntegrationTest {
   }
 
   @Test
-  void websocketLogoutWithoutDurableFenceRetainsSessionAndTransport() throws Exception {
+  void acceptedWebsocketLogoutClearsSessionAndClosesTransport() throws Exception {
     try (GameplayWebSocketDriver client = openAdmittedGameplayDriver("41")) {
-      var before = sessionContextService.findByTenantAndSessionId(22L, 41L);
-      assertThat(before).isPresent();
+      assertThat(sessionContextService.findByTenantAndSessionId(22L, 41L)).isPresent();
 
       client.send("LOGOUT");
-      client.awaitStartsWith("ERROR LOGOUT_UNAVAILABLE");
-      assertThat(sessionContextService.findByTenantAndSessionId(22L, 41L)).isEqualTo(before);
-
-      client.send("WHO");
-      client.awaitStartsWith("OK WHO");
+      client.awaitStartsWith("OK LOGOUT");
+      var close = client.awaitClosed();
+      assertThat(close.statusCode()).isEqualTo(1000);
+      assertThat(close.reason()).isEqualTo("logout");
+      assertThat(sessionContextService.findByTenantAndSessionId(22L, 41L)).isEmpty();
     }
 
     verify(commandService, never()).enqueue("41", "LOGOUT", false);
   }
 
   @Test
-  void unavailableWebsocketLogoutDoesNotReplayOrClearRetainedOutput() throws Exception {
+  void acceptedWebsocketLogoutDoesNotReplayRetainedOutput() throws Exception {
     try (GameplayWebSocketDriver client = openAdmittedGameplayDriver("41")) {
       clearInvocations(screenBufferService);
       client.send("LOGOUT");
-      client.awaitStartsWith("ERROR LOGOUT_UNAVAILABLE");
+      client.awaitStartsWith("OK LOGOUT");
+      client.awaitClosed();
 
       verify(screenBufferService, never()).get(22L, 1L, 123L);
-      verify(screenBufferService, never()).clear(22L, 1L, 123L);
     }
   }
 
