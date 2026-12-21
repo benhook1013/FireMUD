@@ -1,5 +1,11 @@
 package net.firedevops.firemud.worldmanagement.config;
 
+import io.grpc.Metadata;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.Status;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -8,6 +14,7 @@ import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.service.RoomService;
 import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedFixtureLookWorldGrpcService;
+import net.firedevops.firemud.worldmanagement.tenant.RunOwnedFixturePendingHoldReconciler;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldGrpcService;
@@ -17,12 +24,16 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssoc
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCompleteLaunchBindingRepository;
+import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
 
 /**
@@ -35,6 +46,52 @@ import org.springframework.transaction.PlatformTransactionManager;
     name = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
     havingValue = "true")
 public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
+  private static final Metadata.Key<String> AUTHORIZATION =
+      Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
+
+  /** Reject caller credentials on tokenless fixture RPCs; the handlers still check mTLS. */
+  @Bean
+  @GlobalServerInterceptor
+  ServerInterceptor lifecycleReadWorkloadOnlyInterceptor() {
+    return new ServerInterceptor() {
+      @Override
+      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
+          ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
+        String method = call.getMethodDescriptor().getFullMethodName();
+        if ((WorldCanonicalInstanceLifecycleReadServiceGrpc
+                    .getReadWorldCanonicalInstanceLifecycleMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || WorldCanonicalInstanceLifecycleReadServiceGrpc
+                    .getReadRunOwnedFixtureStartRoomMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || RunOwnedFixtureLookWorldServiceGrpc.getReadRunOwnedFixtureLookRoomMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getAcquireCanonicalInitialAdmissionHoldMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getReadCanonicalInitialAdmissionHoldIdentityMethod()
+                    .getFullMethodName()
+                    .equals(method)
+                || WorldCanonicalInitialAdmissionHoldServiceGrpc
+                    .getReadCanonicalInitialAdmissionHoldStateMethod()
+                    .getFullMethodName()
+                    .equals(method))
+            && headers.containsKey(AUTHORIZATION)) {
+          call.close(
+              Status.PERMISSION_DENIED.withDescription(
+                  "World fixture RPC accepts only the authenticated workload identity"),
+              new Metadata());
+          return new ServerCall.Listener<>() {};
+        }
+        return next.startCall(call, headers);
+      }
+    };
+  }
 
   @Bean(destroyMethod = "close")
   GrpcGameSessionCanonicalInitialAdmissionOwnerClient runOwnedFixtureGameSessionOwnerClient(
@@ -73,7 +130,7 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   WorldCanonicalInstanceLifecycleReadGrpcService runOwnedFixtureInstanceLifecycleReadGrpcService(
       WorldCanonicalInstanceLifecycleReadRepository lifecycle,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    return new WorldCanonicalInstanceLifecycleReadGrpcService(lifecycle, namespace);
+    return WorldCanonicalInstanceLifecycleReadGrpcService.fixtureOnly(lifecycle, namespace);
   }
 
   @Bean
@@ -90,17 +147,40 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   }
 
   @Bean
-  WorldCanonicalInitialAdmissionHoldGrpcService runOwnedFixtureInitialAdmissionHoldGrpcService(
+  WorldCanonicalInitialAdmissionHoldRepository runOwnedFixtureHoldRepository(
       DSLContext dsl,
       PlatformTransactionManager transactionManager,
       WorldCanonicalInstanceAssociationRepository associations,
-      WorldCanonicalInstanceLifecycleReadRepository lifecycle,
-      GrpcGameSessionCanonicalInitialAdmissionOwnerClient gameSessionOwner,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle) {
+    return new WorldCanonicalInitialAdmissionHoldRepository(
+        dsl, transactionManager, associations, lifecycle);
+  }
+
+  @Bean
+  WorldCanonicalInitialAdmissionHoldOwner runOwnedFixtureHoldOwner(
+      WorldCanonicalInitialAdmissionHoldRepository holds,
+      GrpcGameSessionCanonicalInitialAdmissionOwnerClient gameSessionOwner) {
+    return new WorldCanonicalInitialAdmissionHoldOwner(holds, gameSessionOwner);
+  }
+
+  @Bean
+  RunOwnedFixturePendingHoldReconciler runOwnedFixturePendingHoldReconciler(
+      WorldCanonicalInitialAdmissionHoldRepository holds,
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
+      MeterRegistry meters) {
+    return new RunOwnedFixturePendingHoldReconciler(
+        after -> holds.readFixturePendingPage(namespace, after),
+        owner::settleFromAuthenticatedOwnerRead,
+        meters);
+  }
+
+  @Bean
+  WorldCanonicalInitialAdmissionHoldGrpcService runOwnedFixtureInitialAdmissionHoldGrpcService(
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      WorldCanonicalInstanceAssociationRepository associations,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    var holds =
-        new WorldCanonicalInitialAdmissionHoldRepository(
-            dsl, transactionManager, associations, lifecycle);
-    return new WorldCanonicalInitialAdmissionHoldGrpcService(
-        new WorldCanonicalInitialAdmissionHoldOwner(holds, gameSessionOwner), namespace);
+    return WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
+        owner, associations, namespace);
   }
 }

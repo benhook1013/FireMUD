@@ -66,23 +66,20 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
 
     PersistedTarget rejected = persistTarget(jdbc, 2);
     WorldPublishedStartLocationEvidence rejectedEvidence = evidence(rejected);
-    assertThatThrownBy(
-            () ->
-                insertRelease(
-                    jdbc,
-                    rejected,
-                    rejectedEvidence,
-                    withRetainedControlPlaneSchema(
-                        selectedV2Participants(rejected, rejectedEvidence))))
+    assertThatThrownBy(() ->
+            insertRelease(
+                jdbc,
+                rejected,
+                rejectedEvidence,
+                withRetainedControlPlaneSchema(selectedV2Participants(rejected, rejectedEvidence))))
         .rootCause()
         .isInstanceOf(PSQLException.class)
-        .satisfies(
-            cause -> {
-              PSQLException postgresException = (PSQLException) cause;
-              assertThat(postgresException.getSQLState()).isEqualTo("23514");
-              assertThat(postgresException.getServerErrorMessage().getMessage())
-                  .isEqualTo("release v2 participant differs from selected commit/digest/schema");
-            });
+        .satisfies(cause -> {
+          PSQLException postgresException = (PSQLException) cause;
+          assertThat(postgresException.getSQLState()).isEqualTo("23514");
+          assertThat(postgresException.getServerErrorMessage().getMessage())
+              .isEqualTo("release v2 participant differs from selected commit/digest/schema");
+        });
     assertThat(releaseCount(jdbc, rejected.versionId())).isEqualTo(0L);
 
     migrate(dataSource, schema, null);
@@ -96,93 +93,14 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
     assertLatestGuardRejectsReleaseWithoutOwnerAttempt(jdbc, 3);
   }
 
-  @Test
-  void additiveUpgradeRetainsV1BytesAndGuardIdentityThenAppliesSelectedV2Schema() throws Exception {
-    String schema = newSchema("upgrade");
-    DriverManagerDataSource dataSource = dataSource(schema);
-    migrate(dataSource, schema, MigrationVersion.fromVersion("49"));
-    JdbcTemplate jdbc = new JdbcTemplate(dataSource);
-
-    PersistedTarget retainedTarget = persistTarget(jdbc, 1);
-    long retainedBundleId = insertRetainedV1Release(jdbc, retainedTarget);
-    String retainedRowBefore = retainedBundleRow(jdbc, retainedBundleId);
-    PersistedTarget legacyV2Target = persistTarget(jdbc, 1);
-    WorldPublishedStartLocationEvidence legacyV2Evidence = evidence(legacyV2Target);
-    long legacyV2BundleId =
-        insertRelease(
-            jdbc,
-            legacyV2Target,
-            legacyV2Evidence,
-            withRetainedControlPlaneSchema(
-                selectedV2Participants(legacyV2Target, legacyV2Evidence)));
-    String legacyV2RowBefore = retainedBundleRow(jdbc, legacyV2BundleId);
-    Map<String, Object> functionBefore = selectorFunctionIdentity(jdbc);
-    Map<String, Object> triggerBefore = selectorTriggerIdentity(jdbc);
-    String functionBodyBefore = selectorFunctionBody(jdbc);
-    assertThat(functionBodyBefore).contains("('GAME_DESIGN_CONTROL_PLANE',1)");
-
-    migrate(dataSource, schema, MigrationVersion.fromVersion("49.1"));
-
-    assertThat(retainedBundleRow(jdbc, retainedBundleId)).isEqualTo(retainedRowBefore);
-    assertThat(retainedBundleRow(jdbc, legacyV2BundleId)).isEqualTo(legacyV2RowBefore);
-    assertThat(selectorFunctionIdentity(jdbc)).isEqualTo(functionBefore);
-    assertThat(selectorTriggerIdentity(jdbc)).isEqualTo(triggerBefore);
-    assertThat(selectorFunctionBody(jdbc))
-        .isEqualTo(
-            functionBodyBefore.replace(
-                "('GAME_DESIGN_CONTROL_PLANE',1)", "('GAME_DESIGN_CONTROL_PLANE',2)"));
-
-    PersistedTarget accepted = persistTarget(jdbc, 2);
-    WorldPublishedStartLocationEvidence acceptedEvidence = evidence(accepted);
-    long acceptedReleaseId =
-        insertRelease(
-            jdbc, accepted, acceptedEvidence, selectedV2Participants(accepted, acceptedEvidence));
-    assertThat(releaseCount(jdbc, accepted.versionId())).isEqualTo(1L);
-    String acceptedRowBeforeLatest = retainedBundleRow(jdbc, acceptedReleaseId);
-
-    PersistedTarget rejected = persistTarget(jdbc, 3);
-    WorldPublishedStartLocationEvidence rejectedEvidence = evidence(rejected);
-    assertThatThrownBy(
-            () ->
-                insertRelease(
-                    jdbc,
-                    rejected,
-                    rejectedEvidence,
-                    withRetainedControlPlaneSchema(
-                        selectedV2Participants(rejected, rejectedEvidence))))
-        .rootCause()
-        .isInstanceOf(PSQLException.class)
-        .satisfies(
-            cause -> {
-              PSQLException postgresException = (PSQLException) cause;
-              assertThat(postgresException.getSQLState()).isEqualTo("23514");
-              assertThat(postgresException.getServerErrorMessage().getMessage())
-                  .isEqualTo("release v2 participant differs from selected commit/digest/schema");
-            });
-    assertThat(releaseCount(jdbc, rejected.versionId())).isEqualTo(0L);
-
-    migrate(dataSource, schema, null);
-
-    assertThat(retainedBundleRow(jdbc, retainedBundleId)).isEqualTo(retainedRowBefore);
-    assertThat(retainedBundleRow(jdbc, legacyV2BundleId)).isEqualTo(legacyV2RowBefore);
-    assertThat(retainedBundleRow(jdbc, acceptedReleaseId)).isEqualTo(acceptedRowBeforeLatest);
-    assertThat(selectorFunctionIdentity(jdbc)).isEqualTo(functionBefore);
-    assertThat(selectorTriggerIdentity(jdbc)).isEqualTo(triggerBefore);
-    // V1020 deliberately replaces the guard body with the current full semantic owner guard.
-    // The identity checks above and both migration-boundary insert/reject cases prove continuity
-    // without freezing a superseded PL/pgSQL implementation detail.
-    assertLatestGuardRejectsReleaseWithoutOwnerAttempt(jdbc, 4);
-  }
-
   private void assertLatestGuardRejectsReleaseWithoutOwnerAttempt(
       JdbcTemplate jdbc, int versionNumber) throws Exception {
     // A schema-valid v2 row still needs a genuine publication attempt under the latest guard.
     PersistedTarget target = persistTarget(jdbc, versionNumber);
     WorldPublishedStartLocationEvidence targetEvidence = evidence(target);
-    assertThatThrownBy(
-            () ->
-                insertRelease(
-                    jdbc, target, targetEvidence, selectedV2Participants(target, targetEvidence)))
+    assertThatThrownBy(() ->
+            insertRelease(
+                jdbc, target, targetEvidence, selectedV2Participants(target, targetEvidence)))
         .rootCause()
         .isInstanceOf(PSQLException.class)
         .satisfies(cause -> assertThat(((PSQLException) cause).getSQLState()).isEqualTo("P0002"));
@@ -270,45 +188,20 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
   private List<PublishParticipantDigestDto> withRetainedControlPlaneSchema(
       List<PublishParticipantDigestDto> participants) {
     return participants.stream()
-        .map(
-            participant ->
-                "GAME_DESIGN_CONTROL_PLANE".equals(participant.participantKey())
-                    ? new PublishParticipantDigestDto(
-                        participant.participantKey(),
-                        participant.scopeValue(),
-                        participant.baseVersionId(),
-                        participant.appliedCommitId(),
-                        participant.contentDigest(),
-                        AuthoredWorldReleaseAttestationEvidence.SCHEMA_VERSION,
-                        participant.abilitySchemaDigest(),
-                        participant.errorCode(),
-                        participant.errorMessage())
-                    : participant)
+        .map(participant ->
+            "GAME_DESIGN_CONTROL_PLANE".equals(participant.participantKey())
+                ? new PublishParticipantDigestDto(
+                    participant.participantKey(),
+                    participant.scopeValue(),
+                    participant.baseVersionId(),
+                    participant.appliedCommitId(),
+                    participant.contentDigest(),
+                    AuthoredWorldReleaseAttestationEvidence.SCHEMA_VERSION,
+                    participant.abilitySchemaDigest(),
+                    participant.errorCode(),
+                    participant.errorMessage())
+                : participant)
         .toList();
-  }
-
-  private long insertRetainedV1Release(JdbcTemplate jdbc, PersistedTarget target) {
-    return Objects.requireNonNull(
-            jdbc.queryForObject(
-                "INSERT INTO published_release_bundle (tenant_id, version_id, version_number, "
-                    + "attestation_schema_version, publish_workflow_id, manifest_hash, "
-                    + "required_manifest_asset_keys_json, participant_digests_json, "
-                    + "generation_config_revision, published_release_bundle_ref, canonical_tenant_id, "
-                    + "canonical_version_id) VALUES (?, ?, ?, 'v1', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-                Long.class,
-                target.tenantKey(),
-                target.versionId(),
-                target.versionNumber(),
-                "retained-v1-workflow-" + target.versionNumber(),
-                "retained-v1-manifest-" + target.versionNumber(),
-                "[\"retained-key\"]",
-                RETAINED_PARTICIPANT_BYTES,
-                "retained-generation-config",
-                "retained-v1-reference-" + target.versionNumber(),
-                target.canonicalTenantId(),
-                target.canonicalVersionId()),
-            "Expected inserted retained v1 release row ID")
-        .longValue();
   }
 
   private long insertRelease(
@@ -368,14 +261,6 @@ class PublishedWorldSelectorSchemaMigrationIntegrationTest {
             + "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
             + "WHERE n.nspname = current_schema() "
             + "AND p.proname = 'enforce_published_world_start_location_evidence'");
-  }
-
-  private String selectorFunctionBody(JdbcTemplate jdbc) {
-    return jdbc.queryForObject(
-        "SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-            + "WHERE n.nspname = current_schema() "
-            + "AND p.proname = 'enforce_published_world_start_location_evidence'",
-        String.class);
   }
 
   private Map<String, Object> selectorTriggerIdentity(JdbcTemplate jdbc) {

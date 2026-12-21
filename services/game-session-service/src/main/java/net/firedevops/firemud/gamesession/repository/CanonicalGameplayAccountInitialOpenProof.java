@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Deadline;
 import java.math.BigInteger;
 import java.util.Map;
 import java.util.Objects;
@@ -27,6 +28,7 @@ sealed interface CanonicalGameplayAccountInitialOpenProof
       String incarnationDigest,
       long issuedAtEpochMillis,
       long expiresAtEpochMillis,
+      Deadline observationDeadline,
       Map<String, String> exactFields)
       implements CanonicalGameplayAccountInitialOpenProof {
     public CurrentOpen {
@@ -42,6 +44,7 @@ sealed interface CanonicalGameplayAccountInitialOpenProof
       requireDigest(accountLoginEvidenceDigest, "accountLoginEvidenceDigest");
       requireDigest(sourceControlDigest, "sourceControlDigest");
       requireDigest(incarnationDigest, "incarnationDigest");
+      Objects.requireNonNull(observationDeadline, "observationDeadline");
       exactFields = Map.copyOf(Objects.requireNonNull(exactFields, "exactFields"));
       if (originalAttemptFence <= 0L
           || sourceControlEpoch.signum() < 0

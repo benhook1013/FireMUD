@@ -23,7 +23,7 @@ require_aws_cli_stage() {
   local path="$1"
   local aws_cli_image='(public\.ecr\.aws/aws-cli/aws-cli|docker\.io/amazon/aws-cli)'
   local declaration_pattern="^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?${aws_cli_image}"
-  local stage_pattern="^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?${aws_cli_image}:[0-9]+\\.[0-9]+\\.[0-9]+@sha256:[0-9a-f]{64}([[:space:]]+[Aa][Ss][[:space:]]+[[:alnum:]_.-]+)?$"
+  local stage_pattern="^FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?${aws_cli_image}:([0-9]+\\.[0-9]+\\.[0-9]+@sha256:[0-9a-f]{64})([[:space:]]+[Aa][Ss][[:space:]]+[[:alnum:]_.-]+)?$"
   local aws_cli_stages=()
   mapfile -t aws_cli_stages < <(grep -E "$declaration_pattern" "$path" || true)
   if [[ "${#aws_cli_stages[@]}" != 1 ]]; then
@@ -33,6 +33,9 @@ require_aws_cli_stage() {
   if [[ ! "${aws_cli_stages[0]}" =~ $stage_pattern ]]; then
     echo "$path AWS CLI FROM declaration must be the sole versioned, sha256-pinned stage" >&2
     exit 1
+  fi
+  if [[ "${2:-}" == "--print-pin" ]]; then
+    printf '%s\n' "${BASH_REMATCH[3]}"
   fi
 }
 
@@ -57,13 +60,13 @@ if ! grep -Eq "^FROM velero/velero:v${velero_version}@sha256:[0-9a-f]{64} AS vel
   echo "backup verifier Dockerfile must pin the authority Velero version by digest" >&2
   exit 1
 fi
-require_aws_cli_stage "$dockerfile"
+aws_cli_pin="$(require_aws_cli_stage "$dockerfile" --print-pin)"
 
 fixture_dir="$(mktemp -d)"
 trap 'rm -rf -- "$fixture_dir"' EXIT
-pinned_aws_cli_stage='FROM public.ecr.aws/aws-cli/aws-cli:2.36.49@sha256:f42bf088cb1456ba9e179ce71fdeb22cc46ff64ea1e3aeae8251ff81391f5bb1'
-aliased_aws_cli_stage='FROM --platform=linux/amd64 public.ecr.aws/aws-cli/aws-cli:2.36.49@sha256:f42bf088cb1456ba9e179ce71fdeb22cc46ff64ea1e3aeae8251ff81391f5bb1 as aws-cli'
-docker_hub_aws_cli_stage='FROM docker.io/amazon/aws-cli:2.37.4@sha256:fdd8d1fcbea9c371678dee5a40df8b178c7a781b4586605756ee28114c97ead6'
+pinned_aws_cli_stage="FROM public.ecr.aws/aws-cli/aws-cli:$aws_cli_pin"
+aliased_aws_cli_stage="FROM --platform=linux/amd64 public.ecr.aws/aws-cli/aws-cli:$aws_cli_pin as aws-cli"
+docker_hub_aws_cli_stage="FROM docker.io/amazon/aws-cli:$aws_cli_pin"
 printf '%s\n' "$aliased_aws_cli_stage" > "$fixture_dir/aliased-stage.Dockerfile"
 require_aws_cli_stage "$fixture_dir/aliased-stage.Dockerfile"
 printf '%s\n' "$docker_hub_aws_cli_stage" > "$fixture_dir/docker-hub-stage.Dockerfile"

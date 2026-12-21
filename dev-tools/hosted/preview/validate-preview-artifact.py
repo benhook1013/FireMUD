@@ -150,7 +150,7 @@ INFRASTRUCTURE_IMAGES = {
     TRUSTED_DATABASE_IMAGES["postgres"],
     TRUSTED_DATABASE_IMAGES["redis"],
     TRUSTED_DATABASE_IMAGES["seed"],
-    "ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a",
+    "ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485",
     "ghcr.io/benhook1013/minio-client@sha256:28c57b6c6564fa6b39bb99a68cd61b3494a730b08938c9d97be14c2b6c9f1dcf",
 }
 EXPECTED_SECRET_REFS = {
@@ -413,7 +413,7 @@ require_only_entry() {
   expected="$2"
   for entry in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
     if [ -e "$entry" ] || [ -L "$entry" ]; then
-      [ "$entry" = "$expected" ] || refuse "unrecognized nonempty data layout at ${directory}; preserve it and restore a logical backup into a separate PostgreSQL 18 volume"
+      [ "$entry" = "$expected" ] || refuse "unrecognized nonempty data layout at ${directory}; preserve it and follow the ADR 0185 reset safety gate before starting with an empty PostgreSQL 19 volume and reseeding"
     fi
   done
 }
@@ -423,25 +423,25 @@ if [ ! -d "$data_root" ] || [ ! -r "$data_root" ] || [ ! -x "$data_root" ]; then
   exit 1
 fi
 if [ -e "${data_root}/PG_VERSION" ] || [ -L "${data_root}/PG_VERSION" ]; then
-  refuse "legacy root PG_VERSION found at ${data_root}/PG_VERSION; preserve this PVC and restore a logical backup into a separate PostgreSQL 18 volume"
+  refuse "legacy root PG_VERSION found at ${data_root}/PG_VERSION; preserve this PVC and follow the ADR 0185 reset safety gate before starting with an empty PostgreSQL 19 volume and reseeding"
 fi
 if [ -e "${data_root}/pgdata/PG_VERSION" ] || [ -L "${data_root}/pgdata/PG_VERSION" ]; then
-  refuse "legacy nested PG_VERSION found at ${data_root}/pgdata/PG_VERSION; preserve this PVC and restore a logical backup into a separate PostgreSQL 18 volume"
+  refuse "legacy nested PG_VERSION found at ${data_root}/pgdata/PG_VERSION; preserve this PVC and follow the ADR 0185 reset safety gate before starting with an empty PostgreSQL 19 volume and reseeding"
 fi
-major_root="${data_root}/18"
+major_root="${data_root}/19"
 data_directory="${major_root}/docker"
 if [ -e "$major_root" ] || [ -L "$major_root" ]; then
-  [ -d "$major_root" ] && [ ! -L "$major_root" ] || refuse "PostgreSQL 18 data root ${major_root} is not a directory"
-  [ -d "$data_directory" ] && [ ! -L "$data_directory" ] || refuse "PostgreSQL 18 data directory ${data_directory} is missing or unsafe"
-  [ -f "${data_directory}/PG_VERSION" ] && [ ! -L "${data_directory}/PG_VERSION" ] || refuse "PostgreSQL 18 data directory ${data_directory} has no regular PG_VERSION file"
+  [ -d "$major_root" ] && [ ! -L "$major_root" ] || refuse "PostgreSQL 19 data root ${major_root} is not a directory"
+  [ -d "$data_directory" ] && [ ! -L "$data_directory" ] || refuse "PostgreSQL 19 data directory ${data_directory} is missing or unsafe"
+  [ -f "${data_directory}/PG_VERSION" ] && [ ! -L "${data_directory}/PG_VERSION" ] || refuse "PostgreSQL 19 data directory ${data_directory} has no regular PG_VERSION file"
   version=$(cat "${data_directory}/PG_VERSION") || refuse "cannot read ${data_directory}/PG_VERSION"
-  [ "$version" = "18" ] || refuse "expected PostgreSQL major 18 at ${data_directory}/PG_VERSION"
-  [ -d "${data_directory}/base" ] && [ -d "${data_directory}/global" ] && [ -f "${data_directory}/global/pg_control" ] || refuse "PostgreSQL 18 data directory ${data_directory} is incomplete"
-  [ ! -L "${data_directory}/base" ] && [ ! -L "${data_directory}/global" ] && [ ! -L "${data_directory}/global/pg_control" ] || refuse "PostgreSQL 18 data directory ${data_directory} has unsafe cluster markers"
+  [ "$version" = "19" ] || refuse "expected PostgreSQL major 19 at ${data_directory}/PG_VERSION"
+  [ -d "${data_directory}/base" ] && [ -d "${data_directory}/global" ] && [ -f "${data_directory}/global/pg_control" ] || refuse "PostgreSQL 19 data directory ${data_directory} is incomplete"
+  [ ! -L "${data_directory}/base" ] && [ ! -L "${data_directory}/global" ] && [ ! -L "${data_directory}/global/pg_control" ] || refuse "PostgreSQL 19 data directory ${data_directory} has unsafe cluster markers"
   require_only_entry "$data_root" "$major_root"
   require_only_entry "$major_root" "$data_directory"
 elif has_entries "$data_root"; then
-  refuse "unrecognized nonempty data layout at ${data_root}; preserve it and restore a logical backup into a separate PostgreSQL 18 volume"
+  refuse "unrecognized nonempty data layout at ${data_root}; preserve it and follow the ADR 0185 reset safety gate before starting with an empty PostgreSQL 19 volume and reseeding"
 fi
 """
     ],
@@ -464,7 +464,7 @@ POSTGRES_INFRASTRUCTURE_DEPLOYMENT_SPEC = _infrastructure_deployment_spec(
     "postgres-data",
     "/var/lib/postgresql",
     [
-        {"name": "PGDATA", "value": "/var/lib/postgresql/18/docker"},
+        {"name": "PGDATA", "value": "/var/lib/postgresql/19/docker"},
         {"name": "POSTGRES_DB", "value": "firemud"},
         {
             "name": "POSTGRES_USER",
@@ -514,7 +514,7 @@ EXPECTED_INFRASTRUCTURE_DEPLOYMENT_SPECS = {
     "minio": _infrastructure_deployment_spec(
         "minio",
         1000,
-        "ghcr.io/benhook1013/minio-server@sha256:a091800eb1c700ea662634c9ad5d9e4cf6980a1f61027a9b80aef0163e66c22a",
+        "ghcr.io/benhook1013/minio-server@sha256:94ece65e582c8410b62f04d956119da50ce423f23c8c02a76ff3a342b5cd5485",
         ["server", "/data"],
         9000,
         "minio-data",
@@ -882,6 +882,11 @@ def _expected_gateway_container_env(expected_namespace: str) -> list[dict]:
         {"name": "SPRING_FLYWAY_TABLE", "value": "flyway_schema_history_gateway"},
         {"name": "SERVICE_SCHEMA", "value": "gateway"},
         {
+            "name": "JAVA_TOOL_OPTIONS",
+            "value": "-XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=64m -Xss512k",
+        },
+        {"name": "MALLOC_ARENA_MAX", "value": "2"},
+        {
             "name": "FIREMUD_GRPC_WORKLOAD_NAMESPACE",
             "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}},
         },
@@ -926,7 +931,13 @@ EXPECTED_GATEWAY_ENV_FROM = [
 
 
 def _validate_gateway_container_environment(container: dict, expected_namespace: str) -> None:
-    if container.get("env") != _expected_gateway_container_env(expected_namespace):
+    expected = _expected_gateway_container_env(expected_namespace)
+    # The default-branch validator can receive a supported merge base whose
+    # Gateway chart predates the two JVM footprint settings.
+    without_footprint_tuning = [
+        entry for entry in expected if entry["name"] not in {"JAVA_TOOL_OPTIONS", "MALLOC_ARENA_MAX"}
+    ]
+    if container.get("env") not in (expected, without_footprint_tuning):
         fail("Deployment/spring-cloud-gateway has an unsafe container env")
     if container.get("envFrom") != EXPECTED_GATEWAY_ENV_FROM:
         fail("Deployment/spring-cloud-gateway has an unsafe envFrom contract")
@@ -2028,8 +2039,8 @@ def validate_metadata(
         fail("PR number must be a positive canonical decimal string")
     normalized_pr_number = int(pr_number)
     event = metadata.get("event")
-    if event not in {"pull_request_target", "repository_dispatch"}:
-        fail("metadata event must be pull_request_target or repository_dispatch")
+    if event not in {"pull_request", "repository_dispatch"}:
+        fail("metadata event must be pull_request or repository_dispatch")
     if event == "repository_dispatch" and metadata.get("action") != "deploy":
         fail("repository_dispatch render metadata action must be deploy")
     expected = {

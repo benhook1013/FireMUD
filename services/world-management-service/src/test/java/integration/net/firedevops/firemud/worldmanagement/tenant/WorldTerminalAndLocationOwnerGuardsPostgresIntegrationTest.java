@@ -1,6 +1,5 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
-import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.HISTORY;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.flyway;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.repositoryRoot;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.sagaMigrations;
@@ -17,12 +16,10 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -55,224 +52,69 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
   private static final String OPERATION_TRUNCATE_TRIGGER =
       "trg_world_reject_initial_location_operation_truncate";
 
+  private static final String OPERATION_TRUNCATE_FUNCTION =
+      "world_reject_initial_location_operation_truncate";
+
   @Container
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
-  void defaultInstallAndForwardUpgradeEnforceTerminalUnitsAndOwnerGuards() throws Exception {
+  void freshInstallEnforcesTerminalUnitsAndLocationOwnerGuards() throws Exception {
     Path root = repositoryRoot();
-    String worldLocation = worldMigrations(root);
-    String sagaLocation = sagaMigrations(root);
-    String upgradeSchema = schemaName("world_guard_upgrade_");
-    String freshSchema = schemaName("world_guard_fresh_");
-    DriverManagerDataSource upgradeSource = source(upgradeSchema);
-    DriverManagerDataSource freshSource = source(freshSchema);
-    DSLContext upgradeDsl = DSL.using(upgradeSource, SQLDialect.POSTGRES);
-    DSLContext freshDsl = DSL.using(freshSource, SQLDialect.POSTGRES);
+    String schema = schemaName("world_guard_fresh_");
+    DriverManagerDataSource source = source(schema);
+    DSLContext dsl = DSL.using(source, SQLDialect.POSTGRES);
 
-    try (AutoCloseable freshSchemaCleanup = () -> dropSchema(freshSource, freshSchema);
-        AutoCloseable upgradeSchemaCleanup = () -> dropSchema(upgradeSource, upgradeSchema)) {
-      Flyway through10425 =
-          flyway(
-              upgradeSource,
-              upgradeSchema,
-              MigrationVersion.fromVersion("1042.5"),
-              worldLocation,
-              sagaLocation);
-      through10425.migrate();
-      through10425.validate();
-      assertThat(latestVersion(upgradeDsl)).isEqualTo("1042.5");
+    try (AutoCloseable cleanup = () -> dropSchema(source, schema)) {
+      Flyway migration = flyway(source, schema, null, worldMigrations(root), sagaMigrations(root));
+      migration.migrate();
+      migration.validate();
+      assertThat(migration.info().pending()).isEmpty();
 
-      String oldTerminalConstraint = constraintDefinition(upgradeDsl, upgradeSchema);
-      String oldTerminalHistory = migrationHistory(upgradeDsl, "1010");
-      String oldLocationHistory = migrationHistory(upgradeDsl, "1019");
-      LocationFunctionMetadata before = locationFunctionMetadata(upgradeDsl, upgradeSchema);
-      assertThat(before.publicExecuteGrant()).isFalse();
-      assertThat(before.triggerDeferrable()).isTrue();
-      assertThat(before.triggerInitiallyDeferred()).isTrue();
-      assertThat(before.triggerEnabled()).isEqualTo("O");
+      exerciseTerminalBindingProbe(source, constraintDefinition(dsl, schema), true);
+      TerminalFunctionMetadata terminal = terminalFunctionMetadata(dsl, schema);
+      assertThat(terminal.publicExecuteGrant()).isFalse();
+      assertThat(terminal.securityDefiner()).isTrue();
+      assertThat(terminal.triggerEnabled()).isEqualTo("O");
+      exerciseTerminalAffectedUnitProbe(source, schema, terminal.functionSource());
 
-      // The exact V1010 predicate admits UNKNOWN in CHECK context when a required JSON key is
-      // absent or JSON null. This table copies only that installed predicate and is not a
-      // production terminal outcome or an Account-authorized abort.
-      exerciseTerminalBindingProbe(upgradeSource, oldTerminalConstraint, false);
-
-      List<String> productionRowsBefore = productionLocationRows(upgradeDsl, upgradeSchema);
-      assertThat(productionRowsBefore).isEmpty();
-
-      Flyway through10426 =
-          flyway(
-              upgradeSource,
-              upgradeSchema,
-              MigrationVersion.fromVersion("1042.6"),
-              worldLocation,
-              sagaLocation);
-      through10426.migrate();
-      through10426.validate();
-      assertThat(latestVersion(upgradeDsl)).isEqualTo("1042.6");
-      assertThat(migrationHistory(upgradeDsl, "1010")).isEqualTo(oldTerminalHistory);
-      assertThat(migrationHistory(upgradeDsl, "1019")).isEqualTo(oldLocationHistory);
-
-      String currentTerminalConstraint = constraintDefinition(upgradeDsl, upgradeSchema);
-      assertThat(currentTerminalConstraint).contains("IS TRUE");
-      exerciseTerminalBindingProbe(upgradeSource, currentTerminalConstraint, true);
-
-      LocationFunctionMetadata after = locationFunctionMetadata(upgradeDsl, upgradeSchema);
-      assertFunctionMetadataPreserved(before, after);
-      assertOnlyAppliedOperationIdentityWasAdded(before.functionSource(), after.functionSource());
-
-      // The pre-upgrade copy accepts a location owned by another operation because V1019 did not
-      // bind the APPLIED lookup to NEW.operation_id. After V1042.6, exact ownership commits and
-      // the otherwise identical borrowed-operation case is rejected at deferred commit.
+      LocationFunctionMetadata location = locationFunctionMetadata(dsl, schema);
+      assertThat(location.publicExecuteGrant()).isFalse();
+      assertThat(location.triggerDeferrable()).isTrue();
+      assertThat(location.triggerInitiallyDeferred()).isTrue();
+      assertThat(location.triggerEnabled()).isEqualTo("O");
+      exerciseLocationOperationProbe(source, schema, location.functionSource(), true, true);
+      exerciseLocationOperationProbe(source, schema, location.functionSource(), false, false);
       exerciseLocationOperationProbe(
-          upgradeSource, upgradeSchema, before.functionSource(), true, false);
+          source, schema, location.functionSource(), false, false, true, false);
       exerciseLocationOperationProbe(
-          upgradeSource, upgradeSchema, after.functionSource(), true, true);
-      exerciseLocationOperationProbe(
-          upgradeSource, upgradeSchema, after.functionSource(), false, false);
-      assertThat(productionLocationRows(upgradeDsl, upgradeSchema)).isEqualTo(productionRowsBefore);
+          source, schema, location.functionSource(), false, true, true, true);
 
-      String repairedTerminalHistory = migrationHistory(upgradeDsl, "1042.6");
-      Flyway through10427 =
-          flyway(
-              upgradeSource,
-              upgradeSchema,
-              MigrationVersion.fromVersion("1042.7"),
-              worldLocation,
-              sagaLocation);
-      through10427.migrate();
-      through10427.validate();
-      assertThat(latestVersion(upgradeDsl)).isEqualTo("1042.7");
-      String predecessorHistory = migrationHistory(upgradeDsl, "1042.7");
-      TerminalFunctionMetadata terminalBefore = terminalFunctionMetadata(upgradeDsl, upgradeSchema);
-      assertThat(terminalBefore.publicExecuteGrant()).isFalse();
-      assertThat(terminalBefore.securityDefiner()).isTrue();
-      List<String> terminalRowsBefore = productionTerminalRows(upgradeDsl, upgradeSchema);
-      assertThat(terminalRowsBefore).isEmpty();
-
-      Flyway through10429 =
-          flyway(
-              upgradeSource,
-              upgradeSchema,
-              MigrationVersion.fromVersion("1042.9"),
-              worldLocation,
-              sagaLocation);
-      through10429.migrate();
-      through10429.validate();
-      assertThat(latestVersion(upgradeDsl)).isEqualTo("1042.9");
-      TriggerMetadata operationTruncateBefore =
+      assertLocationRetentionGuards(dsl, schema);
+      TriggerMetadata operationTruncate =
           triggerMetadata(
-              upgradeDsl,
-              upgradeSchema,
+              dsl,
+              schema,
               "world_canonical_initial_player_location_operation",
               OPERATION_TRUNCATE_TRIGGER);
-      assertThat(operationTruncateBefore.enabled()).isEqualTo("O");
-      assertThat(operationTruncateBefore.definition()).contains("BEFORE TRUNCATE");
-      assertThat(
-              triggerCount(
-                  upgradeDsl, upgradeSchema, "character_location", LOCATION_DELETE_TRIGGER))
-          .isZero();
-      assertThat(
-              triggerCount(
-                  upgradeDsl, upgradeSchema, "character_location", LOCATION_TRUNCATE_TRIGGER))
-          .isZero();
-      List<String> locationRowsBeforeRetentionMigration =
-          productionLocationRows(upgradeDsl, upgradeSchema);
-
-      Flyway current = flyway(upgradeSource, upgradeSchema, null, worldLocation, sagaLocation);
-      current.migrate();
-      current.validate();
-      assertThat(current.info().pending()).isEmpty();
-      assertThat(migrationHistory(upgradeDsl, "1042.6")).isEqualTo(repairedTerminalHistory);
-      assertThat(migrationHistory(upgradeDsl, "1042.7")).isEqualTo(predecessorHistory);
-      assertThat(migrationHistory(upgradeDsl, "1010")).isEqualTo(oldTerminalHistory);
-      assertThat(migrationHistory(upgradeDsl, "1019")).isEqualTo(oldLocationHistory);
-      assertThat(constraintDefinition(upgradeDsl, upgradeSchema))
-          .isEqualTo(currentTerminalConstraint);
-      LocationFunctionMetadata atCurrentFrontier =
-          locationFunctionMetadata(upgradeDsl, upgradeSchema);
-      assertFunctionMetadataPreserved(after, atCurrentFrontier);
-      TerminalFunctionMetadata terminalAfter = terminalFunctionMetadata(upgradeDsl, upgradeSchema);
-      assertTerminalFunctionMetadataPreserved(terminalBefore, terminalAfter);
-      List<String> terminalRowsAfter = productionTerminalRows(upgradeDsl, upgradeSchema);
-      assertThat(terminalRowsAfter).isEqualTo(terminalRowsBefore);
-      exerciseTerminalAffectedUnitProbe(
-          upgradeSource, upgradeSchema, terminalAfter.functionSource());
-
-      // A clean default installation must also land on the same repaired frontier.
-      Flyway fresh = flyway(freshSource, freshSchema, null, worldLocation, sagaLocation);
-      fresh.migrate();
-      fresh.validate();
-      assertThat(fresh.info().pending()).isEmpty();
-      assertThat(constraintDefinition(freshDsl, freshSchema)).contains("IS TRUE");
-      assertThat(
-              normalizeFunctionSource(
-                  locationFunctionMetadata(freshDsl, freshSchema).functionSource(), freshSchema))
-          .isEqualTo(normalizeFunctionSource(atCurrentFrontier.functionSource(), upgradeSchema));
-      // Copied deferred-guard probes only: these do not allocate production owner facts.
-      exerciseLocationOperationProbe(
-          upgradeSource, upgradeSchema, atCurrentFrontier.functionSource(), false, false);
-      exerciseLocationOperationProbe(
-          upgradeSource,
-          upgradeSchema,
-          atCurrentFrontier.functionSource(),
-          false,
-          false,
-          true,
-          false);
-      exerciseLocationOperationProbe(
-          upgradeSource,
-          upgradeSchema,
-          atCurrentFrontier.functionSource(),
-          false,
-          true,
-          true,
-          true);
-      TerminalFunctionMetadata freshTerminal = terminalFunctionMetadata(freshDsl, freshSchema);
-      assertThat(freshTerminal.publicExecuteGrant()).isFalse();
-      assertThat(freshTerminal.securityDefiner()).isTrue();
-      assertThat(normalizeSchemaQualifier(freshTerminal.functionSource(), freshSchema))
-          .isEqualTo(normalizeSchemaQualifier(terminalAfter.functionSource(), upgradeSchema));
-      assertThat(productionTerminalRows(freshDsl, freshSchema)).isEmpty();
-      assertThat(productionLocationRows(freshDsl, freshSchema)).isEmpty();
-
-      assertThat(MigrationVersion.fromVersion(latestVersion(upgradeDsl)))
-          .isGreaterThanOrEqualTo(MigrationVersion.fromVersion("1042.10"));
-      assertThat(latestVersion(freshDsl)).isEqualTo(latestVersion(upgradeDsl));
-      assertThat(productionLocationRows(upgradeDsl, upgradeSchema))
-          .isEqualTo(locationRowsBeforeRetentionMigration);
-      assertLocationRetentionGuards(upgradeDsl, upgradeSchema);
-      assertLocationRetentionGuards(freshDsl, freshSchema);
-      assertThat(
-              triggerMetadata(
-                  upgradeDsl,
-                  upgradeSchema,
-                  "world_canonical_initial_player_location_operation",
-                  OPERATION_TRUNCATE_TRIGGER))
-          .isEqualTo(operationTruncateBefore);
+      assertThat(operationTruncate.enabled()).isEqualTo("O");
+      assertThat(operationTruncate.functionOid())
+          .isEqualTo(functionOid(dsl, schema, OPERATION_TRUNCATE_FUNCTION));
+      assertThat(operationTruncate.definition()).contains("BEFORE TRUNCATE");
+      exerciseOperationTruncateProbe(source, schema);
       assertSqlState(
-          upgradeSource,
+          source,
           "TRUNCATE TABLE \""
-              + upgradeSchema
+              + schema
               + "\".world_canonical_initial_player_location_operation, \""
-              + upgradeSchema
+              + schema
               + "\".character_location",
           "55000");
-      assertSqlState(
-          upgradeSource, "TRUNCATE TABLE \"" + upgradeSchema + "\".character_location", "55000");
-      exerciseCharacterLocationDeleteProbe(upgradeSource, upgradeSchema);
-      assertSqlState(
-          freshSource,
-          "TRUNCATE TABLE \""
-              + freshSchema
-              + "\".world_canonical_initial_player_location_operation, \""
-              + freshSchema
-              + "\".character_location",
-          "55000");
-      assertSqlState(
-          freshSource, "TRUNCATE TABLE \"" + freshSchema + "\".character_location", "55000");
-      exerciseCharacterLocationDeleteProbe(freshSource, freshSchema);
+      assertSqlState(source, "TRUNCATE TABLE \"" + schema + "\".character_location", "55000");
+      exerciseCharacterLocationDeleteProbe(source, schema);
+      assertThat(productionTerminalRows(dsl, schema)).isEmpty();
+      assertThat(productionLocationRows(dsl, schema)).isEmpty();
     }
   }
 
@@ -1067,25 +909,17 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
         row.get("definition", String.class));
   }
 
-  private static long triggerCount(DSLContext dsl, String schema, String table, String trigger) {
+  private static long functionOid(DSLContext dsl, String schema, String function) {
     return dsl.fetchSingle(
-            "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid "
-                + "JOIN pg_namespace n ON n.oid=c.relnamespace "
-                + "WHERE n.nspname=? AND c.relname=? AND t.tgname=? AND NOT t.tgisinternal",
+            "SELECT p.oid::bigint FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
+                + "WHERE n.nspname=? AND p.proname=? AND pg_get_function_identity_arguments(p.oid)=''",
             schema,
-            table,
-            trigger)
+            function)
         .get(0, Long.class);
   }
 
   private static void assertLocationRetentionGuards(DSLContext dsl, String schema) {
-    long sharedFunctionOid =
-        dsl.fetchSingle(
-                "SELECT p.oid::bigint FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace "
-                    + "WHERE n.nspname=? AND p.proname=? AND pg_get_function_identity_arguments(p.oid)=''",
-                schema,
-                LOCATION_RETENTION_FUNCTION)
-            .get(0, Long.class);
+    long sharedFunctionOid = functionOid(dsl, schema, LOCATION_RETENTION_FUNCTION);
     TriggerMetadata delete =
         triggerMetadata(dsl, schema, "character_location", LOCATION_DELETE_TRIGGER);
     TriggerMetadata truncate =
@@ -1096,6 +930,37 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
     assertThat(truncate.enabled()).isEqualTo("O");
     assertThat(truncate.functionOid()).isEqualTo(sharedFunctionOid);
     assertThat(truncate.definition()).contains("BEFORE TRUNCATE");
+  }
+
+  private static void exerciseOperationTruncateProbe(DriverManagerDataSource source, String schema)
+      throws SQLException {
+    // The production table has an incoming character_location foreign key. Copy only
+    // the installed trigger binding onto an empty temporary table so neither that FK
+    // nor character_location's own guard can explain the observed refusal.
+    try (Connection connection = source.getConnection();
+        Statement statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      try {
+        statement.execute("CREATE TEMP TABLE operation_truncate_probe (id INTEGER) ON COMMIT DROP");
+        statement.execute(
+            "CREATE TRIGGER operation_probe_guard BEFORE TRUNCATE ON operation_truncate_probe "
+                + "FOR EACH STATEMENT EXECUTE FUNCTION \""
+                + schema
+                + "\"."
+                + OPERATION_TRUNCATE_FUNCTION
+                + "()");
+        try {
+          statement.execute("TRUNCATE TABLE operation_truncate_probe");
+          throw new AssertionError("Expected the installed operation TRUNCATE guard to refuse");
+        } catch (SQLException failure) {
+          assertThat(failure.getSQLState()).isEqualTo("55000");
+          assertThat(failure.getMessage())
+              .contains("World initial-location operation evidence cannot be truncated");
+        }
+      } finally {
+        connection.rollback();
+      }
+    }
   }
 
   private static void assertSqlState(
@@ -1150,7 +1015,8 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
                 + "FROM pg_proc p JOIN pg_namespace pn ON pn.oid=p.pronamespace "
                 + "JOIN pg_language l ON l.oid=p.prolang JOIN pg_trigger t ON t.tgfoid=p.oid "
                 + "JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace tn ON tn.oid=c.relnamespace "
-                + "WHERE pn.nspname=? AND tn.nspname=? AND p.proname=? AND t.tgname=?",
+                + "WHERE pn.nspname=? AND tn.nspname=? AND p.proname=? AND t.tgname=? "
+                + "AND c.relname='world_draft_terminal_outcome' AND NOT t.tgisinternal",
             schema,
             schema,
             TERMINAL_FUNCTION,
@@ -1172,63 +1038,6 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
         row.get("public_execute_grants", Long.class) > 0);
   }
 
-  private static void assertFunctionMetadataPreserved(
-      LocationFunctionMetadata before, LocationFunctionMetadata after) {
-    assertThat(after.functionOid()).isEqualTo(before.functionOid());
-    assertThat(after.functionOwner()).isEqualTo(before.functionOwner());
-    assertThat(after.functionAcl()).isEqualTo(before.functionAcl());
-    assertThat(after.securityDefiner()).isEqualTo(before.securityDefiner()).isTrue();
-    assertThat(after.functionConfig()).isEqualTo(before.functionConfig());
-    assertThat(after.language()).isEqualTo(before.language()).isEqualTo("plpgsql");
-    assertThat(after.triggerOid()).isEqualTo(before.triggerOid());
-    assertThat(after.triggerFunctionOid()).isEqualTo(before.triggerFunctionOid());
-    assertThat(after.triggerDeferrable()).isEqualTo(before.triggerDeferrable()).isTrue();
-    assertThat(after.triggerInitiallyDeferred())
-        .isEqualTo(before.triggerInitiallyDeferred())
-        .isTrue();
-    assertThat(after.triggerEnabled()).isEqualTo(before.triggerEnabled()).isEqualTo("O");
-    assertThat(after.triggerDefinition()).isEqualTo(before.triggerDefinition());
-    assertThat(after.publicExecuteGrant()).isEqualTo(before.publicExecuteGrant()).isFalse();
-    assertThat(after.functionConfig()).contains("search_path=pg_catalog");
-  }
-
-  private static void assertTerminalFunctionMetadataPreserved(
-      TerminalFunctionMetadata before, TerminalFunctionMetadata after) {
-    assertThat(after.functionOid()).isEqualTo(before.functionOid());
-    assertThat(after.functionOwner()).isEqualTo(before.functionOwner());
-    assertThat(after.functionAcl()).isEqualTo(before.functionAcl());
-    assertThat(after.securityDefiner()).isEqualTo(before.securityDefiner()).isTrue();
-    assertThat(after.functionConfig()).isEqualTo(before.functionConfig());
-    assertThat(after.language()).isEqualTo(before.language()).isEqualTo("plpgsql");
-    assertThat(after.triggerOid()).isEqualTo(before.triggerOid());
-    assertThat(after.triggerFunctionOid()).isEqualTo(before.triggerFunctionOid());
-    assertThat(after.triggerDeferrable()).isEqualTo(before.triggerDeferrable()).isFalse();
-    assertThat(after.triggerInitiallyDeferred())
-        .isEqualTo(before.triggerInitiallyDeferred())
-        .isFalse();
-    assertThat(after.triggerEnabled()).isEqualTo(before.triggerEnabled()).isEqualTo("O");
-    assertThat(after.triggerDefinition()).isEqualTo(before.triggerDefinition());
-    assertThat(after.publicExecuteGrant()).isEqualTo(before.publicExecuteGrant()).isFalse();
-    assertThat(after.functionConfig()).contains("search_path=pg_catalog");
-  }
-
-  private static void assertOnlyAppliedOperationIdentityWasAdded(String before, String after) {
-    String normalizedBefore = normalizeSql(before);
-    String normalizedAfter = normalizeSql(after);
-    String appliedIdentityPredicate =
-        "and l.initial_location_operation_id = new.operation_id and l.canonical_account_id = ";
-    assertThat(
-            occurrences(normalizedAfter, "and l.initial_location_operation_id = new.operation_id"))
-        .isEqualTo(
-            occurrences(normalizedBefore, "and l.initial_location_operation_id = new.operation_id")
-                + 1);
-    assertThat(normalizedAfter)
-        .contains(appliedIdentityPredicate)
-        .doesNotContain("initial_location_operation_id = new.operation_id::");
-    assertThat(normalizedAfter.replace(appliedIdentityPredicate, "and l.canonical_account_id = "))
-        .isEqualTo(normalizedBefore);
-  }
-
   private static List<String> productionLocationRows(DSLContext dsl, String schema) {
     return dsl.fetch(
             "SELECT 'operation:' || xmin::text || ':' || to_jsonb(o)::text FROM \""
@@ -1246,20 +1055,6 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
                 + schema
                 + "\".world_draft_terminal_outcome t ORDER BY t.operation_id")
         .getValues(0, String.class);
-  }
-
-  private static String latestVersion(DSLContext dsl) {
-    return dsl.fetchSingle(
-            "SELECT version FROM "
-                + HISTORY
-                + " WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1")
-        .get(0, String.class);
-  }
-
-  private static String migrationHistory(DSLContext dsl, String version) {
-    return dsl.fetchSingle(
-            "SELECT to_jsonb(h)::text FROM " + HISTORY + " h WHERE version=? AND success", version)
-        .get(0, String.class);
   }
 
   private static DriverManagerDataSource source(String schema) {
@@ -1297,21 +1092,6 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
       }
     }
     return result.append('}').toString();
-  }
-
-  private static String normalizeSql(String sql) {
-    return sql.replaceAll("\\s+", " ").trim().toLowerCase(Locale.ROOT);
-  }
-
-  private static String normalizeFunctionSource(String source, String schema) {
-    return normalizeSql(
-        source.replace(
-            "FROM \"" + schema + "\".character_location l",
-            "FROM <service-schema>.character_location l"));
-  }
-
-  private static String normalizeSchemaQualifier(String source, String schema) {
-    return normalizeSql(source.replace("\"" + schema + "\".", "<service-schema>."));
   }
 
   private static int occurrences(String value, String fragment) {

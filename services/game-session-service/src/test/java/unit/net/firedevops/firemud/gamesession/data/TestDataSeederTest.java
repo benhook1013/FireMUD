@@ -5,9 +5,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import net.firedevops.firemud.gamesession.entity.FeatureFlag;
-import net.firedevops.firemud.gamesession.entity.GameManifest;
 import net.firedevops.firemud.gamesession.repository.FeatureFlagRepository;
-import net.firedevops.firemud.gamesession.repository.GameManifestRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -17,25 +15,22 @@ import org.springframework.boot.DefaultApplicationArguments;
 
 @ExtendWith(MockitoExtension.class)
 class TestDataSeederTest {
-  @Mock GameManifestRepository gameManifestRepository;
   @Mock FeatureFlagRepository featureFlagRepository;
 
   private TestDataSeeder seeder;
 
   @BeforeEach
   void setup() {
-    seeder = new TestDataSeeder(gameManifestRepository, featureFlagRepository);
+    seeder = new TestDataSeeder(featureFlagRepository);
   }
 
   @Test
   void runSeedsCanonicalNonRuntimeData() throws Exception {
-    when(gameManifestRepository.findAll()).thenReturn(java.util.List.of());
     when(featureFlagRepository.findByTenantIdAndName(1L, "double_xp"))
         .thenReturn(java.util.Optional.empty());
 
     seeder.run(new DefaultApplicationArguments(new String[] {}));
 
-    verify(gameManifestRepository).save(any(GameManifest.class));
     verify(featureFlagRepository).save(any(FeatureFlag.class));
   }
 }

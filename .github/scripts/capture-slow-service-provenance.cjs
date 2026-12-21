@@ -91,15 +91,16 @@ async function captureSlowServiceProvenance({
     if (!Array.isArray(run.pull_requests) || run.pull_requests.length > 1) {
       throw new Error("Current workflow pull-request association is unavailable or ambiguous.");
     }
+    // GitHub reports the association's base as the live base branch tip, which
+    // moves whenever the base branch advances during the run. The canonical run
+    // title already binds the event base, so the association binds PR and head.
     apiPullRequests = run.pull_requests.map(association => ({
       number: association.number,
-      base_sha: association.base?.sha,
       head_sha: association.head?.sha,
     }));
     if (
       apiPullRequests.length === 1 &&
       (apiPullRequests[0].number !== pullRequest.number ||
-        apiPullRequests[0].base_sha !== pullRequest.base_sha ||
         apiPullRequests[0].head_sha !== pullRequest.head_sha)
     ) {
       throw new Error("Current workflow pull-request association does not match the event.");
@@ -194,6 +195,12 @@ async function captureSlowServiceProvenance({
     throw new Error("Exceeded the workflow artifact pagination bound.");
   }
 
+  // Only this module's partition artifacts must be stable across listings:
+  // they come from finished jobs this aggregate waits for. Other jobs of the
+  // run keep uploading artifacts meanwhile, so requiring the whole listing to
+  // repeat failed whenever an unrelated job uploaded during the check.
+  const ownPartitionArtifact = new RegExp(`^slow-service-ci-partition-.*-${module}-partition-[0-9]+$`);
+
   async function listStableArtifactSnapshot() {
     let previousFingerprint;
     for (let attempt = 1; attempt <= ARTIFACT_SNAPSHOT_ATTEMPTS; attempt += 1) {
@@ -203,15 +210,14 @@ async function captureSlowServiceProvenance({
         previousFingerprint = undefined;
         continue;
       }
-      const fingerprint = canonicalJson({
-        total_count: snapshot.total_count,
-        items: snapshot.items.map(artifactMetadata),
-      });
+      const fingerprint = canonicalJson(
+        snapshot.items.filter(artifact => ownPartitionArtifact.test(artifact.name ?? "")).map(artifactMetadata),
+      );
       if (previousFingerprint === fingerprint) return snapshot;
       previousFingerprint = fingerprint;
     }
     throw new Error(
-      `Could not obtain two consecutive identical complete workflow artifact snapshots within ${ARTIFACT_SNAPSHOT_ATTEMPTS} listings.`,
+      `Could not obtain two consecutive identical complete ${module} partition artifact snapshots within ${ARTIFACT_SNAPSHOT_ATTEMPTS} listings.`,
     );
   }
 

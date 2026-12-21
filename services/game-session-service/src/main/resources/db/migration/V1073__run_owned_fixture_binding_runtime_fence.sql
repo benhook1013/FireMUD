@@ -111,29 +111,13 @@ $migration$;
 DO $migration$
 DECLARE definition TEXT; original TEXT; replacement TEXT;
 BEGIN
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installed()')::regprocedure) INTO STRICT definition;
-    original := $needle$WHERE version='1072'
-    ) AND ($needle$;
-    replacement := $replacement$WHERE version='1072'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1073__run_owned_fixture_binding_runtime_fence.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1073'
-    ) AND ($replacement$;
+    -- Both exact history verification and canonical catalog facts derive from this registry.
+    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installers()')::regprocedure)
+        INTO STRICT definition;
+    original := $needle$        ('1072','V1072__run_owned_fixture_region_world_source_kind.sql');$needle$;
+    replacement := left(original,-1)||E',\n'||$entry$        ('1073','V1073__run_owned_fixture_binding_runtime_fence.sql');$entry$;
     IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog installation clause'; END IF;
-    EXECUTE replace(definition,original,replacement);
-
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_bytes(bigint)')::regprocedure) INTO STRICT definition;
-    original := $needle$AND version IS DISTINCT FROM '1072'$needle$;
-    replacement := original||E'\n            AND version IS DISTINCT FROM ''1073''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor history exclusion'; END IF;
-    definition := replace(definition,original,replacement);
-    original := $needle$SELECT 'MIGRATION','catalog-installation:1072','V1072__run_owned_fixture_region_world_source_kind.sql'$needle$;
-    replacement := original||E'\n        UNION ALL\n        SELECT ''MIGRATION'',''catalog-installation:1073'',''V1073__run_owned_fixture_binding_runtime_fence.sql''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog marker'; END IF;
+        RAISE EXCEPTION 'Expected exact predecessor catalog installer registry'; END IF;
     EXECUTE replace(definition,original,replacement);
 END;
 $migration$;

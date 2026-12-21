@@ -7,12 +7,14 @@ import net.firedevops.firemud.gamesession.config.EffectiveCommandHistorySettings
 import net.firedevops.firemud.gamesession.repository.PlayerCommandHistoryRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.annotation.Profile;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 /** Gradually enforces lowered command-history caps even for inactive characters. */
 @Component
+@Profile("!(installed-play-kind & installed-play-first-open-only & !prod & !production)")
 @SuppressFBWarnings(
     value = "EI_EXPOSE_REP2",
     justification = "Injected repository and storage service are framework-managed collaborators.")

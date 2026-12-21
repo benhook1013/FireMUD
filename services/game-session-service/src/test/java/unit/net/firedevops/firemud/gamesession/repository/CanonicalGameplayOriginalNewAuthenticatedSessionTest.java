@@ -27,6 +27,8 @@ import java.util.UUID;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.PlayerContext;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
@@ -92,41 +94,57 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
           .containsEntry("membershipLifecycleState", "ACTIVE")
           .containsEntry("gameplayAdmissionAllowed", true);
       assertThat((List<?>) entitlement.get("authoritySourceEvidence"))
-          .anySatisfy(
-              source -> {
-                assertThat(source).isInstanceOf(Map.class);
-                String eventJson = (String) ((Map<?, ?>) source).get("canonicalEventJson");
-                assertThat(eventJson)
-                    .contains("\"eventType\":\"MEMBERSHIP_CHANGED\"")
-                    .contains("\"membershipLifecycleState\":\"ACTIVE\"")
-                    .contains("\"gameplayAdmissionAllowed\":true");
-              });
+          .anySatisfy(source -> {
+            assertThat(source).isInstanceOf(Map.class);
+            String eventJson = (String) ((Map<?, ?>) source).get("canonicalEventJson");
+            assertThat(eventJson)
+                .contains("\"eventType\":\"MEMBERSHIP_CHANGED\"")
+                .contains("\"membershipLifecycleState\":\"ACTIVE\"")
+                .contains("\"gameplayAdmissionAllowed\":true");
+          });
       byte[] templateBytes = template.finalCasTemplateBytes();
       String templateJson = new String(templateBytes, StandardCharsets.UTF_8);
+      String executionDigest = execution(fixture).digest();
+      assertThat(JSON.readTree(templateBytes).path("capacityExecutionDigest").asText())
+          .isEqualTo(executionDigest);
       assertThat(templateJson)
           .contains("__ORIGINAL_NEW_ADMISSION_AT_MS__")
           .contains("__ORIGINAL_NEW_CONTINUITY_EXPIRES_AT_MS__")
           .doesNotContain(fixture.compactJwt)
           .doesNotContain("\"lineageId\"")
           .doesNotContain("\"authTokenJti\"");
-      assertThatThrownBy(
-              () ->
-                  CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(
-                      templateBytes, CLOCK))
+      assertThatThrownBy(() ->
+              CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(templateBytes, CLOCK))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
 
       long admissionAt = CLOCK.millis() + 100L;
       byte[] finalBytes = finalizeTemplate(templateBytes, admissionAt, SESSION_DURATION_MILLIS);
+      String wrongDigest =
+          "sha256:" + (executionDigest.charAt(7) == '0' ? "1" : "0") + executionDigest.substring(8);
+      byte[] differentExecution =
+          new String(finalBytes, StandardCharsets.UTF_8)
+              .replace(executionDigest, wrongDigest)
+              .getBytes(StandardCharsets.UTF_8);
+      try {
+        assertThatThrownBy(() -> template.requireFinalizedReadback(differentExecution))
+            .isInstanceOf(IllegalArgumentException.class);
+      } finally {
+        Arrays.fill(differentExecution, (byte) 0);
+      }
       try (var finalized = template.requireFinalizedReadback(finalBytes)) {
         assertThat(finalized.originalCandidate().bindingDecisionId())
             .isEqualTo(BINDING_DECISION_ID);
+        // The exact candidate (account, character, session), not only its decision ID.
+        assertThat(finalized.originalCandidate().canonicalBytes())
+            .containsExactly(fixture.candidate.canonicalBytes());
         assertThat(finalized.admissionAtMillis()).isEqualTo(admissionAt);
         assertThat(finalized.continuityBindingExpiresAtMillis())
             .isEqualTo(admissionAt + SESSION_DURATION_MILLIS);
         assertThat(finalized.authTokenHash()).isEqualTo(hash(fixture.compactJwt));
         assertThat(finalized.authTokenIssuedAt()).isEqualTo(NOW_SECONDS);
         assertThat(finalized.authTokenExpiresAt()).isEqualTo(NOW_SECONDS + 240L);
+        assertThat(finalized.capacityExecutionDigest()).isEqualTo(executionDigest);
         assertThat(finalized.tokenGeneration()).isEqualTo("1");
         assertThat(finalized.issuanceFence()).isEqualTo(TOKEN_FENCE);
         assertThat(finalized.canonicalSessionDurationMillis()).isEqualTo(SESSION_DURATION_MILLIS);
@@ -159,12 +177,11 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
     }
 
     try (Fixture unscoped =
-        fixture(
-            claims -> {
-              claims.remove("tenantId");
-              claims.put("authorityTuple", unscopedTuple());
-              claims.put("membershipVersion", Map.of());
-            })) {
+        fixture(claims -> {
+          claims.remove("tenantId");
+          claims.put("authorityTuple", unscopedTuple());
+          claims.put("membershipVersion", Map.of());
+        })) {
       assertVerifierDenies(unscoped);
     }
 
@@ -178,21 +195,19 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
     }
 
     try (Fixture expired =
-        fixture(
-            claims -> {
-              claims.put("exp", NOW_SECONDS - 1L);
-              claims.put("nbf", NOW_SECONDS - 5L);
-            })) {
+        fixture(claims -> {
+          claims.put("exp", NOW_SECONDS - 1L);
+          claims.put("nbf", NOW_SECONDS - 5L);
+        })) {
       assertVerifierDenies(expired);
     }
 
     try (Fixture futureIat =
-        fixture(
-            claims -> {
-              claims.put("iat", NOW_SECONDS + 6L);
-              claims.put("nbf", NOW_SECONDS + 6L);
-              claims.put("exp", NOW_SECONDS + 100L);
-            })) {
+        fixture(claims -> {
+          claims.put("iat", NOW_SECONDS + 6L);
+          claims.put("nbf", NOW_SECONDS + 6L);
+          claims.put("exp", NOW_SECONDS + 100L);
+        })) {
       assertVerifierDenies(futureIat);
     }
 
@@ -236,21 +251,20 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
     }
 
     try (Fixture wrongTuple =
-        fixture(
-            claims ->
-                claims.put(
-                    "authorityTuple",
-                    Map.of(
-                        "issuerAuthGeneration",
-                        "1",
-                        "accountAuthorityGeneration",
-                        "1",
-                        "tenantAuthorityGeneration",
-                        Map.of(TENANT_ID.toString(), "3"),
-                        "membershipAuthorityGeneration",
-                        Map.of(TENANT_ID.toString(), "3"),
-                        "privateRealmGrantVersions",
-                        List.of())))) {
+        fixture(claims ->
+            claims.put(
+                "authorityTuple",
+                Map.of(
+                    "issuerAuthGeneration",
+                    "1",
+                    "accountAuthorityGeneration",
+                    "1",
+                    "tenantAuthorityGeneration",
+                    Map.of(TENANT_ID.toString(), "3"),
+                    "membershipAuthorityGeneration",
+                    Map.of(TENANT_ID.toString(), "3"),
+                    "privateRealmGrantVersions",
+                    List.of())))) {
       assertVerifierDenies(wrongTuple);
     }
   }
@@ -262,6 +276,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
       byte[] candidate = template.finalCasTemplateBytes();
       byte[] complete = finalizeTemplate(candidate, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
       try {
+        assertAccepted(template, complete);
         assertDenied(addRootField(complete, "lineageId", "not-persisted"));
         String duplicate =
             new String(complete, StandardCharsets.UTF_8)
@@ -290,6 +305,21 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
       byte[] complete =
           finalizeTemplate(templateBytes, CLOCK.millis() + 100L, SESSION_DURATION_MILLIS);
       try {
+        assertAccepted(template, complete);
+        // Only the capacity digest changes: the reader requires a well-formed digest, and the
+        // bound template requires its own exact execution.
+        assertDenied(mutate(complete, root -> root.put("capacityExecutionDigest", "UNBOUND")));
+        byte[] otherExecution =
+            mutate(
+                complete, root -> root.put("capacityExecutionDigest", "sha256:" + "0".repeat(64)));
+        // The alternate digest is well formed, so only the bound template comparison rejects it.
+        try (var parsed =
+            CanonicalGameplayOriginalNewAuthenticatedSession.parseFinalized(
+                otherExecution.clone(), CLOCK)) {
+          assertThat(parsed.capacityExecutionDigest()).isEqualTo("sha256:" + "0".repeat(64));
+        }
+        assertThatThrownBy(() -> template.requireFinalizedReadback(otherExecution))
+            .isInstanceOf(IllegalArgumentException.class);
         assertDenied(mutate(complete, root -> root.remove("rebindHandle")));
         assertDenied(mutate(complete, root -> root.putNull("membershipBaseline")));
         assertDenied(mutate(complete, root -> root.put("bindingGeneration", "2")));
@@ -340,6 +370,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
                 root.put("continuityBindingExpiresAt", Long.toString(admissionAt + 119_999L));
               });
       try {
+        assertAccepted(template, complete);
         assertThatThrownBy(() -> template.requireFinalizedReadback(changed))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessage("Canonical ORIGINAL_NEW authenticated session is invalid");
@@ -357,11 +388,10 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
         .hasMessage("Original NEW bound credential is invalid");
   }
 
-  private static CanonicalGameplayOriginalNewAuthenticatedSession.Template template(
-      Fixture fixture) {
+  private static OriginalNewCapacityExecution execution(Fixture fixture) {
     var request = fixture.capacityRequest;
     var reservation =
-        new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Result(
+        new TenantCapacityAdmission.Result(
             request.identity(),
             request.admissionAttemptId(),
             request.capacityRearmFence(),
@@ -369,23 +399,33 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
             UUID.fromString("99999999-9999-4999-8999-999999999999"),
             1,
             request.evidence().expiresAt(),
-            net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.State.RESERVED,
+            TenantCapacityAdmission.State.RESERVED,
             request.evidence().snapshotIdentity(),
             request.evidence().evaluationIdentity());
-    var execution =
-        new net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution(
-            request,
-            reservation,
-            fixture.candidate.bindingDecisionId(),
-            "sha256:"
-                + net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution
-                    .sha256(fixture.candidate.canonicalBytes()),
-            "controlled-owner",
-            1);
+    return new OriginalNewCapacityExecution(
+        request,
+        reservation,
+        fixture.candidate.bindingDecisionId(),
+        "sha256:" + OriginalNewCapacityExecution.sha256(fixture.candidate.canonicalBytes()),
+        "controlled-owner",
+        1);
+  }
+
+  private static CanonicalGameplayOriginalNewAuthenticatedSession.Template template(
+      Fixture fixture) {
+    var execution = execution(fixture);
     try (var raw =
         CanonicalGameplayOriginalNewAuthenticatedSession.template(
             fixture.candidate, fixture.credential, fixture.verifier, SESSION_DURATION_MILLIS)) {
       return raw.bindCapacityExecution(execution);
+    }
+  }
+
+  /** Proves the unmutated bound base is valid, so each rejection isolates its own mutation. */
+  private static void assertAccepted(
+      CanonicalGameplayOriginalNewAuthenticatedSession.Template bound, byte[] complete) {
+    try (var accepted = bound.requireFinalizedReadback(complete.clone())) {
+      assertThat(accepted).isNotNull();
     }
   }
 
@@ -603,7 +643,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
             "membershipLifecycleState",
             "ACTIVE",
             "membershipVersion",
-            Map.of(TENANT_ID.toString(), "9"),
+            capacityRequest.evidence().fields().get("membershipVersion"),
             "membershipAuthorityGeneration",
             capacityRequest.evidence().fields().get("membershipAuthorityGeneration")));
     value.put("outboxCheckpoints", checkpoints());
@@ -640,7 +680,7 @@ class CanonicalGameplayOriginalNewAuthenticatedSessionTest {
               "outboxStreamKey",
               "account:auth-authority:v1:" + suffix,
               "outboxSequence",
-              suffix.startsWith("membership/") ? "9" : suffix.startsWith("tenant/") ? "1" : "0"));
+              suffix.startsWith("membership/") || suffix.startsWith("tenant/") ? "1" : "0"));
     }
     return List.copyOf(result);
   }

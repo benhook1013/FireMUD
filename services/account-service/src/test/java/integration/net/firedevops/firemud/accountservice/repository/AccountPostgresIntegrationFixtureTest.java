@@ -15,9 +15,8 @@ class AccountPostgresIntegrationFixtureTest {
 
   @Test
   void acceptsDurablePrimarySettings() {
-    assertThatCode(
-            () ->
-                AccountPostgresIntegrationFixture.validateDurablePrimarySettings(false, "on", "on"))
+    assertThatCode(() ->
+            AccountPostgresIntegrationFixture.validateDurablePrimarySettings(false, "on", "on"))
         .doesNotThrowAnyException();
   }
 
@@ -28,12 +27,26 @@ class AccountPostgresIntegrationFixtureTest {
     assertRejectedSettings(false, "on", "off");
   }
 
+  @Test
+  void rejectsMissingOrReplacedDatabaseIdentity() {
+    assertThatCode(
+            () -> AccountPostgresIntegrationFixture.requireDatabaseIdentity("owned", 19, 19L))
+        .doesNotThrowAnyException();
+    assertThatThrownBy(
+            () -> AccountPostgresIntegrationFixture.requireDatabaseIdentity("owned", 19, 20L))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("database identity changed");
+    assertThatThrownBy(
+            () -> AccountPostgresIntegrationFixture.requireDatabaseIdentity("owned", 19, null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("database identity changed");
+  }
+
   private static void assertRejectedSettings(
       boolean inRecovery, String fsync, String synchronousCommit) {
-    assertThatThrownBy(
-            () ->
-                AccountPostgresIntegrationFixture.validateDurablePrimarySettings(
-                    inRecovery, fsync, synchronousCommit))
+    assertThatThrownBy(() ->
+            AccountPostgresIntegrationFixture.validateDurablePrimarySettings(
+                inRecovery, fsync, synchronousCommit))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("Durable PostgreSQL primary required");
   }

@@ -125,11 +125,12 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     // stale.
     when(fixture.entitlements.readCurrent(TENANT_UUID))
         .thenReturn(fixture.entitlementSnapshot(event));
-    if ("baseline".equals(evidence)) {
-      when(fixture.authority.readCompositeSnapshot(
-              "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
-          .thenReturn(fixture.authoritySnapshot(1L, 1L, 1L, 1L));
-    }
+    when(fixture.authority.readCompositeSnapshot(
+            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+        .thenReturn(
+            "baseline".equals(evidence)
+                ? fixture.authoritySnapshot(1L, 1L, 1L, 1L)
+                : fixture.authoritySnapshot());
     var hosting = mock(AccountHostingSubscriptionLifecycleRepository.class);
     var fence = mock(ReadFence.class);
     var observed = mock(StripeHostingSubscriptionObserver.ObservedSubscription.class);
@@ -161,10 +162,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     Fixture fixture = new Fixture();
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalRestoredMembershipChange(
-                    null, REQUEST_ID, CALLER_BINDING, fixture.absenceBaseline, null, null, null))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalRestoredMembershipChange(
+                null, REQUEST_ID, CALLER_BINDING, fixture.absenceBaseline, null, null, null))
         .isInstanceOf(NullPointerException.class)
         .hasMessage("canonical JOIN scope is required");
 
@@ -188,16 +188,15 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     when(fixture.accounts.findByAccountUuid(ACCOUNT_UUID))
         .thenReturn("absent".equals(malformed) ? Optional.empty() : Optional.of(fixture.account));
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalRestoredMembershipChange(
-                    fixture.scope,
-                    REQUEST_ID,
-                    CALLER_BINDING,
-                    fixture.absenceBaseline,
-                    null,
-                    null,
-                    null))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalRestoredMembershipChange(
+                fixture.scope,
+                REQUEST_ID,
+                CALLER_BINDING,
+                fixture.absenceBaseline,
+                null,
+                null,
+                null))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             "absent".equals(malformed)
@@ -276,10 +275,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
             ACCOUNT_UUID, TENANT_UUID, fixture.provenance, 73L, 4L))
         .thenReturn(Optional.of(roles));
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalRestoredMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING, previous, null, null, null))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalRestoredMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING, previous, null, null, null))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             List.of("unsorted", "duplicate").contains(malformed)
@@ -318,16 +316,15 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
           default -> throw new AssertionError(malformed);
         };
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalRestoredMembershipChange(
-                    fixture.scope,
-                    "request".equals(selector) ? invalid : REQUEST_ID,
-                    "caller".equals(selector) ? invalid : CALLER_BINDING,
-                    fixture.absenceBaseline,
-                    null,
-                    null,
-                    null))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalRestoredMembershipChange(
+                fixture.scope,
+                "request".equals(selector) ? invalid : REQUEST_ID,
+                "caller".equals(selector) ? invalid : CALLER_BINDING,
+                fixture.absenceBaseline,
+                null,
+                null,
+                null))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage(
             ("request".equals(selector)
@@ -349,16 +346,15 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     var observed =
         missingFence ? mock(StripeHostingSubscriptionObserver.ObservedSubscription.class) : null;
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalRestoredMembershipChange(
-                    fixture.scope,
-                    REQUEST_ID,
-                    CALLER_BINDING,
-                    fixture.absenceBaseline,
-                    hosting,
-                    fence,
-                    observed))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalRestoredMembershipChange(
+                fixture.scope,
+                REQUEST_ID,
+                CALLER_BINDING,
+                fixture.absenceBaseline,
+                hosting,
+                fence,
+                observed))
         .isInstanceOf(NullPointerException.class)
         .hasMessage(
             missingFence
@@ -383,43 +379,40 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     AtomicReference<Event> committedEvent = new AtomicReference<>();
     AtomicInteger membershipCheckpointReads = new AtomicInteger();
     when(fixture.outbox.readCheckpoint(any(String.class)))
-        .thenAnswer(
-            invocation -> {
-              String stream = invocation.getArgument(0);
-              if (!MEMBERSHIP_STREAM.equals(stream)) {
-                return Optional.empty();
-              }
-              return membershipCheckpointReads.getAndIncrement() == 0
-                  ? Optional.empty()
-                  : Optional.of(fixture.checkpoint(committedEvent.get()));
-            });
+        .thenAnswer(invocation -> {
+          String stream = invocation.getArgument(0);
+          if (!MEMBERSHIP_STREAM.equals(stream)) {
+            return Optional.empty();
+          }
+          return membershipCheckpointReads.getAndIncrement() == 0
+              ? Optional.empty()
+              : Optional.of(fixture.checkpoint(committedEvent.get()));
+        });
     when(fixture.outbox.append(eq(MEMBERSHIP_STREAM), eq(REQUEST_ID), any(LongFunction.class)))
-        .thenAnswer(
-            invocation -> {
-              LongFunction<EventEvidence> factory = invocation.getArgument(2);
-              EventEvidence evidence = factory.apply(1L);
-              Event event =
-                  new Event(
-                      MEMBERSHIP_STREAM,
-                      REQUEST_ID,
-                      1L,
-                      evidence.eventId(),
-                      evidence.eventDigest(),
-                      evidence.payload());
-              committedEvent.set(event);
-              return event;
-            });
+        .thenAnswer(invocation -> {
+          LongFunction<EventEvidence> factory = invocation.getArgument(2);
+          EventEvidence evidence = factory.apply(1L);
+          Event event =
+              new Event(
+                  MEMBERSHIP_STREAM,
+                  REQUEST_ID,
+                  1L,
+                  evidence.eventId(),
+                  evidence.eventDigest(),
+                  evidence.payload());
+          committedEvent.set(event);
+          return event;
+        });
     when(fixture.outbox.findEvent(MEMBERSHIP_STREAM, REQUEST_ID))
         .thenAnswer(invocation -> Optional.of(committedEvent.get()));
     when(fixture.outbox.findEvent(MEMBERSHIP_STREAM, 1L))
         .thenAnswer(invocation -> Optional.of(committedEvent.get()));
     // The pair event ID and digest are supplied by the event candidate, as in the real CAS.
     when(fixture.pairs.commitTransition(eq(fixture.absenceBaseline), any(PairTransition.class)))
-        .thenAnswer(
-            invocation -> {
-              PairTransition transition = invocation.getArgument(1);
-              return fixture.positivePair(transition.eventId(), transition.eventDigest());
-            });
+        .thenAnswer(invocation -> {
+          PairTransition transition = invocation.getArgument(1);
+          return fixture.positivePair(transition.eventId(), transition.eventDigest());
+        });
     fixture.startWritableTransaction();
 
     var hosting = mock(AccountHostingSubscriptionLifecycleRepository.class);
@@ -479,8 +472,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     Event event = fixture.existingEvent();
     when(fixture.joinOperations.findCanonicalEvidenceForUpdateByRequestId(REQUEST_ID))
         .thenReturn(Optional.of(fixture.committedOperation(CALLER_BINDING, event)));
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(5L, 4L, 3L, 1L));
     when(fixture.sourceEvidence.readCurrentIssuerAccountSources(
             "firemud-account-service", ACCOUNT_UUID))
@@ -491,11 +484,10 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     when(fixture.pairs.readForUpdate(ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(Optional.of(fixture.positivePair(event.eventId(), event.eventDigest())));
     when(fixture.outbox.readCheckpoint(any(String.class)))
-        .thenAnswer(
-            invocation ->
-                MEMBERSHIP_STREAM.equals(invocation.getArgument(0))
-                    ? Optional.of(checkpoint)
-                    : Optional.empty());
+        .thenAnswer(invocation ->
+            MEMBERSHIP_STREAM.equals(invocation.getArgument(0))
+                ? Optional.of(checkpoint)
+                : Optional.empty());
     when(fixture.outbox.findEvent(MEMBERSHIP_STREAM, REQUEST_ID)).thenReturn(Optional.of(event));
     when(fixture.outbox.findEvent(MEMBERSHIP_STREAM, 1L)).thenReturn(Optional.of(event));
     when(fixture.entitlements.readCurrent(TENANT_UUID))
@@ -521,8 +513,7 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .append(eq(MEMBERSHIP_STREAM), eq(REQUEST_ID), any(LongFunction.class));
     verify(fixture.pairs, never()).commitTransition(any(), any());
     verify(fixture.authority, never())
-        .readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID));
+        .establishFirstJoinMembershipBaseline("firemud-account-service", ACCOUNT_UUID, TENANT_UUID);
     verifyNoInteractions(fixture.sourceEvidence);
     verify(fixture.entitlements, never()).readCurrent(TENANT_UUID);
   }
@@ -531,8 +522,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinUsesCurrentAccountAndIssuerAuthorityAfterPriorSourceMutation() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(3L, 3L, 2L, 1L));
     when(fixture.sourceEvidence.readCurrentIssuerAccountSources(
             "firemud-account-service", ACCOUNT_UUID))
@@ -542,42 +533,39 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     AtomicReference<Event> committedEvent = new AtomicReference<>();
     AtomicInteger membershipCheckpointReads = new AtomicInteger();
     when(fixture.outbox.readCheckpoint(any(String.class)))
-        .thenAnswer(
-            invocation -> {
-              String stream = invocation.getArgument(0);
-              if (!MEMBERSHIP_STREAM.equals(stream)) {
-                return Optional.of(new Checkpoint(stream, 1L, "tenant-event-1", DIGEST));
-              }
-              return membershipCheckpointReads.getAndIncrement() == 0
-                  ? Optional.empty()
-                  : Optional.of(fixture.checkpoint(committedEvent.get()));
-            });
+        .thenAnswer(invocation -> {
+          String stream = invocation.getArgument(0);
+          if (!MEMBERSHIP_STREAM.equals(stream)) {
+            return Optional.of(new Checkpoint(stream, 1L, "tenant-event-1", DIGEST));
+          }
+          return membershipCheckpointReads.getAndIncrement() == 0
+              ? Optional.empty()
+              : Optional.of(fixture.checkpoint(committedEvent.get()));
+        });
     when(fixture.outbox.append(eq(MEMBERSHIP_STREAM), eq(REQUEST_ID), any(LongFunction.class)))
-        .thenAnswer(
-            invocation -> {
-              LongFunction<EventEvidence> factory = invocation.getArgument(2);
-              EventEvidence evidence = factory.apply(1L);
-              Event event =
-                  new Event(
-                      MEMBERSHIP_STREAM,
-                      REQUEST_ID,
-                      1L,
-                      evidence.eventId(),
-                      evidence.eventDigest(),
-                      evidence.payload());
-              committedEvent.set(event);
-              return event;
-            });
+        .thenAnswer(invocation -> {
+          LongFunction<EventEvidence> factory = invocation.getArgument(2);
+          EventEvidence evidence = factory.apply(1L);
+          Event event =
+              new Event(
+                  MEMBERSHIP_STREAM,
+                  REQUEST_ID,
+                  1L,
+                  evidence.eventId(),
+                  evidence.eventDigest(),
+                  evidence.payload());
+          committedEvent.set(event);
+          return event;
+        });
     when(fixture.outbox.findEvent(MEMBERSHIP_STREAM, REQUEST_ID))
         .thenAnswer(invocation -> Optional.of(committedEvent.get()));
     when(fixture.outbox.findEvent(MEMBERSHIP_STREAM, 1L))
         .thenAnswer(invocation -> Optional.of(committedEvent.get()));
     when(fixture.pairs.commitTransition(eq(fixture.absenceBaseline), any(PairTransition.class)))
-        .thenAnswer(
-            invocation -> {
-              PairTransition transition = invocation.getArgument(1);
-              return fixture.positivePair(transition.eventId(), transition.eventDigest());
-            });
+        .thenAnswer(invocation -> {
+          PairTransition transition = invocation.getArgument(1);
+          return fixture.positivePair(transition.eventId(), transition.eventDigest());
+        });
 
     fixture.producer.publishCanonicalFirstJoinMembershipChange(
         fixture.scope, REQUEST_ID, CALLER_BINDING);
@@ -607,8 +595,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinAcceptsLaterTenantAuthorityOnlyWithExactCurrentTenantSourceAndBillingCutoff() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(1L, 1L, 2L, 1L));
     TenantAuthorityEventV1Codec.Event tenantSourceEvent =
         tenantAuthorityEvent(TENANT_UUID, TENANT_OPERATION_ID, 2L, 2L, 9L, 7L);
@@ -621,37 +609,34 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     AtomicReference<Event> committedEvent = new AtomicReference<>();
     AtomicInteger membershipCheckpointReads = new AtomicInteger();
     when(fixture.outbox.readCheckpoint(any(String.class)))
-        .thenAnswer(
-            invocation ->
-                membershipCheckpointReads.getAndIncrement() == 0
-                    ? Optional.empty()
-                    : Optional.of(fixture.checkpoint(committedEvent.get())));
+        .thenAnswer(invocation ->
+            membershipCheckpointReads.getAndIncrement() == 0
+                ? Optional.empty()
+                : Optional.of(fixture.checkpoint(committedEvent.get())));
     when(fixture.outbox.append(eq(MEMBERSHIP_STREAM), eq(REQUEST_ID), any(LongFunction.class)))
-        .thenAnswer(
-            invocation -> {
-              LongFunction<EventEvidence> factory = invocation.getArgument(2);
-              EventEvidence evidence = factory.apply(1L);
-              Event event =
-                  new Event(
-                      MEMBERSHIP_STREAM,
-                      REQUEST_ID,
-                      1L,
-                      evidence.eventId(),
-                      evidence.eventDigest(),
-                      evidence.payload());
-              committedEvent.set(event);
-              return event;
-            });
+        .thenAnswer(invocation -> {
+          LongFunction<EventEvidence> factory = invocation.getArgument(2);
+          EventEvidence evidence = factory.apply(1L);
+          Event event =
+              new Event(
+                  MEMBERSHIP_STREAM,
+                  REQUEST_ID,
+                  1L,
+                  evidence.eventId(),
+                  evidence.eventDigest(),
+                  evidence.payload());
+          committedEvent.set(event);
+          return event;
+        });
     when(fixture.outbox.findEvent(MEMBERSHIP_STREAM, REQUEST_ID))
         .thenAnswer(invocation -> Optional.of(committedEvent.get()));
     when(fixture.outbox.findEvent(MEMBERSHIP_STREAM, 1L))
         .thenAnswer(invocation -> Optional.of(committedEvent.get()));
     when(fixture.pairs.commitTransition(eq(fixture.absenceBaseline), any(PairTransition.class)))
-        .thenAnswer(
-            invocation -> {
-              PairTransition transition = invocation.getArgument(1);
-              return fixture.positivePair(transition.eventId(), transition.eventDigest());
-            });
+        .thenAnswer(invocation -> {
+          PairTransition transition = invocation.getArgument(1);
+          return fixture.positivePair(transition.eventId(), transition.eventDigest());
+        });
 
     fixture.producer.publishCanonicalFirstJoinMembershipChange(
         fixture.scope, REQUEST_ID, CALLER_BINDING);
@@ -674,15 +659,14 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinDeniesBareGenerationOneTenantBaselineBeforeEntitlementLookupOrMutation() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(1L, 1L, 1L, 1L));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             "Canonical first JOIN requires exact current public-JOIN entitlement and tenant authority evidence");
@@ -705,10 +689,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .thenReturn(fixture.entitlementSnapshot(currentEvent, 6L, true, true));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("exact current public-join entitlement evidence");
 
@@ -728,10 +711,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .thenReturn(fixture.entitlementSnapshot(currentEvent, 5L, true, false));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("exact current public-join entitlement evidence");
 
@@ -751,10 +733,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .thenReturn(fixture.entitlementSnapshot(currentEvent, 5L, false, true));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("exact current public-join entitlement evidence");
 
@@ -771,10 +752,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .thenThrow(new IllegalStateException("current entitlement unavailable"));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("current entitlement unavailable");
 
@@ -793,10 +773,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .thenReturn(fixture.entitlementSnapshot(differentCurrentEvent));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("exact current public-join entitlement evidence");
 
@@ -809,8 +788,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinDeniesAdvancedTenantAuthorityWithoutTenantSourceEventReadback() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(3L, 3L, 2L, 1L));
     when(fixture.sourceEvidence.readCurrentIssuerAccountSources(
             "firemud-account-service", ACCOUNT_UUID))
@@ -818,10 +797,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     when(fixture.tenantAuthorityEvents.readCurrentByTenant(TENANT_UUID)).thenReturn(null);
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("exact current Account, source, and tenant authority evidence");
 
@@ -865,18 +843,17 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   void firstJoinDeniesWhenTenantSourceRepositoryRejectsMissingOrMismatchedBillingEvidence() {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(1L, 1L, 2L, 1L));
     when(fixture.tenantAuthorityEvents.readCurrentByTenant(TENANT_UUID))
         .thenThrow(
             new IllegalStateException("Current tenant billing event is absent or mismatched"));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("billing event is absent or mismatched");
 
@@ -894,10 +871,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .thenReturn(fixture.sourceSnapshot(1L, 1L, 18L));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("exact current Account, source, and tenant authority evidence");
 
@@ -913,10 +889,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     fixture.membership.setTenantProvenanceDigest("sha256:" + "b".repeat(64));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("locked Account or tenant provenance");
 
@@ -933,10 +908,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
         .thenReturn(Optional.of(fixture.operation("different-caller")));
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("request, caller, scope, or available policy");
     verify(fixture.memberships, never())
@@ -952,10 +926,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     TransactionSynchronizationManager.setCurrentTransactionReadOnly(true);
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Canonical Account JOIN requires a writable owner transaction");
     fixture.verifyNoOwnerInteractions();
@@ -966,10 +939,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
     Fixture fixture = new Fixture();
     TransactionSynchronizationManager.setActualTransactionActive(false);
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Canonical Account JOIN requires an active owner transaction");
     verifyNoInteractions(
@@ -1027,10 +999,9 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
           .thenThrow(new IllegalStateException("controlled paid source unavailable"));
     else when(hosting.readCurrent(fence, observed)).thenReturn(receipt);
     fixture.startWritableTransaction();
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishPaidCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING, hosting, fence, observed))
+    assertThatThrownBy(() ->
+            fixture.producer.publishPaidCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING, hosting, fence, observed))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             "unavailable".equals(failure)
@@ -1074,16 +1045,15 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
   private void denyLaterTenantSource(TenantAuthorityEventV1Codec.Event event) {
     Fixture fixture = new Fixture();
     fixture.arrangePendingFirstJoin();
-    when(fixture.authority.readCompositeSnapshot(
-            "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+    when(fixture.authority.establishFirstJoinMembershipBaseline(
+            "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
         .thenReturn(fixture.authoritySnapshot(1L, 1L, 2L, 1L));
     when(fixture.tenantAuthorityEvents.readCurrentByTenant(TENANT_UUID)).thenReturn(event);
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.producer.publishCanonicalFirstJoinMembershipChange(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.producer.publishCanonicalFirstJoinMembershipChange(
+                fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("exact current Account, source, and tenant authority evidence");
 
@@ -1280,8 +1250,8 @@ class AccountMembershipAuthorityEventProducerCanonicalJoinTest {
       when(roles.findForCanonicalUpdate(ACCOUNT_UUID, TENANT_UUID, provenance, 73L, 2L))
           .thenReturn(Optional.of(roleSnapshot()));
       when(pairs.readForUpdate(ACCOUNT_UUID, TENANT_UUID)).thenReturn(Optional.of(absenceBaseline));
-      when(authority.readCompositeSnapshot(
-              "firemud-account-service", ACCOUNT_UUID, List.of(TENANT_UUID), List.of(TENANT_UUID)))
+      when(authority.establishFirstJoinMembershipBaseline(
+              "firemud-account-service", ACCOUNT_UUID, TENANT_UUID))
           .thenReturn(authoritySnapshot());
       when(sourceEvidence.readCurrentIssuerAccountSources("firemud-account-service", ACCOUNT_UUID))
           .thenReturn(freshSourceSnapshot());

@@ -1,14 +1,17 @@
 package net.firedevops.firemud.accountservice.repository;
 
+import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.accountservice.repository.AccountHostingFirstInvoicePaymentRepository.FreshReauthenticationInvoiceBusy;
 import net.firedevops.firemud.accountservice.repository.AccountPaymentInstrumentRecord.DisplayMetadata;
 import net.firedevops.firemud.accountservice.repository.AccountPaymentInstrumentRecord.State;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.jooq.exception.DataAccessException;
 import org.jooq.exception.IntegrityConstraintViolationException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -114,18 +117,45 @@ public final class AccountPaymentInstrumentRepository {
    */
   public Optional<AccountPaymentInstrumentRecord> findByOwnerForUpdate(
       UUID accountUuid, UUID instrumentUuid) {
+    return findByOwnerForUpdate(accountUuid, instrumentUuid, false);
+  }
+
+  /** Fresh checkout proof must not wait for the read of its exact reserved instrument row. */
+  Optional<AccountPaymentInstrumentRecord> findForFreshCheckoutProof(
+      UUID accountUuid, UUID instrumentUuid) {
+    return findByOwnerForUpdate(accountUuid, instrumentUuid, true);
+  }
+
+  private Optional<AccountPaymentInstrumentRecord> findByOwnerForUpdate(
+      UUID accountUuid, UUID instrumentUuid, boolean freshCheckoutProof) {
     requireWritableTransaction();
     AccountBillingCustomerRecord.requireUuid(accountUuid);
     AccountBillingCustomerRecord.requireUuid(instrumentUuid);
     if (customers.findByAccountForUpdate(accountUuid).isEmpty()) {
       return Optional.empty();
     }
-    Record row =
-        dsl.fetchOne(
-            "SELECT * FROM payment_instrument WHERE account_uuid = ? AND instrument_uuid = ? FOR UPDATE",
-            accountUuid,
-            instrumentUuid);
+    Record row;
+    try {
+      row =
+          dsl.fetchOne(
+              "SELECT * FROM payment_instrument WHERE account_uuid = ? AND instrument_uuid = ? FOR UPDATE"
+                  + (freshCheckoutProof ? " NOWAIT" : ""),
+              accountUuid,
+              instrumentUuid);
+    } catch (DataAccessException | org.springframework.dao.DataAccessException failure) {
+      // The preceding Account/customer acquisitions and all non-instrument errors stay unchanged.
+      if (freshCheckoutProof && isLockNotAvailable(failure)) {
+        throw new FreshReauthenticationInvoiceBusy();
+      }
+      throw failure;
+    }
     return row == null ? Optional.empty() : Optional.of(decode(row));
+  }
+
+  private static boolean isLockNotAvailable(RuntimeException failure) {
+    if (failure instanceof DataAccessException jooq) return "55P03".equals(jooq.sqlState());
+    // Spring Boot's jOOQ listener preserves the original SQLException as the translated cause.
+    return failure.getCause() instanceof SQLException sql && "55P03".equals(sql.getSQLState());
   }
 
   /** Provider-approved availability/display observation only; never erasure or detach. */

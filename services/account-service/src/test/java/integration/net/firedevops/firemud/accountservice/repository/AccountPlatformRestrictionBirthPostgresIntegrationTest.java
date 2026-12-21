@@ -59,11 +59,10 @@ class AccountPlatformRestrictionBirthPostgresIntegrationTest {
 
     context
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              account.setPasswordHash("changed-birth-test-hash");
-              new AccountRepository(context.dsl()).save(account);
-            });
+        .executeWithoutResult(status -> {
+          account.setPasswordHash("changed-birth-test-hash");
+          new AccountRepository(context.dsl()).save(account);
+        });
     var later = Objects.requireNonNull(readBirth(context, account.getAccountUuid()));
     assertThat(later.accountId()).isEqualTo(birth.accountId());
     assertThat(later.accountSourceNumericId()).isEqualTo(birth.accountSourceNumericId());
@@ -84,15 +83,14 @@ class AccountPlatformRestrictionBirthPostgresIntegrationTest {
     Account account = account();
     context
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              new AccountRepository(context.dsl()).save(account);
-              assertThat(
-                      new AccountPlatformRestrictionBirthRepository(context.dsl())
-                          .readCurrentBirthSource(account.getAccountUuid()))
-                  .isNotNull();
-              status.setRollbackOnly();
-            });
+        .executeWithoutResult(status -> {
+          new AccountRepository(context.dsl()).save(account);
+          assertThat(
+                  new AccountPlatformRestrictionBirthRepository(context.dsl())
+                      .readCurrentBirthSource(account.getAccountUuid()))
+              .isNotNull();
+          status.setRollbackOnly();
+        });
 
     assertNoAccountOrBirthEvidence(context);
     assertThatThrownBy(() -> readBirth(context, account.getAccountUuid()))
@@ -109,30 +107,27 @@ class AccountPlatformRestrictionBirthPostgresIntegrationTest {
         () ->
             context
                 .transaction()
-                .executeWithoutResult(
-                    status -> {
-                      // Keep the transaction open after Java rejects the zero-row outbox insert.
-                      assertThatThrownBy(() -> new AccountRepository(context.dsl()).save(account))
-                          .isInstanceOf(BirthSourceUnavailableException.class);
-                      assertThat(context.dsl().fetchCount(DSL.table("accounts"))).isEqualTo(1);
-                      assertThat(
-                              context
-                                  .dsl()
-                                  .fetchCount(DSL.table("account_platform_restriction_births")))
-                          .isEqualTo(2);
-                      assertThat(
-                              context
-                                  .dsl()
-                                  .fetchCount(
-                                      DSL.table("account_platform_restriction_projections")))
-                          .isEqualTo(2);
-                      assertThat(
-                              context
-                                  .dsl()
-                                  .fetchCount(
-                                      DSL.table("account_platform_restriction_birth_outbox")))
-                          .isEqualTo(1);
-                    }),
+                .executeWithoutResult(status -> {
+                  // Keep the transaction open after Java rejects the zero-row outbox insert.
+                  assertThatThrownBy(() -> new AccountRepository(context.dsl()).save(account))
+                      .isInstanceOf(BirthSourceUnavailableException.class);
+                  assertThat(context.dsl().fetchCount(DSL.table("accounts"))).isEqualTo(1);
+                  assertThat(
+                          context
+                              .dsl()
+                              .fetchCount(DSL.table("account_platform_restriction_births")))
+                      .isEqualTo(2);
+                  assertThat(
+                          context
+                              .dsl()
+                              .fetchCount(DSL.table("account_platform_restriction_projections")))
+                      .isEqualTo(2);
+                  assertThat(
+                          context
+                              .dsl()
+                              .fetchCount(DSL.table("account_platform_restriction_birth_outbox")))
+                      .isEqualTo(1);
+                }),
         "23514",
         "account_restriction_birth_complete");
 
@@ -214,10 +209,9 @@ class AccountPlatformRestrictionBirthPostgresIntegrationTest {
   private static AccountPlatformRestrictionBirthSource readBirth(Context context, UUID accountId) {
     return context
         .transaction()
-        .execute(
-            status ->
-                new AccountPlatformRestrictionBirthRepository(context.dsl())
-                    .readCurrentBirthSource(accountId));
+        .execute(status ->
+            new AccountPlatformRestrictionBirthRepository(context.dsl())
+                .readCurrentBirthSource(accountId));
   }
 
   private static void assertNoAccountOrBirthEvidence(Context context) {

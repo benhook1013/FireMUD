@@ -92,6 +92,24 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
           "entitlementVersion",
           "tenantBillingSequence",
           "tenantAuthorityGeneration");
+  private static final Set<String> FIXTURE_SOURCE_FIELDS =
+      Set.of(
+          "callerTokenJti",
+          "callerTokenExpiresAt",
+          "paidReceiptValidUntil",
+          "callerTokenSha256",
+          "callerRegistryRecordSha256",
+          "callerCommitProofSha256",
+          "callerContextId",
+          "callerOperationId",
+          "scopeDigest",
+          "entitlementSourceDigest",
+          "admissionPointerSnapshotDigest",
+          "gameSessionOwnerProofDigest",
+          "fixturePolicySealDigest",
+          "fixtureLifecycleDigest",
+          "worldRowVersion");
+
   private static final Set<String> SOURCE_FIELDS =
       Set.of(
           "callerTokenJti",
@@ -110,23 +128,7 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
           "worldLifecycleDigest",
           "worldCaptureId",
           "worldRowVersion");
-  private static final Set<String> FIXTURE_SOURCE_FIELDS =
-      Set.of(
-          "callerTokenJti",
-          "callerTokenExpiresAt",
-          "paidReceiptValidUntil",
-          "callerTokenSha256",
-          "callerRegistryRecordSha256",
-          "callerCommitProofSha256",
-          "callerContextId",
-          "callerOperationId",
-          "scopeDigest",
-          "entitlementSourceDigest",
-          "admissionPointerSnapshotDigest",
-          "gameSessionOwnerProofDigest",
-          "fixturePolicySealDigest",
-          "fixtureLifecycleDigest",
-          "worldRowVersion");
+  private static final String PAID_DATABASE_DEADLINE = "paidReceiptDatabaseValidUntil";
   private final Snapshot membership;
   private final byte[] canonicalBytes;
 
@@ -164,18 +166,31 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
     requireUuid(requestId.toString());
     var peer =
         GrpcPeerIdentity.parseUri(callerWorkload)
-            .filter(
-                value ->
-                    value.uri().equals(callerWorkload)
-                        && "game-session-service".equals(value.service()))
+            .filter(value ->
+                value.uri().equals(callerWorkload)
+                    && "game-session-service".equals(value.service()))
             .orElseThrow(() -> invalid("Exact Game Session caller required"));
     if (verifiedConnectScopeTokenHash == null
         || !verifiedConnectScopeTokenHash.matches("sha256:[0-9a-f]{64}"))
       throw invalid("Verified connect scope token hash required");
     exact(target, TARGET_FIELDS);
     exact(facts, FACT_FIELDS);
-    boolean fixture = source != null && source.keySet().equals(FIXTURE_SOURCE_FIELDS);
-    exact(source, fixture ? FIXTURE_SOURCE_FIELDS : SOURCE_FIELDS);
+    boolean fixture = source != null && source.containsKey("fixturePolicySealDigest");
+    if (fixture) {
+      if ("PAID_HOSTING".equals(facts.get("sourceKind"))) {
+        if (source.size() != FIXTURE_SOURCE_FIELDS.size() + 1
+            || !source.keySet().containsAll(FIXTURE_SOURCE_FIELDS)
+            || !source.containsKey(PAID_DATABASE_DEADLINE))
+          throw invalid("Exact paid fixture source fields required");
+      } else {
+        exact(source, FIXTURE_SOURCE_FIELDS);
+      }
+    } else if (source != null && source.containsKey(PAID_DATABASE_DEADLINE)) {
+      if (source.size() != SOURCE_FIELDS.size() + 1 || !source.keySet().containsAll(SOURCE_FIELDS))
+        throw invalid("Exact player source fields required");
+    } else {
+      exact(source, SOURCE_FIELDS);
+    }
     if (!"PUBLIC_PRODUCTION".equals(target.get("targetClass"))
         || !"PRESEEDED_ONLY".equals(target.get("characterCreationPolicy"))
         || !peer.namespace().equals(target.get("targetNamespace"))
@@ -201,9 +216,9 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
         || !evaluatedAt.isBefore(scopeExpiry)) throw invalid("Scope is not current at evaluation");
     validateFacts(facts, membership);
     for (String key :
-        fixture
+        (fixture
             ? List.of("callerTokenJti", "callerContextId", "callerOperationId")
-            : List.of("callerTokenJti", "callerContextId", "callerOperationId", "worldCaptureId"))
+            : List.of("callerTokenJti", "callerContextId", "callerOperationId", "worldCaptureId")))
       requireUuid(text(source.get(key)));
     for (String key :
         List.of("callerTokenSha256", "callerRegistryRecordSha256", "callerCommitProofSha256"))
@@ -227,8 +242,14 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
     if (scopeExpiry.isBefore(validUntil)) validUntil = scopeExpiry;
     if ("PAID_HOSTING".equals(facts.get("sourceKind"))) {
       Instant providerDeadline = instant(source.get("paidReceiptValidUntil"));
+      if (source.containsKey(PAID_DATABASE_DEADLINE)) {
+        Instant databaseDeadline = instant(source.get(PAID_DATABASE_DEADLINE));
+        if (!evaluatedAt.isBefore(databaseDeadline) || databaseDeadline.isAfter(providerDeadline))
+          throw invalid("Paid database deadline must bound the original receipt");
+      }
       if (providerDeadline.isBefore(validUntil)) validUntil = providerDeadline;
-    } else if (source.get("paidReceiptValidUntil") != null) {
+    } else if (source.get("paidReceiptValidUntil") != null
+        || source.containsKey(PAID_DATABASE_DEADLINE)) {
       throw invalid("Demo evidence cannot assert a paid receipt deadline");
     }
     if (!evaluatedAt.isBefore(validUntil)) throw invalid("Player source validity expired");
@@ -255,21 +276,19 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
     fields.put(
         "outboxCheckpoints",
         membership.checkpoints().stream()
-            .map(
-                checkpoint -> {
-                  Map<String, Object> entry = new LinkedHashMap<>();
-                  entry.put("outboxStreamKey", checkpoint.outboxStreamKey());
-                  entry.put("outboxSequence", checkpoint.outboxSequence());
-                  membership.sourceEvidence().stream()
-                      .filter(event -> event.outboxStreamKey().equals(checkpoint.outboxStreamKey()))
-                      .findFirst()
-                      .ifPresent(
-                          event -> {
-                            entry.put("sourceEventId", event.eventId());
-                            entry.put("sourceEventDigest", event.eventDigest());
-                          });
-                  return entry;
-                })
+            .map(checkpoint -> {
+              Map<String, Object> entry = new LinkedHashMap<>();
+              entry.put("outboxStreamKey", checkpoint.outboxStreamKey());
+              entry.put("outboxSequence", checkpoint.outboxSequence());
+              membership.sourceEvidence().stream()
+                  .filter(event -> event.outboxStreamKey().equals(checkpoint.outboxStreamKey()))
+                  .findFirst()
+                  .ifPresent(event -> {
+                    entry.put("sourceEventId", event.eventId());
+                    entry.put("sourceEventDigest", event.eventDigest());
+                  });
+              return entry;
+            })
             .toList());
     fields.put("authoritySourceEvidence", membership.sourceEvidence());
     fields.put("sourceReferences", source);
@@ -330,10 +349,9 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
               "privateRealmGrantVersions");
       if (!authority.keySet().containsAll(requiredTuple)
           || authority.keySet().stream()
-              .anyMatch(
-                  k ->
-                      !requiredTuple.contains(k)
-                          && !Set.of("accountSecurityCutoff", "tenantBillingCutoff").contains(k))
+              .anyMatch(k ->
+                  !requiredTuple.contains(k)
+                      && !Set.of("accountSecurityCutoff", "tenantBillingCutoff").contains(k))
           || !list(authority.get("privateRealmGrantVersions")).isEmpty())
         throw invalid("Closed public authority tuple required");
       Optional<MembershipAuthorityEventV1Codec.AccountSecurityCutoff> accountCutoff =
@@ -351,23 +369,22 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
       Map<String, MembershipAuthorityEventV1Codec.TenantBillingCutoff> tenantCutoffs =
           new LinkedHashMap<>();
       object(authority.get("tenantBillingCutoff"))
-          .forEach(
-              (tenant, raw) -> {
-                var cutoff = object(raw);
-                exact(
-                    cutoff,
-                    Set.of(
-                        "tenantAuthorityGeneration",
-                        "tenantBillingSequence",
-                        "outboxStreamKey",
-                        "outboxSequence"));
-                tenantCutoffs.put(
-                    tenant,
-                    new MembershipAuthorityEventV1Codec.TenantBillingCutoff(
-                        text(cutoff.get("tenantAuthorityGeneration")),
-                            text(cutoff.get("tenantBillingSequence")),
-                        text(cutoff.get("outboxStreamKey")), text(cutoff.get("outboxSequence"))));
-              });
+          .forEach((tenant, raw) -> {
+            var cutoff = object(raw);
+            exact(
+                cutoff,
+                Set.of(
+                    "tenantAuthorityGeneration",
+                    "tenantBillingSequence",
+                    "outboxStreamKey",
+                    "outboxSequence"));
+            tenantCutoffs.put(
+                tenant,
+                new MembershipAuthorityEventV1Codec.TenantBillingCutoff(
+                    text(cutoff.get("tenantAuthorityGeneration")),
+                        text(cutoff.get("tenantBillingSequence")),
+                    text(cutoff.get("outboxStreamKey")), text(cutoff.get("outboxSequence"))));
+          });
       var tuple =
           new MembershipAuthorityEventV1Codec.AuthorityTuple(
               text(authority.get("issuerAuthGeneration")),
@@ -379,35 +396,32 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
               Optional.of(tenantCutoffs));
       var checkpoints =
           list(fields.get("outboxCheckpoints")).stream()
-              .map(
-                  raw -> {
-                    var checkpoint = object(raw);
-                    String stream = text(checkpoint.get("outboxStreamKey"));
-                    String sequence = text(checkpoint.get("outboxSequence"));
-                    return new RuntimeMembershipAuthorityEvidenceValidator.Checkpoint(
-                        stream, sequence);
-                  })
+              .map(raw -> {
+                var checkpoint = object(raw);
+                String stream = text(checkpoint.get("outboxStreamKey"));
+                String sequence = text(checkpoint.get("outboxSequence"));
+                return new RuntimeMembershipAuthorityEvidenceValidator.Checkpoint(stream, sequence);
+              })
               .toList();
       var events =
           list(fields.get("authoritySourceEvidence")).stream()
-              .map(
-                  raw -> {
-                    var event = object(raw);
-                    exact(
-                        event,
-                        Set.of(
-                            "outboxStreamKey",
-                            "outboxSequence",
-                            "eventId",
-                            "eventDigest",
-                            "canonicalEventJson"));
-                    return new RuntimeMembershipAuthorityEvidenceValidator.SourceEvidence(
-                        text(event.get("outboxStreamKey")),
-                        text(event.get("outboxSequence")),
-                        text(event.get("eventId")),
-                        text(event.get("eventDigest")),
-                        text(event.get("canonicalEventJson")));
-                  })
+              .map(raw -> {
+                var event = object(raw);
+                exact(
+                    event,
+                    Set.of(
+                        "outboxStreamKey",
+                        "outboxSequence",
+                        "eventId",
+                        "eventDigest",
+                        "canonicalEventJson"));
+                return new RuntimeMembershipAuthorityEvidenceValidator.SourceEvidence(
+                    text(event.get("outboxStreamKey")),
+                    text(event.get("outboxSequence")),
+                    text(event.get("eventId")),
+                    text(event.get("eventDigest")),
+                    text(event.get("canonicalEventJson")));
+              })
               .toList();
       Snapshot membership =
           new Snapshot(
@@ -520,11 +534,10 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
       throw invalid("Complete quotas required");
     quotas
         .values()
-        .forEach(
-            value -> {
-              if (!text(value).matches("0|[1-9][0-9]{0,18}") || Long.parseLong(text(value)) < 0)
-                throw invalid("Nonnegative quota required");
-            });
+        .forEach(value -> {
+          if (!text(value).matches("0|[1-9][0-9]{0,18}") || Long.parseLong(text(value)) < 0)
+            throw invalid("Nonnegative quota required");
+        });
   }
 
   private static Map<String, Object> tuple(Snapshot membership) {
@@ -646,4 +659,6 @@ public final class RuntimePlayerAdmissionEntitlementEvidence {
   public String toString() {
     return "RuntimePlayerAdmissionEntitlementEvidence[PLAYER_ADMISSION, redacted]";
   }
+
+  /** True when the source references take the run-owned fixture shape (pre-v1 gate waiver). */
 }

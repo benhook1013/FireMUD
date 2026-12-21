@@ -107,12 +107,15 @@ public final class AccountJwtPreparedPublicationPostgresFixture {
                 publicMount,
                 identity))
         .isEqualTo(12L);
+    // Observe before opening the owner transaction, as the production caller does.
+    // PostgreSQL's transaction timestamp does not advance with the inventory clock.
+    InventorySnapshot promotionInventory = currentInventory(dsl, context);
     assertThat(
             inTransaction(
                 transaction,
                 () ->
                     readiness.readCurrentPromotionPrerequisites(
-                        binding, trust, result.operationId(), currentInventory(dsl, context))))
+                        binding, trust, result.operationId(), promotionInventory)))
         .isPresent();
   }
 
@@ -432,28 +435,26 @@ public final class AccountJwtPreparedPublicationPostgresFixture {
     result.put(
         "profiles",
         validator.profiles().stream()
-            .map(
-                profile ->
-                    Map.of("tokenProfile", profile.tokenProfile(), "audience", profile.audience()))
+            .map(profile ->
+                Map.of("tokenProfile", profile.tokenProfile(), "audience", profile.audience()))
             .toList());
     result.put(
         "pods",
         validator.pods().stream()
-            .map(
-                pod ->
-                    Map.ofEntries(
-                        Map.entry("name", pod.name()),
-                        Map.entry("uid", pod.uid()),
-                        Map.entry("resourceVersion", pod.resourceVersion()),
-                        Map.entry("ownerReplicaSetName", pod.ownerName()),
-                        Map.entry("ownerReplicaSetUid", pod.ownerUid()),
-                        Map.entry("podTemplateHash", pod.podTemplateHash()),
-                        Map.entry("image", pod.image()),
-                        Map.entry("verifierConfigSha256", pod.verifierConfigSha256()),
-                        Map.entry("podIp", pod.podIp()),
-                        Map.entry("exactPodEndpoint", pod.endpoint().toString()),
-                        Map.entry("canonicalServiceUri", pod.receiverServiceUri()),
-                        Map.entry("leafSpkiSha256", pod.leafSpkiSha256())))
+            .map(pod ->
+                Map.ofEntries(
+                    Map.entry("name", pod.name()),
+                    Map.entry("uid", pod.uid()),
+                    Map.entry("resourceVersion", pod.resourceVersion()),
+                    Map.entry("ownerReplicaSetName", pod.ownerName()),
+                    Map.entry("ownerReplicaSetUid", pod.ownerUid()),
+                    Map.entry("podTemplateHash", pod.podTemplateHash()),
+                    Map.entry("image", pod.image()),
+                    Map.entry("verifierConfigSha256", pod.verifierConfigSha256()),
+                    Map.entry("podIp", pod.podIp()),
+                    Map.entry("exactPodEndpoint", pod.endpoint().toString()),
+                    Map.entry("canonicalServiceUri", pod.receiverServiceUri()),
+                    Map.entry("leafSpkiSha256", pod.leafSpkiSha256())))
             .toList());
     result.put("receiverServiceUri", serviceUri);
     result.put("receiverPort", receiverPort);

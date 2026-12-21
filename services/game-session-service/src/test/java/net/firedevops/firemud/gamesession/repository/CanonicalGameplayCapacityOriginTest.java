@@ -23,10 +23,9 @@ class CanonicalGameplayCapacityOriginTest {
 
   @Test
   void missingCustodyIsNeverAnOpenOrigin() {
-    assertThatThrownBy(
-            () ->
-                CanonicalGameplayCapacityOrigin.claim(
-                    null, CanonicalGameplayCapacityOrigin.State.CLOSURE_CLAIMED))
+    assertThatThrownBy(() ->
+            CanonicalGameplayCapacityOrigin.claim(
+                null, CanonicalGameplayCapacityOrigin.State.CLOSURE_CLAIMED))
         .isInstanceOf(NullPointerException.class);
   }
 }

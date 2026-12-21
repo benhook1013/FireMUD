@@ -88,15 +88,28 @@ public final class CanonicalInitialPlayerLocationRegionResolver {
         throw new IllegalArgumentException(
             "Run-owned fixture observation must name its exact fixture assignment");
       }
-      return new ResolvedRegion(observation, fixtureAssignment);
+      return new ResolvedRegion(observation, fixtureAssignment, true);
     }
 
     private final CanonicalInitialPlayerLocationRegionResponse observation;
     private final CanonicalRegionBootstrapAssignmentResolver.Assignment lifecycleAssignment;
+    private final boolean runOwnedFixture;
 
     private ResolvedRegion(
         CanonicalInitialPlayerLocationRegionResponse observation,
         CanonicalRegionBootstrapAssignmentResolver.Assignment lifecycleAssignment) {
+      this(observation, lifecycleAssignment, false);
+    }
+
+    private ResolvedRegion(
+        CanonicalInitialPlayerLocationRegionResponse observation,
+        CanonicalRegionBootstrapAssignmentResolver.Assignment lifecycleAssignment,
+        boolean runOwnedFixture) {
+      if (Objects.requireNonNull(lifecycleAssignment, "lifecycleAssignment").runOwnedFixture()
+          != runOwnedFixture) {
+        throw new IllegalArgumentException("World placement provenance mismatch");
+      }
+      this.runOwnedFixture = runOwnedFixture;
       this.observation = Objects.requireNonNull(observation, "observation");
       this.lifecycleAssignment = Objects.requireNonNull(lifecycleAssignment, "lifecycleAssignment");
     }
@@ -111,6 +124,10 @@ public final class CanonicalInitialPlayerLocationRegionResolver {
 
     public CanonicalRegionBootstrapAssignmentResolver.Assignment lifecycleAssignment() {
       return lifecycleAssignment;
+    }
+
+    public boolean runOwnedFixture() {
+      return runOwnedFixture;
     }
 
     public UUID canonicalRegionInstanceId() {

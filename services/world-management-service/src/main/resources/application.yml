@@ -26,6 +26,7 @@ spring:
         time: 30s
         timeout: 5s
         permit-without-calls: true
+        permit-time: 30s
       ssl:
         enabled: ${GRPC_SERVER_TLS_ENABLED:true}
         bundle: firemud-grpc
@@ -94,6 +95,7 @@ firemud:
         - world_management.v1.WorldCanonicalInitialAdmissionHoldService/ReadCanonicalInitialAdmissionHoldState
         - world_management.v1.WorldCanonicalInstanceLifecycleReadService/ReadWorldCanonicalInstanceLifecycle
         - world_management.v1.WorldCanonicalInstanceLifecycleReadService/ReadRunOwnedFixtureStartRoom
+        # Fixture LOOK authenticates the exact same-namespace Game Logic mTLS peer.
         - world_management.v1.RunOwnedFixtureLookWorldService/ReadRunOwnedFixtureLookRoom
   grpc:
     cert-chain: ${FIREMUD_GRPC_CERT_CHAIN_PATH:certs/client.crt}

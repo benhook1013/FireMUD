@@ -24,10 +24,24 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
         .WorldCanonicalInstanceLifecycleReadServiceImplBase {
   private final WorldCanonicalInstanceLifecycleReadRepository repository;
   private final String trustedNamespace;
+  private final boolean fixtureOnly;
 
   public WorldCanonicalInstanceLifecycleReadGrpcService(
       WorldCanonicalInstanceLifecycleReadRepository repository,
       @Value("${firemud.grpc.workload-namespace:}") String trustedNamespace) {
+    this(repository, trustedNamespace, false);
+  }
+
+  public static WorldCanonicalInstanceLifecycleReadGrpcService fixtureOnly(
+      WorldCanonicalInstanceLifecycleReadRepository repository, String trustedNamespace) {
+    return new WorldCanonicalInstanceLifecycleReadGrpcService(repository, trustedNamespace, true);
+  }
+
+  private WorldCanonicalInstanceLifecycleReadGrpcService(
+      WorldCanonicalInstanceLifecycleReadRepository repository,
+      String trustedNamespace,
+      boolean fixtureOnly) {
+    this.fixtureOnly = fixtureOnly;
     this.repository = Objects.requireNonNull(repository, "repository");
     if (!GrpcPeerIdentity.isValidNamespace(trustedNamespace)) {
       throw new IllegalArgumentException("World workload namespace is invalid");
@@ -70,16 +84,28 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
 
     WorldCanonicalInstanceLifecycleEvidence evidence;
     try {
-      evidence = repository.read(readRequest).orElse(null);
-      if (evidence == null) {
-        var fixture = repository.readRunOwnedFixture(readRequest).orElse(null);
-        if (fixture != null) {
-          responseObserver.onNext(
-              WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(readRequest, fixture));
-          responseObserver.onCompleted();
-          return;
-        }
+      var variant =
+          fixtureOnly
+              ? repository
+                  .readRunOwnedFixture(readRequest)
+                  .map(WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture::new)
+                  .orElse(null)
+              : repository.readLifecycleVariant(readRequest).orElse(null);
+      if (variant
+          instanceof
+          WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture fixture) {
+        responseObserver.onNext(
+            WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                readRequest, fixture.evidence()));
+        responseObserver.onCompleted();
+        return;
       }
+      evidence =
+          variant
+                  instanceof
+                  WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Authored authored
+              ? authored.evidence()
+              : null;
     } catch (
         WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
             inconsistent) {
@@ -176,10 +202,36 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
                       selector, startRoom.lifecycle()))
               .setRoomInstanceKey(startRoom.roomKey())
               .build();
-    } catch (RuntimeException unavailable) {
+    } catch (
+        WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
+            invalidEvidence) {
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("The run-owned fixture start room evidence is inconsistent")
+              .asRuntimeException());
+      return;
+    } catch (CannotCreateTransactionException unavailable) {
       observer.onError(
           Status.UNAVAILABLE
-              .withDescription("The run-owned fixture start room is unavailable")
+              .withDescription("Run-owned fixture start-room storage is temporarily unavailable")
+              .asRuntimeException());
+      return;
+    } catch (TooManyRowsException inconsistent) {
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("The run-owned fixture start room evidence is inconsistent")
+              .asRuntimeException());
+      return;
+    } catch (DataAccessException | org.springframework.dao.DataAccessException storageFailure) {
+      observer.onError(
+          Status.fromCode(WorldPreparationStorageFailureStatus.from(storageFailure))
+              .withDescription("Run-owned fixture start-room storage operation failed")
+              .asRuntimeException());
+      return;
+    } catch (RuntimeException failure) {
+      observer.onError(
+          Status.INTERNAL
+              .withDescription("Run-owned fixture start-room read failed")
               .asRuntimeException());
       return;
     }

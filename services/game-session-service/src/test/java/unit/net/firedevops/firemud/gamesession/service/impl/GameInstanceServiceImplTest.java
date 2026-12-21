@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,6 +15,7 @@ import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -22,6 +24,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Status;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.nio.charset.StandardCharsets;
@@ -48,9 +51,11 @@ import net.firedevops.firemud.gamesession.dto.StartSessionRequest;
 import net.firedevops.firemud.gamesession.entity.GameInstance;
 import net.firedevops.firemud.gamesession.mapper.GameInstanceMapper;
 import net.firedevops.firemud.gamesession.repository.GameInstanceRepository;
+import net.firedevops.firemud.gamesession.service.RunOwnedWorldActivationUncertainException;
 import net.firedevops.firemud.gamesession.service.SessionStateService;
 import net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
+import net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import org.junit.jupiter.api.BeforeEach;
@@ -453,22 +458,20 @@ class GameInstanceServiceImplTest {
             anyString(),
             anyLong(),
             any()))
-        .thenAnswer(
-            invocation -> {
-              if (prepareCalls.getAndIncrement() == 0) {
-                worldState.set(
-                    runOwnedWorldSnapshot(
-                        request,
-                        invocation.getArgument(1, Long.class),
-                        1L,
-                        WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING));
-                throw new IllegalStateException("prepare response timed out");
-              }
-              return net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse
-                  .newBuilder()
-                  .setWorldInstance(worldState.get())
-                  .build();
-            });
+        .thenAnswer(invocation -> {
+          if (prepareCalls.getAndIncrement() == 0) {
+            worldState.set(
+                runOwnedWorldSnapshot(
+                    request,
+                    invocation.getArgument(1, Long.class),
+                    1L,
+                    WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING));
+            throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+          }
+          return net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse.newBuilder()
+              .setWorldInstance(worldState.get())
+              .build();
+        });
 
     IllegalStateException pending =
         assertThrows(
@@ -504,12 +507,62 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void runOwnedInitialLaunchResumesRecordedPreparingEpochWithoutPreparingAgain() {
+    StartSessionRequest request =
+        new StartSessionRequest(
+            1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
+    var worldState = configureRunOwnedWorld(request);
+    doThrow(new IllegalStateException("lifecycle read temporarily unavailable"))
+        .doAnswer(invocation ->
+            GetWorldInstanceLifecycleResponse.newBuilder()
+                .setWorldInstance(worldState.get())
+                .build())
+        .when(worldManagementClient)
+        .getWorldInstanceLifecycle(1L, 10L);
+
+    assertThrows(
+        IllegalStateException.class,
+        () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
+    assertEquals("STARTING", store.get(10L).getStatus());
+    assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
+    assertNull(store.get(10L).getRunOwnedStartActiveEpoch());
+
+    var resumed = service.startRunOwnedInitialLaunch(request, launchEvidence(request));
+
+    assertEquals(10L, resumed.gameInstance().id());
+    assertEquals(2L, resumed.activeLifecycleEpoch());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verify(worldManagementClient, times(1))
+        .prepareWorldInstance(
+            anyLong(),
+            anyLong(),
+            anyLong(),
+            anyString(),
+            anyString(),
+            anyLong(),
+            any(),
+            any(),
+            anyString(),
+            anyLong(),
+            anyString(),
+            anyLong(),
+            any());
+    verify(worldManagementClient, times(1)).activatePreparedWorldInstance(1L, 10L, 1L);
+  }
+
+  @Test
   void runOwnedInitialLaunchRetryReconcilesAmbiguousActivationOnTheSameInstance() {
     StartSessionRequest request =
         new StartSessionRequest(
             1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
     AtomicReference<WorldInstanceLifecycleSnapshot> worldState = configureRunOwnedWorld(request);
-    doThrow(new IllegalStateException("activation response timed out"))
+    var transportFailure = Status.DEADLINE_EXCEEDED.asRuntimeException();
+    doThrow(transportFailure)
+        .doAnswer(invocation ->
+            net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse
+                .newBuilder()
+                .setWorldInstance(worldState.get())
+                .build())
         .when(worldManagementClient)
         .activatePreparedWorldInstance(1L, 10L, 1L);
 
@@ -519,6 +572,8 @@ class GameInstanceServiceImplTest {
             () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
 
     assertEquals("world activation authority unavailable", pending.getMessage());
+    assertEquals(RunOwnedWorldActivationUncertainException.class, pending.getClass());
+    assertEquals(transportFailure, pending.getCause());
     assertEquals("STARTING", store.get(10L).getStatus());
     assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
     assertNull(store.get(10L).getRunOwnedStartActiveEpoch());
@@ -532,8 +587,42 @@ class GameInstanceServiceImplTest {
     assertEquals(2L, resumed.activeLifecycleEpoch());
     assertEquals(1, store.size());
     assertEquals("RUNNING", store.get(10L).getStatus());
-    verify(worldManagementClient, times(1)).activatePreparedWorldInstance(1L, 10L, 1L);
+    verify(worldManagementClient, times(2)).activatePreparedWorldInstance(1L, 10L, 1L);
     verify(repository, never()).deleteById(10L);
+  }
+
+  @Test
+  void runOwnedInitialLaunchKeepsStartingAfterExplicitActivationRefusal() {
+    StartSessionRequest request =
+        new StartSessionRequest(
+            1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
+    configureRunOwnedWorld(request);
+    doReturn(
+            net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse
+                .newBuilder()
+                .setError(
+                    net.firedevops.firemud.shared.v1.ErrorDetail.newBuilder()
+                        .setCode("WORLD_ACTIVATION_REFUSED")
+                        .setMessage("activation refused")
+                        .build())
+                .build())
+        .when(worldManagementClient)
+        .activatePreparedWorldInstance(1L, 10L, 1L);
+
+    IllegalStateException refused =
+        assertThrows(
+            IllegalStateException.class,
+            () -> service.startRunOwnedInitialLaunch(request, launchEvidence(request)));
+
+    assertEquals(IllegalStateException.class, refused.getClass());
+    assertEquals("WORLD_ACTIVATION_REFUSED: activation refused", refused.getMessage());
+    assertEquals("STARTING", store.get(10L).getStatus());
+    assertEquals(1L, store.get(10L).getRunOwnedStartPreparingEpoch());
+    assertNull(store.get(10L).getRunOwnedStartActiveEpoch());
+    verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
+    var states = ArgumentCaptor.forClass(GameInstanceDto.class);
+    verify(stateService).saveState(states.capture());
+    assertEquals("STARTING", states.getValue().status());
   }
 
   @Test
@@ -669,14 +758,13 @@ class GameInstanceServiceImplTest {
         new StartSessionRequest(
             1L, 3L, RunOwnedInitialAdmissionLaunchEvidenceTestFixture.operationId(), 42L);
     AtomicReference<WorldInstanceLifecycleSnapshot> worldState = configureRunOwnedWorld(request);
-    doAnswer(
-            invocation ->
-                GetWorldInstanceLifecycleResponse.newBuilder()
-                    .setWorldInstance(
-                        worldState.get().toBuilder()
-                            .setPublishedReleaseBundleRef("prb:1:11:78")
-                            .build())
-                    .build())
+    doAnswer(invocation ->
+            GetWorldInstanceLifecycleResponse.newBuilder()
+                .setWorldInstance(
+                    worldState.get().toBuilder()
+                        .setPublishedReleaseBundleRef("prb:1:11:78")
+                        .build())
+                .build())
         .when(worldManagementClient)
         .getWorldInstanceLifecycle(anyLong(), anyLong());
 
@@ -1249,13 +1337,61 @@ class GameInstanceServiceImplTest {
 
     GameInstanceDto dto = service.stopSession(10L);
 
-    verify(stateService).deleteState(1L, 10L);
-    verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
-    verify(worldManagementClient)
+    var order = inOrder(stateService, worldManagementClient);
+    order.verify(stateService).deleteState(1L, 10L);
+    order.verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
+    order.verify(stateService).deleteState(1L, 10L);
+    order
+        .verify(worldManagementClient)
         .terminateWorldInstance(
             anyLong(), anyLong(), anyLong(), anyString(), eq("session stop requested"));
     assertEquals("STOPPED", dto.status());
     assertEquals("STOPPED", store.get(10L).getStatus());
+  }
+
+  @Test
+  void ordinaryStopRefusesFixtureBeforeAndAfterFirstAdmission() {
+    persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
+    when(repository.hasPendingRunOwnedFixtureAdmission(1L, 10L)).thenReturn(true, false);
+    when(repository.isRunOwnedFixtureAssociated(1L, 10L)).thenReturn(true);
+
+    LifecycleOutcomeException pending =
+        assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+
+    assertEquals("SESSION_INITIAL_ADMISSION_PENDING", pending.code());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never()).getWorldInstanceLifecycle(anyLong(), anyLong());
+    assertNull(store.get(10L).getRunOwnedStartRequestId());
+    assertNull(store.get(10L).getStopRequestId());
+
+    LifecycleOutcomeException committed =
+        assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+
+    assertEquals("FIXTURE_DRAIN_REQUIRED", committed.code());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    assertNull(store.get(10L).getStopRequestId());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService, worldManagementClient);
+  }
+
+  @Test
+  void ordinaryReplacementRefusesFixtureAfterFirstAdmission() {
+    StartSessionRequest request = new StartSessionRequest(2L, 3L, "cp-2", 42L);
+    GameInstance fixture = persistExisting(7L, 2L, "v1", null, 42L, "RUNNING");
+    when(repository.findFirstByTenantIdAndOwnerAccountIdAndStatus(2L, 42L, "RUNNING"))
+        .thenReturn(Optional.of(fixture));
+    when(repository.isRunOwnedFixtureAssociated(2L, 7L)).thenReturn(true);
+
+    LifecycleOutcomeException committed =
+        assertThrows(LifecycleOutcomeException.class, () -> service.startSession(request, true));
+
+    assertEquals("FIXTURE_DRAIN_REQUIRED", committed.code());
+    assertEquals("RUNNING", store.get(7L).getStatus());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
   }
 
   @Test
@@ -1273,7 +1409,10 @@ class GameInstanceServiceImplTest {
 
     assertEquals("STOPPED", dto.status());
     assertEquals("STOPPED", store.get(10L).getStatus());
-    verify(stateService).deleteState(1L, 10L);
+    var order = inOrder(stateService, worldManagementClient);
+    order.verify(stateService).deleteState(1L, 10L);
+    order.verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
+    order.verify(stateService).deleteState(1L, 10L);
     verify(worldManagementClient, never())
         .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
   }
@@ -1548,6 +1687,98 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void restartOfAlreadyStoppedSessionStillRestoresRunningState() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPED");
+
+    service.restartSession(10L);
+
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    verify(repository).findByTenantIdAndGameInstanceIdForUpdate(1L, 10L);
+    ArgumentCaptor<GameInstanceDto> restored = ArgumentCaptor.forClass(GameInstanceDto.class);
+    verify(stateService).saveState(restored.capture());
+    assertEquals("RUNNING", restored.getValue().status());
+  }
+
+  @Test
+  void stopRetryFinalizesRetainedStoppingAfterWorldConfirmedTermination() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenReturn(
+            worldLifecycleSnapshot(
+                "1",
+                "10",
+                3L,
+                WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED));
+
+    service.stopSession(10L);
+
+    assertEquals("STOPPED", store.get(10L).getStatus());
+    verify(stateService).deleteState(1L, 10L);
+    verify(stateService, never()).saveState(any(GameInstanceDto.class));
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
+  void stopRetryDispatchesAnOrdinaryStopInterruptedBeforeWorldWasCalled() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    UUID requestId = UUID.randomUUID();
+    store.get(10L).setStopRequestId(requestId);
+
+    assertEquals("STOPPED", service.stopSession(10L).status());
+
+    verify(stateService, times(2)).deleteState(1L, 10L);
+    verify(worldManagementClient)
+        .terminateWorldInstance(1L, 10L, 2L, "session-stop-" + requestId, "session stop requested");
+    assertNull(store.get(10L).getStopRequestId());
+    assertNull(store.get(10L).getStopExpectedActiveEpoch());
+  }
+
+  @Test
+  void stopRetryPreservesTheSameWorldRequestAfterDispatchBecameUncertain() {
+    persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
+    when(worldManagementClient.terminateWorldInstance(
+            eq(1L), eq(10L), eq(2L), anyString(), anyString()))
+        .thenThrow(new IllegalStateException("transport interrupted"))
+        .thenReturn(
+            TerminateWorldInstanceResponse.newBuilder()
+                .setWorldInstance(
+                    WorldInstanceLifecycleSnapshot.newBuilder()
+                        .setTenantId("1")
+                        .setGameInstanceId("10")
+                        .setLifecycleEpoch(3L)
+                        .setStatus(
+                            WorldInstanceLifecycleStatus
+                                .WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED))
+                .build());
+
+    assertThrows(IllegalStateException.class, () -> service.stopSession(10L));
+    UUID requestId = store.get(10L).getStopRequestId();
+    assertNotNull(requestId);
+    assertEquals(2L, store.get(10L).getStopExpectedActiveEpoch());
+
+    assertEquals("STOPPED", service.stopSession(10L).status());
+    verify(stateService, times(2)).deleteState(1L, 10L);
+    verify(worldManagementClient, times(2))
+        .terminateWorldInstance(1L, 10L, 2L, "session-stop-" + requestId, "session stop requested");
+  }
+
+  @Test
+  void retainedPredecessorStoppingDoesNotCreateANewWorldRequest() {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+
+    LifecycleOutcomeException pending =
+        assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+
+    assertEquals("WORLD_TERMINATION_IN_PROGRESS", pending.code());
+    assertEquals("STOPPING", store.get(10L).getStatus());
+    assertNull(store.get(10L).getStopRequestId());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
   void stopSessionFailsFastWhenStateDeleteFails() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
     doThrow(new IllegalStateException("redis down")).when(stateService).deleteState(1L, 10L);
@@ -1576,7 +1807,7 @@ class GameInstanceServiceImplTest {
 
     assertThrows(IllegalStateException.class, () -> service.stopSession(10L));
 
-    verify(stateService).deleteState(1L, 10L);
+    verify(stateService, times(2)).deleteState(1L, 10L);
     verify(stateService, never()).saveState(any(GameInstanceDto.class));
     assertEquals("STOPPING", store.get(10L).getStatus());
   }
@@ -1608,6 +1839,41 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void stopCompensationRetainsTheCurrentScriptPinInSqlAndProjection() {
+    persistExisting(10L, 1L, "v1", "old-patch", 42L, "RUNNING", 100L, 7L, "old-pin");
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenAnswer(invocation -> {
+          var current = store.get(10L);
+          current.setScriptPatchVersion("new-patch");
+          current.setScriptPinEpoch(8L);
+          current.setScriptPatchPinnedControlPlaneRequestId("new-pin");
+          return net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse
+              .newBuilder()
+              .setError(
+                  net.firedevops.firemud.shared.v1.ErrorDetail.newBuilder()
+                      .setCode("WORLD_LIFECYCLE_UNAVAILABLE")
+                      .setMessage("lifecycle read failed"))
+              .build();
+        });
+
+    assertThrows(IllegalStateException.class, () -> service.stopSession(10L));
+
+    var restored = store.get(10L);
+    assertEquals("RUNNING", restored.getStatus());
+    assertEquals("new-patch", restored.getScriptPatchVersion());
+    assertEquals(8L, restored.getScriptPinEpoch());
+    assertEquals("new-pin", restored.getScriptPatchPinnedControlPlaneRequestId());
+    ArgumentCaptor<GameInstanceDto> states = ArgumentCaptor.forClass(GameInstanceDto.class);
+    verify(stateService).saveState(states.capture());
+    assertEquals("RUNNING", states.getValue().status());
+    assertEquals("new-patch", states.getValue().scriptPatchVersion());
+    assertEquals(8L, states.getValue().scriptPinEpoch());
+    assertEquals("new-pin", states.getValue().scriptPinControlPlaneRequestId());
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
   void stopSessionUsesLifecycleAuthorityConstantWhenLifecycleReadTransportFails() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
     when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
@@ -1619,6 +1885,57 @@ class GameInstanceServiceImplTest {
     assertEquals("world lifecycle authority unavailable", error.getMessage());
     assertEquals("lifecycle read timed out", error.getCause().getMessage());
     assertEquals("RUNNING", store.get(10L).getStatus());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void stopRereadsOnlyTheSameRetainedRequestWhenWorldIsTerminating(boolean sameRequest) {
+    persistExisting(10L, 1L, "v1", null, 42L, "STOPPING");
+    UUID requestId = UUID.randomUUID();
+    store.get(10L).setStopRequestId(requestId);
+    when(worldManagementClient.getWorldInstanceLifecycle(1L, 10L))
+        .thenAnswer(invocation -> {
+          // Model a durable update between the initial snapshot and the World response.
+          store.get(10L).setStopExpectedActiveEpoch(7L);
+          if (!sameRequest) {
+            store.get(10L).setStopRequestId(UUID.randomUUID());
+          }
+          return GetWorldInstanceLifecycleResponse.newBuilder()
+              .setWorldInstance(
+                  WorldInstanceLifecycleSnapshot.newBuilder()
+                      .setTenantId("1")
+                      .setGameInstanceId("10")
+                      .setLifecycleEpoch(8L)
+                      .setStatus(
+                          WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATING))
+              .build();
+        });
+
+    if (sameRequest) {
+      when(worldManagementClient.terminateWorldInstance(
+              1L, 10L, 7L, "session-stop-" + requestId, "session stop requested"))
+          .thenReturn(
+              TerminateWorldInstanceResponse.newBuilder()
+                  .setWorldInstance(
+                      WorldInstanceLifecycleSnapshot.newBuilder()
+                          .setTenantId("1")
+                          .setGameInstanceId("10")
+                          .setLifecycleEpoch(9L)
+                          .setStatus(
+                              WorldInstanceLifecycleStatus
+                                  .WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED))
+                  .build());
+      assertEquals("STOPPED", service.stopSession(10L).status());
+      verify(worldManagementClient)
+          .terminateWorldInstance(
+              1L, 10L, 7L, "session-stop-" + requestId, "session stop requested");
+    } else {
+      LifecycleOutcomeException changed =
+          assertThrows(LifecycleOutcomeException.class, () -> service.stopSession(10L));
+      assertEquals("SESSION_STOP_CHANGED", changed.code());
+      verify(worldManagementClient, never())
+          .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+    }
   }
 
   @Test
@@ -1675,57 +1992,52 @@ class GameInstanceServiceImplTest {
 
   private void configureRepositoryPersistence() {
     when(repository.save(any(GameInstance.class)))
-        .thenAnswer(
-            invocation -> {
-              GameInstance input = invocation.getArgument(0);
-              if (input.getId() == null) {
-                input.setId(nextId.getAndIncrement());
-              }
-              store.put(input.getId(), copyOf(input));
-              return input;
-            });
+        .thenAnswer(invocation -> {
+          GameInstance input = invocation.getArgument(0);
+          if (input.getId() == null) {
+            input.setId(nextId.getAndIncrement());
+          }
+          store.put(input.getId(), copyOf(input));
+          return input;
+        });
     when(repository.findById(any(Long.class)))
-        .thenAnswer(
-            invocation -> {
-              Long id = invocation.getArgument(0);
-              GameInstance stored = store.get(id);
-              return stored == null ? Optional.empty() : Optional.of(copyOf(stored));
-            });
+        .thenAnswer(invocation -> {
+          Long id = invocation.getArgument(0);
+          GameInstance stored = store.get(id);
+          return stored == null ? Optional.empty() : Optional.of(copyOf(stored));
+        });
     when(repository.findByTenantIdAndRunOwnedStartRequestIdForUpdate(anyLong(), anyString()))
-        .thenAnswer(
-            invocation -> {
-              Long tenantId = invocation.getArgument(0);
-              String requestId = invocation.getArgument(1);
-              return store.values().stream()
-                  .filter(instance -> tenantId.equals(instance.getTenantId()))
-                  .filter(instance -> requestId.equals(instance.getRunOwnedStartRequestId()))
-                  .findFirst()
-                  .map(GameInstanceServiceImplTest::copyOf);
-            });
+        .thenAnswer(invocation -> {
+          Long tenantId = invocation.getArgument(0);
+          String requestId = invocation.getArgument(1);
+          return store.values().stream()
+              .filter(instance -> tenantId.equals(instance.getTenantId()))
+              .filter(instance -> requestId.equals(instance.getRunOwnedStartRequestId()))
+              .findFirst()
+              .map(GameInstanceServiceImplTest::copyOf);
+        });
     when(repository.findByTenantIdAndGameInstanceIdForUpdate(anyLong(), anyLong()))
-        .thenAnswer(
-            invocation -> {
-              Long tenantId = invocation.getArgument(0);
-              Long gameInstanceId = invocation.getArgument(1);
-              GameInstance stored = store.get(gameInstanceId);
-              return stored != null && tenantId.equals(stored.getTenantId())
-                  ? Optional.of(copyOf(stored))
-                  : Optional.empty();
-            });
+        .thenAnswer(invocation -> {
+          Long tenantId = invocation.getArgument(0);
+          Long gameInstanceId = invocation.getArgument(1);
+          GameInstance stored = store.get(gameInstanceId);
+          return stored != null && tenantId.equals(stored.getTenantId())
+              ? Optional.of(copyOf(stored))
+              : Optional.empty();
+        });
     when(repository.findFirstByTenantIdAndOwnerAccountIdAndStatus(
             any(Long.class), any(Long.class), any()))
-        .thenAnswer(
-            invocation -> {
-              Long tenantId = invocation.getArgument(0);
-              Long ownerAccountId = invocation.getArgument(1);
-              String status = invocation.getArgument(2);
-              return store.values().stream()
-                  .filter(instance -> tenantId.equals(instance.getTenantId()))
-                  .filter(instance -> ownerAccountId.equals(instance.getOwnerAccountId()))
-                  .filter(instance -> status.equals(instance.getStatus()))
-                  .findFirst()
-                  .map(GameInstanceServiceImplTest::copyOf);
-            });
+        .thenAnswer(invocation -> {
+          Long tenantId = invocation.getArgument(0);
+          Long ownerAccountId = invocation.getArgument(1);
+          String status = invocation.getArgument(2);
+          return store.values().stream()
+              .filter(instance -> tenantId.equals(instance.getTenantId()))
+              .filter(instance -> ownerAccountId.equals(instance.getOwnerAccountId()))
+              .filter(instance -> status.equals(instance.getStatus()))
+              .findFirst()
+              .map(GameInstanceServiceImplTest::copyOf);
+        });
     org.mockito.Mockito.doAnswer(
             invocation -> {
               Long id = invocation.getArgument(0);
@@ -1763,45 +2075,43 @@ class GameInstanceServiceImplTest {
 
   private void configureLaunchPreflight() {
     when(gameDesignClient.resolveLaunchDescriptor(any(Long.class), any(Long.class), any()))
-        .thenAnswer(
-            invocation ->
-                ResolveLaunchDescriptorResponse.newBuilder()
-                    .setLaunchDescriptor(
-                        net.firedevops.firemud.gamedesign.v1.LaunchDescriptor.newBuilder()
-                            .setLaunchDescriptorId("ld-" + invocation.getArgument(2, String.class))
-                            .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
-                            .setGameTemplateId(invocation.getArgument(1, Long.class))
-                            .setControlPlaneRequestId(invocation.getArgument(2, String.class))
-                            .setVersionId(11L)
-                            .setRuntimeFlagsJson("{}")
-                            .setGenerationConfigRevision("genrev-11")
-                            .setVersionStateEpoch(77L)
-                            .setReleaseBundleId(77L)
-                            .setPublishedReleaseBundleRef(OPAQUE_PUBLISHED_RELEASE_BUNDLE_REF)
-                            .build())
-                    .build());
+        .thenAnswer(invocation ->
+            ResolveLaunchDescriptorResponse.newBuilder()
+                .setLaunchDescriptor(
+                    net.firedevops.firemud.gamedesign.v1.LaunchDescriptor.newBuilder()
+                        .setLaunchDescriptorId("ld-" + invocation.getArgument(2, String.class))
+                        .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
+                        .setGameTemplateId(invocation.getArgument(1, Long.class))
+                        .setControlPlaneRequestId(invocation.getArgument(2, String.class))
+                        .setVersionId(11L)
+                        .setRuntimeFlagsJson("{}")
+                        .setGenerationConfigRevision("genrev-11")
+                        .setVersionStateEpoch(77L)
+                        .setReleaseBundleId(77L)
+                        .setPublishedReleaseBundleRef(OPAQUE_PUBLISHED_RELEASE_BUNDLE_REF)
+                        .build())
+                .build());
     when(gameDesignClient.resolveLaunchDescriptor(
             any(Long.class), any(Long.class), anyString(), any(AuthoredWorldSourceEvidence.class)))
-        .thenAnswer(
-            invocation -> {
-              long tenantId = invocation.getArgument(0, Long.class);
-              long gameTemplateId = invocation.getArgument(1, Long.class);
-              String controlPlaneRequestId = invocation.getArgument(2, String.class);
-              AuthoredWorldSourceEvidence sourceEvidence = invocation.getArgument(3);
-              LaunchDescriptor descriptor = runOwnedDescriptorOverride;
-              if (descriptor == null) {
-                descriptor =
-                    RunOwnedInitialAdmissionLaunchEvidenceTestFixture.create(
-                            new StartSessionRequest(
-                                tenantId, gameTemplateId, controlPlaneRequestId, 42L),
-                            sourceEvidence,
-                            runOwnedBundleRef(tenantId))
-                        .launchDescriptor();
-              }
-              return ResolveLaunchDescriptorResponse.newBuilder()
-                  .setLaunchDescriptor(descriptor)
-                  .build();
-            });
+        .thenAnswer(invocation -> {
+          long tenantId = invocation.getArgument(0, Long.class);
+          long gameTemplateId = invocation.getArgument(1, Long.class);
+          String controlPlaneRequestId = invocation.getArgument(2, String.class);
+          AuthoredWorldSourceEvidence sourceEvidence = invocation.getArgument(3);
+          LaunchDescriptor descriptor = runOwnedDescriptorOverride;
+          if (descriptor == null) {
+            descriptor =
+                RunOwnedInitialAdmissionLaunchEvidenceTestFixture.create(
+                        new StartSessionRequest(
+                            tenantId, gameTemplateId, controlPlaneRequestId, 42L),
+                        sourceEvidence,
+                        runOwnedBundleRef(tenantId))
+                    .launchDescriptor();
+          }
+          return ResolveLaunchDescriptorResponse.newBuilder()
+              .setLaunchDescriptor(descriptor)
+              .build();
+        });
     when(gameDesignClient.getPublishedReleaseBundle(any(Long.class), any(Long.class)))
         .thenReturn(
             GetPublishedReleaseBundleResponse.newBuilder()
@@ -2176,106 +2486,93 @@ class GameInstanceServiceImplTest {
             anyString(),
             anyLong(),
             any()))
-        .thenAnswer(
-            invocation ->
-                net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse.newBuilder()
-                    .setWorldInstance(
-                        net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
-                            .newBuilder()
-                            .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
-                            .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
-                            .setGameTemplateId("3")
-                            .setControlPlaneRequestId("cp")
-                            .setLaunchDescriptorId("ld-cp")
-                            .setVersionId("11")
-                            .setReleaseBundleId("77")
-                            .setGenerationConfigRevision("genrev-11")
-                            .setPublishedReleaseBundleRef(OPAQUE_PUBLISHED_RELEASE_BUNDLE_REF)
-                            .setVersionStateEpoch(77L)
-                            .setLifecycleEpoch(1L)
-                            .setStatus(
-                                net.firedevops.firemud.worldmanagement.v1
-                                    .WorldInstanceLifecycleStatus
-                                    .WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING)
-                            .build())
-                    .build());
+        .thenAnswer(invocation ->
+            net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse.newBuilder()
+                .setWorldInstance(
+                    net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
+                        .newBuilder()
+                        .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
+                        .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
+                        .setGameTemplateId("3")
+                        .setControlPlaneRequestId("cp")
+                        .setLaunchDescriptorId("ld-cp")
+                        .setVersionId("11")
+                        .setReleaseBundleId("77")
+                        .setGenerationConfigRevision("genrev-11")
+                        .setPublishedReleaseBundleRef(OPAQUE_PUBLISHED_RELEASE_BUNDLE_REF)
+                        .setVersionStateEpoch(77L)
+                        .setLifecycleEpoch(1L)
+                        .setStatus(
+                            net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus
+                                .WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING)
+                        .build())
+                .build());
     when(worldManagementClient.activatePreparedWorldInstance(anyLong(), anyLong(), anyLong()))
-        .thenAnswer(
-            invocation ->
-                net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse
-                    .newBuilder()
-                    .setWorldInstance(
-                        net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
-                            .newBuilder()
-                            .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
-                            .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
-                            .setGameTemplateId("3")
-                            .setControlPlaneRequestId("cp")
-                            .setLaunchDescriptorId("ld-cp")
-                            .setVersionId("11")
-                            .setReleaseBundleId("77")
-                            .setGenerationConfigRevision("genrev-11")
-                            .setPublishedReleaseBundleRef(OPAQUE_PUBLISHED_RELEASE_BUNDLE_REF)
-                            .setVersionStateEpoch(77L)
-                            .setLifecycleEpoch(2L)
-                            .setStatus(
-                                net.firedevops.firemud.worldmanagement.v1
-                                    .WorldInstanceLifecycleStatus
-                                    .WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE)
-                            .build())
-                    .build());
+        .thenAnswer(invocation ->
+            net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse
+                .newBuilder()
+                .setWorldInstance(
+                    net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
+                        .newBuilder()
+                        .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
+                        .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
+                        .setGameTemplateId("3")
+                        .setControlPlaneRequestId("cp")
+                        .setLaunchDescriptorId("ld-cp")
+                        .setVersionId("11")
+                        .setReleaseBundleId("77")
+                        .setGenerationConfigRevision("genrev-11")
+                        .setPublishedReleaseBundleRef(OPAQUE_PUBLISHED_RELEASE_BUNDLE_REF)
+                        .setVersionStateEpoch(77L)
+                        .setLifecycleEpoch(2L)
+                        .setStatus(
+                            net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus
+                                .WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE)
+                        .build())
+                .build());
     when(worldManagementClient.failPreparedWorldInstance(anyLong(), anyLong(), anyLong(), any()))
-        .thenAnswer(
-            invocation ->
-                net.firedevops.firemud.worldmanagement.v1.FailPreparedWorldInstanceResponse
-                    .newBuilder()
-                    .setWorldInstance(
-                        net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
-                            .newBuilder()
-                            .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
-                            .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
-                            .setLifecycleEpoch(2L)
-                            .setStatus(
-                                net.firedevops.firemud.worldmanagement.v1
-                                    .WorldInstanceLifecycleStatus
-                                    .WORLD_INSTANCE_LIFECYCLE_STATUS_FAILED_PRE_ACTIVATION)
-                            .build())
-                    .build());
+        .thenAnswer(invocation ->
+            net.firedevops.firemud.worldmanagement.v1.FailPreparedWorldInstanceResponse.newBuilder()
+                .setWorldInstance(
+                    net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
+                        .newBuilder()
+                        .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
+                        .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
+                        .setLifecycleEpoch(2L)
+                        .setStatus(
+                            net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus
+                                .WORLD_INSTANCE_LIFECYCLE_STATUS_FAILED_PRE_ACTIVATION)
+                        .build())
+                .build());
     when(worldManagementClient.getWorldInstanceLifecycle(anyLong(), anyLong()))
-        .thenAnswer(
-            invocation ->
-                net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse
-                    .newBuilder()
-                    .setWorldInstance(
-                        net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
-                            .newBuilder()
-                            .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
-                            .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
-                            .setLifecycleEpoch(2L)
-                            .setStatus(
-                                net.firedevops.firemud.worldmanagement.v1
-                                    .WorldInstanceLifecycleStatus
-                                    .WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE)
-                            .build())
-                    .build());
+        .thenAnswer(invocation ->
+            net.firedevops.firemud.worldmanagement.v1.GetWorldInstanceLifecycleResponse.newBuilder()
+                .setWorldInstance(
+                    net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
+                        .newBuilder()
+                        .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
+                        .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
+                        .setLifecycleEpoch(2L)
+                        .setStatus(
+                            net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus
+                                .WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE)
+                        .build())
+                .build());
     when(worldManagementClient.terminateWorldInstance(
             anyLong(), anyLong(), anyLong(), anyString(), anyString()))
-        .thenAnswer(
-            invocation ->
-                net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceResponse
-                    .newBuilder()
-                    .setWorldInstance(
-                        net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
-                            .newBuilder()
-                            .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
-                            .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
-                            .setLifecycleEpoch(4L)
-                            .setStatus(
-                                net.firedevops.firemud.worldmanagement.v1
-                                    .WorldInstanceLifecycleStatus
-                                    .WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED)
-                            .build())
-                    .build());
+        .thenAnswer(invocation ->
+            net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceResponse.newBuilder()
+                .setWorldInstance(
+                    net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot
+                        .newBuilder()
+                        .setTenantId(Long.toString(invocation.getArgument(0, Long.class)))
+                        .setGameInstanceId(Long.toString(invocation.getArgument(1, Long.class)))
+                        .setLifecycleEpoch(4L)
+                        .setStatus(
+                            net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus
+                                .WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED)
+                        .build())
+                .build());
   }
 
   private AtomicReference<WorldInstanceLifecycleSnapshot> configureRunOwnedWorld(
@@ -2295,43 +2592,40 @@ class GameInstanceServiceImplTest {
             anyString(),
             anyLong(),
             any()))
-        .thenAnswer(
-            invocation -> {
-              if (worldState.get() == null) {
-                worldState.set(
-                    runOwnedWorldSnapshot(
-                        request,
-                        invocation.getArgument(1, Long.class),
-                        1L,
-                        WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING,
-                        runOwnedBundleRef(request.tenantId())));
-              }
-              return PrepareWorldInstanceResponse.newBuilder()
-                  .setWorldInstance(worldState.get())
-                  .build();
-            });
+        .thenAnswer(invocation -> {
+          if (worldState.get() == null) {
+            worldState.set(
+                runOwnedWorldSnapshot(
+                    request,
+                    invocation.getArgument(1, Long.class),
+                    1L,
+                    WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING,
+                    runOwnedBundleRef(request.tenantId())));
+          }
+          return PrepareWorldInstanceResponse.newBuilder()
+              .setWorldInstance(worldState.get())
+              .build();
+        });
     when(worldManagementClient.getWorldInstanceLifecycle(anyLong(), anyLong()))
-        .thenAnswer(
-            invocation ->
-                GetWorldInstanceLifecycleResponse.newBuilder()
-                    .setWorldInstance(worldState.get())
-                    .build());
+        .thenAnswer(invocation ->
+            GetWorldInstanceLifecycleResponse.newBuilder()
+                .setWorldInstance(worldState.get())
+                .build());
     when(worldManagementClient.activatePreparedWorldInstance(anyLong(), anyLong(), anyLong()))
-        .thenAnswer(
-            invocation -> {
-              WorldInstanceLifecycleSnapshot active =
-                  runOwnedWorldSnapshot(
-                      request,
-                      invocation.getArgument(1, Long.class),
-                      invocation.getArgument(2, Long.class) + 1L,
-                      WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE,
-                      runOwnedBundleRef(request.tenantId()));
-              worldState.set(active);
-              return net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse
-                  .newBuilder()
-                  .setWorldInstance(active)
-                  .build();
-            });
+        .thenAnswer(invocation -> {
+          WorldInstanceLifecycleSnapshot active =
+              runOwnedWorldSnapshot(
+                  request,
+                  invocation.getArgument(1, Long.class),
+                  invocation.getArgument(2, Long.class) + 1L,
+                  WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE,
+                  runOwnedBundleRef(request.tenantId()));
+          worldState.set(active);
+          return net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse
+              .newBuilder()
+              .setWorldInstance(active)
+              .build();
+        });
     return worldState;
   }
 
@@ -2449,6 +2743,8 @@ class GameInstanceServiceImplTest {
         instance.getRunOwnedStartPublishedReleaseBundleRef());
     copy.setRunOwnedStartPreparingEpoch(instance.getRunOwnedStartPreparingEpoch());
     copy.setRunOwnedStartActiveEpoch(instance.getRunOwnedStartActiveEpoch());
+    copy.setStopRequestId(instance.getStopRequestId());
+    copy.setStopExpectedActiveEpoch(instance.getStopExpectedActiveEpoch());
     return copy;
   }
 

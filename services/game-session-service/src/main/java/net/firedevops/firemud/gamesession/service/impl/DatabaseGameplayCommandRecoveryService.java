@@ -12,10 +12,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.annotation.Profile;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
 @Service
+@Profile("!(installed-play-kind & installed-play-first-open-only & !prod & !production)")
 @ConditionalOnProperty(
     prefix = "firemud.database",
     name = "enabled",
@@ -46,21 +48,20 @@ public class DatabaseGameplayCommandRecoveryService implements GameplayCommandRe
   @EventListener(ApplicationReadyEvent.class)
   public void convergeAcceptedButUnstagedCommandsOnStartup() {
     Instant acceptedBefore = Instant.now();
-    gameplayCommandRecoveryExecutor.execute(
-        () -> {
-          try {
-            int recovered = convergeAcceptedButUnstagedCommands(acceptedBefore);
-            if (recovered > 0) {
-              logger.warn(
-                  "Re-enqueued {} accepted gameplay command(s) that were not staged before startup",
-                  recovered);
-            }
-          } catch (RuntimeException ex) {
-            logger.error(
-                "Unable to complete accepted gameplay command startup recovery; remaining commands stay retryable",
-                ex);
-          }
-        });
+    gameplayCommandRecoveryExecutor.execute(() -> {
+      try {
+        int recovered = convergeAcceptedButUnstagedCommands(acceptedBefore);
+        if (recovered > 0) {
+          logger.warn(
+              "Re-enqueued {} accepted gameplay command(s) that were not staged before startup",
+              recovered);
+        }
+      } catch (RuntimeException ex) {
+        logger.error(
+            "Unable to complete accepted gameplay command startup recovery; remaining commands stay retryable",
+            ex);
+      }
+    });
   }
 
   @Override
