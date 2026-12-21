@@ -1111,7 +1111,21 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalInitialPlayerLocationRequest placement,
       UUID regionId,
       long regionEpoch,
-      long executorFence) {}
+      long executorFence) {
+    public LiveMovementDispatch {
+      placement = copyPlacement(placement);
+    }
+
+    @Override
+    public CanonicalInitialPlayerLocationRequest placement() {
+      return copyPlacement(placement);
+    }
+
+    private static CanonicalInitialPlayerLocationRequest copyPlacement(
+        CanonicalInitialPlayerLocationRequest placement) {
+      return placement == null ? null : placement.toBuilder().build();
+    }
+  }
 
   private static TwoBindingProof installAndBridgeInternal(
       DSLContext dsl,
