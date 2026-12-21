@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
@@ -227,13 +228,47 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         assertThat(sqlImage()).isEqualTo(retainedRows);
         assertThat(physicalImage()).isEqualTo(retainedPhysical);
       }
-      var observed =
-          reader(Clock.fixed(Instant.ofEpochMilli(actual.admissionAtMillis()), ZoneOffset.UTC))
-              .readActualOriginalFinalAdmission(credential.selector(), "test");
+      var activeReader =
+          reader(Clock.fixed(Instant.ofEpochMilli(actual.admissionAtMillis()), ZoneOffset.UTC));
+      var observed = activeReader.readActualOriginalFinalAdmission(credential.selector(), "test");
       assertThat(observed.admissionAtMillis()).isEqualTo(actual.admissionAtMillis());
       assertThat(observed.continuityExpiresAtMillis())
           .isEqualTo(actual.continuityExpiresAtMillis());
       assertThat(observed.canonicalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+      var movementBinding =
+          activeReader.readMovementBinding(
+              credential.selector(), "test", actual.finalSessionSha256());
+      assertThat(movementBinding.identity()).isEqualTo(source.candidate().bindingIdentity());
+      assertThatThrownBy(
+              () -> activeReader.readMovementBinding(credential.selector(), "test", "0".repeat(64)))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessageContaining("same confirmed admission");
+      var movementExecutor =
+          new CanonicalMovementExecutor(new CanonicalMovementRootRepository(fixture.dsl()));
+      var world = mock(CanonicalMovementExecutor.World.class);
+      assertThatThrownBy(
+              () ->
+                  movementExecutor.executeAdmitted(
+                      movementBinding,
+                      "move-with-different-region",
+                      actor ->
+                          new CanonicalMovementPlan(
+                              actor.tenantId(),
+                              actor.gameInstanceId(),
+                              actor.namespaceId(),
+                              actor.playableStateScope(),
+                              actor.characterId(),
+                              UUID.randomUUID(),
+                              movementBinding.identity().regionEpoch().longValueExact(),
+                              1,
+                              actor.commandId(),
+                              1,
+                              0,
+                              2),
+                      world))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Movement plan differs from the admitted region");
+      verifyNoInteractions(world);
       var expiredReader =
           reader(
               Clock.fixed(

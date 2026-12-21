@@ -1,8 +1,11 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import java.math.BigInteger;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.CommandActor;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
@@ -15,11 +18,42 @@ final class CanonicalMovementExecutor {
     this.roots = Objects.requireNonNull(roots, "roots");
   }
 
+  WorldReceipt executeAdmitted(
+      MovementBinding binding,
+      String commandId,
+      Function<CommandActor, CanonicalMovementPlan> planner,
+      World world) {
+    var identity = binding.identity();
+    var command =
+        new CommandActor(
+            identity.tenantId(),
+            identity.gameInstanceId(),
+            commandId,
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.characterId());
+    var plan = resolvePlan(command, () -> planner.apply(command));
+    if (!identity.regionId().equals(plan.regionId())
+        || !identity.regionEpoch().equals(BigInteger.valueOf(plan.regionEpoch()))) {
+      throw new IllegalStateException("Movement plan differs from the admitted region");
+    }
+    return executePlan(plan, world);
+  }
+
   WorldReceipt execute(CommandActor command, Supplier<CanonicalMovementPlan> planner, World world) {
+    return executePlan(resolvePlan(command, planner), world);
+  }
+
+  private CanonicalMovementPlan resolvePlan(
+      CommandActor command, Supplier<CanonicalMovementPlan> planner) {
     var plan = roots.readRetained(command).map(RetainedMove::plan).orElseGet(planner);
     if (!command.equals(CommandActor.of(plan))) {
       throw new IllegalArgumentException("Movement plan differs from the admitted command actor");
     }
+    return plan;
+  }
+
+  private WorldReceipt executePlan(CanonicalMovementPlan plan, World world) {
     var root =
         roots
             .reserve(plan)

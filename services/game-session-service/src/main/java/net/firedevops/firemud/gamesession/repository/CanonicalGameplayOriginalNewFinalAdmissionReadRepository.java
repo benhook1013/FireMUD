@@ -99,6 +99,22 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
    */
   public FinalResult readActualOriginalFinalAdmission(
       Selector selector, String requestedNamespace) {
+    return readVerifiedFinalAdmission(selector, requestedNamespace).result();
+  }
+
+  /** Game Session-local actor identity for movement. The Account response omits it. */
+  MovementBinding readMovementBinding(
+      Selector selector, String requestedNamespace, String confirmedSessionSha256) {
+    var verified = readVerifiedFinalAdmission(selector, requestedNamespace);
+    if (!verified.source().ordinaryWorldSource()
+        || !verified.result().canonicalSessionSha256().equals(confirmedSessionSha256)) {
+      throw conflict("Movement requires the same confirmed admission and a World-placed actor");
+    }
+    return new MovementBinding(verified.source().candidate().bindingIdentity());
+  }
+
+  private VerifiedFinalAdmission readVerifiedFinalAdmission(
+      Selector selector, String requestedNamespace) {
     Objects.requireNonNull(selector, "Account selector required");
     if (!workloadNamespace.equals(requestedNamespace)) {
       throw conflict("Original NEW read namespace differs from the configured workload");
@@ -124,7 +140,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
           || !before.candidate().equals(after.candidate())) {
         throw unavailable("Original NEW retained SQL source changed during Redis readback");
       }
-      return result;
+      return new VerifiedFinalAdmission(result, after);
     } finally {
       wipe(physical);
     }
@@ -234,6 +250,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
                   candidate,
                   issuerAckOperationId,
                   sourceFingerprint,
+                  CanonicalGameplayRegionRuntimeStatusRepository.HUMAN_CAPTURE_SOURCE_KIND.equals(
+                      requiredText(regionRow, "world_source_kind")),
                   new FinalReceipt(
                       requiredText(transition, "original_new_final_session_sha256"),
                       requiredLong(transition, "original_new_admission_at_ms"),
@@ -254,7 +272,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
             Map.of(
                 "sqlSource", rows.fingerprint(),
                 "issuerAcknowledgementSha256", issuerAck.digest()));
-    return new SourceSnapshot(rows.candidate(), fingerprint, rows.finalReceipt());
+    return new SourceSnapshot(
+        rows.candidate(), fingerprint, rows.ordinaryWorldSource(), rows.finalReceipt());
   }
 
   private static AccountGameplayAdmissionLeaseEvidence requireOriginalSources(
@@ -1170,6 +1189,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       CanonicalGameplayOriginalNewCandidate candidate,
       UUID issuerAckOperationId,
       String fingerprint,
+      boolean ordinaryWorldSource,
       FinalReceipt finalReceipt) {}
 
   private record FinalReceipt(
@@ -1181,5 +1201,20 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   private record SourceSnapshot(
       CanonicalGameplayOriginalNewCandidate candidate,
       String fingerprint,
+      boolean ordinaryWorldSource,
       FinalReceipt finalReceipt) {}
+
+  private record VerifiedFinalAdmission(FinalResult result, SourceSnapshot source) {}
+
+  static final class MovementBinding {
+    private final CanonicalGameplayBindingIdentity identity;
+
+    private MovementBinding(CanonicalGameplayBindingIdentity identity) {
+      this.identity = identity;
+    }
+
+    CanonicalGameplayBindingIdentity identity() {
+      return identity;
+    }
+  }
 }
