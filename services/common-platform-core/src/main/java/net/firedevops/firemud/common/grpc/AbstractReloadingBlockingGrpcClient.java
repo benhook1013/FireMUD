@@ -242,9 +242,15 @@ public abstract class AbstractReloadingBlockingGrpcClient<TStub extends Abstract
 
   @Override
   public void close() throws IOException {
+    closeWithLifecycle(() -> {});
+  }
+
+  /** Updates client-specific flags atomically with closure before waiting for watcher callbacks. */
+  protected final void closeWithLifecycle(Runnable markClientClosed) throws IOException {
     TlsCertificateWatcher watcherToClose;
     ChannelGeneration generationToRetire;
     synchronized (this) {
+      markClientClosed.run();
       closed = true;
       explicitlyInitialized = false;
       watcherToClose = watcher;
