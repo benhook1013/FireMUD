@@ -184,7 +184,7 @@ class GameSessionWebSocketHandlerIntegrationTest {
   private GameplayAdmissionPointerEventRepository gameplayAdmissionPointerEventRepository;
 
   private final ConcurrentMap<String, Object> firstPartyConnectStore = new ConcurrentHashMap<>();
-  private final ConcurrentMap<String, java.util.LinkedHashSet<Object>> redisSetStore =
+  private final ConcurrentMap<String, java.util.Set<Object>> redisSetStore =
       new ConcurrentHashMap<>();
 
   @BeforeEach
@@ -224,7 +224,9 @@ class GameSessionWebSocketHandlerIntegrationTest {
             invocation -> {
               redisSetStore
                   .computeIfAbsent(
-                      invocation.getArgument(0), ignored -> new java.util.LinkedHashSet<>())
+                      invocation.getArgument(0),
+                      ignored ->
+                          java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<>()))
                   .add(invocation.getArgument(1));
               return 1L;
             })
@@ -232,8 +234,7 @@ class GameSessionWebSocketHandlerIntegrationTest {
         .add(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
     org.mockito.Mockito.doAnswer(
             invocation -> {
-              java.util.LinkedHashSet<Object> members =
-                  redisSetStore.get(invocation.getArgument(0));
+              java.util.Set<Object> members = redisSetStore.get(invocation.getArgument(0));
               if (members == null) {
                 return 0L;
               }
@@ -243,8 +244,14 @@ class GameSessionWebSocketHandlerIntegrationTest {
         .remove(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
     when(redisSetOperations.members(org.mockito.ArgumentMatchers.anyString()))
         .thenAnswer(invocation -> {
-          java.util.LinkedHashSet<Object> members = redisSetStore.get(invocation.getArgument(0));
-          return members == null ? java.util.Set.of() : new java.util.LinkedHashSet<>(members);
+          java.util.Set<Object> members = redisSetStore.get(invocation.getArgument(0));
+          if (members == null) {
+            return java.util.Set.of();
+          }
+          // The synchronized set also uses this monitor for add and remove.
+          synchronized (members) {
+            return new java.util.LinkedHashSet<>(members);
+          }
         });
     when(moderationPolicyClient.evaluateGameplayAdmission(
             org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyString()))
