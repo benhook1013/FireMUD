@@ -296,6 +296,26 @@ class AccountCharacterCreateSourceResolverTest {
   }
 
   @Test
+  void sameSubmissionWithIndependentReadCorrelationsCanUseTheImmutableWinner() {
+    var retained = intent(resolver.resolvePublicProduction(NAMESPACE, principal, OPAQUE_SCOPE));
+    var independentlyResolved =
+        resolver.resolvePublicProduction(NAMESPACE, principal, OPAQUE_SCOPE);
+    var competing =
+        new AccountCharacterCreateIntent(
+            retained.operationId(),
+            retained.createCharacterRequestId(),
+            retained.connectScopeId(),
+            retained.accountId(),
+            independentlyResolved.actionBytes(),
+            CharacterCreateOperatorActionCodec.mutationDigest(independentlyResolved.actionBytes()),
+            independentlyResolved.originalSourceReadback());
+
+    assertThat(retained.sameBinding(competing)).isFalse();
+    assertThat(retained.sameCompetingSubmission(competing)).isTrue();
+    resolver.requireExactOriginalSource(retained);
+  }
+
+  @Test
   void historicalRereadUsesExactOriginalRequestAndFullBytesWithoutScopeOrClockRefresh()
       throws Exception {
     var resolved = resolver.resolvePublicProduction(NAMESPACE, principal, OPAQUE_SCOPE);
