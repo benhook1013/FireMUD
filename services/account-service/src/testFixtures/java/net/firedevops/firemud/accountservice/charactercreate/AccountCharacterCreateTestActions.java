@@ -18,14 +18,13 @@ public final class AccountCharacterCreateTestActions {
         Objects.requireNonNull(
             AccountCharacterCreateTestActions.class.getResourceAsStream(
                 "/charactercreate/public-action.json"))) {
-      String raw =
-          new String(input.readAllBytes(), StandardCharsets.UTF_8)
-              .strip()
-              .replace(
-                  "\"targetNamespace\":\"firemud\"", "\"targetNamespace\":\"" + namespace + "\"")
-              .replace("a4000000-0000-4000-8000-000000000001", accountId.toString())
-              .replace("a1000000-0000-4000-8000-000000000001", tenantId.toString())
-              .replace("2026-10-11T12:39:56.987654321Z", expiresAt.toString());
+      String raw = new String(input.readAllBytes(), StandardCharsets.UTF_8).strip();
+      raw =
+          substitute(
+              raw, "\"targetNamespace\":\"firemud\"", "\"targetNamespace\":\"" + namespace + "\"");
+      raw = substitute(raw, "a4000000-0000-4000-8000-000000000001", accountId.toString());
+      raw = substitute(raw, "a1000000-0000-4000-8000-000000000001", tenantId.toString());
+      raw = substitute(raw, "2026-10-11T12:39:56.987654321Z", expiresAt.toString());
       byte[] bytes = raw.getBytes(StandardCharsets.UTF_8);
       return new AccountCharacterCreateIntent(
           UUID.randomUUID(),
@@ -38,5 +37,12 @@ public final class AccountCharacterCreateTestActions {
     } catch (IOException failure) {
       throw new IllegalStateException("Controlled CHARACTER_CREATE fixture unavailable", failure);
     }
+  }
+
+  private static String substitute(String raw, String marker, String value) {
+    if (!raw.contains(marker)) {
+      throw new IllegalStateException("Fixture marker missing: " + marker);
+    }
+    return raw.replace(marker, value);
   }
 }

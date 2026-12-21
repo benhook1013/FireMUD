@@ -468,6 +468,8 @@ public final class DraftAuthorizationFenceRepository {
     }
   }
 
+  // V1051 fences source mutations while a CHARACTER_CREATE protection remains unsettled.
+  // Disclosure preparation and admission use their separate guards.
   private boolean hasPendingCharacterCreateProtection(List<SourceEvidence> sources) {
     for (SourceEvidence source : sources) {
       if (!dsl.fetch(
