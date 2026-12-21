@@ -42,6 +42,9 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @Testcontainers(disabledWithoutDocker = false)
 @SuppressWarnings("resource")
 class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
+  private static final int INSTALLED_CATALOG_EPOCH = 8;
+  private static final int NEXT_FIXTURE_CATALOG_EPOCH = INSTALLED_CATALOG_EPOCH + 1;
+
   @Container
   static PostgreSQLContainer<?> postgres =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
@@ -75,7 +78,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       var evidence = f.owner().read(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(6);
+      assertThat(catalog.catalogEpoch()).isEqualTo(INSTALLED_CATALOG_EPOCH);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -204,12 +207,17 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
       assertThat(f.jsonRows("zone")).isEqualTo(zoneBefore);
       assertThat(f.jsonRows("instance")).isEqualTo(instanceBefore);
+      var historyAfter =
+          f.dsl.fetch(
+              "SELECT to_jsonb(h)::text, version FROM"
+                  + " flyway_schema_history_world_management_service h ORDER BY installed_rank");
+      assertThat(historyAfter.getValues(0, String.class))
+          .startsWith(historyBefore.toArray(String[]::new));
       assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(h)::text FROM flyway_schema_history_world_management_service h WHERE version IS DISTINCT FROM '1046' AND version IS DISTINCT FROM '1047' AND version IS DISTINCT FROM '1048' AND version IS DISTINCT FROM '1049' AND version IS DISTINCT FROM '1050' AND version IS DISTINCT FROM '1070' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .isEqualTo(historyBefore);
+              historyAfter
+                  .getValues(1, String.class)
+                  .subList(historyBefore.size(), historyAfter.size()))
+          .containsExactly("1046", "1047", "1048", "1049", "1050", "1070", "1071", "1072");
       f.owner().read(request());
       assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
       assertThat(f.count("world_instance")).isZero();
@@ -316,7 +324,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
         migration(f.source, f.schema, null).migrate();
         Request read = request();
         var original = f.owner().read(read);
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(6);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(INSTALLED_CATALOG_EPOCH);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(
                 fact ->
@@ -368,7 +376,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(6);
+      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(INSTALLED_CATALOG_EPOCH);
     }
   }
 
@@ -543,14 +551,18 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       Request read = request();
       var original = f.owner().read(read);
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(INSTALLED_CATALOG_EPOCH);
       // Controlled owner-local revision installation, not a runtime catalog mutation API.
       f.dsl.execute(
           "INSERT INTO world_runtime_family_classification VALUES"
               + " ('region_instance.name','region_instance','name','RUNTIME_PAYLOAD','S3','REQUIRED_TOPOLOGY')");
       f.dsl.execute(
-          "INSERT INTO world_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-              + " SELECT 7,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM"
-              + " (SELECT world_runtime_family_catalog_bytes(7) AS bytes) revised");
+          "INSERT INTO"
+              + " world_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
+              + " SELECT ?,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (SELECT"
+              + " world_runtime_family_catalog_bytes(?) AS bytes) revised",
+          NEXT_FIXTURE_CATALOG_EPOCH,
+          NEXT_FIXTURE_CATALOG_EPOCH);
       assertThatThrownBy(() -> f.owner().readExact(read))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(read))
@@ -563,9 +575,10 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
                   .get(0, byte[].class))
           .isEqualTo(WorldRuntimeFamilyCatalogCodec.evidenceBytes(original));
       var revised = f.owner().read(request());
-      assertThat(revised.catalog().catalogEpoch()).isEqualTo(7);
+      assertThat(revised.catalog().catalogEpoch()).isEqualTo(NEXT_FIXTURE_CATALOG_EPOCH);
       assertThat(revised.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(7);
+      assertThat(f.count("world_runtime_family_catalog_epoch"))
+          .isEqualTo(NEXT_FIXTURE_CATALOG_EPOCH);
     }
   }
 
