@@ -17,7 +17,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * repository does not register a service endpoint or establish the caller's authority.
  */
 public final class WorldPlayerMovementRepository {
-  private static final String ACTIVE_LOCATIONS =
+  private static final String ACTIVE_LOCATION_TABLES =
       """
       FROM character_location l
       JOIN world_instance w ON w.id = l.world_instance_id AND w.status = 'ACTIVE'
@@ -28,6 +28,9 @@ public final class WorldPlayerMovementRepository {
           AND a.playable_state_namespace_id = l.playable_state_namespace_id
           AND a.playable_state_scope = l.playable_state_scope
           AND a.canonical_version_id = l.canonical_version_id
+      """;
+  private static final String LOCATION_SCOPE =
+      """
       WHERE l.canonical_tenant_id = ? AND l.canonical_game_instance_id = ?
           AND l.playable_state_namespace_id = ? AND l.playable_state_scope = ?
       """;
@@ -45,10 +48,30 @@ public final class WorldPlayerMovementRepository {
   }
 
   public Optional<Location> read(Actor actor) {
+    return readCurrentLocation(actor).map(CurrentLocation::location);
+  }
+
+  /** Reads the current room and its movement authority coordinates in one World snapshot. */
+  public Optional<CurrentLocation> readCurrentLocation(Actor actor) {
     var scope = actor.scope();
     return dsl.fetchOptional(
-            "SELECT l.runtime_room_instance_id, l.row_version "
-                + ACTIVE_LOCATIONS
+            """
+            SELECT l.runtime_room_instance_id, l.row_version, l.active_lifecycle_epoch,
+                   region.operational_region_id
+            """
+                + ACTIVE_LOCATION_TABLES
+                + """
+                JOIN world_canonical_instance_topology_identity mapping
+                  ON mapping.world_instance_id = w.id AND mapping.family = 'ROOM'
+                  AND mapping.canonical_game_instance_id = l.canonical_game_instance_id
+                  AND mapping.runtime_room_instance_id = l.runtime_room_instance_id
+                JOIN room_instance room ON room.id = mapping.runtime_row_id
+                  AND room.room_instance_row_id = l.runtime_room_instance_id
+                  AND room.tenant_id = w.tenant_id AND room.game_instance_id = w.game_instance_id
+                JOIN region_instance region ON region.id = room.region_instance_id
+                  AND region.world_instance_id = w.id AND region.operational_region_id IS NOT NULL
+                """
+                + LOCATION_SCOPE
                 + " AND l.character_id = ?",
             scope.tenantId(),
             scope.gameInstanceId(),
@@ -57,9 +80,12 @@ public final class WorldPlayerMovementRepository {
             actor.characterId())
         .map(
             row ->
-                new Location(
-                    row.get("runtime_room_instance_id", Long.class),
-                    row.get("row_version", Long.class)));
+                new CurrentLocation(
+                    new Location(
+                        row.get("runtime_room_instance_id", Long.class),
+                        row.get("row_version", Long.class)),
+                    row.get("operational_region_id", UUID.class),
+                    row.get("active_lifecycle_epoch", Long.class)));
   }
 
   public List<UUID> listOccupants(Scope scope, long roomInstanceId, UUID after, int limit) {
@@ -68,7 +94,8 @@ public final class WorldPlayerMovementRepository {
     }
     return dsl.fetch(
             "SELECT l.character_id "
-                + ACTIVE_LOCATIONS
+                + ACTIVE_LOCATION_TABLES
+                + LOCATION_SCOPE
                 + """
                    AND l.runtime_room_instance_id = ?
                    AND (CAST(? AS UUID) IS NULL OR l.character_id > CAST(? AS UUID))
@@ -181,6 +208,8 @@ public final class WorldPlayerMovementRepository {
       }
     }
   }
+
+  public record CurrentLocation(Location location, UUID operationalRegionId, long lifecycleEpoch) {}
 
   public record Move(
       Actor actor,

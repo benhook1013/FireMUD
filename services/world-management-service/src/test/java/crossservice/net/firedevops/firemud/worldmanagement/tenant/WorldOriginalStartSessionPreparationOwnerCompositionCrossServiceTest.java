@@ -4144,7 +4144,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var characterId = UUID.fromString(placement.getCharacterUuid());
     var actor = new WorldPlayerMovementRepository.Actor(scope, characterId);
     var movement = new WorldPlayerMovementRepository(world.dsl(), world.manager());
-    var from = movement.read(actor).orElseThrow();
+    var startingLocation = movement.readCurrentLocation(actor).orElseThrow();
+    assertThat(startingLocation.operationalRegionId()).isEqualTo(regionId);
+    assertThat(startingLocation.lifecycleEpoch()).isEqualTo(placement.getActiveLifecycleEpoch());
+    var from = startingLocation.location();
     long destination =
         world
             .dsl()
@@ -4211,6 +4214,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(replayedRoot.requestDigest()).isEqualTo(root.requestDigest());
     assertThat(replayedRoot.applied()).isTrue();
     assertThat(movement.read(actor)).contains(current);
+    assertThat(movement.readCurrentLocation(actor))
+        .contains(
+            new WorldPlayerMovementRepository.CurrentLocation(
+                current, regionId, startingLocation.lifecycleEpoch()));
     assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
         .doesNotContain(characterId);
     assertThat(movement.listOccupants(scope, destination, null, 10)).contains(characterId);
