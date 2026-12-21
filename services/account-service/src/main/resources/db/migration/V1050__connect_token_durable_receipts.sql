@@ -106,7 +106,7 @@ BEGIN
         END IF;
         RETURN NEW;
     END IF;
-    IF op.status NOT IN ('COMMITTED', 'FAILED') OR op.reconciliation_blocked
+    IF op.status NOT IN ('COMMITTED', 'FAILED', 'ABORTED') OR op.reconciliation_blocked
        OR clock_timestamp() < op.response_recovery_expires_at THEN
         RAISE EXCEPTION 'Connect response is held or within recovery horizon' USING ERRCODE = '23514';
     END IF;

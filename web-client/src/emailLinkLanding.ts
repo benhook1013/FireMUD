@@ -125,18 +125,20 @@ let page = {
 
 const subscribers = new Set<() => void>();
 
-function handleEmailLinkNavigation(): void {
-  const { pathname, hash, search } = window.location;
-  // A single history traversal can emit both popstate and hashchange. Do not
-  // replace the captured route when the second event sees the scrubbed URL.
-  if (pathname === page.pathname && !hash && !search) return;
-
+function captureCurrentEmailLinkPage(): void {
   page = {
-    pathname,
+    pathname: window.location.pathname,
     route: captureEmailLinkLanding(window.location, window.history),
     revision: page.revision + 1,
   };
   subscribers.forEach((update) => update());
+}
+
+function handleEmailLinkHashChange(): void {
+  const { pathname, hash, search } = window.location;
+  // A hashchange paired with popstate can see the address already scrubbed.
+  if (pathname === page.pathname && !hash && !search) return;
+  captureCurrentEmailLinkPage();
 }
 
 export function readEmailLinkPage() {
@@ -145,16 +147,17 @@ export function readEmailLinkPage() {
 
 export function subscribeToEmailLinkPage(update: () => void) {
   if (subscribers.size === 0) {
-    window.addEventListener('popstate', handleEmailLinkNavigation);
-    window.addEventListener('hashchange', handleEmailLinkNavigation);
+    // Traversal is a new entry even when it has the same scrubbed address.
+    window.addEventListener('popstate', captureCurrentEmailLinkPage);
+    window.addEventListener('hashchange', handleEmailLinkHashChange);
   }
   subscribers.add(update);
-  handleEmailLinkNavigation();
+  handleEmailLinkHashChange();
   return () => {
     subscribers.delete(update);
     if (subscribers.size === 0) {
-      window.removeEventListener('popstate', handleEmailLinkNavigation);
-      window.removeEventListener('hashchange', handleEmailLinkNavigation);
+      window.removeEventListener('popstate', captureCurrentEmailLinkPage);
+      window.removeEventListener('hashchange', handleEmailLinkHashChange);
     }
   };
 }
