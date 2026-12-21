@@ -52,7 +52,8 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
       }
       try (var p =
           c.prepareStatement(
-              "SELECT to_jsonb(s)::text || '/' || xmin::text FROM account_draft_authorization_source_locks s WHERE source_key=?")) {
+              "SELECT to_jsonb(s)::text || '/' || xmin::text FROM"
+                  + " account_draft_authorization_source_locks s WHERE source_key=?")) {
         p.setString(1, existing);
         try (var result = p.executeQuery()) {
           assertThat(result.next()).isTrue();
@@ -76,7 +77,8 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
                 postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
         var p =
             c.prepareStatement(
-                "SELECT to_jsonb(s)::text || '/' || xmin::text FROM account_draft_authorization_source_locks s WHERE source_key=?")) {
+                "SELECT to_jsonb(s)::text || '/' || xmin::text FROM"
+                    + " account_draft_authorization_source_locks s WHERE source_key=?")) {
       p.setString(1, existing);
       try (var result = p.executeQuery()) {
         assertThat(result.next()).isTrue();
@@ -127,7 +129,9 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
     String digest = "a".repeat(64);
     execute(
         c,
-        "INSERT INTO account_character_create_intents(operation_id,target_namespace,account_uuid,tenant_uuid,request_id,connect_scope_id,purpose,action_bytes,mutation_digest,original_source_readback) VALUES (?,'proof',?,?,?,'scope','CHARACTER_CREATE',?,?,?)",
+        "INSERT INTO"
+            + " account_character_create_intents(operation_id,target_namespace,account_uuid,tenant_uuid,request_id,connect_scope_id,purpose,action_bytes,mutation_digest,original_source_readback)"
+            + " VALUES (?,'proof',?,?,?,'scope','CHARACTER_CREATE',?,?,?)",
         operation,
         account,
         tenant,
@@ -137,7 +141,9 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
         source);
     execute(
         c,
-        "INSERT INTO account_character_create_protections(protection_id,operation_id,membership_snapshot,entitlement_snapshot) VALUES (?,?,?,?)",
+        "INSERT INTO"
+            + " account_character_create_protections(protection_id,operation_id,membership_snapshot,entitlement_snapshot)"
+            + " VALUES (?,?,?,?)",
         protection,
         operation,
         member,
@@ -146,7 +152,8 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
     Instant acquired;
     try (var p =
         c.prepareStatement(
-            "SELECT protection_fence,acquired_at FROM account_character_create_protections WHERE protection_id=?")) {
+            "SELECT protection_fence,acquired_at FROM account_character_create_protections WHERE"
+                + " protection_id=?")) {
       p.setObject(1, protection);
       try (var rs = p.executeQuery()) {
         assertThat(rs.next()).isTrue();
@@ -236,7 +243,9 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
       throws SQLException {
     execute(
         c,
-        "INSERT INTO account_character_create_settlements(protection_id,protection_fence,operation_id,original_membership_snapshot,original_entitlement_snapshot,original_action,original_source_readback,entity_terminal_id,entity_terminal_fence,outcome,terminal_bytes,terminal_digest) VALUES (?,?,?,?,?,?,?,?,?, 'COMMITTED',?, 'sha256:' || encode(sha256(?),'hex'))",
+        "INSERT INTO"
+            + " account_character_create_settlements(protection_id,protection_fence,operation_id,original_membership_snapshot,original_entitlement_snapshot,original_action,original_source_readback,entity_terminal_id,entity_terminal_fence,outcome,terminal_bytes,terminal_digest)"
+            + " VALUES (?,?,?,?,?,?,?,?,?,?,?, 'sha256:' || encode(sha256(?),'hex'))",
         f.protection(),
         f.fence(),
         f.operation(),
@@ -246,6 +255,11 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
         f.original().getOriginalSourceReadback().toByteArray(),
         UUID.fromString(t.getTerminalId()),
         t.getTerminalFence(),
+        switch (t.getOutcome()) {
+          case ENTITY_CHARACTER_CREATE_OUTCOME_COMMITTED -> "COMMITTED";
+          case ENTITY_CHARACTER_CREATE_OUTCOME_ABORTED -> "ABORTED";
+          default -> throw new IllegalArgumentException("Unexpected controlled terminal outcome");
+        },
         bytes,
         bytes);
   }
@@ -293,6 +307,21 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
                   "DELETE FROM account_character_create_settlements WHERE protection_id=?",
                   f.protection()))
           .isInstanceOf(SQLException.class);
+    }
+  }
+
+  @Test
+  void exactAbortedTerminalReleasesItsOriginalSourceHold() throws Exception {
+    try (var c = connection()) {
+      var f = fixture(c);
+      var aborted =
+          terminal(f).toBuilder()
+              .setOutcome(EntityCharacterCreateOutcome.ENTITY_CHARACTER_CREATE_OUTCOME_ABORTED)
+              .clearCharacterId()
+              .setAbortRequestId(UUID.randomUUID().toString())
+              .build();
+      settle(c, f, aborted, aborted.toByteArray());
+      sourceWriteBoundary(c, f);
     }
   }
 
