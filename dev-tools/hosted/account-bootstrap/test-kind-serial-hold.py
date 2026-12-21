@@ -11,7 +11,7 @@ from itertools import chain, repeat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 from kind_application_custody import FixtureCustodyUnavailable, FixtureInstallationCustody
@@ -418,6 +418,7 @@ class SerialHoldTest(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_failed_post_open_receiver_never_starts_owner_stage(self):
+        owner_stage = Mock()
         artifact = b"exact installed fixture"
         digest = "sha256:" + sha256(artifact).hexdigest()
         first_open = ("op", digest, "committed")
@@ -433,8 +434,9 @@ class SerialHoldTest(unittest.TestCase):
                     path, custody, artifact, operation_id="op", digest=digest,
                     verify_installation=lambda *_: None, verify_terminal=lambda: first_open,
                     after_terminal=lambda _: None,
-                    after_receiver=lambda _: self.fail("must not start owner stage"),
+                    after_receiver=owner_stage,
                 )
+            owner_stage.assert_not_called()
 
     def test_owner_failure_or_currentness_loss_never_returns_terminal_success(self):
         artifact = b"exact installed fixture"

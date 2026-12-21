@@ -153,17 +153,12 @@ class RunOwnedFixtureOwnerCompositionCrossServiceTest extends TestDataSeederInte
             Set.of(rpc.getFullMethodName()),
             new net.firedevops.firemud.gamedesign.service.impl.TenantIdentityGrpcService(
                 creationRepository, NAMESPACE));
-    try (var accountPostgres = new PostgreSQLContainer<>(TestContainerImages.postgres())) {
+    try (var accountPostgres = new PostgreSQLContainer<>(TestContainerImages.postgres());
+        var client =
+            fixtureIdentityClient(
+                fixture, accountLeaf.certificate(), accountLeaf.privateKey(), server, channels)) {
       accountPostgres.start();
       var account = composedOwnerDatabase(accountPostgres, "account-service", "account_service");
-      var endpoints = new ServiceEndpointsProperties();
-      endpoints.setGameDesignService("127.0.0.1:" + server.getPort());
-      var client =
-          new GameDesignFreshTenantIdentityClient(
-              endpoints,
-              fixedReadTls(fixture, accountLeaf.certificate(), accountLeaf.privateKey()),
-              composedChannelFactory(channels),
-              NAMESPACE);
       client.init();
       var dsl = account.dsl();
       var identity = new FreshTenantIdentityAssociationRepository(dsl, NAMESPACE);
@@ -977,6 +972,21 @@ class RunOwnedFixtureOwnerCompositionCrossServiceTest extends TestDataSeederInte
       context.close();
       throw failure;
     }
+  }
+
+  private GameDesignFreshTenantIdentityClient fixtureIdentityClient(
+      Fixture fixture,
+      Path certificate,
+      Path key,
+      Server server,
+      java.util.List<ManagedChannel> channels) {
+    var endpoints = new ServiceEndpointsProperties();
+    endpoints.setGameDesignService("127.0.0.1:" + server.getPort());
+    return new GameDesignFreshTenantIdentityClient(
+        endpoints,
+        fixedReadTls(fixture, certificate, key),
+        composedChannelFactory(channels),
+        NAMESPACE);
   }
 
   private CommonGrpcClientProperties fixedReadTls(Fixture fixture, Path certificate, Path key) {
