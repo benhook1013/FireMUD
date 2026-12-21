@@ -398,11 +398,10 @@ class AccountTenantCreationSourceOrderPostgresIntegrationTest {
               draft.inputDigest(),
               draft.canonicalBytes(),
               new byte[] {12});
-      c.tx(
-          () -> {
-            draftRepository.recordOwnerReadback(draft, readback);
-            return null;
-          });
+      c.tx(() -> {
+        draftRepository.recordOwnerReadback(draft, readback);
+        return null;
+      });
       settled++;
       if (settled < required.size()) {
         assertThat(c.tx(() -> draftRepository.sourceMutationPermitted(change))).isFalse();
@@ -411,20 +410,18 @@ class AccountTenantCreationSourceOrderPostgresIntegrationTest {
     }
     assertThat(c.tx(() -> draftRepository.sourceMutationPermitted(change))).isTrue();
     assertWriterGateAllowed(c, "ISSUER:firemud-account-service");
-    c.tx(
-        () -> {
-          draftRepository.markSourceCommitted(change);
-          return null;
-        });
+    c.tx(() -> {
+      draftRepository.markSourceCommitted(change);
+      return null;
+    });
     assertThat(c.tx(() -> draftRepository.inspectSourceChange(change).status()))
         .isEqualTo("SOURCE_COMMITTED");
     assertThat(
-            c.tx(
-                () ->
-                    repository
-                        .readOriginal(creation.creationOperationId())
-                        .orElseThrow()
-                        .canonicalBytes()))
+            c.tx(() ->
+                repository
+                    .readOriginal(creation.creationOperationId())
+                    .orElseThrow()
+                    .canonicalBytes()))
         .containsExactly(creation.canonicalBytes());
     assertThat(xmin(c, creation.creationOperationId())).isEqualTo(originalXmin);
     assertThat(c.tx(() -> repository.settleLocked(creation, verified).canonicalBytes()))

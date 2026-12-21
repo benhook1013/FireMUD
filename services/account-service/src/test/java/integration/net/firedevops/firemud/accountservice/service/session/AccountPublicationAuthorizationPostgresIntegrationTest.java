@@ -839,25 +839,24 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
       var proof = proof(f, issued.environment());
       var draft = proof.original();
       // Original owner evidence is stipulated here, not authenticated World transport.
-      f.tx(
-          () -> {
-            f.fences.reserve(draft);
-            f.fences.claimCommitOrder(draft);
-            for (var owner : draft.requiredOwners()) {
-              f.fences.recordOwnerReadback(
-                  draft,
-                  new DraftAuthorizationFenceBinding.OwnerReadback(
-                      owner,
-                      DraftAuthorizationFenceBinding.Outcome.COMMITTED,
-                      draft.operationId(),
-                      draft.commitId(),
-                      draft.fenceId(),
-                      draft.inputDigest(),
-                      draft.canonicalBytes(),
-                      new byte[] {1}));
-            }
-            return null;
-          });
+      f.tx(() -> {
+        f.fences.reserve(draft);
+        f.fences.claimCommitOrder(draft);
+        for (var owner : draft.requiredOwners()) {
+          f.fences.recordOwnerReadback(
+              draft,
+              new DraftAuthorizationFenceBinding.OwnerReadback(
+                  owner,
+                  DraftAuthorizationFenceBinding.Outcome.COMMITTED,
+                  draft.operationId(),
+                  draft.commitId(),
+                  draft.fenceId(),
+                  draft.inputDigest(),
+                  draft.canonicalBytes(),
+                  new byte[] {1}));
+        }
+        return null;
+      });
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -884,21 +883,16 @@ class AccountPublicationAuthorizationPostgresIntegrationTest {
         assertThat(f.tx(() -> f.fences.requestSourceChange(change))).isFalse();
         assertThat(f.tx(() -> f.fences.inspectSourceChange(change).status())).isEqualTo("WAITING");
         assertThat(f.tx(() -> f.fences.sourceMutationPermitted(change))).isFalse();
-        assertThatThrownBy(
-                () ->
-                    f.tx(
-                        () -> {
-                          f.fences.markSourceCommitted(change);
-                          return null;
-                        }))
+        assertThatThrownBy(() ->
+                f.tx(() -> {
+                  f.fences.markSourceCommitted(change);
+                  return null;
+                }))
             .isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(
-                () ->
-                    f.tx(
-                        () ->
-                            f.dsl.execute(
-                                "UPDATE accounts SET role = 'admin' WHERE id = ?",
-                                f.account.getId())))
+        assertThatThrownBy(() ->
+                f.tx(() ->
+                    f.dsl.execute(
+                        "UPDATE accounts SET role = 'admin' WHERE id = ?", f.account.getId())))
             .isInstanceOf(org.jooq.exception.DataAccessException.class)
             .hasMessageContaining("selected-publication");
         assertThat(

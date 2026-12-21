@@ -96,13 +96,11 @@ class AccountCharacterCreateSourceResolverTest {
     when(principal.authenticateCurrentAccount()).thenReturn(account);
     when(scopes.verify(principal, OPAQUE_SCOPE)).thenReturn(scope);
     when(sources.read(any()))
-        .thenAnswer(
-            invocation ->
-                authenticated(
-                    fixture.response().toBuilder()
-                        .setRequest(
-                            (ReadCharacterCreatePublicSourceRequest) invocation.getArgument(0))
-                        .build()));
+        .thenAnswer(invocation ->
+            authenticated(
+                fixture.response().toBuilder()
+                    .setRequest((ReadCharacterCreatePublicSourceRequest) invocation.getArgument(0))
+                    .build()));
   }
 
   @Test
@@ -284,13 +282,12 @@ class AccountCharacterCreateSourceResolverTest {
                 .build(),
             good.toBuilder().setWorldLifecycleEvidence(ByteString.copyFromUtf8("{}")).build(),
             good.toBuilder().setUnknownFields(unknown()).build())) {
-      doAnswer(
-              invocation ->
-                  authenticated(
-                      changed.toBuilder()
-                          .setRequest(
-                              (ReadCharacterCreatePublicSourceRequest) invocation.getArgument(0))
-                          .build()))
+      doAnswer(invocation ->
+              authenticated(
+                  changed.toBuilder()
+                      .setRequest(
+                          (ReadCharacterCreatePublicSourceRequest) invocation.getArgument(0))
+                      .build()))
           .when(sources)
           .read(any());
       assertThatThrownBy(() -> resolver.resolvePublicProduction(NAMESPACE, principal, OPAQUE_SCOPE))
@@ -935,15 +932,14 @@ class AccountCharacterCreateSourceResolverTest {
     snapshot.put(
         "entries",
         entries.stream()
-            .map(
-                entry ->
-                    Map.of(
-                        "family", entry.family().name(),
-                        "definitionJson", GameplayRuleManifest.canonical(entry.definition()),
-                        "sourceBindingJson", entry.sourceBinding().canonicalJson(),
-                        "sourceBindingDigest", entry.sourceBinding().digest(),
-                        "revisionOrder", entry.revisionOrder(),
-                        "revisionId", entry.revisionId().toString()))
+            .map(entry ->
+                Map.of(
+                    "family", entry.family().name(),
+                    "definitionJson", GameplayRuleManifest.canonical(entry.definition()),
+                    "sourceBindingJson", entry.sourceBinding().canonicalJson(),
+                    "sourceBindingDigest", entry.sourceBinding().digest(),
+                    "revisionOrder", entry.revisionOrder(),
+                    "revisionId", entry.revisionId().toString()))
             .toList());
     return CommandSource.canonical(snapshot);
   }

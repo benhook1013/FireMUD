@@ -43,20 +43,17 @@ class AccountCharacterCreateGrpcClientsTest {
     var plaintext = tls();
     plaintext.setPlaintext(true);
     for (var invalid : java.util.Arrays.asList(plaintext, null, new CommonGrpcClientProperties())) {
-      assertThatThrownBy(
-              () ->
-                  new AccountCharacterCreateGameSessionClient(
-                      new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
+      assertThatThrownBy(() ->
+              new AccountCharacterCreateGameSessionClient(
+                  new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  new AccountCharacterCreateWorldClient(
-                      new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
+      assertThatThrownBy(() ->
+              new AccountCharacterCreateWorldClient(
+                  new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  new AccountCharacterCreateEntityClient(
-                      new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
+      assertThatThrownBy(() ->
+              new AccountCharacterCreateEntityClient(
+                  new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
           .isInstanceOf(IllegalArgumentException.class);
     }
     verifyNoInteractions(channels);
@@ -80,22 +77,20 @@ class AccountCharacterCreateGrpcClientsTest {
     var acquisitions = ArgumentCaptor.forClass(AcquireCharacterCreateTargetProtectionRequest.class);
     verify(stub, times(2)).acquireCharacterCreateTargetProtection(acquisitions.capture());
     assertThat(acquisitions.getAllValues())
-        .allSatisfy(
-            request ->
-                assertThat(request.getAccountProtection())
-                    .isEqualTo(AccountCharacterCreateDelegationBindings.selector(account)));
+        .allSatisfy(request ->
+            assertThat(request.getAccountProtection())
+                .isEqualTo(AccountCharacterCreateDelegationBindings.selector(account)));
     var reads = ArgumentCaptor.forClass(ReadOriginalCharacterCreateTargetProtectionRequest.class);
     verify(stub, times(2)).readOriginalCharacterCreateTargetProtection(reads.capture());
     assertThat(reads.getAllValues())
-        .allSatisfy(
-            request -> {
-              assertThat(request.getAccountProtection())
-                  .isEqualTo(AccountCharacterCreateDelegationBindings.selector(account));
-              assertThat(request.getGameSessionProtectionId())
-                  .isEqualTo(target.getGameSessionProtectionId());
-              assertThat(request.getGameSessionProtectionFence())
-                  .isEqualTo(target.getGameSessionProtectionFence());
-            });
+        .allSatisfy(request -> {
+          assertThat(request.getAccountProtection())
+              .isEqualTo(AccountCharacterCreateDelegationBindings.selector(account));
+          assertThat(request.getGameSessionProtectionId())
+              .isEqualTo(target.getGameSessionProtectionId());
+          assertThat(request.getGameSessionProtectionFence())
+              .isEqualTo(target.getGameSessionProtectionFence());
+        });
     verify(stub, times(4)).withDeadlineAfter(5, TimeUnit.SECONDS);
     verify(stub, times(4))
         .withMaxInboundMessageSize(AccountCharacterCreateDelegationBindings.MAX_PROTECTION_BYTES);
