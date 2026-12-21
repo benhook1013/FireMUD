@@ -57,6 +57,7 @@ class AccountCharacterCreateSourceResolverTest {
     resolver = new AccountCharacterCreateSourceResolver(NAMESPACE, scopes, sources);
     when(principal.authenticateCurrentAccount()).thenReturn(account);
     when(scopes.verify(principal, OPAQUE_SCOPE)).thenReturn(scope);
+    // This stub echoes only the outer request. Nested World evidence remains fixture-constant.
     when(sources.read(any()))
         .thenAnswer(invocation ->
             authenticated(
@@ -258,7 +259,7 @@ class AccountCharacterCreateSourceResolverTest {
   }
 
   @Test
-  void sameSubmissionWithIndependentReadCorrelationsCanUseTheImmutableWinner() {
+  void competingSubmissionMatchesWhenOnlyOuterReadCorrelationDiffers() {
     var retained = intent(resolver.resolvePublicProduction(NAMESPACE, principal, OPAQUE_SCOPE));
     var independentlyResolved =
         resolver.resolvePublicProduction(NAMESPACE, principal, OPAQUE_SCOPE);
@@ -272,6 +273,7 @@ class AccountCharacterCreateSourceResolverTest {
             CharacterCreateOperatorActionCodec.mutationDigest(independentlyResolved.actionBytes()),
             independentlyResolved.originalSourceReadback());
 
+    // This proves the outer-only comparison, not owner-generated nested read correlations.
     assertThat(retained.sameBinding(competing)).isFalse();
     assertThat(retained.sameCompetingSubmission(competing)).isTrue();
     resolver.requireExactOriginalSource(retained);
