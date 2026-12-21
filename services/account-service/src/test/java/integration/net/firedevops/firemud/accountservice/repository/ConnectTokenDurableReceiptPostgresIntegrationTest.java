@@ -30,6 +30,30 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
+  void receiptTablesHaveEnabledStatementRetentionGuards() {
+    DSLContext db = database();
+    var guards =
+        db.fetch(
+                """
+                SELECT c.relname FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                JOIN pg_proc p ON p.oid = t.tgfoid
+                WHERE n.nspname = current_schema() AND NOT t.tgisinternal
+                    AND t.tgenabled = 'O' AND t.tgtype = 34
+                    AND p.proname = 'connect_token_receipt_no_truncate'
+                    AND ((c.relname = 'connect_token_issuance_operation'
+                          AND t.tgname = 'connect_token_operation_no_truncate')
+                         OR (c.relname = 'connect_token_response_envelope'
+                             AND t.tgname = 'connect_token_envelope_no_truncate'))
+                """)
+            .getValues(0, String.class);
+    assertThat(guards)
+        .containsExactlyInAnyOrder(
+            "connect_token_issuance_operation", "connect_token_response_envelope");
+  }
+
+  @Test
   void committedReceiptAndCiphertextAreImmutableAndCannotBeReminted() {
     DSLContext db = database();
     UUID id = claim(db, UUID.randomUUID(), "original", 60);
