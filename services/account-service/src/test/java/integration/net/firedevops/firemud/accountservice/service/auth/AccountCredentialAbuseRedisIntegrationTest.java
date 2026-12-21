@@ -396,6 +396,70 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
+  void candidateFailureBudgetIsSharedAcrossSourcesAndClientReplicas() throws InterruptedException {
+    var policy = candidateBudgetPolicy(4_096);
+    String firstAddress = "198.51.100.41";
+    String secondAddress = "::ffff:198.51.100.42";
+    String normalizedSecondAddress = "198.51.100.42";
+    String candidate = "shared-candidate@example.test";
+    String unrelatedCandidate = "other-candidate@example.test";
+    RedisClient firstReplica = client(redis, true);
+    RedisClient secondReplica = client(redis, true);
+    try (var key = key();
+        var inspector = admin.connect(ByteArrayCodec.INSTANCE);
+        var firstConnection = firstReplica.connect(ByteArrayCodec.INSTANCE);
+        var secondConnection = secondReplica.connect(ByteArrayCodec.INSTANCE)) {
+      for (int phase = 0; phase < 2; phase++) {
+        if (phase > 0) inspector.sync().flushdb();
+        Instant sample = freshWindowSample(inspector, policy);
+        var firstService = atSample(policy, key, firstConnection, sample);
+        var secondService = atSample(policy, key, secondConnection, sample);
+
+        var firstAttempt = firstService.admit(source(firstAddress), candidate);
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(firstAttempt.outcome()).isEqualTo(Outcome.ADMITTED);
+        var firstFailure = firstService.recordFailure(firstAttempt.permit());
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(firstFailure.outcome()).isEqualTo(Outcome.FAILURE_RECORDED);
+
+        var secondAttempt = secondService.admit(source(secondAddress), candidate);
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(secondAttempt.outcome()).isEqualTo(Outcome.ADMITTED);
+        var secondFailure = secondService.recordFailure(secondAttempt.permit());
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(secondFailure.outcome()).isEqualTo(Outcome.FAILURE_RECORDED);
+
+        var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
+        long window = Math.floorDiv(sample.toEpochMilli(), policy.window().toMillis());
+        assertThat(keys.source(firstAddress, window).redisKey())
+            .isNotEqualTo(keys.source(secondAddress, window).redisKey());
+        assertThat(keys.source(secondAddress, window).redisKey())
+            .isEqualTo(keys.source(normalizedSecondAddress, window).redisKey());
+        var blocked = firstService.admit(source(firstAddress), candidate);
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(blocked.outcome()).isEqualTo(Outcome.RETRY_LATER);
+        var unrelated = firstService.admit(source(firstAddress), unrelatedCandidate);
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(unrelated.outcome()).isEqualTo(Outcome.ADMITTED);
+
+        assertEnvelope(inspector, policy);
+        assertStoredStateOmitsRawInputs(
+            inspector,
+            firstAddress,
+            secondAddress,
+            normalizedSecondAddress,
+            candidate,
+            unrelatedCandidate);
+        return;
+      }
+      throw new AssertionError("Replica proof did not stay in its Redis fixture window");
+    } finally {
+      firstReplica.shutdown();
+      secondReplica.shutdown();
+    }
+  }
+
+  @Test
   void wrongPrincipalAndClusterTopologyRefuseWithoutAStandaloneFallback() {
     var policy = policy(4_096);
     try (var key = key();
@@ -562,6 +626,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
     assertThat(Duration.between(sample, observed).abs()).isLessThan(policy.maximumSignalSkew());
   }
 
+  private static boolean replicaProbeIsCurrent(
+      Instant sample,
+      StatefulRedisConnection<byte[], byte[]> inspector,
+      AccountCredentialAbusePolicy policy) {
+    Instant observed = redisNow(inspector);
+    long millis = policy.window().toMillis();
+    return Math.floorDiv(sample.toEpochMilli(), millis)
+            == Math.floorDiv(observed.toEpochMilli(), millis)
+        && Duration.between(sample, observed).abs().compareTo(policy.maximumSignalSkew()) < 0;
+  }
+
   private static Instant freshWindowSample(
       StatefulRedisConnection<byte[], byte[]> inspector, AccountCredentialAbusePolicy policy)
       throws InterruptedException {
@@ -636,13 +711,41 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   private static AccountCredentialAbusePolicy policy(long bucketBytes) {
+    return policy(
+        bucketBytes,
+        List.of(
+            new AccountCredentialAbusePolicy.Rule(3, 2, 0, Duration.ofSeconds(1)),
+            new AccountCredentialAbusePolicy.Rule(3, 2, 10, Duration.ofSeconds(5))));
+  }
+
+  private static AccountCredentialAbusePolicy candidateBudgetPolicy(long bucketBytes) {
+    return policy(
+        bucketBytes,
+        List.of(
+            new AccountCredentialAbusePolicy.Rule(3, 0, 0, Duration.ofSeconds(1)),
+            new AccountCredentialAbusePolicy.Rule(0, 2, 0, Duration.ofSeconds(5)),
+            new AccountCredentialAbusePolicy.Rule(0, 2, 10, Duration.ofSeconds(10))),
+        Duration.ofMinutes(5),
+        Duration.ofMinutes(10));
+  }
+
+  private static AccountCredentialAbusePolicy policy(
+      long bucketBytes, List<AccountCredentialAbusePolicy.Rule> rules) {
+    return policy(bucketBytes, rules, Duration.ofSeconds(60), Duration.ofSeconds(120));
+  }
+
+  private static AccountCredentialAbusePolicy policy(
+      long bucketBytes,
+      List<AccountCredentialAbusePolicy.Rule> rules,
+      Duration window,
+      Duration timeToLive) {
     Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
     return new AccountCredentialAbusePolicy(
         "login-v1",
         now.minusSeconds(60),
         now.plusSeconds(3_600),
-        Duration.ofSeconds(60),
-        Duration.ofSeconds(120),
+        window,
+        timeToLive,
         2,
         8,
         POLICY_BYTES,
@@ -653,9 +756,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
         Duration.ofSeconds(5),
         Duration.ofSeconds(10),
         Duration.ofSeconds(1),
-        List.of(
-            new AccountCredentialAbusePolicy.Rule(3, 2, 0, Duration.ofSeconds(1)),
-            new AccountCredentialAbusePolicy.Rule(3, 2, 10, Duration.ofSeconds(5))));
+        rules);
   }
 
   private static byte[] onlyCandidateKey(StatefulRedisConnection<byte[], byte[]> inspector) {
@@ -685,6 +786,22 @@ class AccountCredentialAbuseRedisIntegrationTest {
     // Observed RSS is separate evidence; the Docker memory cap is the fixture's hard process
     // boundary.
     assertThat(metric(memory, "used_memory_rss")).isLessThanOrEqualTo(PROCESS_BYTES);
+  }
+
+  private static void assertStoredStateOmitsRawInputs(
+      StatefulRedisConnection<byte[], byte[]> inspector, String... rawInputs) {
+    var keys = inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "*");
+    assertThat(keys).isNotEmpty();
+    for (byte[] key : keys) {
+      String keyText = new String(key, StandardCharsets.US_ASCII);
+      byte[] value = inspector.sync().get(key);
+      assertThat(value).isNotNull();
+      String valueText = new String(value, StandardCharsets.US_ASCII);
+      for (String rawInput : rawInputs) {
+        assertThat(keyText).doesNotContain(rawInput);
+        assertThat(valueText).doesNotContain(rawInput);
+      }
+    }
   }
 
   private static long metric(String info, String name) {

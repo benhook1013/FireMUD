@@ -74,6 +74,17 @@ class AccountAuthorityOutboxRepositoryTest {
   }
 
   @Test
+  void requestIdStorageBoundCountsCharactersNotUtf16Units() {
+    String stream = "account:auth-authority:v1:tenant/tenant-a";
+    String requestId = "🟢".repeat(512);
+    assertThat(new Event(stream, requestId, 1L, "event-1", "digest-1", new byte[] {1}).requestId())
+        .isEqualTo(requestId);
+    assertThatThrownBy(
+            () -> new Event(stream, requestId + "x", 1L, "event-1", "digest-1", new byte[] {1}))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
   void returnedPayloadIsDefensivelyCopied() {
     byte[] original = {4, 5, 6};
     Event event =
