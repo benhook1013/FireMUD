@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -34,6 +35,8 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -417,6 +420,17 @@ class SocialAccountUuidMigrationPostgresIntegrationTest {
     link.setStatus("active");
     link.setCreatedAt(Instant.now());
     return link;
+  }
+
+  private static Map<String, List<String>> rowImages(DSLContext dsl) {
+    Map<String, List<String>> result = new LinkedHashMap<>();
+    for (String table : ACCOUNT_TABLES) {
+      result.put(
+          table,
+          dsl.fetch("SELECT row_to_json(t)::text FROM " + table + " t ORDER BY id")
+              .getValues(0, String.class));
+    }
+    return result;
   }
 
   private static String schema() {
