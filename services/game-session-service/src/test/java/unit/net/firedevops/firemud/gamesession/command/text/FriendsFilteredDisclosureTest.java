@@ -95,11 +95,10 @@ class FriendsFilteredDisclosureTest {
     assertThat(view.matchCount()).isEqualTo(1);
     assertThat(view.friends())
         .singleElement()
-        .satisfies(
-            value -> {
-              assertThat(value.ordinal()).isEqualTo(7);
-              assertThat(value.friendAccountId()).isEqualTo(visible);
-            });
+        .satisfies(value -> {
+          assertThat(value.ordinal()).isEqualTo(7);
+          assertThat(value.friendAccountId()).isEqualTo(visible);
+        });
     String json = new ObjectMapper().writeValueAsString(view);
     assertThat(json)
         .contains(visible)
