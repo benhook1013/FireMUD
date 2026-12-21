@@ -174,6 +174,10 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
     var reverse =
         f.inTransaction(() ->
             f.capture.capture(target.getAccountUuid(), f.account.getAccountUuid(), f.tenantUuid));
+    assertCapturedOwner(f, f.account, forward.actor());
+    assertCapturedOwner(f, target, forward.target());
+    assertCapturedOwner(f, target, reverse.actor());
+    assertCapturedOwner(f, f.account, reverse.target());
     assertThat(
             net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.encode(forward))
         .containsExactly(
@@ -242,7 +246,9 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
             int blocked =
                 Objects.requireNonNull(
                         f.dsl.fetchOne(
-                            "SELECT count(*) AS n FROM pg_stat_activity WHERE pid IN (?,?) AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0",
+                            "SELECT count(*) AS n FROM pg_stat_activity WHERE pid IN (?,?) AND"
+                                + " wait_event_type='Lock' AND"
+                                + " cardinality(pg_blocking_pids(pid))>0",
                             firstPid.get(),
                             secondPid.get()))
                     .get("n", Integer.class);
@@ -267,6 +273,10 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
       });
       var forward = jobs.get(0).get(10, java.util.concurrent.TimeUnit.SECONDS);
       var reverse = jobs.get(1).get(10, java.util.concurrent.TimeUnit.SECONDS);
+      assertCapturedOwner(f, f.account, forward.actor());
+      assertCapturedOwner(f, target, forward.target());
+      assertCapturedOwner(f, target, reverse.actor());
+      assertCapturedOwner(f, f.account, reverse.target());
       assertThat(
               net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.encode(forward))
           .containsExactly(
@@ -278,6 +288,35 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
       executor.shutdownNow();
       assertThat(executor.awaitTermination(12, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
     }
+  }
+
+  private static void assertCapturedOwner(
+      Fixture f,
+      Account expected,
+      net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.Member member) {
+    UUID accountId = expected.getAccountUuid();
+    assertThat(member.account()).isEqualTo(accountId);
+    assertThat(member.numericAccountId()).isEqualTo(expected.getId());
+    assertThat(member.tenant()).isEqualTo(f.tenantUuid);
+    var snapshot = f.snapshots.readCurrent(accountId, f.tenantUuid);
+    var authority =
+        f.inTransaction(() ->
+            f.generations.readCompositeSnapshot(
+                snapshot.issuerId(), accountId, List.of(f.tenantUuid), List.of(f.tenantUuid)));
+    var tenant = authority.tenants().getFirst();
+    var membership = authority.memberships().getFirst();
+    assertThat(member.currentIssuerGeneration()).isEqualTo(authority.issuer().generation());
+    assertThat(member.issuerSourceVersion()).isEqualTo(authority.issuer().sourceVersion());
+    assertThat(member.currentAccountGeneration()).isEqualTo(authority.account().generation());
+    assertThat(member.accountSourceVersion()).isEqualTo(authority.account().sourceVersion());
+    assertThat(member.currentTenantGeneration()).isEqualTo(tenant.generation());
+    assertThat(member.tenantSourceVersion()).isEqualTo(tenant.sourceVersion());
+    assertThat(member.currentMembershipGeneration()).isEqualTo(membership.generation());
+    assertThat(member.membershipSourceVersion()).isEqualTo(membership.sourceVersion());
+    assertThat(member.currentIssuanceFence()).isEqualTo(authority.issuanceFence().value());
+    assertThat(member.issuanceFenceSourceVersion())
+        .isEqualTo(authority.issuanceFence().sourceVersion());
+    assertThat(member.event().roles()).containsExactlyElementsOf(snapshot.roles());
   }
 
   private Fixture newFixture() {
@@ -522,7 +561,8 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
       List<String> image = new ArrayList<>();
       for (Record tableRecord :
           dsl.fetch(
-              "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename")) {
+              "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY"
+                  + " tablename")) {
         String table = tableRecord.get("tablename", String.class);
         String safeTable = table.replace("\"", "\"\"");
         Record state =

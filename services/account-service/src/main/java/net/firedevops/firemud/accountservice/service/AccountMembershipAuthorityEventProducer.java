@@ -412,7 +412,7 @@ public class AccountMembershipAuthorityEventProducer {
       throw new IllegalStateException("LEAVE authority and membership advances differ");
     }
     long sequence = Math.incrementExact(previous.eventSequence());
-    String eventRequest = "leave:" + binding.requestId();
+    String eventRequest = binding.membershipOutboxRequestId();
     String eventId =
         UUID.nameUUIDFromBytes(
                 ("account-leave-membership/v1:" + binding.requestId())
@@ -954,7 +954,8 @@ public class AccountMembershipAuthorityEventProducer {
         || !"AVAILABLE".equals(operation.lastAttemptAuthorityAvailability())
         || operation.callerBoundAuthorityInvalidated()) {
       throw new IllegalStateException(
-          "Canonical JOIN request, caller, scope, or available policy differs from its persisted operation");
+          "Canonical JOIN request, caller, scope, or available policy differs from its persisted"
+              + " operation");
     }
     String expectedRequestDigest =
         AccountJoinDigest.requestV2(
@@ -1103,7 +1104,8 @@ public class AccountMembershipAuthorityEventProducer {
         || !provenance.equals(roles.tenantProvenance())
         || !exactRoles.contains("player")) {
       throw new IllegalStateException(
-          "Canonical JOIN role snapshot differs from its exact membership source or lacks player role");
+          "Canonical JOIN role snapshot differs from its exact membership source or lacks player"
+              + " role");
     }
     return exactRoles;
   }
@@ -1159,7 +1161,8 @@ public class AccountMembershipAuthorityEventProducer {
         || sourceSnapshot.account().initializationTransactionId()
             != sourceSnapshot.account().accountRepositoryInsertTransactionId()) {
       throw new IllegalStateException(
-          "Canonical first JOIN requires exact current Account, source, and tenant authority evidence");
+          "Canonical first JOIN requires exact current Account, source, and tenant authority"
+              + " evidence");
     }
   }
 
@@ -1167,13 +1170,15 @@ public class AccountMembershipAuthorityEventProducer {
       UUID tenantUuid, VerifiedTenantProvenance provenance, ScopeState tenantAuthority) {
     if (tenantAuthority.generation() == 1L && tenantAuthority.sourceVersion() == 1L) {
       throw new IllegalStateException(
-          "Canonical first JOIN requires exact current public-JOIN entitlement and tenant authority evidence");
+          "Canonical first JOIN requires exact current public-JOIN entitlement and tenant authority"
+              + " evidence");
     }
     TenantAuthorityEventV1Codec.Event event =
         tenantAuthorityEventRepository.readCurrentByTenant(tenantUuid);
     if (!tenantSourceEvidenceMatches(event, tenantAuthority, tenantUuid, provenance)) {
       throw new IllegalStateException(
-          "Canonical first JOIN requires exact current Account, source, and tenant authority evidence");
+          "Canonical first JOIN requires exact current Account, source, and tenant authority"
+              + " evidence");
     }
     return event;
   }

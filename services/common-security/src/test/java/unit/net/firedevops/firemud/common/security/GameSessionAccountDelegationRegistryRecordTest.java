@@ -132,30 +132,28 @@ class GameSessionAccountDelegationRegistryRecordTest {
       Map<?, ?> versions = (Map<?, ?>) decoded.fields().get("authoritySourceVersions");
       assertThat(versions.get("accountSourceVersion")).isEqualTo(Long.toString(generation));
       assertThat(versions.get("issuanceFenceSourceVersion")).isEqualTo(Long.toString(fence));
-      assertThatThrownBy(
-              () ->
-                  new AccountAuthoritySnapshot(
-                      UUID.fromString(ACCOUNT_ID),
-                      7L,
-                      7L,
-                      generation,
-                      generation,
-                      fence,
-                      fence + 1L,
-                      cutoff))
+      assertThatThrownBy(() ->
+              new AccountAuthoritySnapshot(
+                  UUID.fromString(ACCOUNT_ID),
+                  7L,
+                  7L,
+                  generation,
+                  generation,
+                  fence,
+                  fence + 1L,
+                  cutoff))
           .isInstanceOf(GameSessionAccountDelegationRegistryRecord.InvalidRecordException.class);
     }
-    assertThatThrownBy(
-            () ->
-                new AccountAuthoritySnapshot(
-                    UUID.fromString(ACCOUNT_ID),
-                    7L,
-                    7L,
-                    11L,
-                    11L,
-                    10L,
-                    10L,
-                    Optional.of(cutoff(11L, 10L))))
+    assertThatThrownBy(() ->
+            new AccountAuthoritySnapshot(
+                UUID.fromString(ACCOUNT_ID),
+                7L,
+                7L,
+                11L,
+                11L,
+                10L,
+                10L,
+                Optional.of(cutoff(11L, 10L))))
         .isInstanceOf(GameSessionAccountDelegationRegistryRecord.InvalidRecordException.class);
   }
 

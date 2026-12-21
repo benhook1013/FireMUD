@@ -611,7 +611,8 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     assertThatThrownBy(() ->
             fixture.inTransaction(() ->
                 fixture.dsl.execute(
-                    "UPDATE account_join_operations SET outcome_membership_version = 3 WHERE request_id = ?",
+                    "UPDATE account_join_operations SET outcome_membership_version = 3 WHERE"
+                        + " request_id = ?",
                     nextRequest)))
         .isInstanceOf(RuntimeException.class)
         .rootCause()
@@ -907,10 +908,12 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     fixture.commitFirstJoin();
     var binding = fixture.leaveBinding();
     fixture.dsl.execute(
-        "CREATE FUNCTION fail_leave_terminal() RETURNS trigger LANGUAGE plpgsql AS $$ "
-            + "BEGIN IF NEW.status='COMMITTED' THEN RAISE EXCEPTION 'deliberate leave terminal failure'; END IF; RETURN NEW; END $$");
+        "CREATE FUNCTION fail_leave_terminal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF"
+            + " NEW.status='COMMITTED' THEN RAISE EXCEPTION 'deliberate leave terminal failure';"
+            + " END IF; RETURN NEW; END $$");
     fixture.dsl.execute(
-        "CREATE TRIGGER fail_leave_terminal BEFORE UPDATE ON account_leave_operations FOR EACH ROW EXECUTE FUNCTION fail_leave_terminal()");
+        "CREATE TRIGGER fail_leave_terminal BEFORE UPDATE ON account_leave_operations FOR EACH ROW"
+            + " EXECUTE FUNCTION fail_leave_terminal()");
     var before = fixture.leaveRows();
     assertThatThrownBy(() -> fixture.commitLeave(binding))
         .hasMessageContaining("deliberate leave terminal failure");
@@ -991,7 +994,8 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
         .defaultSchema(schema)
         .placeholders(Map.of("serviceSchema", schema))
         .locations("classpath:db/migration")
-        .target(org.flywaydb.core.api.MigrationVersion.fromVersion("1049"))
+        // Seed retained state before V1049 creates and populates the fence provenance.
+        .target(org.flywaydb.core.api.MigrationVersion.fromVersion("1048"))
         .load()
         .migrate();
     TestContext context = testContext(dataSource, schema);
@@ -1025,7 +1029,8 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
         .isEqualTo(retained);
     var anchor =
         fixture.dsl.fetchSingle(
-            "SELECT cause_kind, issuance_fence, event_sequence FROM account_issuance_fence_provenance WHERE account_uuid=?",
+            "SELECT cause_kind, issuance_fence, event_sequence FROM"
+                + " account_issuance_fence_provenance WHERE account_uuid=?",
             fixture.account.getAccountUuid());
     assertThat(anchor.get("cause_kind", String.class)).isEqualTo("CUTOVER");
     assertThat(anchor.get("issuance_fence", Long.class)).isEqualTo(2L);
@@ -1053,9 +1058,9 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
                   var original =
                       fixture.outbox.findEvent(fixture.membershipStream(), 1L).orElseThrow();
                   fixture.dsl.execute(
-                      "INSERT INTO account_issuance_fence_provenance "
-                          + "(account_uuid,issuance_fence,source_version,prior_fence,cause_kind,tenant_uuid,source_stream_key,event_sequence,event_id,event_digest,prior_generation,generation,prior_authority_source_version,authority_source_version) "
-                          + "VALUES (?,?,?,?, 'MEMBERSHIP',?,?,?,?,?,?,?,?,?)",
+                      "INSERT INTO account_issuance_fence_provenance"
+                          + " (account_uuid,issuance_fence,source_version,prior_fence,cause_kind,tenant_uuid,source_stream_key,event_sequence,event_id,event_digest,prior_generation,generation,prior_authority_source_version,authority_source_version)"
+                          + " VALUES (?,?,?,?, 'MEMBERSHIP',?,?,?,?,?,?,?,?,?)",
                       fixture.account.getAccountUuid(),
                       advanced.issuanceFence().value(),
                       advanced.issuanceFence().sourceVersion(),
@@ -1122,7 +1127,7 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
                 fixture.inReadCommittedTransaction(() -> {
                   waiterPid.set(
                       fixture.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                  fixture.operations.lockAccount(fixture.account.getId());
+                  if (!securityFirst) fixture.operations.lockAccount(fixture.account.getId());
                   change.accept(!securityFirst);
                   return null;
                 }));
@@ -1134,7 +1139,8 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
                   fixture
                       .dsl
                       .fetchSingle(
-                          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = ? AND wait_event_type = 'Lock')",
+                          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = ? AND"
+                              + " wait_event_type = 'Lock')",
                           waiterPid.get())
                       .get(0, Boolean.class));
           if (blocked) break;
@@ -2062,10 +2068,10 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
         commitControlledClosedAccountSecurityChange(accountBefore.account());
         assertThat(
                 dsl.execute(
-                    "UPDATE account_authority_generations SET generation = generation + 1, "
-                        + "source_version = source_version + 1, updated_at = CURRENT_TIMESTAMP "
-                        + "WHERE scope_kind = 'MEMBERSHIP' AND account_uuid = ? AND tenant_uuid = ? "
-                        + "AND generation = ? AND source_version = ?",
+                    "UPDATE account_authority_generations SET generation = generation + 1,"
+                        + " source_version = source_version + 1, updated_at = CURRENT_TIMESTAMP"
+                        + " WHERE scope_kind = 'MEMBERSHIP' AND account_uuid = ? AND tenant_uuid ="
+                        + " ? AND generation = ? AND source_version = ?",
                     account.getAccountUuid(),
                     tenantUuid,
                     generation.generation(),
@@ -2158,8 +2164,9 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
                 });
         assertThat(
                 dsl.execute(
-                    "UPDATE account_tenant_membership SET lifecycle_state = ?, gameplay_admission_allowed = FALSE, "
-                        + "membership_version = ?, membership_authority_generation = ? WHERE id = ?",
+                    "UPDATE account_tenant_membership SET lifecycle_state = ?,"
+                        + " gameplay_admission_allowed = FALSE, membership_version = ?,"
+                        + " membership_authority_generation = ? WHERE id = ?",
                     lifecycle,
                     nextMembershipVersion,
                     next.generation(),
@@ -2178,9 +2185,10 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
             currentRoles);
         assertThat(
                 dsl.execute(
-                    "UPDATE account_membership_pair_authority SET membership_version = ?, membership_authority_generation = ?, "
-                        + "last_event_sequence = ?, last_event_id = ?, last_event_digest = ?, last_transition_invalidated = TRUE "
-                        + "WHERE account_uuid = ? AND tenant_uuid = ?",
+                    "UPDATE account_membership_pair_authority SET membership_version = ?,"
+                        + " membership_authority_generation = ?, last_event_sequence = ?,"
+                        + " last_event_id = ?, last_event_digest = ?, last_transition_invalidated ="
+                        + " TRUE WHERE account_uuid = ? AND tenant_uuid = ?",
                     nextMembershipVersion,
                     next.generation(),
                     appended.outboxSequence(),
@@ -2210,8 +2218,8 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
       var roleSource =
           Objects.requireNonNull(
               dsl.fetchOne(
-                  "SELECT global_roles, global_role_source_version FROM account_global_role_sources "
-                      + "WHERE account_uuid = ? FOR SHARE",
+                  "SELECT global_roles, global_role_source_version FROM account_global_role_sources"
+                      + " WHERE account_uuid = ? FOR SHARE",
                   account.getAccountUuid()));
       long roleVersion =
           Objects.requireNonNull(roleSource.get("global_role_source_version", Long.class));
