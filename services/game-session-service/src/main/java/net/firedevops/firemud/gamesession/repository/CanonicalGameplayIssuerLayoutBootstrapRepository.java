@@ -751,7 +751,7 @@ final class CanonicalGameplayIssuerLayoutBootstrapRepository {
     }
   }
 
-  private static String sha256(byte[] bytes) {
+  static String sha256(byte[] bytes) {
     return "sha256:" + HexFormat.of().formatHex(sha256Digest().digest(bytes));
   }
 

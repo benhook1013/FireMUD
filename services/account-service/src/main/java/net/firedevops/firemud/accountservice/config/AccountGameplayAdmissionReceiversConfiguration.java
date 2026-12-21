@@ -24,6 +24,7 @@ import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssoc
 import net.firedevops.firemud.accountservice.service.AccountPlayerAdmissionEntitlementOwner;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
 import net.firedevops.firemud.accountservice.service.impl.AccountPlayerAdmissionEntitlementGrpcService;
+import net.firedevops.firemud.accountservice.service.impl.GameplayIssuerSourceReadGrpcService;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionCallerVerifier;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionLeaseManualFactory;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayAdmissionLeaseWorkloadGuard;
@@ -64,6 +65,15 @@ public class AccountGameplayAdmissionReceiversConfiguration {
       GrpcChannelFactory channels,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
     return new AccountOriginalNewFinalAdmissionGrpcReadClient(endpoints, tls, channels, namespace);
+  }
+
+  @Bean
+  BindableService gameplayIssuerSourceReceiver(
+      AccountAuthoritySourceEvidenceRepository sources,
+      @Qualifier("transactionManager") PlatformTransactionManager transactions,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+    var service = new GameplayIssuerSourceReadGrpcService(namespace, sources, transactions);
+    return () -> ServerInterceptors.intercept(service, new GrpcPeerIdentityInterceptor());
   }
 
   @Bean

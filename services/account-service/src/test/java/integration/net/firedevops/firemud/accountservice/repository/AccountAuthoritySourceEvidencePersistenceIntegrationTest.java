@@ -3,6 +3,10 @@ package integration.net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.google.protobuf.Empty;
+import io.grpc.Context;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +19,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.account.v1.GameplayIssuerSourceResponse;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
@@ -23,6 +28,8 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.service.IssuerGenerationProjection;
+import net.firedevops.firemud.accountservice.service.impl.GameplayIssuerSourceReadGrpcService;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec.AccountEvent;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec.IssuerEvent;
@@ -33,6 +40,7 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.Ow
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -880,6 +888,87 @@ class AccountAuthoritySourceEvidencePersistenceIntegrationTest {
         assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
       }
     }
+  }
+
+  @Test
+  void gameplayIssuerReadReturnsTheExactAccountOwnedBaselineAndAdvancedEvent() {
+    var context = newTestContext();
+    var dsl = context.dsl();
+    var transaction = context.transaction();
+    var sources =
+        new AccountAuthoritySourceEvidenceRepository(
+            dsl,
+            new AccountAuthorityGenerationRepository(dsl),
+            new AccountAuthorityOutboxRepository(dsl));
+    transaction.executeWithoutResult(status -> sources.initializeIssuerIfAbsent(ISSUER));
+    var receiver =
+        new GameplayIssuerSourceReadGrpcService(
+            "proof", sources, Objects.requireNonNull(transaction.getTransactionManager()));
+
+    for (var service : List.of("world-management-service", "game-session-service")) {
+      String namespace = service.equals("game-session-service") ? "foreign" : "proof";
+      assertThatThrownBy(() -> readIssuerAs(receiver, namespace, service))
+          .hasCauseInstanceOf(io.grpc.StatusRuntimeException.class)
+          .satisfies(failure ->
+              assertThat(Status.fromThrowable(failure).getCode())
+                  .isEqualTo(Status.Code.PERMISSION_DENIED));
+    }
+
+    var baseline = readIssuerAs(receiver, "proof", "game-session-service");
+    assertThat(baseline.getSchemaVersion()).isEqualTo(1);
+    assertThat(baseline.getIssuerId()).isEqualTo(ISSUER);
+    assertThat(baseline.getIssuerAuthGeneration()).isEqualTo("1");
+    assertThat(baseline.hasLatestIssuerEventUtf8()).isFalse();
+    var initial =
+        IssuerGenerationProjection.parse(baseline.getCanonicalProjectionUtf8().toStringUtf8());
+    assertThat(initial.issuerAuthGeneration()).isEqualTo("1");
+    assertThat(initial.lastAppliedSourceOutboxSequence()).isEqualTo("0");
+    assertThat(initial.sourceEvent()).isEmpty();
+
+    transaction.executeWithoutResult(status ->
+        sources.appendIssuerAuthorityChange(
+            ISSUER, "SIGNER_COMPROMISE", "issuer-source-read-" + UUID.randomUUID()));
+    var advanced = readIssuerAs(receiver, "proof", "game-session-service");
+    var actual =
+        transaction.execute(status ->
+            IssuerGenerationProjection.fromSource(
+                sources.readCurrentCanonicalIssuerSource(ISSUER)));
+    assertThat(actual.issuerAuthGeneration()).isEqualTo("2");
+    assertThat(actual.lastAppliedSourceOutboxSequence()).isEqualTo("1");
+    assertThat(actual.sourceEvent()).isPresent();
+    assertThat(advanced.getCanonicalProjectionUtf8().toStringUtf8()).isEqualTo(actual.toJson());
+    assertThat(advanced.getIssuerAuthGeneration()).isEqualTo("2");
+    assertThat(advanced.getLatestIssuerEventUtf8().toStringUtf8())
+        .isEqualTo(actual.sourceEvent().orElseThrow());
+    assertThat(readIssuerAs(receiver, "proof", "game-session-service")).isEqualTo(advanced);
+  }
+
+  private static GameplayIssuerSourceResponse readIssuerAs(
+      GameplayIssuerSourceReadGrpcService receiver, String namespace, String service) {
+    var peer =
+        new GrpcPeerIdentity(
+            "spiffe://firemud/ns/" + namespace + "/sa/" + service, namespace, service);
+    var result = new CompletableFuture<GameplayIssuerSourceResponse>();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer)
+        .run(() ->
+            receiver.readGameplayIssuerSource(
+                Empty.getDefaultInstance(),
+                new StreamObserver<>() {
+                  @Override
+                  public void onNext(GameplayIssuerSourceResponse value) {
+                    result.complete(value);
+                  }
+
+                  @Override
+                  public void onError(Throwable failure) {
+                    result.completeExceptionally(failure);
+                  }
+
+                  @Override
+                  public void onCompleted() {}
+                }));
+    return result.join();
   }
 
   @Test
