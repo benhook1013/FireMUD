@@ -8,6 +8,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.accountservice.client.GameDesignFreshTenantIdentityClient;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
@@ -102,8 +103,7 @@ class FreshTenantIdentityEnrollmentServiceTest {
     TransactionTemplate transaction = mock(TransactionTemplate.class);
     net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence evidence =
         evidence(REQUEST_ID, REQUEST_DIGEST);
-    java.util.concurrent.atomic.AtomicBoolean transactionActive =
-        new java.util.concurrent.atomic.AtomicBoolean();
+    AtomicBoolean transactionActive = new AtomicBoolean();
     when(client.resolveCreation(REQUEST_ID, REQUEST_DIGEST)).thenReturn(evidence);
     when(associations.importVerified(evidence))
         .thenAnswer(invocation -> {
@@ -138,7 +138,18 @@ class FreshTenantIdentityEnrollmentServiceTest {
     FreshTenantIdentityEnrollmentService service =
         new FreshTenantIdentityEnrollmentService(client, associations, generations, transaction);
 
-    assertThat(service.enroll(REQUEST_ID, REQUEST_DIGEST)).isEqualTo(evidence);
+    AtomicBoolean verifiedInsideTransaction = new AtomicBoolean();
+    assertThat(
+            service.enrollAndInitialize(
+                REQUEST_ID,
+                REQUEST_DIGEST,
+                verified -> {
+                  assertThat(transactionActive.get()).isTrue();
+                  assertThat(verified).isEqualTo(evidence);
+                  verifiedInsideTransaction.set(true);
+                }))
+        .isEqualTo(evidence);
+    assertThat(verifiedInsideTransaction.get()).isTrue();
     verify(client).resolveCreation(REQUEST_ID, REQUEST_DIGEST);
     verify(associations).importVerified(evidence);
     verify(associations).read(evidence.canonicalTenantId());
