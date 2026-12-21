@@ -70,9 +70,10 @@ public class AccountGameplayAdmissionReceiversConfiguration {
   @Bean
   BindableService gameplayIssuerSourceReceiver(
       AccountAuthoritySourceEvidenceRepository sources,
+      DSLContext dsl,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
-    var service = new GameplayIssuerSourceReadGrpcService(namespace, sources, transactions);
+    var service = new GameplayIssuerSourceReadGrpcService(namespace, sources, dsl, transactions);
     return () -> ServerInterceptors.intercept(service, new GrpcPeerIdentityInterceptor());
   }
 

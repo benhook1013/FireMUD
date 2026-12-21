@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Empty;
+import io.grpc.Deadline;
 import io.grpc.ServerInterceptors;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
@@ -13,7 +14,6 @@ import io.grpc.stub.StreamObserver;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.account.v1.GameplayIssuerSourceReadServiceGrpc;
@@ -111,7 +111,7 @@ class AccountGameplayIssuerSourceClientMtlsIntegrationTest {
               new GrpcChannelFactory(),
               NAMESPACE)) {
         client.init();
-        var current = client.read(Duration.ofSeconds(5));
+        var current = client.read(Deadline.after(5, TimeUnit.SECONDS));
         assertThat(observedPeer.get().uri()).isEqualTo(CALLER);
         assertThat(current.issuerAuthGeneration()).isEqualTo(BigInteger.TWO);
         assertThat(current.exactCheckpointBytes()).isEqualTo(checkpoint.toByteArray());
@@ -122,7 +122,7 @@ class AccountGameplayIssuerSourceClientMtlsIntegrationTest {
             .isNotEqualTo(event.eventDigest());
 
         offered.set(advanced.toBuilder().setIssuerAuthGeneration("3").build());
-        assertThatThrownBy(() -> client.read(Duration.ofSeconds(5)))
+        assertThatThrownBy(() -> client.read(Deadline.after(5, TimeUnit.SECONDS)))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Account issuer projection differs from the current generation");
       }

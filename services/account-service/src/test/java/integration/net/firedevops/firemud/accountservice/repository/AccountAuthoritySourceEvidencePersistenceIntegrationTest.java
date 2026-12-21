@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.Empty;
 import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
@@ -903,7 +904,7 @@ class AccountAuthoritySourceEvidencePersistenceIntegrationTest {
     transaction.executeWithoutResult(status -> sources.initializeIssuerIfAbsent(ISSUER));
     var receiver =
         new GameplayIssuerSourceReadGrpcService(
-            "proof", sources, Objects.requireNonNull(transaction.getTransactionManager()));
+            "proof", sources, dsl, Objects.requireNonNull(transaction.getTransactionManager()));
 
     for (var service : List.of("world-management-service", "game-session-service")) {
       String namespace = service.equals("game-session-service") ? "foreign" : "proof";
@@ -941,6 +942,50 @@ class AccountAuthoritySourceEvidencePersistenceIntegrationTest {
     assertThat(advanced.getLatestIssuerEventUtf8().toStringUtf8())
         .isEqualTo(actual.sourceEvent().orElseThrow());
     assertThat(readIssuerAs(receiver, "proof", "game-session-service")).isEqualTo(advanced);
+  }
+
+  @Test
+  void gameplayIssuerReadReleasesItsBlockedPostgresReaderOnDeadline() throws Exception {
+    var context = newTestContext();
+    var dsl = context.dsl();
+    var transaction = context.transaction();
+    var sources =
+        new AccountAuthoritySourceEvidenceRepository(
+            dsl,
+            new AccountAuthorityGenerationRepository(dsl),
+            new AccountAuthorityOutboxRepository(dsl));
+    transaction.executeWithoutResult(status -> sources.initializeIssuerIfAbsent(ISSUER));
+    var receiver =
+        new GameplayIssuerSourceReadGrpcService(
+            "proof", sources, dsl, Objects.requireNonNull(transaction.getTransactionManager()));
+
+    try (var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var reader = Executors.newSingleThreadExecutor()) {
+      transaction.executeWithoutResult(status -> {
+        dsl.execute("LOCK TABLE account_authority_generations IN ACCESS EXCLUSIVE MODE");
+        var result =
+            CompletableFuture.supplyAsync(
+                () -> {
+                  try (var call =
+                      Context.current()
+                          .withDeadline(Deadline.after(1, TimeUnit.SECONDS), scheduler)) {
+                    return call.call(() -> readIssuerAs(receiver, "proof", "game-session-service"));
+                  } catch (Exception failure) {
+                    throw new java.util.concurrent.CompletionException(failure);
+                  }
+                },
+                reader);
+
+        // A gRPC context alone cannot release a synchronous PostgreSQL call blocked on this lock.
+        assertThatThrownBy(() -> result.get(4, TimeUnit.SECONDS))
+            .isInstanceOf(java.util.concurrent.ExecutionException.class)
+            .satisfies(failure ->
+                assertThat(Status.fromThrowable(failure).getCode())
+                    .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+      });
+    }
+    assertThat(readIssuerAs(receiver, "proof", "game-session-service").getIssuerAuthGeneration())
+        .isEqualTo("1");
   }
 
   private static GameplayIssuerSourceResponse readIssuerAs(

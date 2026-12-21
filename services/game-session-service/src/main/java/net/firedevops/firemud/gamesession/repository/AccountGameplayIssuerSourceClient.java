@@ -3,12 +3,12 @@ package net.firedevops.firemud.gamesession.repository;
 import static net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapRepository.sha256;
 
 import com.google.protobuf.Empty;
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import java.io.IOException;
 import java.math.BigInteger;
-import java.time.Duration;
 import java.util.Objects;
-import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.account.v1.GameplayIssuerSourceReadServiceGrpc;
 import net.firedevops.firemud.account.v1.GameplayIssuerSourceReadServiceGrpc.GameplayIssuerSourceReadServiceBlockingStub;
@@ -64,18 +64,18 @@ final class AccountGameplayIssuerSourceClient
     initOnce("Account issuer source client was closed", "Account issuer source client has no stub");
   }
 
-  AccountIssuerSourceCheckpoint read(Duration remaining) {
+  AccountIssuerSourceCheckpoint read(Deadline deadline) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException(
           "Issuer source read requires no ambient Game Session transaction");
     }
-    long deadline = Objects.requireNonNull(remaining, "remaining").toNanos();
-    if (deadline <= 0)
-      throw new IllegalArgumentException("Issuer source read deadline has elapsed");
+    if (Objects.requireNonNull(deadline, "deadline").isExpired()) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
     var response =
         requireInitializedStub("Account issuer source is unavailable")
-            .withDeadlineAfter(deadline, TimeUnit.NANOSECONDS)
+            .withDeadline(deadline)
             .withMaxInboundMessageSize(16 * 1024)
             .readGameplayIssuerSource(Empty.getDefaultInstance());
     if (response.getSchemaVersion() != 1
@@ -89,14 +89,16 @@ final class AccountGameplayIssuerSourceClient
     var generation = BigInteger.valueOf(Long.parseLong(response.getIssuerAuthGeneration()));
     var projection = JSON.readTree(response.getCanonicalProjectionUtf8().toStringUtf8());
     byte[] checkpoint = response.getCanonicalProjectionUtf8().toByteArray();
-    String stream = AccountAuthoritySourceEventV1Codec.EVENT_STREAM_PREFIX + "issuer/" + response.getIssuerId();
+    String stream =
+        AccountAuthoritySourceEventV1Codec.EVENT_STREAM_PREFIX + "issuer/" + response.getIssuerId();
     if (!projection.isObject()
         || !hasText(projection, "schemaVersion", "account-auth-issuer-generation-projection/v1")
         || !hasText(projection, "issuerId", response.getIssuerId())
         || !hasText(projection, "outboxStreamKey", stream)
         || !hasText(projection, "issuerAuthGeneration", response.getIssuerAuthGeneration())
         || !hasText(projection, "sourceVersion", response.getIssuerAuthGeneration())) {
-      throw new IllegalStateException("Account issuer projection differs from the current generation");
+      throw new IllegalStateException(
+          "Account issuer projection differs from the current generation");
     }
 
     byte[] event = null;
@@ -108,7 +110,9 @@ final class AccountGameplayIssuerSourceClient
       }
     } else {
       var encodedEvent = response.getLatestIssuerEventUtf8();
-      if (!response.hasLatestIssuerEventUtf8() || encodedEvent.isEmpty() || !encodedEvent.isValidUtf8()) {
+      if (!response.hasLatestIssuerEventUtf8()
+          || encodedEvent.isEmpty()
+          || !encodedEvent.isValidUtf8()) {
         throw new IllegalStateException("Account issuer source lacks its exact retained event");
       }
       String eventText = encodedEvent.toStringUtf8();
@@ -127,7 +131,11 @@ final class AccountGameplayIssuerSourceClient
       event = encodedEvent.toByteArray();
     }
     return new AccountIssuerSourceCheckpoint(
-        response.getIssuerId(), generation, checkpoint, sha256(checkpoint), event,
+        response.getIssuerId(),
+        generation,
+        checkpoint,
+        sha256(checkpoint),
+        event,
         event == null ? null : sha256(event));
   }
 
