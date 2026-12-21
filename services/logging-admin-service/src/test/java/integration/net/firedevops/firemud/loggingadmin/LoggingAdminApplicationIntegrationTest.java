@@ -15,7 +15,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDateTime;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -44,8 +43,6 @@ import net.firedevops.firemud.loggingadmin.service.LogQueryService;
 import net.firedevops.firemud.test.GatewayTestProperties;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
-import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -156,6 +153,33 @@ class LoggingAdminApplicationIntegrationTest {
         .isOne();
     assertThat(logQueryService.queryLogs(new QueryLogsRequest(42L, eventId)))
         .containsExactly("Account audit event " + eventId);
+
+    for (String invalidDigest : List.of("sha256:" + "z".repeat(64), "sha256:" + "A".repeat(64))) {
+      assertThatThrownBy(() ->
+              dsl.update(ACCOUNT_AUDIT_RECEIPTS)
+                  .set(ACCOUNT_AUDIT_RECEIPTS.PAYLOAD_DIGEST, invalidDigest)
+                  .where(ACCOUNT_AUDIT_RECEIPTS.RECEIPT_ID.eq(receipt.getReceiptId()))
+                  .execute())
+          .isInstanceOf(DataIntegrityViolationException.class)
+          .hasMessageContaining("chk_account_audit_receipt_digest_format");
+    }
+    for (long invalidTenant : List.of(0L, -1L)) {
+      assertThatThrownBy(() ->
+              dsl.update(LOG_EVENTS)
+                  .set(LOG_EVENTS.TENANT_ID, invalidTenant)
+                  .set(LOG_EVENTS.TENANT_KEY, invalidTenant)
+                  .where(LOG_EVENTS.ID.eq(projection.getId()))
+                  .execute())
+          .isInstanceOf(DataIntegrityViolationException.class)
+          .hasMessageContaining("chk_log_events_tenant_audit_positive_tenant_id");
+    }
+    assertThatThrownBy(() ->
+            dsl.update(LOG_EVENTS)
+                .set(LOG_EVENTS.TENANT_KEY, projection.getTenantId() + 1L)
+                .where(LOG_EVENTS.ID.eq(projection.getId()))
+                .execute())
+        .isInstanceOf(DataIntegrityViolationException.class)
+        .hasMessageContaining("chk_log_events_scope_tenant");
   }
 
   @Test
@@ -254,9 +278,8 @@ class LoggingAdminApplicationIntegrationTest {
         "CREATE TRIGGER fail_test_account_audit_receipt BEFORE INSERT ON account_audit_receipts "
             + "FOR EACH ROW EXECUTE FUNCTION fail_test_account_audit_receipt()");
     try {
-      assertThatThrownBy(
-              () ->
-                  logEventService.createLogEvent(tenantAuditRequest(eventId, "{\"accountId\":93}")))
+      assertThatThrownBy(() ->
+              logEventService.createLogEvent(tenantAuditRequest(eventId, "{\"accountId\":93}")))
           .isInstanceOf(AuditStorageUnavailableException.class);
       assertThat(dsl.fetchCount(LOG_EVENTS, LOG_EVENTS.AUDIT_EVENT_ID.eq(eventId))).isZero();
       assertThat(
@@ -1042,27 +1065,24 @@ class LoggingAdminApplicationIntegrationTest {
     assertThat(
             requestMappingHandlerMapping.getHandlerMethods().keySet().stream()
                 .flatMap(mapping -> mapping.getPatternValues().stream()))
-        .noneMatch(
-            pattern ->
-                pattern.equals("/reports")
-                    || pattern.startsWith("/reports/")
-                    || pattern.equals("/admin/reports")
-                    || pattern.startsWith("/admin/reports/"));
+        .noneMatch(pattern ->
+            pattern.equals("/reports")
+                || pattern.startsWith("/reports/")
+                || pattern.equals("/admin/reports")
+                || pattern.startsWith("/admin/reports/"));
   }
 
   @Test
   void publicTargetOnlyAdmissionPointerWriteMappingsAreAbsent() {
     assertThat(requestMappingHandlerMapping.getHandlerMethods().keySet())
-        .noneMatch(
-            mapping ->
-                (mapping.getMethodsCondition().getMethods().isEmpty()
-                        || mapping.getMethodsCondition().getMethods().contains(RequestMethod.POST))
-                    && mapping.getPatternValues().stream()
-                        .anyMatch(
-                            path ->
-                                path.equals("/admission-pointers")
-                                    || path.equals("/admission-pointers/cutover")
-                                    || path.equals("/admission-pointers/version-upgrades")));
+        .noneMatch(mapping ->
+            (mapping.getMethodsCondition().getMethods().isEmpty()
+                    || mapping.getMethodsCondition().getMethods().contains(RequestMethod.POST))
+                && mapping.getPatternValues().stream()
+                    .anyMatch(path ->
+                        path.equals("/admission-pointers")
+                            || path.equals("/admission-pointers/cutover")
+                            || path.equals("/admission-pointers/version-upgrades")));
   }
 
   @Test
@@ -1076,10 +1096,9 @@ class LoggingAdminApplicationIntegrationTest {
         }) {
       assertThat(requestMappingHandlerMapping.getHandlerMethods().keySet())
           .as("path %s", path)
-          .anyMatch(
-              mapping ->
-                  mapping.getMethodsCondition().getMethods().contains(RequestMethod.POST)
-                      && mapping.getPatternValues().contains(path));
+          .anyMatch(mapping ->
+              mapping.getMethodsCondition().getMethods().contains(RequestMethod.POST)
+                  && mapping.getPatternValues().contains(path));
     }
   }
 

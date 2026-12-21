@@ -2,6 +2,7 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -19,6 +20,7 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.HoldIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.Request;
+import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldState;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldResponse;
@@ -105,6 +107,107 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
     assertThat(result.value.getHoldIdentityBytes().toByteArray())
         .isEqualTo(identity.canonicalBytes());
     verify(owner).acquire(holdRequest, lifecycleRequest);
+  }
+
+  @Test
+  void authenticatedFixtureAcquireAndReadsUseTheRetainedFixtureAssociation() {
+    var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
+    var associations = mock(WorldCanonicalInstanceAssociationRepository.class);
+    var fixture = mock(WorldCanonicalInstanceAssociation.class);
+    when(associations.readOwnerAssociation(GAME_INSTANCE)).thenReturn(Optional.of(fixture));
+    when(fixture.isRunOwnedFixture()).thenReturn(true);
+    var service =
+        WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
+            owner, associations, NAMESPACE);
+    Request hold = holdRequest(NAMESPACE);
+    var lifecycle = lifecycleRequest(hold, uuid("88888888-8888-4888-8888-888888888888"));
+    var identity = new HoldIdentity(hold, HOLD_ID, HOLD_FENCE);
+    when(owner.acquire(hold, lifecycle)).thenReturn(identity);
+    var request =
+        AcquireCanonicalInitialAdmissionHoldRequest.newBuilder()
+            .setCanonicalHoldRequestBytes(ByteString.copyFrom(hold.canonicalRequestBytes()))
+            .setCanonicalLifecycleReadRequestBytes(ByteString.copyFrom(lifecycle.canonicalBytes()))
+            .build();
+
+    var result = callAcquire(service, request, peer("game-session-service", NAMESPACE));
+
+    assertThat(result.error).isNull();
+    assertThat(result.completed).isTrue();
+    assertThat(result.value.getHoldIdentityBytes().toByteArray())
+        .isEqualTo(identity.canonicalBytes());
+    var identityRead =
+        ReadCanonicalInitialAdmissionHoldIdentityRequest.newBuilder()
+            .setReadRequestId(lifecycle.readRequestId().toString())
+            .setCanonicalHoldRequestBytes(ByteString.copyFrom(hold.canonicalRequestBytes()))
+            .build();
+    when(owner.readIdentity(hold)).thenReturn(Optional.of(identity));
+    var identityResult =
+        callIdentity(service, identityRead, peer("game-session-service", NAMESPACE));
+    assertThat(identityResult.error).isNull();
+    assertThat(identityResult.completed).isTrue();
+    assertThat(identityResult.value.getReadRequestId())
+        .isEqualTo(lifecycle.readRequestId().toString());
+    assertThat(identityResult.value.getHoldIdentityBytes().toByteArray())
+        .isEqualTo(identity.canonicalBytes());
+
+    var stateRead =
+        ReadCanonicalInitialAdmissionHoldStateRequest.newBuilder()
+            .setReadRequestId(lifecycle.readRequestId().toString())
+            .setHoldIdentityBytes(ByteString.copyFrom(identity.canonicalBytes()))
+            .setCanonicalLifecycleReadRequestBytes(ByteString.copyFrom(lifecycle.canonicalBytes()))
+            .build();
+    var state = mock(WorldCanonicalInitialAdmissionHoldState.class);
+    byte[] retainedState = {1, 2, 3};
+    when(state.canonicalBytes()).thenReturn(retainedState);
+    when(owner.readState(identity, lifecycle)).thenReturn(Optional.of(state));
+    var stateResult = callState(service, stateRead, peer("game-session-service", NAMESPACE));
+    assertThat(stateResult.error).isNull();
+    assertThat(stateResult.completed).isTrue();
+    assertThat(stateResult.value.getReadRequestId())
+        .isEqualTo(lifecycle.readRequestId().toString());
+    assertThat(stateResult.value.getHoldStateBytes().toByteArray()).isEqualTo(retainedState);
+
+    verify(associations, times(3)).readOwnerAssociation(GAME_INSTANCE);
+    verify(owner).acquire(hold, lifecycle);
+    verify(owner).readIdentity(hold);
+    verify(owner).readState(identity, lifecycle);
+  }
+
+  @Test
+  void authenticatedFixtureAcquireRefusesMissingAssociation() {
+    assertFixtureAcquireRefused(Optional.empty());
+  }
+
+  @Test
+  void authenticatedFixtureAcquireRefusesOrdinaryAssociation() {
+    var ordinary = mock(WorldCanonicalInstanceAssociation.class);
+    when(ordinary.isRunOwnedFixture()).thenReturn(false);
+    assertFixtureAcquireRefused(Optional.of(ordinary));
+  }
+
+  private static void assertFixtureAcquireRefused(
+      Optional<WorldCanonicalInstanceAssociation> association) {
+    var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
+    var associations = mock(WorldCanonicalInstanceAssociationRepository.class);
+    when(associations.readOwnerAssociation(GAME_INSTANCE)).thenReturn(association);
+    var service =
+        WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
+            owner, associations, NAMESPACE);
+    var hold = holdRequest(NAMESPACE);
+    var lifecycle = lifecycleRequest(hold, uuid("88888888-8888-4888-8888-888888888888"));
+    var request =
+        AcquireCanonicalInitialAdmissionHoldRequest.newBuilder()
+            .setCanonicalHoldRequestBytes(ByteString.copyFrom(hold.canonicalRequestBytes()))
+            .setCanonicalLifecycleReadRequestBytes(ByteString.copyFrom(lifecycle.canonicalBytes()))
+            .build();
+
+    var result = callAcquire(service, request, peer("game-session-service", NAMESPACE));
+
+    assertThat(result.error).isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(result.completed).isFalse();
+    assertThat(result.value).isNull();
+    verify(associations).readOwnerAssociation(GAME_INSTANCE);
+    verifyNoInteractions(owner);
   }
 
   @Test

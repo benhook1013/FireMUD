@@ -1,7 +1,8 @@
 -- Exact atomic readback for one live grant and its complete separate canonical timeline epoch.
 local leaseKey = KEYS[1]
 local metaKey = KEYS[2]
-if #KEYS ~= 2 or #ARGV ~= 3 or ARGV[1] ~= 'gs_region_lease/v1' then return -1 end
+local returnTtl = ARGV[1] == 'gs_region_lease_read_ttl/v1'
+if #KEYS ~= 2 or #ARGV ~= 3 or (ARGV[1] ~= 'gs_region_lease/v1' and not returnTtl) then return -1 end
 local token = ARGV[2]
 local expectedEpoch = ARGV[3]
 
@@ -54,6 +55,8 @@ if not tag1 or tag1 ~= tag2
   or not positiveInt64(expectedEpoch) then return -1 end
 if not validMeta()
   or redis.call('TYPE', leaseKey).ok ~= 'string'
-  or redis.call('PTTL', leaseKey) <= 0
   or redis.call('GET', leaseKey) ~= token then return 0 end
+local ttl = redis.call('PTTL', leaseKey)
+if ttl <= 0 then return 0 end
+if returnTtl then return ttl end
 return 1

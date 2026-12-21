@@ -8,6 +8,10 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.AbortGameplayAdmissionLeaseRequest;
 import net.firedevops.firemud.account.v1.AcquireGameplayAdmissionLeaseRequest;
@@ -34,6 +38,25 @@ class AccountGameplayAdmissionLeaseOwnerTest {
   @AfterEach
   void clearContext() {
     TransactionSynchronizationManager.clear();
+  }
+
+  @Test
+  void successivePaidReadsCannotExtendTheFirstCutoff() {
+    Instant now = Instant.parse("2026-12-04T00:00:00Z");
+    Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+    var budget =
+        AccountGameplayAdmissionPaidSource.ObservationBudget.fromCutoffs(
+            0L, 0L, null, Duration.ofSeconds(10).toNanos());
+    long cutoff = budget.restrict(Duration.ofSeconds(9), now.plusSeconds(4), clock, 0L);
+
+    assertEquals(Duration.ofSeconds(4).toNanos() - 1, cutoff);
+    assertEquals(
+        cutoff,
+        budget.restrict(
+            Duration.ofSeconds(9), now.plusSeconds(30), clock, Duration.ofSeconds(3).toNanos()));
+    assertThrows(
+        IllegalStateException.class,
+        () -> budget.restrict(Duration.ofSeconds(9), now.plusSeconds(30), clock, cutoff));
   }
 
   @Test

@@ -1,6 +1,9 @@
 package net.firedevops.firemud.gamesession.client;
 
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.UUID;
@@ -20,6 +23,7 @@ import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignm
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 
 /** Passive exact-original-assignment reader. A reference grants neither placement nor admission. */
 public final class CanonicalPreseededActorRuntimeReferenceClient
@@ -85,16 +89,57 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
 
   /** Reads the actual retained projection; this call never allocates or renews authority. */
   public RuntimeActorReference read(ReadPreseededActorRuntimeReferenceRequest request) {
+    return read(request, null);
+  }
+
+  /** Reads exact Entity evidence within the receiving operation's remaining deadline. */
+  public RuntimeActorReference read(
+      ReadPreseededActorRuntimeReferenceRequest request, Deadline operationDeadline) {
     requireNoAmbientSql("Runtime reference RPC requires no ambient SQL");
     requireRequest(request);
+    var ambientDeadline = Context.current().getDeadline();
+    if ((ambientDeadline != null && ambientDeadline.isExpired())
+        || (operationDeadline != null && operationDeadline.isExpired())) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
+    var transportDeadline =
+        operationDeadline == null
+            ? Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            : OperationDeadline.capGrpcDeadline(
+                operationDeadline, CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+    final Deadline effectiveDeadline;
+    try {
+      effectiveDeadline =
+          ambientDeadline == null ? transportDeadline : transportDeadline.minimum(ambientDeadline);
+    } catch (AssertionError differentTickers) {
+      // An ambient Context stays attached for cancellation. gRPC cannot compare a foreign ticker
+      // on that Context to the transport deadline, so refuse before selecting a stub.
+      throw Status.DEADLINE_EXCEEDED
+          .withDescription("Runtime reference requires a transport-compatible ambient deadline")
+          .asRuntimeException();
+    }
     var response =
-        requireInitializedStub("Entity runtime reference client is unavailable")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .withMaxInboundMessageSize(MAX_RESPONSE_BYTES)
-            .withMaxOutboundMessageSize(MAX_REQUEST_BYTES)
-            .readPreseededActorRuntimeReference(request);
+        withPublishedInitializedStub(
+            "Entity runtime reference client is unavailable",
+            stub -> {
+              if (effectiveDeadline.isExpired()
+                  || (ambientDeadline != null && ambientDeadline.isExpired())
+                  || (operationDeadline != null && operationDeadline.isExpired())) {
+                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+              }
+              return stub.withDeadline(effectiveDeadline)
+                  .withMaxInboundMessageSize(MAX_RESPONSE_BYTES)
+                  .withMaxOutboundMessageSize(MAX_REQUEST_BYTES)
+                  .readPreseededActorRuntimeReference(request);
+            });
     requireResponse(request, response);
-    return new RuntimeActorReference(namespace, response);
+    var reference = new RuntimeActorReference(namespace, response);
+    if (effectiveDeadline.isExpired()
+        || (ambientDeadline != null && ambientDeadline.isExpired())
+        || (operationDeadline != null && operationDeadline.isExpired())) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
+    return reference;
   }
 
   private static void requireRequest(ReadPreseededActorRuntimeReferenceRequest request) {

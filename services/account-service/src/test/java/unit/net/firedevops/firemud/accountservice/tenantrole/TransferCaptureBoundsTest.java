@@ -31,10 +31,9 @@ class TransferCaptureBoundsTest {
         .hasSize(TransferCaptureBounds.MAX_CAPTURE_BYTES);
     assertThatThrownBy(() -> TransferCaptureBounds.copyEnvelope(new byte[0]))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                TransferCaptureBounds.copyEnvelope(
-                    new byte[TransferCaptureBounds.MAX_CAPTURE_BYTES + 1]))
+    assertThatThrownBy(() ->
+            TransferCaptureBounds.copyEnvelope(
+                new byte[TransferCaptureBounds.MAX_CAPTURE_BYTES + 1]))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

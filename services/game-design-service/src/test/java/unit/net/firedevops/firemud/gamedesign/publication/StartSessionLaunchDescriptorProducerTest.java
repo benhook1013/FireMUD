@@ -42,14 +42,17 @@ import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundl
 import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
+import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.gamedesign.dto.PublishParticipantDigestDto;
 import net.firedevops.firemud.gamedesign.dto.PublishedReleaseBundleDto;
 import net.firedevops.firemud.gamedesign.dto.ResolvedLaunchDescriptorDto;
+import net.firedevops.firemud.gamedesign.entity.LaunchDescriptor;
 import net.firedevops.firemud.gamedesign.service.PublishedArtifactDigest;
 import net.firedevops.firemud.gamedesign.service.PublishedReleaseBundleService;
 import net.firedevops.firemud.gamedesign.service.impl.PublishedWorldSelectorFixtures;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -66,6 +69,64 @@ class StartSessionLaunchDescriptorProducerTest {
   private static final String NAMESPACE = "world-runtime";
   private static final long FENCE = 8L;
   private static final JsonMapper JSON = JsonMapper.builder().build();
+
+  @Test
+  void constructsFreshSuccessfulDescriptorRowWithExplicitOutcome() {
+    var source = mock(AuthoredWorldSourceEvidence.class);
+    when(source.tenantSlug()).thenReturn("starter-tenant");
+    when(source.sourceGameRowId()).thenReturn(42L);
+    when(source.sourceGameTenantKey()).thenReturn("private-owner-key");
+    when(source.provenanceKind()).thenReturn("NEW_GAME_ROW");
+    var descriptorRequest =
+        new AuthoredWorldLaunchDescriptorEvidence.Request(
+            NAMESPACE,
+            "launch-descriptor-test",
+            TENANT,
+            "world",
+            ISSUANCE_ID,
+            digest('a'),
+            91L,
+            false,
+            null,
+            false,
+            null,
+            false,
+            null,
+            true,
+            "{}");
+    var evidence =
+        AuthoredWorldLaunchDescriptorEvidence.create(
+            descriptorRequest,
+            "launch-descriptor-id",
+            23L,
+            false,
+            null,
+            "{}",
+            "generation-revision",
+            2L,
+            41L,
+            "bundle-ref",
+            false,
+            null);
+
+    LaunchDescriptor row =
+        ReflectionTestUtils.invokeMethod(
+            producer(), "descriptorRow", evidence, source, "request-json", "source-json");
+
+    assertThat(row).isNotNull();
+    assertThat(row.getId()).isNull();
+    assertThat(row.getOutcomeStatus()).isEqualTo(LaunchDescriptor.OUTCOME_SUCCESS);
+    assertThat(row.getAuthoredWorldSourceTenantSlug()).isEqualTo("starter-tenant");
+    assertThat(row.getAuthoredWorldSourceGameRowId()).isEqualTo(42L);
+    assertThat(row.getAuthoredWorldSourceGameTenantKey()).isEqualTo("private-owner-key");
+    assertThat(row.getAuthoredWorldSourceProvenanceKind()).isEqualTo("NEW_GAME_ROW");
+    assertThat(row.getDescriptorSchemaVersion()).isEqualTo(evidence.schemaVersion());
+    assertThat(row.getRequestHash()).isEqualTo(evidence.requestDigest());
+    assertThat(row.getRequestDigest()).isEqualTo(evidence.requestDigest());
+    assertThat(row.getResultDigest()).isEqualTo(evidence.resultDigest());
+    assertThat(row.getOriginalRequestJson()).isEqualTo("request-json");
+    assertThat(row.getSourceEvidenceJson()).isEqualTo("source-json");
+  }
 
   @Test
   void selectedReleaseMatchingRetainsV2AndAcceptsOnlyFullV4() {
@@ -100,15 +161,13 @@ class StartSessionLaunchDescriptorProducerTest {
         .isInstanceOf(NullPointerException.class);
     verifyNoInteractions(associationReader, transactions);
 
-    assertThatThrownBy(
-            () ->
-                withPeer(
-                    () ->
-                        producer.resolve(
-                            request(
-                                new ExactReplay(
-                                    VERSION, COMMIT, "selected-workflow", digest('a')))),
-                    "account-service"))
+    assertThatThrownBy(() ->
+            withPeer(
+                () ->
+                    producer.resolve(
+                        request(
+                            new ExactReplay(VERSION, COMMIT, "selected-workflow", digest('a')))),
+                "account-service"))
         .isInstanceOf(StatusRuntimeException.class)
         .extracting(failure -> ((StatusRuntimeException) failure).getStatus().getCode())
         .isEqualTo(Status.Code.PERMISSION_DENIED);
@@ -224,13 +283,12 @@ class StartSessionLaunchDescriptorProducerTest {
 
     assertThatThrownBy(() -> producer.toPublishedReleaseBundle(failedDto))
         .isInstanceOf(StatusRuntimeException.class)
-        .satisfies(
-            failure -> {
-              var status = ((StatusRuntimeException) failure).getStatus();
-              assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-              assertThat(status.getDescription())
-                  .isEqualTo("Published release participant did not succeed");
-            });
+        .satisfies(failure -> {
+          var status = ((StatusRuntimeException) failure).getStatus();
+          assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+          assertThat(status.getDescription())
+              .isEqualTo("Published release participant did not succeed");
+        });
     assertThatThrownBy(() -> associationReader.toPublishedReleaseBundle(failedDto))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("START_SESSION_PUBLISHED_PARTICIPANT_FAILURE");
@@ -242,13 +300,12 @@ class StartSessionLaunchDescriptorProducerTest {
     assertThat(legacyBundle.getArtifactDigestsList()).isEmpty();
     assertThatThrownBy(() -> producer.releaseContent(incomplete))
         .isInstanceOf(StatusRuntimeException.class)
-        .satisfies(
-            failure -> {
-              var status = ((StatusRuntimeException) failure).getStatus();
-              assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-              assertThat(status.getDescription())
-                  .isEqualTo("Immutable release content evidence is incomplete");
-            });
+        .satisfies(failure -> {
+          var status = ((StatusRuntimeException) failure).getStatus();
+          assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+          assertThat(status.getDescription())
+              .isEqualTo("Immutable release content evidence is incomplete");
+        });
     assertThatThrownBy(() -> associationReader.releaseContent(incomplete))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("START_SESSION_IMMUTABLE_RELEASE_ARTIFACT_PROOF_MISSING");
@@ -308,18 +365,17 @@ class StartSessionLaunchDescriptorProducerTest {
         new net.firedevops.firemud.common.gamedesign.RealmPolicySnapshot(
             otherCommit, "1", fixture.policySnapshot().policies());
 
-    assertThatThrownBy(
-            () ->
-                StartSessionLaunchDescriptorProducer.resolveSelectedAuthoredInitialActorCoreSources(
-                    uuid("66666666-6666-4666-8666-666666666666"),
-                    digest('a'),
-                    "world",
-                    "selected-workflow",
-                    bytes("selected publication operation"),
-                    bytes("selected publication terminal evidence"),
-                    fixture.binding(),
-                    changedPolicySnapshot,
-                    fixture.gameplayRules()))
+    assertThatThrownBy(() ->
+            StartSessionLaunchDescriptorProducer.resolveSelectedAuthoredInitialActorCoreSources(
+                uuid("66666666-6666-4666-8666-666666666666"),
+                digest('a'),
+                "world",
+                "selected-workflow",
+                bytes("selected publication operation"),
+                bytes("selected publication terminal evidence"),
+                fixture.binding(),
+                changedPolicySnapshot,
+                fixture.gameplayRules()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("selected authored commit");
   }
@@ -364,35 +420,31 @@ class StartSessionLaunchDescriptorProducerTest {
     assertThatThrownBy(resolved.actorCoreProjections()::clear)
         .isInstanceOf(UnsupportedOperationException.class);
 
-    assertThatThrownBy(
-            () ->
-                resolvedBinding(
-                    sourceBindings,
-                    uuid("77777777-7777-4777-8777-777777777777"),
-                    "world",
-                    COMMIT,
-                    "selected-workflow"))
+    assertThatThrownBy(() ->
+            resolvedBinding(
+                sourceBindings,
+                uuid("77777777-7777-4777-8777-777777777777"),
+                "world",
+                COMMIT,
+                "selected-workflow"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact selected StartSession release");
-    assertThatThrownBy(
-            () ->
-                resolvedBinding(
-                    sourceBindings, sourceOperation, "other-world", COMMIT, "selected-workflow"))
+    assertThatThrownBy(() ->
+            resolvedBinding(
+                sourceBindings, sourceOperation, "other-world", COMMIT, "selected-workflow"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact selected StartSession release");
-    assertThatThrownBy(
-            () ->
-                resolvedBinding(
-                    sourceBindings,
-                    sourceOperation,
-                    "world",
-                    uuid("88888888-8888-4888-8888-888888888888"),
-                    "selected-workflow"))
+    assertThatThrownBy(() ->
+            resolvedBinding(
+                sourceBindings,
+                sourceOperation,
+                "world",
+                uuid("88888888-8888-4888-8888-888888888888"),
+                "selected-workflow"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact selected StartSession release");
-    assertThatThrownBy(
-            () ->
-                resolvedBinding(sourceBindings, sourceOperation, "world", COMMIT, "other-workflow"))
+    assertThatThrownBy(() ->
+            resolvedBinding(sourceBindings, sourceOperation, "world", COMMIT, "other-workflow"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact selected StartSession release");
   }
@@ -435,13 +487,12 @@ class StartSessionLaunchDescriptorProducerTest {
     // Structural projection fixtures only; Common integrity checks do not authenticate a producer.
     List<AuthoredInitialActorCoreProjection> projections =
         java.util.stream.IntStream.range(0, actorCoreBindings.size())
-            .mapToObj(
-                index ->
-                    AuthoredInitialActorCoreProjection.fromValidatedBinding(
-                        UUID.nameUUIDFromBytes(
-                            (index + ":" + actorCoreBindings.get(index).digest())
-                                .getBytes(StandardCharsets.UTF_8)),
-                        actorCoreBindings.get(index)))
+            .mapToObj(index ->
+                AuthoredInitialActorCoreProjection.fromValidatedBinding(
+                    UUID.nameUUIDFromBytes(
+                        (index + ":" + actorCoreBindings.get(index).digest())
+                            .getBytes(StandardCharsets.UTF_8)),
+                    actorCoreBindings.get(index)))
             .toList();
     return new StartSessionLaunchDescriptorProducer.ResolvedBinding(
         request, associationRead, descriptor, projections);
@@ -452,8 +503,8 @@ class StartSessionLaunchDescriptorProducerTest {
         new TargetProof(
             TENANT, VERSION, 23L, "private-owner-key", 42L, "private-owner-key", "NEW_GAME_ROW");
     String policyJson =
-        "{\"schemaVersion\":3,\"worldSlug\":\"world\",\"worldDisplayName\":\"World\","
-            + "\"realmSlug\":\"realm-z\",\"realmDisplayName\":\"Realm Z\",\"visible\":true,"
+        "{\"schemaVersion\":3,\"worldSlug\":\"world\",\"worldDisplayName\":\"World\",\"realmSlug\":\"realm-z\",\"realmDisplayName\":\"Realm"
+            + " Z\",\"visible\":true,"
             + "\"publicProduction\":true,\"stateScope\":\"SHARED\",\"entryPolicy\":\"PLAYER_CREATED\","
             + "\"creationDescriptor\":{\"schemaVersion\":1,\"descriptorId\":\"11111111-1111-4111-8111-111111111111\","
             + "\"descriptorRevisionId\":\"22222222-2222-4222-8222-222222222222\","
@@ -660,30 +711,28 @@ class StartSessionLaunchDescriptorProducerTest {
       PublishedReleaseBundleDto dto) {
     var participants =
         dto.participantDigests().stream()
-            .map(
-                value ->
-                    new GameDesignPublicationTerminalEvidence.Participant(
-                        value.participantKey(),
-                        value.scopeValue(),
-                        value.baseVersionId(),
-                        value.appliedCommitId(),
-                        value.contentDigest(),
-                        value.digestSchemaVersion(),
-                        value.abilitySchemaDigest(),
-                        value.errorCode(),
-                        value.errorMessage()))
+            .map(value ->
+                new GameDesignPublicationTerminalEvidence.Participant(
+                    value.participantKey(),
+                    value.scopeValue(),
+                    value.baseVersionId(),
+                    value.appliedCommitId(),
+                    value.contentDigest(),
+                    value.digestSchemaVersion(),
+                    value.abilitySchemaDigest(),
+                    value.errorCode(),
+                    value.errorMessage()))
             .toList();
     var artifacts =
         dto.artifactDigests().stream()
-            .map(
-                value ->
-                    new AuthoredWorldReleaseAttestationEvidence.Artifact(
-                        value.usageKey(),
-                        value.artifactKind(),
-                        value.immutableObjectKey(),
-                        value.contentDigest(),
-                        value.contentType(),
-                        value.artifactSchemaVersion()))
+            .map(value ->
+                new AuthoredWorldReleaseAttestationEvidence.Artifact(
+                    value.usageKey(),
+                    value.artifactKind(),
+                    value.immutableObjectKey(),
+                    value.contentDigest(),
+                    value.contentType(),
+                    value.artifactSchemaVersion()))
             .toList();
     return new GameDesignPublicationTerminalEvidence.ReleaseContent(
         dto.canonicalTenantId(),

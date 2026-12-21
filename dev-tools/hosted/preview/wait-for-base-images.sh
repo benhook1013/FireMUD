@@ -12,60 +12,30 @@ if [[ ! "$base_sha" =~ ^[0-9A-Fa-f]{40}$ ]]; then
   exit 1
 fi
 
-workflow_file=".github/workflows/runtime-images.yml"
-if [[ ! -f "$workflow_file" ]]; then
-  echo "required runtime-image workflow is missing: $workflow_file" >&2
+inventory_file="$(dirname -- "${BASH_SOURCE[0]}")/../shared/protected-runtime-image-registry.sh"
+if [[ ! -r "$inventory_file" ]]; then
+  echo "required runtime-image service inventory is missing: $inventory_file" >&2
   exit 1
 fi
 
-mapfile -t services < <(
-  python3 - "$workflow_file" <<'PY'
-import sys
-from pathlib import Path
-
-import yaml
-
-workflow_path = Path(sys.argv[1])
-try:
-    workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-except (OSError, yaml.YAMLError) as exc:
-    print(f"unable to parse runtime-image workflow {workflow_path}: {exc}", file=sys.stderr)
-    raise SystemExit(1)
-
-if not isinstance(workflow, dict):
-    print(f"runtime-image workflow must be a YAML mapping: {workflow_path}", file=sys.stderr)
-    raise SystemExit(1)
-jobs = workflow.get("jobs")
-runtime_build = jobs.get("build-runtime-images") if isinstance(jobs, dict) else None
-strategy = runtime_build.get("strategy") if isinstance(runtime_build, dict) else None
-matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
-services = matrix.get("service") if isinstance(matrix, dict) else None
-if not isinstance(services, list) or not services or any(not isinstance(service, str) for service in services):
-    print(
-        "required runtime-image service matrix must be a non-empty list of strings: "
-        f"{workflow_path}",
-        file=sys.stderr,
-    )
-    raise SystemExit(1)
-
-for service in services:
-    print(service)
-PY
-)
-
+# The protected build matrix lists only missing images. Reuse the complete
+# inventory that branch selection, digest pinning, and promotion use.
+declare -a services=()
+# shellcheck source=dev-tools/hosted/shared/protected-runtime-image-registry.sh
+source "$inventory_file"
 if ((${#services[@]} == 0)); then
-  echo "required runtime-image service matrix is missing: $workflow_file" >&2
+  echo "required runtime-image service inventory is empty: $inventory_file" >&2
   exit 1
 fi
 
 declare -A seen_services=()
 for service in "${services[@]}"; do
   if [[ ! "$service" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-    echo "invalid runtime-image service in $workflow_file: $service" >&2
+    echo "invalid runtime-image service in $inventory_file: $service" >&2
     exit 1
   fi
   if [[ -n "${seen_services[$service]:-}" ]]; then
-    echo "duplicate runtime-image service in $workflow_file: $service" >&2
+    echo "duplicate runtime-image service in $inventory_file: $service" >&2
     exit 1
   fi
   seen_services["$service"]=1

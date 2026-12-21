@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pre-v1 Compose entrypoint for Account (ADR 0185 gate waiver). Runs as root only long enough to
+# Pre-v1 Compose-only smoke entrypoint for Account (not production qualification). Runs as root only long enough to
 # install the stand-in protected bindings with the ownership Account's protected readers require,
 # then drops to the firemud user for the ordinary service start. Owed before v1: real protected
 # mounts delivered by the cluster.
@@ -31,4 +31,25 @@ for keyring in request-digest response-envelope; do
     "/var/run/secrets/firemud/$keyring/keyring"
 done
 
-exec setpriv --reuid=firemud --regid=firemud --init-groups /usr/local/bin/start-service.sh "$@"
+# Use a dedicated numeric reader group shared with the Compose signer writer.
+# Preserve firemud's existing supplementary groups; this group grants only
+# read/search access to the fixture's read-only private slot volume.
+signer_reader_gid="${FIREMUD_PRE_V1_SIGNER_READER_GID:?missing Compose signer reader group}"
+if [[ ! "$signer_reader_gid" =~ ^[1-9][0-9]{0,8}$ ]]; then
+  echo "Invalid Compose signer reader group." >&2
+  exit 1
+fi
+if getent group "$signer_reader_gid" >/dev/null; then
+  echo "The Compose signer reader group is already in use." >&2
+  exit 1
+else
+  # Only getent's "key not found" status proves the group is not assigned.
+  group_lookup_status=$?
+  if (( group_lookup_status != 2 )); then
+    echo "Could not check the Compose signer reader group." >&2
+    exit 1
+  fi
+fi
+firemud_groups=$(id -G firemud | tr ' ' ',')
+exec setpriv --reuid=firemud --regid=firemud --groups="${firemud_groups},${signer_reader_gid}" \
+  /usr/local/bin/start-service.sh "$@"

@@ -129,37 +129,34 @@ public final class AccountControlUiAuthority extends AccountControlUiAccountAuth
     authority.put("privateRealmGrantVersions", List.of());
     tuple
         .accountSecurityCutoff()
-        .ifPresent(
-            cutoff ->
-                authority.put(
-                    "accountSecurityCutoff",
-                    Map.of(
-                        "accountAuthorityGeneration",
-                        cutoff.accountAuthorityGeneration(),
-                        "outboxStreamKey",
-                        cutoff.outboxStreamKey(),
-                        "outboxSequence",
-                        cutoff.outboxSequence())));
+        .ifPresent(cutoff ->
+            authority.put(
+                "accountSecurityCutoff",
+                Map.of(
+                    "accountAuthorityGeneration",
+                    cutoff.accountAuthorityGeneration(),
+                    "outboxStreamKey",
+                    cutoff.outboxStreamKey(),
+                    "outboxSequence",
+                    cutoff.outboxSequence())));
     tuple
         .tenantBillingCutoff()
-        .ifPresent(
-            cutoffs -> {
-              Map<String, Object> values = new LinkedHashMap<>();
-              cutoffs.forEach(
-                  (id, cutoff) ->
-                      values.put(
-                          id,
-                          Map.of(
-                              "tenantAuthorityGeneration",
-                              Long.parseLong(cutoff.tenantAuthorityGeneration()),
-                              "tenantBillingSequence",
-                              Long.parseLong(cutoff.tenantBillingSequence()),
-                              "outboxStreamKey",
-                              cutoff.outboxStreamKey(),
-                              "outboxSequence",
-                              Long.parseLong(cutoff.outboxSequence()))));
-              authority.put("tenantBillingCutoff", Map.copyOf(values));
-            });
+        .ifPresent(cutoffs -> {
+          Map<String, Object> values = new LinkedHashMap<>();
+          cutoffs.forEach((id, cutoff) ->
+              values.put(
+                  id,
+                  Map.of(
+                      "tenantAuthorityGeneration",
+                      Long.parseLong(cutoff.tenantAuthorityGeneration()),
+                      "tenantBillingSequence",
+                      Long.parseLong(cutoff.tenantBillingSequence()),
+                      "outboxStreamKey",
+                      cutoff.outboxStreamKey(),
+                      "outboxSequence",
+                      Long.parseLong(cutoff.outboxSequence()))));
+          authority.put("tenantBillingCutoff", Map.copyOf(values));
+        });
     var upstream = existing.issuerAccount();
     var issuanceFenceSource = requireIssuanceFenceSource(member);
     byte[] issuer = upstream.canonicalIssuerProjection().toJson().getBytes(StandardCharsets.UTF_8);
@@ -246,21 +243,19 @@ public final class AccountControlUiAuthority extends AccountControlUiAccountAuth
                     .toList()));
     var checkpoints =
         member.outboxCheckpoints().stream()
-            .map(
-                checkpoint -> {
-                  Map<String, Object> value = new LinkedHashMap<>();
-                  value.put("outboxStreamKey", checkpoint.outboxStreamKey());
-                  value.put("outboxSequence", checkpoint.outboxSequence());
-                  member.outboxSourceEvidence().stream()
-                      .filter(event -> event.outboxStreamKey().equals(checkpoint.outboxStreamKey()))
-                      .findFirst()
-                      .ifPresent(
-                          event -> {
-                            value.put("sourceEventId", event.eventId());
-                            value.put("sourceEventDigest", event.eventDigest());
-                          });
-                  return Map.copyOf(value);
-                })
+            .map(checkpoint -> {
+              Map<String, Object> value = new LinkedHashMap<>();
+              value.put("outboxStreamKey", checkpoint.outboxStreamKey());
+              value.put("outboxSequence", checkpoint.outboxSequence());
+              member.outboxSourceEvidence().stream()
+                  .filter(event -> event.outboxStreamKey().equals(checkpoint.outboxStreamKey()))
+                  .findFirst()
+                  .ifPresent(event -> {
+                    value.put("sourceEventId", event.eventId());
+                    value.put("sourceEventDigest", event.eventDigest());
+                  });
+              return Map.copyOf(value);
+            })
             .toList();
     Map<String, Object> identity =
         Map.of(

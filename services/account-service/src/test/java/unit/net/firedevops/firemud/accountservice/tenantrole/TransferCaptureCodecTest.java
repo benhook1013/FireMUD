@@ -104,10 +104,9 @@ class TransferCaptureCodecTest {
     assertThatThrownBy(
             () -> TransferCaptureCodec.fromObserved(roles, pair, authority, "LEFT", event))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                TransferCaptureCodec.fromObserved(
-                    roles, pair, authority, "ACTIVE", event(UUID.randomUUID())))
+    assertThatThrownBy(() ->
+            TransferCaptureCodec.fromObserved(
+                roles, pair, authority, "ACTIVE", event(UUID.randomUUID())))
         .isInstanceOf(IllegalArgumentException.class);
     var stale = new RoleSnapshot(1, null, 2, 2, List.of("player"), account, TENANT, PROVENANCE);
     assertThatThrownBy(

@@ -4,9 +4,12 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.util.Objects;
 import java.util.Set;
+import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority.AccountAuthorityUnavailable;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceController;
 import net.firedevops.firemud.accountservice.controller.AccountHostingFirstInvoiceWebhookController;
 import net.firedevops.firemud.accountservice.controller.AuthController;
+import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException;
+import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository.RestrictionProjectionUnavailableException;
 import net.firedevops.firemud.accountservice.service.session.AccountControlUiActorService;
 import net.firedevops.firemud.common.security.HttpAuthProperties;
 import net.firedevops.firemud.common.security.HttpJwtAuthInterceptor;
@@ -20,11 +23,13 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
   private static final Set<String> OWNER_METHODS =
       Set.of("read", "reauthenticate", "confirm", "renew");
   private final AccountControlUiActorService actors;
+  private final boolean sharedHttpAuthEnabled;
 
   public AccountCheckoutHttpAuthInterceptor(
       JwtUtil legacy, HttpAuthProperties properties, AccountControlUiActorService actors) {
     super(legacy, properties);
     this.actors = Objects.requireNonNull(actors);
+    this.sharedHttpAuthEnabled = properties.isEnabled();
   }
 
   @Override
@@ -54,7 +59,7 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
           return true; // The separate raw adapter requires the actual provider signature.
         String authorization = request.getHeader("Authorization");
         if (authorization == null
-            || !authorization.startsWith("Bearer ")
+            || !authorization.regionMatches(true, 0, "Bearer ", 0, 7)
             || authorization.length() <= 7
             || authorization.length() > 16_391) {
           response.setStatus(401);
@@ -68,6 +73,10 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
           // Every owner mutation repeats currentness inside its actual owner transaction.
           return true;
         } catch (org.springframework.dao.DataAccessException
+            | org.jooq.exception.DataAccessException
+            | AccountAuthorityUnavailable
+            | SourceEvidenceUnavailableException
+            | RestrictionProjectionUnavailableException
             | org.springframework.transaction.TransactionException
             | io.lettuce.core.RedisException
             | net.firedevops.firemud.accountservice.service.session.AccountControlUiRegistryReader
@@ -91,6 +100,8 @@ public final class AccountCheckoutHttpAuthInterceptor extends HttpJwtAuthInterce
         }
       }
     }
-    return super.preHandle(request, response, handler);
+    // The isolated interceptor exists regardless of the shared auth switch,
+    // but may not impose shared authentication on unrelated handlers.
+    return !sharedHttpAuthEnabled || super.preHandle(request, response, handler);
   }
 }

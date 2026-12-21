@@ -9,7 +9,10 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 /** Current SQL transfer intent/item or sealed completion, never transfer mutation authority. */
 @FunctionalInterface
 interface CanonicalGameplayRegionOwnerTransferObservationSource {
-  Context readCurrent(UUID transferId, long targetOrdinal);
+  Context readCurrent(
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget);
 
   /** The caller waits only to the deadline. The worker keeps admission until observation exits. */
   default <T> T withinObservation(
@@ -20,24 +23,14 @@ interface CanonicalGameplayRegionOwnerTransferObservationSource {
         clock, deadline, observation);
   }
 
-  default Context readCurrent(UUID transferId, long targetOrdinal, long deadline) {
-    return readCurrent(transferId, targetOrdinal);
-  }
-
   /** Independent topology read; SQL implementations retain their operation's admitted budget. */
   default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-      UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags) {
-    return tags.assignmentForTransition(transitionId);
-  }
-
-  default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-      UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags, long deadline) {
-    return readAssignment(transitionId, tags);
-  }
-
-  default CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-      Context context, CanonicalGameplayTenantGameplayTagRepository tags, long deadline) {
-    return readAssignment(context.transitionId(), tags, deadline);
+      Context context,
+      CanonicalGameplayTenantGameplayTagRepository tags,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return tags.forCapacityExecution(budget)
+        .readAssignmentForRetainedCapacityExecution(
+            context.transitionId(), context.workloadNamespace());
   }
 
   /**

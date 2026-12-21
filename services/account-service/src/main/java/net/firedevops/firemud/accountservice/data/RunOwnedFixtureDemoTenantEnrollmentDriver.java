@@ -9,6 +9,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
+import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.service.FreshTenantIdentityEnrollmentService;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
@@ -108,11 +109,8 @@ public final class RunOwnedFixtureDemoTenantEnrollmentDriver {
     }
     if (preV1Waivers) {
       initializePlayerCapacity(creation, receipt);
-      dsl.execute(
-          "INSERT INTO account_capacity_origin_refusal_budget"
-              + " (tenant_uuid, maximum_refusals) VALUES (?, ?) ON CONFLICT DO NOTHING",
-          creation.canonicalTenantId(),
-          PRE_V1_CAPACITY_ORIGIN_REFUSALS);
+      new AccountCapacityRefusalBudgetRepository(dsl)
+          .provision(creation.canonicalTenantId(), PRE_V1_CAPACITY_ORIGIN_REFUSALS);
     }
     var request =
         new DemoTenantEntitlementRequest(

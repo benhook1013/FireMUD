@@ -1,12 +1,13 @@
 package net.firedevops.firemud.gamesession.service;
 
-import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
+import io.lettuce.core.SslOptions;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 
 /**
  * Owns the dedicated initial-LOGIN Coordination client, never the ambient Spring Redis client. Each
@@ -18,21 +19,21 @@ public final class LettuceInitialGameplayLoginConnectionProvider implements Auto
   private final AtomicBoolean closed = new AtomicBoolean();
 
   public LettuceInitialGameplayLoginConnectionProvider(RedisURI coordinationRedisUri) {
-    this.client =
-        Objects.requireNonNull(
-            RedisClient.create(
-                Objects.requireNonNull(coordinationRedisUri, "Explicit Coordination URI required")),
-            "Dedicated Coordination client required");
-    try {
-      client.setOptions(ClientOptions.builder().autoReconnect(false).build());
-    } catch (RuntimeException failure) {
-      try {
-        client.shutdown();
-      } catch (RuntimeException shutdownFailure) {
-        failure.addSuppressed(shutdownFailure);
-      }
-      throw failure;
-    }
+    this(
+        PinnedRedisClient.create(
+            Objects.requireNonNull(coordinationRedisUri, "Explicit Coordination URI required")));
+  }
+
+  public LettuceInitialGameplayLoginConnectionProvider(
+      RedisURI coordinationRedisUri, SslOptions sslOptions) {
+    this(
+        PinnedRedisClient.create(
+            Objects.requireNonNull(coordinationRedisUri, "Explicit Coordination URI required"),
+            sslOptions));
+  }
+
+  private LettuceInitialGameplayLoginConnectionProvider(RedisClient client) {
+    this.client = Objects.requireNonNull(client);
   }
 
   public StatefulRedisConnection<byte[], byte[]> openPinnedConnection() {

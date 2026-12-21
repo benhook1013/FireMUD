@@ -1,0 +1,51 @@
+name: Configure Docker Hub mirror
+description: Add Google's public Docker Hub cache to the ephemeral Linux runner daemon
+runs:
+  using: composite
+  steps:
+    - name: Set up pinned Python for Docker mirror
+      if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+      uses: ./.github/actions/setup-python
+      with:
+        requirements: none
+    - if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        config=/etc/docker/daemon.json
+        candidate=$(mktemp)
+        stage=
+        cleanup() {
+          rm -f -- "$candidate"
+          if [[ -n "$stage" ]]; then sudo rm -f -- "$stage"; fi
+        }
+        trap cleanup EXIT
+        if sudo test -e "$config"; then
+          sudo cat -- "$config" | python3 "$ACTION_PATH/merge-daemon-config.py" > "$candidate"
+        else
+          printf '%s\n' '{}' | python3 "$ACTION_PATH/merge-daemon-config.py" > "$candidate"
+        fi
+        if ! sudo cmp -s -- "$config" "$candidate"; then
+          sudo dockerd --validate --config-file "$candidate"
+          sudo mkdir -p /etc/docker
+          stage=$(sudo mktemp /etc/docker/.firemud-mirror.XXXXXX)
+          sudo install -m 0600 -- "$candidate" "$stage"
+          if sudo test -e "$config"; then
+            sudo chown --reference="$config" -- "$stage"
+            sudo chmod --reference="$config" -- "$stage"
+          fi
+          sudo mv -fT -- "$stage" "$config"
+          stage=
+          sudo systemctl reload docker.service
+        fi
+        for attempt in {1..10}; do
+          if docker info --format '{{json .RegistryConfig.Mirrors}}' |
+            python3 "$ACTION_PATH/merge-daemon-config.py" --check-active; then
+            exit 0
+          fi
+          sleep 1
+        done
+        echo 'Docker daemon did not report the configured Docker Hub mirror.' >&2
+        exit 1

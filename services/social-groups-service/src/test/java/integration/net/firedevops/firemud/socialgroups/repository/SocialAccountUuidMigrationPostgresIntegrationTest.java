@@ -8,7 +8,6 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.Instant;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -35,8 +34,6 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -208,12 +205,11 @@ class SocialAccountUuidMigrationPostgresIntegrationTest {
       MailMessageRepository mails = new MailMessageRepository(dsl);
       mails.save(mail);
       assertThat(mails.save(mail).getRecipientAccountId()).isEqualTo(accountUuid(2L));
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "INSERT INTO friend_links (tenant_id, account_id, friend_account_id, status) VALUES (7, ?::uuid, ?::uuid, 'active')",
-                      "00000000-0000-0000-0000-000000000000",
-                      accountUuid(2L)))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "INSERT INTO friend_links (tenant_id, account_id, friend_account_id, status) VALUES (7, ?::uuid, ?::uuid, 'active')",
+                  "00000000-0000-0000-0000-000000000000",
+                  accountUuid(2L)))
           .hasMessageContaining("ck_friend_account_uuid_non_nil");
       assertThatThrownBy(
               () -> members.findFirstByTenantIdAndGuildIdAndAccountId(7L, guild.getId(), "2"))
@@ -421,17 +417,6 @@ class SocialAccountUuidMigrationPostgresIntegrationTest {
     link.setStatus("active");
     link.setCreatedAt(Instant.now());
     return link;
-  }
-
-  private static Map<String, List<String>> rowImages(DSLContext dsl) {
-    Map<String, List<String>> result = new LinkedHashMap<>();
-    for (String table : ACCOUNT_TABLES) {
-      result.put(
-          table,
-          dsl.fetch("SELECT row_to_json(t)::text FROM " + table + " t ORDER BY id")
-              .getValues(0, String.class));
-    }
-    return result;
   }
 
   private static String schema() {

@@ -30,6 +30,15 @@ class PreV1GateWaiversTest {
   }
 
   @Test
+  void refusesWhenProdIsTheEffectiveDefaultProfile() {
+    var env = new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "true");
+    env.setDefaultProfiles("prod");
+    assertThatThrownBy(() -> PreV1GateWaivers.from(env))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("prod");
+  }
+
+  @Test
   void prodWithoutWaiversStarts() {
     var env = new MockEnvironment();
     env.setActiveProfiles("prod");

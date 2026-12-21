@@ -117,6 +117,27 @@ class GameSessionFixtureLaunchAssociationReadGrpcServiceTest {
   }
 
   @Test
+  void reportsTypedStorageOutageWithoutRelabelingOtherOwnerFailures() {
+    Fixture fixture = fixture(true, true);
+    when(fixture.coordinator.readFixedFixtureLaunch(same(fixture.evidence)))
+        .thenThrow(
+            new org.springframework.transaction.CannotCreateTransactionException(
+                "private storage detail",
+                new java.sql.SQLTransientConnectionException("private connection detail", "08006")))
+        .thenThrow(new IllegalStateException("invalid retained ownership"))
+        .thenThrow(new UnsupportedOperationException("unrelated runtime failure"));
+
+    var request = request(fixture.evidence);
+    for (var expected :
+        java.util.List.of(
+            Status.Code.UNAVAILABLE, Status.Code.FAILED_PRECONDITION, Status.Code.INTERNAL)) {
+      var result = invoke(fixture, request, exactWorldContext(fixture.evidence));
+      assertEquals(expected, status(result.failure));
+      assertNull(result.response);
+    }
+  }
+
+  @Test
   void loadsFixedWorldEvidenceBeforeRejectingUnknownRequestFieldsWithoutReadingLaunchOwner() {
     Fixture fixture = fixture(true, true);
     var malformed =
@@ -232,25 +253,24 @@ class GameSessionFixtureLaunchAssociationReadGrpcServiceTest {
         withCoordinator ? mock(RunOwnedCanonicalLaunchPreparationOwner.class) : null;
     if (coordinator != null) {
       when(coordinator.loadFixedVerifiedEvidenceForWorldPeer())
-          .thenAnswer(
-              invocation -> {
-                GrpcPeerIdentity peer = GrpcPeerIdentity.current();
-                GrpcPeerCertificateEvidence certificate = GrpcPeerCertificateEvidence.current();
-                if (peer == null
-                    || !TARGET_NAMESPACE.equals(peer.namespace())
-                    || !"world-management-service".equals(peer.service())
-                    || !WORLD_URI.equals(peer.uri())
-                    || SessionContext.hasAuthenticatedCallerContext()
-                    || certificate == null
-                    || !evidence
-                        .fixtureCapability()
-                        .worldManagementLeafSha256()
-                        .equals(certificate.leafSha256())) {
-                  throw new AdminAuthorizationException(
-                      "Fixed fixture read requires the exact World workload peer and leaf");
-                }
-                return evidence;
-              });
+          .thenAnswer(invocation -> {
+            GrpcPeerIdentity peer = GrpcPeerIdentity.current();
+            GrpcPeerCertificateEvidence certificate = GrpcPeerCertificateEvidence.current();
+            if (peer == null
+                || !TARGET_NAMESPACE.equals(peer.namespace())
+                || !"world-management-service".equals(peer.service())
+                || !WORLD_URI.equals(peer.uri())
+                || SessionContext.hasAuthenticatedCallerContext()
+                || certificate == null
+                || !evidence
+                    .fixtureCapability()
+                    .worldManagementLeafSha256()
+                    .equals(certificate.leafSha256())) {
+              throw new AdminAuthorizationException(
+                  "Fixed fixture read requires the exact World workload peer and leaf");
+            }
+            return evidence;
+          });
       when(coordinator.readFixedFixtureLaunch(same(evidence))).thenReturn(launch);
     }
 

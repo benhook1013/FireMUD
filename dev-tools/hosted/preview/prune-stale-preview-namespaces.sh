@@ -58,8 +58,9 @@ if [[ "$retire_terminal_identities" == true ]]; then
     echo "--retire-terminal-identities requires --apply" >&2
     exit 2
   fi
-  if [[ "${HOSTED_IDENTITY_MODE:-}" != hosted-controller ]]; then
-    echo "refusing terminal identity retirement unless HOSTED_IDENTITY_MODE=hosted-controller" >&2
+  # Standalone mode still retires identities kept from hosted-controller mode.
+  if [[ "${HOSTED_IDENTITY_MODE:-}" != hosted-controller && "${HOSTED_IDENTITY_MODE:-}" != standalone ]]; then
+    echo "refusing terminal identity retirement unless HOSTED_IDENTITY_MODE is hosted-controller or standalone" >&2
     exit 2
   fi
   hosted_identity_requester_kubeconfig="${HOSTED_IDENTITY_REQUESTER_KUBECONFIG:-}"

@@ -39,7 +39,7 @@ Each delegated lane must receive:
 - explicit exclusions, permissions, and validation or command allowlists; and
 - the handoff structure below.
 
-The repository delegation workflow still governs worktree verification, model selection, file safety, validation allowlists, and review, CI, and pull-request prohibitions. Delegation does not expand the invoking review's permissions.
+The repository [delegation workflow](../../../developer-workflows/ai-delegation-and-review.md) still governs worktree verification, file safety, validation allowlists, and review, CI, and pull-request prohibitions; [model routing](../../../developer-workflows/model-routing.md) governs model selection. Delegation does not expand the invoking review's permissions.
 
 Workers gather and test evidence. They do not choose between competing product outcomes or target architectures, accept security or operational risk, broaden their lane, edit authoritative sources without explicit permission, or declare the workstream complete.
 

@@ -6,8 +6,6 @@ import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.File;
 import java.io.InputStream;
-import java.time.Duration;
-import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 
 /** Builds outbound gRPC channels with FireMUD's standard TLS and keepalive behavior. */
@@ -32,14 +30,24 @@ public class GrpcChannelFactory {
       boolean keepAlive,
       ResolvedGrpcTlsMaterial tlsMaterial)
       throws SSLException {
-    return buildChannel(target, defaultPort, properties, keepAlive, tlsMaterial, false);
+    return buildChannel(target, defaultPort, properties, keepAlive, tlsMaterial, true);
   }
 
-  /** Builds a channel with retry disabled for calls whose body must never be replayed. */
+  /**
+   * Builds a dedicated channel whose mutations require explicit reconciliation before replay. It
+   * ignores resolver service config, so only the caller's deadline bounds a call.
+   */
+  public ManagedChannel buildChannelWithoutRetries(
+      String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
+      throws SSLException {
+    return buildChannel(target, defaultPort, properties, keepAlive, null, false);
+  }
+
+  /** Builds a dedicated channel for calls that require explicit reconciliation before replay. */
   public ManagedChannel buildNonRetryingChannel(
       String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
       throws SSLException {
-    return buildChannel(target, defaultPort, properties, keepAlive, null, true);
+    return buildChannelWithoutRetries(target, defaultPort, properties, keepAlive);
   }
 
   private ManagedChannel buildChannel(
@@ -48,7 +56,7 @@ public class GrpcChannelFactory {
       CommonGrpcClientProperties properties,
       boolean keepAlive,
       ResolvedGrpcTlsMaterial tlsMaterial,
-      boolean disableRetries)
+      boolean retriesEnabled)
       throws SSLException {
     String resolved = target;
     if (resolved == null || resolved.isBlank()) {
@@ -57,8 +65,11 @@ public class GrpcChannelFactory {
 
     if (properties.isPlaintext()) {
       ManagedChannelBuilder<?> builder = createPlaintextBuilder(resolved, defaultPort);
-      if (disableRetries) builder.disableRetry();
       configureKeepAlive(builder, keepAlive);
+      if (!retriesEnabled) {
+        builder.disableRetry();
+        builder.disableServiceConfigLookUp();
+      }
       return builder.build();
     }
 
@@ -87,8 +98,12 @@ public class GrpcChannelFactory {
       }
       builder = builder.sslContext(sslBuilder.build());
     }
-    if (disableRetries) builder.disableRetry();
     configureKeepAlive(builder, keepAlive);
+    // Resolver-supplied service config must not add retries, hedging or method timeouts here.
+    if (!retriesEnabled) {
+      builder.disableRetry();
+      builder.disableServiceConfigLookUp();
+    }
     return builder.build();
   }
 
@@ -116,9 +131,6 @@ public class GrpcChannelFactory {
     if (!keepAlive) {
       return;
     }
-    builder
-        .keepAliveTime(KEEP_ALIVE_TIME.toNanos(), TimeUnit.NANOSECONDS)
-        .keepAliveTimeout(5, TimeUnit.SECONDS)
-        .keepAliveWithoutCalls(true);
+    GrpcKeepAlivePolicy.configureClient(builder);
   }
 }

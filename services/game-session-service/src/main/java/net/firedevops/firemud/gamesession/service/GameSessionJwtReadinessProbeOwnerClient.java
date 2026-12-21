@@ -13,6 +13,7 @@ import net.firedevops.firemud.account.v1.GetCurrentReadinessReceiverMetadataResp
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -29,12 +30,23 @@ public final class GameSessionJwtReadinessProbeOwnerClient
   private final CommonGrpcClientProperties tlsProperties;
   private final GrpcChannelFactory channelFactory;
   private final String workloadNamespace;
+  private final boolean requireCallingAccountLeaf;
 
   public GameSessionJwtReadinessProbeOwnerClient(
       ServiceEndpointsProperties endpoints,
       CommonGrpcClientProperties tlsProperties,
       GrpcChannelFactory channelFactory,
       String workloadNamespace) {
+    this(endpoints, tlsProperties, channelFactory, workloadNamespace, false);
+  }
+
+  GameSessionJwtReadinessProbeOwnerClient(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProperties,
+      GrpcChannelFactory channelFactory,
+      String workloadNamespace,
+      boolean requireCallingAccountLeaf) {
+    this.requireCallingAccountLeaf = requireCallingAccountLeaf;
     this.endpoints = Objects.requireNonNull(endpoints).copy();
     this.tlsProperties = Objects.requireNonNull(tlsProperties).copy();
     this.channelFactory = Objects.requireNonNull(channelFactory);
@@ -77,12 +89,22 @@ public final class GameSessionJwtReadinessProbeOwnerClient
       if (blank(target)) {
         target = "account-service:" + DEFAULT_ACCOUNT_PORT;
       }
-      channel = channelFactory.buildChannel(target, DEFAULT_ACCOUNT_PORT, tlsProperties, false);
       String expectedAccountUri =
           "spiffe://firemud/ns/" + workloadNamespace + "/sa/account-service";
+      String expectedLeaf = null;
+      if (requireCallingAccountLeaf) {
+        var caller = GrpcPeerIdentity.current();
+        var evidence = GrpcPeerCertificateEvidence.current();
+        if (caller == null || !expectedAccountUri.equals(caller.uri()) || evidence == null) {
+          throw new OwnerReadUnavailableException();
+        }
+        expectedLeaf = evidence.leafSha256();
+      }
+      channel = channelFactory.buildChannel(target, DEFAULT_ACCOUNT_PORT, tlsProperties, false);
       var accountChannel =
           ClientInterceptors.intercept(
-              channel, new GrpcServerPeerIdentityClientInterceptor(expectedAccountUri));
+              channel,
+              new GrpcServerPeerIdentityClientInterceptor(expectedAccountUri, expectedLeaf));
       return call.apply(
           AccountJwtReadinessProbeOwnerServiceGrpc.newBlockingStub(accountChannel)
               .withDeadlineAfter(DEADLINE_SECONDS, TimeUnit.SECONDS));

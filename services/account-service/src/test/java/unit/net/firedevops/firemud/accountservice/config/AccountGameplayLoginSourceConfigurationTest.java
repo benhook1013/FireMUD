@@ -37,6 +37,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountGameplayDele
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationResponseRecoveryOwner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationSigner;
 import net.firedevops.firemud.accountservice.service.session.AccountGameplayDelegationTokenRegistry;
+import net.firedevops.firemud.accountservice.service.session.AccountInstalledFixtureScope;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksConfigMapClient;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtJwksTrustedSource;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography;
@@ -44,6 +45,8 @@ import net.firedevops.firemud.accountservice.service.session.AccountResponseEnve
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -66,22 +69,50 @@ class AccountGameplayLoginSourceConfigurationTest {
   void entireGraphIsAbsentByDefaultEvenWithoutOwnerInfrastructure() {
     new ApplicationContextRunner()
         .withUserConfiguration(CONFIGURATIONS)
-        .run(
-            context -> {
-              assertThat(context).hasNotFailed();
-              assertThat(context).doesNotHaveBean(AccountGameplayAuthenticateReceiver.class);
-              assertThat(context).doesNotHaveBean(AccountGameplayDelegationSigner.class);
-              assertThat(context).doesNotHaveBean(AccountJwtJwksApiBinding.class);
-              assertThat(context).doesNotHaveBean(AccountGameplayDelegationRedisClient.class);
-            });
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(context).doesNotHaveBean(AccountGameplayAuthenticateReceiver.class);
+          assertThat(context).doesNotHaveBean(AccountGameplayDelegationSigner.class);
+          assertThat(context).doesNotHaveBean(AccountJwtJwksApiBinding.class);
+          assertThat(context).doesNotHaveBean(AccountGameplayDelegationRedisClient.class);
+        });
     new ApplicationContextRunner()
         .withUserConfiguration(CONFIGURATIONS)
         .withPropertyValues("firemud.account.gameplay-login.enabled=false")
-        .run(
-            context -> {
-              assertThat(context).hasNotFailed();
-              assertThat(context).doesNotHaveBean(AccountGameplayAuthenticateReceiver.class);
-            });
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(context).doesNotHaveBean(AccountGameplayAuthenticateReceiver.class);
+        });
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "installed-play-kind, true",
+    "dev, false",
+    "'installed-play-kind,prod', false",
+    "'installed-play-kind,production', false"
+  })
+  void fixtureScopeIsRegisteredOnlyInItsIsolatedProfile(String profiles, boolean expected) {
+    new ApplicationContextRunner()
+        .withUserConfiguration(AccountInstalledFixtureReadinessConfiguration.class)
+        .withInitializer(context -> {
+          context.getEnvironment().setActiveProfiles(profiles.split(","));
+          // Inspect real conditional registration without creating any fixture owners.
+          context.addBeanFactoryPostProcessor(factory -> {
+            for (String name : factory.getBeanDefinitionNames()) {
+              factory.getBeanDefinition(name).setLazyInit(true);
+            }
+          });
+        })
+        .withPropertyValues(
+            "FIREMUD_SMOKE_AUTHENTIC_SIGNER_READINESS_ENABLED=true",
+            "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED=true",
+            "firemud.account.jwt-signer.materialization.enabled=true")
+        .run(context -> {
+          assertThat(context).hasNotFailed();
+          assertThat(context.getBeanNamesForType(AccountInstalledFixtureScope.class, true, false))
+              .hasSize(expected ? 1 : 0);
+        });
   }
 
   @Test
@@ -107,76 +138,71 @@ class AccountGameplayLoginSourceConfigurationTest {
       redisFactory.when(() -> RedisClient.create(any(RedisURI.class))).thenReturn(client);
       enabledContext()
           .withPropertyValues("firemud.account.public-jwks-read.enabled=true")
-          .run(
-              context -> {
-                assertThat(context).hasNotFailed();
-                for (Class<?> owner :
-                    List.of(
-                        AccountAuthEvidenceBundleRepository.class,
-                        AccountGameplayDelegationIssuanceRepository.class,
-                        AccountGameplayDelegationResponseEnvelopeRepository.class,
-                        AccountGameplayDelegationResponseEnvelopeService.class,
-                        AccountJwtJwksConfigMapClient.class,
-                        AccountJwtJwksTrustedSource.class,
-                        AccountGameplayDelegationSigner.class,
-                        AccountGameplayDelegationRedisClient.class,
-                        AccountGameplayDelegationAuthorityProjection.class,
-                        AccountGameplayDelegationTokenRegistry.class,
-                        AccountGameplayDelegationIssuanceCommitService.class,
-                        AccountGameplayDelegationCommittedIssuanceOwner.class,
-                        AccountGameplayDelegationResponseRecoveryOwner.class,
-                        AccountGameplayAuthenticateReceiver.class)) {
-                  assertThat(context).hasSingleBean(owner);
-                }
+          .run(context -> {
+            assertThat(context).hasNotFailed();
+            for (Class<?> owner :
+                List.of(
+                    AccountAuthEvidenceBundleRepository.class,
+                    AccountGameplayDelegationIssuanceRepository.class,
+                    AccountGameplayDelegationResponseEnvelopeRepository.class,
+                    AccountGameplayDelegationResponseEnvelopeService.class,
+                    AccountJwtJwksConfigMapClient.class,
+                    AccountJwtJwksTrustedSource.class,
+                    AccountGameplayDelegationSigner.class,
+                    AccountGameplayDelegationRedisClient.class,
+                    AccountGameplayDelegationAuthorityProjection.class,
+                    AccountGameplayDelegationTokenRegistry.class,
+                    AccountGameplayDelegationIssuanceCommitService.class,
+                    AccountGameplayDelegationCommittedIssuanceOwner.class,
+                    AccountGameplayDelegationResponseRecoveryOwner.class,
+                    AccountGameplayAuthenticateReceiver.class)) {
+              assertThat(context).hasSingleBean(owner);
+            }
 
-                var issuance = context.getBean(AccountGameplayDelegationIssuanceRepository.class);
-                var signer = context.getBean(AccountGameplayDelegationSigner.class);
-                var commits = context.getBean(AccountGameplayDelegationIssuanceCommitService.class);
-                var recovery =
-                    context.getBean(AccountGameplayDelegationResponseRecoveryOwner.class);
-                var registry = context.getBean(AccountGameplayDelegationTokenRegistry.class);
-                var envelopes =
-                    context.getBean(AccountGameplayDelegationResponseEnvelopeRepository.class);
-                assertThat(ReflectionTestUtils.getField(signer, "issuanceRepository"))
-                    .isSameAs(issuance);
-                assertThat(ReflectionTestUtils.getField(commits, "signer")).isSameAs(signer);
-                assertThat(ReflectionTestUtils.getField(commits, "tokenRegistry"))
-                    .isSameAs(registry);
-                assertThat(ReflectionTestUtils.getField(recovery, "responseEnvelopes"))
-                    .isSameAs(envelopes);
-                assertThat(ReflectionTestUtils.getField(envelopes, "responseCryptography"))
-                    .isSameAs(context.getBean("accountResponseEnvelopeCryptography"));
-                var receiver = context.getBean(AccountGameplayAuthenticateReceiver.class);
-                var login = ReflectionTestUtils.getField(receiver, "owner");
-                assertThat(ReflectionTestUtils.getField(login, "commitOwner")).isSameAs(commits);
-                assertThat(ReflectionTestUtils.getField(login, "responseOwner")).isSameAs(recovery);
-                assertThat(ReflectionTestUtils.getField(receiver, "expectedWorkload"))
-                    .isEqualTo("spiffe://firemud/ns/test/sa/game-session-service");
-                assertThat(context.getBean(AcknowledgementRequirements.class))
-                    .isEqualTo(new AcknowledgementRequirements(1, 2, 900));
-                var catalog =
-                    (RedisScriptCatalog)
-                        ReflectionTestUtils.getField(
-                            context.getBean(AccountGameplayDelegationRedisClient.class),
-                            "scriptCatalog");
-                assertThat(catalog).isNotNull();
-                assertThat(catalog.require(AccountGenerationProjectionRedisContract.SCRIPT_ID))
-                    .isEqualTo(AccountGenerationProjectionRedisContract.descriptor());
-                assertThat(
-                        catalog.require(AccountGameplayDelegationRedisClient.SCRIPT_ID).principal())
-                    .isEqualTo("account_coord_app");
-                assertThat(
-                        catalog
-                            .require(
-                                AccountGameplayDelegationRedisClient
-                                    .INITIAL_LOGIN_DISPOSAL_SCRIPT_ID)
-                            .principal())
-                    .isEqualTo("account_coord_app");
-                assertThat(apiConstruction.constructed()).hasSize(1);
-                verifyNoInteractions(context.getBean(DSLContext.class));
-                verifyNoInteractions(context.getBean(AccountServiceImpl.class));
-                verify(client, never()).connect(ByteArrayCodec.INSTANCE);
-              });
+            var issuance = context.getBean(AccountGameplayDelegationIssuanceRepository.class);
+            var signer = context.getBean(AccountGameplayDelegationSigner.class);
+            var commits = context.getBean(AccountGameplayDelegationIssuanceCommitService.class);
+            var recovery = context.getBean(AccountGameplayDelegationResponseRecoveryOwner.class);
+            var registry = context.getBean(AccountGameplayDelegationTokenRegistry.class);
+            var envelopes =
+                context.getBean(AccountGameplayDelegationResponseEnvelopeRepository.class);
+            assertThat(ReflectionTestUtils.getField(signer, "issuanceRepository"))
+                .isSameAs(issuance);
+            assertThat(ReflectionTestUtils.getField(commits, "signer")).isSameAs(signer);
+            assertThat(ReflectionTestUtils.getField(commits, "tokenRegistry")).isSameAs(registry);
+            assertThat(ReflectionTestUtils.getField(recovery, "responseEnvelopes"))
+                .isSameAs(envelopes);
+            assertThat(ReflectionTestUtils.getField(envelopes, "responseCryptography"))
+                .isSameAs(context.getBean("accountResponseEnvelopeCryptography"));
+            var receiver = context.getBean(AccountGameplayAuthenticateReceiver.class);
+            var login = ReflectionTestUtils.getField(receiver, "owner");
+            assertThat(ReflectionTestUtils.getField(login, "commitOwner")).isSameAs(commits);
+            assertThat(ReflectionTestUtils.getField(login, "responseOwner")).isSameAs(recovery);
+            assertThat(ReflectionTestUtils.getField(receiver, "expectedWorkload"))
+                .isEqualTo("spiffe://firemud/ns/test/sa/game-session-service");
+            assertThat(context.getBean(AcknowledgementRequirements.class))
+                .isEqualTo(new AcknowledgementRequirements(1, 2, 900));
+            var catalog =
+                (RedisScriptCatalog)
+                    ReflectionTestUtils.getField(
+                        context.getBean(AccountGameplayDelegationRedisClient.class),
+                        "scriptCatalog");
+            assertThat(catalog).isNotNull();
+            assertThat(catalog.require(AccountGenerationProjectionRedisContract.SCRIPT_ID))
+                .isEqualTo(AccountGenerationProjectionRedisContract.descriptor());
+            assertThat(catalog.require(AccountGameplayDelegationRedisClient.SCRIPT_ID).principal())
+                .isEqualTo("account_coord_app");
+            assertThat(
+                    catalog
+                        .require(
+                            AccountGameplayDelegationRedisClient.INITIAL_LOGIN_DISPOSAL_SCRIPT_ID)
+                        .principal())
+                .isEqualTo("account_coord_app");
+            assertThat(apiConstruction.constructed()).hasSize(1);
+            verifyNoInteractions(context.getBean(DSLContext.class));
+            verifyNoInteractions(context.getBean(AccountServiceImpl.class));
+            verify(client, never()).connect(ByteArrayCodec.INSTANCE);
+          });
       var options = ArgumentCaptor.forClass(ClientOptions.class);
       verify(client).setOptions(options.capture());
       assertThat(options.getValue().isAutoReconnect()).isFalse();
@@ -199,35 +225,32 @@ class AccountGameplayLoginSourceConfigurationTest {
       redisFactory.when(() -> RedisClient.create(any(RedisURI.class))).thenReturn(client);
       enabledContext()
           .withPropertyValues("firemud.account.gameplay-login.request-digest-keyring-path=")
-          .run(
-              context -> {
-                assertThat(context).hasFailed();
-                assertThat(context.getStartupFailure())
-                    .hasRootCauseInstanceOf(IllegalArgumentException.class)
-                    .hasRootCauseMessage("Protected Account gameplay LOGIN configuration required");
-                verify(client, never()).connect(ByteArrayCodec.INSTANCE);
-              });
+          .run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure())
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasRootCauseMessage("Protected Account gameplay LOGIN configuration required");
+            verify(client, never()).connect(ByteArrayCodec.INSTANCE);
+          });
       enabledContext()
           .withPropertyValues("firemud.account.response-envelope.keyring-path=")
-          .run(
-              context -> {
-                assertThat(context).hasFailed();
-                assertThat(context.getStartupFailure())
-                    .hasRootCauseInstanceOf(IllegalArgumentException.class)
-                    .hasRootCauseMessage("Protected Account gameplay LOGIN configuration required");
-                verify(client, never()).connect(ByteArrayCodec.INSTANCE);
-              });
+          .run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure())
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasRootCauseMessage("Protected Account gameplay LOGIN configuration required");
+            verify(client, never()).connect(ByteArrayCodec.INSTANCE);
+          });
       enabledContext()
           .withPropertyValues(
               "firemud.account.gameplay-login.registry-cleanup-margin-millis=300001")
-          .run(
-              context -> {
-                assertThat(context).hasFailed();
-                assertThat(context.getStartupFailure())
-                    .hasRootCauseInstanceOf(IllegalArgumentException.class)
-                    .hasRootCauseMessage("Registry cleanup margin is outside its finite bound");
-                verify(client, never()).connect(ByteArrayCodec.INSTANCE);
-              });
+          .run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure())
+                .hasRootCauseInstanceOf(IllegalArgumentException.class)
+                .hasRootCauseMessage("Registry cleanup margin is outside its finite bound");
+            verify(client, never()).connect(ByteArrayCodec.INSTANCE);
+          });
       assertThat(apiConstruction.constructed()).isNotEmpty();
       verify(client, never()).connect(ByteArrayCodec.INSTANCE);
     }
