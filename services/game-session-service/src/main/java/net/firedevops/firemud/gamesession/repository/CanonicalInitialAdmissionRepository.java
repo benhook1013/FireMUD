@@ -755,8 +755,8 @@ public class CanonicalInitialAdmissionRepository {
   }
 
   /**
-   * Fixture binding publication owns this jOOQ transaction. Acquire the same realm fence and
-   * attempt-before-catalog order used by first OPEN, before the caller locks inventory or runtime.
+   * Fixture binding publication owns this jOOQ transaction. Acquire the realm fence, then the
+   * catalog, OPEN pointer, and attempt in fixture-drain order before locking inventory or runtime.
    * This only verifies retained authority; it does not publish or change the OPEN source.
    */
   static void requireFixtureBindingCurrentOpen(
@@ -778,6 +778,15 @@ public class CanonicalInitialAdmissionRepository {
             transaction, catalog, new GameplayAdmissionPointerEventRepository(transaction));
     var owner = new CanonicalInitialAdmissionRepository(transaction, catalog, pointers);
     owner.lockTarget(expected.targetNamespace(), expected.canonicalTenantId(), expected.realmId());
+    var lockedCatalog =
+        catalog.lockCurrentOpenAdmissionTargetInTransaction(
+            expected.targetNamespace(),
+            expected.canonicalTenantId(),
+            expected.realmId(),
+            expected.catalogRevision());
+    CurrentOpenPointer pointer =
+        owner.lockCurrentOpenPointer(
+            expected.targetNamespace(), expected.canonicalTenantId(), expected.realmId());
     Attempt attempt =
         owner.findAttempt(expected.targetNamespace(), expected.initialAdmissionRequestId(), true);
     if (attempt == null
@@ -789,15 +798,6 @@ public class CanonicalInitialAdmissionRepository {
       throw new CanonicalInitialAdmissionReconciliationRequiredException(
           "Exact committed fixture initial-admission attempt is unavailable under owner lock");
     }
-    var lockedCatalog =
-        catalog.lockCurrentOpenAdmissionTargetInTransaction(
-            expected.targetNamespace(),
-            expected.canonicalTenantId(),
-            expected.realmId(),
-            expected.catalogRevision());
-    CurrentOpenPointer pointer =
-        owner.lockCurrentOpenPointer(
-            expected.targetNamespace(), expected.canonicalTenantId(), expected.realmId());
     owner.verifyCommittedReadback(
         attempt,
         lockedCatalog,

@@ -379,7 +379,7 @@ class SerialHoldTest(unittest.TestCase):
         digest = "sha256:" + sha256(artifact).hexdigest()
         first_open = ("op", digest, "committed")
         custody = FixtureInstallationCustody("run")
-        with TemporaryDirectory() as directory:
+        with _socket_test_directory() as directory:
             path = Path(directory).resolve() / "installation.sock"
             seen = []
             current = True
@@ -423,7 +423,7 @@ class SerialHoldTest(unittest.TestCase):
         digest = "sha256:" + sha256(artifact).hexdigest()
         first_open = ("op", digest, "committed")
         custody = FixtureInstallationCustody("run")
-        with TemporaryDirectory() as directory:
+        with _socket_test_directory() as directory:
             path = Path(directory).resolve() / "installation.sock"
             with (
                 patch("kind_serial_hold.serve_bound_until_terminal",
@@ -443,7 +443,7 @@ class SerialHoldTest(unittest.TestCase):
         digest = "sha256:" + sha256(artifact).hexdigest()
         first_open = ("op", digest, "committed")
         def check_case(case):
-            with TemporaryDirectory() as directory:
+            with _socket_test_directory() as directory:
                 path = Path(directory).resolve() / "installation.sock"
                 custody = FixtureInstallationCustody("run")
                 current = True

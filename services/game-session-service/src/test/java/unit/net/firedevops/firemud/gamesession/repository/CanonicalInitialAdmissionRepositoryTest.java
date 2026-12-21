@@ -6,7 +6,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -21,6 +24,7 @@ import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProo
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest.OriginKind;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionWorldProof;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.springframework.aop.framework.ProxyFactory;
@@ -31,6 +35,47 @@ import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class CanonicalInitialAdmissionRepositoryTest {
+  @Test
+  void fixtureBindingPreflightRequiresOpenPointerBeforeLockingAttempt() {
+    var transaction = mock(DSLContext.class);
+    var readOnly = mock(org.jooq.Record.class);
+    when(transaction.fetchSingle("SHOW transaction_read_only")).thenReturn(readOnly);
+    when(readOnly.get(0, String.class)).thenReturn("off");
+    var expected = mock(CanonicalPlayableTarget.class);
+    when(expected.targetNamespace()).thenReturn("gameplay");
+    when(expected.canonicalTenantId()).thenReturn(uuid(1));
+    when(expected.realmId()).thenReturn(uuid(2));
+    when(expected.catalogRevision()).thenReturn(17L);
+    when(expected.initialAdmissionRequestId()).thenReturn("attempt");
+    org.jooq.Result<org.jooq.Record> emptyRows =
+        org.jooq.impl.DSL.using(org.jooq.SQLDialect.POSTGRES).newResult(new org.jooq.Field<?>[0]);
+    when(transaction.fetch(
+            "SELECT * FROM gameplay_admission_pointer WHERE target_namespace = ? "
+                + "AND canonical_tenant_id = ? AND realm_id = ? AND representation_version = 3 "
+                + "AND admission_state = 'OPEN' FOR SHARE",
+            "gameplay",
+            uuid(1),
+            uuid(2)))
+        .thenReturn(emptyRows);
+    try (var catalogs = mockConstruction(GameSessionCanonicalRealmCatalogRepository.class)) {
+      assertThatThrownBy(() ->
+              CanonicalInitialAdmissionRepository.requireFixtureBindingCurrentOpen(
+                  transaction, expected))
+          .isInstanceOf(
+              CanonicalInitialAdmissionRepository
+                  .CanonicalInitialAdmissionReconciliationRequiredException.class)
+          .hasMessage("Exact current OPEN pointer is unavailable under owner lock");
+      verify(catalogs.constructed().getFirst())
+          .lockCurrentOpenAdmissionTargetInTransaction("gameplay", uuid(1), uuid(2), 17L);
+      verify(transaction, never())
+          .fetchOne(
+              "SELECT * FROM game_session_canonical_initial_admission_attempt"
+                  + " WHERE target_namespace = ? AND initial_admission_request_id = ? FOR UPDATE",
+              "gameplay",
+              "attempt");
+    }
+  }
+
   @Test
   void completeCreationSourcePreservesActualPointerTimestamp() {
     var fields = completeOpenFields();
