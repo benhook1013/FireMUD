@@ -8,6 +8,7 @@ import static org.mockito.Mockito.spy;
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
 import integration.net.firedevops.firemud.accountservice.repository.CanonicalHostingSubscriptionTestFixture;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.TransactionDefinition;
 
@@ -43,6 +45,8 @@ class AccountLeaveConsumerPostgresIntegrationTest {
   private static final AccountPostgresIntegrationFixture POSTGRES =
       new AccountPostgresIntegrationFixture();
   private final Set<String> schemas = ConcurrentHashMap.newKeySet();
+
+  @TempDir Path checkoutDirectory;
 
   @BeforeAll
   static void start() {
@@ -80,7 +84,8 @@ class AccountLeaveConsumerPostgresIntegrationTest {
             c.hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT current_issuance_fence FROM account_authority_source_records WHERE scope_kind = 'ACCOUNT' AND account_uuid = ?",
+                    "SELECT current_issuance_fence FROM account_authority_source_records WHERE"
+                        + " scope_kind = 'ACCOUNT' AND account_uuid = ?",
                     c.scope.accountId())
                 .get(0, Long.class))
         .isEqualTo(1L);
@@ -154,7 +159,8 @@ class AccountLeaveConsumerPostgresIntegrationTest {
             c.hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT current_issuance_fence FROM account_authority_source_records WHERE scope_kind = 'ACCOUNT' AND account_uuid = ?",
+                    "SELECT current_issuance_fence FROM account_authority_source_records WHERE"
+                        + " scope_kind = 'ACCOUNT' AND account_uuid = ?",
                     c.scope.accountId())
                 .get(0, Long.class))
         .isEqualTo(1L);
@@ -169,7 +175,8 @@ class AccountLeaveConsumerPostgresIntegrationTest {
             c.hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT issuance_fence FROM account_gameplay_delegation_issuance_operations WHERE request_id = ?",
+                    "SELECT issuance_fence FROM account_gameplay_delegation_issuance_operations"
+                        + " WHERE request_id = ?",
                     intent.requestId())
                 .get(0, Long.class))
         .isEqualTo(2L);
@@ -183,7 +190,8 @@ class AccountLeaveConsumerPostgresIntegrationTest {
         c.hosting
             .dsl()
             .fetchSingle(
-                "SELECT row_to_json(p)::text AS image, xmin::text AS row_xmin FROM account_gameplay_delegation_issuance_operations p WHERE request_id = ?",
+                "SELECT row_to_json(p)::text AS image, xmin::text AS row_xmin FROM"
+                    + " account_gameplay_delegation_issuance_operations p WHERE request_id = ?",
                 intent.requestId())
             .intoMap();
     assertThatThrownBy(() ->
@@ -193,7 +201,9 @@ class AccountLeaveConsumerPostgresIntegrationTest {
                     c.hosting
                         .dsl()
                         .execute(
-                            "UPDATE account_gameplay_delegation_issuance_operations SET issuance_fence = 1, issuance_fence_source_version = 1 WHERE request_id = ?",
+                            "UPDATE account_gameplay_delegation_issuance_operations SET"
+                                + " issuance_fence = 1, issuance_fence_source_version = 1 WHERE"
+                                + " request_id = ?",
                             intent.requestId())))
         .rootCause()
         .isInstanceOf(org.postgresql.util.PSQLException.class)
@@ -202,7 +212,8 @@ class AccountLeaveConsumerPostgresIntegrationTest {
             c.hosting
                 .dsl()
                 .fetchSingle(
-                    "SELECT row_to_json(p)::text AS image, xmin::text AS row_xmin FROM account_gameplay_delegation_issuance_operations p WHERE request_id = ?",
+                    "SELECT row_to_json(p)::text AS image, xmin::text AS row_xmin FROM"
+                        + " account_gameplay_delegation_issuance_operations p WHERE request_id = ?",
                     intent.requestId())
                 .intoMap())
         .isEqualTo(pendingBefore);
@@ -220,7 +231,10 @@ class AccountLeaveConsumerPostgresIntegrationTest {
         .locations("classpath:db/migration")
         .load()
         .migrate();
-    return new Context(CanonicalHostingSubscriptionTestFixture.create(source), wrongPolicy);
+    return new Context(
+        CanonicalHostingSubscriptionTestFixture.create(source)
+            .withCheckoutDirectory(checkoutDirectory),
+        wrongPolicy);
   }
 
   private static final class Context {
@@ -381,7 +395,9 @@ class AccountLeaveConsumerPostgresIntegrationTest {
       return hosting
           .dsl()
           .fetch(
-              "SELECT row_to_json(s)::text AS row_image, xmin::text AS row_xmin FROM account_authority_source_records s WHERE scope_kind = 'ACCOUNT' AND account_uuid = ?",
+              "SELECT row_to_json(s)::text AS row_image, xmin::text AS row_xmin FROM"
+                  + " account_authority_source_records s WHERE scope_kind = 'ACCOUNT' AND"
+                  + " account_uuid = ?",
               scope.accountId())
           .intoMaps();
     }

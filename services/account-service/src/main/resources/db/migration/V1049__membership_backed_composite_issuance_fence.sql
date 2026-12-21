@@ -227,7 +227,8 @@ BEGIN
                 WHERE g.scope_kind = 'MEMBERSHIP' AND g.account_uuid = NEW.account_uuid AND g.tenant_uuid = NEW.tenant_uuid
                   AND (g.generation,g.source_version) = (NEW.generation,NEW.authority_source_version))
             OR NOT EXISTS (SELECT 1 FROM account_leave_operations op
-                WHERE 'leave:' || op.request_id = e.request_id AND op.account_uuid = NEW.account_uuid AND op.tenant_uuid = NEW.tenant_uuid
+                WHERE e.outbox_stream_key || '/operations/leave/original-request-id/' || op.request_id = e.request_id
+                  AND op.account_uuid = NEW.account_uuid AND op.tenant_uuid = NEW.tenant_uuid
                   AND op.status = 'COMMITTED' AND op.outcome = 'LEFT'
                   AND (op.before_membership_generation,op.membership_authority_generation,op.before_fence,op.issuance_fence)
                     = (NEW.prior_generation,NEW.generation,NEW.prior_fence,NEW.issuance_fence)
@@ -373,7 +374,8 @@ BEGIN
         OR (pair.tenant_provenance_kind,pair.tenant_source_operation_id,pair.tenant_provenance_digest)
             IS DISTINCT FROM (member.tenant_provenance_kind,member.tenant_source_operation_id,member.tenant_provenance_digest)
         OR (event.event_id,event.event_digest,event.request_id)
-            IS DISTINCT FROM (NEW.event_id,NEW.event_digest,'leave:' || NEW.request_id)
+            IS DISTINCT FROM (NEW.event_id,NEW.event_digest,
+                event.outbox_stream_key || '/operations/leave/original-request-id/' || NEW.request_id)
         OR payload->>'eventType' IS DISTINCT FROM 'MEMBERSHIP_CHANGED'
         OR payload->>'accountId' IS DISTINCT FROM NEW.account_uuid::TEXT
         OR payload->>'tenantId' IS DISTINCT FROM NEW.tenant_uuid::TEXT
