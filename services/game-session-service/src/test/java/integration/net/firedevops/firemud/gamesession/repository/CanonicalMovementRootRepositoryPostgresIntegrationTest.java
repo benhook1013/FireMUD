@@ -120,6 +120,38 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
   }
 
   @Test
+  void recoversOriginalMoveAfterWorldChangesTheRoomAndRejectsAnotherActor() {
+    migrateCurrentSchema();
+    var plan = plan("recover-command", 101, 4, 102);
+    var command = CanonicalMovementRootRepository.CommandActor.of(plan);
+    assertThat(repository.readRetained(command)).isEmpty();
+    var root = repository.reserve(plan).orElseThrow();
+
+    var resumed = new CanonicalMovementRootRepository(dsl);
+    var retained = resumed.readRetained(command).orElseThrow();
+    assertThat(retained.plan()).isEqualTo(plan);
+    assertThat(retained.root()).isEqualTo(root);
+
+    var receipt =
+        new CanonicalMovementRootRepository.WorldReceipt(
+            root.effectId(), root.requestDigest(), 102, 5);
+    assertThat(resumed.complete(retained.plan(), receipt)).isTrue();
+    assertThat(resumed.readRetained(command).orElseThrow().root().applied()).isTrue();
+
+    var otherActor =
+        new CanonicalMovementRootRepository.CommandActor(
+            TENANT_ID,
+            GAME_INSTANCE_ID,
+            plan.commandId(),
+            NAMESPACE_ID,
+            "SHARED",
+            CANONICAL_REGION_ID);
+    assertThatThrownBy(() -> resumed.readRetained(otherActor))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(rootCount()).isEqualTo(1L);
+  }
+
+  @Test
   void staleFenceAndPausedRegionDoNotAllocateMovementRoots() {
     migrateCurrentSchema();
     CanonicalMovementPlan staleFence =
