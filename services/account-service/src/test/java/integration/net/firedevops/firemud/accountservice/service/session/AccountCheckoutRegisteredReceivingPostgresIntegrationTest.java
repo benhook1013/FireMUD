@@ -220,8 +220,9 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         abuse.awaitAdmissionWindowHeadroom();
         assertThat(receiving.request("POST", "/api/account/auth/login", null, denied).statusCode())
             .isEqualTo(401);
+        // Sample after the request: it may have completed in a different Redis window.
+        awaitFreshAdmissionWindow(abuse);
         receiving.resetIngressObservations();
-        abuse.awaitAdmissionWindowHeadroom();
         var signedIn =
             receiving.request(
                 "POST",
@@ -303,29 +304,35 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         // can restart the fixture phase, never an unexplained unavailable response.
         denied.put("email", account.getEmail());
         HttpResponse<String> throttled = null;
+        long window = abuse.awaitAdmissionWindowHeadroom();
         for (int phase = 0; phase < 2 && throttled == null; phase++) {
-          long window = abuse.awaitAdmissionWindowHeadroom();
+          long failurePhaseDeadline = System.nanoTime() + Duration.ofSeconds(50).toNanos();
           boolean rolledOver = false;
-          for (int attempt = 0; attempt < 8; attempt++) {
+          // Admission precedes failure accounting: the first three requests fail credentials
+          // and the following new request is throttled within the same Redis window.
+          for (int attempt = 0; attempt < 4; attempt++) {
             if (abuse.admissionWindow() != window) {
               rolledOver = true;
               break;
             }
+            assertThat(System.nanoTime()).isLessThan(failurePhaseDeadline);
             denied.put("requestId", UUID.randomUUID());
             var response = receiving.request("POST", "/api/account/auth/login", null, denied);
             rolledOver = abuse.admissionWindow() != window;
-            if (!(rolledOver && response.statusCode() == 503)) {
-              assertThat(response.statusCode())
-                  .as("unexpected abuse admission response after sending the request")
-                  .isIn(401, 429);
-            }
-            if (rolledOver) break;
-            if (response.statusCode() == 429) {
-              throttled = response;
+            assertThat(System.nanoTime()).isLessThan(failurePhaseDeadline);
+            if (rolledOver) {
+              assertThat(response.statusCode()).isIn(401, 429, 503);
               break;
             }
+            assertThat(response.statusCode()).isEqualTo(attempt < 3 ? 401 : 429);
+            if (attempt == 3) throttled = response;
           }
           if (!rolledOver) break;
+          if (phase == 0) {
+            // The last request may already have charged the new window. Headroom alone
+            // does not make it clean, so wait for a later one before repeating the counts.
+            window = awaitFreshAdmissionWindow(abuse);
+          }
         }
         assertThat(throttled)
             .as("Shared Cache throttles within the bounded retry phase")
@@ -567,6 +574,17 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
     }
   }
 
+  private static long awaitFreshAdmissionWindow(AccountCredentialAbuseCacheFixture abuse)
+      throws InterruptedException {
+    long completedWindow = abuse.admissionWindow();
+    long stop = System.nanoTime() + Duration.ofSeconds(65).toNanos();
+    while (abuse.admissionWindow() <= completedWindow) {
+      assertThat(System.nanoTime()).isLessThan(stop);
+      Thread.sleep(25);
+    }
+    return abuse.awaitAdmissionWindowHeadroom();
+  }
+
   private static Map<String, Object> billingReauthentication(
       JsonNode tuple, UUID original, UUID authorization, String purpose, String email) {
     return Map.of(
@@ -773,6 +791,10 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         grpc =
             NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
                 .sslContext(grpcTls)
+                // The gateway channel pings every 30s without calls; the test idles across a
+                // rate-limit window, so admit those pings instead of answering too_many_pings.
+                .permitKeepAliveTime(30, TimeUnit.SECONDS)
+                .permitKeepAliveWithoutCalls(true)
                 .addService(
                     ServerInterceptors.intercept(
                         account.getBean(AccountControlUiAuthenticationGrpcService.class),

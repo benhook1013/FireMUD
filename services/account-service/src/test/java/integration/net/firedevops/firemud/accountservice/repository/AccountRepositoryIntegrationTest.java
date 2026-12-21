@@ -582,7 +582,7 @@ class AccountRepositoryIntegrationTest {
   }
 
   @Test
-  void privateRealmGrantRevocationRetainsMonotonicCurrentnessForRevalidation() {
+  void privateRealmGrantStorageRetainsMonotonicCurrentnessWhileLifecycleMutationsAreUnavailable() {
     JdbcTemplate jdbc = new JdbcTemplate(dataSource);
     long accountId =
         Objects.requireNonNull(
@@ -660,8 +660,44 @@ class AccountRepositoryIntegrationTest {
             .orElseThrow();
     UUID originalGeneration = original.getGrantAuthorityGeneration();
     assertThat(grant.getGrantAuthorityGeneration()).isEqualTo(originalGeneration);
-    transaction.executeWithoutResult(
-        status -> accountService.revokeRealmAccess(accountId, 7654323L, "world", "private"));
+    String beforeDeniedMutation =
+        transactionAwareDsl
+            .fetchSingle(
+                "SELECT row_to_json(g)::text FROM account_realm_access_grant g WHERE id = ?",
+                original.getId())
+            .get(0, String.class);
+    assertThatThrownBy(() ->
+            transaction.executeWithoutResult(status ->
+                accountService.revokeRealmAccess(accountId, 7654323L, "world", "private")))
+        .isInstanceOf(
+            net.firedevops.firemud.accountservice.service.exception.AuthenticationException.class)
+        .hasMessage("Lifecycle-qualified realm-grant mutations are unavailable");
+    assertThatThrownBy(() ->
+            transaction.execute(status ->
+                accountService.grantRealmAccess(
+                    new RealmAccessGrantRequest(
+                        accountId,
+                        7654323L,
+                        "world",
+                        "private",
+                        "test",
+                        "regrant",
+                        "req-regrant-1"))))
+        .isInstanceOf(
+            net.firedevops.firemud.accountservice.service.exception.AuthenticationException.class)
+        .hasMessage("Lifecycle-qualified realm-grant mutations are unavailable");
+    assertThat(
+            transactionAwareDsl
+                .fetchSingle(
+                    "SELECT row_to_json(g)::text FROM account_realm_access_grant g WHERE id = ?",
+                    original.getId())
+                .get(0, String.class))
+        .isEqualTo(beforeDeniedMutation);
+
+    // Direct fixture storage proves retained currentness, not lifecycle mutation authority.
+    transaction.executeWithoutResult(status ->
+        grants.revokeByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
+            accountId, 7654323L, "world", "private"));
     AccountRealmAccessGrant revoked =
         grants
             .findByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
@@ -674,11 +710,8 @@ class AccountRepositoryIntegrationTest {
     assertThat(revoked.getGrantAuthorityGeneration()).isNotEqualTo(originalGeneration);
 
     UUID revokedGeneration = revoked.getGrantAuthorityGeneration();
-    var regrantResult =
-        transaction.execute(status ->
-            accountService.grantRealmAccess(
-                new RealmAccessGrantRequest(
-                    accountId, 7654323L, "world", "private", "test", "regrant", "req-regrant-1")));
+    revoked.setGranted(true);
+    var regrantResult = transaction.execute(status -> grants.save(revoked));
     AccountRealmAccessGrant regranted =
         grants
             .findByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
@@ -688,8 +721,8 @@ class AccountRepositoryIntegrationTest {
     assertThat(regranted.getGrantVersion()).isEqualTo(3L);
     assertThat(regranted.getGrantAuthorityGeneration()).isNotEqualTo(revokedGeneration);
     assertThat(regrantResult).isNotNull();
-    assertThat(regrantResult.granted()).isTrue();
-    assertThat(regrantResult.grantVersion()).isEqualTo(regranted.getGrantVersion());
+    assertThat(regrantResult.isGranted()).isTrue();
+    assertThat(regrantResult.getGrantVersion()).isEqualTo(regranted.getGrantVersion());
     assertThat(regranted.getGrantAuthorityGeneration()).isNotEqualTo(originalGeneration);
   }
 
