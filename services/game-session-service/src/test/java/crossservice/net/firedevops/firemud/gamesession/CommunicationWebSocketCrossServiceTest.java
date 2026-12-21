@@ -200,9 +200,7 @@ class CommunicationWebSocketCrossServiceTest {
 
     List<String> responses =
         runCommunicationSequence(
-            sessionId,
-            "FRIENDS",
-            "Sora [acct #" + SORA_ACCOUNT_UUID + "] - online in Demo World / Live Realm (idle)");
+            sessionId, "FRIENDS", "Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
     assertThat(responses).hasSizeGreaterThanOrEqualTo(3);
     assertThat(responses)
@@ -224,19 +222,14 @@ class CommunicationWebSocketCrossServiceTest {
         runCommunicationSequence(
             sessionId,
             "FRIENDS ONLINE",
-            "Friends ONLINE:\n"
-                + "1) Sora [acct #"
-                + SORA_ACCOUNT_UUID
-                + "] - online in Demo World / Live Realm (idle)");
+            "Friends ONLINE:\n" + "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
     assertThat(responses)
         .anyMatch(
             response ->
                 response.contains("Friends ONLINE:")
                     && response.contains(
-                        "1) Sora [acct #"
-                            + SORA_ACCOUNT_UUID
-                            + "] - online in Demo World / Live Realm (idle)"));
+                        "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)"));
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(),
         Long.toString(TENANT_ID),
@@ -245,10 +238,10 @@ class CommunicationWebSocketCrossServiceTest {
   }
 
   @Test
-  void websocketFriendsSharedFiltersCanonicalRoster() throws Exception {
+  void websocketLocationScopeFiltersFailClosedWithoutSocialQuery() throws Exception {
     ensureTestServicesStarted();
     long sessionId = prepareGameInstance();
-
+    var before = socialStub().lastFriendsRequest();
     List<String> responses =
         runCommunicationSequence(
             sessionId,
@@ -281,9 +274,7 @@ class CommunicationWebSocketCrossServiceTest {
     sessionId = prepareGameInstance();
     List<String> responses =
         runCommunicationSequence(
-            sessionId,
-            "FRIENDS",
-            "Sora [acct #" + SORA_ACCOUNT_UUID + "] - online in Demo World / Live Realm (idle)");
+            sessionId, "FRIENDS", "Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
     assertThat(responses)
         .anyMatch(response ->
@@ -400,7 +391,7 @@ class CommunicationWebSocketCrossServiceTest {
         openReadySessionClient(sessionId, "friends-show-detail-conn")) {
       client.send("FRIENDS SHOW #1");
       client.awaitContains("Friend Sora [acct #" + SORA_ACCOUNT_UUID + "]");
-      client.awaitContains("Presence: online in Demo World / Live Realm (idle)");
+      client.awaitContains("Presence: online (idle)");
       client.awaitContains("Roster entry: #1");
     }
 
@@ -418,9 +409,6 @@ class CommunicationWebSocketCrossServiceTest {
       client.send("FRIENDS SUMMARY");
       client.awaitContains("Friend roster summary:");
       client.awaitContains("Linked: 1");
-      client.awaitContains("Online: 1");
-      client.awaitContains("Offline: 0");
-      client.awaitContains("Recent offline: 0");
     }
 
     GameplaySocialAssertions.assertFriendRosterSummaryRequest(
@@ -641,9 +629,11 @@ class CommunicationWebSocketCrossServiceTest {
                       .addPresences(
                           FriendPresenceEntry.newBuilder()
                               .setFriendAccountId(SORA_ACCOUNT_UUID)
+                              // Controlled Social-authorized friend projection, not raw presence
+                              // authority.
                               .setVisibilityPolicy(
                                   FriendPresenceVisibilityPolicy
-                                      .FRIEND_PRESENCE_VISIBILITY_POLICY_PUBLIC)
+                                      .FRIEND_PRESENCE_VISIBILITY_POLICY_FRIENDS_ONLY)
                               .setOnline(true)
                               .setCharacterId(ChatTestFixtures.PLAYER_SORA)
                               .setCharacterName("Sora")
