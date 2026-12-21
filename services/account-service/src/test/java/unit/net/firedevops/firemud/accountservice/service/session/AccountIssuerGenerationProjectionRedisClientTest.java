@@ -144,11 +144,9 @@ class AccountIssuerGenerationProjectionRedisClientTest {
         .thenReturn(AccountGameplayDelegationRedisClient.REQUIRED_ACL_IDENTITY);
     when(commands.pttl(any(byte[].class))).thenReturn(-1L);
     when(commands.scriptLoad(any(byte[].class)))
-        .thenAnswer(
-            invocation ->
-                HexFormat.of()
-                    .formatHex(
-                        MessageDigest.getInstance("SHA-1").digest(invocation.getArgument(0))));
+        .thenAnswer(invocation ->
+            HexFormat.of()
+                .formatHex(MessageDigest.getInstance("SHA-1").digest(invocation.getArgument(0))));
     when(commands.<Long>evalsha(
             anyString(), eq(ScriptOutputType.INTEGER), any(byte[][].class), any(byte[][].class)))
         .thenReturn(1L);

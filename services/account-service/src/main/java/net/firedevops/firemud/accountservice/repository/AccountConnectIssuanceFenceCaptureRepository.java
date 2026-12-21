@@ -36,52 +36,50 @@ public final class AccountConnectIssuanceFenceCaptureRepository {
       UUID operationId, Lookup identity, IssuanceFence expectedFence) {
     AccountConnectIssuanceFenceEvidence candidate =
         AccountConnectIssuanceFenceEvidence.capture(operationId, identity, expectedFence);
-    return inOwnerTransaction(
-        transaction -> {
-          lockCurrentFence(transaction, expectedFence);
-          Record operation = exactOperation(transaction, operationId, identity, true);
-          if (!"PENDING".equals(operation.get("status", String.class))) {
-            throw new IllegalStateException("Connect issuance fence requires a pending operation");
-          }
-          Optional<AccountConnectIssuanceFenceEvidence> retained =
-              readCapture(operationId, identity, operation);
-          if (retained.isPresent()) {
-            if (!candidate.equals(retained.orElseThrow())) {
-              throw new IllegalStateException(
-                  "Connect issuance fence was captured with different evidence");
-            }
-            return retained.orElseThrow();
-          }
-          Record changed =
-              transaction.fetchOne(
-                  "UPDATE connect_token_issuance_operation "
-                      + "SET issuance_fence_capture_schema=?, issuance_fence_capture_account_uuid=?, "
-                      + "issuance_fence_capture_value=?, issuance_fence_capture_source_version=?, "
-                      + "issuance_fence_capture_digest=? WHERE operation_id=? AND status='PENDING' "
-                      + "AND issuance_fence_capture_schema IS NULL RETURNING "
-                      + CAPTURE_FIELDS,
-                  AccountConnectIssuanceFenceEvidence.SCHEMA_NAME,
-                  expectedFence.accountId(),
-                  expectedFence.value(),
-                  expectedFence.sourceVersion(),
-                  HexFormat.of().parseHex(candidate.digest()),
-                  operationId);
-          if (changed == null
-              || !readCapture(operationId, identity, changed).equals(Optional.of(candidate))) {
-            throw new IllegalStateException("Connect issuance fence capture lacks exact readback");
-          }
-          return candidate;
-        });
+    return inOwnerTransaction(transaction -> {
+      lockCurrentFence(transaction, expectedFence);
+      Record operation = exactOperation(transaction, operationId, identity, true);
+      if (!"PENDING".equals(operation.get("status", String.class))) {
+        throw new IllegalStateException("Connect issuance fence requires a pending operation");
+      }
+      Optional<AccountConnectIssuanceFenceEvidence> retained =
+          readCapture(operationId, identity, operation);
+      if (retained.isPresent()) {
+        if (!candidate.equals(retained.orElseThrow())) {
+          throw new IllegalStateException(
+              "Connect issuance fence was captured with different evidence");
+        }
+        return retained.orElseThrow();
+      }
+      Record changed =
+          transaction.fetchOne(
+              "UPDATE connect_token_issuance_operation "
+                  + "SET issuance_fence_capture_schema=?, issuance_fence_capture_account_uuid=?, "
+                  + "issuance_fence_capture_value=?, issuance_fence_capture_source_version=?, "
+                  + "issuance_fence_capture_digest=? WHERE operation_id=? AND status='PENDING' "
+                  + "AND issuance_fence_capture_schema IS NULL RETURNING "
+                  + CAPTURE_FIELDS,
+              AccountConnectIssuanceFenceEvidence.SCHEMA_NAME,
+              expectedFence.accountId(),
+              expectedFence.value(),
+              expectedFence.sourceVersion(),
+              HexFormat.of().parseHex(candidate.digest()),
+              operationId);
+      if (changed == null
+          || !readCapture(operationId, identity, changed).equals(Optional.of(candidate))) {
+        throw new IllegalStateException("Connect issuance fence capture lacks exact readback");
+      }
+      return candidate;
+    });
   }
 
   /** Reads retained historical capture evidence without asserting current Account authority. */
   public Optional<AccountConnectIssuanceFenceEvidence> read(UUID operationId, Lookup identity) {
     Objects.requireNonNull(operationId);
     Objects.requireNonNull(identity);
-    return inOwnerTransaction(
-        transaction ->
-            readCapture(
-                operationId, identity, exactOperation(transaction, operationId, identity, false)));
+    return inOwnerTransaction(transaction ->
+        readCapture(
+            operationId, identity, exactOperation(transaction, operationId, identity, false)));
   }
 
   private static void lockCurrentFence(DSLContext transaction, IssuanceFence expected) {
@@ -171,14 +169,13 @@ public final class AccountConnectIssuanceFenceCaptureRepository {
   }
 
   private <T> T inOwnerTransaction(Function<DSLContext, T> action) {
-    return dsl.connectionResult(
-        connection -> {
-          if (connection.getAutoCommit()) {
-            throw new IllegalStateException(
-                "Connect issuance fence requires an existing Account transaction");
-          }
-          return action.apply(
-              DSL.using(dsl.configuration().derive(new DefaultConnectionProvider(connection))));
-        });
+    return dsl.connectionResult(connection -> {
+      if (connection.getAutoCommit()) {
+        throw new IllegalStateException(
+            "Connect issuance fence requires an existing Account transaction");
+      }
+      return action.apply(
+          DSL.using(dsl.configuration().derive(new DefaultConnectionProvider(connection))));
+    });
   }
 }

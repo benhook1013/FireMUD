@@ -40,8 +40,15 @@ class AccountIssuerAuthoritySourceClientTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("not initialized");
 
+    assertThatThrownBy(() -> client.readExactEvent(null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("not initialized");
+
     client.close();
     assertThatThrownBy(() -> client.read(null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("closed");
+    assertThatThrownBy(() -> client.readExactEvent(null))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("closed");
   }
@@ -110,14 +117,13 @@ class AccountIssuerAuthoritySourceClientTest {
     var captured = positiveSource(operation, "1", "2");
     var request = request(operation, Optional.of(captured), NAMESPACE);
 
-    assertThatThrownBy(
-            () ->
-                AccountIssuerAuthoritySourceClient.decodeResponse(
-                    AccountIssuerAuthoritySourceSnapshot.newBuilder()
-                        .setSchemaVersion(AccountIssuerSourceSnapshotEvidence.SCHEMA_VERSION)
-                        .build(),
-                    request,
-                    CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerAuthoritySourceClient.decodeResponse(
+                AccountIssuerAuthoritySourceSnapshot.newBuilder()
+                    .setSchemaVersion(AccountIssuerSourceSnapshotEvidence.SCHEMA_VERSION)
+                    .build(),
+                request,
+                CALLER))
         .isInstanceOf(IllegalArgumentException.class);
 
     var unknownResponse =
@@ -131,17 +137,15 @@ class AccountIssuerAuthoritySourceClientTest {
                             .build())
                     .build())
             .build();
-    assertThatThrownBy(
-            () ->
-                AccountIssuerAuthoritySourceClient.decodeResponse(unknownResponse, request, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerAuthoritySourceClient.decodeResponse(unknownResponse, request, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("unknown protobuf fields");
 
     var changedSource = positiveSource(operation, "2", "3");
-    assertThatThrownBy(
-            () ->
-                AccountIssuerAuthoritySourceClient.decodeResponse(
-                    AccountIssuerSourceSnapshotGrpcCodec.toWire(changedSource), request, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerAuthoritySourceClient.decodeResponse(
+                AccountIssuerSourceSnapshotGrpcCodec.toWire(changedSource), request, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact expected snapshot");
   }

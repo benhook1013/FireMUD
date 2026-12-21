@@ -448,10 +448,9 @@ class AccountGameplayDelegationRedisClientTest {
         .dispatch(any(ProtocolKeyword.class), any(CommandOutput.class), any(CommandArgs.class));
     verify(commands, times(1))
         .get(
-            argThat(
-                key ->
-                    Arrays.equals(
-                        key, ascii("session:auth:generation:issuer:firemud-account-service"))));
+            argThat(key ->
+                Arrays.equals(
+                    key, ascii("session:auth:generation:issuer:firemud-account-service"))));
     verify(connection).close();
   }
 
@@ -615,10 +614,9 @@ class AccountGameplayDelegationRedisClientTest {
           .dispatch(any(ProtocolKeyword.class), any(CommandOutput.class), any(CommandArgs.class));
       verify(commands, times(1))
           .get(
-              argThat(
-                  key ->
-                      Arrays.equals(
-                          key, ascii("session:auth:generation:issuer:firemud-account-service"))));
+              argThat(key ->
+                  Arrays.equals(
+                      key, ascii("session:auth:generation:issuer:firemud-account-service"))));
       verify(connection).close();
     }
   }

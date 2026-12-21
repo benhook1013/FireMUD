@@ -437,31 +437,27 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
     assertThatThrownBy(() -> fixture.readCurrent(candidate))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Account gameplay admission current sources are unavailable");
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalCommitExecutor(fixture.dataSource)
-                    .executeWithCurrentSources(lease, UUID.randomUUID(), TEST_NAMESPACE, candidate))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(fixture.dataSource)
+                .executeWithCurrentSources(lease, UUID.randomUUID(), TEST_NAMESPACE, candidate))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Account gameplay admission current sources are unavailable");
     assertThat(fixture.readLeaseOperation(lease).state())
         .isEqualTo(AccountGameplayAdmissionLeaseOperation.State.PENDING);
     assertThat(fixture.readLeaseOperation(lease).evidence().canonicalJson())
         .isEqualTo(lease.canonicalJson());
-    fixture.inCurrentSources(
-        sources -> {
-          sources.requireCurrentAuthenticatedCallerOnly(candidate);
-          return null;
-        });
+    fixture.inCurrentSources(sources -> {
+      sources.requireCurrentAuthenticatedCallerOnly(candidate);
+      return null;
+    });
     assertThat(fixture.sourceAndIssuanceImage()).isEqualTo(before);
 
-    fixture.transaction.execute(
-        status -> {
-          new DraftAuthorizationFenceRepository(fixture.dsl)
-              .markSourceAborted(
-                  change,
-                  DraftAuthorizationFenceRepository.SourceChangeAbortReason.DEFINITIVE_ABORT);
-          return null;
-        });
+    fixture.transaction.execute(status -> {
+      new DraftAuthorizationFenceRepository(fixture.dsl)
+          .markSourceAborted(
+              change, DraftAuthorizationFenceRepository.SourceChangeAbortReason.DEFINITIVE_ABORT);
+      return null;
+    });
     assertThat(fixture.readCurrent(candidate).leaseSourceFields())
         .isEqualTo(current.leaseSourceFields());
     assertThat(
@@ -3916,55 +3912,54 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
 
     /** Real durable scoped evidence; deliberately stops before any source mutation. */
     private SourceChange retainWaitingSourceChange(SourceKind kind, UUID scopeId) {
-      return transaction.execute(
-          status -> {
-            SourceEvidence source;
-            if (kind == SourceKind.TENANT) {
-              var event = tenantAuthorityEvents.readCurrentByTenant(scopeId);
-              source =
-                  new SourceEvidence(
-                      kind,
-                      scopeId.toString(),
-                      Long.toString(event.tenantAuthorityGeneration()),
-                      Long.toString(event.tenantAuthoritySourceVersion()),
-                      event.outboxStreamKey(),
-                      Long.toString(event.outboxSequence()),
-                      event.payload());
-            } else {
-              var state = generations.read(AuthorityScope.account(scopeId));
-              var row =
-                  dsl.fetchSingle(
-                      "SELECT r.global_role_source_version, "
-                          + "to_jsonb(a)::text AS account_evidence, to_jsonb(r)::text AS role_evidence "
-                          + "FROM accounts a JOIN account_global_role_sources r USING (account_uuid) "
-                          + "WHERE a.account_uuid = ?",
-                      scopeId);
-              source =
-                  new SourceEvidence(
-                      kind,
-                      scopeId.toString(),
-                      kind == SourceKind.ACCOUNT ? Long.toString(state.generation()) : null,
-                      Long.toString(
-                          kind == SourceKind.ACCOUNT
-                              ? state.sourceVersion()
-                              : row.get("global_role_source_version", Long.class)),
-                      null,
-                      null,
-                      row.get(
-                              kind == SourceKind.ACCOUNT ? "account_evidence" : "role_evidence",
-                              String.class)
-                          .getBytes(StandardCharsets.UTF_8));
-            }
-            var change =
-                new SourceChange(
-                    UUID.randomUUID(),
-                    List.of(source),
-                    "controlled pending mutation".getBytes(StandardCharsets.UTF_8));
-            var fences = new DraftAuthorizationFenceRepository(dsl);
-            assertThat(fences.requestSourceChange(change)).isTrue();
-            assertThat(fences.readSourceChange(change).status()).isEqualTo("WAITING");
-            return change;
-          });
+      return transaction.execute(status -> {
+        SourceEvidence source;
+        if (kind == SourceKind.TENANT) {
+          var event = tenantAuthorityEvents.readCurrentByTenant(scopeId);
+          source =
+              new SourceEvidence(
+                  kind,
+                  scopeId.toString(),
+                  Long.toString(event.tenantAuthorityGeneration()),
+                  Long.toString(event.tenantAuthoritySourceVersion()),
+                  event.outboxStreamKey(),
+                  Long.toString(event.outboxSequence()),
+                  event.payload());
+        } else {
+          var state = generations.read(AuthorityScope.account(scopeId));
+          var row =
+              dsl.fetchSingle(
+                  "SELECT r.global_role_source_version, "
+                      + "to_jsonb(a)::text AS account_evidence, to_jsonb(r)::text AS role_evidence "
+                      + "FROM accounts a JOIN account_global_role_sources r USING (account_uuid) "
+                      + "WHERE a.account_uuid = ?",
+                  scopeId);
+          source =
+              new SourceEvidence(
+                  kind,
+                  scopeId.toString(),
+                  kind == SourceKind.ACCOUNT ? Long.toString(state.generation()) : null,
+                  Long.toString(
+                      kind == SourceKind.ACCOUNT
+                          ? state.sourceVersion()
+                          : row.get("global_role_source_version", Long.class)),
+                  null,
+                  null,
+                  row.get(
+                          kind == SourceKind.ACCOUNT ? "account_evidence" : "role_evidence",
+                          String.class)
+                      .getBytes(StandardCharsets.UTF_8));
+        }
+        var change =
+            new SourceChange(
+                UUID.randomUUID(),
+                List.of(source),
+                "controlled pending mutation".getBytes(StandardCharsets.UTF_8));
+        var fences = new DraftAuthorizationFenceRepository(dsl);
+        assertThat(fences.requestSourceChange(change)).isTrue();
+        assertThat(fences.readSourceChange(change).status()).isEqualTo("WAITING");
+        return change;
+      });
     }
 
     private <T> T inCurrentSources(
@@ -4642,39 +4637,38 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           .thenAnswer(invocation -> sha1(invocation.getArgument(0)));
       when(commands.<Long>evalsha(
               anyString(), eq(ScriptOutputType.INTEGER), any(byte[][].class), any(byte[][].class)))
-          .thenAnswer(
-              invocation -> {
-                byte[][] keys = (byte[][]) invocation.getRawArguments()[2];
-                byte[][] arguments = (byte[][]) invocation.getRawArguments()[3];
-                String key = new String(keys[0], StandardCharsets.US_ASCII);
-                if (key.startsWith(AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX)) {
-                  if (arguments.length == 2) pendingRecord.set(arguments[0].clone());
-                  else if (arguments.length == 3) pendingRecord.set(arguments[1].clone());
-                  else throw new AssertionError("Unexpected token registry script arguments");
-                  absoluteExpiryMillis.set(
-                      Long.parseLong(
-                          new String(arguments[arguments.length - 1], StandardCharsets.US_ASCII)));
-                } else if (key.equals(
-                    AccountGameplayDelegationAuthorityProjection.ISSUER_KEY_PREFIX
-                        + GameSessionAccountDelegationProfile.ISSUER)) {
-                  assertThat(arguments.length).isEqualTo(3);
-                  assertThat(arguments[1]).containsExactly(authorityProjectionBytes[0]);
-                  String mode = new String(arguments[0], StandardCharsets.US_ASCII);
-                  if ("VERIFY".equals(mode)) {
-                    assertThat(arguments[2]).isEmpty();
-                    return 0L;
-                  }
-                  assertThat(mode).isEqualTo("PRESENT");
-                  assertThat(arguments[2]).isNotEmpty();
-                  authorityProjectionBytes[0] = arguments[2].clone();
-                } else if (key.equals(
-                    AccountGameplayDelegationAuthorityProjection.ACCOUNT_KEY_PREFIX + accountId)) {
-                  if (arguments.length == 3 && arguments[2].length > 0) {
-                    authorityProjectionBytes[1] = arguments[2].clone();
-                  }
-                }
-                return 1L;
-              });
+          .thenAnswer(invocation -> {
+            byte[][] keys = (byte[][]) invocation.getRawArguments()[2];
+            byte[][] arguments = (byte[][]) invocation.getRawArguments()[3];
+            String key = new String(keys[0], StandardCharsets.US_ASCII);
+            if (key.startsWith(AccountGameplayDelegationRedisClient.TOKEN_KEY_PREFIX)) {
+              if (arguments.length == 2) pendingRecord.set(arguments[0].clone());
+              else if (arguments.length == 3) pendingRecord.set(arguments[1].clone());
+              else throw new AssertionError("Unexpected token registry script arguments");
+              absoluteExpiryMillis.set(
+                  Long.parseLong(
+                      new String(arguments[arguments.length - 1], StandardCharsets.US_ASCII)));
+            } else if (key.equals(
+                AccountGameplayDelegationAuthorityProjection.ISSUER_KEY_PREFIX
+                    + GameSessionAccountDelegationProfile.ISSUER)) {
+              assertThat(arguments.length).isEqualTo(3);
+              assertThat(arguments[1]).containsExactly(authorityProjectionBytes[0]);
+              String mode = new String(arguments[0], StandardCharsets.US_ASCII);
+              if ("VERIFY".equals(mode)) {
+                assertThat(arguments[2]).isEmpty();
+                return 0L;
+              }
+              assertThat(mode).isEqualTo("PRESENT");
+              assertThat(arguments[2]).isNotEmpty();
+              authorityProjectionBytes[0] = arguments[2].clone();
+            } else if (key.equals(
+                AccountGameplayDelegationAuthorityProjection.ACCOUNT_KEY_PREFIX + accountId)) {
+              if (arguments.length == 3 && arguments[2].length > 0) {
+                authorityProjectionBytes[1] = arguments[2].clone();
+              }
+            }
+            return 1L;
+          });
       when(commands.get(any(byte[].class)))
           .thenAnswer(invocation -> {
             String key = new String(invocation.getArgument(0), StandardCharsets.US_ASCII);

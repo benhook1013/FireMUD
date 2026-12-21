@@ -41,34 +41,29 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
         digest('b'),
         new byte[] {1, 2},
         id);
-    assertThatThrownBy(
-            () ->
-                db.execute(
-                    "UPDATE connect_token_issuance_operation SET request_digest=? WHERE operation_id=?",
-                    digest('c'),
-                    id))
+    assertThatThrownBy(() ->
+            db.execute(
+                "UPDATE connect_token_issuance_operation SET request_digest=? WHERE operation_id=?",
+                digest('c'),
+                id))
         .hasMessageContaining("immutable");
-    assertThatThrownBy(
-            () ->
-                db.execute(
-                    "UPDATE connect_token_issuance_operation SET token_jti=? WHERE operation_id=?",
-                    UUID.randomUUID(),
-                    id))
+    assertThatThrownBy(() ->
+            db.execute(
+                "UPDATE connect_token_issuance_operation SET token_jti=? WHERE operation_id=?",
+                UUID.randomUUID(),
+                id))
         .hasMessageContaining("immutable");
-    assertThatThrownBy(
-            () ->
-                db.execute(
-                    "UPDATE connect_token_response_envelope SET encrypted_response=? WHERE operation_id=?",
-                    new byte[] {9},
-                    id))
+    assertThatThrownBy(() ->
+            db.execute(
+                "UPDATE connect_token_response_envelope SET encrypted_response=? WHERE operation_id=?",
+                new byte[] {9},
+                id))
         .hasMessageContaining("immutable");
-    assertThatThrownBy(
-            () ->
-                db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
+    assertThatThrownBy(() ->
+            db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
         .hasMessageContaining("held");
-    assertThatThrownBy(
-            () ->
-                db.execute("DELETE FROM connect_token_issuance_operation WHERE operation_id=?", id))
+    assertThatThrownBy(() ->
+            db.execute("DELETE FROM connect_token_issuance_operation WHERE operation_id=?", id))
         .hasMessageContaining("safe-watermark");
   }
 
@@ -76,11 +71,10 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
   void terminalOutcomeWithoutEnvelopeRollsBackAndAbortedEvidenceRemainsHeld() {
     DSLContext db = database();
     UUID id = claim(db, UUID.randomUUID(), "missing", 60);
-    assertThatThrownBy(
-            () ->
-                db.execute(
-                    "UPDATE connect_token_issuance_operation SET status='FAILED',failure_code='JOIN_REQUIRED' WHERE operation_id=?",
-                    id))
+    assertThatThrownBy(() ->
+            db.execute(
+                "UPDATE connect_token_issuance_operation SET status='FAILED',failure_code='JOIN_REQUIRED' WHERE operation_id=?",
+                id))
         .hasMessageContaining("durably recorded");
     assertThat(
             db.fetchValue(
@@ -90,9 +84,8 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
     db.execute(
         "UPDATE connect_token_issuance_operation SET status='ABORTED',failure_code='RECONCILIATION_REQUIRED' WHERE operation_id=?",
         id);
-    assertThatThrownBy(
-            () ->
-                db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
+    assertThatThrownBy(() ->
+            db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
         .hasMessageContaining("held");
   }
 
@@ -104,14 +97,12 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
     db.execute(
         "UPDATE connect_token_issuance_operation SET status='FAILED',failure_code='JOIN_REQUIRED' WHERE operation_id=?",
         id);
-    assertThatThrownBy(
-            () ->
-                db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
+    assertThatThrownBy(() ->
+            db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
         .hasMessageContaining("held");
     db.execute("SELECT pg_sleep(1.1)");
-    assertThatThrownBy(
-            () ->
-                db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
+    assertThatThrownBy(() ->
+            db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
         .hasMessageContaining("held");
     db.execute(
         "UPDATE connect_token_issuance_operation SET reconciliation_blocked=FALSE,reconciliation_evidence=? WHERE operation_id=?",
@@ -125,11 +116,10 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
                 id))
         .isEqualTo(digest('a'));
     assertThatThrownBy(() -> envelope(db, id)).hasMessageContaining("cannot be replaced");
-    assertThatThrownBy(
-            () ->
-                db.execute(
-                    "UPDATE connect_token_issuance_operation SET status='PENDING',terminal_at=NULL,failure_code=NULL WHERE operation_id=?",
-                    id))
+    assertThatThrownBy(() ->
+            db.execute(
+                "UPDATE connect_token_issuance_operation SET status='PENDING',terminal_at=NULL,failure_code=NULL WHERE operation_id=?",
+                id))
         .hasMessageContaining("immutable");
   }
 
@@ -141,27 +131,25 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
     CountDownLatch claimed = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
     CompletableFuture<Void> first =
-        CompletableFuture.runAsync(
-            () ->
-                db.transaction(
-                    configuration -> {
-                      insert(
-                          DSL.using(configuration),
-                          UUID.randomUUID(),
-                          account,
-                          tenant,
-                          "same",
-                          digest('a'),
-                          60);
-                      claimed.countDown();
-                      try {
-                        if (!release.await(10, TimeUnit.SECONDS))
-                          throw new IllegalStateException("test release timeout");
-                      } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IllegalStateException(e);
-                      }
-                    }));
+        CompletableFuture.runAsync(() ->
+            db.transaction(configuration -> {
+              insert(
+                  DSL.using(configuration),
+                  UUID.randomUUID(),
+                  account,
+                  tenant,
+                  "same",
+                  digest('a'),
+                  60);
+              claimed.countDown();
+              try {
+                if (!release.await(10, TimeUnit.SECONDS))
+                  throw new IllegalStateException("test release timeout");
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+              }
+            }));
     assertThat(claimed.await(10, TimeUnit.SECONDS)).isTrue();
     CompletableFuture<Integer> second =
         CompletableFuture.supplyAsync(
@@ -195,23 +183,21 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
   void successfulEnvelopeExpiryPreservesReceiptAndRejectsRemint() {
     DSLContext db = database();
     UUID id = claim(db, UUID.randomUUID(), "success", 1);
-    db.transaction(
-        configuration -> {
-          DSLContext tx = DSL.using(configuration);
-          envelope(tx, id);
-          tx.execute(
-              "UPDATE connect_token_issuance_operation SET status='COMMITTED',token_jti=?,"
-                  + "token_hash=?,replay_admission_fence=1,issuance_evidence=?,reconciliation_blocked=FALSE,"
-                  + "reconciliation_evidence=? WHERE operation_id=?",
-              UUID.randomUUID(),
-              digest('b'),
-              new byte[] {1},
-              new byte[] {2},
-              id);
-        });
-    assertThatThrownBy(
-            () ->
-                db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
+    db.transaction(configuration -> {
+      DSLContext tx = DSL.using(configuration);
+      envelope(tx, id);
+      tx.execute(
+          "UPDATE connect_token_issuance_operation SET status='COMMITTED',token_jti=?,"
+              + "token_hash=?,replay_admission_fence=1,issuance_evidence=?,reconciliation_blocked=FALSE,"
+              + "reconciliation_evidence=? WHERE operation_id=?",
+          UUID.randomUUID(),
+          digest('b'),
+          new byte[] {1},
+          new byte[] {2},
+          id);
+    });
+    assertThatThrownBy(() ->
+            db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
         .hasMessageContaining("held");
     db.execute("SELECT pg_sleep(1.1)");
     assertThat(db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
@@ -228,16 +214,14 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
     DSLContext db = database();
     UUID account = account(db);
     UUID id = UUID.randomUUID();
-    assertThatThrownBy(
-            () ->
-                db.transaction(
-                    configuration -> {
-                      DSLContext tx = DSL.using(configuration);
-                      insert(tx, id, account, UUID.randomUUID(), "rollback", digest('a'), 60);
-                      tx.execute(
-                          "UPDATE connect_token_issuance_operation SET status='FAILED',failure_code='JOIN_REQUIRED' WHERE operation_id=?",
-                          id);
-                    }))
+    assertThatThrownBy(() ->
+            db.transaction(configuration -> {
+              DSLContext tx = DSL.using(configuration);
+              insert(tx, id, account, UUID.randomUUID(), "rollback", digest('a'), 60);
+              tx.execute(
+                  "UPDATE connect_token_issuance_operation SET status='FAILED',failure_code='JOIN_REQUIRED' WHERE operation_id=?",
+                  id);
+            }))
         .rootCause()
         .hasMessageContaining("durably recorded");
     assertThat(
@@ -256,10 +240,8 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
     assertThatThrownBy(
             () -> new Lookup(lookup.accountId(), lookup.tenantId(), "scope", "request", 1, "bad"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new Lookup(
-                    lookup.accountId(), lookup.tenantId(), "scope", "request", 2, digest('a')))
+    assertThatThrownBy(() ->
+            new Lookup(lookup.accountId(), lookup.tenantId(), "scope", "request", 2, digest('a')))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(
             () -> new Lookup(new UUID(0, 0), lookup.tenantId(), "scope", "request", 1, digest('a')))
@@ -342,20 +324,18 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
     UUID tenant = UUID.randomUUID();
     Lookup lookup = new Lookup(account, tenant, "scope", "missing", 1, digest('a'));
     assertThat(classify(db, lookup)).isEqualTo(State.MISSING_UNCERTAIN);
-    assertThatThrownBy(
-            () ->
-                db.transaction(
-                    configuration -> {
-                      insert(
-                          DSL.using(configuration),
-                          UUID.randomUUID(),
-                          account,
-                          tenant,
-                          "missing",
-                          digest('a'),
-                          60);
-                      throw new IllegalStateException("simulate rolled back owner transaction");
-                    }))
+    assertThatThrownBy(() ->
+            db.transaction(configuration -> {
+              insert(
+                  DSL.using(configuration),
+                  UUID.randomUUID(),
+                  account,
+                  tenant,
+                  "missing",
+                  digest('a'),
+                  60);
+              throw new IllegalStateException("simulate rolled back owner transaction");
+            }))
         .hasMessageContaining("rolled back");
     assertThat(classify(db, lookup)).isEqualTo(State.MISSING_UNCERTAIN);
     assertThat(db.fetchValue("SELECT count(*) FROM connect_token_issuance_operation"))
@@ -370,26 +350,24 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
     CountDownLatch updated = new CountDownLatch(1);
     CountDownLatch release = new CountDownLatch(1);
     CompletableFuture<Void> owner =
-        CompletableFuture.runAsync(
-            () ->
-                db.transaction(
-                    configuration -> {
-                      DSLContext tx = DSL.using(configuration);
-                      envelope(tx, id);
-                      tx.execute(
-                          "UPDATE connect_token_issuance_operation SET status='FAILED',failure_code='JOIN_REQUIRED',"
-                              + "reconciliation_blocked=FALSE,reconciliation_evidence=? WHERE operation_id=?",
-                          new byte[] {1},
-                          id);
-                      updated.countDown();
-                      try {
-                        if (!release.await(10, TimeUnit.SECONDS))
-                          throw new IllegalStateException("owner release timeout");
-                      } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IllegalStateException(e);
-                      }
-                    }));
+        CompletableFuture.runAsync(() ->
+            db.transaction(configuration -> {
+              DSLContext tx = DSL.using(configuration);
+              envelope(tx, id);
+              tx.execute(
+                  "UPDATE connect_token_issuance_operation SET status='FAILED',failure_code='JOIN_REQUIRED',"
+                      + "reconciliation_blocked=FALSE,reconciliation_evidence=? WHERE operation_id=?",
+                  new byte[] {1},
+                  id);
+              updated.countDown();
+              try {
+                if (!release.await(10, TimeUnit.SECONDS))
+                  throw new IllegalStateException("owner release timeout");
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+              }
+            }));
     try {
       assertThat(updated.await(10, TimeUnit.SECONDS)).isTrue();
       CompletableFuture<State> reader = CompletableFuture.supplyAsync(() -> classify(db, lookup));
@@ -504,9 +482,8 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
   }
 
   private static State classify(DSLContext db, Lookup lookup) {
-    return db.transactionResult(
-        configuration ->
-            new ConnectTokenReceiptClassifier(DSL.using(configuration)).classify(lookup));
+    return db.transactionResult(configuration ->
+        new ConnectTokenReceiptClassifier(DSL.using(configuration)).classify(lookup));
   }
 
   private static Lookup lookup(DSLContext db, UUID id, String digest) {

@@ -70,18 +70,16 @@ class AccountIssuerGenerationProjectionPublisherTest {
     var snapshot = baseline(5);
     var projection = IssuerGenerationProjection.fromSource(snapshot);
     when(sources.readCurrentCanonicalIssuerSource(ISSUER))
-        .thenAnswer(
-            ignored -> {
-              assertThat(manager.active).isTrue();
-              return snapshot;
-            });
+        .thenAnswer(ignored -> {
+          assertThat(manager.active).isTrue();
+          return snapshot;
+        });
     when(redis.publishIssuerAuthorityProjection(projection))
-        .thenAnswer(
-            ignored -> {
-              assertThat(manager.active).isFalse();
-              assertThat(manager.commits).isEqualTo(1);
-              return AccountGameplayDelegationRedisClient.ProjectionPublicationOutcome.EXACT_RETRY;
-            });
+        .thenAnswer(ignored -> {
+          assertThat(manager.active).isFalse();
+          assertThat(manager.commits).isEqualTo(1);
+          return AccountGameplayDelegationRedisClient.ProjectionPublicationOutcome.EXACT_RETRY;
+        });
     var actual =
         new AccountIssuerGenerationProjectionPublisher(sources, manager, redis)
             .refreshCurrent(ISSUER);
@@ -107,11 +105,9 @@ class AccountIssuerGenerationProjectionPublisherTest {
     when(sources.readCurrentCanonicalIssuerSource(ISSUER)).thenReturn(before, after);
     when(redis.publishIssuerAuthorityProjection(any()))
         .thenReturn(AccountGameplayDelegationRedisClient.ProjectionPublicationOutcome.PUBLISHED);
-    assertThatThrownBy(
-            () ->
-                new AccountIssuerGenerationProjectionPublisher(
-                        sources, new TrackingManager(), redis)
-                    .refreshCurrent(ISSUER))
+    assertThatThrownBy(() ->
+            new AccountIssuerGenerationProjectionPublisher(sources, new TrackingManager(), redis)
+                .refreshCurrent(ISSUER))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("explicit retry");
     verify(sources, times(2)).readCurrentCanonicalIssuerSource(ISSUER);
@@ -125,11 +121,9 @@ class AccountIssuerGenerationProjectionPublisherTest {
     var failure = new IllegalStateException("controlled Redis failure");
     when(sources.readCurrentCanonicalIssuerSource(ISSUER)).thenReturn(snapshot);
     when(redis.publishIssuerAuthorityProjection(any())).thenThrow(failure);
-    assertThatThrownBy(
-            () ->
-                new AccountIssuerGenerationProjectionPublisher(
-                        sources, new TrackingManager(), redis)
-                    .refreshCurrent(ISSUER))
+    assertThatThrownBy(() ->
+            new AccountIssuerGenerationProjectionPublisher(sources, new TrackingManager(), redis)
+                .refreshCurrent(ISSUER))
         .isSameAs(failure);
     verify(sources).readCurrentCanonicalIssuerSource(ISSUER);
     verify(redis).publishIssuerAuthorityProjection(IssuerGenerationProjection.fromSource(snapshot));
