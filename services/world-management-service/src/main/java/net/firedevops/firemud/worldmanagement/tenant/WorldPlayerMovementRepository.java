@@ -1,6 +1,7 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -98,14 +99,70 @@ public final class WorldPlayerMovementRepository {
             actor.characterId(),
             placementId,
             placementId)
-        .map(
-            row ->
-                new CurrentLocation(
-                    new Location(
-                        row.get("runtime_room_instance_id", Long.class),
-                        row.get("row_version", Long.class)),
-                    row.get("operational_region_id", UUID.class),
-                    row.get("active_lifecycle_epoch", Long.class)));
+        .map(WorldPlayerMovementRepository::location);
+  }
+
+  private static CurrentLocation location(Record row) {
+    return new CurrentLocation(
+        new Location(
+            row.get("runtime_room_instance_id", Long.class), row.get("row_version", Long.class)),
+        row.get("operational_region_id", UUID.class),
+        row.get("active_lifecycle_epoch", Long.class));
+  }
+
+  /** Reads a stored same-region exit and the exact source location in one World snapshot. */
+  public Optional<MovementRoute> readMovementRoute(Actor actor, String direction) {
+    String selection =
+        Objects.requireNonNull(direction, "direction").strip().toUpperCase(Locale.ROOT);
+    if (selection.isEmpty() || selection.length() > 32) {
+      throw new IllegalArgumentException("Expected a room exit direction");
+    }
+    var scope = actor.scope();
+    return dsl.fetchOptional(
+            """
+            SELECT l.runtime_room_instance_id, l.row_version, l.active_lifecycle_epoch,
+                   region.operational_region_id, destination.room_instance_row_id AS destination
+            """
+                + ACTIVE_LOCATION_TABLES
+                + """
+                JOIN world_canonical_instance_topology_identity source_map
+                  ON source_map.world_instance_id = w.id AND source_map.family = 'ROOM'
+                  AND source_map.canonical_game_instance_id = l.canonical_game_instance_id
+                  AND source_map.runtime_room_instance_id = l.runtime_room_instance_id
+                JOIN room_instance source ON source.id = source_map.runtime_row_id
+                  AND source.room_instance_row_id = l.runtime_room_instance_id
+                  AND source.tenant_id = w.tenant_id AND source.game_instance_id = w.game_instance_id
+                JOIN region_instance region ON region.id = source.region_instance_id
+                  AND region.world_instance_id = w.id AND region.operational_region_id IS NOT NULL
+                JOIN room_instance_exit link ON link.from_room_instance_record_id = source.id
+                  AND link.tenant_id = w.tenant_id AND link.game_instance_id = w.game_instance_id
+                JOIN world_canonical_instance_topology_identity exit_map
+                  ON exit_map.world_instance_id = w.id AND exit_map.family = 'ROOM_EXIT'
+                  AND exit_map.canonical_game_instance_id = l.canonical_game_instance_id
+                  AND exit_map.runtime_row_id = link.id
+                JOIN room_instance destination ON destination.id = link.to_room_instance_record_id
+                  AND destination.region_instance_id = region.id AND destination.id <> source.id
+                  AND destination.tenant_id = w.tenant_id
+                  AND destination.game_instance_id = w.game_instance_id
+                JOIN world_canonical_instance_topology_identity destination_map
+                  ON destination_map.world_instance_id = w.id AND destination_map.family = 'ROOM'
+                  AND destination_map.canonical_game_instance_id = l.canonical_game_instance_id
+                  AND destination_map.runtime_room_instance_id = destination.room_instance_row_id
+                  AND destination_map.runtime_row_id = destination.id
+                """
+                + LOCATION_SCOPE
+                + """
+                   AND l.character_id = ?
+                   AND UPPER(link.direction COLLATE "C") = ?
+                  LIMIT 2
+                  """,
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            scope.playableStateScope(),
+            actor.characterId(),
+            selection)
+        .map(row -> new MovementRoute(location(row), row.get("destination", Long.class)));
   }
 
   public List<UUID> listOccupants(Scope scope, long roomInstanceId, UUID after, int limit) {
@@ -230,6 +287,8 @@ public final class WorldPlayerMovementRepository {
   }
 
   public record CurrentLocation(Location location, UUID operationalRegionId, long lifecycleEpoch) {}
+
+  public record MovementRoute(CurrentLocation source, long destinationRoomId) {}
 
   public record Move(
       Actor actor,

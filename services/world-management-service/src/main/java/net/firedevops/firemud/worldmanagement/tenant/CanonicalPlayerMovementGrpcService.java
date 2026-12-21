@@ -16,6 +16,8 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldPlayerMovementReposito
 import net.firedevops.firemud.worldmanagement.tenant.WorldPlayerMovementRepository.Scope;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementReceipt;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
+import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalMovementRouteRequest;
 
 /** The World owner of same-region location changes and immutable movement receipts. */
 final class CanonicalPlayerMovementGrpcService
@@ -23,18 +25,93 @@ final class CanonicalPlayerMovementGrpcService
   private static final String GAME_SESSION = "game-session-service";
   private final String namespace;
   private final WorldPlayerMovementRepository movement;
+  private final CanonicalInitialPlayerLocationService locations;
   private final CanonicalMovementDispatchClient dispatch;
 
   CanonicalPlayerMovementGrpcService(
       String namespace,
       WorldPlayerMovementRepository movement,
+      CanonicalInitialPlayerLocationService locations,
       CanonicalMovementDispatchClient dispatch) {
     if (!GrpcPeerIdentity.isValidNamespace(namespace)) {
       throw new IllegalArgumentException("Expected a canonical workload namespace");
     }
     this.namespace = namespace;
     this.movement = Objects.requireNonNull(movement, "movement");
+    this.locations = Objects.requireNonNull(locations, "locations");
     this.dispatch = Objects.requireNonNull(dispatch, "dispatch");
+  }
+
+  @Override
+  public void readMovementRoute(
+      ReadCanonicalMovementRouteRequest request,
+      StreamObserver<CanonicalWorldMovementRoute> observer) {
+    if (!hasGameSessionPeer()) {
+      observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+      return;
+    }
+
+    final CanonicalInitialPlayerLocationGrpcCodec.Selection selection;
+    try {
+      if (request.getSchemaVersion() != 1
+          || !request.hasPlacement()
+          || !request.getUnknownFields().asMap().isEmpty()
+          || request.getSerializedSize() > 16 * 1024
+          || request.getDirection().isBlank()
+          || request.getDirection().length() > 32) {
+        throw new IllegalArgumentException("Invalid movement route request");
+      }
+      selection = CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(request.getPlacement());
+    } catch (IllegalArgumentException malformed) {
+      observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      return;
+    }
+
+    final WorldPlayerMovementRepository.MovementRoute route;
+    try {
+      var actor =
+          new Actor(
+              new Scope(
+                  selection.canonicalTenantId(),
+                  selection.canonicalGameInstanceId(),
+                  selection.playableStateNamespaceId(),
+                  selection.playableStateScope()),
+              selection.characterId());
+      route =
+          locations
+              .readCurrentPlacedLocation(selection)
+              .flatMap(
+                  placed ->
+                      movement
+                          .readMovementRoute(actor, request.getDirection())
+                          .filter(candidate -> placed.equals(candidate.source())))
+              .orElse(null);
+    } catch (RuntimeException unavailable) {
+      observer.onError(
+          Status.UNAVAILABLE
+              .withDescription("World movement route unavailable")
+              .asRuntimeException());
+      return;
+    }
+    if (route == null) {
+      observer.onError(Status.NOT_FOUND.asRuntimeException());
+      return;
+    }
+
+    var source = route.source();
+    observer.onNext(
+        CanonicalWorldMovementRoute.newBuilder()
+            .setSchemaVersion(1)
+            .setPlacementOperationUuid(selection.placementOperationId().toString())
+            .setCharacterUuid(selection.characterId().toString())
+            .setDirection(request.getDirection())
+            .setFromRoomInstanceId(source.location().roomInstanceId())
+            .setFromLocationVersion(source.location().version())
+            .setToRoomInstanceId(route.destinationRoomId())
+            .setOperationalRegionUuid(source.operationalRegionId().toString())
+            .setLifecycleEpoch(source.lifecycleEpoch())
+            .build());
+    observer.onCompleted();
   }
 
   @Override
@@ -53,12 +130,7 @@ final class CanonicalPlayerMovementGrpcService
       CanonicalMovementDispatch request,
       StreamObserver<CanonicalWorldMovementReceipt> observer,
       boolean commit) {
-    var peer = GrpcPeerIdentity.current();
-    if (peer == null
-        || !GAME_SESSION.equals(peer.service())
-        || !namespace.equals(peer.namespace())
-        || !("spiffe://firemud/ns/" + namespace + "/sa/" + GAME_SESSION).equals(peer.uri())
-        || SessionContext.hasAuthenticatedCallerContext()) {
+    if (!hasGameSessionPeer()) {
       observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
       return;
     }
@@ -144,6 +216,15 @@ final class CanonicalPlayerMovementGrpcService
         request.getExecutorFence(),
         new Location(request.getFromRoomInstanceId(), request.getFromLocationVersion()),
         request.getToRoomInstanceId());
+  }
+
+  private boolean hasGameSessionPeer() {
+    var peer = GrpcPeerIdentity.current();
+    return peer != null
+        && GAME_SESSION.equals(peer.service())
+        && namespace.equals(peer.namespace())
+        && ("spiffe://firemud/ns/" + namespace + "/sa/" + GAME_SESSION).equals(peer.uri())
+        && !SessionContext.hasAuthenticatedCallerContext();
   }
 
   private static UUID uuid(String value) {

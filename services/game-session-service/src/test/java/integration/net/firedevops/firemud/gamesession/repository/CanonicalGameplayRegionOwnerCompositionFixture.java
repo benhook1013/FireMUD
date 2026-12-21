@@ -65,6 +65,7 @@ import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionBinding
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayRegionLeaseRedisScriptContribution;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.impl.DSL;
@@ -2435,6 +2436,11 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         throws IOException {
       client = new CanonicalWorldMovementClient(endpoints, tls, channels, namespace);
       client.init();
+    }
+
+    public Optional<CanonicalWorldMovementRoute> readRoute(
+        CanonicalInitialPlayerLocationRequest placement, UUID expectedRegion, String direction) {
+      return client.readRoute(placement, expectedRegion, direction);
     }
 
     @Override

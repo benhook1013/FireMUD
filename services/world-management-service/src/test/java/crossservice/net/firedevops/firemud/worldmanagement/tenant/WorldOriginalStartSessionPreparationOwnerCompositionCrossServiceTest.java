@@ -4054,6 +4054,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                           exerciseAuthenticatedMovement(
                               gs,
                               world,
+                              worldLocationOwner,
                               initialLocationClient,
                               placementRequest,
                               worldPki,
@@ -4135,6 +4136,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   private static void exerciseAuthenticatedMovement(
       Database gs,
       Database world,
+      CanonicalInitialPlayerLocationService worldLocationOwner,
       CanonicalInitialPlayerLocationClient locationClient,
       CanonicalInitialPlayerLocationRequest placement,
       WorldOriginalStartSessionPreparationProofPki pki,
@@ -4156,6 +4158,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   new CanonicalPlayerMovementGrpcService(
                       NAMESPACE,
                       new WorldPlayerMovementRepository(world.dsl(), world.manager()),
+                      worldLocationOwner,
                       dispatch));
           try {
             var worldEndpoints = new ServiceEndpointsProperties();
@@ -4200,8 +4203,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       UUID regionId,
       long regionEpoch,
       long executorFence,
-      CanonicalGameplayRegionOwnerCompositionFixture.MovementWorld mover,
-      CanonicalGameplayRegionOwnerCompositionFixture.MovementWorld otherCaller) {
+      CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld mover,
+      CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld otherCaller) {
     var target = placement.getExpectedTarget();
     var scope =
         new WorldPlayerMovementRepository.Scope(
@@ -4240,22 +4243,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             failure -> assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND));
-    long destination =
-        world
-            .dsl()
-            .fetchSingle(
-                """
-            SELECT dst.room_instance_row_id
-            FROM room_instance src
-            JOIN room_instance_exit edge ON edge.from_room_instance_record_id = src.id
-            JOIN room_instance dst ON dst.id = edge.to_room_instance_record_id
-            JOIN world_instance w ON w.tenant_id = src.tenant_id
-                AND w.game_instance_id = src.game_instance_id
-            WHERE w.canonical_game_instance_id = ? AND src.room_instance_row_id = ?
-            """,
-                scope.gameInstanceId(),
-                from.roomInstanceId())
-            .get("room_instance_row_id", Long.class);
     var command =
         new CanonicalGameplayRegionOwnerCompositionFixture.MovementCommand(
             scope.tenantId(),
@@ -4264,6 +4251,20 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             scope.namespaceId(),
             scope.playableStateScope(),
             characterId);
+    assertThat(mover.readRoute(placement, regionId, "up")).isEmpty();
+    var wrongPlacement =
+        placement.toBuilder().setPlacementOperationUuid(UUID.randomUUID().toString()).build();
+    assertThat(mover.readRoute(wrongPlacement, regionId, "east")).isEmpty();
+    assertThatThrownBy(() -> otherCaller.readRoute(placement, regionId, "east"))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED));
+    var observedRoute = mover.readRoute(placement, regionId, "east").orElseThrow();
+    assertThat(observedRoute.getFromRoomInstanceId()).isEqualTo(from.roomInstanceId());
+    assertThat(observedRoute.getFromLocationVersion()).isEqualTo(from.version());
+    assertThat(observedRoute.getLifecycleEpoch()).isEqualTo(startingLocation.lifecycleEpoch());
+    long destination = observedRoute.getToRoomInstanceId();
     var route =
         new CanonicalGameplayRegionOwnerCompositionFixture.MovementRoute(
             regionId,

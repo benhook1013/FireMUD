@@ -5,6 +5,7 @@ import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.io.IOException;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -18,9 +19,12 @@ import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientIntercepto
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
 import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatch;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc.CanonicalPlayerMovementServiceBlockingStub;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementReceipt;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
+import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalMovementRouteRequest;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Executes and recovers movement against the authenticated World owner. */
@@ -51,6 +55,39 @@ final class CanonicalWorldMovementClient
 
   void init() throws SSLException, IOException {
     initOnce("World movement client was closed", "World movement client has no stub");
+  }
+
+  /** Reads a route from World without accepting another actor or region as planning input. */
+  Optional<CanonicalWorldMovementRoute> readRoute(
+      CanonicalInitialPlayerLocationRequest placement, UUID expectedRegion, String direction) {
+    var request =
+        ReadCanonicalMovementRouteRequest.newBuilder()
+            .setSchemaVersion(1)
+            .setPlacement(placement)
+            .setDirection(direction)
+            .build();
+    final CanonicalWorldMovementRoute response;
+    try {
+      response = call().withMaxOutboundMessageSize(16 * 1024).readMovementRoute(request);
+    } catch (StatusRuntimeException unavailable) {
+      if (unavailable.getStatus().getCode() != Status.Code.NOT_FOUND) throw unavailable;
+      return Optional.empty();
+    }
+    if (response.getSchemaVersion() != 1
+        || !response.getUnknownFields().asMap().isEmpty()
+        || !placement.getPlacementOperationUuid().equals(response.getPlacementOperationUuid())
+        || !placement.getCharacterUuid().equals(response.getCharacterUuid())
+        || !direction.equals(response.getDirection())
+        || !expectedRegion.toString().equals(response.getOperationalRegionUuid())
+        || response.getLifecycleEpoch() != placement.getActiveLifecycleEpoch()
+        || response.getFromRoomInstanceId() <= 0
+        || response.getFromLocationVersion() < 0
+        || response.getFromLocationVersion() == Long.MAX_VALUE
+        || response.getToRoomInstanceId() <= 0
+        || response.getFromRoomInstanceId() == response.getToRoomInstanceId()) {
+      throw new IllegalStateException("World movement route changed the admitted room scope");
+    }
+    return Optional.of(response);
   }
 
   @Override

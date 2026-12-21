@@ -3,6 +3,7 @@ syntax = "proto3";
 package world_management.v1;
 
 import "game-session/v1/canonical_movement_dispatch_read.proto";
+import "world-management/v1/canonical_initial_player_location.proto";
 
 option java_package = "net.firedevops.firemud.worldmanagement.v1";
 option java_multiple_files = true;
@@ -10,6 +11,8 @@ option java_outer_classname = "CanonicalPlayerMovementProto";
 
 // Game Session continues a frozen same-region MOVE using the World owner's exact receipt.
 service CanonicalPlayerMovementService {
+  rpc ReadMovementRoute(ReadCanonicalMovementRouteRequest)
+      returns (CanonicalWorldMovementRoute);
   rpc ReadMovementReceipt(game_session.v1.CanonicalMovementDispatch)
       returns (CanonicalWorldMovementReceipt);
   rpc CommitMovement(game_session.v1.CanonicalMovementDispatch)
@@ -22,4 +25,23 @@ message CanonicalWorldMovementReceipt {
   string request_digest = 3;
   int64 to_room_instance_id = 4;
   int64 to_location_version = 5;
+}
+
+// Looks up a direction from the actor's current World room within the same region.
+message ReadCanonicalMovementRouteRequest {
+  uint32 schema_version = 1;
+  CanonicalInitialPlayerLocationRequest placement = 2;
+  string direction = 3;
+}
+
+message CanonicalWorldMovementRoute {
+  uint32 schema_version = 1;
+  string placement_operation_uuid = 2;
+  string character_uuid = 3;
+  string direction = 4;
+  int64 from_room_instance_id = 5;
+  int64 from_location_version = 6;
+  int64 to_room_instance_id = 7;
+  string operational_region_uuid = 8;
+  int64 lifecycle_epoch = 9;
 }
