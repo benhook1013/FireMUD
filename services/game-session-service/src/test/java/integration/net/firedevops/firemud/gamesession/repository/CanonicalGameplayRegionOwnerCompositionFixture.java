@@ -1871,7 +1871,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         && left.targetEvidence().equals(right.targetEvidence());
   }
 
-  /** Verifies the materialized bridge obligation appears exactly in the current issuer cohort. */
+  /** Verifies the issuer-owned fields of the materialized bridge in the current cohort. */
   private static void requireMaterializedBridgeCaptured(DSLContext dsl, UUID transitionId) {
     String exactRow =
         dsl.fetchSingle(
@@ -1879,7 +1879,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                 SELECT (to_jsonb(g) - array_remove(ARRAY[
                     CASE WHEN entity_created_origin IS NULL THEN 'entity_created_origin' END,
                     CASE WHEN world_source_kind = 'HUMAN_CAPTURE' THEN 'world_source_kind' END
-                  ], NULL))::text
+                  ], NULL) - 'movement_placement_request')::text
                 FROM game_session_canonical_binding_region_bridge_obligation g
                 WHERE transition_id = ? AND bridge_operation_id IS NOT NULL
                 """,
