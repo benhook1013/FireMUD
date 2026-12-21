@@ -19,6 +19,8 @@ public final class CanonicalInitialPlayerLocationPeerInterceptor implements Serv
       "world_management.v1.CanonicalInitialPlayerLocationService/ReadInitialPlayerLocation";
   public static final String READ_REGION_METHOD_NAME =
       "world_management.v1.CanonicalInitialPlayerLocationService/ReadInitialPlayerLocationRegion";
+  public static final String READ_CURRENT_METHOD_NAME =
+      "world_management.v1.CanonicalInitialPlayerLocationService/ReadCurrentPlacedPlayerLocation";
   private static final Context.Key<GrpcPeerIdentity> VERIFIED_GAME_SESSION_PEER =
       Context.key("firemud-canonical-initial-player-location-peer");
 
@@ -38,7 +40,8 @@ public final class CanonicalInitialPlayerLocationPeerInterceptor implements Serv
     String methodName = call.getMethodDescriptor().getFullMethodName();
     if (!PLACE_METHOD_NAME.equals(methodName)
         && !READ_METHOD_NAME.equals(methodName)
-        && !READ_REGION_METHOD_NAME.equals(methodName)) {
+        && !READ_REGION_METHOD_NAME.equals(methodName)
+        && !READ_CURRENT_METHOD_NAME.equals(methodName)) {
       return next.startCall(call, headers);
     }
 

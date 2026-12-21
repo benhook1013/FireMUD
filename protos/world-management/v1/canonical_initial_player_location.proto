@@ -4,6 +4,7 @@ package world_management.v1;
 
 import "entity-management/v1/preseeded_actor_assignment.proto";
 import "entity-management/v1/player_created_runtime_reference.proto";
+import "shared/v1/instance_refs.proto";
 
 option java_package = "net.firedevops.firemud.worldmanagement.v1";
 option java_multiple_files = true;
@@ -16,6 +17,8 @@ service CanonicalInitialPlayerLocationService {
       returns (CanonicalInitialPlayerLocationResponse);
   rpc ReadInitialPlayerLocationRegion(CanonicalInitialPlayerLocationRequest)
       returns (CanonicalInitialPlayerLocationRegionResponse);
+  rpc ReadCurrentPlacedPlayerLocation(CanonicalInitialPlayerLocationRequest)
+      returns (CanonicalCurrentPlacedPlayerLocationResponse);
 }
 
 // Closed selectors for one original Entity actor origin, one World initial-admission hold, and
@@ -95,4 +98,15 @@ message CanonicalInitialPlayerLocationLifecycleConsequence {
   string capture_uuid = 5;
   string graph_sha256 = 6;
   string preparation_input_digest = 7;
+}
+
+// Current World location for the exact retained placement, including after a committed MOVE.
+message CanonicalCurrentPlacedPlayerLocationResponse {
+  uint32 schema_version = 1;
+  string placement_operation_uuid = 2;
+  string character_uuid = 3;
+  shared.v1.RoomInstanceRef room_instance = 4;
+  string operational_region_uuid = 5;
+  int64 lifecycle_epoch = 6;
+  int64 location_version = 7;
 }

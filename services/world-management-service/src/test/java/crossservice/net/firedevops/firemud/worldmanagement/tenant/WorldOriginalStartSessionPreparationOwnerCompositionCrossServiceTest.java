@@ -4092,6 +4092,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               exerciseWorldLocalMovement(
                   gs,
                   world,
+                  initialLocationClient,
                   placementRequest,
                   regionProof.operationalRegionId(),
                   regionProof.regionEpoch(),
@@ -4131,6 +4132,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   private static void exerciseWorldLocalMovement(
       Database gs,
       Database world,
+      CanonicalInitialPlayerLocationClient locationClient,
       CanonicalInitialPlayerLocationRequest placement,
       UUID regionId,
       long regionEpoch,
@@ -4159,6 +4161,20 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 new WorldPlayerMovementRepository.Actor(otherScope, characterId)))
         .isEmpty();
     var from = startingLocation.location();
+    var initialRead = locationClient.readCurrentPlacedPlayerLocation(placement);
+    assertThat(initialRead.getRoomInstance().getRoomInstanceId())
+        .isEqualTo("R-" + from.roomInstanceId());
+    assertThat(initialRead.getOperationalRegionUuid()).isEqualTo(regionId.toString());
+    assertThat(initialRead.getLocationVersion()).isEqualTo(from.version());
+    assertThatThrownBy(
+            () ->
+                locationClient.readCurrentPlacedPlayerLocation(
+                    placement.toBuilder()
+                        .setPlacementOperationUuid(UUID.randomUUID().toString())
+                        .build()))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure -> assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND));
     long destination =
         world
             .dsl()
@@ -4244,6 +4260,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var current = new WorldPlayerMovementRepository.Location(destination, from.version() + 1);
     assertThat(committed.get().destination()).isEqualTo(current);
     assertThat(movement.read(actor)).contains(current);
+    var currentRead = locationClient.readCurrentPlacedPlayerLocation(placement);
+    assertThat(currentRead.getRoomInstance().getRoomInstanceId())
+        .isEqualTo("R-" + current.roomInstanceId());
+    assertThat(currentRead.getLocationVersion()).isEqualTo(current.version());
     assertThat(
             CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command)
                 .applied())

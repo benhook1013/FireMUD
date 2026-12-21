@@ -53,6 +53,14 @@ public final class WorldPlayerMovementRepository {
 
   /** Reads the current room and its movement authority coordinates in one World snapshot. */
   public Optional<CurrentLocation> readCurrentLocation(Actor actor) {
+    return readCurrentLocation(actor, null);
+  }
+
+  Optional<CurrentLocation> readCurrentPlacedLocation(Actor actor, UUID placementId) {
+    return readCurrentLocation(actor, Objects.requireNonNull(placementId, "placementId"));
+  }
+
+  private Optional<CurrentLocation> readCurrentLocation(Actor actor, UUID placementId) {
     var scope = actor.scope();
     return dsl.fetchOptional(
             """
@@ -79,12 +87,17 @@ public final class WorldPlayerMovementRepository {
                   AND region_mapping.runtime_identity = region.canonical_region_instance_id
                 """
                 + LOCATION_SCOPE
-                + " AND l.character_id = ?",
+                + """
+                   AND l.character_id = ?
+                   AND (CAST(? AS UUID) IS NULL OR l.initial_location_operation_id = ?)
+                   """,
             scope.tenantId(),
             scope.gameInstanceId(),
             scope.namespaceId(),
             scope.playableStateScope(),
-            actor.characterId())
+            actor.characterId(),
+            placementId,
+            placementId)
         .map(
             row ->
                 new CurrentLocation(

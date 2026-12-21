@@ -153,6 +153,14 @@ public final class CanonicalInitialPlayerLocationService {
     return retained;
   }
 
+  public Optional<WorldPlayerMovementRepository.CurrentLocation> readCurrentPlacedLocation(
+      CanonicalInitialPlayerLocationGrpcCodec.Selection selection) {
+    return read(selection)
+        .filter(retained -> retained.outcome() == Outcome.APPLIED)
+        .flatMap(
+            retained -> locationRepository.readCurrentPlacedLocation(requestSelector(selection)));
+  }
+
   /**
    * Reads a fresh initial-room region consequence after revalidating the immutable Entity receipt.
    * The repository performs the retained placement, current location, topology, and ACTIVE

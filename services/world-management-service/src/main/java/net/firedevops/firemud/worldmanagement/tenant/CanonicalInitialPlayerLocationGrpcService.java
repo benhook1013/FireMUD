@@ -6,7 +6,9 @@ import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.Optional;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.shared.v1.RoomInstanceRef;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository.Result;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalCurrentPlacedPlayerLocationResponse;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRegionResponse;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationResponse;
@@ -208,6 +210,63 @@ public final class CanonicalInitialPlayerLocationGrpcService
     }
     try {
       responseObserver.onNext(value);
+    } catch (RuntimeException observerFailure) {
+      responseObserver.onError(observerFailure);
+      return;
+    }
+    responseObserver.onCompleted();
+  }
+
+  @Override
+  public void readCurrentPlacedPlayerLocation(
+      CanonicalInitialPlayerLocationRequest request,
+      StreamObserver<CanonicalCurrentPlacedPlayerLocationResponse> responseObserver) {
+    if (!requirePeer(responseObserver)) return;
+    CanonicalInitialPlayerLocationGrpcCodec.Selection selection;
+    try {
+      selection = CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(request);
+    } catch (IllegalArgumentException invalid) {
+      fail(responseObserver, Status.INVALID_ARGUMENT, "A complete placement selector is required");
+      return;
+    }
+    final Optional<WorldPlayerMovementRepository.CurrentLocation> current;
+    try {
+      current = service.readCurrentPlacedLocation(selection);
+    } catch (StatusRuntimeException rejected) {
+      reportOwnerFailure(
+          responseObserver, rejected, "World current player location is unavailable");
+      return;
+    } catch (WorldCanonicalInitialPlayerLocationRepository.OperationBindingConflictException
+        | WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationEvidenceException
+        | WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationReadbackException
+        | WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException rejected) {
+      fail(responseObserver, Status.FAILED_PRECONDITION, "Exact placement evidence is unavailable");
+      return;
+    } catch (RuntimeException failure) {
+      fail(responseObserver, Status.UNAVAILABLE, "World current player location is unavailable");
+      return;
+    }
+    if (current.isEmpty()) {
+      fail(responseObserver, Status.NOT_FOUND, "No active location matches the placement");
+      return;
+    }
+    var location = current.orElseThrow();
+    var response =
+        CanonicalCurrentPlacedPlayerLocationResponse.newBuilder()
+            .setSchemaVersion(1)
+            .setPlacementOperationUuid(selection.placementOperationId().toString())
+            .setCharacterUuid(selection.characterId().toString())
+            .setRoomInstance(
+                RoomInstanceRef.newBuilder()
+                    .setTenantId(selection.canonicalTenantId().toString())
+                    .setGameInstanceId(selection.canonicalGameInstanceId().toString())
+                    .setRoomInstanceId("R-" + location.location().roomInstanceId()))
+            .setLocationVersion(location.location().version())
+            .setOperationalRegionUuid(location.operationalRegionId().toString())
+            .setLifecycleEpoch(location.lifecycleEpoch())
+            .build();
+    try {
+      responseObserver.onNext(response);
     } catch (RuntimeException observerFailure) {
       responseObserver.onError(observerFailure);
       return;

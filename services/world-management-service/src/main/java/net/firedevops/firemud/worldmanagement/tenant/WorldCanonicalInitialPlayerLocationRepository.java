@@ -234,6 +234,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
   private final TransactionTemplate readTransaction;
   private final TransactionTemplate writeTransaction;
   private final WorldCanonicalInstanceLifecycleReadRepository lifecycleRepository;
+  private final WorldPlayerMovementRepository movementRepository;
 
   public WorldCanonicalInitialPlayerLocationRepository(
       DSLContext dsl,
@@ -243,6 +244,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
     this.lifecycleRepository = Objects.requireNonNull(lifecycleRepository, "lifecycleRepository");
     PlatformTransactionManager manager =
         Objects.requireNonNull(transactionManager, "transactionManager");
+    movementRepository = new WorldPlayerMovementRepository(dsl, manager);
     readTransaction = new TransactionTemplate(manager);
     readTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     readTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -250,6 +252,21 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
     writeTransaction = new TransactionTemplate(manager);
     writeTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     writeTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+  }
+
+  Optional<WorldPlayerMovementRepository.CurrentLocation> readCurrentPlacedLocation(
+      RequestSelector selector) {
+    var scope =
+        new WorldPlayerMovementRepository.Scope(
+            selector.canonicalTenantId(),
+            selector.canonicalGameInstanceId(),
+            selector.playableStateNamespaceId(),
+            selector.playableStateScope());
+    return movementRepository
+        .readCurrentPlacedLocation(
+            new WorldPlayerMovementRepository.Actor(scope, selector.characterId()),
+            selector.operationId())
+        .filter(location -> location.lifecycleEpoch() == selector.activeLifecycleEpoch());
   }
 
   /**
