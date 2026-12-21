@@ -380,7 +380,7 @@ class SerialHoldTest(unittest.TestCase):
         first_open = ("op", digest, "committed")
         custody = FixtureInstallationCustody("run")
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "installation.sock"
+            path = Path(directory).resolve() / "installation.sock"
             seen = []
             current = True
 
@@ -424,7 +424,7 @@ class SerialHoldTest(unittest.TestCase):
         first_open = ("op", digest, "committed")
         custody = FixtureInstallationCustody("run")
         with TemporaryDirectory() as directory:
-            path = Path(directory) / "installation.sock"
+            path = Path(directory).resolve() / "installation.sock"
             with (
                 patch("kind_serial_hold.serve_bound_until_terminal",
                       side_effect=[first_open, TerminalHoldUnavailable("receiver did not finish")]),
@@ -444,7 +444,7 @@ class SerialHoldTest(unittest.TestCase):
         first_open = ("op", digest, "committed")
         def check_case(case):
             with TemporaryDirectory() as directory:
-                path = Path(directory) / "installation.sock"
+                path = Path(directory).resolve() / "installation.sock"
                 custody = FixtureInstallationCustody("run")
                 current = True
                 owner_started = False

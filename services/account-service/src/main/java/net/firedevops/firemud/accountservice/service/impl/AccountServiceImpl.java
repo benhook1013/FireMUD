@@ -1151,7 +1151,7 @@ public class AccountServiceImpl implements AccountService {
             recordFailure.getClass().getSimpleName());
       }
       if (failure instanceof AuthenticationException authentication) throw authentication;
-      logger.warn("Canonical JOIN authority failed: {}", failure.getClass().getName(), failure);
+      logger.warn("Canonical JOIN authority failed: {}", failure.getClass().getSimpleName());
       throw new AuthenticationException(
           code, "Canonical JOIN authority is unavailable; retry the same request", failure);
     }

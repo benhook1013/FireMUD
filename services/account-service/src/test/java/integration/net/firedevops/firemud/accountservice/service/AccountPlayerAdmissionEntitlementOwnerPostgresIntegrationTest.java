@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
@@ -1253,84 +1254,7 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
 
   /** Controlled protected-client double: no physical GS/World source provenance is claimed. */
   private static void controlledTarget(CanonicalGameplayAdmissionDecisionReadClient targets) {
-    when(targets.resolvePublishedRealmAdmissionTarget(any()))
-        .thenAnswer(invocation -> {
-          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-          var selector =
-              invocation.getArgument(
-                  0, CanonicalGameplayAdmissionDecisionReadGrpcCodec.RetainedTargetSelector.class);
-          var target = mock(CanonicalGameplayAdmissionDecisionReadGrpcCodec.Target.class);
-          when(target.targetNamespace()).thenReturn(selector.targetNamespace());
-          when(target.canonicalTenantId()).thenReturn(selector.tenantId());
-          when(target.tenantSlug()).thenReturn(selector.tenantSlug());
-          when(target.worldSlug()).thenReturn(selector.worldSlug());
-          when(target.realmId()).thenReturn(selector.realmId());
-          when(target.realmSlug()).thenReturn(selector.realmSlug());
-          when(target.playableStateNamespaceId()).thenReturn(selector.playableStateNamespaceId());
-          when(target.playableStateScope()).thenReturn(selector.playableStateScope());
-          when(target.canonicalGameInstanceId()).thenReturn(selector.gameInstanceId());
-          when(target.catalogRevision()).thenReturn(selector.catalogRevision());
-          when(target.pointerVersion()).thenReturn(selector.pointerVersion());
-          when(target.characterCreationPolicy()).thenReturn("PRESEEDED_ONLY");
-          when(target.ownerProofOutcome())
-              .thenReturn(
-                  CanonicalGameplayAdmissionDecisionReadGrpcCodec.OwnerProofOutcome.COMMITTED);
-          UUID version = UUID.fromString("33333333-3333-4333-8333-333333333333");
-          when(target.canonicalVersionId()).thenReturn(version);
-          when(target.activeWorldEpoch()).thenReturn(5L);
-          var strict =
-              new CanonicalGameplayRosterOwnerReadEvidence.Request(
-                  selector.readRequestId(),
-                  selector.accountId(),
-                  selector.targetNamespace(),
-                  selector.tenantId(),
-                  selector.worldSlug(),
-                  selector.realmId(),
-                  selector.realmSlug(),
-                  selector.playableStateNamespaceId(),
-                  selector.playableStateScope(),
-                  selector.gameInstanceId(),
-                  version,
-                  selector.catalogRevision(),
-                  selector.pointerVersion(),
-                  5L);
-          var resolved =
-              mock(CanonicalGameplayAdmissionDecisionReadGrpcCodec.ResolvedPublishedTarget.class);
-          when(resolved.selector()).thenReturn(selector);
-          when(resolved.currentTarget()).thenReturn(target);
-          when(resolved.strictSelector()).thenReturn(strict);
-          var read =
-              mock(CanonicalGameplayAdmissionDecisionReadGrpcCodec.PublishedRealmEvidence.class);
-          when(read.selector()).thenReturn(strict);
-          when(read.currentTarget()).thenReturn(target);
-          var source = mock(CanonicalGameplayRosterOwnerReadEvidence.class);
-          when(source.admissionPointerSnapshotDigest()).thenReturn("a".repeat(64));
-          var policies = mock(PublishedRealmEntryPolicySetEvidence.class);
-          when(policies.policySetDigest()).thenReturn("sha256:" + "b".repeat(64));
-          when(source.publishedPolicySetEvidence()).thenReturn(policies);
-          var ownerProof =
-              mock(
-                  net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof
-                      .class);
-          when(ownerProof.proofDigest()).thenReturn("sha256:" + "c".repeat(64));
-          when(source.gameSessionOwnerProof()).thenReturn(ownerProof);
-          when(read.sourceEvidence()).thenReturn(source);
-          var world = mock(WorldCanonicalInstanceLifecycleEvidence.class);
-          when(world.canonicalBytes())
-              .thenReturn(
-                  "controlled-complete-world-source"
-                      .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-          when(world.captureId())
-              .thenReturn(UUID.fromString("44444444-4444-4444-8444-444444444444"));
-          when(world.rowVersion()).thenReturn(2L);
-          when(read.worldLifecycleEvidence()).thenReturn(world);
-          when(targets.readPublishedRealmAdmissionOwner(strict))
-              .thenAnswer(readCall -> {
-                assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-                return read;
-              });
-          return resolved;
-        });
+    controlledTarget(targets, false);
   }
 
   private static void controlledTarget(
@@ -1401,7 +1325,6 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                           .GameSessionCanonicalInitialAdmissionOwnerProof.class);
               when(ownerProof.proofDigest()).thenReturn("sha256:" + "c".repeat(64));
               when(source.gameSessionOwnerProof()).thenReturn(ownerProof);
-              when(read.sourceEvidence()).thenReturn(source);
               var world = mock(WorldCanonicalInstanceLifecycleEvidence.class);
               when(world.canonicalBytes())
                   .thenReturn(
@@ -1410,11 +1333,10 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
               when(world.captureId())
                   .thenReturn(UUID.fromString("44444444-4444-4444-8444-444444444444"));
               when(world.rowVersion()).thenReturn(2L);
-              when(read.worldLifecycleEvidence()).thenReturn(world);
               if (runOwnedFixture) {
                 when(read.isRunOwnedFixture()).thenReturn(true);
-                when(read.sourceEvidence()).thenThrow(new IllegalStateException("fixture"));
-                when(read.worldLifecycleEvidence()).thenThrow(new IllegalStateException("fixture"));
+                doThrow(new IllegalStateException("fixture")).when(read).sourceEvidence();
+                doThrow(new IllegalStateException("fixture")).when(read).worldLifecycleEvidence();
                 var fixture =
                     mock(
                         net.firedevops.firemud.common.world
@@ -1434,6 +1356,9 @@ class AccountPlayerAdmissionEntitlementOwnerPostgresIntegrationTest {
                             .getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 when(lifecycle.rowVersion()).thenReturn(3L);
                 when(read.fixtureLifecycleEvidence()).thenReturn(lifecycle);
+              } else {
+                when(read.sourceEvidence()).thenReturn(source);
+                when(read.worldLifecycleEvidence()).thenReturn(world);
               }
               when(targets.readPublishedRealmAdmissionOwner(strict))
                   .thenAnswer(readCall -> {
