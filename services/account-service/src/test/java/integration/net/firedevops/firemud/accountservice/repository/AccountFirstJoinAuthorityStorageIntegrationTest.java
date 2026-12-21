@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -23,7 +24,15 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRe
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository.Checkpoint;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository.Event;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository.IdempotencyConflictException;
+import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository;
+import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.TenantProvenanceKind;
+import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAuthorityRepository.VerifiedTenantProvenance;
+import net.firedevops.firemud.accountservice.repository.AccountRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
+import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
+import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -1077,6 +1086,34 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
 
   private String membershipStream(UUID accountId, UUID tenantId) {
     return "account:auth-authority:v1:membership/" + accountId + "/" + tenantId;
+  }
+
+  private FreshTenantCreationEvidence freshTenantEvidence(UUID tenantId) {
+    UUID requestId = UUID.randomUUID();
+    UUID operationId = UUID.randomUUID();
+    String requestDigest = "sha256:" + "a".repeat(64);
+    String sourceTenantKey = "fj-" + UUID.randomUUID().toString().replace("-", "");
+    String evidenceDigest =
+        GameTenantCreationDigest.evidenceDigest(
+            "prod",
+            requestId,
+            operationId,
+            requestDigest,
+            tenantId,
+            7001L,
+            sourceTenantKey,
+            "NEW_GAME_ROW");
+    return new FreshTenantCreationEvidence(
+        1,
+        "prod",
+        requestId,
+        operationId,
+        requestDigest,
+        tenantId,
+        7001L,
+        sourceTenantKey,
+        "NEW_GAME_ROW",
+        evidenceDigest);
   }
 
   private <T> T inTransaction(TransactionTemplate transaction, Supplier<T> operation) {
