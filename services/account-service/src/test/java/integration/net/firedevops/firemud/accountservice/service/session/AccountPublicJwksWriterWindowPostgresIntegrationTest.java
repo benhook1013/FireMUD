@@ -191,6 +191,7 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
       harness.mountAndObserve();
       // Each invocation constructs a new Materializer and client adapter; only durable owner
       // state and the independently retained controlled Secret survive.
+      harness.lastMaterializerOwnerError.set(null);
       assertThatThrownBy(materializer::reconcile).isInstanceOf(IllegalStateException.class);
       assertThat(harness.lastMaterializerOwnerError.get())
           .isEqualTo(Status.Code.FAILED_PRECONDITION);
@@ -206,6 +207,7 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
           harness.privateMount,
           harness.publicMount);
       // Secret CAS precedes asynchronous mount delivery; the owner remains fail-closed.
+      harness.lastMaterializerOwnerError.set(null);
       assertThatThrownBy(materializer::reconcile)
           .isInstanceOf(io.grpc.StatusRuntimeException.class);
       assertThat(harness.lastMaterializerOwnerError.get()).isEqualTo(Status.Code.INVALID_ARGUMENT);
@@ -216,7 +218,9 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
       } finally {
         java.util.Arrays.fill(current, (byte) 0);
       }
+      harness.lastMaterializerOwnerError.set(null);
       assertThat(materializer.reconcile()).isEqualTo("PRIVATE_PROMOTION_RECEIPT_RECORDED");
+      assertThat(harness.lastMaterializerOwnerError.get()).isNull();
       assertThat(materializer.patches()).isEqualTo(2);
       assertThat(harness.materializerResponses).noneMatch(value -> value.contains("PRIVATE KEY"));
       JsonMapper mapper = JsonMapper.builder().build();
@@ -888,6 +892,7 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
 
     @SuppressWarnings({"unchecked", "rawtypes"})
     private Message invokeMaterializerOwner(String method, Message request) {
+      lastMaterializerOwnerError.set(null);
       var service =
           new AccountJwtSignerMaterializationService(
               new AccountJwtSignerDesiredStateRepository(dsl),

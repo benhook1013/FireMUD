@@ -67,7 +67,11 @@ public class GameSessionClient
     try {
       var response = callStub().listGameplayWorlds(ListGameplayWorldsRequest.getDefaultInstance());
       if (response.hasError()) {
-        throw discoveryFailure("Gameplay world discovery failed", response.getError().getCode());
+        throw discoveryFailure(
+            "Gameplay world discovery failed",
+            response.getError().getCode(),
+            "Gameplay world discovery is unavailable while gameplay authority is incomplete;"
+                + " try again later");
       }
       return response.getWorldsList();
     } catch (StatusRuntimeException ex) {
@@ -82,7 +86,11 @@ public class GameSessionClient
               .listGameplayRealms(
                   ListGameplayRealmsRequest.newBuilder().setWorldSlug(worldSlug).build());
       if (response.hasError()) {
-        throw discoveryFailure("Gameplay realm discovery failed", response.getError().getCode());
+        throw discoveryFailure(
+            "Gameplay realm discovery failed",
+            response.getError().getCode(),
+            "Gameplay realm discovery is unavailable while gameplay authority is incomplete;"
+                + " try again later");
       }
       return response.getRealmsList();
     } catch (StatusRuntimeException ex) {
@@ -107,7 +115,8 @@ public class GameSessionClient
           throw new AuthenticationException(
               "ADMISSION_POINTER_UNAVAILABLE", ADMISSION_POINTER_UNAVAILABLE_MESSAGE);
         }
-        throw discoveryFailure("Admission pointer lookup failed", code);
+        throw discoveryFailure(
+            "Admission pointer lookup failed", code, ADMISSION_POINTER_UNAVAILABLE_MESSAGE);
       }
       return response.getAdmissionPointer();
     } catch (StatusRuntimeException ex) {
@@ -119,7 +128,8 @@ public class GameSessionClient
     return stub().withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
   }
 
-  private static RuntimeException discoveryFailure(String operation, String code) {
+  private static RuntimeException discoveryFailure(
+      String operation, String code, String pointerUnavailableMessage) {
     if ("AUTH_UNAVAILABLE".equals(code)
         || "INTERNAL".equals(code)
         || "UNAVAILABLE".equals(code)
@@ -128,7 +138,7 @@ public class GameSessionClient
     }
     if ("ADMISSION_POINTER_UNAVAILABLE".equals(code)) {
       return new AuthenticationException(
-          "ADMISSION_POINTER_UNAVAILABLE", ADMISSION_POINTER_UNAVAILABLE_MESSAGE);
+          "ADMISSION_POINTER_UNAVAILABLE", pointerUnavailableMessage);
     }
     return new IllegalStateException(operation + ": " + code);
   }
