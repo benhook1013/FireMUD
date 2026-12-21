@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.BindableService;
 import io.lettuce.core.AclSetuserArgs;
@@ -1633,6 +1635,24 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       CanonicalGameplayRegionLeaseOwner.Installation originalInstallation,
       CanonicalGameplayRegionRuntimeStatus originalStatus) {
     String acknowledgedRowBeforeGrant = regionBridgeRowImage(dsl, acknowledged.transitionId());
+    var originalSource = originalInstallation.source;
+    var movementPlan =
+        new CanonicalMovementPlan(
+            originalSource.tenantId(),
+            originalSource.gameInstanceId(),
+            UUID.fromString(worldRequest.getExpectedTarget().getPlayableStateNamespaceUuid()),
+            "SHARED",
+            UUID.fromString(worldRequest.getCharacterUuid()),
+            originalSource.regionId(),
+            originalStatus.regionEpoch(),
+            originalStatus.executorFence().longValueExact(),
+            "takeover-movement",
+            101,
+            4,
+            102);
+    var roots = new CanonicalMovementRootRepository(dsl);
+    originalInstallation.requireMovementExecutor(movementPlan);
+    var originalMove = roots.reserve(movementPlan).orElseThrow();
     byte[] leaseKey =
         ascii(
             CanonicalGameplayRegionRedisKeys.lease(
@@ -1671,6 +1691,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
             .find(originalInstallation.source)
             .orElseThrow();
 
+    var recoveredMovement =
+        exercisePriorFenceMovementRecovery(
+            roots, movementPlan, originalMove, originalInstallation, replacementInstallation);
     String acknowledgedRowBeforeRefusal = regionBridgeRowImage(dsl, acknowledged.transitionId());
     Record acknowledgedRow =
         Objects.requireNonNull(
@@ -1721,7 +1744,64 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         acknowledgedRowBeforeGrant.equals(acknowledgedRowBeforeRefusal)
             && acknowledgedRowBeforeRefusal.equals(acknowledgedRowAfterRefusal),
         inventoryBeforeRefusal.equals(inventoryAfterRefusal),
-        physicalBridgeBeforeRefusal.equals(physicalBridgeAfterRefusal));
+        physicalBridgeBeforeRefusal.equals(physicalBridgeAfterRefusal),
+        recoveredMovement);
+  }
+
+  private static boolean exercisePriorFenceMovementRecovery(
+      CanonicalMovementRootRepository roots,
+      CanonicalMovementPlan originalPlan,
+      CanonicalMovementRootRepository.Root originalMove,
+      CanonicalGameplayRegionLeaseOwner.Installation expiredOwner,
+      CanonicalGameplayRegionLeaseOwner.Installation successor) {
+    // The retained result is controlled here. PostgreSQL settlement and Redis lease takeover are
+    // real; World commit and receipt readback are covered by the World owner composition.
+    var retainedReceipt =
+        new CanonicalMovementRootRepository.WorldReceipt(
+            originalMove.effectId(), originalMove.requestDigest(), 102, 5);
+    var offeredReceipt = new AtomicReference<CanonicalMovementRootRepository.WorldReceipt>();
+    var world =
+        new CanonicalMovementExecutor.World() {
+          @Override
+          public Optional<CanonicalMovementRootRepository.WorldReceipt> readReceipt(
+              CanonicalMovementRootRepository.RetainedMove observed) {
+            if (!observed.plan().equals(originalPlan)
+                || !observed.root().effectId().equals(originalMove.effectId())) {
+              throw new AssertionError("Takeover changed the original movement");
+            }
+            return Optional.ofNullable(offeredReceipt.get());
+          }
+
+          @Override
+          public CanonicalMovementRootRepository.WorldReceipt commit(
+              CanonicalMovementRootRepository.RetainedMove observed) {
+            throw new AssertionError("Takeover must not dispatch a World movement");
+          }
+        };
+    var executor = new CanonicalMovementExecutor(roots);
+    assertThatThrownBy(
+            () -> executor.recoverPriorFence(originalPlan, successor, world))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Prior movement requires reconciliation");
+    if (!roots.readRetained(originalPlan).orElseThrow().equals(originalMove)) {
+      throw new AssertionError("Missing receipt cleared the actor barrier");
+    }
+    offeredReceipt.set(
+        new CanonicalMovementRootRepository.WorldReceipt(
+            originalMove.effectId(), originalMove.requestDigest(), 101, 5));
+    assertThatThrownBy(() -> executor.recoverPriorFence(originalPlan, successor, world))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact World movement receipt did not complete its root");
+    offeredReceipt.set(retainedReceipt);
+    assertThatThrownBy(
+            () -> executor.recoverPriorFence(originalPlan, expiredOwner, world))
+        .isInstanceOf(IllegalStateException.class);
+    if (roots.complete(originalPlan, retainedReceipt)) {
+      throw new AssertionError("Expired fence was allowed to settle movement");
+    }
+    var result = executor.recoverPriorFence(originalPlan, successor, world);
+    return retainedReceipt.equals(result)
+        && roots.readRetained(originalPlan).orElseThrow().applied();
   }
 
   private static String regionBridgeRowImage(DSLContext dsl, UUID transitionId) {
@@ -2589,7 +2669,8 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       String refusalMessage,
       boolean acknowledgementRowPreserved,
       boolean inventoryStatePreserved,
-      boolean physicalBridgeStatePreserved) {}
+      boolean physicalBridgeStatePreserved,
+      boolean priorMovementRecovered) {}
 
   public record AccountAbortProof(
       UUID transitionId,

@@ -1174,6 +1174,7 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
         assertThat(proof.replacementExecutorFence())
             .isGreaterThan(proof.acknowledgedBridge().executorFence());
         assertThat(proof.bridgeRefused()).isTrue();
+        assertThat(proof.priorMovementRecovered()).isTrue();
         assertThat(proof.refusalMessage())
             .isEqualTo(
                 "A completed region bridge acknowledgement cannot be rewritten for a new grant");

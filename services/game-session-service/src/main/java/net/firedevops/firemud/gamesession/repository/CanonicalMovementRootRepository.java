@@ -41,7 +41,7 @@ final class CanonicalMovementRootRepository {
     return dsl.transactionResult(
         configuration -> {
           DSLContext transaction = DSL.using(configuration);
-          if (!lockCurrentRegion(transaction, plan)) return Optional.empty();
+          if (!lockCurrentRegion(transaction, plan, plan.executorFence())) return Optional.empty();
           lockActor(transaction, plan);
           Optional<Root> retained = find(transaction, plan);
           if (retained.isPresent()) return retained;
@@ -75,8 +75,14 @@ final class CanonicalMovementRootRepository {
 
   /** Caller must pass a receipt obtained from the authenticated World continuation. */
   boolean complete(CanonicalMovementPlan plan, WorldReceipt receipt) {
+    return completeUnderFence(plan, receipt, plan.executorFence());
+  }
+
+  /** Settles the original root under a verified current fence in its unchanged region epoch. */
+  boolean completeUnderFence(CanonicalMovementPlan plan, WorldReceipt receipt, long currentFence) {
     requireIndependentCommit();
-    if (plan.toRoomId() != receipt.roomId()
+    if (currentFence < plan.executorFence()
+        || plan.toRoomId() != receipt.roomId()
         || plan.fromLocationVersion() + 1 != receipt.locationVersion()
         || !plan.digest().equals(receipt.requestDigest())) {
       return false;
@@ -84,7 +90,7 @@ final class CanonicalMovementRootRepository {
     return dsl.transactionResult(
         configuration -> {
           DSLContext transaction = DSL.using(configuration);
-          if (!lockCurrentRegion(transaction, plan)) return false;
+          if (!lockCurrentRegion(transaction, plan, currentFence)) return false;
           lockActor(transaction, plan);
           Optional<Root> retained = find(transaction, plan);
           Root root = retained.orElse(null);
@@ -177,7 +183,8 @@ final class CanonicalMovementRootRepository {
     return new IllegalStateException("Movement command already has a different retained plan");
   }
 
-  private static boolean lockCurrentRegion(DSLContext transaction, CanonicalMovementPlan plan) {
+  private static boolean lockCurrentRegion(
+      DSLContext transaction, CanonicalMovementPlan plan, long currentFence) {
     // A conflicting transaction can commit while this one waits for the actor lock.
     transaction.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
     return transaction.fetchOne(
@@ -191,7 +198,7 @@ final class CanonicalMovementRootRepository {
             plan.gameInstanceId(),
             plan.regionId(),
             plan.regionEpoch(),
-            plan.executorFence())
+            currentFence)
         != null;
   }
 

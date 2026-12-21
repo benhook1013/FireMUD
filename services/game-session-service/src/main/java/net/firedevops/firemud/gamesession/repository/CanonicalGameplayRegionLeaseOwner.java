@@ -871,7 +871,8 @@ final class CanonicalGameplayRegionLeaseOwner {
     currentBridgeContext(installation);
   }
 
-  private void requireMovementExecutor(Installation installation, CanonicalMovementPlan plan) {
+  private void requireMovementExecutor(
+      Installation installation, CanonicalMovementPlan plan, long expectedFence) {
     requireNoAmbientTransaction();
     var source = installation.source;
     if (source.runOwnedFixture()
@@ -884,7 +885,7 @@ final class CanonicalGameplayRegionLeaseOwner {
         statusRepository.find(source).orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
     if (status.paused()
         || status.regionEpoch() != plan.regionEpoch()
-        || !status.executorFence().equals(BigInteger.valueOf(plan.executorFence()))
+        || !status.executorFence().equals(BigInteger.valueOf(expectedFence))
         || !status.executorFence().equals(installation.status.executorFence())
         || !status.leaseTokenCorrelation().equals(installation.status.leaseTokenCorrelation())
         || !status.ownerService().equals(installation.status.ownerService())
@@ -1624,7 +1625,14 @@ final class CanonicalGameplayRegionLeaseOwner {
     }
 
     void requireMovementExecutor(CanonicalMovementPlan plan) {
-      owner.requireMovementExecutor(this, plan);
+      owner.requireMovementExecutor(this, plan, plan.executorFence());
+    }
+
+    long requireMovementReceiptRecovery(CanonicalMovementPlan original) {
+      long currentFence = status.executorFence().longValueExact();
+      if (currentFence <= original.executorFence()) throw unavailable();
+      owner.requireMovementExecutor(this, original, currentFence);
+      return currentFence;
     }
   }
 

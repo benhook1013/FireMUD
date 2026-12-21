@@ -38,7 +38,34 @@ final class CanonicalMovementExecutor {
         || !identity.regionEpoch().equals(BigInteger.valueOf(plan.regionEpoch()))) {
       throw new IllegalStateException("Movement plan differs from the admitted region");
     }
+    if (installation.status.executorFence().compareTo(BigInteger.valueOf(plan.executorFence()))
+        > 0) {
+      return recoverPriorFence(plan, installation, world);
+    }
     return executePlan(plan, world, () -> installation.requireMovementExecutor(plan));
+  }
+
+  /**
+   * A successor may settle an exact World receipt while preserving the original effect identity.
+   */
+  WorldReceipt recoverPriorFence(
+      CanonicalMovementPlan original,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      World world) {
+    long currentFence = installation.requireMovementReceiptRecovery(original);
+    var root =
+        roots
+            .readRetained(original)
+            .orElseThrow(() -> new IllegalStateException("Prior movement root unavailable"));
+    var receipt =
+        world
+            .readReceipt(new RetainedMove(original, root))
+            .orElseThrow(() -> new IllegalStateException("Prior movement requires reconciliation"));
+    installation.requireMovementReceiptRecovery(original);
+    if (!roots.completeUnderFence(original, receipt, currentFence)) {
+      throw new IllegalStateException("Exact World movement receipt did not complete its root");
+    }
+    return receipt;
   }
 
   WorldReceipt execute(CommandActor command, Supplier<CanonicalMovementPlan> planner, World world) {
