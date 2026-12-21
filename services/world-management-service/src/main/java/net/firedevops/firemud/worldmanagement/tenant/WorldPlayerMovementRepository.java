@@ -4,7 +4,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import net.firedevops.firemud.worldmanagement.client.CanonicalMovementDispatchClient;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -131,13 +130,6 @@ public final class WorldPlayerMovementRepository {
             after,
             limit)
         .getValues("character_id", UUID.class);
-  }
-
-  /** Verifies the Game Session barrier immediately before starting the World transaction. */
-  public Receipt commitAuthorized(
-      String commandId, Move move, CanonicalMovementDispatchClient dispatch) {
-    dispatch.requirePendingDispatch(commandId, move);
-    return commit(move);
   }
 
   Receipt commit(Move move) {

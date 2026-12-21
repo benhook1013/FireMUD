@@ -11,11 +11,11 @@ option java_outer_classname = "CanonicalMovementDispatchReadProto";
 // World checks the exact pending effect with its Game Session owner before committing a move.
 // The point-in-time response does not acquire or extend the region lease.
 service CanonicalMovementDispatchReadService {
-  rpc VerifyPendingMovementDispatch(VerifyPendingMovementDispatchRequest)
+  rpc VerifyPendingMovementDispatch(CanonicalMovementDispatch)
       returns (google.protobuf.Empty);
 }
 
-message VerifyPendingMovementDispatchRequest {
+message CanonicalMovementDispatch {
   uint32 schema_version = 1;
   string canonical_tenant_uuid = 2;
   string canonical_game_instance_uuid = 3;

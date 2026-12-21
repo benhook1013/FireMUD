@@ -12,10 +12,9 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatch;
 import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc.CanonicalMovementDispatchReadServiceBlockingStub;
-import net.firedevops.firemud.gamesession.v1.VerifyPendingMovementDispatchRequest;
-import net.firedevops.firemud.worldmanagement.tenant.WorldPlayerMovementRepository.Move;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** World asks the current Game Session workload to revalidate its pending move before writing. */
@@ -47,31 +46,11 @@ public final class CanonicalMovementDispatchClient
     initOnce("Movement dispatch client was closed", "Movement dispatch client has no stub");
   }
 
-  public void requirePendingDispatch(String commandId, Move move) {
+  public void requirePendingDispatch(CanonicalMovementDispatch request) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException("Movement dispatch requires no ambient World transaction");
     }
-    var actor = move.actor();
-    var scope = actor.scope();
-    var request =
-        VerifyPendingMovementDispatchRequest.newBuilder()
-            .setSchemaVersion(1)
-            .setCanonicalTenantUuid(scope.tenantId().toString())
-            .setCanonicalGameInstanceUuid(scope.gameInstanceId().toString())
-            .setPlayableStateNamespaceUuid(scope.namespaceId().toString())
-            .setPlayableStateScope(scope.playableStateScope())
-            .setCharacterUuid(actor.characterId().toString())
-            .setOperationalRegionUuid(move.operationalRegionId().toString())
-            .setRegionEpoch(move.regionEpoch())
-            .setExecutorFence(move.executorFence())
-            .setCommandId(commandId)
-            .setFromRoomInstanceId(move.from().roomInstanceId())
-            .setFromLocationVersion(move.from().version())
-            .setToRoomInstanceId(move.destinationRoomInstanceId())
-            .setEffectUuid(move.effectId().toString())
-            .setRequestDigest(move.requestDigest())
-            .build();
     var response =
         requireInitializedStub("Game Session movement authority is unavailable")
             .withDeadlineAfter(5, TimeUnit.SECONDS)

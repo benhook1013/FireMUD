@@ -10,6 +10,7 @@ import io.lettuce.core.api.sync.RedisCommands;
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -36,6 +37,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
@@ -2420,6 +2424,41 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     MovementReceipt commit(MovementRoot root);
   }
 
+  public static final class RemoteMovementWorld implements MovementWorld, AutoCloseable {
+    private final CanonicalWorldMovementClient client;
+
+    public RemoteMovementWorld(
+        ServiceEndpointsProperties endpoints,
+        CommonGrpcClientProperties tls,
+        GrpcChannelFactory channels,
+        String namespace)
+        throws IOException {
+      client = new CanonicalWorldMovementClient(endpoints, tls, channels, namespace);
+      client.init();
+    }
+
+    @Override
+    public Optional<MovementReceipt> readReceipt(MovementRoot root) {
+      return client.readReceipt(root.retained()).map(RemoteMovementWorld::fromOwnerReceipt);
+    }
+
+    @Override
+    public MovementReceipt commit(MovementRoot root) {
+      return fromOwnerReceipt(client.commit(root.retained()));
+    }
+
+    private static MovementReceipt fromOwnerReceipt(
+        CanonicalMovementRootRepository.WorldReceipt receipt) {
+      return new MovementReceipt(
+          receipt.effectId(), receipt.requestDigest(), receipt.roomId(), receipt.locationVersion());
+    }
+
+    @Override
+    public void close() throws IOException {
+      client.close();
+    }
+  }
+
   public static final class MovementRoot {
     private final CanonicalMovementPlan plan;
     private final CanonicalMovementRootRepository.Root root;
@@ -2427,6 +2466,10 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     private MovementRoot(CanonicalMovementPlan plan, CanonicalMovementRootRepository.Root root) {
       this.plan = plan;
       this.root = root;
+    }
+
+    private CanonicalMovementRootRepository.RetainedMove retained() {
+      return new CanonicalMovementRootRepository.RetainedMove(plan, root);
     }
 
     public UUID regionId() {

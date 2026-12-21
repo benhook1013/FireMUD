@@ -4143,26 +4143,46 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     try {
       var receiver = server("game-session-service", pki, live.service());
       try {
-        var endpoints = new ServiceEndpointsProperties();
-        endpoints.setGameSessionService("127.0.0.1:" + receiver.getPort());
+        var gsEndpoints = new ServiceEndpointsProperties();
+        gsEndpoints.setGameSessionService("127.0.0.1:" + receiver.getPort());
         try (var dispatch =
-                new CanonicalMovementDispatchClient(
-                    endpoints, pki.client("world-management-service"), channels, NAMESPACE);
-            var otherCaller =
-                new CanonicalMovementDispatchClient(
-                    endpoints, pki.client("game-session-service"), channels, NAMESPACE)) {
+            new CanonicalMovementDispatchClient(
+                gsEndpoints, pki.client("world-management-service"), channels, NAMESPACE)) {
           dispatch.init();
-          otherCaller.init();
-          exerciseWorldLocalMovement(
-              gs,
-              world,
-              locationClient,
-              placement,
-              live.regionId(),
-              live.regionEpoch(),
-              live.executorFence(),
-              dispatch,
-              otherCaller);
+          var movementReceiver =
+              server(
+                  "world-management-service",
+                  pki,
+                  new CanonicalPlayerMovementGrpcService(
+                      NAMESPACE,
+                      new WorldPlayerMovementRepository(world.dsl(), world.manager()),
+                      dispatch));
+          try {
+            var worldEndpoints = new ServiceEndpointsProperties();
+            worldEndpoints.setWorldManagementService("127.0.0.1:" + movementReceiver.getPort());
+            try (var mover =
+                    new CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld(
+                        worldEndpoints, pki.client("game-session-service"), channels, NAMESPACE);
+                var otherCaller =
+                    new CanonicalGameplayRegionOwnerCompositionFixture.RemoteMovementWorld(
+                        worldEndpoints,
+                        pki.client("world-management-service"),
+                        channels,
+                        NAMESPACE)) {
+              exerciseWorldLocalMovement(
+                  gs,
+                  world,
+                  locationClient,
+                  placement,
+                  live.regionId(),
+                  live.regionEpoch(),
+                  live.executorFence(),
+                  mover,
+                  otherCaller);
+            }
+          } finally {
+            shutdown(movementReceiver);
+          }
         }
       } finally {
         shutdown(receiver);
@@ -4180,8 +4200,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       UUID regionId,
       long regionEpoch,
       long executorFence,
-      CanonicalMovementDispatchClient dispatch,
-      CanonicalMovementDispatchClient otherCaller) {
+      CanonicalGameplayRegionOwnerCompositionFixture.MovementWorld mover,
+      CanonicalGameplayRegionOwnerCompositionFixture.MovementWorld otherCaller) {
     var target = placement.getExpectedTarget();
     var scope =
         new WorldPlayerMovementRepository.Scope(
@@ -4253,21 +4273,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             from.version(),
             destination);
     var submitted = new AtomicReference<WorldPlayerMovementRepository.Move>();
-    var committed = new AtomicReference<WorldPlayerMovementRepository.Receipt>();
+    var committed =
+        new AtomicReference<CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt>();
     var worldOwner =
         new CanonicalGameplayRegionOwnerCompositionFixture.MovementWorld() {
           @Override
           public Optional<CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt>
               readReceipt(CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
-            return movement
-                .readReceipt(worldMove(root))
-                .map(
-                    receipt ->
-                        new CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt(
-                            receipt.effectId(),
-                            receipt.requestDigest(),
-                            receipt.destination().roomInstanceId(),
-                            receipt.destination().version()));
+            return mover.readReceipt(root);
           }
 
           @Override
@@ -4275,15 +4288,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
             var move = worldMove(root);
             assertThat(submitted.compareAndSet(null, move)).isTrue();
-            assertThatThrownBy(
-                    () -> movement.commitAuthorized(command.commandId(), move, otherCaller))
+            assertThatThrownBy(() -> otherCaller.commit(root))
                 .isInstanceOfSatisfying(
                     StatusRuntimeException.class,
                     failure ->
                         assertThat(failure.getStatus().getCode())
                             .isEqualTo(Status.Code.PERMISSION_DENIED));
             assertThat(movement.read(actor)).contains(from);
-            committed.set(movement.commitAuthorized(command.commandId(), move, dispatch));
+            committed.set(mover.commit(root));
             throw new IllegalStateException("Controlled lost World reply");
           }
 
@@ -4311,7 +4323,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .hasMessage("Controlled lost World reply");
     var move = submitted.get();
     var current = new WorldPlayerMovementRepository.Location(destination, from.version() + 1);
-    assertThat(committed.get().destination()).isEqualTo(current);
+    assertThat(committed.get().roomId()).isEqualTo(current.roomInstanceId());
+    assertThat(committed.get().locationVersion()).isEqualTo(current.version());
     assertThat(movement.read(actor)).contains(current);
     var currentRead = locationClient.readCurrentPlacedPlayerLocation(placement);
     assertThat(currentRead.getRoomInstance().getRoomInstanceId())
@@ -4336,7 +4349,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var replayedRoot =
         CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command);
     assertThat(replayedRoot.applied()).isTrue();
-    assertThatThrownBy(() -> movement.commitAuthorized(command.commandId(), move, dispatch))
+    assertThatThrownBy(() -> mover.commit(replayedRoot))
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             failure ->
@@ -4350,7 +4363,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
         .doesNotContain(characterId);
     assertThat(movement.listOccupants(scope, destination, null, 10)).contains(characterId);
-    assertThat(movement.commit(move)).isEqualTo(committed.get());
+    assertThat(movement.commit(move).destination()).isEqualTo(current);
     assertThat(
             world
                 .dsl()

@@ -322,6 +322,10 @@ World owns the per-player exclusion over a canonical public-production `ACTIVE` 
 
 The lease deadline limits fresh acquisition. The retained hold continues to exclude lifecycle mutations after the deadline or an ambiguous downstream outcome. Release requires authenticated exact Account terminal evidence and Game Session installation or cleanup evidence for the original hold. Current composition remains unregistered and release unavailable. See [World Runtime and Movement](../../../project-management/implementation-tracking/world-runtime-and-movement.md#canonical-serving-player-admission-hold-source).
 
+## Canonical Same-Region Player Movement
+
+The [World player movement service](../../../../protos/world-management/v1/canonical_player_movement.proto) accepts the same-namespace Game Session mTLS workload. `CommitMovement` checks [the pending Game Session movement root and live region executor](../game-session-service/api-contracts.md#world-movement-dispatch-read) before World starts its location transaction. World validates the source room and location version and requires a canonical exit within the same region. It updates the location and retains the receipt in the same transaction. `ReadMovementReceipt` returns the frozen result by its effect identity, digest and World movement coordinates for lost-reply recovery.
+
 ## Canonical Initial Player Location
 
 `CanonicalInitialPlayerLocationService.PlaceInitialPlayer` and `ReadInitialPlayerLocation` are separate internal methods restricted to the exact same-namespace Game Session mTLS workload. Their [purpose-versioned request](../../../../protos/world-management/v1/canonical_initial_player_location.proto) carries a stable placement operation UUID, complete expected assignment target, canonical Account and actor UUIDs, original Entity actor-origin selectors and exact initial-admission hold and terminal selectors. Request values are comparison inputs, not credentials or trusted owner proof bytes. This is initial placement only; it supplies no movement, occupancy, activation, first-`OPEN` or replacement authority.

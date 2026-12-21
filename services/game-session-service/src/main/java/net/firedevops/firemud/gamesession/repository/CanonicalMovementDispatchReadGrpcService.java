@@ -12,8 +12,8 @@ import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.Root;
+import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatch;
 import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc;
-import net.firedevops.firemud.gamesession.v1.VerifyPendingMovementDispatchRequest;
 
 /** The World-only read of the active Game Session movement barrier. */
 final class CanonicalMovementDispatchReadGrpcService
@@ -37,7 +37,7 @@ final class CanonicalMovementDispatchReadGrpcService
 
   @Override
   public void verifyPendingMovementDispatch(
-      VerifyPendingMovementDispatchRequest request, StreamObserver<Empty> observer) {
+      CanonicalMovementDispatch request, StreamObserver<Empty> observer) {
     var peer = GrpcPeerIdentity.current();
     if (peer == null
         || !WORLD_SERVICE.equals(peer.service())
@@ -79,7 +79,7 @@ final class CanonicalMovementDispatchReadGrpcService
     observer.onCompleted();
   }
 
-  private static RetainedMove parse(VerifyPendingMovementDispatchRequest request) {
+  private static RetainedMove parse(CanonicalMovementDispatch request) {
     if (request.getSchemaVersion() != 1
         || !request.getUnknownFields().asMap().isEmpty()
         || request.getSerializedSize() > 2048) {
