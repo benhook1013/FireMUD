@@ -477,10 +477,6 @@ class AccountHostedTermsPostgresIntegrationTest {
         .toInstant();
   }
 
-  private static void awaitLatch(CountDownLatch latch, String message) {
-    awaitLatch(latch, message, 10);
-  }
-
   private static void awaitLatch(CountDownLatch latch, String message, long timeoutSeconds) {
     try {
       if (!latch.await(timeoutSeconds, TimeUnit.SECONDS)) {
