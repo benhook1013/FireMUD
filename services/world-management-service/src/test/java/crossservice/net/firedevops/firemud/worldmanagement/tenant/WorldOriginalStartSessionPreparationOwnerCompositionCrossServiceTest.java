@@ -4147,6 +4147,16 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var startingLocation = movement.readCurrentLocation(actor).orElseThrow();
     assertThat(startingLocation.operationalRegionId()).isEqualTo(regionId);
     assertThat(startingLocation.lifecycleEpoch()).isEqualTo(placement.getActiveLifecycleEpoch());
+    var otherScope =
+        new WorldPlayerMovementRepository.Scope(
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            UUID.randomUUID(),
+            scope.playableStateScope());
+    assertThat(
+            movement.readCurrentLocation(
+                new WorldPlayerMovementRepository.Actor(otherScope, characterId)))
+        .isEmpty();
     var from = startingLocation.location();
     long destination =
         world
@@ -4164,6 +4174,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 scope.gameInstanceId(),
                 from.roomInstanceId())
             .get("room_instance_row_id", Long.class);
+    var command =
+        new CanonicalGameplayRegionOwnerCompositionFixture.MovementCommand(
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            UUID.randomUUID().toString(),
+            scope.namespaceId(),
+            scope.playableStateScope(),
+            characterId);
     var root =
         CanonicalGameplayRegionOwnerCompositionFixture.reserveMovementRoot(
             gs.dsl(),
@@ -4175,7 +4193,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             regionId,
             regionEpoch,
             executorFence,
-            UUID.randomUUID().toString(),
+            command.commandId(),
             from.roomInstanceId(),
             from.version(),
             destination);
@@ -4196,20 +4214,36 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var committed = movement.commit(move);
     var current = new WorldPlayerMovementRepository.Location(destination, from.version() + 1);
     assertThat(committed.destination()).isEqualTo(current);
+    assertThat(movement.read(actor)).contains(current);
+    var recovered =
+        CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command);
+    assertThat(recovered.applied()).isFalse();
+    var recoveredMove =
+        new WorldPlayerMovementRepository.Move(
+            actor,
+            recovered.effectId(),
+            recovered.requestDigest(),
+            regionId,
+            regionEpoch,
+            executorFence,
+            new WorldPlayerMovementRepository.Location(
+                recovered.fromRoomId(), recovered.fromLocationVersion()),
+            recovered.toRoomId());
+    assertThat(recoveredMove).isEqualTo(move);
     var worldReadback =
         new WorldPlayerMovementRepository(world.dsl(), world.manager())
-            .readReceipt(move)
+            .readReceipt(recoveredMove)
             .orElseThrow();
     assertThat(worldReadback).isEqualTo(committed);
     CanonicalGameplayRegionOwnerCompositionFixture.completeMovementRoot(
         gs.dsl(),
-        root,
+        recovered,
         worldReadback.effectId(),
         worldReadback.requestDigest(),
         worldReadback.destination().roomInstanceId(),
         worldReadback.destination().version());
     var replayedRoot =
-        CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), root);
+        CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command);
     assertThat(replayedRoot.effectId()).isEqualTo(root.effectId());
     assertThat(replayedRoot.requestDigest()).isEqualTo(root.requestDigest());
     assertThat(replayedRoot.applied()).isTrue();

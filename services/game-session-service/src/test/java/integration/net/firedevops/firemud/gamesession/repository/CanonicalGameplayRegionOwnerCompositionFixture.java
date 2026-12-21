@@ -2284,14 +2284,29 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     }
   }
 
-  /** Reconstructs the existing identity through a new repository instance for replay proof. */
-  public static MovementRoot readMovementRoot(DSLContext dsl, MovementRoot root) {
+  /** Reconstructs the original plan using the command actor alone after World has moved it. */
+  public static MovementRoot readMovementRoot(DSLContext dsl, MovementCommand command) {
     var retained =
         new CanonicalMovementRootRepository(dsl)
-            .readRetained(root.plan())
+            .readRetained(
+                new CanonicalMovementRootRepository.CommandActor(
+                    command.tenantId(),
+                    command.gameInstanceId(),
+                    command.commandId(),
+                    command.namespaceId(),
+                    command.playableStateScope(),
+                    command.characterId()))
             .orElseThrow(() -> new IllegalStateException("Retained Game Session root disappeared"));
-    return new MovementRoot(root.plan(), retained);
+    return new MovementRoot(retained.plan(), retained.root());
   }
+
+  public record MovementCommand(
+      UUID tenantId,
+      UUID gameInstanceId,
+      String commandId,
+      UUID namespaceId,
+      String playableStateScope,
+      UUID characterId) {}
 
   public static final class MovementRoot {
     private final CanonicalMovementPlan plan;
@@ -2312,6 +2327,18 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
 
     public String requestDigest() {
       return root.requestDigest();
+    }
+
+    public long fromRoomId() {
+      return plan.fromRoomId();
+    }
+
+    public long fromLocationVersion() {
+      return plan.fromLocationVersion();
+    }
+
+    public long toRoomId() {
+      return plan.toRoomId();
     }
 
     public boolean applied() {

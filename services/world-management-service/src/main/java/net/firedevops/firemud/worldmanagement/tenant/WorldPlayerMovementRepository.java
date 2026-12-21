@@ -68,8 +68,15 @@ public final class WorldPlayerMovementRepository {
                 JOIN room_instance room ON room.id = mapping.runtime_row_id
                   AND room.room_instance_row_id = l.runtime_room_instance_id
                   AND room.tenant_id = w.tenant_id AND room.game_instance_id = w.game_instance_id
+                  AND room.template_room_id = mapping.template_private_row_key
                 JOIN region_instance region ON region.id = room.region_instance_id
                   AND region.world_instance_id = w.id AND region.operational_region_id IS NOT NULL
+                  AND region.tenant_id = w.tenant_id AND region.game_instance_id = w.game_instance_id
+                JOIN world_canonical_instance_topology_identity region_mapping
+                  ON region_mapping.world_instance_id = w.id AND region_mapping.family = 'REGION'
+                  AND region_mapping.canonical_game_instance_id = l.canonical_game_instance_id
+                  AND region_mapping.runtime_row_id = region.id
+                  AND region_mapping.runtime_identity = region.canonical_region_instance_id
                 """
                 + LOCATION_SCOPE
                 + " AND l.character_id = ?",
