@@ -53,7 +53,7 @@ def make_identity(*, namespace_uid: str = "runtime-uid", head: str = HEAD_SHA):
     return {
         "apiVersion": "platform.firemud.dev/v1alpha1",
         "kind": "HostedEnvironmentIdentity",
-        "metadata": {"name": "pr-42", "generation": 4},
+        "metadata": {"name": "pr-42", "namespace": "firemud-system", "generation": 4},
         "status": {
             "phase": "Ready",
             "observedGeneration": 4,
@@ -164,6 +164,12 @@ class WritePlayableProofTests(unittest.TestCase):
         namespace["metadata"]["deletionTimestamp"] = "2026-11-13T00:00:00Z"
         with self.assertRaisesRegex(ValueError, "Namespace is terminating"):
             build(namespace=namespace)
+
+    def test_rejects_identity_without_controller_namespace(self):
+        identity = make_identity()
+        del identity["metadata"]["namespace"]
+        with self.assertRaisesRegex(ValueError, "HostedEnvironmentIdentity namespace must be firemud-system"):
+            build(identity=identity)
 
     def test_rejects_non_integer_observed_generations(self):
         for value in (True, 4.0, "4"):

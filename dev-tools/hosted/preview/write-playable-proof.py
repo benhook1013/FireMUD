@@ -208,6 +208,8 @@ def _validate_identity(
     ):
         fail("identity input must be a HostedEnvironmentIdentity")
     metadata = _metadata(identity_obj, "HostedEnvironmentIdentity")
+    if metadata.get("namespace") != "firemud-system":
+        fail("HostedEnvironmentIdentity namespace must be firemud-system")
     if metadata.get("name") != namespace_record["name"]:
         fail("identity name does not match the trusted PR")
     generation = _positive_integer(metadata.get("generation"), "identity generation")
