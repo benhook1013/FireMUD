@@ -204,12 +204,19 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
       assertThat(f.jsonRows("zone")).isEqualTo(zoneBefore);
       assertThat(f.jsonRows("instance")).isEqualTo(instanceBefore);
+      var historyAfter =
+          f.dsl.fetch(
+              "SELECT to_jsonb(h)::text, version FROM"
+                  + " flyway_schema_history_world_management_service h ORDER BY installed_rank");
+      assertThat(historyAfter.getValues(0, String.class))
+          .startsWith(historyBefore.toArray(String[]::new));
       assertThat(
-              f.dsl
-                  .fetch(
-                      "SELECT to_jsonb(h)::text FROM flyway_schema_history_world_management_service h WHERE version IS DISTINCT FROM '1046' AND version IS DISTINCT FROM '1047' AND version IS DISTINCT FROM '1048' AND version IS DISTINCT FROM '1049' AND version IS DISTINCT FROM '1050' AND version IS DISTINCT FROM '1070' AND version IS DISTINCT FROM '1071' AND version IS DISTINCT FROM '1072' AND version IS DISTINCT FROM '1073' AND version IS DISTINCT FROM '1074' AND version IS DISTINCT FROM '1075' AND version IS DISTINCT FROM '1076' AND version IS DISTINCT FROM '1077' ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .isEqualTo(historyBefore);
+              historyAfter
+                  .getValues(1, String.class)
+                  .subList(historyBefore.size(), historyAfter.size()))
+          .containsExactly(
+              "1046", "1047", "1048", "1049", "1050", "1070", "1071", "1072", "1073", "1074",
+              "1075", "1076", "1077");
       f.owner().read(request());
       assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
       assertThat(f.count("world_instance")).isZero();
@@ -546,6 +553,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       Request read = request();
       var original = f.owner().read(read);
+      assertThat(original.catalog().catalogEpoch()).isEqualTo(13);
       long nextEpoch = original.catalog().catalogEpoch() + 1L;
       // Controlled owner-local revision installation, not a runtime catalog mutation API.
       f.dsl.execute(
