@@ -295,6 +295,7 @@ def serve_installed_play_fixture(
     read_first_open_sql,
     read_first_open_sql_until=None,
     read_game_session_runtime_sql=None,
+    held_login_storage: bool = False,
     read_catalog_capture=None,
     after_terminal=None,
     coordination_endpoint=None,
@@ -312,6 +313,8 @@ def serve_installed_play_fixture(
         raise ValueError("Invalid fixture installation socket")
     if not isinstance(operation_id, UUID) or operation_id.int == 0:
         raise ValueError("Installed PLAY requires a nonnil fixture operation")
+    if held_login_storage and not manifest.first_open_only:
+        raise ValueError("Held LOGIN storage readback requires first-OPEN mode")
     if manifest.first_open_only and read_game_session_runtime_sql is None:
         raise ValueError("First OPEN requires readback from the installed Game Session runtime role")
     coordination_requested = coordination_endpoint is not None or read_coordination_owner is not None
@@ -362,7 +365,10 @@ def serve_installed_play_fixture(
         if captured is not None and read_catalog_capture() != captured:
             raise ValueError("Installed fixture owner catalog publication changed")
         if manifest.first_open_only:
-            require_first_open_game_session_storage(read_game_session_runtime_sql)
+            if held_login_storage:
+                require_first_open_game_session_storage(read_game_session_runtime_sql, held_login=True)
+            else:
+                require_first_open_game_session_storage(read_game_session_runtime_sql)
         verify_installation(artifact, path)
 
     def verify_terminal():
@@ -376,10 +382,11 @@ def serve_installed_play_fixture(
     def check_players(terminal):
         if terminal[2] != "committed":
             raise ValueError("Protected PLAY requires an independently committed first OPEN")
-        protection = read_coordination_owner()
-        hold = custody.bind_initial_login_coordination(
-            coordination_endpoint, protection, read_coordination_owner,
-        )
+        with _post_open_stage("coordination-setup"):
+            protection = read_coordination_owner()
+            hold = custody.bind_initial_login_coordination(
+                coordination_endpoint, protection, read_coordination_owner,
+            )
         with _post_open_stage("held-client-and-coordination"), serve_coordination_during_play(
             coordination_endpoint, hold, exchange_seconds=coordination_exchange_seconds,
         ):

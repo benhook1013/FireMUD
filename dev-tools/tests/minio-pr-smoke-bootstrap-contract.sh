@@ -61,8 +61,8 @@ require_count "$job" 'steps.minio-source.outputs.client_image_id' 5
 require_count "$job" '-f docker/docker-compose.pr-local-minio.override.yml' 2
 require_contains "$job" "steps.minio-source.outputs.server_image_id != ''"
 require_contains "$job" "steps.minio-source.outputs.client_image_id != ''"
-require_contains "$job" 'run: bash ./dev-tools/verify-smoke-images.sh --keep-running'
-require_contains "$job" 'bash ./dev-tools/verify-smoke-images.sh'
+require_contains "$job" 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then'
+require_contains "$job" 'bash ./dev-tools/verify-smoke-images.sh --keep-running'
 
 trusted_publisher="$(<"$TRUSTED_PUBLISH_WORKFLOW")"
 require_contains "$trusted_publisher" 'docker image rm "$image_ref"'

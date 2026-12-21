@@ -106,12 +106,50 @@ FROM pg_class WHERE oid = 'game_session_service.gameplay_admission_pointer'::reg
 COMMIT;
 """
 
-_ROLE_READBACK = f"""
+def _role_readback(*, held_login=False):
+    writable_values = _FIRST_OPEN_WRITABLE_VALUES
+    unexpected_write = """                OR (
+                    NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname)
+                    AND (
+                        has_table_privilege(c.oid, 'INSERT,UPDATE')
+                        OR has_any_column_privilege(c.oid, 'INSERT,UPDATE')
+                    )
+                )"""
+    missing_write = """            OR NOT has_table_privilege(c.oid, 'INSERT')
+            OR NOT has_table_privilege(c.oid, 'UPDATE')"""
+    if held_login:
+        writable_values = ", ".join(
+            f"('{name}', {operation})"
+            for name, operation in (
+                *((name, "TRUE") for name in _FIRST_OPEN_WRITABLE_TABLES),
+                ("game_session_initial_gameplay_login_journal", "TRUE"),
+                ("game_session_direct_text_authenticated_lobby_current", "TRUE"),
+                ("game_session_direct_text_authenticated_lobby_scope", "FALSE"),
+            )
+        )
+        unexpected_write = """                OR (
+                    NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname)
+                    AND (
+                        has_table_privilege(c.oid, 'INSERT')
+                        OR has_any_column_privilege(c.oid, 'INSERT')
+                    )
+                )
+                OR (
+                    NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname AND w.can_update)
+                    AND (
+                        has_table_privilege(c.oid, 'UPDATE')
+                        OR has_any_column_privilege(c.oid, 'UPDATE')
+                    )
+                )"""
+        missing_write = """            OR NOT has_table_privilege(c.oid, 'INSERT')
+            OR (w.can_update AND NOT has_table_privilege(c.oid, 'UPDATE'))"""
+    writable_columns = "name, can_update" if held_login else "name"
+    return f"""
 WITH excluded(name) AS (VALUES
     ('gameplay_command'), ('player_command_history'), ('player_command_history_retention_sweep_state'),
     ('remote_command_coordinator'), ('remote_followup'), ('remote_followup_result'), ('resume_transcript_entry'),
     ('tick_batch'), ('tick_effect')
-), writable(name) AS (VALUES {_FIRST_OPEN_WRITABLE_VALUES}),
+), writable({writable_columns}) AS (VALUES {writable_values}),
 allowed_sequence(name) AS (VALUES {_FIRST_OPEN_SEQUENCE_VALUES}),
 game_session_sequences AS MATERIALIZED (
     SELECT c.oid, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -170,14 +208,15 @@ SELECT current_user = :'role' AND session_user = current_user
             AND (
                 c.relowner = r.oid
                 OR has_table_privilege(c.oid, 'DELETE,TRUNCATE,TRIGGER')
-                OR (
-                    NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname)
-                    AND (
-                        has_table_privilege(c.oid, 'INSERT,UPDATE')
-                        OR has_any_column_privilege(c.oid, 'INSERT,UPDATE')
-                    )
-                )
+{unexpected_write}
             )
+    )
+    AND NOT EXISTS (
+        SELECT FROM writable w
+        LEFT JOIN pg_namespace n ON n.nspname = 'game_session_service'
+        LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = w.name
+        WHERE c.oid IS NULL
+{missing_write}
     )
     AND NOT EXISTS (
         SELECT FROM allowed_sequence a
@@ -196,10 +235,16 @@ FROM pg_roles r WHERE r.rolname = current_user;
 """
 
 
-def require_first_open_game_session_storage(read_sql):
+_ROLE_READBACK = _role_readback()
+_HELD_LOGIN_ROLE_READBACK = _role_readback(held_login=True)
+
+
+def require_first_open_game_session_storage(read_sql, *, held_login=False):
     """Use the installed workload's own authenticated connection, under the owner's hold."""
     result = read_sql(
-        "game-session-service", _ROLE_READBACK, {"role": FIRST_OPEN_DATABASE_ROLE, "lock_body": _ADMISSION_LOCK_BODY},
+        "game-session-service",
+        _HELD_LOGIN_ROLE_READBACK if held_login else _ROLE_READBACK,
+        {"role": FIRST_OPEN_DATABASE_ROLE, "lock_body": _ADMISSION_LOCK_BODY},
     )
     if result != "t":
         raise ValueError("Installed Game Session can write outside the first-OPEN SQL boundary")
