@@ -230,13 +230,12 @@ class CommunicationWebSocketCrossServiceTest {
                 + "] - online in Demo World / Live Realm (idle)");
 
     assertThat(responses)
-        .anyMatch(
-            response ->
-                response.contains("Friends ONLINE:")
-                    && response.contains(
-                        "1) Sora [acct #"
-                            + SORA_ACCOUNT_UUID
-                            + "] - online in Demo World / Live Realm (idle)"));
+        .anyMatch(response ->
+            response.contains("Friends ONLINE:")
+                && response.contains(
+                    "1) Sora [acct #"
+                        + SORA_ACCOUNT_UUID
+                        + "] - online in Demo World / Live Realm (idle)"));
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(),
         Long.toString(TENANT_ID),
