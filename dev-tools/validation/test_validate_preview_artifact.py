@@ -2945,6 +2945,14 @@ class PreviewArtifactFrontendValidationTest(unittest.TestCase):
             source.write_text(yaml.safe_dump_all(documents), encoding="utf-8")
             self.validator.sanitize(source, destination)
             sanitized = list(yaml.safe_load_all(destination.read_text(encoding="utf-8")))
+            modified = copy.deepcopy(documents)
+            rendered_ingress = next(
+                document for document in modified if document["kind"] == "Ingress"
+            )
+            rendered_ingress["metadata"]["annotations"]["example.test/unsupported"] = "fixture"
+            source.write_text(yaml.safe_dump_all(modified), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unsupported frontend annotations"):
+                self.validator.sanitize(source, destination)
         ingress = next(document for document in sanitized if document["kind"] == "Ingress")
         self.assertEqual(
             ingress["metadata"]["annotations"],
@@ -3011,6 +3019,29 @@ class PreviewArtifactFrontendValidationTest(unittest.TestCase):
                     if document["kind"] == "Ingress"
                 )
                 self.assertEqual(ingress["metadata"]["annotations"], expected_annotations)
+
+                prepared_documents = list(
+                    yaml.safe_load_all(prepared.read_text(encoding="utf-8"))
+                )
+                for case in ("missing", "extra"):
+                    with self.subTest(annotation_case=case):
+                        modified = copy.deepcopy(prepared_documents)
+                        modified_ingress = next(
+                            document for document in modified
+                            if document["kind"] == "Ingress"
+                        )
+                        annotations = modified_ingress["metadata"]["annotations"]
+                        if case == "missing":
+                            annotations.pop(self.validator.FRONTEND_MIDDLEWARE_ANNOTATION)
+                        else:
+                            annotations["example.test/unsupported"] = "fixture"
+                        prepared.write_text(
+                            yaml.safe_dump_all(modified), encoding="utf-8"
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError, "prepared preview Ingress has an unsafe certificate issuer"
+                        ):
+                            self.validator.validate_runtime_target(prepared, "pr-42", port, mode)
 
     def test_validate_manifest_accepts_complete_opt_in_closed_set(self):
         documents = [
@@ -3174,6 +3205,23 @@ class PreviewArtifactFrontendValidationTest(unittest.TestCase):
                 ingress = self._frontend_ingress()
                 mutate(ingress)
                 with self.assertRaisesRegex(ValueError, "route"):
+                    self.validator.validate_ingress(
+                        ingress, "pr-42", "pr-42.preview.example.test", True
+                    )
+
+    def test_frontend_ingress_rejects_missing_and_unsupported_annotations(self):
+        for case in ("missing", "extra"):
+            with self.subTest(case=case):
+                ingress = self._frontend_ingress()
+                annotations = ingress["metadata"]["annotations"]
+                if case == "missing":
+                    annotations.pop(self.validator.FRONTEND_MIDDLEWARE_ANNOTATION)
+                else:
+                    annotations["example.test/unsupported"] = "fixture"
+
+                with self.assertRaisesRegex(
+                    ValueError, "unsafe frontend middleware reference"
+                ):
                     self.validator.validate_ingress(
                         ingress, "pr-42", "pr-42.preview.example.test", True
                     )
