@@ -12,6 +12,7 @@ import net.firedevops.firemud.gamesession.entity.RemoteFollowupResult;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -149,7 +150,7 @@ class RemoteCommandCoordinatorRepositoryIntegrationTest {
   }
 
   @Test
-  void exactScriptPatchBaseRoundTripsAndUpdatesAcrossRemoteProvenanceRows() {
+  void exactScriptPatchBaseRoundTripsWhileRetainedResultsStayImmutable() {
     Instant now = Instant.parse("2026-06-25T12:00:00Z");
     RemoteCommandCoordinator coordinator = remoteCoordinator(now);
     coordinator.setScriptPatchVersion("patch-1");
@@ -175,7 +176,20 @@ class RemoteCommandCoordinatorRepositoryIntegrationTest {
     RemoteFollowupResult savedResult = resultRepository.save(result);
     assertThat(savedResult.getScriptPatchBaseVersionId()).isEqualTo(100L);
     savedResult.setScriptPatchBaseVersionId(101L);
-    assertThat(resultRepository.save(savedResult).getScriptPatchBaseVersionId()).isEqualTo(101L);
+    assertThatThrownBy(() -> resultRepository.save(savedResult))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Remote follow-up result receipts cannot be updated");
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "UPDATE remote_followup_result SET script_patch_base_version_id = ? WHERE id = ?",
+                101L,
+                savedResult.getId()))
+        .isInstanceOfSatisfying(
+            DataAccessException.class, error -> assertThat(error.sqlState()).isEqualTo("23514"));
+    assertThat(resultRepository.findByTenantIdAndResultId(1L, "result-1"))
+        .get()
+        .extracting(RemoteFollowupResult::getScriptPatchBaseVersionId)
+        .isEqualTo(100L);
   }
 
   @Test
@@ -228,8 +242,6 @@ class RemoteCommandCoordinatorRepositoryIntegrationTest {
     Instant observedAt = Instant.parse("2026-06-25T12:00:00Z");
     coordinatorRepository.save(remoteCoordinator(observedAt));
     followupRepository.save(remoteFollowup(observedAt));
-    resultRepository.save(
-        remoteResult("result-1", observedAt, "REMOTE_REJECTED", "INVALID_TARGET"));
 
     insertGameplayCommand(
         "same-tenant-wrong-instance", 1L, 7L, "region-target", 4L, "APPLIED", "rf-1");
@@ -241,10 +253,10 @@ class RemoteCommandCoordinatorRepositoryIntegrationTest {
     insertGameplayCommand(
         "same-target-wrong-followup", 1L, 9L, "region-target", 4L, "APPLIED", "other-followup");
     insertGameplayCommand("foreign-target", 2L, 9L, "region-target", 4L, "APPLIED", null);
-    dsl.execute(
-        "UPDATE remote_followup_result SET result_command_id = ? WHERE result_id = ?",
-        "same-target-wrong-followup",
-        "result-1");
+    var wrongFollowup =
+        remoteResult("result-wrong-followup", observedAt, "REMOTE_REJECTED", "INVALID_TARGET");
+    wrongFollowup.setResultCommandId("same-target-wrong-followup");
+    resultRepository.save(wrongFollowup);
 
     assertThat(findCoordinatorsByTargetOutcome("APPLIED")).isEmpty();
     assertThat(findCoordinatorsByTargetOutcome("STAGED"))
@@ -256,16 +268,15 @@ class RemoteCommandCoordinatorRepositoryIntegrationTest {
         .containsExactly("rf-1");
     assertThat(findResultsByCommandOutcome("APPLIED")).isEmpty();
 
-    dsl.execute(
-        "UPDATE remote_followup_result SET result_command_id = ? WHERE result_id = ?",
-        "foreign-target",
-        "result-1");
+    var foreignTarget =
+        remoteResult("result-foreign-target", observedAt, "REMOTE_REJECTED", "INVALID_TARGET");
+    foreignTarget.setResultCommandId("foreign-target");
+    resultRepository.save(foreignTarget);
     assertThat(findResultsByCommandOutcome("APPLIED")).isEmpty();
 
-    dsl.execute(
-        "UPDATE remote_followup_result SET result_command_id = ? WHERE result_id = ?",
-        "exact-target",
-        "result-1");
+    var exactTarget = remoteResult("result-1", observedAt, "REMOTE_REJECTED", "INVALID_TARGET");
+    exactTarget.setResultCommandId("exact-target");
+    resultRepository.save(exactTarget);
     assertThat(findResultsByCommandOutcome("STAGED"))
         .extracting(RemoteFollowupResult::getResultId)
         .containsExactly("result-1");

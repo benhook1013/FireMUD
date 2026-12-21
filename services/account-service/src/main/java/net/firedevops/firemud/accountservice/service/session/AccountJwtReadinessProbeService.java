@@ -50,7 +50,8 @@ public final class AccountJwtReadinessProbeService {
   @SuppressFBWarnings(
       value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
       justification =
-          "The interim private signer projection is intentionally fixed to Account's protected read-only mount.")
+          "The interim private signer projection is intentionally fixed to Account's protected"
+              + " read-only mount.")
   private static Path privateSignerMount() {
     return Path.of("/var/run/secrets/firemud/jwt");
   }
@@ -58,7 +59,8 @@ public final class AccountJwtReadinessProbeService {
   @SuppressFBWarnings(
       value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
       justification =
-          "The public JWKS projection is intentionally fixed to Account's read-only validator-consumed mount.")
+          "The public JWKS projection is intentionally fixed to Account's read-only"
+              + " validator-consumed mount.")
   private static Path publicJwksMount() {
     return Path.of("/var/run/secrets/firemud/jwks");
   }
@@ -146,14 +148,26 @@ public final class AccountJwtReadinessProbeService {
       return inTransaction(
           () -> repository.planCurrent(binding, trust, Instant.ofEpochSecond(nowEpochSecond())));
     }
+    return planCurrentWithInventory(binding, trust, false);
+  }
+
+  ReadinessProbePlan planCurrentWithReadyInventory(Binding binding, TrustFence trust) {
+    if (inventorySource == null) {
+      throw new AccountJwtValidatorInventorySource.InventoryUnavailableException();
+    }
+    return planCurrentWithInventory(binding, trust, true);
+  }
+
+  private ReadinessProbePlan planCurrentWithInventory(
+      Binding binding, TrustFence trust, boolean requireReady) {
     ObservationContext observationContext =
         inTransaction(() -> repository.readCurrentInventoryObservationContext(binding, trust));
     AccountJwtValidatorInventorySource.InventorySnapshot snapshot =
-        inventorySource.observe(observationContext);
-    return inTransaction(
-        () ->
-            repository.planCurrent(
-                binding, trust, Instant.ofEpochSecond(nowEpochSecond()), snapshot));
+        requireReady
+            ? inventorySource.observeReady(observationContext)
+            : inventorySource.observe(observationContext);
+    return inTransaction(() ->
+        repository.planCurrent(binding, trust, Instant.ofEpochSecond(nowEpochSecond()), snapshot));
   }
 
   /** Rereads protected live inventory before opening the exact receiver target-read transaction. */
@@ -162,6 +176,13 @@ public final class AccountJwtReadinessProbeService {
     AccountJwtValidatorInventorySource.InventorySnapshot snapshot =
         observeCurrentInventory(binding, trust, entry.rotationOperationId());
     return inTransaction(() -> repository.readCurrentExpectedPods(binding, trust, entry, snapshot));
+  }
+
+  /** Recovers unfinished fixture Pod work without issuing new evidence for completed Pods. */
+  List<ExpectedPod> readCurrentPendingPods(Binding binding, TrustFence trust, ProbeEntry entry) {
+    AccountJwtValidatorInventorySource.InventorySnapshot snapshot =
+        observeCurrentInventory(binding, trust, entry.rotationOperationId());
+    return inTransaction(() -> repository.readCurrentPendingPods(binding, trust, entry, snapshot));
   }
 
   /**
@@ -178,10 +199,9 @@ public final class AccountJwtReadinessProbeService {
     if (!snapshot.namespace().equals(authenticatedWorkloadNamespace)) {
       throw new AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException();
     }
-    return inTransaction(
-        () ->
-            repository.readCurrentProbeOwner(
-                binding, trust, selector, snapshot, authenticatedWorkloadNamespace));
+    return inTransaction(() ->
+        repository.readCurrentProbeOwner(
+            binding, trust, selector, snapshot, authenticatedWorkloadNamespace));
   }
 
   /** Rereads protected live inventory before committing one immutable per-Pod receipt. */
@@ -193,10 +213,8 @@ public final class AccountJwtReadinessProbeService {
       AuthenticatedAcceptance acceptance) {
     AccountJwtValidatorInventorySource.InventorySnapshot snapshot =
         observeCurrentInventory(binding, trust, entry.rotationOperationId());
-    return inTransaction(
-        () ->
-            repository.recordPodAcceptance(
-                binding, trust, entry, expectedPod, acceptance, snapshot));
+    return inTransaction(() ->
+        repository.recordPodAcceptance(binding, trust, entry, expectedPod, acceptance, snapshot));
   }
 
   /**
@@ -237,6 +255,81 @@ public final class AccountJwtReadinessProbeService {
   }
 
   /**
+   * Explicit fixture composition only. No synthetic receipt or transient JWT recovery is allowed.
+   * The fixture caller must qualify and bind both receiver routes before acquiring its claim.
+   */
+  List<ProbeEntry> issueProtectedFixturePlan(
+      Binding binding,
+      TrustFence trust,
+      UUID operationId,
+      DeliveryClaim claim,
+      AccountFixtureReadinessReceiverRouter receiver) {
+    Objects.requireNonNull(receiver);
+    try {
+      receiver.requireAvailable();
+    } catch (AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException unavailable) {
+      abortUnstartedClaim(binding, trust, operationId, claim, unavailable);
+      throw unavailable;
+    }
+    var plan = inTransaction(() -> repository.readCurrentPlan(binding, trust, operationId));
+    if (!plan.validatorInventoryComplete()
+        || plan.planVersion() != AccountJwtReadinessProbeRepository.INVENTORY_PLAN_VERSION) {
+      throw new AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException();
+    }
+    return issueCurrentPlan(
+        binding,
+        trust,
+        operationId,
+        claim,
+        (metadata, token) -> {
+          var issuedPlan =
+              inTransaction(() -> repository.readCurrentPlan(binding, trust, operationId));
+          if (!plan.planDigest().equals(issuedPlan.planDigest())
+              || !plan.operationDigest().equals(issuedPlan.operationDigest())) {
+            throw new AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException();
+          }
+          var entry =
+              issuedPlan.entries().stream()
+                  .filter(value -> metadata.jti().equals(value.jti()))
+                  .findFirst()
+                  .orElseThrow(
+                      AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException::new);
+          var pending = readCurrentPendingPods(binding, trust, entry);
+          if (pending.isEmpty()) {
+            throw new AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException();
+          }
+          for (var pod : pending) {
+            var target = pod.target();
+            var invocation =
+                new AccountJwtReadinessReceiverInvocationPort.Invocation(
+                    operationId,
+                    issuedPlan.operationDigest(),
+                    metadata.planDigest(),
+                    metadata.planVersion(),
+                    issuedPlan.expiresAtEpochSecond(),
+                    metadata.validatorId(),
+                    metadata.tokenProfile(),
+                    metadata.audience(),
+                    metadata.probeKind(),
+                    target.expectation(),
+                    metadata.registryVersion(),
+                    metadata.entryVersion(),
+                    metadata.jti(),
+                    new String(token, java.nio.charset.StandardCharsets.US_ASCII),
+                    metadata.compactTokenSha256(),
+                    metadata.targetGeneration(),
+                    metadata.targetKid(),
+                    metadata.expectedActiveGeneration(),
+                    metadata.expectedActiveKid(),
+                    metadata.issuedAtEpochSecond(),
+                    metadata.expiresAtEpochSecond(),
+                    target);
+            recordPodAcceptance(binding, trust, entry, pod, receiver.invoke(invocation));
+          }
+        });
+  }
+
+  /**
    * Delivers each exact current planned probe once. The compact-token hash and ISSUED transition
    * are durably read back before transient delivery, so an authenticated validator can consume the
    * current entry synchronously. A persisted signing-attempt hash without ISSUED is ambiguous and
@@ -259,10 +352,9 @@ public final class AccountJwtReadinessProbeService {
     Objects.requireNonNull(claim, "Persisted one-shot delivery claim is required");
     Objects.requireNonNull(delivery, "Per-invocation internal delivery is required");
     DeliveryClaim persistedClaim =
-        inTransaction(
-            () ->
-                repository.requireCurrentDeliveryClaim(
-                    binding, trust, plan, claim, Instant.ofEpochSecond(nowEpochSecond())));
+        inTransaction(() ->
+            repository.requireCurrentDeliveryClaim(
+                binding, trust, plan, claim, Instant.ofEpochSecond(nowEpochSecond())));
     if (persistedClaim == null || !persistedClaim.equals(claim)) {
       throw new AccountJwtReadinessProbeRepository.DeliveryAlreadyClaimedException();
     }
@@ -312,6 +404,7 @@ public final class AccountJwtReadinessProbeService {
               current.plannedIssuedAtEpochSecond(),
               current.expiresAtEpochSecond());
 
+      boolean[] callbackEntered = {false};
       SignedProbeDigest signed;
       try {
         signed =
@@ -323,16 +416,13 @@ public final class AccountJwtReadinessProbeService {
                 identity,
                 spec,
                 (digest, exactCompactJwt) -> {
+                  callbackEntered[0] = true;
                   try {
                     pinBeforeDelivery(binding, trust, digest);
                     ProbeEntry issued =
-                        inTransaction(
-                            () ->
-                                repository.recordIssued(
-                                    binding,
-                                    trust,
-                                    digest,
-                                    Instant.ofEpochSecond(nowEpochSecond())));
+                        inTransaction(() ->
+                            repository.recordIssued(
+                                binding, trust, digest, Instant.ofEpochSecond(nowEpochSecond())));
                     DeliveryMetadata metadata = DeliveryMetadata.from(plan, issued, digest);
                     delivery.deliver(metadata, exactCompactJwt);
                     if (!sha256(exactCompactJwt).equals(metadata.compactTokenSha256())) {
@@ -346,6 +436,11 @@ public final class AccountJwtReadinessProbeService {
                 });
       } catch (DeliveryQuarantinedException ex) {
         throw ex;
+      } catch (RuntimeException failure) {
+        if (!callbackEntered[0]) {
+          abortUnstartedClaim(binding, trust, operationId, claim, failure);
+        }
+        throw failure;
       }
       try {
         ProbeEntry delivered = currentEntry(binding, trust, operationId, current);
@@ -370,31 +465,57 @@ public final class AccountJwtReadinessProbeService {
 
   /** Expires due entries and performs bounded cleanup for only the named operation. */
   public List<ProbeEntry> expireAndClean(Binding binding, TrustFence trust, UUID operationId) {
-    return inTransaction(
-        () -> {
-          repository.expireCurrent(
-              binding, trust, operationId, Instant.ofEpochSecond(nowEpochSecond()));
-          return repository.cleanTerminalEntries(
-              operationId, AccountJwtReadinessProbeRepository.MAX_ENTRIES_PER_OPERATION);
-        });
+    return inTransaction(() -> {
+      repository.expireCurrent(
+          binding, trust, operationId, Instant.ofEpochSecond(nowEpochSecond()));
+      return repository.cleanTerminalEntries(
+          operationId, AccountJwtReadinessProbeRepository.MAX_ENTRIES_PER_OPERATION);
+    });
   }
 
   /** Bounded terminal cleanup never scans outside this explicit operation ID. */
   public List<ProbeEntry> cleanTerminalEntries(UUID operationId) {
-    return inTransaction(
-        () ->
-            repository.cleanTerminalEntries(
-                operationId, AccountJwtReadinessProbeRepository.MAX_ENTRIES_PER_OPERATION));
+    return inTransaction(() ->
+        repository.cleanTerminalEntries(
+            operationId, AccountJwtReadinessProbeRepository.MAX_ENTRIES_PER_OPERATION));
   }
 
   private void pinBeforeDelivery(Binding binding, TrustFence trust, SignedProbeDigest digest) {
     try {
-      inTransaction(
-          () ->
-              repository.recordSigningAttempt(
-                  binding, trust, digest, Instant.ofEpochSecond(nowEpochSecond())));
+      inTransaction(() ->
+          repository.recordSigningAttempt(
+              binding, trust, digest, Instant.ofEpochSecond(nowEpochSecond())));
     } catch (RuntimeException failure) {
       throw new SigningAttemptConflict();
+    }
+  }
+
+  private void abortUnstartedClaim(
+      Binding binding,
+      TrustFence trust,
+      UUID operationId,
+      DeliveryClaim claim,
+      RuntimeException failure) {
+    try {
+      inTransaction(() -> {
+        var current = repository.readCurrentPlan(binding, trust, operationId);
+        var now = Instant.ofEpochSecond(nowEpochSecond());
+        var persisted = repository.requireCurrentDeliveryClaim(binding, trust, current, claim, now);
+        if (claim.equals(persisted)
+            && !current.entries().isEmpty()
+            && current.entries().stream()
+                .allMatch(entry ->
+                    entry.state() == ProbeState.PLANNED
+                        && entry.compactTokenSha256().isEmpty()
+                        && entry.verificationReceipt().isEmpty())) {
+          repository.abortCurrent(binding, trust, operationId, now);
+        }
+        return null;
+      });
+    } catch (RuntimeException cleanupFailure) {
+      if (cleanupFailure != failure) {
+        failure.addSuppressed(cleanupFailure);
+      }
     }
   }
 
@@ -437,22 +558,19 @@ public final class AccountJwtReadinessProbeService {
         && (readback.state() != ProbeState.VERIFIED
             || readback
                 .verificationReceipt()
-                .filter(
-                    receipt ->
-                        receipt.sourceEntryVersion() == issuedEntryVersion
-                            && receipt.resultEntryVersion() == resultEntryVersion)
+                .filter(receipt ->
+                    receipt.sourceEntryVersion() == issuedEntryVersion
+                        && receipt.resultEntryVersion() == resultEntryVersion)
                 .isPresent())
         && readback.compactTokenSha256().equals(java.util.Optional.of(signed.compactTokenSha256()));
   }
 
   private List<ProbeEntry> quarantineCurrent(Binding binding, TrustFence trust, UUID operationId) {
-    return inTransaction(
-        () -> {
-          repository.abortCurrent(
-              binding, trust, operationId, Instant.ofEpochSecond(nowEpochSecond()));
-          return repository.cleanTerminalEntries(
-              operationId, AccountJwtReadinessProbeRepository.MAX_ENTRIES_PER_OPERATION);
-        });
+    return inTransaction(() -> {
+      repository.abortCurrent(binding, trust, operationId, Instant.ofEpochSecond(nowEpochSecond()));
+      return repository.cleanTerminalEntries(
+          operationId, AccountJwtReadinessProbeRepository.MAX_ENTRIES_PER_OPERATION);
+    });
   }
 
   private ProbeEntry currentEntry(
@@ -462,10 +580,9 @@ public final class AccountJwtReadinessProbeService {
     return plan.entries().stream()
         .filter(entry -> entry.jti().equals(expected.jti()))
         .findFirst()
-        .orElseThrow(
-            () ->
-                new AccountJwtReadinessProbeRepository.QuarantinedStateException(
-                    "Readiness probe entry disappeared from its immutable plan"));
+        .orElseThrow(() ->
+            new AccountJwtReadinessProbeRepository.QuarantinedStateException(
+                "Readiness probe entry disappeared from its immutable plan"));
   }
 
   private long nowEpochSecond() {

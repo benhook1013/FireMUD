@@ -56,7 +56,9 @@ public class GameInstanceRepository {
     GAME_INSTANCES.RUN_OWNED_START_REQUEST_DIGEST,
     GAME_INSTANCES.RUN_OWNED_START_PUBLISHED_RELEASE_BUNDLE_REF,
     GAME_INSTANCES.RUN_OWNED_START_PREPARING_EPOCH,
-    GAME_INSTANCES.RUN_OWNED_START_ACTIVE_EPOCH
+    GAME_INSTANCES.RUN_OWNED_START_ACTIVE_EPOCH,
+    GAME_INSTANCES.STOP_REQUEST_ID,
+    GAME_INSTANCES.STOP_EXPECTED_ACTIVE_EPOCH
   };
 
   private final DSLContext dsl;
@@ -104,6 +106,26 @@ public class GameInstanceRepository {
         .where(GAME_INSTANCES.ID.eq(gameInstanceId).and(GAME_INSTANCES.TENANT_ID.eq(tenantId)))
         .forUpdate()
         .fetchOptional(this::toEntity);
+  }
+
+  /**
+   * Locks the exact runtime before checking the same fixture provenance used by the
+   * first-completion guard. A completion receipt is not required to classify a runtime as a
+   * fixture.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public boolean lockAndCheckRunOwnedFixtureForRestart(long tenantId, long gameInstanceId) {
+    boolean locked =
+        dsl.select(GAME_INSTANCES.ID)
+            .from(GAME_INSTANCES)
+            .where(GAME_INSTANCES.TENANT_ID.eq(tenantId).and(GAME_INSTANCES.ID.eq(gameInstanceId)))
+            .forUpdate()
+            .fetchOptional()
+            .isPresent();
+    if (!locked) {
+      throw new IllegalArgumentException("Session not found");
+    }
+    return hasRunOwnedFixtureAssociation(dsl, tenantId, gameInstanceId);
   }
 
   public long count() {
@@ -194,6 +216,8 @@ public class GameInstanceRepository {
                 GAME_INSTANCES.RUN_OWNED_START_PREPARING_EPOCH,
                 entity.getRunOwnedStartPreparingEpoch())
             .set(GAME_INSTANCES.RUN_OWNED_START_ACTIVE_EPOCH, entity.getRunOwnedStartActiveEpoch())
+            .set(GAME_INSTANCES.STOP_REQUEST_ID, entity.getStopRequestId())
+            .set(GAME_INSTANCES.STOP_EXPECTED_ACTIVE_EPOCH, entity.getStopExpectedActiveEpoch())
             .set(GAME_INSTANCES.ROW_VERSION, nextRowVersion)
             .where(
                 GAME_INSTANCES
@@ -248,199 +272,249 @@ public class GameInstanceRepository {
             validatedBaseVersionId,
             null,
             false);
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext tx = DSL.using(configuration);
-          Optional<ScriptPinMutationResult> replay =
-              ledger.replayExistingOperation(tx, tenantId, gameInstanceId, controlPlaneRequestId);
-          if (replay.isPresent()) {
-            return replay.get();
-          }
+    return dsl.transactionResult(configuration -> {
+      DSLContext tx = DSL.using(configuration);
+      Optional<ScriptPinMutationResult> replay =
+          ledger.replayExistingOperation(tx, tenantId, gameInstanceId, controlPlaneRequestId);
+      if (replay.isPresent()) {
+        return replay.get();
+      }
 
-          Record current =
-              tx.select(SELECT_FIELDS)
-                  .from(GAME_INSTANCES)
-                  .where(
-                      GAME_INSTANCES
-                          .ID
-                          .eq(gameInstanceId)
-                          .and(GAME_INSTANCES.TENANT_ID.eq(tenantId)))
-                  .forUpdate()
-                  .fetchOne();
-          if (current == null) {
-            throw new IllegalArgumentException("Game instance not found");
-          }
-          // Different request IDs serialize on the instance row. Recheck the operation after
-          // taking that lock so an identical concurrent request replays the winner's result
-          // instead of racing its primary-key insert.
-          replay =
-              ledger.replayExistingOperation(tx, tenantId, gameInstanceId, controlPlaneRequestId);
-          if (replay.isPresent()) {
-            return replay.get();
-          }
-          String previousPatch = normalizePatch(current.get(GAME_INSTANCES.SCRIPT_PATCH_VERSION));
-          Long previousBaseVersionId = current.get(GAME_INSTANCES.SCRIPT_PATCH_BASE_VERSION_ID);
-          Long previousEpoch = current.get(GAME_INSTANCES.SCRIPT_PIN_EPOCH);
-          String previousRequestId =
-              current.get(GAME_INSTANCES.SCRIPT_PATCH_PINNED_CONTROL_PLANE_REQUEST_ID);
-          ScriptPinTupleCoherence.requireCoherent(previousPatch, previousEpoch, previousRequestId);
-          String effectiveOperationKind =
-              effectiveOperationKind(operationKind, targetScriptPatchVersion, previousPatch);
-          String effectiveMutationDigest =
-              mutationDigest(
-                  tenantId,
-                  gameInstanceId,
-                  effectiveOperationKind,
-                  targetScriptPatchVersion,
-                  actorPrincipal,
-                  reason,
-                  expectedPinKind,
-                  expectedScriptPinEpoch);
-
-          Long lockedRuntimeVersionId =
-              RuntimeVersionIdResolver.resolve(
-                  current.get(GAME_INSTANCES.VERSION_ID),
-                  current.get(GAME_INSTANCES.RUNTIME_VERSION));
-          if (lockedRuntimeVersionId == null
-              || !validatedBaseVersionId.equals(lockedRuntimeVersionId)) {
-            String errorCode =
-                lockedRuntimeVersionId == null
-                    ? "SCRIPT_PATCH_AUTHORITY_UNAVAILABLE"
-                    : "SCRIPT_PATCH_BASE_VERSION_MISMATCH";
-            ScriptPinMutationResult result =
-                new ScriptPinMutationResult(
-                    previousPatch,
-                    previousEpoch,
-                    previousPatch,
-                    previousEpoch,
-                    controlPlaneRequestId,
-                    errorCode,
-                    previousBaseVersionId,
-                    previousBaseVersionId);
-            insertOperation(
-                tx,
-                tenantId,
-                gameInstanceId,
-                effectiveOperationKind,
-                targetScriptPatchVersion,
-                validatedBaseVersionId,
-                expectedPinKind,
-                expectedScriptPinEpoch,
-                actorPrincipal,
-                reason,
-                effectiveMutationDigest,
-                result);
-            return result;
-          }
-
-          long currentEpoch = previousEpoch == null ? 0L : previousEpoch;
-          if (!expectedPinMatches(
-              expectedPinKind, expectedScriptPinEpoch, previousPatch, previousEpoch)) {
-            ScriptPinMutationResult result =
-                new ScriptPinMutationResult(
-                    previousPatch,
-                    previousEpoch,
-                    previousPatch,
-                    previousEpoch,
-                    controlPlaneRequestId,
-                    "SCRIPT_PIN_EXPECTATION_FAILED",
-                    previousBaseVersionId,
-                    previousBaseVersionId);
-            insertOperation(
-                tx,
-                tenantId,
-                gameInstanceId,
-                effectiveOperationKind,
-                targetScriptPatchVersion,
-                validatedBaseVersionId,
-                expectedPinKind,
-                expectedScriptPinEpoch,
-                actorPrincipal,
-                reason,
-                effectiveMutationDigest,
-                result);
-            return result;
-          }
-
-          if (currentEpoch == Long.MAX_VALUE) {
-            ScriptPinMutationResult result =
-                new ScriptPinMutationResult(
-                    previousPatch,
-                    previousEpoch,
-                    previousPatch,
-                    previousEpoch,
-                    controlPlaneRequestId,
-                    "SCRIPT_PIN_EPOCH_EXHAUSTED",
-                    previousBaseVersionId,
-                    previousBaseVersionId);
-            insertOperation(
-                tx,
-                tenantId,
-                gameInstanceId,
-                effectiveOperationKind,
-                targetScriptPatchVersion,
-                validatedBaseVersionId,
-                expectedPinKind,
-                expectedScriptPinEpoch,
-                actorPrincipal,
-                reason,
-                effectiveMutationDigest,
-                result);
-            return result;
-          }
-
-          long resultingEpoch = currentEpoch + 1L;
-          long currentRowVersion =
-              current.get(GAME_INSTANCES.ROW_VERSION) == null
-                  ? 0L
-                  : current.get(GAME_INSTANCES.ROW_VERSION);
-          int updated =
-              tx.update(GAME_INSTANCES)
-                  .set(GAME_INSTANCES.SCRIPT_PATCH_VERSION, targetScriptPatchVersion)
-                  .set(GAME_INSTANCES.SCRIPT_PATCH_BASE_VERSION_ID, validatedBaseVersionId)
-                  .set(GAME_INSTANCES.SCRIPT_PIN_EPOCH, resultingEpoch)
-                  .set(GAME_INSTANCES.SCRIPT_PATCH_PINNED_AT, toLocalDateTime(Instant.now()))
-                  .set(GAME_INSTANCES.SCRIPT_PATCH_PINNED_BY, actorPrincipal)
-                  .set(GAME_INSTANCES.SCRIPT_PATCH_PINNED_REASON, reason)
-                  .set(
-                      GAME_INSTANCES.SCRIPT_PATCH_PINNED_CONTROL_PLANE_REQUEST_ID,
-                      controlPlaneRequestId)
-                  .set(GAME_INSTANCES.ROW_VERSION, currentRowVersion + 1L)
-                  .where(
-                      GAME_INSTANCES
-                          .ID
-                          .eq(gameInstanceId)
-                          .and(GAME_INSTANCES.TENANT_ID.eq(tenantId))
-                          .and(GAME_INSTANCES.ROW_VERSION.eq(currentRowVersion)))
-                  .execute();
-          if (updated != 1) {
-            throw new IllegalStateException("Failed to update game_instance id=" + gameInstanceId);
-          }
-          ScriptPinMutationResult result =
-              new ScriptPinMutationResult(
-                  previousPatch,
-                  previousEpoch,
-                  targetScriptPatchVersion,
-                  resultingEpoch,
-                  controlPlaneRequestId,
-                  null,
-                  previousBaseVersionId,
-                  validatedBaseVersionId);
-          insertOperation(
-              tx,
+      Record current =
+          tx.select(SELECT_FIELDS)
+              .from(GAME_INSTANCES)
+              .where(
+                  GAME_INSTANCES.ID.eq(gameInstanceId).and(GAME_INSTANCES.TENANT_ID.eq(tenantId)))
+              .forUpdate()
+              .fetchOne();
+      if (current == null) {
+        throw new IllegalArgumentException("Game instance not found");
+      }
+      // Different request IDs serialize on the instance row. Recheck the operation after
+      // taking that lock so an identical concurrent request replays the winner's result
+      // instead of racing its primary-key insert.
+      replay = ledger.replayExistingOperation(tx, tenantId, gameInstanceId, controlPlaneRequestId);
+      if (replay.isPresent()) {
+        return replay.get();
+      }
+      String previousPatch = normalizePatch(current.get(GAME_INSTANCES.SCRIPT_PATCH_VERSION));
+      Long previousBaseVersionId = current.get(GAME_INSTANCES.SCRIPT_PATCH_BASE_VERSION_ID);
+      Long previousEpoch = current.get(GAME_INSTANCES.SCRIPT_PIN_EPOCH);
+      String previousRequestId =
+          current.get(GAME_INSTANCES.SCRIPT_PATCH_PINNED_CONTROL_PLANE_REQUEST_ID);
+      ScriptPinTupleCoherence.requireCoherent(previousPatch, previousEpoch, previousRequestId);
+      String effectiveOperationKind =
+          effectiveOperationKind(operationKind, targetScriptPatchVersion, previousPatch);
+      String effectiveMutationDigest =
+          mutationDigest(
               tenantId,
               gameInstanceId,
               effectiveOperationKind,
               targetScriptPatchVersion,
-              validatedBaseVersionId,
-              expectedPinKind,
-              expectedScriptPinEpoch,
               actorPrincipal,
               reason,
-              effectiveMutationDigest,
-              result);
-          return result;
-        });
+              expectedPinKind,
+              expectedScriptPinEpoch);
+
+      if ("STARTING".equals(current.get(GAME_INSTANCES.STATUS))
+          && hasRunOwnedFixtureAssociation(tx, tenantId, gameInstanceId)) {
+        // Not a terminal operation: the request can be submitted after the launch progresses.
+        return new ScriptPinMutationResult(
+            previousPatch,
+            previousEpoch,
+            previousPatch,
+            previousEpoch,
+            controlPlaneRequestId,
+            "SCRIPT_PIN_FIXTURE_STARTING",
+            previousBaseVersionId,
+            previousBaseVersionId);
+      }
+
+      Long lockedRuntimeVersionId =
+          RuntimeVersionIdResolver.resolve(
+              current.get(GAME_INSTANCES.VERSION_ID), current.get(GAME_INSTANCES.RUNTIME_VERSION));
+      if (lockedRuntimeVersionId == null
+          || !validatedBaseVersionId.equals(lockedRuntimeVersionId)) {
+        String errorCode =
+            lockedRuntimeVersionId == null
+                ? "SCRIPT_PATCH_AUTHORITY_UNAVAILABLE"
+                : "SCRIPT_PATCH_BASE_VERSION_MISMATCH";
+        ScriptPinMutationResult result =
+            new ScriptPinMutationResult(
+                previousPatch,
+                previousEpoch,
+                previousPatch,
+                previousEpoch,
+                controlPlaneRequestId,
+                errorCode,
+                previousBaseVersionId,
+                previousBaseVersionId);
+        insertOperation(
+            tx,
+            tenantId,
+            gameInstanceId,
+            effectiveOperationKind,
+            targetScriptPatchVersion,
+            validatedBaseVersionId,
+            expectedPinKind,
+            expectedScriptPinEpoch,
+            actorPrincipal,
+            reason,
+            effectiveMutationDigest,
+            result);
+        return result;
+      }
+
+      long currentEpoch = previousEpoch == null ? 0L : previousEpoch;
+      if (!expectedPinMatches(
+          expectedPinKind, expectedScriptPinEpoch, previousPatch, previousEpoch)) {
+        ScriptPinMutationResult result =
+            new ScriptPinMutationResult(
+                previousPatch,
+                previousEpoch,
+                previousPatch,
+                previousEpoch,
+                controlPlaneRequestId,
+                "SCRIPT_PIN_EXPECTATION_FAILED",
+                previousBaseVersionId,
+                previousBaseVersionId);
+        insertOperation(
+            tx,
+            tenantId,
+            gameInstanceId,
+            effectiveOperationKind,
+            targetScriptPatchVersion,
+            validatedBaseVersionId,
+            expectedPinKind,
+            expectedScriptPinEpoch,
+            actorPrincipal,
+            reason,
+            effectiveMutationDigest,
+            result);
+        return result;
+      }
+
+      if (currentEpoch == Long.MAX_VALUE) {
+        ScriptPinMutationResult result =
+            new ScriptPinMutationResult(
+                previousPatch,
+                previousEpoch,
+                previousPatch,
+                previousEpoch,
+                controlPlaneRequestId,
+                "SCRIPT_PIN_EPOCH_EXHAUSTED",
+                previousBaseVersionId,
+                previousBaseVersionId);
+        insertOperation(
+            tx,
+            tenantId,
+            gameInstanceId,
+            effectiveOperationKind,
+            targetScriptPatchVersion,
+            validatedBaseVersionId,
+            expectedPinKind,
+            expectedScriptPinEpoch,
+            actorPrincipal,
+            reason,
+            effectiveMutationDigest,
+            result);
+        return result;
+      }
+
+      long resultingEpoch = currentEpoch + 1L;
+      long currentRowVersion =
+          current.get(GAME_INSTANCES.ROW_VERSION) == null
+              ? 0L
+              : current.get(GAME_INSTANCES.ROW_VERSION);
+      int updated =
+          tx.update(GAME_INSTANCES)
+              .set(GAME_INSTANCES.SCRIPT_PATCH_VERSION, targetScriptPatchVersion)
+              .set(GAME_INSTANCES.SCRIPT_PATCH_BASE_VERSION_ID, validatedBaseVersionId)
+              .set(GAME_INSTANCES.SCRIPT_PIN_EPOCH, resultingEpoch)
+              .set(GAME_INSTANCES.SCRIPT_PATCH_PINNED_AT, toLocalDateTime(Instant.now()))
+              .set(GAME_INSTANCES.SCRIPT_PATCH_PINNED_BY, actorPrincipal)
+              .set(GAME_INSTANCES.SCRIPT_PATCH_PINNED_REASON, reason)
+              .set(
+                  GAME_INSTANCES.SCRIPT_PATCH_PINNED_CONTROL_PLANE_REQUEST_ID,
+                  controlPlaneRequestId)
+              .set(GAME_INSTANCES.ROW_VERSION, currentRowVersion + 1L)
+              .where(
+                  GAME_INSTANCES
+                      .ID
+                      .eq(gameInstanceId)
+                      .and(GAME_INSTANCES.TENANT_ID.eq(tenantId))
+                      .and(GAME_INSTANCES.ROW_VERSION.eq(currentRowVersion)))
+              .execute();
+      if (updated != 1) {
+        throw new IllegalStateException("Failed to update game_instance id=" + gameInstanceId);
+      }
+      ScriptPinMutationResult result =
+          new ScriptPinMutationResult(
+              previousPatch,
+              previousEpoch,
+              targetScriptPatchVersion,
+              resultingEpoch,
+              controlPlaneRequestId,
+              null,
+              previousBaseVersionId,
+              validatedBaseVersionId);
+      insertOperation(
+          tx,
+          tenantId,
+          gameInstanceId,
+          effectiveOperationKind,
+          targetScriptPatchVersion,
+          validatedBaseVersionId,
+          expectedPinKind,
+          expectedScriptPinEpoch,
+          actorPrincipal,
+          reason,
+          effectiveMutationDigest,
+          result);
+      return result;
+    });
+  }
+
+  /**
+   * Reads owner-retained first-admission state after the caller locks the physical runtime row. A
+   * retained STARTING fixture is fenced before an attempt exists. A completed runtime still needs
+   * the attempt check until its first pointer settles. No attempt lock is acquired here.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public boolean hasPendingRunOwnedFixtureAdmission(long tenantId, long gameInstanceId) {
+    boolean starting =
+        dsl.fetchExists(
+            DSL.selectOne()
+                .from(GAME_INSTANCES)
+                .where(GAME_INSTANCES.TENANT_ID.eq(tenantId))
+                .and(GAME_INSTANCES.ID.eq(gameInstanceId))
+                .and(GAME_INSTANCES.STATUS.eq("STARTING")));
+    if (starting && hasRunOwnedFixtureAssociation(dsl, tenantId, gameInstanceId)) {
+      return true;
+    }
+    return dsl.fetchExists(
+        DSL.selectOne()
+            .from(DSL.table(DSL.name("game_session_canonical_initial_admission_attempt")))
+            .where(DSL.field(DSL.name("game_session_tenant_id"), Long.class).eq(tenantId))
+            .and(DSL.field(DSL.name("game_instance_id"), Long.class).eq(gameInstanceId))
+            .and(DSL.field(DSL.name("fixture_provenance_digest"), String.class).isNotNull())
+            .and(DSL.field(DSL.name("status"), String.class).eq("PENDING")));
+  }
+
+  /** Reads launch provenance while the caller holds the exact runtime row lock. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public boolean isRunOwnedFixtureAssociated(long tenantId, long gameInstanceId) {
+    return hasRunOwnedFixtureAssociation(dsl, tenantId, gameInstanceId);
+  }
+
+  private static boolean hasRunOwnedFixtureAssociation(
+      DSLContext tx, long tenantId, long gameInstanceId) {
+    return tx.fetchExists(
+        DSL.selectOne()
+            .from(DSL.table(DSL.name("game_session_canonical_instance_launch")))
+            .where(DSL.field(DSL.name("game_session_tenant_id"), Long.class).eq(tenantId))
+            .and(DSL.field(DSL.name("game_instance_id"), Long.class).eq(gameInstanceId))
+            .and(DSL.field(DSL.name("fixture_policy_request_bytes"), byte[].class).isNotNull()));
   }
 
   /**
@@ -502,75 +576,70 @@ public class GameInstanceRepository {
             validatedBaseVersionId,
             errorCode,
             true);
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext tx = DSL.using(configuration);
-          Optional<ScriptPinMutationResult> replay =
-              ledger.replayExistingOperation(tx, tenantId, gameInstanceId, controlPlaneRequestId);
-          if (replay.isPresent()) {
-            return replay.get();
-          }
-          Record current =
-              tx.select(SELECT_FIELDS)
-                  .from(GAME_INSTANCES)
-                  .where(
-                      GAME_INSTANCES
-                          .ID
-                          .eq(gameInstanceId)
-                          .and(GAME_INSTANCES.TENANT_ID.eq(tenantId)))
-                  .forUpdate()
-                  .fetchOne();
-          if (current == null) {
-            throw new IllegalArgumentException("Game instance not found");
-          }
-          replay =
-              ledger.replayExistingOperation(tx, tenantId, gameInstanceId, controlPlaneRequestId);
-          if (replay.isPresent()) {
-            return replay.get();
-          }
-          String previousPatch = normalizePatch(current.get(GAME_INSTANCES.SCRIPT_PATCH_VERSION));
-          Long previousBaseVersionId = current.get(GAME_INSTANCES.SCRIPT_PATCH_BASE_VERSION_ID);
-          Long previousEpoch = current.get(GAME_INSTANCES.SCRIPT_PIN_EPOCH);
-          String previousRequestId =
-              current.get(GAME_INSTANCES.SCRIPT_PATCH_PINNED_CONTROL_PLANE_REQUEST_ID);
-          ScriptPinTupleCoherence.requireCoherent(previousPatch, previousEpoch, previousRequestId);
-          String effectiveOperationKind =
-              effectiveOperationKind(operationKind, targetScriptPatchVersion, previousPatch);
-          String effectiveMutationDigest =
-              mutationDigest(
-                  tenantId,
-                  gameInstanceId,
-                  effectiveOperationKind,
-                  targetScriptPatchVersion,
-                  actorPrincipal,
-                  reason,
-                  expectedPinKind,
-                  expectedScriptPinEpoch);
-          ScriptPinMutationResult result =
-              new ScriptPinMutationResult(
-                  previousPatch,
-                  previousEpoch,
-                  previousPatch,
-                  previousEpoch,
-                  controlPlaneRequestId,
-                  errorCode,
-                  previousBaseVersionId,
-                  previousBaseVersionId);
-          insertOperation(
-              tx,
+    return dsl.transactionResult(configuration -> {
+      DSLContext tx = DSL.using(configuration);
+      Optional<ScriptPinMutationResult> replay =
+          ledger.replayExistingOperation(tx, tenantId, gameInstanceId, controlPlaneRequestId);
+      if (replay.isPresent()) {
+        return replay.get();
+      }
+      Record current =
+          tx.select(SELECT_FIELDS)
+              .from(GAME_INSTANCES)
+              .where(
+                  GAME_INSTANCES.ID.eq(gameInstanceId).and(GAME_INSTANCES.TENANT_ID.eq(tenantId)))
+              .forUpdate()
+              .fetchOne();
+      if (current == null) {
+        throw new IllegalArgumentException("Game instance not found");
+      }
+      replay = ledger.replayExistingOperation(tx, tenantId, gameInstanceId, controlPlaneRequestId);
+      if (replay.isPresent()) {
+        return replay.get();
+      }
+      String previousPatch = normalizePatch(current.get(GAME_INSTANCES.SCRIPT_PATCH_VERSION));
+      Long previousBaseVersionId = current.get(GAME_INSTANCES.SCRIPT_PATCH_BASE_VERSION_ID);
+      Long previousEpoch = current.get(GAME_INSTANCES.SCRIPT_PIN_EPOCH);
+      String previousRequestId =
+          current.get(GAME_INSTANCES.SCRIPT_PATCH_PINNED_CONTROL_PLANE_REQUEST_ID);
+      ScriptPinTupleCoherence.requireCoherent(previousPatch, previousEpoch, previousRequestId);
+      String effectiveOperationKind =
+          effectiveOperationKind(operationKind, targetScriptPatchVersion, previousPatch);
+      String effectiveMutationDigest =
+          mutationDigest(
               tenantId,
               gameInstanceId,
               effectiveOperationKind,
               targetScriptPatchVersion,
-              validatedBaseVersionId,
-              expectedPinKind,
-              expectedScriptPinEpoch,
               actorPrincipal,
               reason,
-              effectiveMutationDigest,
-              result);
-          return result;
-        });
+              expectedPinKind,
+              expectedScriptPinEpoch);
+      ScriptPinMutationResult result =
+          new ScriptPinMutationResult(
+              previousPatch,
+              previousEpoch,
+              previousPatch,
+              previousEpoch,
+              controlPlaneRequestId,
+              errorCode,
+              previousBaseVersionId,
+              previousBaseVersionId);
+      insertOperation(
+          tx,
+          tenantId,
+          gameInstanceId,
+          effectiveOperationKind,
+          targetScriptPatchVersion,
+          validatedBaseVersionId,
+          expectedPinKind,
+          expectedScriptPinEpoch,
+          actorPrincipal,
+          reason,
+          effectiveMutationDigest,
+          result);
+      return result;
+    });
   }
 
   public void deleteById(Long id) {
@@ -927,6 +996,8 @@ public class GameInstanceRepository {
     entity.setRunOwnedStartPreparingEpoch(
         record.get(GAME_INSTANCES.RUN_OWNED_START_PREPARING_EPOCH));
     entity.setRunOwnedStartActiveEpoch(record.get(GAME_INSTANCES.RUN_OWNED_START_ACTIVE_EPOCH));
+    entity.setStopRequestId(record.get(GAME_INSTANCES.STOP_REQUEST_ID));
+    entity.setStopExpectedActiveEpoch(record.get(GAME_INSTANCES.STOP_EXPECTED_ACTIVE_EPOCH));
     return entity;
   }
 }

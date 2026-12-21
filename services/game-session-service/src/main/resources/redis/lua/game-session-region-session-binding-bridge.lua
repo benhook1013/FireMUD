@@ -2,7 +2,7 @@
 local leaseKey = KEYS[1]
 local metaKey = KEYS[2]
 local bindingKey = KEYS[3]
-if #KEYS ~= 3 or #ARGV ~= 6 or ARGV[1] ~= 'gs_region_binding_bridge/v1' then
+if #KEYS ~= 3 or #ARGV ~= 7 or ARGV[1] ~= 'gs_region_binding_bridge/v2' then
   return -1
 end
 
@@ -11,6 +11,7 @@ local token = ARGV[3]
 local expectedEpoch = ARGV[4]
 local sessionId = ARGV[5]
 local generation = ARGV[6]
+local deadline = ARGV[7]
 if action ~= 'APPLY' and action ~= 'READBACK' and action ~= 'PROBE' then return -1 end
 
 local function validUuid(value)
@@ -52,7 +53,11 @@ if not tag1 or tag1 ~= tag2 or tag1 ~= tag3
   or not validUuid(token)
   or not positiveInt64(expectedEpoch)
   or not validUuid(sessionId)
-  or not positiveGeneration(generation) then return -1 end
+  or not positiveGeneration(generation)
+  or not nonnegativeInt64(deadline)
+  or string.len(deadline) > 16
+  or (string.len(deadline) == 16 and deadline > '9007199254740991')
+  or (action ~= 'APPLY' and deadline ~= '0') then return -1 end
 
 local leaseType = redis.call('TYPE', leaseKey).ok
 if leaseType ~= 'string' or redis.call('PTTL', leaseKey) <= 0
@@ -95,6 +100,10 @@ if action == 'READBACK' then
 end
 
 if bindingType == 'none' then
+  if deadline ~= '0' then
+    local now = redis.call('TIME')
+    if tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) >= tonumber(deadline) then return 0 end
+  end
   redis.call('HSET', bindingKey,
     'session_id', sessionId,
     'binding_generation', generation)

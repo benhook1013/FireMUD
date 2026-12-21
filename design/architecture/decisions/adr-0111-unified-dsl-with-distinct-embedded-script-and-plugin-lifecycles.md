@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-One DSL runtime with distinct embedded-script and linked-plugin lifecycles is target state. FireMUD has signed ZIP intake, immutable plugin metadata and asset storage, publication rows, runtime plugin state, activation preflight, policy reconciliation, durable script work items, and shared sandbox seams. Current intake requires an allowlisted Ed25519 signature and currently selects, persists, and exposes one allowlisted `signerKeyId`; it does not yet persist or expose the complete target `verifiedSignatures[]` set. It parses only part of the documented plugin manifest and does not yet demonstrate one complete bundle-to-compiled-runtime path for bindings, component requirements, capability grants, or unsigned platform-attested intake; the current evaluator is also narrower than the complete graph runtime described by the target architecture. The target Automation-owned plugin lifecycle fence `(pluginActivationEpoch, lifecycleRevision)` is not yet persisted, exposed, or propagated through the current runtime work and handoff surfaces, so same-version re-enable fencing remains an implementation and proof gap.
+Complete signature-set persistence, full manifest parsing, a complete bundle-to-compiled-runtime path, unsigned platform-attested intake, and the complete graph runtime are not yet implemented or proven. Status and proof: [Automation and scheduler runtime tracker](../../project-management/implementation-tracking/automation-and-scheduler-runtime.md).
 
 ## Canonical Design
 

@@ -3,6 +3,7 @@ package net.firedevops.firemud.worldmanagement.service.impl;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -17,7 +18,9 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Status;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -33,6 +36,9 @@ import net.firedevops.firemud.gamedesign.v1.VersionStateSnapshot;
 import net.firedevops.firemud.worldmanagement.client.EntityManagementClient;
 import net.firedevops.firemud.worldmanagement.client.GameDesignClient;
 import net.firedevops.firemud.worldmanagement.config.WorldProperties;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidence;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException;
 import net.firedevops.firemud.worldmanagement.data.RunOwnedWorldLaunchEvidence;
 import net.firedevops.firemud.worldmanagement.data.RunOwnedWorldLaunchEvidenceProvider;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
@@ -52,6 +58,11 @@ import net.firedevops.firemud.worldmanagement.repository.WorldEventRepository;
 import net.firedevops.firemud.worldmanagement.repository.WorldInstanceRepository;
 import net.firedevops.firemud.worldmanagement.repository.ZoneInstanceRepository;
 import net.firedevops.firemud.worldmanagement.repository.ZoneRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeReceipt;
+import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociationRepository;
+import org.jooq.exception.DataAccessException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -80,6 +91,94 @@ class WorldLifecycleCommandServiceImplTest {
   private AtomicBoolean worldInstanceReadInLocalTransaction;
   private TransactionOperations lifecycleTransactionOperations;
   private WorldLifecycleCommandServiceImpl service;
+
+  @Test
+  void fixtureSourceAndVersionPreparationPreserveOnlyBoundedDependencyFailures() {
+    for (boolean sourceStage : new boolean[] {true, false}) {
+      var provider = mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class);
+      when(provider.isEnabled()).thenReturn(true);
+      var source = mock(WorldAuthoredSourceIntakeService.class);
+      var version = mock(WorldAuthoredVersionIdentityService.class);
+      var association = mock(WorldCanonicalInstanceAssociationRepository.class);
+      var evidence = mock(RunOwnedCanonicalWorldLaunchEvidence.class);
+      var receipt = mock(WorldAuthoredSourceIntakeReceipt.class);
+      var fixtureService =
+          new WorldLifecycleCommandServiceImpl(
+              worldInstanceRepository,
+              regionInstanceRepository,
+              zoneRepository,
+              zoneInstanceRepository,
+              roomRepository,
+              roomExitRepository,
+              roomInstanceRepository,
+              roomInstanceExitRepository,
+              worldEventRepository,
+              new WorldProperties(),
+              gameDesignClient,
+              entityManagementClient,
+              new SimpleMeterRegistry(),
+              lifecycleTransactionOperations,
+              provider,
+              null,
+              new WorldLifecycleCommandServiceImpl.RunOwnedWorldFixtureOwners(
+                  null, null, source, version, association, null));
+      var request = mock(PreparedWorldInstanceRequest.class);
+      var upstream =
+          Status.DEADLINE_EXCEEDED
+              .withDescription("synthetic upstream detail")
+              .asRuntimeException();
+      var disconnected =
+          new DataAccessException("synthetic storage detail", new SQLException("test", "08006"));
+      var nonconnection =
+          new DataAccessException("unclassified storage", new SQLException("test", "22000"));
+      var lockTimeout =
+          new DataAccessException("synthetic lock detail", new SQLException("test", "55P03"));
+      var integrity =
+          new DataAccessException("synthetic integrity detail", new SQLException("test", "23503"));
+      if (sourceStage) {
+        when(source.intakeRunOwnedFixture(evidence))
+            .thenThrow(upstream, disconnected, lockTimeout, integrity, nonconnection);
+      } else {
+        when(source.intakeRunOwnedFixture(evidence)).thenReturn(receipt);
+        when(version.associateRunOwnedFixture(evidence, receipt))
+            .thenThrow(upstream, disconnected, nonconnection);
+      }
+
+      var retryable =
+          assertThrows(
+              RetryableFixtureOwnerReadException.class,
+              () -> fixtureService.prepareRunOwnedFixture(request, evidence));
+      assertEquals(Status.Code.DEADLINE_EXCEEDED, retryable.code());
+      assertEquals("World fixture owner read temporarily unavailable", retryable.getMessage());
+      assertNull(retryable.getCause());
+      var storage =
+          assertThrows(
+              WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException.class,
+              () -> fixtureService.prepareRunOwnedFixture(request, evidence));
+      assertEquals("World fixture storage temporarily unavailable", storage.getMessage());
+      assertNull(storage.getCause());
+      if (sourceStage) {
+        var unavailable =
+            assertThrows(
+                WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException.class,
+                () -> fixtureService.prepareRunOwnedFixture(request, evidence));
+        assertEquals("World fixture storage temporarily unavailable", unavailable.getMessage());
+        assertNull(unavailable.getCause());
+        assertEquals(
+            integrity,
+            assertThrows(
+                DataAccessException.class,
+                () -> fixtureService.prepareRunOwnedFixture(request, evidence)));
+      }
+      assertEquals(
+          nonconnection,
+          assertThrows(
+              DataAccessException.class,
+              () -> fixtureService.prepareRunOwnedFixture(request, evidence)));
+      verifyNoInteractions(association);
+      if (sourceStage) verifyNoInteractions(version);
+    }
+  }
 
   @BeforeEach
   void setUp() {
@@ -196,12 +295,11 @@ class WorldLifecycleCommandServiceImplTest {
     when(worldInstanceRepository.findByTenantIdAndGameInstanceId(42L, 101L))
         .thenAnswer(invocation -> Optional.ofNullable(storedInstance.get()));
     when(worldInstanceRepository.save(any(WorldInstance.class)))
-        .thenAnswer(
-            invocation -> {
-              WorldInstance worldInstance = invocation.getArgument(0);
-              storedInstance.set(worldInstance);
-              return worldInstance;
-            });
+        .thenAnswer(invocation -> {
+          WorldInstance worldInstance = invocation.getArgument(0);
+          storedInstance.set(worldInstance);
+          return worldInstance;
+        });
 
     var prepared =
         service.prepareWorldInstance(
@@ -384,11 +482,10 @@ class WorldLifecycleCommandServiceImplTest {
     RunOwnedWorldLaunchEvidence evidence = mock(RunOwnedWorldLaunchEvidence.class);
     when(provider.isEnabled()).thenReturn(true);
     when(provider.requireAuthenticatedEvidence())
-        .thenAnswer(
-            invocation -> {
-              assertFalse(localTransactionActive.get());
-              return evidence;
-            });
+        .thenAnswer(invocation -> {
+          assertFalse(localTransactionActive.get());
+          return evidence;
+        });
     when(evidence.bindingDigest(any(PreparedWorldInstanceRequest.class), anyLong()))
         .thenReturn("c".repeat(64));
     WorldInstance instance = boundFixtureInstance("PREPARING", 1L);
@@ -565,11 +662,10 @@ class WorldLifecycleCommandServiceImplTest {
     WorldInstance instance = activeWorldInstance();
     stubPersistedWorldInstance(instance);
     when(worldInstanceRepository.hasNonterminalInitialAdmissionBindHold(42L, 101L))
-        .thenAnswer(
-            invocation -> {
-              assertTrue(localTransactionActive.get());
-              return true;
-            });
+        .thenAnswer(invocation -> {
+          assertTrue(localTransactionActive.get());
+          return true;
+        });
 
     IllegalArgumentException error =
         assertThrows(
@@ -595,11 +691,10 @@ class WorldLifecycleCommandServiceImplTest {
     WorldInstance instance = boundFixtureInstance("ACTIVE", 2L);
     stubPersistedWorldInstance(instance);
     when(worldInstanceRepository.hasNonterminalInitialAdmissionBindHold(42L, 101L))
-        .thenAnswer(
-            invocation -> {
-              assertTrue(localTransactionActive.get());
-              return true;
-            });
+        .thenAnswer(invocation -> {
+          assertTrue(localTransactionActive.get());
+          return true;
+        });
 
     IllegalArgumentException error =
         assertThrows(
@@ -726,11 +821,10 @@ class WorldLifecycleCommandServiceImplTest {
         .when(worldEventRepository)
         .deleteByTenantIdAndGameInstanceId(42L, 101L);
     when(entityManagementClient.cleanupRuntimeInstance(42L, 101L, "term-1"))
-        .thenAnswer(
-            invocation -> {
-              assertFalse(localTransactionActive.get());
-              return CleanupRuntimeInstanceResponse.newBuilder().build();
-            });
+        .thenAnswer(invocation -> {
+          assertFalse(localTransactionActive.get());
+          return CleanupRuntimeInstanceResponse.newBuilder().build();
+        });
 
     var snapshot = service.terminateWorldInstance(42L, 101L, 2L, "term-1", "stop");
 
@@ -750,13 +844,12 @@ class WorldLifecycleCommandServiceImplTest {
     WorldInstance instance = activeWorldInstance();
     AtomicReference<WorldInstance> persisted = stubPersistedWorldInstance(instance);
     when(entityManagementClient.cleanupRuntimeInstance(42L, 101L, "term-1"))
-        .thenAnswer(
-            invocation -> {
-              WorldInstance changed = copyWorldInstance(persisted.get());
-              changed.setTerminationRequestId("term-2");
-              persisted.set(changed);
-              return CleanupRuntimeInstanceResponse.newBuilder().build();
-            });
+        .thenAnswer(invocation -> {
+          WorldInstance changed = copyWorldInstance(persisted.get());
+          changed.setTerminationRequestId("term-2");
+          persisted.set(changed);
+          return CleanupRuntimeInstanceResponse.newBuilder().build();
+        });
 
     IllegalArgumentException error =
         assertThrows(
@@ -776,13 +869,12 @@ class WorldLifecycleCommandServiceImplTest {
     WorldInstance instance = activeWorldInstance();
     AtomicReference<WorldInstance> persisted = stubPersistedWorldInstance(instance);
     when(entityManagementClient.cleanupRuntimeInstance(42L, 101L, "term-1"))
-        .thenAnswer(
-            invocation -> {
-              WorldInstance changed = copyWorldInstance(persisted.get());
-              changed.setStatus("ACTIVE");
-              persisted.set(changed);
-              return CleanupRuntimeInstanceResponse.newBuilder().build();
-            });
+        .thenAnswer(invocation -> {
+          WorldInstance changed = copyWorldInstance(persisted.get());
+          changed.setStatus("ACTIVE");
+          persisted.set(changed);
+          return CleanupRuntimeInstanceResponse.newBuilder().build();
+        });
 
     IllegalArgumentException error =
         assertThrows(
@@ -802,15 +894,14 @@ class WorldLifecycleCommandServiceImplTest {
     WorldInstance instance = activeWorldInstance();
     AtomicReference<WorldInstance> persisted = stubPersistedWorldInstance(instance);
     when(entityManagementClient.cleanupRuntimeInstance(42L, 101L, "term-1"))
-        .thenAnswer(
-            invocation -> {
-              WorldInstance completed = copyWorldInstance(persisted.get());
-              completed.setStatus("TERMINATED");
-              completed.setLifecycleEpoch(4L);
-              completed.setTerminatedAt(Instant.parse("2026-09-01T00:00:00Z"));
-              persisted.set(completed);
-              return CleanupRuntimeInstanceResponse.newBuilder().build();
-            });
+        .thenAnswer(invocation -> {
+          WorldInstance completed = copyWorldInstance(persisted.get());
+          completed.setStatus("TERMINATED");
+          completed.setLifecycleEpoch(4L);
+          completed.setTerminatedAt(Instant.parse("2026-09-01T00:00:00Z"));
+          persisted.set(completed);
+          return CleanupRuntimeInstanceResponse.newBuilder().build();
+        });
 
     var snapshot = service.terminateWorldInstance(42L, 101L, 2L, "term-1", "stop");
 
@@ -835,14 +926,13 @@ class WorldLifecycleCommandServiceImplTest {
     when(worldInstanceRepository.findByTenantIdAndGameInstanceIdForUpdate(42L, 101L))
         .thenReturn(Optional.of(instance), Optional.of(terminating));
     when(worldInstanceRepository.save(any(WorldInstance.class)))
-        .thenAnswer(
-            invocation -> {
-              WorldInstance submitted = invocation.getArgument(0);
-              if ("TERMINATED".equals(submitted.getStatus())) {
-                throw new IllegalStateException("stale write for world_instance");
-              }
-              return submitted;
-            });
+        .thenAnswer(invocation -> {
+          WorldInstance submitted = invocation.getArgument(0);
+          if ("TERMINATED".equals(submitted.getStatus())) {
+            throw new IllegalStateException("stale write for world_instance");
+          }
+          return submitted;
+        });
 
     IllegalStateException error =
         assertThrows(
@@ -1079,13 +1169,12 @@ class WorldLifecycleCommandServiceImplTest {
     when(worldInstanceRepository.findByTenantIdAndGameInstanceIdForUpdate(42L, 101L))
         .thenAnswer(invocation -> Optional.ofNullable(persisted.get()));
     when(worldInstanceRepository.save(any(WorldInstance.class)))
-        .thenAnswer(
-            invocation -> {
-              WorldInstance submitted = invocation.getArgument(0);
-              submitted.setId(101L);
-              persisted.set(copyWorldInstance(submitted));
-              return submitted;
-            });
+        .thenAnswer(invocation -> {
+          WorldInstance submitted = invocation.getArgument(0);
+          submitted.setId(101L);
+          persisted.set(copyWorldInstance(submitted));
+          return submitted;
+        });
     WorldLifecycleCommandServiceImpl fixtureService = fixtureService(provider);
     PreparedWorldInstanceRequest request = ordinaryPreparedRequest();
 
@@ -1197,13 +1286,12 @@ class WorldLifecycleCommandServiceImplTest {
     when(worldInstanceRepository.findByTenantIdAndGameInstanceIdForUpdate(42L, 101L))
         .thenAnswer(invocation -> Optional.of(copyWorldInstance(persisted.get())));
     when(worldInstanceRepository.save(any(WorldInstance.class)))
-        .thenAnswer(
-            invocation -> {
-              WorldInstance submitted = invocation.getArgument(0);
-              submitted.setRowVersion(submitted.getRowVersion() + 1L);
-              persisted.set(copyWorldInstance(submitted));
-              return copyWorldInstance(submitted);
-            });
+        .thenAnswer(invocation -> {
+          WorldInstance submitted = invocation.getArgument(0);
+          submitted.setRowVersion(submitted.getRowVersion() + 1L);
+          persisted.set(copyWorldInstance(submitted));
+          return copyWorldInstance(submitted);
+        });
     WorldLifecycleCommandServiceImpl fixtureService = fixtureService(provider);
 
     var active = fixtureService.activatePreparedWorldInstance(42L, 101L, 1L);
@@ -1382,40 +1470,37 @@ class WorldLifecycleCommandServiceImplTest {
         new AtomicReference<>(copyWorldInstance(initiallyLoaded));
     AtomicBoolean firstFind = new AtomicBoolean(true);
     when(worldInstanceRepository.findByTenantIdAndGameInstanceId(42L, 101L))
-        .thenAnswer(
-            invocation -> {
-              if (localTransactionActive.get()) {
-                worldInstanceReadInLocalTransaction.set(true);
-              }
-              if (firstFind.compareAndSet(true, false)) {
-                return Optional.of(initiallyLoaded);
-              }
-              return Optional.of(copyWorldInstance(persisted.get()));
-            });
+        .thenAnswer(invocation -> {
+          if (localTransactionActive.get()) {
+            worldInstanceReadInLocalTransaction.set(true);
+          }
+          if (firstFind.compareAndSet(true, false)) {
+            return Optional.of(initiallyLoaded);
+          }
+          return Optional.of(copyWorldInstance(persisted.get()));
+        });
     AtomicBoolean firstLockedFind = new AtomicBoolean(true);
     when(worldInstanceRepository.findByTenantIdAndGameInstanceIdForUpdate(42L, 101L))
-        .thenAnswer(
-            invocation -> {
-              if (localTransactionActive.get()) {
-                worldInstanceReadInLocalTransaction.set(true);
-              }
-              return firstLockedFind.compareAndSet(true, false)
-                  ? Optional.of(initiallyLoaded)
-                  : Optional.of(copyWorldInstance(persisted.get()));
-            });
+        .thenAnswer(invocation -> {
+          if (localTransactionActive.get()) {
+            worldInstanceReadInLocalTransaction.set(true);
+          }
+          return firstLockedFind.compareAndSet(true, false)
+              ? Optional.of(initiallyLoaded)
+              : Optional.of(copyWorldInstance(persisted.get()));
+        });
     when(worldInstanceRepository.save(any(WorldInstance.class)))
-        .thenAnswer(
-            invocation -> {
-              WorldInstance submitted = invocation.getArgument(0);
-              if ("TERMINATED".equals(submitted.getStatus())) {
-                assertTrue(localTransactionActive.get());
-              }
-              WorldInstance saved = copyWorldInstance(submitted);
-              long rowVersion = submitted.getRowVersion() == null ? 0L : submitted.getRowVersion();
-              saved.setRowVersion(rowVersion + 1L);
-              persisted.set(saved);
-              return copyWorldInstance(saved);
-            });
+        .thenAnswer(invocation -> {
+          WorldInstance submitted = invocation.getArgument(0);
+          if ("TERMINATED".equals(submitted.getStatus())) {
+            assertTrue(localTransactionActive.get());
+          }
+          WorldInstance saved = copyWorldInstance(submitted);
+          long rowVersion = submitted.getRowVersion() == null ? 0L : submitted.getRowVersion();
+          saved.setRowVersion(rowVersion + 1L);
+          persisted.set(saved);
+          return copyWorldInstance(saved);
+        });
     return persisted;
   }
 

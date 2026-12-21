@@ -26,6 +26,11 @@ public final class AccountRecentReauthenticationRepository {
     this.dsl = Objects.requireNonNull(dsl, "Account reauthentication SQL owner is required");
   }
 
+  Instant billingWallClock() {
+    requireWritableTransaction();
+    return dsl.fetchSingle("SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant();
+  }
+
   void lockRequest(UUID requestId) {
     requireWritableTransaction();
     lockIdentity("recent-reauth-request", requestId);

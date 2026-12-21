@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
@@ -27,6 +28,7 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -39,6 +41,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
+  @TempDir Path invoiceCheckoutDirectory;
+
   @Container
   private static final PostgreSQLContainer<?> POSTGRES =
       new PostgreSQLContainer<>(TestContainerImages.postgres());
@@ -256,6 +260,11 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
     assertThat(retainedDemoEventRow).isNotNull();
     byte[] retainedDemoEvent = retainedDemoEventRow.get(0, byte[].class);
 
+    f.awaitFirstInvoice();
+    SourceSelection awaiting = c.select();
+    assertThat(awaiting.kind()).isEqualTo(SourceKind.NON_PAID_DEMO);
+    assertThat(oldSelection.matches(awaiting.checkpoint())).isTrue();
+
     UUID paidRequest = c.activatePaid();
     int providerReads = f.transport().reads();
     SourceSelection paid = c.select();
@@ -306,28 +315,25 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
     SourceSelection original = c.select();
 
     // These corruptions cannot become committed source states under the production guards.
-    assertSqlState23514(
-        () ->
-            f.dsl()
-                .execute(
-                    "UPDATE account_tenant_entitlement_outbox_events SET payload = ? WHERE tenant_uuid = ?",
-                    "{\"schemaVersion\":\"unknown-source/v1\"}"
-                        .getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                    f.tenantId()));
-    assertSqlState23514(
-        () ->
-            f.dsl()
-                .execute(
-                    "UPDATE account_tenant_authority_source_records SET tenant_billing_event_digest = ? WHERE tenant_uuid = ?",
-                    "sha256:" + "f".repeat(64),
-                    f.tenantId()));
-    assertSqlState23514(
-        () ->
-            f.dsl()
-                .execute(
-                    "UPDATE subscription_lifecycle_receipts SET receipt_payload = ? WHERE tenant_id = ?",
-                    new byte[] {'{', '}'},
-                    f.tenantId()));
+    assertSqlState23514(() ->
+        f.dsl()
+            .execute(
+                "UPDATE account_tenant_entitlement_outbox_events SET payload = ? WHERE tenant_uuid = ?",
+                "{\"schemaVersion\":\"unknown-source/v1\"}"
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                f.tenantId()));
+    assertSqlState23514(() ->
+        f.dsl()
+            .execute(
+                "UPDATE account_tenant_authority_source_records SET tenant_billing_event_digest = ? WHERE tenant_uuid = ?",
+                "sha256:" + "f".repeat(64),
+                f.tenantId()));
+    assertSqlState23514(() ->
+        f.dsl()
+            .execute(
+                "UPDATE subscription_lifecycle_receipts SET receipt_payload = ? WHERE tenant_id = ?",
+                new byte[] {'{', '}'},
+                f.tenantId()));
 
     SourceSelection unchanged = c.select();
     assertThat(unchanged.kind()).isEqualTo(SourceKind.PAID_HOSTING);
@@ -358,11 +364,10 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
     var checkpoint =
         Objects.requireNonNull(
             f.transaction()
-                .execute(
-                    status ->
-                        new AccountAuthorityOutboxRepository(f.dsl())
-                            .readCheckpoint(TenantAuthorityEventV1Codec.streamKey(f.tenantId()))
-                            .orElseThrow()));
+                .execute(status ->
+                    new AccountAuthorityOutboxRepository(f.dsl())
+                        .readCheckpoint(TenantAuthorityEventV1Codec.streamKey(f.tenantId()))
+                        .orElseThrow()));
     assertThat(selected.checkpoint().outboxSequence()).isEqualTo(checkpoint.outboxSequence());
     assertThat(selected.checkpoint().eventId().toString()).isEqualTo(checkpoint.sourceEventId());
     assertThat(selected.checkpoint().eventDigest()).isEqualTo(checkpoint.sourceEventDigest());
@@ -396,7 +401,7 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
     throw new AssertionError("Expected PostgreSQL guard refusal", failure);
   }
 
-  private static Context context() {
+  private Context context() {
     String schema = "source_selection_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -410,7 +415,9 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
         .locations("classpath:db/migration", "classpath:db/migration/saga")
         .load()
         .migrate();
-    var f = CanonicalHostingSubscriptionTestFixture.create(source);
+    var f =
+        CanonicalHostingSubscriptionTestFixture.create(source)
+            .withCheckoutDirectory(invoiceCheckoutDirectory);
     var identities = new FreshTenantIdentityAssociationRepository(f.dsl(), "prod");
     var generations = new AccountAuthorityGenerationRepository(f.dsl());
     var billing = new AccountTenantEntitlementOutboxRepository(f.dsl());

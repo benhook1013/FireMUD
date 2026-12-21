@@ -18,7 +18,6 @@ import net.firedevops.firemud.common.account.auth.AccountControlUiAuthentication
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -41,7 +40,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Container
-  static GenericContainer<?> credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
 
   @TempDir Path temporary;
 
@@ -53,9 +53,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
     assertNoMembership(fixture, account);
 
     var passwordIdentity =
-        fixture.tx(
-            () ->
-                fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
+        fixture.tx(() ->
+            fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
     assertThat(passwordIdentity.accountId()).isEqualTo(account.getAccountUuid());
     assertThat(passwordIdentity.accountId()).isNotEqualTo(fixture.account.getAccountUuid());
     fixture.installGlobalOtp(account, OTP);
@@ -87,6 +86,7 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
           AccountControlUiOwnerSourcesFixture.withPeer(
               AccountControlUiOwnerSourcesFixture.CALLER)) {
         for (int attempt = 0; attempt < 2; attempt++) {
+          abuse.awaitAdmissionWindowHeadroom();
           assertThatThrownBy(() -> fixture.service.issueAccount(request))
               .isInstanceOf(
                   AccountPlatformRestrictionOperationRepository
@@ -104,10 +104,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
       // consumed it.
       assertThat(
               fixture
-                  .tx(
-                      () ->
-                          fixture.primary.authenticateControlUiPrimaryIdentity(
-                              account.getEmail(), OTP))
+                  .tx(() ->
+                      fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), OTP))
                   .accountId())
           .isEqualTo(account.getAccountUuid());
       assertThat(fixture.challenges.findByAccountId(account.getId())).isEmpty();
@@ -149,12 +147,9 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
           .isInstanceOf(
               AccountPlatformRestrictionOperationRepository.OwnerAuthorizationUnresolvedException
                   .class);
-      assertThatThrownBy(
-              () ->
-                  fixture.tx(
-                      () ->
-                          fixture.restrictionOperations.readCurrent(
-                              account.getAccountUuid(), category)))
+      assertThatThrownBy(() ->
+              fixture.tx(() ->
+                  fixture.restrictionOperations.readCurrent(account.getAccountUuid(), category)))
           .isInstanceOf(
               AccountPlatformRestrictionOperationRepository
                   .RestrictionProjectionUnavailableException.class);
@@ -178,9 +173,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
     var fixture = fixture();
     var account = fixture.createGlobalAccount(PASSWORD);
     var identity =
-        fixture.tx(
-            () ->
-                fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
+        fixture.tx(() ->
+            fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
 
     assertThatThrownBy(
             () -> fixture.tx(() -> fixture.authority.captureAccount(identity.accountId())))

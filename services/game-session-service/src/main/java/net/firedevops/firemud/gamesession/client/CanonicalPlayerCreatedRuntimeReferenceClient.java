@@ -1,6 +1,9 @@
 package net.firedevops.firemud.gamesession.client;
 
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.UUID;
@@ -17,6 +20,7 @@ import net.firedevops.firemud.entitymanagement.v1.CanonicalPlayerCreatedRuntimeR
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.PlayerCreatedActorRuntimeReferenceResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 
 /** Passive historical PLAYER_CREATED projection reader; this reference grants no admission. */
@@ -75,23 +79,64 @@ public final class CanonicalPlayerCreatedRuntimeReferenceClient
 
   /** Reads an existing Entity projection without allocating, repairing, or renewing it. */
   public RuntimeActorReference read(PlayerCreatedActorRuntimeReferenceRequest request) {
+    return read(request, null);
+  }
+
+  /** Reads exact Entity evidence within the receiving operation's remaining deadline. */
+  public RuntimeActorReference read(
+      PlayerCreatedActorRuntimeReferenceRequest request, Deadline operationDeadline) {
     requireNoAmbientSql("PLAYER_CREATED runtime reference RPC requires no ambient SQL");
     requireRequest(request, namespace);
+    var ambientDeadline = Context.current().getDeadline();
+    if ((ambientDeadline != null && ambientDeadline.isExpired())
+        || (operationDeadline != null && operationDeadline.isExpired())) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
+    var transportDeadline =
+        operationDeadline == null
+            ? Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            : OperationDeadline.capGrpcDeadline(
+                operationDeadline, CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+    final Deadline effectiveDeadline;
+    try {
+      effectiveDeadline =
+          ambientDeadline == null ? transportDeadline : transportDeadline.minimum(ambientDeadline);
+    } catch (AssertionError differentTickers) {
+      // An ambient Context stays attached for cancellation. gRPC cannot compare a foreign ticker
+      // on that Context to the transport deadline, so refuse before selecting a stub.
+      throw Status.DEADLINE_EXCEEDED
+          .withDescription("Runtime reference requires a transport-compatible ambient deadline")
+          .asRuntimeException();
+    }
     var response =
-        requireInitializedStub("Entity PLAYER_CREATED runtime reference client is unavailable")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .withMaxInboundMessageSize(
-                CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_RESPONSE_BYTES)
-            .withMaxOutboundMessageSize(
-                CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_REQUEST_BYTES)
-            .readPlayerCreatedActorRuntimeReference(request);
+        withPublishedInitializedStub(
+            "Entity PLAYER_CREATED runtime reference client is unavailable",
+            stub -> {
+              if (effectiveDeadline.isExpired()
+                  || (ambientDeadline != null && ambientDeadline.isExpired())
+                  || (operationDeadline != null && operationDeadline.isExpired())) {
+                throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+              }
+              return stub.withDeadline(effectiveDeadline)
+                  .withMaxInboundMessageSize(
+                      CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_RESPONSE_BYTES)
+                  .withMaxOutboundMessageSize(
+                      CanonicalPlayerCreatedRuntimeReferenceEvidence.MAX_REQUEST_BYTES)
+                  .readPlayerCreatedActorRuntimeReference(request);
+            });
     try {
       CanonicalPlayerCreatedRuntimeReferenceEvidence.requireResponse(request, response);
     } catch (IllegalArgumentException malformed) {
       throw new IllegalStateException(
           "Entity PLAYER_CREATED runtime reference response is invalid", malformed);
     }
-    return new RuntimeActorReference(namespace, response);
+    var reference = new RuntimeActorReference(namespace, response);
+    if (effectiveDeadline.isExpired()
+        || (ambientDeadline != null && ambientDeadline.isExpired())
+        || (operationDeadline != null && operationDeadline.isExpired())) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
+    return reference;
   }
 
   private static void requireRequest(

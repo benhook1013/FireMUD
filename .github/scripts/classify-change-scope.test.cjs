@@ -109,6 +109,27 @@ test("service docs never suppress shared runtime, toolchain, or workflow inputs"
   }
 });
 
+test("stacked PRs check only directly changed modules for shared paths", () => {
+  for (const [paths, modules] of [
+    [["services/common-platform-core/src/main/java/example/Shared.java"], ["common-platform-core"]],
+    [["protos/world-management/v1/world.proto", "services/game-session-service/src/main/java/A.java"],
+      ["world-management-service", "game-session-service", "account-service"]],
+    [["protos/spring-cloud-gateway/v1/gateway.proto"], ["spring-cloud-gateway"]],
+    [[".github/workflows/ci.yml"], []],
+  ]) {
+    const result = classifyChangeScope(paths, { stacked: true });
+    assert.equal(result.runAll, false, paths[0]);
+    assert.deepEqual(result.affectedModules, modules, paths[0]);
+    // The same paths keep complete proof once the PR targets develop or main.
+    assert.equal(classifyChangeScope(paths).runAll, true, paths[0]);
+  }
+  for (const path of ["gradle/libs.versions.toml", "protos/shared/v1/common.proto", "build.gradle.kts",
+    "services/common-library/x.java"]) {
+    assert.equal(classifyChangeScope([path], { stacked: true }).runAll, true, path);
+  }
+  assert.equal(classifyChangeScope(["protos/world-management/v1/world.proto"], { stacked: true, forceAll: true }).runAll, true);
+});
+
 test("forced and incomplete service-documentation inventories retain complete proof", async () => {
   const path = "services/common-platform-core/README.md";
   const forced = classifyChangeScope([path], { forceAll: true });
@@ -515,6 +536,7 @@ test("GitHub shared paths force the complete path", async () => {
 test("GitHub unknown service paths force the complete path", async () => {
   for (const path of [
     "services/unknown-service",
+    "services/unknown-service/README.md",
     "services/unknown-service/src/main.java",
   ]) {
     const result = await classifyGithubFiles([path], 1);
@@ -533,7 +555,18 @@ test("shared modules force every Gradle module, including common-temporal", () =
 
   assert.equal(result.runAll, true);
   assert.deepEqual(result.affectedModules, ALL_MODULES);
-  assert.deepEqual(result.bootableModules, ALL_SERVICES.concat("hosted-environment-identity-controller"));
+  assert.deepEqual(result.bootableModules, ALL_SERVICES.concat("recovery-controller-service", "hosted-environment-identity-controller"));
+});
+
+test("shared modules force every Gradle module, including common-redis-contracts", () => {
+  const result = classifyChangeScope([
+    "services/common-redis-contracts/src/main/java/example/RedisContract.java",
+  ]);
+
+  assert.equal(result.runAll, true);
+  assert.ok(result.affectedModules.includes("common-redis-contracts"));
+  assert.deepEqual(result.affectedModules, ALL_MODULES);
+  assert.deepEqual(result.bootableModules, ALL_SERVICES.concat("recovery-controller-service", "hosted-environment-identity-controller"));
 });
 
 test("controller and load-testing changes receive their own module checks", () => {
@@ -598,4 +631,16 @@ test("GitHub malformed file entries fail closed to the complete path", async () 
     assert.equal(result.runAll, true, JSON.stringify(file));
     assert.deepEqual(result.affectedModules, ALL_MODULES, JSON.stringify(file));
   }
+});
+
+
+test("source-only recovery controller is validated without joining runtime services", () => {
+  const result = classifyChangeScope([
+    "services/recovery-controller-service/src/main/java/example/Controller.java",
+  ]);
+  assert.equal(result.runAll, false);
+  assert.deepEqual(result.affectedServices, []);
+  assert.deepEqual(result.affectedModules, ["recovery-controller-service"]);
+  assert.deepEqual(result.bootableModules, ["recovery-controller-service"]);
+  assert.equal(ALL_SERVICES.includes("recovery-controller-service"), false);
 });
