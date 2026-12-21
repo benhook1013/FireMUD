@@ -442,6 +442,17 @@ message GetLaunchDescriptorRequest {
   string control_plane_request_id = 4;
   string expected_request_digest = 5;
   string expected_result_digest = 6;
+  // Only GetCompleteLaunchBinding uses this original pending World-operation selector.
+  WorldPendingLaunchReadScope world_pending_operation = 7;
+}
+message WorldPendingLaunchReadScope {
+  string game_instance_uuid = 1;
+  string launch_descriptor_id = 2;
+  string release_attestation_evidence_digest = 3;
+  bytes post_authorization_execution_tuple = 4;
+  string owner_mutation_id = 5;
+  string owner_attempt_id = 6;
+  int64 owner_fence = 7;
 }
 
 message GetLaunchDescriptorResponse {

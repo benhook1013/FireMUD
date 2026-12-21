@@ -224,6 +224,27 @@ public class AccountAuthorityGenerationRepository {
       UUID accountId,
       Collection<UUID> tenantIds,
       Collection<UUID> membershipTenantIds) {
+    return readCompositeSnapshot(issuerId, accountId, tenantIds, membershipTenantIds, null);
+  }
+
+  /**
+   * Establishes the exact never-joined membership baseline inside the first-JOIN owner transaction.
+   * The owner must have already verified the pending operation, staged membership, role snapshot
+   * and never-joined pair; this does not advance or reset any existing authority.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public CompositeSnapshot establishFirstJoinMembershipBaseline(
+      String issuerId, UUID accountId, UUID tenantId) {
+    return readCompositeSnapshot(
+        issuerId, accountId, List.of(tenantId), List.of(tenantId), tenantId);
+  }
+
+  private CompositeSnapshot readCompositeSnapshot(
+      String issuerId,
+      UUID accountId,
+      Collection<UUID> tenantIds,
+      Collection<UUID> membershipTenantIds,
+      UUID firstJoinTenantId) {
     AuthorityScope issuerScope = AuthorityScope.issuer(issuerId);
     AuthorityScope accountScope = AuthorityScope.account(accountId);
     List<UUID> tenants = sortedDistinct(tenantIds, "tenant authority scopes");
@@ -242,7 +263,19 @@ public class AccountAuthorityGenerationRepository {
     }
     List<ScopeState> membershipStates = new ArrayList<>();
     for (UUID tenantId : memberships) {
-      membershipStates.add(readScopeState(AuthorityScope.membership(accountId, tenantId), true));
+      AuthorityScope membershipScope = AuthorityScope.membership(accountId, tenantId);
+      if (tenantId.equals(firstJoinTenantId)) {
+        dsl.execute(
+            "INSERT INTO "
+                + GENERATION_TABLE
+                + " (scope_kind, issuer_id, account_uuid, tenant_uuid, generation, source_version) "
+                + "VALUES ('MEMBERSHIP', NULL, ?, ?, 1, 1) "
+                + "ON CONFLICT (account_uuid, tenant_uuid) WHERE scope_kind = 'MEMBERSHIP' "
+                + "DO NOTHING",
+            accountId,
+            tenantId);
+      }
+      membershipStates.add(readScopeState(membershipScope, true));
     }
     return new CompositeSnapshot(issuer, account, tenantStates, membershipStates, fence);
   }

@@ -57,6 +57,12 @@ public final class WorldCanonicalInstancePreparationAssemblyService {
    * immutable owner readbacks. It never calls a World claim, bind, accept, or capture operation.
    */
   public WorldCanonicalInstancePreparation.Input assemble(Selector selector) {
+    return assemble(selector, null);
+  }
+
+  public WorldCanonicalInstancePreparation.Input assemble(
+      Selector selector,
+      CanonicalGameInstanceLaunchAssociationReadEvidence.OriginalOperation original) {
     Objects.requireNonNull(selector, "selector");
     requireNoAmbientTransaction();
 
@@ -116,7 +122,13 @@ public final class WorldCanonicalInstancePreparationAssemblyService {
     WorldCanonicalInstancePreparation.requireExactReleaseGraph(release, topologyPlan);
 
     // Independently authenticate the complete immutable descriptor/release pair with Game Design.
-    GetLaunchDescriptorRequest gameDesignReadRequest = gameDesignReadRequest(launchBinding);
+    GetLaunchDescriptorRequest gameDesignReadRequest =
+        WorldPendingLaunchReadRequest.bind(
+            gameDesignReadRequest(launchBinding),
+            selector.canonicalGameInstanceId(),
+            descriptor.launchDescriptorId(),
+            release.evidenceDigest(),
+            original);
     CompleteLaunchBindingEvidence gameDesignBinding =
         gameDesignClient.getComplete(gameDesignReadRequest);
     requireSameCompletePair(launchBinding.evidence(), gameDesignBinding);
