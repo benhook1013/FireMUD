@@ -11,6 +11,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Immutable, closed Account issuer-source snapshot evidence. Shape validation alone does not
@@ -31,6 +32,8 @@ public record AccountIssuerSourceSnapshotEvidence(
   public static final String ISSUER_STREAM_KEY =
       AccountAuthoritySourceEventV1Codec.EVENT_STREAM_PREFIX + "issuer/" + ISSUER_ID;
   public static final int MAX_SOURCE_EVENT_BYTES = 64 * 1024;
+  public static final String PROJECTION_SCHEMA = "account-auth-issuer-generation-projection/v1";
+  private static final JsonMapper PROJECTION_JSON = JsonMapper.builder().build();
 
   private static final UUID NIL_UUID = new UUID(0L, 0L);
   private static final Pattern POSITIVE_DECIMAL = Pattern.compile("[1-9][0-9]*");
@@ -84,6 +87,47 @@ public record AccountIssuerSourceSnapshotEvidence(
   /** Returns fresh UTF-8 storage on every call so callers cannot mutate retained evidence. */
   public Optional<byte[]> sourceEventBytes() {
     return sourceEvent.map(value -> strictUtf8(value, "sourceEvent"));
+  }
+
+  /** Stable issuer checkpoint bytes, independent of transport and reconciliation identity. */
+  public byte[] canonicalProjectionUtf8() {
+    var event =
+        sourceEvent.map(value ->
+            (AccountAuthoritySourceEventV1Codec.IssuerEvent)
+                AccountAuthoritySourceEventV1Codec.verify(value));
+    return encodeProjection(
+            issuerId,
+            issuerAuthGeneration,
+            sourceVersion,
+            outboxStreamKey,
+            lastCommittedOutboxSequence,
+            event.map(AccountAuthoritySourceEventV1Codec.IssuerEvent::eventId),
+            event.map(AccountAuthoritySourceEventV1Codec.IssuerEvent::eventDigest),
+            sourceEvent)
+        .getBytes(StandardCharsets.UTF_8);
+  }
+
+  /** Serializes already verified Account issuer projection fields in their original field order. */
+  public static String encodeProjection(
+      String issuerId,
+      String generation,
+      String sourceVersion,
+      String stream,
+      String sequence,
+      Optional<String> eventId,
+      Optional<String> eventDigest,
+      Optional<String> event) {
+    var projection = PROJECTION_JSON.createObjectNode();
+    projection.put("schemaVersion", PROJECTION_SCHEMA);
+    projection.put("issuerId", issuerId);
+    projection.put("issuerAuthGeneration", generation);
+    projection.put("sourceVersion", sourceVersion);
+    projection.put("outboxStreamKey", stream);
+    projection.put("lastAppliedSourceOutboxSequence", sequence);
+    eventId.ifPresent(value -> projection.put("lastAppliedSourceEventId", value));
+    eventDigest.ifPresent(value -> projection.put("lastAppliedSourceEventDigest", value));
+    event.ifPresent(value -> projection.put("sourceEvent", value));
+    return PROJECTION_JSON.writeValueAsString(projection);
   }
 
   public static void validateCallerWorkload(String targetNamespace, String callerWorkload) {

@@ -1,10 +1,14 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.lettuce.core.RedisClient;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapRepository.TrustedAccountIssuerCheckpoint;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapRepository.TrustedLayoutDescriptor;
 import org.jooq.DSLContext;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -26,6 +30,30 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     this.partitionRedisOwner = Objects.requireNonNull(partitionRedisOwner, "partitionRedisOwner");
     this.currentStateSource = Objects.requireNonNull(currentStateSource, "currentStateSource");
+  }
+
+  /** Installs from the real Account read and a separately supplied deployment-authorized layout. */
+  static CanonicalGameplayIssuerInstalledAnchor installFromCurrentSources(
+      DSLContext dsl,
+      RedisClient redis,
+      RedisScriptCatalog scripts,
+      TrustedLayoutDescriptor layout,
+      CanonicalGameplayAccountIssuerStateSource source) {
+    requireNoAmbientTransaction();
+    var current = source.readFreshCurrentState();
+    var checkpoint = current.accountCheckpoint();
+    var operation =
+        new CanonicalGameplayIssuerLayoutBootstrapRepository(dsl)
+            .beginInitialBootstrapIntent(
+                source.requestId(),
+                layout,
+                new TrustedAccountIssuerCheckpoint(
+                    checkpoint.issuerId(), checkpoint.issuerAuthGeneration(),
+                    checkpoint.exactCheckpointBytes(), checkpoint.latestIssuerEventBytes()));
+    var partitionOwner =
+        new CanonicalGameplayIssuerBootstrapPartitionRedisOwner(redis, scripts, source);
+    return new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, source)
+        .completeInitialBootstrap(operation.operationId(), operation.requestId());
   }
 
   /**

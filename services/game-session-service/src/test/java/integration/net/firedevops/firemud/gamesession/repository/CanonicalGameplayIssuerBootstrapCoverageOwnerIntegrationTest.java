@@ -3,6 +3,12 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.grpc.ServerInterceptors;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
+import io.grpc.stub.StreamObserver;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -12,6 +18,7 @@ import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -21,13 +28,28 @@ import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.account.v1.AccountIssuerAuthoritySourceServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountIssuerAuthoritySourceSnapshot;
+import net.firedevops.firemud.account.v1.ReadCurrentIssuerAuthoritySourceRequest;
+import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySourceClient;
+import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotEvidence;
+import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotGrpcCodec;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.binding.CanonicalIssuerPartitionReservation;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
 import org.jooq.Record;
@@ -36,6 +58,7 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -103,6 +126,119 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
     if (ownerClient != null) ownerClient.shutdown(Duration.ZERO, Duration.ofSeconds(2));
     if (administrator != null) administrator.shutdown(Duration.ZERO, Duration.ofSeconds(2));
     for (TestSchema schema : schemas) dropSchema(schema.schema());
+  }
+
+  @Test
+  void accountMtlsSnapshotFeedsTheActualIssuerBootstrap(@TempDir Path directory) throws Exception {
+    String namespace = "issuer-coverage";
+    String caller = "spiffe://firemud/ns/" + namespace + "/sa/game-session-service";
+    var pki =
+        LoopbackMtlsTestPki.createInProcess(
+            "Issuer bootstrap Account read",
+            new IdentitySpec(
+                "account", "spiffe://firemud/ns/" + namespace + "/sa/account-service", true),
+            new IdentitySpec("game-session", caller, false));
+    UUID requestId = UUID.randomUUID();
+    var request =
+        new AccountIssuerSourceSnapshotGrpcCodec.ReadRequest(
+            requestId, namespace, ISSUER, Optional.empty());
+    var snapshot =
+        new AccountIssuerSourceSnapshotEvidence(
+            requestId,
+            namespace,
+            caller,
+            ISSUER,
+            "1",
+            "1",
+            AccountIssuerSourceSnapshotEvidence.ISSUER_STREAM_KEY,
+            "0",
+            Optional.empty());
+    var calls = new AtomicInteger();
+    var service =
+        new AccountIssuerAuthoritySourceServiceGrpc.AccountIssuerAuthoritySourceServiceImplBase() {
+          @Override
+          public void readCurrentIssuerAuthoritySource(
+              ReadCurrentIssuerAuthoritySourceRequest wire,
+              StreamObserver<AccountIssuerAuthoritySourceSnapshot> observer) {
+            var peer = GrpcPeerIdentity.current();
+            var read =
+                AccountIssuerSourceSnapshotGrpcCodec.fromRequest(wire, namespace, peer.uri());
+            calls.incrementAndGet();
+            observer.onNext(
+                AccountIssuerSourceSnapshotGrpcCodec.toResponse(snapshot, read, peer.uri()));
+            observer.onCompleted();
+          }
+        };
+    var server =
+        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+            .sslContext(
+                GrpcSslContexts.configure(
+                        SslContextBuilder.forServer(pki.keyManagerFactory(pki.identity("account"))))
+                    .trustManager(pki.trustManagerFactory())
+                    .clientAuth(ClientAuth.REQUIRE)
+                    .build())
+            .addService(ServerInterceptors.intercept(service, new GrpcPeerIdentityInterceptor()))
+            .build()
+            .start();
+    try {
+      var endpoints = new ServiceEndpointsProperties();
+      endpoints.setAccountService("127.0.0.1:" + server.getPort());
+      try (var client =
+          new AccountIssuerAuthoritySourceClient(
+              endpoints,
+              pki.clientProperties(directory, pki.identity("game-session")),
+              new GrpcChannelFactory(),
+              namespace)) {
+        client.init();
+        // The actual bootstrap owner and stores run below. The Account service response and
+        // deployment publisher are controlled inputs across the physical mTLS transport.
+        TestSchema schema = newTestSchemaAtVersion("gs_issuer_account_", "1030");
+        schemas.add(schema);
+        establishActualLegacyDisposition(schema.dsl());
+        migrateRemaining(schema);
+        var incarnation = stableIncarnation("account-source");
+        var changed = new AtomicBoolean(true);
+        var observations = new AtomicInteger();
+        var source =
+            new CanonicalGameplayAccountIssuerStateSource(
+                client,
+                request,
+                (issuerId, deadline) -> {
+                  assertThat(issuerId).isEqualTo(ISSUER);
+                  return changed.get() && observations.incrementAndGet() == 2
+                      ? changedIncarnation(incarnation)
+                      : incarnation;
+                });
+        var layout = descriptor(BigInteger.TWO, PARTITION_CAPACITY);
+        var scripts =
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution()));
+
+        assertThatThrownBy(() ->
+                CanonicalGameplayIssuerBootstrapCoverageOwner.installFromCurrentSources(
+                    schema.dsl(), ownerClient, scripts, layout, source))
+            .hasMessage("Issuer Redis incarnation changed during Account read");
+        assertThat(
+                schema
+                    .dsl()
+                    .fetchCount(DSL.table("game_session_canonical_issuer_layout_bootstrap_intent")))
+            .isZero();
+
+        changed.set(false);
+        var anchor =
+            CanonicalGameplayIssuerBootstrapCoverageOwner.installFromCurrentSources(
+                schema.dsl(), ownerClient, scripts, layout, source);
+        assertThat(anchor.bootstrapRequestId()).isEqualTo(requestId);
+        assertThat(anchor.sourceCheckpointBytes())
+            .containsExactly(snapshot.canonicalProjectionUtf8());
+        assertThat(anchor.sourceEventBytes()).isNull();
+        assertThat(anchor.partitionProofCount()).isEqualTo(2);
+        assertThat(anchor.physicalBindingCount()).isZero();
+        assertThat(calls.get()).isGreaterThan(2);
+      }
+    } finally {
+      server.shutdownNow().awaitTermination(10, TimeUnit.SECONDS);
+    }
   }
 
   @Test

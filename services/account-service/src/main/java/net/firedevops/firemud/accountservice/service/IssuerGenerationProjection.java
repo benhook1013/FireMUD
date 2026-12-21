@@ -9,6 +9,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository.CurrentSourceEvidence;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec.IssuerEvent;
+import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotEvidence;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -26,7 +27,7 @@ public record IssuerGenerationProjection(
     Optional<String> lastAppliedSourceEventId,
     Optional<String> lastAppliedSourceEventDigest,
     Optional<String> sourceEvent) {
-  public static final String SCHEMA_VERSION = "account-auth-issuer-generation-projection/v1";
+  public static final String SCHEMA_VERSION = AccountIssuerSourceSnapshotEvidence.PROJECTION_SCHEMA;
   public static final String KEY_PREFIX = "session:auth:generation:issuer:";
   private static final String STREAM =
       "account:auth-authority:v1:issuer/" + GameSessionAccountDelegationProfile.ISSUER;
@@ -213,22 +214,15 @@ public record IssuerGenerationProjection(
   }
 
   public String toJson() {
-    ObjectNode object = JSON.createObjectNode();
-    object.put("schemaVersion", SCHEMA_VERSION);
-    object.put("issuerId", issuerId);
-    object.put("issuerAuthGeneration", issuerAuthGeneration);
-    object.put("sourceVersion", sourceVersion);
-    object.put("outboxStreamKey", outboxStreamKey);
-    object.put("lastAppliedSourceOutboxSequence", lastAppliedSourceOutboxSequence);
-    lastAppliedSourceEventId.ifPresent(value -> object.put("lastAppliedSourceEventId", value));
-    lastAppliedSourceEventDigest.ifPresent(
-        value -> object.put("lastAppliedSourceEventDigest", value));
-    sourceEvent.ifPresent(value -> object.put("sourceEvent", value));
-    try {
-      return JSON.writeValueAsString(object);
-    } catch (tools.jackson.core.JacksonException failure) {
-      throw new IllegalStateException("Issuer projection cannot be serialized", failure);
-    }
+    return AccountIssuerSourceSnapshotEvidence.encodeProjection(
+        issuerId,
+        issuerAuthGeneration,
+        sourceVersion,
+        outboxStreamKey,
+        lastAppliedSourceOutboxSequence,
+        lastAppliedSourceEventId,
+        lastAppliedSourceEventDigest,
+        sourceEvent);
   }
 
   public String key() {
