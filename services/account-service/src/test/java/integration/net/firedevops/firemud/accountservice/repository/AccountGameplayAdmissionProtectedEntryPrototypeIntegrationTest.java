@@ -561,10 +561,9 @@ class AccountGameplayAdmissionProtectedEntryPrototypeIntegrationTest {
     UUID decision = UUID.randomUUID();
     context
         .transaction()
-        .execute(
-            status ->
-                new AccountGameplayAdmissionLeaseRepository(context.dsl())
-                    .recordCommitted(committed, decision));
+        .execute(status ->
+            new AccountGameplayAdmissionLeaseRepository(context.dsl())
+                .recordCommitted(committed, decision));
     var pending = pending(context, 15000);
     assertThat(operation(context, committed).get("status")).isEqualTo("COMMITTED");
     assertThat(operation(context, pending).get("status")).isEqualTo("PENDING");
@@ -606,10 +605,9 @@ class AccountGameplayAdmissionProtectedEntryPrototypeIntegrationTest {
     assertThat(admissionOperationImage(context, pending)).isEqualTo(pendingBefore);
     var receiptTable = DSL.table("account_gameplay_admission_original_commit_ack_receipts");
     assertThat(context.dsl().fetchCount(receiptTable)).isZero();
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalAckReceiptCommitExecutor(context.admin())
-                    .read(committed, decision))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalAckReceiptCommitExecutor(context.admin())
+                .read(committed, decision))
         .hasMessageContaining("Exact durable original Account acknowledgement receipt required");
     assertThat(context.dsl().fetchCount(receiptTable)).isZero();
     assertThat(admissionOperationImage(context, committed)).isEqualTo(committedBefore);
@@ -856,10 +854,8 @@ class AccountGameplayAdmissionProtectedEntryPrototypeIntegrationTest {
         losePostCommitClockResponse(
             context.admin(), originalExpiryMs, physicalCommits, lostClockResponses);
 
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalCommitExecutor(source)
-                    .execute(evidence, decision))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(source).execute(evidence, decision))
         .hasMessageContaining("post-COMMIT clock unavailable")
         .hasRootCauseMessage("Post-COMMIT clock response lost");
 
@@ -873,10 +869,9 @@ class AccountGameplayAdmissionProtectedEntryPrototypeIntegrationTest {
     assertThat(committed.get("expires_at_ms")).isEqualTo(originalExpiryMs);
     assertThat(context.dsl().fetchCount(DSL.table(RECEIPTS))).isZero();
 
-    assertThatThrownBy(
-            () ->
-                new AccountGameplayAdmissionOriginalCommitExecutor(context.admin())
-                    .execute(evidence, decision))
+    assertThatThrownBy(() ->
+            new AccountGameplayAdmissionOriginalCommitExecutor(context.admin())
+                .execute(evidence, decision))
         .hasMessageContaining("Fresh owned Account original COMMIT required");
     assertThat(operation(context, evidence)).isEqualTo(committed);
     assertThat(sourceSnapshot(context)).isEqualTo(sourcesBefore);

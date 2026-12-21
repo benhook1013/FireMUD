@@ -278,15 +278,15 @@ class AccountControlUiIssuanceWorkflowTest {
         .thenReturn(changed);
 
     try (var ignored = fixture.withPeer(ISSUER)) {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .service()
-                      .issue(
-                          fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
-                          fixture.environment))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Control-ui original issuance/current recovery unavailable");
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class)
+          .hasMessage("Control-ui original credential recovery is permanently denied");
     }
     verify(fixture.operations, never()).beginRecoveryFailure(any());
     verify(fixture.authority, never()).captureInitial(any(), any());
@@ -302,11 +302,10 @@ class AccountControlUiIssuanceWorkflowTest {
     when(authenticated.accountId()).thenReturn(fixture.account);
     when(fixture.primary.authenticateControlUiPrimaryIdentity(
             anyString(), anyString(), any(Runnable.class)))
-        .thenAnswer(
-            call -> {
-              call.getArgument(2, Runnable.class).run();
-              return authenticated;
-            });
+        .thenAnswer(call -> {
+          call.getArgument(2, Runnable.class).run();
+          return authenticated;
+        });
     when(fixture.authority.captureAccount(fixture.account)).thenReturn(source);
     when(fixture.signers.captureCurrent())
         .thenReturn(mock(AccountControlUiSignerOwner.Capture.class));
@@ -326,11 +325,10 @@ class AccountControlUiIssuanceWorkflowTest {
             any(),
             any(),
             anyLong()))
-        .thenAnswer(
-            call -> {
-              preparedWritten.set(true);
-              return prepared;
-            });
+        .thenAnswer(call -> {
+          preparedWritten.set(true);
+          return prepared;
+        });
     var uncertain = new IllegalStateException("test-only PREPARED commit acknowledgement lost");
     doAnswer(
             call -> {

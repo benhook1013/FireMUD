@@ -74,9 +74,8 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     initializeCanonicalIssuer(context);
 
     String oldestId = "oldest-issuer-change";
-    transaction.executeWithoutResult(
-        status ->
-            context.sources().appendIssuerAuthorityChange(ISSUER, "SIGNER_COMPROMISE", oldestId));
+    transaction.executeWithoutResult(status ->
+        context.sources().appendIssuerAuthorityChange(ISSUER, "SIGNER_COMPROMISE", oldestId));
     var original =
         Objects.requireNonNull(
             transaction.execute(
@@ -86,11 +85,8 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     assertThat(oldest.eventId()).isEqualTo(oldestId);
 
     String laterId = "later-issuer-change";
-    transaction.executeWithoutResult(
-        status ->
-            context
-                .sources()
-                .appendIssuerAuthorityChange(ISSUER, "ISSUER_SECURITY_CHANGE", laterId));
+    transaction.executeWithoutResult(status ->
+        context.sources().appendIssuerAuthorityChange(ISSUER, "ISSUER_SECURITY_CHANGE", laterId));
     var head =
         Objects.requireNonNull(
             transaction.execute(
@@ -102,12 +98,10 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
 
     var readback =
         Objects.requireNonNull(
-            transaction.execute(
-                status ->
-                    context
-                        .sources()
-                        .readExactCanonicalIssuerEvent(
-                            ISSUER, 1L, oldestId, oldest.eventDigest())));
+            transaction.execute(status ->
+                context
+                    .sources()
+                    .readExactCanonicalIssuerEvent(ISSUER, 1L, oldestId, oldest.eventDigest())));
     assertThat(readback.currentSnapshot()).isEqualTo(head);
     assertThat(readback.selectedEvent().outboxSequence()).isEqualTo("1");
     assertThat(readback.selectedEvent().issuerAuthGeneration()).isEqualTo("2");
@@ -115,33 +109,25 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     assertThat(readback.selectedEvent().eventDigest()).isEqualTo(oldest.eventDigest());
     assertThat(readback.selectedEvent().canonicalJsonUtf8()).isEqualTo(oldest.payload());
 
-    assertThatThrownBy(
-            () ->
-                transaction.execute(
-                    status ->
-                        context
-                            .sources()
-                            .readExactCanonicalIssuerEvent(
-                                ISSUER, 1L, laterId, oldest.eventDigest())))
+    assertThatThrownBy(() ->
+            transaction.execute(status ->
+                context
+                    .sources()
+                    .readExactCanonicalIssuerEvent(ISSUER, 1L, laterId, oldest.eventDigest())))
         .isInstanceOf(SourceEvidenceUnavailableException.class);
-    assertThatThrownBy(
-            () ->
-                transaction.execute(
-                    status ->
-                        context
-                            .sources()
-                            .readExactCanonicalIssuerEvent(
-                                ISSUER, 1L, oldestId, latest.eventDigest())))
+    assertThatThrownBy(() ->
+            transaction.execute(status ->
+                context
+                    .sources()
+                    .readExactCanonicalIssuerEvent(ISSUER, 1L, oldestId, latest.eventDigest())))
         .isInstanceOf(SourceEvidenceUnavailableException.class);
     for (long unavailableSequence : new long[] {0L, 3L}) {
-      assertThatThrownBy(
-              () ->
-                  transaction.execute(
-                      status ->
-                          context
-                              .sources()
-                              .readExactCanonicalIssuerEvent(
-                                  ISSUER, unavailableSequence, oldestId, oldest.eventDigest())))
+      assertThatThrownBy(() ->
+              transaction.execute(status ->
+                  context
+                      .sources()
+                      .readExactCanonicalIssuerEvent(
+                          ISSUER, unavailableSequence, oldestId, oldest.eventDigest())))
           .isInstanceOf(SourceEvidenceUnavailableException.class);
     }
     assertThat(context.issuerRowImages()).isEqualTo(before);
@@ -169,11 +155,10 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     String mutationRequestId = "historical-issuer-change-" + UUID.randomUUID();
     context
         .transaction()
-        .executeWithoutResult(
-            status ->
-                context
-                    .sources()
-                    .appendIssuerAuthorityChange(ISSUER, "SIGNER_COMPROMISE", mutationRequestId));
+        .executeWithoutResult(status ->
+            context
+                .sources()
+                .appendIssuerAuthorityChange(ISSUER, "SIGNER_COMPROMISE", mutationRequestId));
 
     Map<String, Object> beforeStaleRetry = context.sourceHead();
     var advanced = withPeer(() -> context.owner().read(request(UUID.randomUUID())));
@@ -203,14 +188,13 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     assertThat(context.sourceHead()).isEqualTo(beforeStaleRetry);
 
     var exactAdvancedRetry =
-        withPeer(
-            () ->
-                context
-                    .owner()
-                    .read(
-                        request(
-                            advanced.evidence().reconciliationOperationId(),
-                            Optional.of(advanced.evidence()))));
+        withPeer(() ->
+            context
+                .owner()
+                .read(
+                    request(
+                        advanced.evidence().reconciliationOperationId(),
+                        Optional.of(advanced.evidence()))));
     assertThat(exactAdvancedRetry.evidence()).isEqualTo(advanced.evidence());
     assertThat(context.sourceHead()).isEqualTo(beforeStaleRetry);
   }
@@ -228,13 +212,11 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     // mTLS.
     var unsupportedObserver = new RecordingObserver();
     var adapter = new AccountIssuerAuthoritySourceGrpcService(context.owner());
-    withPeer(
-        () -> {
-          adapter.readCurrentIssuerAuthoritySource(
-              request(UUID.randomUUID(), "unsupported-issuer", Optional.empty()),
-              unsupportedObserver);
-          return null;
-        });
+    withPeer(() -> {
+      adapter.readCurrentIssuerAuthoritySource(
+          request(UUID.randomUUID(), "unsupported-issuer", Optional.empty()), unsupportedObserver);
+      return null;
+    });
 
     assertThat(unsupportedObserver.error.getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
     assertThat(unsupportedObserver.error.getDescription())
@@ -266,45 +248,41 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     ExecutorService executor = Executors.newFixedThreadPool(2);
     String mutationRequestId = "concurrent-issuer-change-" + UUID.randomUUID();
     Future<?> writer =
-        executor.submit(
-            () ->
-                context
-                    .transaction()
-                    .executeWithoutResult(
-                        status -> {
-                          var writerBackendPidRow =
-                              Objects.requireNonNull(
-                                  context.dsl().fetchOne("SELECT pg_backend_pid()"),
-                                  "Writer backend PID query returned no row");
-                          writerPid.complete(
-                              Objects.requireNonNull(
-                                  writerBackendPidRow.get(0, Integer.class),
-                                  "Writer backend PID query returned NULL"));
-                          var locked =
-                              context
-                                  .dsl()
-                                  .fetchOne(
-                                      "SELECT generation FROM account_authority_generations "
-                                          + "WHERE scope_kind = 'ISSUER' AND issuer_id = ? FOR UPDATE",
-                                      ISSUER);
-                          assertThat(locked).isNotNull();
-                          writerLocked.countDown();
-                          context
-                              .sources()
-                              .appendIssuerAuthorityChange(
-                                  ISSUER, "SIGNER_COMPROMISE", mutationRequestId);
-                          writerAppended.countDown();
-                          await(releaseWriter, "Issuer writer was not released to commit");
-                        }));
+        executor.submit(() ->
+            context
+                .transaction()
+                .executeWithoutResult(status -> {
+                  var writerBackendPidRow =
+                      Objects.requireNonNull(
+                          context.dsl().fetchOne("SELECT pg_backend_pid()"),
+                          "Writer backend PID query returned no row");
+                  writerPid.complete(
+                      Objects.requireNonNull(
+                          writerBackendPidRow.get(0, Integer.class),
+                          "Writer backend PID query returned NULL"));
+                  var locked =
+                      context
+                          .dsl()
+                          .fetchOne(
+                              "SELECT generation FROM account_authority_generations "
+                                  + "WHERE scope_kind = 'ISSUER' AND issuer_id = ? FOR UPDATE",
+                              ISSUER);
+                  assertThat(locked).isNotNull();
+                  writerLocked.countDown();
+                  context
+                      .sources()
+                      .appendIssuerAuthorityChange(ISSUER, "SIGNER_COMPROMISE", mutationRequestId);
+                  writerAppended.countDown();
+                  await(releaseWriter, "Issuer writer was not released to commit");
+                }));
     Future<AccountIssuerSourceSnapshotReadOwner.ReadResult> reader =
-        executor.submit(
-            () -> {
-              await(writerAppended, "Issuer writer did not append the source event");
-              readerStarted.countDown();
-              context.sources().captureNextReadBackendPid(readerPid);
-              return withPeer(
-                  () -> context.owner().read(request(operation, Optional.of(original.evidence()))));
-            });
+        executor.submit(() -> {
+          await(writerAppended, "Issuer writer did not append the source event");
+          readerStarted.countDown();
+          context.sources().captureNextReadBackendPid(readerPid);
+          return withPeer(
+              () -> context.owner().read(request(operation, Optional.of(original.evidence()))));
+        });
 
     try {
       assertThat(writerLocked.await(30, TimeUnit.SECONDS)).isTrue();
@@ -329,9 +307,8 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
       assertStatus(
           Status.Code.FAILED_PRECONDITION,
           () ->
-              withPeer(
-                  () ->
-                      context.owner().read(request(operation, Optional.of(original.evidence())))));
+              withPeer(() ->
+                  context.owner().read(request(operation, Optional.of(original.evidence())))));
 
       var current = withPeer(() -> context.owner().read(request(UUID.randomUUID()))).evidence();
       assertThat(current.issuerAuthGeneration()).isEqualTo("2");
