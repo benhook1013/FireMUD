@@ -197,11 +197,10 @@ class ReportAccountUuidMigrationPostgresIntegrationTest {
 
       CountDownLatch migrationStarted = new CountDownLatch(1);
       Future<?> migration =
-          executor.submit(
-              () -> {
-                migrationStarted.countDown();
-                migrateToLatest(schema);
-              });
+          executor.submit(() -> {
+            migrationStarted.countDown();
+            migrateToLatest(schema);
+          });
 
       assertTrue(migrationStarted.await(5, TimeUnit.SECONDS));
       awaitBlockedMigrationLock(schema);
