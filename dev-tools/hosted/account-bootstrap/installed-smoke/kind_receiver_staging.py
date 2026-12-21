@@ -1,6 +1,7 @@
 """Keep the first qualified receiver identity across the installer subprocess boundary."""
 
 import time
+from collections import Counter
 from copy import deepcopy
 
 
@@ -50,6 +51,38 @@ def _has_exact_controller(meta, kind, name, uid):
     return (owner.get("apiVersion") == "apps/v1" and owner.get("kind") == kind
             and owner.get("name") == name and owner.get("uid") == uid and owner.get("controller") is True)
 
+
+def _receiver_lifecycle_evidence(replica_set, pods):
+    """Summarize an already validated cohort without printing object identities or fields."""
+    annotations = replica_set["metadata"].get("annotations")
+    revision = annotations.get("deployment.kubernetes.io/revision") if isinstance(annotations, dict) else None
+    if (not isinstance(revision, str) or not 1 <= len(revision) <= 18
+            or any(digit not in "0123456789" for digit in revision)):
+        revision = "unknown"
+
+    states = Counter()
+    for pod in pods:
+        deleting = bool(pod["metadata"].get("deletionTimestamp"))
+        status = pod.get("status")
+        status = status if isinstance(status, dict) else {}
+        phase = status.get("phase")
+        if phase not in ("Pending", "Running", "Succeeded", "Failed", "Unknown"):
+            phase = "unknown"
+        conditions = status.get("conditions")
+        ready = [
+            condition.get("status") for condition in conditions
+            if isinstance(condition, dict) and condition.get("type") == "Ready"
+        ] if isinstance(conditions, list) else []
+        readiness = ready[0] if len(ready) == 1 and ready[0] in ("True", "False", "Unknown") else "unknown"
+        states[phase, readiness, deleting] += 1
+    summary = ",".join(
+        f"{phase}/Ready={ready}/deleting={str(deleting).lower()}:{count}"
+        for (phase, ready, deleting), count in sorted(states.items())
+    )
+    return (
+        f"candidates={len(pods)} replicaSets=1 revision={revision} "
+        f"ownership=exact-deployment-and-replicaset states=[{summary}]"
+    )
 
 class InitialReceiverStage:
     """Resolve the one exact fresh receiver, before a Pod has been pinned."""
@@ -126,7 +159,8 @@ class InitialReceiverStage:
         running_cohort = [pod for pod in pods if not pod["metadata"].get("deletionTimestamp")]
         terminating = len(pods) - len(running_cohort)
         if len(running_cohort) > 1:
-            raise ValueError(f"Multiple nondeleting exact receiver Pods: {workload}")
+            evidence = _receiver_lifecycle_evidence(replica_set, pods)
+            raise ValueError(f"Multiple nondeleting exact receiver Pods: {workload}; {evidence}")
         if terminating:
             self.wait_reason = f"waiting for {terminating} same-ReplicaSet terminating receiver(s)"
             return None
