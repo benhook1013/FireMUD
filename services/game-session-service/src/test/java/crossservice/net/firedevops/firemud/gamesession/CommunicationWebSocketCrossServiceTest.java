@@ -203,12 +203,8 @@ class CommunicationWebSocketCrossServiceTest {
             sessionId, "FRIENDS", "Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
     assertThat(responses).hasSizeGreaterThanOrEqualTo(3);
-    assertThat(responses)
-        .anyMatch(response ->
-            response.contains(
-                "Sora [acct #"
-                    + SORA_ACCOUNT_UUID
-                    + "] - online (idle)"));
+    String rosterLine = "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)";
+    assertThat(responses).anyMatch(response -> response.lines().anyMatch(rosterLine::equals));
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(), Long.toString(TENANT_ID), ACCOUNT_UUID);
   }
@@ -224,12 +220,12 @@ class CommunicationWebSocketCrossServiceTest {
             "FRIENDS ONLINE",
             "Friends ONLINE:\n" + "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
+    String rosterLine = "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)";
     assertThat(responses)
-        .anyMatch(
-            response ->
-                response.contains("Friends ONLINE:")
-                    && response.contains(
-                        "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)"));
+        .anyMatch(response -> {
+          var lines = response.lines().toList();
+          return lines.contains("Friends ONLINE:") && lines.contains(rosterLine);
+        });
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(),
         Long.toString(TENANT_ID),
@@ -250,13 +246,12 @@ class CommunicationWebSocketCrossServiceTest {
                 + SORA_ACCOUNT_UUID
                 + "] - online (idle)");
 
+    String rosterLine = "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)";
     assertThat(responses)
-        .anyMatch(response ->
-            response.contains("Friends SHARED [1/1]:")
-                && response.contains(
-                    "1) Sora [acct #"
-                        + SORA_ACCOUNT_UUID
-                        + "] - online (idle)"));
+        .anyMatch(response -> {
+          var lines = response.lines().toList();
+          return lines.contains("Friends SHARED [1/1]:") && lines.contains(rosterLine);
+        });
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(),
         Long.toString(TENANT_ID),
@@ -275,12 +270,8 @@ class CommunicationWebSocketCrossServiceTest {
         runCommunicationSequence(
             sessionId, "FRIENDS", "Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
-    assertThat(responses)
-        .anyMatch(response ->
-            response.contains(
-                "Sora [acct #"
-                    + SORA_ACCOUNT_UUID
-                    + "] - online (idle)"));
+    String rosterLine = "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)";
+    assertThat(responses).anyMatch(response -> response.lines().anyMatch(rosterLine::equals));
   }
 
   @Test
@@ -392,6 +383,8 @@ class CommunicationWebSocketCrossServiceTest {
       client.awaitContains("Friend Sora [acct #" + SORA_ACCOUNT_UUID + "]");
       client.awaitContains("Presence: online (idle)");
       client.awaitContains("Roster entry: #1");
+      assertThat(client.responses())
+          .anyMatch(response -> response.lines().anyMatch("Presence: online (idle)"::equals));
     }
 
     GameplaySocialAssertions.assertGetFriendByOrdinalRequest(
