@@ -129,6 +129,21 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION connect_token_receipt_no_truncate()
+RETURNS TRIGGER LANGUAGE plpgsql AS $
+BEGIN
+    RAISE EXCEPTION 'Connect receipt retention does not permit bulk truncation'
+        USING ERRCODE = '23514';
+END;
+$;
+
+CREATE TRIGGER connect_token_operation_no_truncate
+BEFORE TRUNCATE ON connect_token_issuance_operation
+FOR EACH STATEMENT EXECUTE FUNCTION connect_token_receipt_no_truncate();
+CREATE TRIGGER connect_token_envelope_no_truncate
+BEFORE TRUNCATE ON connect_token_response_envelope
+FOR EACH STATEMENT EXECUTE FUNCTION connect_token_receipt_no_truncate();
+
 CREATE TRIGGER connect_token_operation_mutation
 BEFORE INSERT OR UPDATE OR DELETE ON connect_token_issuance_operation
 FOR EACH ROW EXECUTE FUNCTION connect_token_operation_guard();
