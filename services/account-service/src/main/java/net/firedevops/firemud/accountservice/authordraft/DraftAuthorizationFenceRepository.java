@@ -206,7 +206,8 @@ public final class DraftAuthorizationFenceRepository {
     dsl.execute(
         "INSERT INTO "
             + FENCES
-            + " (operation_id, request_id, commit_id, fence_id, binding, ordering) VALUES (?, ?, ?, ?, ?, 'RESERVED')",
+            + " (operation_id, request_id, commit_id, fence_id, binding, ordering) VALUES (?, ?, ?,"
+            + " ?, ?, 'RESERVED')",
         binding.operationId(),
         binding.requestId(),
         binding.commitId(),
@@ -319,11 +320,11 @@ public final class DraftAuthorizationFenceRepository {
     for (SourceEvidence source : sources) {
       if (source.kind() == SourceKind.HOSTED_TERMS
           && !dsl.fetch(
-                  "SELECT 1 FROM account_hosted_terms_disclosure_handoffs h "
-                      + "JOIN account_hosted_terms_disclosure_sources s ON s.handoff_id = h.handoff_id "
-                      + "WHERE h.source_key = ? AND s.source_key = h.source_key "
-                      + "AND s.source_evidence = ? "
-                      + "AND h.status IN ('DISPATCH_AUTHORIZED', 'AMBIGUOUS', 'DISCLOSED')",
+                  "SELECT 1 FROM account_hosted_terms_disclosure_handoffs h JOIN"
+                      + " account_hosted_terms_disclosure_sources s ON s.handoff_id = h.handoff_id"
+                      + " WHERE h.source_key = ? AND s.source_key = h.source_key AND"
+                      + " s.source_evidence = ? AND h.status IN ('DISPATCH_AUTHORIZED',"
+                      + " 'AMBIGUOUS', 'DISCLOSED')",
                   source.key(),
                   source.canonicalBytes())
               .isEmpty()) {
@@ -393,9 +394,9 @@ public final class DraftAuthorizationFenceRepository {
   private boolean hasPendingSelectedOwnerIntakeSourceRead(List<SourceEvidence> sources) {
     for (SourceEvidence source : sources) {
       if (!dsl.fetch(
-              "SELECT source.operation_id FROM account_selected_owner_intake_source_read_sources source "
-                  + "WHERE source.source_key = ? "
-                  + "AND account_selected_owner_intake_source_read_is_pending(source.operation_id)",
+              "SELECT source.operation_id FROM account_selected_owner_intake_source_read_sources"
+                  + " source WHERE source.source_key = ? AND"
+                  + " account_selected_owner_intake_source_read_is_pending(source.operation_id)",
               source.key())
           .isEmpty()) {
         return true;
@@ -413,9 +414,9 @@ public final class DraftAuthorizationFenceRepository {
   private boolean hasPendingTenantCreationSourceOrder(List<SourceEvidence> sources) {
     for (SourceEvidence source : sources) {
       if (!dsl.fetch(
-              "SELECT source_row.creation_operation_id FROM "
-                  + "account_tenant_creation_source_order_sources source_row "
-                  + "WHERE source_row.source_key = ? AND NOT "
+              "SELECT source_row.creation_operation_id FROM"
+                  + " account_tenant_creation_source_order_sources source_row WHERE"
+                  + " source_row.source_key = ? AND NOT "
                   + "account_tenant_creation_source_order_is_settled(source_row.creation_operation_id)",
               source.key())
           .isEmpty()) {
@@ -428,10 +429,11 @@ public final class DraftAuthorizationFenceRepository {
   private boolean hasPendingGameLogicIntake(List<SourceEvidence> sources) {
     for (SourceEvidence source : sources) {
       if (!dsl.fetch(
-              "SELECT operation_id FROM account_game_logic_intake_sources WHERE source_key = ?"
-                  + " AND NOT account_game_logic_intake_is_settled(operation_id)"
-                  + " UNION ALL SELECT operation_id FROM account_game_logic_intake_source_read_sources s"
-                  + " WHERE source_key = ? AND account_game_logic_intake_source_read_is_pending(s.operation_id)",
+              "SELECT operation_id FROM account_game_logic_intake_sources WHERE source_key = ? AND"
+                  + " NOT account_game_logic_intake_is_settled(operation_id) UNION ALL SELECT"
+                  + " operation_id FROM account_game_logic_intake_source_read_sources s WHERE"
+                  + " source_key = ? AND"
+                  + " account_game_logic_intake_source_read_is_pending(s.operation_id)",
               source.key(),
               source.key())
           .isEmpty()) return true;
@@ -448,11 +450,10 @@ public final class DraftAuthorizationFenceRepository {
   private boolean hasPendingWorldParticipation(List<SourceEvidence> sources) {
     for (SourceEvidence source : sources) {
       if (!dsl.fetch(
-              "SELECT 1 FROM account_start_session_world_participation_sources s "
-                  + "JOIN account_start_session_world_participations p "
-                  + "ON p.participation_id = s.participation_id "
-                  + "WHERE s.source_key = ? "
-                  + "AND NOT account_start_session_world_participation_is_settled(p.participation_id)",
+              "SELECT 1 FROM account_start_session_world_participation_sources s JOIN"
+                  + " account_start_session_world_participations p ON p.participation_id ="
+                  + " s.participation_id WHERE s.source_key = ? AND NOT"
+                  + " account_start_session_world_participation_is_settled(p.participation_id)",
               source.key())
           .isEmpty()) {
         return true;
@@ -467,11 +468,28 @@ public final class DraftAuthorizationFenceRepository {
     }
   }
 
+  private boolean hasPendingCharacterCreateProtection(List<SourceEvidence> sources) {
+    for (SourceEvidence source : sources) {
+      if (!dsl.fetch(
+              "SELECT 1 FROM account_character_create_protections protection JOIN"
+                  + " account_character_create_intents intent USING (operation_id) WHERE"
+                  + " account_character_create_source_keys(intent.account_uuid, intent.tenant_uuid)"
+                  + " && ARRAY[CAST(? AS TEXT)] AND NOT EXISTS (SELECT 1 FROM"
+                  + " account_character_create_settlements settlement WHERE"
+                  + " settlement.protection_id = protection.protection_id) LIMIT 1",
+              source.key())
+          .isEmpty()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private boolean hasPendingPublication(List<SourceEvidence> sources) {
     for (SourceEvidence source : sources) {
       if (!dsl.fetch(
-              "SELECT operation_id FROM account_selected_publication_sources"
-                  + " WHERE source_key = ? AND NOT account_selected_publication_is_settled(operation_id)",
+              "SELECT operation_id FROM account_selected_publication_sources WHERE source_key = ?"
+                  + " AND NOT account_selected_publication_is_settled(operation_id)",
               source.key())
           .isEmpty()) {
         return true;
@@ -849,10 +867,12 @@ public final class DraftAuthorizationFenceRepository {
   private void lockSources(List<SourceEvidence> sources) {
     for (SourceEvidence source : sources) {
       dsl.execute(
-          "INSERT INTO account_draft_authorization_source_locks (source_key) VALUES (?) ON CONFLICT DO NOTHING",
+          "INSERT INTO account_draft_authorization_source_locks (source_key) VALUES (?) ON CONFLICT"
+              + " DO NOTHING",
           source.key());
       dsl.fetchOne(
-          "SELECT source_key FROM account_draft_authorization_source_locks WHERE source_key = ? FOR UPDATE",
+          "SELECT source_key FROM account_draft_authorization_source_locks WHERE source_key = ? FOR"
+              + " UPDATE",
           source.key());
     }
   }
@@ -886,7 +906,8 @@ public final class DraftAuthorizationFenceRepository {
                   + CHANGES
                   + " c JOIN "
                   + CHANGED
-                  + " s ON s.change_id = c.change_id WHERE s.source_key = ? AND c.status = 'WAITING'",
+                  + " s ON s.change_id = c.change_id WHERE s.source_key = ? AND c.status ="
+                  + " 'WAITING'",
               source.key())
           .isEmpty()) {
         return true;
@@ -918,7 +939,8 @@ public final class DraftAuthorizationFenceRepository {
         || hasPendingGameLogicIntake(sources)
         || hasPendingWorldParticipation(sources)
         || hasPendingSelectedOwnerIntakeSourceRead(sources)
-        || hasPendingTenantCreationSourceOrder(sources)) {
+        || hasPendingTenantCreationSourceOrder(sources)
+        || hasPendingCharacterCreateProtection(sources)) {
       return false;
     }
     for (UUID operation : affectedOperations(sources)) {
