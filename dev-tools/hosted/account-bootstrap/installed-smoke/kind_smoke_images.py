@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import subprocess
+from uuid import uuid4
 
 from native_catalog_support import _INDEX_TYPES, linux_amd64
 
@@ -11,6 +12,8 @@ _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _REPOSITORY = re.compile(r"[a-z0-9][a-z0-9./:_-]*[a-z0-9]")
 _TAG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}")
 _DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+_IMPORT_LABEL = "firemud_import"
+_OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 _SELECTED_PLATFORM = ("linux", "amd64")
 
 
@@ -63,7 +66,7 @@ def image_chain(ctr, root):
         # singleton fallback beyond a nested index the runtime can verify.
         if len(matches) != 1 or ("platform" not in matches[0] and len(descriptors) != 1):
             kind = content.get("mediaType")
-            if kind == "application/vnd.oci.image.index.v1+json":
+            if kind == _OCI_INDEX:
                 media = "oci-index"
             elif kind == "application/vnd.docker.distribution.manifest.list.v2+json":
                 media = "docker-list"
@@ -77,9 +80,33 @@ def image_chain(ctr, root):
     raise ValueError("Native image digest chain exceeded its bound")
 
 
-def _native_references(ctr):
-    output = subprocess.check_output((*ctr, "images", "ls"), text=True, timeout=15)
-    return {fields[0]: fields[2] for line in output.splitlines()[1:] if (fields := line.split())}
+def _native_references(ctr, selector, *, limit, required_label=None, required_type=None):
+    output = subprocess.check_output((*ctr, "images", "ls", selector), text=True, timeout=15)
+    if not output or len(output) > 64 * 1024:
+        raise ValueError("Native image reference inventory is invalid")
+    header, *rows = output.splitlines()
+    if header.split()[:3] != ["REF", "TYPE", "DIGEST"] or len(rows) > limit:
+        raise ValueError("Native image reference inventory is invalid")
+    references = {}
+    for row in rows:
+        fields = row.split()
+        if len(fields) < 3 or not _DIGEST.fullmatch(fields[2]) or fields[0] in references:
+            raise ValueError("Native image reference inventory is invalid")
+        if required_label is not None and (len(fields) < 6 or required_label not in fields[-1].split(",")):
+            raise ValueError("Native image reference lacks its import label")
+        if required_type is not None and fields[1] != required_type:
+            raise ValueError("Native image reference has an unexpected media type")
+        references[fields[0]] = fields[2]
+    return references
+
+
+def _native_reference(ctr, reference, *, required_label=None, required_type=None):
+    references = _native_references(
+        ctr, f'name=="{reference}"', limit=1, required_label=required_label, required_type=required_type,
+    )
+    if references and reference not in references:
+        raise ValueError("Native image reference differs from its exact lookup")
+    return references.get(reference)
 
 
 def _qualify_node(scope):
@@ -131,26 +158,72 @@ def install_smoke_image(scope, reference, source_commit):
     _qualify_node(scope)
     original = _docker_image(reference)
     ctr = (*_DOCKER, "exec", "-i", scope.container_id, "ctr", "-n", "k8s.io")
+    invocation = uuid4().hex
+    import_label = f"{_IMPORT_LABEL}={invocation}"
+    envelope = f"docker.io/library/firemud-smoke-import-envelope:{invocation}"
+    if envelope in (reference, f"docker.io/library/{reference}") or _native_reference(ctr, envelope) is not None:
+        raise ValueError("The owned native import envelope name is not fresh")
     archive = subprocess.Popen((*_DOCKER, "image", "save", reference), stdout=subprocess.PIPE)
     _import_owned_archive(
-        archive, (*ctr, "images", "import", "--platform", "linux/amd64", "--digests", "-"),
+        archive, (*ctr, "images", "import", "--platform", "linux/amd64", "--digests",
+                  "--label", import_label, "--index-name", envelope, "-"),
         import_timeout=150, export_timeout=12, check=True,
         error="The locally built Smoke archive could not be exported",
     )
     _qualify_node(scope)
     if _docker_image(reference) != original:
         raise RuntimeError("Local Smoke image changed during import")
-    references = _native_references(ctr)
-    source = references.get(reference, references.get(f"docker.io/library/{reference}"))
+    tag = reference
+    source = _native_reference(ctr, tag)
+    if source is None:
+        tag = f"docker.io/library/{reference}"
+        source = _native_reference(ctr, tag)
     if source is None:
         raise ValueError("The installed image tag is missing from the exact fixture node")
     chain, manifest, config = image_chain(ctr, source)
     if original not in (*chain, config):
         raise ValueError("The installed image does not match the locally built source")
-    for alias, digest in references.items():
-        normalized = f"docker.io/library/{alias}"
-        if not alias.startswith("import-") or "@" not in alias or normalized in references:
+    # Transfer binds --index-name to the outer archive index, not to the
+    # selected named image. Verify that separate record before classifying any
+    # alias; the outer index is not a runtime platform selection.
+    envelope_digest = _native_reference(ctr, envelope, required_label=import_label, required_type=_OCI_INDEX)
+    if envelope_digest is None or envelope_digest in (*chain, config):
+        raise ValueError("The owned native import envelope is missing or overlaps the selected image")
+    envelope_content = _content(ctr, envelope_digest)
+    descriptors = envelope_content.get("manifests")
+    if (
+        envelope_content.get("mediaType", _OCI_INDEX) != _OCI_INDEX
+        or not isinstance(descriptors, list)
+        or not descriptors
+        or any(
+            not isinstance(item, dict) or not isinstance(item.get("digest"), str) or not _DIGEST.fullmatch(item["digest"])
+            for item in descriptors
+        )
+    ):
+        raise ValueError("The owned native import envelope is not an OCI index")
+    if not any(item["digest"] == source for item in descriptors):
+        raise ValueError("The owned native import envelope does not contain the selected image")
+    # A label or an index media type alone cannot distinguish outer aliases
+    # from runtime images. Only the read-back envelope digest is excluded.
+    aliases = _native_references(
+        ctr, f"labels.{_IMPORT_LABEL}=={invocation}", limit=32,
+        required_label=import_label,
+    )
+    for alias, digest in aliases.items():
+        if alias == envelope:
+            if digest != envelope_digest:
+                raise ValueError("Labeled native import envelope differs from its exact lookup")
             continue
+        if alias == tag:
+            if digest != source:
+                raise ValueError("Labeled native source differs from the selected image")
+            continue
+        prefix, _, alias_digest = alias.partition("@")
+        if not re.fullmatch(r"import-[0-9]{4}-[0-9]{2}-[0-9]{2}", prefix) or alias_digest != digest:
+            raise ValueError("Labeled native import alias is invalid")
+        if digest == envelope_digest:
+            continue
+        normalized = f"docker.io/library/{alias}"
         if digest not in chain:
             try:
                 _, alias_manifest, alias_config = image_chain(ctr, digest)
@@ -158,6 +231,11 @@ def install_smoke_image(scope, reference, source_commit):
                 raise ValueError(f"Out-of-chain native import alias route refused: {failure}") from None
             if (alias_manifest, alias_config) != (manifest, config):
                 continue
+        existing = _native_reference(ctr, normalized)
+        if existing is not None:
+            if existing != digest:
+                raise ValueError("Normalized native import alias differs from its source")
+            continue
         subprocess.run(
             (*ctr, "images", "tag", alias, normalized),
             stdout=subprocess.DEVNULL,
@@ -165,10 +243,9 @@ def install_smoke_image(scope, reference, source_commit):
             timeout=15,
         )
     pinned = f"docker.io/library/firemud-run-owned-smoke@{source}"
-    if pinned not in references:
-        tag = reference if reference in references else f"docker.io/library/{reference}"
+    if _native_reference(ctr, pinned) is None:
         subprocess.run((*ctr, "images", "tag", tag, pinned), stdout=subprocess.DEVNULL, check=True, timeout=15)
-    if _native_references(ctr).get(pinned) != source:
+    if _native_reference(ctr, pinned) != source:
         raise ValueError("The fixture runtime reference is not pinned to its native OCI image")
     return {
         "head": source_commit,
