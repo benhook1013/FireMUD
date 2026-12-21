@@ -65,28 +65,35 @@ public final class AccountCharacterCreateGameSessionClient
     AccountCharacterCreateDelegationBindings.requireAccount(namespace, account);
     var selector = AccountCharacterCreateDelegationBindings.selector(account);
     var acquired =
-        calls()
-            .acquireCharacterCreateTargetProtection(
-                AcquireCharacterCreateTargetProtectionRequest.newBuilder()
-                    .setAccountProtection(selector)
-                    .build());
+        withPublishedInitializedStub(
+            "Creation target client is not initialized",
+            stub ->
+                bounded(stub)
+                    .acquireCharacterCreateTargetProtection(
+                        AcquireCharacterCreateTargetProtectionRequest.newBuilder()
+                            .setAccountProtection(selector)
+                            .build()));
     AccountCharacterCreateDelegationBindings.gameSession(account, acquired);
     var readback =
-        calls()
-            .readOriginalCharacterCreateTargetProtection(
-                ReadOriginalCharacterCreateTargetProtectionRequest.newBuilder()
-                    .setAccountProtection(selector)
-                    .setGameSessionProtectionId(acquired.getGameSessionProtectionId())
-                    .setGameSessionProtectionFence(acquired.getGameSessionProtectionFence())
-                    .build());
+        withPublishedInitializedStub(
+            "Creation target client is not initialized",
+            stub ->
+                bounded(stub)
+                    .readOriginalCharacterCreateTargetProtection(
+                        ReadOriginalCharacterCreateTargetProtectionRequest.newBuilder()
+                            .setAccountProtection(selector)
+                            .setGameSessionProtectionId(acquired.getGameSessionProtectionId())
+                            .setGameSessionProtectionFence(acquired.getGameSessionProtectionFence())
+                            .build()));
     AccountCharacterCreateDelegationBindings.gameSession(account, readback);
     if (!acquired.equals(readback)) throw AccountCharacterCreateDelegationBindings.invalid();
     return readback;
   }
 
-  private CharacterCreateTargetServiceGrpc.CharacterCreateTargetServiceBlockingStub calls() {
-    return requireInitializedStub("Creation target client is not initialized")
-        .withMaxInboundMessageSize(AccountCharacterCreateDelegationBindings.MAX_PROTECTION_BYTES)
+  private static CharacterCreateTargetServiceGrpc.CharacterCreateTargetServiceBlockingStub bounded(
+      CharacterCreateTargetServiceGrpc.CharacterCreateTargetServiceBlockingStub stub) {
+    return stub.withMaxInboundMessageSize(
+            AccountCharacterCreateDelegationBindings.MAX_PROTECTION_BYTES)
         .withDeadlineAfter(5, TimeUnit.SECONDS);
   }
 }

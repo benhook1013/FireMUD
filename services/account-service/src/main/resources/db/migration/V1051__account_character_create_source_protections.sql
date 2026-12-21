@@ -50,6 +50,11 @@ RETURNS TEXT[] LANGUAGE SQL IMMUTABLE STRICT AS $$
         'MEMBERSHIP:' || account_value::TEXT || '/' || tenant_value::TEXT];
 $$;
 
+-- Match the existing overlap predicate used by the pending-protection guard.
+CREATE INDEX account_character_create_intents_source_keys_gin
+    ON account_character_create_intents
+    USING GIN (account_character_create_source_keys(account_uuid, tenant_uuid));
+
 CREATE FUNCTION account_character_create_lock_acquisition_sources(account_value UUID, tenant_value UUID)
 RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE key_value TEXT;
