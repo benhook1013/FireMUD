@@ -787,6 +787,10 @@ def _await_websocket_close(ws: Any, config: SmokeConfig) -> None:
         if received_frames > MAX_WEBSOCKET_WAIT_FRAMES or received_bytes > MAX_WEBSOCKET_WAIT_BYTES:
             raise _fail("WebSocket receive budget exceeded while waiting for close", config)
         if observation[0] == WEBSOCKET_CLOSE_OPCODE:
+            # RFC 6455 encodes the close status as a two-byte network-order integer.
+            expected = (1000).to_bytes(2, "big") + b"logout"
+            if not isinstance(observation[1], (bytes, bytearray)) or observation[1] != expected:
+                raise _fail("first-party WSS close did not match 1000/logout after accepted LOGOUT", config)
             return
 
     raise _fail(

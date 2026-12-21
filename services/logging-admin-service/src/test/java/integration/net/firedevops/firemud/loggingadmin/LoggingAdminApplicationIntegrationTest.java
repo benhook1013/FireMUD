@@ -175,7 +175,7 @@ class LoggingAdminApplicationIntegrationTest {
                   .where(LOG_EVENTS.ID.eq(projection.getId()))
                   .execute())
           .isInstanceOf(DataIntegrityViolationException.class)
-          .hasMessageContaining("chk_log_events_tenant_audit_positive_tenant_id");
+          .hasMessageContaining("chk_log_events_scope_tenant");
     }
     assertThatThrownBy(() ->
             dsl.update(LOG_EVENTS)

@@ -185,7 +185,7 @@ class FakeWebSocket:
         if self.commands and self.commands[-1] == "LOGOUT":
             self.close_observed = True
             self.closed = True
-            return MODULE.WEBSOCKET_CLOSE_OPCODE, b"\x03\xe8"
+            return MODULE.WEBSOCKET_CLOSE_OPCODE, b"\x03\xe8logout"
         raise RuntimeError("fake server did not close")
 
     def close(self):

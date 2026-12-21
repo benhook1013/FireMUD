@@ -455,14 +455,11 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
                   "retryable logout refusal"))
           .contains("ERROR LOGOUT_UNAVAILABLE Logout is temporarily unavailable.")
           .doesNotContain("OK LOGOUT");
+      int beforeInventoryAfterLogoutRefusal = webSocketClient.responseCount();
       webSocketClient.send("INV HERE");
       assertThat(
-              webSocketClient.awaitResponseMatching(
-                  response ->
-                      response.contains("Room Inventory:")
-                          && response.contains("Torch")
-                          && response.contains("Backpack"),
-                  "room inventory after logout refusal"))
+              webSocketClient.awaitTranscriptContainingAllAfter(
+                  beforeInventoryAfterLogoutRefusal, "Room Inventory:", "Torch", "Backpack"))
           .contains("Room Inventory:");
     }
 
