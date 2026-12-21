@@ -28,6 +28,14 @@ final class CanonicalMovementRootRepository {
     return find(dsl, command);
   }
 
+  /** Checks the pending actor barrier without allocating or settling a command. */
+  void requirePendingDispatch(RetainedMove move) {
+    CanonicalMovementPlan plan = move.plan();
+    if (move.root().applied() || readRetained(plan).filter(move.root()::equals).isEmpty()) {
+      throw new IllegalStateException("Exact pending movement root unavailable");
+    }
+  }
+
   Optional<Root> reserve(CanonicalMovementPlan plan) {
     requireIndependentCommit();
     return dsl.transactionResult(

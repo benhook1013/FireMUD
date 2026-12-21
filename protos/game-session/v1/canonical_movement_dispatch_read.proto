@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package game_session.v1;
+
+import "google/protobuf/empty.proto";
+
+option java_package = "net.firedevops.firemud.gamesession.v1";
+option java_multiple_files = true;
+option java_outer_classname = "CanonicalMovementDispatchReadProto";
+
+// World checks the exact pending effect with its Game Session owner before committing a move.
+// The point-in-time response does not acquire or extend the region lease.
+service CanonicalMovementDispatchReadService {
+  rpc VerifyPendingMovementDispatch(VerifyPendingMovementDispatchRequest)
+      returns (google.protobuf.Empty);
+}
+
+message VerifyPendingMovementDispatchRequest {
+  uint32 schema_version = 1;
+  string canonical_tenant_uuid = 2;
+  string canonical_game_instance_uuid = 3;
+  string playable_state_namespace_uuid = 4;
+  string playable_state_scope = 5;
+  string character_uuid = 6;
+  string operational_region_uuid = 7;
+  int64 region_epoch = 8;
+  int64 executor_fence = 9;
+  string command_id = 10;
+  int64 from_room_instance_id = 11;
+  int64 from_location_version = 12;
+  int64 to_room_instance_id = 13;
+  string effect_uuid = 14;
+  string request_digest = 15;
+}

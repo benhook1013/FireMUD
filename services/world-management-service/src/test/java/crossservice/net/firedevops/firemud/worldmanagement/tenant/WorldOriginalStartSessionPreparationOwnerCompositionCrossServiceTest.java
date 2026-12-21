@@ -217,6 +217,7 @@ import net.firedevops.firemud.gamesession.service.impl.ProtectedCanonicalInitial
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.worldmanagement.client.CanonicalMovementDispatchClient;
 import net.firedevops.firemud.worldmanagement.client.EntityPlayerCreatedActorPlacementReceiptClient;
 import net.firedevops.firemud.worldmanagement.client.EntityPreseededActorAssignmentReceiptClient;
 import net.firedevops.firemud.worldmanagement.client.GameSessionCanonicalInitialAdmissionOwnerClient;
@@ -4047,7 +4048,17 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                       currentTarget,
                       secondBinding.worldRegionResolver(),
                       runtimeReferenceClient,
-                      secondBinding);
+                      secondBinding,
+                      NAMESPACE,
+                      dispatch ->
+                          exerciseAuthenticatedMovement(
+                              gs,
+                              world,
+                              initialLocationClient,
+                              placementRequest,
+                              worldPki,
+                              channels,
+                              dispatch));
               var regionProof = regionProofs.first();
               var secondRegionProof = regionProofs.second();
               assertThat(regionProof.operationalRegionId())
@@ -4089,14 +4100,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               assertThat(regionProofs.foreignOwnerCapabilityRejectedWithoutStateChange()).isTrue();
               assertThat(regionProofs.expiredGrantRejectedWithoutStateChange()).isTrue();
 
-              exerciseWorldLocalMovement(
-                  gs,
-                  world,
-                  initialLocationClient,
-                  placementRequest,
-                  regionProof.operationalRegionId(),
-                  regionProof.regionEpoch(),
-                  regionProof.executorFence().longValueExact());
               assertThat(
                       initialLocationClient
                           .readInitialPlayerLocation(placementRequest)
@@ -4129,6 +4132,46 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     }
   }
 
+  private static void exerciseAuthenticatedMovement(
+      Database gs,
+      Database world,
+      CanonicalInitialPlayerLocationClient locationClient,
+      CanonicalInitialPlayerLocationRequest placement,
+      WorldOriginalStartSessionPreparationProofPki pki,
+      GrpcChannelFactory channels,
+      CanonicalGameplayRegionOwnerCompositionFixture.LiveMovementDispatch live) {
+    try {
+      var receiver = server("game-session-service", pki, live.service());
+      try {
+        var endpoints = new ServiceEndpointsProperties();
+        endpoints.setGameSessionService("127.0.0.1:" + receiver.getPort());
+        try (var dispatch =
+                new CanonicalMovementDispatchClient(
+                    endpoints, pki.client("world-management-service"), channels, NAMESPACE);
+            var otherCaller =
+                new CanonicalMovementDispatchClient(
+                    endpoints, pki.client("game-session-service"), channels, NAMESPACE)) {
+          dispatch.init();
+          otherCaller.init();
+          exerciseWorldLocalMovement(
+              gs,
+              world,
+              locationClient,
+              placement,
+              live.regionId(),
+              live.regionEpoch(),
+              live.executorFence(),
+              dispatch,
+              otherCaller);
+        }
+      } finally {
+        shutdown(receiver);
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Authenticated World movement proof failed", failure);
+    }
+  }
+
   private static void exerciseWorldLocalMovement(
       Database gs,
       Database world,
@@ -4136,7 +4179,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       CanonicalInitialPlayerLocationRequest placement,
       UUID regionId,
       long regionEpoch,
-      long executorFence) {
+      long executorFence,
+      CanonicalMovementDispatchClient dispatch,
+      CanonicalMovementDispatchClient otherCaller) {
     var target = placement.getExpectedTarget();
     var scope =
         new WorldPlayerMovementRepository.Scope(
@@ -4230,7 +4275,15 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
             var move = worldMove(root);
             assertThat(submitted.compareAndSet(null, move)).isTrue();
-            committed.set(movement.commit(move));
+            assertThatThrownBy(
+                    () -> movement.commitAuthorized(command.commandId(), move, otherCaller))
+                .isInstanceOfSatisfying(
+                    StatusRuntimeException.class,
+                    failure ->
+                        assertThat(failure.getStatus().getCode())
+                            .isEqualTo(Status.Code.PERMISSION_DENIED));
+            assertThat(movement.read(actor)).contains(from);
+            committed.set(movement.commitAuthorized(command.commandId(), move, dispatch));
             throw new IllegalStateException("Controlled lost World reply");
           }
 
@@ -4283,6 +4336,12 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var replayedRoot =
         CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command);
     assertThat(replayedRoot.applied()).isTrue();
+    assertThatThrownBy(() -> movement.commitAuthorized(command.commandId(), move, dispatch))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure ->
+                assertThat(failure.getStatus().getCode())
+                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
     assertThat(movement.read(actor)).contains(current);
     assertThat(movement.readCurrentLocation(actor))
         .contains(

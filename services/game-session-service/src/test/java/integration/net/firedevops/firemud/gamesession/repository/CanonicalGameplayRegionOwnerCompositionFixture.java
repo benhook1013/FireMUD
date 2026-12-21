@@ -1,6 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.BindableService;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisURI;
@@ -32,6 +33,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
@@ -1035,6 +1037,54 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         firstEntityReferenceClient,
         java.util.Objects.requireNonNull(secondBinding, "secondBinding"));
   }
+
+  /** Runs the World movement check while the genuine region grant and its owner client are live. */
+  public static TwoBindingProof installAndBridgeTwoCandidates(
+      DSLContext dsl,
+      String redisHost,
+      int redisPort,
+      CanonicalInitialPlayerLocationRequest worldRequest,
+      CanonicalPlayableTarget currentTarget,
+      CanonicalInitialPlayerLocationRegionResolver worldRegionResolver,
+      CanonicalPreseededActorRuntimeReferenceClient entityReferenceClient,
+      SecondBinding secondBinding,
+      String namespace,
+      Consumer<LiveMovementDispatch> exerciseMovement)
+      throws Exception {
+    return installAndBridgeInternal(
+        dsl,
+        redisHost,
+        redisPort,
+        worldRequest,
+        currentTarget,
+        worldRegionResolver,
+        entityReferenceClient,
+        secondBinding,
+        null,
+        null,
+        existing -> {
+          var installation = existing.installation();
+          var status =
+              new CanonicalGameplayRegionRuntimeStatusRepository(dsl)
+                  .find(installation.source)
+                  .orElseThrow();
+          var service =
+              new CanonicalMovementDispatchReadGrpcService(
+                  namespace,
+                  new CanonicalMovementRootRepository(dsl),
+                  plan -> Optional.of(installation));
+          exerciseMovement.accept(
+              new LiveMovementDispatch(
+                  service,
+                  status.regionId(),
+                  status.regionEpoch(),
+                  status.executorFence().longValueExact()));
+        },
+        null);
+  }
+
+  public record LiveMovementDispatch(
+      BindableService service, UUID regionId, long regionEpoch, long executorFence) {}
 
   private static TwoBindingProof installAndBridgeInternal(
       DSLContext dsl,

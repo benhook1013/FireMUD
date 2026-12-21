@@ -67,21 +67,15 @@ final class CanonicalMovementExecutor {
             .readReceipt(move)
             .orElseGet(
                 () -> {
+                  roots.requirePendingDispatch(move);
                   requireCurrentExecutor.run();
-                  return commitUnapplied(move, world);
+                  return world.commit(move);
                 });
     requireCurrentExecutor.run();
     if (!roots.complete(plan, receipt)) {
       throw new IllegalStateException("Exact World movement receipt did not complete its root");
     }
     return receipt;
-  }
-
-  private static WorldReceipt commitUnapplied(RetainedMove move, World world) {
-    if (move.root().applied()) {
-      throw new IllegalStateException("World receipt unavailable for applied movement");
-    }
-    return world.commit(move);
   }
 
   /** The authenticated continuation must verify the actor barrier and live executor at dispatch. */

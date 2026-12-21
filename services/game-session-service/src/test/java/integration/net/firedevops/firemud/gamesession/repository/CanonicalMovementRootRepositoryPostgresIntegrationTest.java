@@ -127,6 +127,17 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
     assertThat(repository.readRetained(command)).isEmpty();
     var root = repository.reserve(plan).orElseThrow();
 
+    var expectedDispatch = new CanonicalMovementRootRepository.RetainedMove(plan, root);
+    repository.requirePendingDispatch(expectedDispatch);
+    var conflictingDispatch =
+        new CanonicalMovementRootRepository.RetainedMove(
+            plan,
+            new CanonicalMovementRootRepository.Root(
+                UUID.randomUUID(), root.requestDigest(), false));
+    assertThatThrownBy(() -> repository.requirePendingDispatch(conflictingDispatch))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact pending movement root unavailable");
+
     var resumed = new CanonicalMovementRootRepository(dsl);
     var retained = resumed.readRetained(command).orElseThrow();
     assertThat(retained.plan()).isEqualTo(plan);
@@ -137,6 +148,9 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
             root.effectId(), root.requestDigest(), 102, 5);
     assertThat(resumed.complete(retained.plan(), receipt)).isTrue();
     assertThat(resumed.readRetained(command).orElseThrow().root().applied()).isTrue();
+    assertThatThrownBy(() -> resumed.requirePendingDispatch(expectedDispatch))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact pending movement root unavailable");
 
     var otherActor =
         new CanonicalMovementRootRepository.CommandActor(
