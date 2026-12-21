@@ -213,6 +213,40 @@ class AccountCharacterCreateServiceTest {
   }
 
   @Test
+  void expiryAfterProtectionReadbackLeavesTheCommittedProtectionPending() {
+    principal();
+    readyOriginal();
+    when(repository.findOriginal(NAMESPACE, intent.accountId(), intent.createCharacterRequestId()))
+        .thenReturn(Optional.of(intent));
+    when(transactions.getTransaction(any()))
+        .thenAnswer(invocation -> new SimpleTransactionStatus());
+    Clock clock = mock(Clock.class);
+    when(clock.instant()).thenReturn(NOW, NOW.plusSeconds(300));
+    var service =
+        new AccountCharacterCreateService(repository, owners, transactions, NAMESPACE, clock);
+
+    assertThatThrownBy(() ->
+            service.submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            failure -> {
+              assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+              assertThat(failure.getStatus().getDescription())
+                  .contains("protection remains pending");
+            });
+
+    var order = inOrder(clock, repository, transactions);
+    order.verify(clock).instant();
+    order.verify(repository).acquire(intent);
+    order.verify(transactions).commit(any());
+    order.verify(repository).findProtection(intent);
+    order.verify(transactions).commit(any());
+    order.verify(clock).instant();
+    verify(owners, never()).delegateProtected(any(), any());
+    verify(repository, never()).settle(any(), any());
+  }
+
+  @Test
   void missingCapabilityAndGenericSessionContextsCannotReachOwnerSources() {
     assertThatThrownBy(
             () ->

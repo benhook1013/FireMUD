@@ -87,10 +87,12 @@ public final class AccountCharacterCreatePublicSourceClient
             .build();
     if (request.getSerializedSize() > 16 * 1024) throw invalid();
     var response =
-        requireInitializedStub("Creation public source is unavailable")
-            .withMaxInboundMessageSize(MAX_TARGET_WIRE_BYTES)
-            .withDeadlineAfter(5L, TimeUnit.SECONDS)
-            .resolveCharacterCreatePublicTarget(request);
+        withPublishedInitializedStub(
+            "Creation public source is unavailable",
+            stub ->
+                stub.withMaxInboundMessageSize(MAX_TARGET_WIRE_BYTES)
+                    .withDeadlineAfter(5L, TimeUnit.SECONDS)
+                    .resolveCharacterCreatePublicTarget(request));
     if (response == null
         || !response.getUnknownFields().asMap().isEmpty()
         || response.getSchemaVersion() != 1
@@ -147,9 +149,11 @@ public final class AccountCharacterCreatePublicSourceClient
     requireNoAmbientSql("Public creation source read requires no ambient Account transaction");
     requireRequest(request);
     var response =
-        requireInitializedStub("Creation public source is unavailable")
-            .withDeadlineAfter(5L, TimeUnit.SECONDS)
-            .readCharacterCreatePublicSource(request);
+        withPublishedInitializedStub(
+            "Creation public source is unavailable",
+            stub ->
+                stub.withDeadlineAfter(5L, TimeUnit.SECONDS)
+                    .readCharacterCreatePublicSource(request));
     if (response == null
         || !response.getUnknownFields().asMap().isEmpty()
         || response.getSchemaVersion() != 1
