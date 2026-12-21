@@ -501,9 +501,8 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
     CanonicalJoinOperationEvidence replay =
         fixture
             .transaction()
-            .execute(
-                status ->
-                    operations.bindCanonicalPolicyEvidence(requestId, scope, caller, true, 17L));
+            .execute(status ->
+                operations.bindCanonicalPolicyEvidence(requestId, scope, caller, true, 17L));
     assertThat(replay).isEqualTo(evidence);
     assertThat(retainedPhysicalRow(fixture.dsl(), physicalRow, requestId)).isEqualTo(committed);
     fixture.assertNoSuccessEffects();
@@ -517,29 +516,26 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
       T winner =
           fixture
               .transaction()
-              .execute(
-                  status -> {
-                    int blockingPid = ownerBackendPid(fixture.owner());
-                    T result = Objects.requireNonNull(write.get());
-                    executor.submit(
-                        () -> {
-                          try {
-                            waitingResult.complete(
-                                fixture
-                                    .transaction()
-                                    .execute(
-                                        waitingStatus -> {
-                                          waitingPid.complete(ownerBackendPid(fixture.owner()));
-                                          return write.get();
-                                        }));
-                          } catch (RuntimeException failure) {
-                            waitingPid.completeExceptionally(failure);
-                            waitingResult.completeExceptionally(failure);
-                          }
-                        });
-                    assertThat(awaitOwnerBlock(fixture.dsl(), blockingPid, waitingPid)).isTrue();
-                    return result;
-                  });
+              .execute(status -> {
+                int blockingPid = ownerBackendPid(fixture.owner());
+                T result = Objects.requireNonNull(write.get());
+                executor.submit(() -> {
+                  try {
+                    waitingResult.complete(
+                        fixture
+                            .transaction()
+                            .execute(waitingStatus -> {
+                              waitingPid.complete(ownerBackendPid(fixture.owner()));
+                              return write.get();
+                            }));
+                  } catch (RuntimeException failure) {
+                    waitingPid.completeExceptionally(failure);
+                    waitingResult.completeExceptionally(failure);
+                  }
+                });
+                assertThat(awaitOwnerBlock(fixture.dsl(), blockingPid, waitingPid)).isTrue();
+                return result;
+              });
       return List.of(Objects.requireNonNull(winner), waitingResult.get(15, TimeUnit.SECONDS));
     }
   }

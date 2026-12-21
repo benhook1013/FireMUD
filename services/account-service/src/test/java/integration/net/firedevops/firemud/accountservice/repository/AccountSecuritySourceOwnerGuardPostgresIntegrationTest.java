@@ -239,9 +239,8 @@ class AccountSecuritySourceOwnerGuardPostgresIntegrationTest {
     assertThat(laterState.sourceVersion()).isEqualTo(4L);
     assertThat(laterState.issuanceFence().value()).isEqualTo(4L);
     var laterEvidence =
-        transaction.execute(
-            status ->
-                sources.readCurrentAccountSource(seed.account().getAccountUuid(), laterState));
+        transaction.execute(status ->
+            sources.readCurrentAccountSource(seed.account().getAccountUuid(), laterState));
     assertThat(laterEvidence).isNotNull();
     assertThat(laterEvidence.checkpoint().sequence()).isEqualTo(3L);
     var retainedRows =
@@ -263,9 +262,8 @@ class AccountSecuritySourceOwnerGuardPostgresIntegrationTest {
     assertThat(readState(transaction, generations, seed.account().getAccountUuid()))
         .isEqualTo(laterState);
     var replayedEvidence =
-        transaction.execute(
-            status ->
-                sources.readCurrentAccountSource(seed.account().getAccountUuid(), laterState));
+        transaction.execute(status ->
+            sources.readCurrentAccountSource(seed.account().getAccountUuid(), laterState));
     var replayedReceipt =
         transaction.execute(
             status -> logoutOperations.findByRequestId(logoutRequestId).orElseThrow());
@@ -280,12 +278,11 @@ class AccountSecuritySourceOwnerGuardPostgresIntegrationTest {
                 "SELECT row_to_json(e)::text FROM account_authority_outbox_events e ORDER BY outbox_stream_key, outbox_sequence"))
         .isEqualTo(retainedEvents);
 
-    assertDatabaseWriteRejected(
-        () ->
-            dsl.execute(
-                "UPDATE accounts SET password_hash = ? WHERE account_uuid = ?",
-                "logout-is-not-password-reset-authority",
-                seed.account().getAccountUuid()));
+    assertDatabaseWriteRejected(() ->
+        dsl.execute(
+            "UPDATE accounts SET password_hash = ? WHERE account_uuid = ?",
+            "logout-is-not-password-reset-authority",
+            seed.account().getAccountUuid()));
     assertThat(
             accounts
                 .findByAccountUuid(seed.account().getAccountUuid())

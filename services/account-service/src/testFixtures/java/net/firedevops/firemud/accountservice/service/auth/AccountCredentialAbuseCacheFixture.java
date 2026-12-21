@@ -63,12 +63,11 @@ public final class AccountCredentialAbuseCacheFixture implements AutoCloseable {
               "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
           .withExposedPorts(6379)
           .withStartupTimeout(Duration.ofSeconds(30))
-          .withCreateContainerCmdModifier(
-              command ->
-                  Objects.requireNonNull(command.getHostConfig())
-                      .withMemory(PROCESS_BYTES)
-                      .withMemorySwap(PROCESS_BYTES)
-                      .withPidsLimit(128L))
+          .withCreateContainerCmdModifier(command ->
+              Objects.requireNonNull(command.getHostConfig())
+                  .withMemory(PROCESS_BYTES)
+                  .withMemorySwap(PROCESS_BYTES)
+                  .withPidsLimit(128L))
           .withCommand(
               "redis-server",
               "--bind",

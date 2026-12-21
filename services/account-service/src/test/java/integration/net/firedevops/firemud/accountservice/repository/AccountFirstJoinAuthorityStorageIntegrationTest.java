@@ -135,19 +135,17 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
         """;
     var upgraded = dsl.fetch(fullRows);
     assertThat(upgraded)
-        .allSatisfy(
-            row -> {
-              assertThat(row.get("tenant_identity_version", Integer.class)).isEqualTo(1);
-              assertThat(row.get("tenant_uuid", UUID.class)).isNull();
-            });
+        .allSatisfy(row -> {
+          assertThat(row.get("tenant_identity_version", Integer.class)).isEqualTo(1);
+          assertThat(row.get("tenant_uuid", UUID.class)).isNull();
+        });
 
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    "UPDATE account_audit_outbox SET tenant_identity_version = 2, tenant_uuid = ? "
-                        + "WHERE audit_event_id = ?",
-                    UUID.randomUUID(),
-                    numericEventId))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                "UPDATE account_audit_outbox SET tenant_identity_version = 2, tenant_uuid = ? "
+                    + "WHERE audit_event_id = ?",
+                UUID.randomUUID(),
+                numericEventId))
         .isInstanceOfSatisfying(
             DataAccessException.class,
             error -> {
@@ -155,22 +153,21 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
               assertThat(error.getMessage())
                   .contains("Retained Account audit identity cannot change representation");
             });
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    """
-                    INSERT INTO account_audit_outbox
-                        (audit_event_id, scope, tenant_id, producer_service, event_type,
-                         occurred_at, schema_version, payload_digest_version, payload_digest,
-                         payload, tenant_identity_version, tenant_uuid)
-                    SELECT ?, scope, NULL, producer_service, event_type,
-                           occurred_at, schema_version, payload_digest_version, payload_digest,
-                           payload, 2, ?
-                    FROM account_audit_outbox WHERE audit_event_id = ?
-                    """,
-                    UUID.randomUUID(),
-                    new UUID(0, 0),
-                    numericEventId))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                """
+                INSERT INTO account_audit_outbox
+                    (audit_event_id, scope, tenant_id, producer_service, event_type,
+                     occurred_at, schema_version, payload_digest_version, payload_digest,
+                     payload, tenant_identity_version, tenant_uuid)
+                SELECT ?, scope, NULL, producer_service, event_type,
+                       occurred_at, schema_version, payload_digest_version, payload_digest,
+                       payload, 2, ?
+                FROM account_audit_outbox WHERE audit_event_id = ?
+                """,
+                UUID.randomUUID(),
+                new UUID(0, 0),
+                numericEventId))
         .isInstanceOfSatisfying(
             DataAccessException.class,
             error -> {
@@ -333,11 +330,10 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
     UUID freshAccountUuid = freshAccount.getAccountUuid();
     UUID tenantUuid = UUID.fromString("f8871fb0-7810-4b72-bb13-09e29a3509f2");
     FreshTenantCreationEvidence tenantSource = freshTenantEvidence(tenantUuid);
-    transaction.executeWithoutResult(
-        status -> {
-          freshTenants.importVerified(tenantSource);
-          new AccountAuthorityGenerationRepository(dsl).initializeTenantIfAbsent(tenantUuid);
-        });
+    transaction.executeWithoutResult(status -> {
+      freshTenants.importVerified(tenantSource);
+      new AccountAuthorityGenerationRepository(dsl).initializeTenantIfAbsent(tenantUuid);
+    });
     VerifiedTenantProvenance provenance =
         new VerifiedTenantProvenance(
             null,
@@ -346,76 +342,72 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
             tenantSource.evidenceDigest());
 
     Long canonicalMembershipId =
-        transaction.execute(
-            status -> {
-              AccountTenantMembership pendingMembership =
-                  memberships.createFreshMembershipForJoin(freshAccountUuid, tenantUuid);
-              long membershipId = Objects.requireNonNull(pendingMembership.getId());
-              assertThat(
-                      roleSnapshots.findForCanonicalUpdate(
-                          freshAccountUuid,
-                          tenantUuid,
-                          provenance,
-                          membershipId,
-                          pendingMembership.getMembershipVersion()))
-                  .isEmpty();
-
-              AccountTenantMembershipRoleSnapshotRepository.RoleSnapshot written =
-                  roleSnapshots.replaceCanonical(
-                      pendingMembership,
+        transaction.execute(status -> {
+          AccountTenantMembership pendingMembership =
+              memberships.createFreshMembershipForJoin(freshAccountUuid, tenantUuid);
+          long membershipId = Objects.requireNonNull(pendingMembership.getId());
+          assertThat(
+                  roleSnapshots.findForCanonicalUpdate(
                       freshAccountUuid,
                       tenantUuid,
                       provenance,
-                      pendingMembership.getMembershipVersion(),
-                      List.of());
-              assertThat(written.roles()).isEmpty();
-              assertThat(written.accountUuid()).isEqualTo(freshAccountUuid);
-              assertThat(written.tenantUuid()).isEqualTo(tenantUuid);
-              assertThat(written.tenantId()).isNull();
-              assertThat(written.tenantProvenance()).isEqualTo(provenance);
+                      membershipId,
+                      pendingMembership.getMembershipVersion()))
+              .isEmpty();
 
-              VerifiedTenantProvenance changedProvenance =
-                  new VerifiedTenantProvenance(
-                      null,
-                      TenantProvenanceKind.FRESH_GAME_DESIGN,
-                      UUID.randomUUID(),
-                      tenantSource.evidenceDigest());
-              assertThatThrownBy(
-                      () ->
-                          roleSnapshots.findForCanonicalUpdate(
-                              freshAccountUuid,
-                              tenantUuid,
-                              changedProvenance,
-                              membershipId,
-                              pendingMembership.getMembershipVersion()))
-                  .isInstanceOf(IllegalStateException.class)
-                  .hasMessageContaining("differs from exact UUID identity or stored provenance");
-              assertThatThrownBy(
-                      () ->
-                          roleSnapshots.findForCanonicalUpdate(
-                              freshAccountUuid,
-                              tenantUuid,
-                              provenance,
-                              membershipId,
-                              pendingMembership.getMembershipVersion() + 1L))
-                  .isInstanceOf(IllegalStateException.class)
-                  .hasMessageContaining("membership version is missing or mismatched");
-              assertThat(
-                      roleSnapshots.findForCanonicalUpdate(
-                          freshAccountUuid,
-                          tenantUuid,
-                          provenance,
-                          membershipId,
-                          pendingMembership.getMembershipVersion()))
-                  .contains(written);
+          AccountTenantMembershipRoleSnapshotRepository.RoleSnapshot written =
+              roleSnapshots.replaceCanonical(
+                  pendingMembership,
+                  freshAccountUuid,
+                  tenantUuid,
+                  provenance,
+                  pendingMembership.getMembershipVersion(),
+                  List.of());
+          assertThat(written.roles()).isEmpty();
+          assertThat(written.accountUuid()).isEqualTo(freshAccountUuid);
+          assertThat(written.tenantUuid()).isEqualTo(tenantUuid);
+          assertThat(written.tenantId()).isNull();
+          assertThat(written.tenantProvenance()).isEqualTo(provenance);
 
-              assertThatThrownBy(
-                      () -> memberships.findFreshMembership(freshAccountUuid, tenantUuid))
-                  .isInstanceOf(IllegalStateException.class)
-                  .hasMessageContaining("no positive authority event");
-              status.setRollbackOnly();
-              return membershipId;
-            });
+          VerifiedTenantProvenance changedProvenance =
+              new VerifiedTenantProvenance(
+                  null,
+                  TenantProvenanceKind.FRESH_GAME_DESIGN,
+                  UUID.randomUUID(),
+                  tenantSource.evidenceDigest());
+          assertThatThrownBy(() ->
+                  roleSnapshots.findForCanonicalUpdate(
+                      freshAccountUuid,
+                      tenantUuid,
+                      changedProvenance,
+                      membershipId,
+                      pendingMembership.getMembershipVersion()))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining("differs from exact UUID identity or stored provenance");
+          assertThatThrownBy(() ->
+                  roleSnapshots.findForCanonicalUpdate(
+                      freshAccountUuid,
+                      tenantUuid,
+                      provenance,
+                      membershipId,
+                      pendingMembership.getMembershipVersion() + 1L))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining("membership version is missing or mismatched");
+          assertThat(
+                  roleSnapshots.findForCanonicalUpdate(
+                      freshAccountUuid,
+                      tenantUuid,
+                      provenance,
+                      membershipId,
+                      pendingMembership.getMembershipVersion()))
+              .contains(written);
+
+          assertThatThrownBy(() -> memberships.findFreshMembership(freshAccountUuid, tenantUuid))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining("no positive authority event");
+          status.setRollbackOnly();
+          return membershipId;
+        });
 
     assertThat(
             dsl.resultQuery(
@@ -676,14 +668,13 @@ class AccountFirstJoinAuthorityStorageIntegrationTest {
                 + "WHERE outbox_stream_key = ? AND outbox_sequence = 1",
             "DELETE FROM account_authority_outbox_events "
                 + "WHERE outbox_stream_key = ? AND outbox_sequence = 1")) {
-      assertThatThrownBy(
-              () ->
-                  inTransaction(
-                      transaction,
-                      () -> {
-                        dsl.execute(statement, stream);
-                        return null;
-                      }))
+      assertThatThrownBy(() ->
+              inTransaction(
+                  transaction,
+                  () -> {
+                    dsl.execute(statement, stream);
+                    return null;
+                  }))
           .isInstanceOf(DataAccessException.class)
           .hasMessageContaining("Account authority outbox event evidence is immutable");
       assertThat(inTransaction(transaction, () -> repository.findEvent(stream, 1L)))

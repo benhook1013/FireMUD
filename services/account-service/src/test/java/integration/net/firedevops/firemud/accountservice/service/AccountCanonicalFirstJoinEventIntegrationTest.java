@@ -152,14 +152,12 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     assertThat(fixture.countAll("account_tenant_membership_role_snapshots")).isZero();
     assertThat(fixture.countAll("account_audit_outbox")).isZero();
 
-    fixture.inTransaction(
-        () -> {
-          new DraftAuthorizationFenceRepository(fixture.dsl)
-              .markSourceAborted(
-                  change,
-                  DraftAuthorizationFenceRepository.SourceChangeAbortReason.DEFINITIVE_ABORT);
-          return null;
-        });
+    fixture.inTransaction(() -> {
+      new DraftAuthorizationFenceRepository(fixture.dsl)
+          .markSourceAborted(
+              change, DraftAuthorizationFenceRepository.SourceChangeAbortReason.DEFINITIVE_ABORT);
+      return null;
+    });
     var committed = fixture.commitFirstJoin();
     assertThat(fixture.commitFirstJoin()).isEqualTo(committed);
   }
@@ -200,40 +198,38 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
 
     assertThat(fixture.leaveRows()).isEqualTo(authorityBefore);
     assertThat(fixture.rows(intentTables)).isEqualTo(intentsBefore);
-    fixture.transaction.executeWithoutResult(
-        status -> {
-          var operation =
-              fixture
-                  .operations
-                  .findCanonicalEvidenceForUpdateByRequestId(fixture.requestId)
-                  .orElseThrow();
-          assertThat(operation.status()).isEqualTo("PENDING");
-          assertThat(operation.terminalProof()).isNull();
-          var retainedChange = fences.inspectSourceChange(change);
-          assertThat(retainedChange.status()).isEqualTo("WAITING");
-          assertThat(retainedChange.binding()).containsExactly(change.canonicalBytes());
-          assertThat(fences.readSettlement(binding)).isEqualTo(Settlement.PENDING);
-          assertThat(fences.sourceMutationPermitted(change)).isFalse();
-          assertThat(fences.sourceAbortPermitted(change)).isFalse();
-          for (var readback : readbacks) {
-            var retained = fences.readOwnerResult(binding, readback.owner()).orElseThrow();
-            assertThat(retained.outcome()).isEqualTo(readback.outcome());
-            assertThat(retained.readback()).containsExactly(readback.canonicalBytes());
-          }
-        });
+    fixture.transaction.executeWithoutResult(status -> {
+      var operation =
+          fixture
+              .operations
+              .findCanonicalEvidenceForUpdateByRequestId(fixture.requestId)
+              .orElseThrow();
+      assertThat(operation.status()).isEqualTo("PENDING");
+      assertThat(operation.terminalProof()).isNull();
+      var retainedChange = fences.inspectSourceChange(change);
+      assertThat(retainedChange.status()).isEqualTo("WAITING");
+      assertThat(retainedChange.binding()).containsExactly(change.canonicalBytes());
+      assertThat(fences.readSettlement(binding)).isEqualTo(Settlement.PENDING);
+      assertThat(fences.sourceMutationPermitted(change)).isFalse();
+      assertThat(fences.sourceAbortPermitted(change)).isFalse();
+      for (var readback : readbacks) {
+        var retained = fences.readOwnerResult(binding, readback.owner()).orElseThrow();
+        assertThat(retained.outcome()).isEqualTo(readback.outcome());
+        assertThat(retained.readback()).containsExactly(readback.canonicalBytes());
+      }
+    });
   }
 
   @Test
   void securityWaitingIntentDeniesFirstJoinWithoutAnyJoinOwnerWrites() {
     Fixture fixture = newFixture();
-    fixture.inTransaction(
-        () -> {
-          var current =
-              fixture.sourceEvidence.readCurrentIssuerAccountSources(
-                  ACCOUNT_ISSUER, fixture.account.getAccountUuid());
-          fixture.commitControlledClosedAccountSecurityChange(current.account(), true);
-          return null;
-        });
+    fixture.inTransaction(() -> {
+      var current =
+          fixture.sourceEvidence.readCurrentIssuerAccountSources(
+              ACCOUNT_ISSUER, fixture.account.getAccountUuid());
+      fixture.commitControlledClosedAccountSecurityChange(current.account(), true);
+      return null;
+    });
     var before = fixture.leaveRows();
     var intentBefore = fixture.rows("account_join_operations", "account_security_state_operations");
     assertThat(fixture.countAll("account_security_state_operations")).isEqualTo(1L);
@@ -252,11 +248,10 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     fixture.retainWaitingSourceChange(SourceKind.GLOBAL_ROLES, other.getAccountUuid());
     fixture.retainWaitingSourceChange(SourceKind.TENANT, fixture.tenantUuid);
     boolean pending =
-        fixture.inTransaction(
-            () -> {
-              fixture.operations.lockAccount(fixture.account.getId());
-              return fixture.operations.hasGlobalPendingIntent(fixture.account.getAccountUuid());
-            });
+        fixture.inTransaction(() -> {
+          fixture.operations.lockAccount(fixture.account.getId());
+          return fixture.operations.hasGlobalPendingIntent(fixture.account.getAccountUuid());
+        });
     assertThat(pending).isFalse();
 
     // This owner-local first JOIN still applies its existing tenant policy/source guards.
@@ -278,40 +273,29 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     try {
       // Real owner transactions, not a synthetic COMMITTED-to-PENDING rewrite or a reconciler.
       var first =
-          executor.submit(
-              () ->
-                  fixture.inReadCommittedTransaction(
-                      () -> {
-                        firstPid.set(
-                            fixture
-                                .dsl
-                                .fetchSingle("SELECT pg_backend_pid()")
-                                .get(0, Integer.class));
-                        fixture.operations.lockAccount(fixture.account.getId());
-                        locked.countDown();
-                        try {
-                          if (!release.await(20, java.util.concurrent.TimeUnit.SECONDS))
-                            throw new IllegalStateException(
-                                "First terminal attempt release timed out");
-                        } catch (InterruptedException interrupted) {
-                          Thread.currentThread().interrupt();
-                          throw new IllegalStateException(interrupted);
-                        }
-                        return fixture.commitFirstJoin();
-                      }));
+          executor.submit(() ->
+              fixture.inReadCommittedTransaction(() -> {
+                firstPid.set(
+                    fixture.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                fixture.operations.lockAccount(fixture.account.getId());
+                locked.countDown();
+                try {
+                  if (!release.await(20, java.util.concurrent.TimeUnit.SECONDS))
+                    throw new IllegalStateException("First terminal attempt release timed out");
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                  throw new IllegalStateException(interrupted);
+                }
+                return fixture.commitFirstJoin();
+              }));
       assertThat(locked.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
       var second =
-          executor.submit(
-              () ->
-                  fixture.inReadCommittedTransaction(
-                      () -> {
-                        waiterPid.set(
-                            fixture
-                                .dsl
-                                .fetchSingle("SELECT pg_backend_pid()")
-                                .get(0, Integer.class));
-                        return fixture.commitFirstJoin();
-                      }));
+          executor.submit(() ->
+              fixture.inReadCommittedTransaction(() -> {
+                waiterPid.set(
+                    fixture.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                return fixture.commitFirstJoin();
+              }));
       long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
       boolean blocked = false;
       while (System.nanoTime() < deadline) {
@@ -336,12 +320,11 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
       var committed = first.get(30, java.util.concurrent.TimeUnit.SECONDS);
       assertThat(second.get(30, java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(committed);
       var operation =
-          fixture.inTransaction(
-              () ->
-                  fixture
-                      .operations
-                      .findCanonicalEvidenceForUpdateByRequestId(fixture.requestId)
-                      .orElseThrow());
+          fixture.inTransaction(() ->
+              fixture
+                  .operations
+                  .findCanonicalEvidenceForUpdateByRequestId(fixture.requestId)
+                  .orElseThrow());
       assertThat(operation.status()).isEqualTo("COMMITTED");
       assertThat(operation.outcome()).isEqualTo("JOINED");
       assertThat(operation.terminalProof()).isEqualTo(committed);
@@ -499,13 +482,12 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
   void unavailableAttemptBlocksFirstJoinUntilExactPolicyRecoversAndCannotRewriteTerminal() {
     Fixture fixture = newFixture();
     var diagnosed =
-        fixture.inTransaction(
-            () ->
-                fixture.operations.recordCanonicalPolicyUnavailable(
-                    fixture.requestId,
-                    fixture.scope,
-                    fixture.callerBinding,
-                    "ENTITLEMENT_UNAVAILABLE"));
+        fixture.inTransaction(() ->
+            fixture.operations.recordCanonicalPolicyUnavailable(
+                fixture.requestId,
+                fixture.scope,
+                fixture.callerBinding,
+                "ENTITLEMENT_UNAVAILABLE"));
     assertThat(diagnosed.status()).isEqualTo("PENDING");
     assertThat(diagnosed.entitlementAuthorityAvailability()).isEqualTo("AVAILABLE");
     assertThat(diagnosed.lastAttemptAuthorityAvailability()).isEqualTo("UNAVAILABLE");
@@ -525,22 +507,17 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
         .hasMessageContaining("no available positive public-join policy");
     assertThat(fixture.rows(ownerTables)).isEqualTo(pending);
 
-    fixture.inTransaction(
-        () ->
-            fixture.operations.bindCanonicalPolicyEvidence(
-                fixture.requestId,
-                fixture.scope,
-                fixture.callerBinding,
-                true,
-                Objects.requireNonNull(diagnosed.entitlementVersion())));
+    fixture.inTransaction(() ->
+        fixture.operations.bindCanonicalPolicyEvidence(
+            fixture.requestId,
+            fixture.scope,
+            fixture.callerBinding,
+            true,
+            Objects.requireNonNull(diagnosed.entitlementVersion())));
     var proof = fixture.commitFirstJoin();
     var committed =
-        fixture.inTransaction(
-            () ->
-                fixture
-                    .operations
-                    .findCanonicalEvidenceByRequestId(fixture.requestId)
-                    .orElseThrow());
+        fixture.inTransaction(() ->
+            fixture.operations.findCanonicalEvidenceByRequestId(fixture.requestId).orElseThrow());
     assertThat(committed.status()).isEqualTo("COMMITTED");
     assertThat(committed.requestDigest()).isEqualTo(diagnosed.requestDigest());
     assertThat(committed.entitlementVersion()).isEqualTo(diagnosed.entitlementVersion());
@@ -549,15 +526,13 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     assertThat(committed.terminalProof()).isEqualTo(proof);
 
     var terminal = fixture.rows(ownerTables);
-    assertThatThrownBy(
-            () ->
-                fixture.inTransaction(
-                    () ->
-                        fixture.dsl.execute(
-                            "UPDATE account_join_operations SET last_attempt_authority_availability = "
-                                + "'UNAVAILABLE', last_attempt_failure_code = 'ENTITLEMENT_UNAVAILABLE' "
-                                + "WHERE request_id = ?",
-                            fixture.requestId)))
+    assertThatThrownBy(() ->
+            fixture.inTransaction(() ->
+                fixture.dsl.execute(
+                    "UPDATE account_join_operations SET last_attempt_authority_availability = "
+                        + "'UNAVAILABLE', last_attempt_failure_code = 'ENTITLEMENT_UNAVAILABLE' "
+                        + "WHERE request_id = ?",
+                    fixture.requestId)))
         .isInstanceOf(RuntimeException.class)
         .rootCause()
         .isInstanceOfSatisfying(
@@ -905,14 +880,13 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     var allAfter = fixture.leaveRows();
     assertThat(fixture.commitLeave(binding)).isEqualTo(result);
     assertThat(fixture.leaveRows()).isEqualTo(allAfter);
-    assertThatThrownBy(
-            () ->
-                fixture.commitLeave(
-                    new net.firedevops.firemud.accountservice.dto.AccountLeaveMembershipBinding(
-                        binding.requestId(),
-                        binding.accountId(),
-                        binding.tenantId(),
-                        "different-caller")))
+    assertThatThrownBy(() ->
+            fixture.commitLeave(
+                new net.firedevops.firemud.accountservice.dto.AccountLeaveMembershipBinding(
+                    binding.requestId(),
+                    binding.accountId(),
+                    binding.tenantId(),
+                    "different-caller")))
         .hasMessageContaining("idempotency conflict");
     assertThat(fixture.leaveRows()).isEqualTo(allAfter);
     var noOp = fixture.commitLeave(fixture.leaveBinding());
@@ -950,19 +924,16 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     Fixture fixture = newFixture();
     fixture.commitFirstJoin();
     var captured =
-        fixture.inTransaction(
-            () ->
-                fixture.generations.read(
-                    AccountAuthorityGenerationRepository.AuthorityScope.account(
-                        fixture.account.getAccountUuid())));
+        fixture.inTransaction(() ->
+            fixture.generations.read(
+                AccountAuthorityGenerationRepository.AuthorityScope.account(
+                    fixture.account.getAccountUuid())));
     fixture.commitLeave(fixture.leaveBinding());
     var beforeRead = fixture.leaveRows();
-    assertThatThrownBy(
-            () ->
-                fixture.inTransaction(
-                    () ->
-                        fixture.sourceEvidence.readCurrentAccountSource(
-                            fixture.account.getAccountUuid(), captured)))
+    assertThatThrownBy(() ->
+            fixture.inTransaction(() ->
+                fixture.sourceEvidence.readCurrentAccountSource(
+                    fixture.account.getAccountUuid(), captured)))
         .isInstanceOf(
             AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException.class);
     var current = fixture.inTransaction(() -> fixture.generations.read(captured.scope()));
@@ -1070,42 +1041,37 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
       Fixture fixture = newFixture();
       fixture.commitFirstJoin();
       var before = fixture.leaveRows();
-      assertThatThrownBy(
-              () ->
-                  fixture.inTransaction(
-                      () -> {
-                        fixture.operations.lockAccount(fixture.account.getId());
-                        var scope =
-                            AccountAuthorityGenerationRepository.AuthorityScope.membership(
-                                fixture.account.getAccountUuid(), fixture.tenantUuid);
-                        var old = fixture.generations.read(scope);
-                        var advanced = fixture.generations.advance(old, old.issuanceFence());
-                        if (supplyWrongEvent) {
-                          var original =
-                              fixture
-                                  .outbox
-                                  .findEvent(fixture.membershipStream(), 1L)
-                                  .orElseThrow();
-                          fixture.dsl.execute(
-                              "INSERT INTO account_issuance_fence_provenance "
-                                  + "(account_uuid,issuance_fence,source_version,prior_fence,cause_kind,tenant_uuid,source_stream_key,event_sequence,event_id,event_digest,prior_generation,generation,prior_authority_source_version,authority_source_version) "
-                                  + "VALUES (?,?,?,?, 'MEMBERSHIP',?,?,?,?,?,?,?,?,?)",
-                              fixture.account.getAccountUuid(),
-                              advanced.issuanceFence().value(),
-                              advanced.issuanceFence().sourceVersion(),
-                              old.issuanceFence().value(),
-                              fixture.tenantUuid,
-                              original.outboxStreamKey(),
-                              original.outboxSequence(),
-                              original.eventId(),
-                              original.eventDigest(),
-                              old.generation(),
-                              advanced.generation(),
-                              old.sourceVersion(),
-                              advanced.sourceVersion());
-                        }
-                        return null;
-                      }))
+      assertThatThrownBy(() ->
+              fixture.inTransaction(() -> {
+                fixture.operations.lockAccount(fixture.account.getId());
+                var scope =
+                    AccountAuthorityGenerationRepository.AuthorityScope.membership(
+                        fixture.account.getAccountUuid(), fixture.tenantUuid);
+                var old = fixture.generations.read(scope);
+                var advanced = fixture.generations.advance(old, old.issuanceFence());
+                if (supplyWrongEvent) {
+                  var original =
+                      fixture.outbox.findEvent(fixture.membershipStream(), 1L).orElseThrow();
+                  fixture.dsl.execute(
+                      "INSERT INTO account_issuance_fence_provenance "
+                          + "(account_uuid,issuance_fence,source_version,prior_fence,cause_kind,tenant_uuid,source_stream_key,event_sequence,event_id,event_digest,prior_generation,generation,prior_authority_source_version,authority_source_version) "
+                          + "VALUES (?,?,?,?, 'MEMBERSHIP',?,?,?,?,?,?,?,?,?)",
+                      fixture.account.getAccountUuid(),
+                      advanced.issuanceFence().value(),
+                      advanced.issuanceFence().sourceVersion(),
+                      old.issuanceFence().value(),
+                      fixture.tenantUuid,
+                      original.outboxStreamKey(),
+                      original.outboxSequence(),
+                      original.eventId(),
+                      original.eventDigest(),
+                      old.generation(),
+                      advanced.generation(),
+                      old.sourceVersion(),
+                      advanced.sourceVersion());
+                }
+                return null;
+              }))
           .isInstanceOf(RuntimeException.class);
       assertThat(fixture.leaveRows()).isEqualTo(before);
     }
@@ -1136,37 +1102,30 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
           };
       try {
         var first =
-            executor.submit(
-                () ->
-                    fixture.inReadCommittedTransaction(
-                        () -> {
-                          fixture.operations.lockAccount(fixture.account.getId());
-                          locked.countDown();
-                          try {
-                            if (!release.await(20, java.util.concurrent.TimeUnit.SECONDS))
-                              throw new IllegalStateException("First owner release timed out");
-                          } catch (InterruptedException interrupted) {
-                            Thread.currentThread().interrupt();
-                            throw new IllegalStateException(interrupted);
-                          }
-                          change.accept(securityFirst);
-                          return null;
-                        }));
+            executor.submit(() ->
+                fixture.inReadCommittedTransaction(() -> {
+                  fixture.operations.lockAccount(fixture.account.getId());
+                  locked.countDown();
+                  try {
+                    if (!release.await(20, java.util.concurrent.TimeUnit.SECONDS))
+                      throw new IllegalStateException("First owner release timed out");
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                  }
+                  change.accept(securityFirst);
+                  return null;
+                }));
         assertThat(locked.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
         var second =
-            executor.submit(
-                () ->
-                    fixture.inReadCommittedTransaction(
-                        () -> {
-                          waiterPid.set(
-                              fixture
-                                  .dsl
-                                  .fetchSingle("SELECT pg_backend_pid()")
-                                  .get(0, Integer.class));
-                          fixture.operations.lockAccount(fixture.account.getId());
-                          change.accept(!securityFirst);
-                          return null;
-                        }));
+            executor.submit(() ->
+                fixture.inReadCommittedTransaction(() -> {
+                  waiterPid.set(
+                      fixture.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                  fixture.operations.lockAccount(fixture.account.getId());
+                  change.accept(!securityFirst);
+                  return null;
+                }));
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
         boolean blocked = false;
         while (System.nanoTime() < deadline) {
@@ -1187,10 +1146,9 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
         first.get(30, java.util.concurrent.TimeUnit.SECONDS);
         second.get(30, java.util.concurrent.TimeUnit.SECONDS);
         var current =
-            fixture.inTransaction(
-                () ->
-                    fixture.sourceEvidence.readCurrentIssuerAccountSources(
-                        ACCOUNT_ISSUER, fixture.account.getAccountUuid()));
+            fixture.inTransaction(() ->
+                fixture.sourceEvidence.readCurrentIssuerAccountSources(
+                    ACCOUNT_ISSUER, fixture.account.getAccountUuid()));
         assertThat(current.account().generation()).isEqualTo(2L);
         assertThat(current.account().checkpoint().sequence()).isEqualTo(1L);
         assertThat(current.issuanceFence().value()).isEqualTo(3L);
@@ -1213,10 +1171,9 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
       assertThat(fixture.securityRows()).isEqualTo(securityAtLeave);
       if (!securityFirst) fixture.commitIndependentSecurityChange();
       var current =
-          fixture.inTransaction(
-              () ->
-                  fixture.sourceEvidence.readCurrentIssuerAccountSources(
-                      ACCOUNT_ISSUER, fixture.account.getAccountUuid()));
+          fixture.inTransaction(() ->
+              fixture.sourceEvidence.readCurrentIssuerAccountSources(
+                  ACCOUNT_ISSUER, fixture.account.getAccountUuid()));
       assertThat(current.account().generation()).isEqualTo(2L);
       assertThat(current.account().checkpoint().sequence()).isEqualTo(1L);
       assertThat(current.issuanceFence().value()).isEqualTo(3L);
@@ -1657,26 +1614,24 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     }
 
     private void commitIndependentSecurityChange() {
-      inReadCommittedTransaction(
-          () -> {
-            operations.lockAccount(account.getId());
-            commitControlledClosedAccountSecurityChange(
-                sourceEvidence
-                    .readCurrentIssuerAccountSources(ACCOUNT_ISSUER, account.getAccountUuid())
-                    .account());
-            return null;
-          });
+      inReadCommittedTransaction(() -> {
+        operations.lockAccount(account.getId());
+        commitControlledClosedAccountSecurityChange(
+            sourceEvidence
+                .readCurrentIssuerAccountSources(ACCOUNT_ISSUER, account.getAccountUuid())
+                .account());
+        return null;
+      });
     }
 
     private List<List<Map<String, Object>>> rows(String... tables) {
       return java.util.Arrays.stream(tables)
-          .map(
-              table ->
-                  dsl.fetch(
-                          "SELECT xmin::text AS row_version, to_jsonb(t)::text AS row_data FROM "
-                              + table
-                              + " t ORDER BY to_jsonb(t)::text")
-                      .intoMaps())
+          .map(table ->
+              dsl.fetch(
+                      "SELECT xmin::text AS row_version, to_jsonb(t)::text AS row_data FROM "
+                          + table
+                          + " t ORDER BY to_jsonb(t)::text")
+                  .intoMaps())
           .toList();
     }
 
@@ -2376,124 +2331,121 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
 
     /** Durable scoped owner snapshots, not an authenticated mutation producer or a guard bypass. */
     private SourceChange retainWaitingSourceChange(SourceKind kind, UUID scopeId) {
-      return inTransaction(
-          () -> {
-            SourceEvidence source;
-            if (kind == SourceKind.TENANT) {
-              var event = tenantAuthorityEvents.readCurrentByTenant(scopeId);
-              source =
-                  new SourceEvidence(
-                      kind,
-                      scopeId.toString(),
-                      Long.toString(event.tenantAuthorityGeneration()),
-                      Long.toString(event.tenantAuthoritySourceVersion()),
-                      event.outboxStreamKey(),
-                      Long.toString(event.outboxSequence()),
-                      event.payload());
-            } else {
-              var state =
-                  generations.read(
-                      AccountAuthorityGenerationRepository.AuthorityScope.account(scopeId));
-              var row =
-                  dsl.fetchSingle(
-                      "SELECT r.global_role_source_version, "
-                          + "to_jsonb(a)::text AS account_evidence, to_jsonb(r)::text AS role_evidence "
-                          + "FROM accounts a JOIN account_global_role_sources r USING (account_uuid) "
-                          + "WHERE a.account_uuid = ?",
-                      scopeId);
-              source =
-                  new SourceEvidence(
-                      kind,
-                      scopeId.toString(),
-                      kind == SourceKind.ACCOUNT ? Long.toString(state.generation()) : null,
-                      Long.toString(
-                          kind == SourceKind.ACCOUNT
-                              ? state.sourceVersion()
-                              : row.get("global_role_source_version", Long.class)),
-                      null,
-                      null,
-                      row.get(
-                              kind == SourceKind.ACCOUNT ? "account_evidence" : "role_evidence",
-                              String.class)
-                          .getBytes(StandardCharsets.UTF_8));
-            }
-            var change =
-                new SourceChange(
-                    UUID.randomUUID(),
-                    List.of(source),
-                    "controlled pending mutation".getBytes(StandardCharsets.UTF_8));
-            var fences = new DraftAuthorizationFenceRepository(dsl);
-            assertThat(fences.requestSourceChange(change)).isTrue();
-            assertThat(fences.readSourceChange(change).status()).isEqualTo("WAITING");
-            return change;
-          });
+      return inTransaction(() -> {
+        SourceEvidence source;
+        if (kind == SourceKind.TENANT) {
+          var event = tenantAuthorityEvents.readCurrentByTenant(scopeId);
+          source =
+              new SourceEvidence(
+                  kind,
+                  scopeId.toString(),
+                  Long.toString(event.tenantAuthorityGeneration()),
+                  Long.toString(event.tenantAuthoritySourceVersion()),
+                  event.outboxStreamKey(),
+                  Long.toString(event.outboxSequence()),
+                  event.payload());
+        } else {
+          var state =
+              generations.read(
+                  AccountAuthorityGenerationRepository.AuthorityScope.account(scopeId));
+          var row =
+              dsl.fetchSingle(
+                  "SELECT r.global_role_source_version, "
+                      + "to_jsonb(a)::text AS account_evidence, to_jsonb(r)::text AS role_evidence "
+                      + "FROM accounts a JOIN account_global_role_sources r USING (account_uuid) "
+                      + "WHERE a.account_uuid = ?",
+                  scopeId);
+          source =
+              new SourceEvidence(
+                  kind,
+                  scopeId.toString(),
+                  kind == SourceKind.ACCOUNT ? Long.toString(state.generation()) : null,
+                  Long.toString(
+                      kind == SourceKind.ACCOUNT
+                          ? state.sourceVersion()
+                          : row.get("global_role_source_version", Long.class)),
+                  null,
+                  null,
+                  row.get(
+                          kind == SourceKind.ACCOUNT ? "account_evidence" : "role_evidence",
+                          String.class)
+                      .getBytes(StandardCharsets.UTF_8));
+        }
+        var change =
+            new SourceChange(
+                UUID.randomUUID(),
+                List.of(source),
+                "controlled pending mutation".getBytes(StandardCharsets.UTF_8));
+        var fences = new DraftAuthorizationFenceRepository(dsl);
+        assertThat(fences.requestSourceChange(change)).isTrue();
+        assertThat(fences.readSourceChange(change).status()).isEqualTo("WAITING");
+        return change;
+      });
     }
 
     private DraftAuthorizationFenceBinding retainCommitOrderedDraftFence(
         DraftAuthorizationFenceRepository fences) {
-      return inTransaction(
-          () -> {
-            operations.lockAccount(account.getId());
-            UUID accountId = account.getAccountUuid();
-            var current = sourceEvidence.readCurrentIssuerAccountSources(ACCOUNT_ISSUER, accountId);
-            var source = current.account();
-            var accountEvidence =
-                new SourceEvidence(
-                    SourceKind.ACCOUNT,
-                    accountId.toString(),
-                    Long.toString(source.generation()),
-                    Long.toString(source.sourceVersion()),
-                    source.checkpoint().outboxStreamKey(),
-                    Long.toString(source.checkpoint().sequence()),
-                    current.canonicalAccountProjection().toJson().getBytes(StandardCharsets.UTF_8));
-            var draft =
-                DraftCommitBinding.create(
-                    new DraftCommitBinding.TargetProof(
-                        tenantUuid,
-                        UUID.randomUUID(),
-                        1,
-                        tenantEvidence.sourceGameTenantKey(),
-                        tenantEvidence.sourceGameRowId(),
-                        tenantEvidence.sourceGameTenantKey(),
-                        tenantEvidence.provenanceKind()),
+      return inTransaction(() -> {
+        operations.lockAccount(account.getId());
+        UUID accountId = account.getAccountUuid();
+        var current = sourceEvidence.readCurrentIssuerAccountSources(ACCOUNT_ISSUER, accountId);
+        var source = current.account();
+        var accountEvidence =
+            new SourceEvidence(
+                SourceKind.ACCOUNT,
+                accountId.toString(),
+                Long.toString(source.generation()),
+                Long.toString(source.sourceVersion()),
+                source.checkpoint().outboxStreamKey(),
+                Long.toString(source.checkpoint().sequence()),
+                current.canonicalAccountProjection().toJson().getBytes(StandardCharsets.UTF_8));
+        var draft =
+            DraftCommitBinding.create(
+                new DraftCommitBinding.TargetProof(
+                    tenantUuid,
                     UUID.randomUUID(),
-                    UUID.randomUUID(),
-                    "test-only/base",
-                    List.of(
-                        new DraftCommitBinding.RevisionPayload(
-                            "0",
-                            UUID.randomUUID(),
-                            DraftCommitBinding.Owner.WORLD_MANAGEMENT,
-                            "test-only-world-payload")),
-                    List.of(
-                        new DraftCommitBinding.AffectedUnit(
-                            DraftCommitBinding.Owner.WORLD_MANAGEMENT,
-                            "region",
-                            "test-region",
-                            "aggregate",
-                            "test-region",
-                            "0")));
-            var binding =
-                new DraftAuthorizationFenceBinding(
-                        UUID.randomUUID(),
-                        draft.requestId(),
-                        draft.commitId(),
-                        UUID.randomUUID(),
-                        accountId,
-                        tenantUuid,
-                        draft.target().canonicalVersionId(),
-                        draft.baseCommitId(),
+                    1,
+                    tenantEvidence.sourceGameTenantKey(),
+                    tenantEvidence.sourceGameRowId(),
+                    tenantEvidence.sourceGameTenantKey(),
+                    tenantEvidence.provenanceKind()),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                "test-only/base",
+                List.of(
+                    new DraftCommitBinding.RevisionPayload(
                         "0",
-                        draft.canonicalBytes(),
-                        draft.canonicalBytes(),
-                        draft.digest(),
-                        List.of(accountEvidence))
-                    .withRequiredOwners();
-            fences.reserve(binding);
-            assertThat(fences.claimCommitOrder(binding).ordering())
-                .isEqualTo(Ordering.COMMIT_ORDER);
-            return binding;
-          });
+                        UUID.randomUUID(),
+                        DraftCommitBinding.Owner.WORLD_MANAGEMENT,
+                        "test-only-world-payload")),
+                List.of(
+                    new DraftCommitBinding.AffectedUnit(
+                        DraftCommitBinding.Owner.WORLD_MANAGEMENT,
+                        "region",
+                        "test-region",
+                        "aggregate",
+                        "test-region",
+                        "0")));
+        var binding =
+            new DraftAuthorizationFenceBinding(
+                    UUID.randomUUID(),
+                    draft.requestId(),
+                    draft.commitId(),
+                    UUID.randomUUID(),
+                    accountId,
+                    tenantUuid,
+                    draft.target().canonicalVersionId(),
+                    draft.baseCommitId(),
+                    "0",
+                    draft.canonicalBytes(),
+                    draft.canonicalBytes(),
+                    draft.digest(),
+                    List.of(accountEvidence))
+                .withRequiredOwners();
+        fences.reserve(binding);
+        assertThat(fences.claimCommitOrder(binding).ordering()).isEqualTo(Ordering.COMMIT_ORDER);
+        return binding;
+      });
     }
 
     private long membershipId() {

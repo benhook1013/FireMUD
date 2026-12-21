@@ -455,11 +455,10 @@ class AccountAuthoritySourceEvidencePersistenceIntegrationTest {
                     Long.toString(original.checkpoint().sequence()),
                     Objects.requireNonNull(originalEvent).payload())));
     var fences = new DraftAuthorizationFenceRepository(dsl);
-    transaction.executeWithoutResult(
-        status -> {
-          fences.reserve(holder);
-          fences.claimCommitOrder(holder);
-        });
+    transaction.executeWithoutResult(status -> {
+      fences.reserve(holder);
+      fences.claimCommitOrder(holder);
+    });
     if (worldOutcome != null) {
       // Stipulated owner terminal evidence only, never an authenticated publisher.
       for (Owner owner : List.of(Owner.WORLD, Owner.GAME_DESIGN)) {
@@ -505,20 +504,17 @@ class AccountAuthoritySourceEvidencePersistenceIntegrationTest {
     assertThat(observed).isEqualTo(original);
     String blockedRequestId = "blocked-held-issuer-" + UUID.randomUUID();
     for (int attempt = 0; attempt < 2; attempt++) {
-      assertThatThrownBy(
-              () ->
-                  transaction.executeWithoutResult(
-                      status ->
-                          sources.appendIssuerAuthorityChange(
-                              ISSUER, "SIGNER_COMPROMISE", blockedRequestId)))
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status ->
+                  sources.appendIssuerAuthorityChange(
+                      ISSUER, "SIGNER_COMPROMISE", blockedRequestId)))
           .rootCause()
           .isInstanceOf(org.postgresql.util.PSQLException.class)
           .hasMessageContaining(
               "Required creator source is held until every original owner settles")
-          .satisfies(
-              failure ->
-                  assertThat(((org.postgresql.util.PSQLException) failure).getSQLState())
-                      .isEqualTo("55P03"));
+          .satisfies(failure ->
+              assertThat(((org.postgresql.util.PSQLException) failure).getSQLState())
+                  .isEqualTo("55P03"));
     }
     assertThat(
             Objects.requireNonNull(

@@ -475,10 +475,8 @@ class AccountCanonicalFirstJoinTerminalCoordinatorTest {
     else readback.thenReturn(Optional.empty());
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.coordinator.commitCanonicalFirstJoin(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.coordinator.commitCanonicalFirstJoin(fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             unavailable ? "audit readback unavailable" : "Canonical JOIN audit readback is absent");
@@ -500,10 +498,8 @@ class AccountCanonicalFirstJoinTerminalCoordinatorTest {
     else readback.thenReturn(Optional.empty());
     fixture.startWritableTransaction();
 
-    assertThatThrownBy(
-            () ->
-                fixture.coordinator.commitCanonicalFirstJoin(
-                    fixture.scope, REQUEST_ID, CALLER_BINDING))
+    assertThatThrownBy(() ->
+            fixture.coordinator.commitCanonicalFirstJoin(fixture.scope, REQUEST_ID, CALLER_BINDING))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage(
             unavailable

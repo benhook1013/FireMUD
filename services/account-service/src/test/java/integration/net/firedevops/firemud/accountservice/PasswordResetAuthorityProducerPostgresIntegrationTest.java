@@ -591,24 +591,23 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
                     .AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException
                     .class);
         // The current owner must also refuse an explicit no-mutation terminal while mixed.
-        assertThatThrownBy(
-                () ->
-                    transaction(
-                        fixture.transaction(),
-                        () -> {
-                          var pending =
-                              fixture
-                                  .sourceChanges()
-                                  .findByTokenHash(tokenHash(seed.rawToken()))
-                                  .orElseThrow();
+        assertThatThrownBy(() ->
+                transaction(
+                    fixture.transaction(),
+                    () -> {
+                      var pending =
                           fixture
                               .sourceChanges()
-                              .markSourceAborted(
-                                  pending,
-                                  DraftAuthorizationFenceRepository.SourceChangeAbortReason
-                                      .DEFINITIVE_ABORT);
-                          return null;
-                        }))
+                              .findByTokenHash(tokenHash(seed.rawToken()))
+                              .orElseThrow();
+                      fixture
+                          .sourceChanges()
+                          .markSourceAborted(
+                              pending,
+                              DraftAuthorizationFenceRepository.SourceChangeAbortReason
+                                  .DEFINITIVE_ABORT);
+                      return null;
+                    }))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Owner outcomes unresolved");
         assertThat(snapshot(fixture, seed)).isEqualTo(sourceBefore);
@@ -944,26 +943,21 @@ class PasswordResetAuthorityProducerPostgresIntegrationTest {
                 HexFormat.of().parseHex(tokenHash));
     assertThat(beforeAbortedTransaction).hasSize(1);
     assertThat(beforeSourceAbort).hasSize(1);
-    assertThatThrownBy(
-            () ->
-                transaction(
-                    fixture.transaction(),
-                    () -> {
-                      var intent = fixture.sourceChanges().findByTokenHash(tokenHash).orElseThrow();
-                      fixture
-                          .sourceChanges()
-                          .markSourceAborted(
-                              intent,
-                              DraftAuthorizationFenceRepository.SourceChangeAbortReason.EXPIRED);
-                      assertThat(
-                              fixture
-                                  .sourceChanges()
-                                  .findByTokenHash(tokenHash)
-                                  .orElseThrow()
-                                  .status())
-                          .isEqualTo("SOURCE_ABORTED");
-                      throw new IllegalStateException("deliberate failure after source abort");
-                    }))
+    assertThatThrownBy(() ->
+            transaction(
+                fixture.transaction(),
+                () -> {
+                  var intent = fixture.sourceChanges().findByTokenHash(tokenHash).orElseThrow();
+                  fixture
+                      .sourceChanges()
+                      .markSourceAborted(
+                          intent,
+                          DraftAuthorizationFenceRepository.SourceChangeAbortReason.EXPIRED);
+                  assertThat(
+                          fixture.sourceChanges().findByTokenHash(tokenHash).orElseThrow().status())
+                      .isEqualTo("SOURCE_ABORTED");
+                  throw new IllegalStateException("deliberate failure after source abort");
+                }))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("deliberate failure after source abort");
     assertThat(

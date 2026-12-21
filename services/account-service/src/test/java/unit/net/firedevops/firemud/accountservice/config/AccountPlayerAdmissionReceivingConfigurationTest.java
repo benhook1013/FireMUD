@@ -18,11 +18,10 @@ class AccountPlayerAdmissionReceivingConfigurationTest {
 
   @Test
   void absentByDefault() {
-    context.run(
-        ctx -> {
-          assertThat(ctx).hasNotFailed();
-          assertThat(ctx).doesNotHaveBean(AccountPlayerAdmissionEntitlementGrpcService.class);
-        });
+    context.run(ctx -> {
+      assertThat(ctx).hasNotFailed();
+      assertThat(ctx).doesNotHaveBean(AccountPlayerAdmissionEntitlementGrpcService.class);
+    });
   }
 
   @ParameterizedTest
@@ -34,11 +33,10 @@ class AccountPlayerAdmissionReceivingConfigurationTest {
   void neitherSelectionAloneRegistersReceiver(String selection) {
     context
         .withPropertyValues(selection)
-        .run(
-            ctx -> {
-              assertThat(ctx).hasNotFailed();
-              assertThat(ctx).doesNotHaveBean(AccountPlayerAdmissionEntitlementGrpcService.class);
-            });
+        .run(ctx -> {
+          assertThat(ctx).hasNotFailed();
+          assertThat(ctx).doesNotHaveBean(AccountPlayerAdmissionEntitlementGrpcService.class);
+        });
   }
 
   @Test
@@ -63,17 +61,16 @@ class AccountPlayerAdmissionReceivingConfigurationTest {
     enabled()
         .withPropertyValues("firemud.grpc.workload-namespace=test")
         .withBean(AccountPlayerAdmissionEntitlementOwner.class, () -> owner)
-        .run(
-            ctx -> {
-              assertThat(ctx).hasNotFailed();
-              assertThat(ctx).hasSingleBean(AccountPlayerAdmissionEntitlementGrpcService.class);
-              assertThat(
-                      ctx.getBean(AccountPlayerAdmissionEntitlementGrpcService.class)
-                          .bindService()
-                          .getMethods())
-                  .hasSize(1);
-              verifyNoInteractions(owner);
-            });
+        .run(ctx -> {
+          assertThat(ctx).hasNotFailed();
+          assertThat(ctx).hasSingleBean(AccountPlayerAdmissionEntitlementGrpcService.class);
+          assertThat(
+                  ctx.getBean(AccountPlayerAdmissionEntitlementGrpcService.class)
+                      .bindService()
+                      .getMethods())
+              .hasSize(1);
+          verifyNoInteractions(owner);
+        });
   }
 
   private ApplicationContextRunner enabled() {

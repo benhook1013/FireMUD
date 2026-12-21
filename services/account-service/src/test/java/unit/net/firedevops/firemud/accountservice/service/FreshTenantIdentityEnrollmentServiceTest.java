@@ -195,10 +195,9 @@ class FreshTenantIdentityEnrollmentServiceTest {
                 .<TransactionCallback<
                         net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence>>
                     any()))
-        .thenAnswer(
-            invocation ->
-                ((TransactionCallback<?>) invocation.getArgument(0))
-                    .doInTransaction(mock(TransactionStatus.class)));
+        .thenAnswer(invocation ->
+            ((TransactionCallback<?>) invocation.getArgument(0))
+                .doInTransaction(mock(TransactionStatus.class)));
 
     FreshTenantIdentityEnrollmentService service =
         new FreshTenantIdentityEnrollmentService(client, associations, generations, transaction);

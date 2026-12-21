@@ -89,10 +89,9 @@ class AccountAuthoritySourceEventReadbackTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("contradictory event history");
     for (var counters : java.util.List.of(new long[] {2L, 1L}, new long[] {1L, 2L})) {
-      assertThatThrownBy(
-              () ->
-                  readback.requireCurrentLatest(
-                      account(), accountState(counters[0], counters[1], 4L, 3L)))
+      assertThatThrownBy(() ->
+              readback.requireCurrentLatest(
+                  account(), accountState(counters[0], counters[1], 4L, 3L)))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("history is not proven");
     }

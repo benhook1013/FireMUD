@@ -92,61 +92,60 @@ class AccountFreshEnrollmentPostgresIntegrationTest {
                     result.accountUuid())
                 .get(0, Long.class))
         .isEqualTo(2L);
-    context.transaction.executeWithoutResult(
-        status -> {
-          var roleSource =
-              context.dsl.fetchSingle(
-                  "SELECT a.id AS account_id, a.role, a.xmin::text AS account_xmin, "
-                      + "a.account_uuid_source_numeric_id AS account_source_numeric_id, "
-                      + "a.account_uuid_provenance AS account_provenance, s.account_uuid, "
-                      + "s.account_uuid_source_numeric_id, s.account_uuid_provenance, "
-                      + "s.global_roles, s.global_role_source_version, s.xmin::text AS source_xmin "
-                      + "FROM accounts a JOIN account_global_role_sources s "
-                      + "ON s.account_uuid = a.account_uuid WHERE a.account_uuid = ?",
-                  result.accountUuid());
-          assertThat(roleSource.get("role", String.class)).isNull();
-          assertThat(roleSource.get("account_id", Long.class)).isEqualTo(result.accountId());
-          assertThat(roleSource.get("account_uuid", UUID.class)).isEqualTo(result.accountUuid());
-          assertThat(roleSource.get("account_uuid_source_numeric_id", Long.class))
-              .isEqualTo(roleSource.get("account_source_numeric_id", Long.class))
-              .isEqualTo(result.accountId());
-          assertThat(roleSource.get("account_uuid_provenance", String.class))
-              .isEqualTo(roleSource.get("account_provenance", String.class))
-              .isEqualTo("ACCOUNT_REPOSITORY_INSERT");
-          assertThat(roleSource.get("global_roles", String[].class)).isEmpty();
-          assertThat(roleSource.get("global_role_source_version", Long.class)).isEqualTo(1L);
-          assertThat(roleSource.get("source_xmin", String.class))
-              .isEqualTo(roleSource.get("account_xmin", String.class));
-          var outbox = new AccountAuthorityOutboxRepository(context.dsl);
-          for (var operation :
-              java.util.List.of(result.accountSecurityLock(), result.platformAccessBan())) {
-            var receipt = operation.receipt().orElseThrow();
-            var event = receipt.event();
-            assertThat(outbox.findEvent(event.outboxStreamKey(), event.outboxSequence()))
-                .contains(event);
-            assertThat(event.outboxSequence()).isEqualTo(receipt.sourceState().generation() - 1);
-            assertThat(
-                    context
-                        .dsl
-                        .fetchSingle(
-                            "SELECT expected_generation FROM account_fresh_enrollment_decisions WHERE request_id = ?",
-                            operation.request().requestId())
-                        .get("expected_generation", Long.class))
-                .isEqualTo(receipt.sourceState().generation() - 1);
-          }
-          var generations = new AccountAuthorityGenerationRepository(context.dsl);
-          var state = generations.read(AuthorityScope.account(result.accountUuid()));
-          assertThat(state.generation()).isEqualTo(3);
-          assertThat(state.sourceVersion()).isEqualTo(3);
-          assertThat(state.issuanceFence().value()).isEqualTo(3);
-          assertThat(state.issuanceFence().sourceVersion()).isEqualTo(3);
-          var source = source(context.dsl).readCurrentSource(state.scope(), state);
-          assertThat(source.checkpoint().sequence()).isEqualTo(2);
-          assertThat(source.checkpoint().sourceEventId().orElseThrow())
-              .isEqualTo(result.platformAccessBan().receipt().orElseThrow().event().eventId());
-          assertThat(source.checkpoint().sourceEventDigest().orElseThrow())
-              .isEqualTo(result.platformAccessBan().receipt().orElseThrow().event().eventDigest());
-        });
+    context.transaction.executeWithoutResult(status -> {
+      var roleSource =
+          context.dsl.fetchSingle(
+              "SELECT a.id AS account_id, a.role, a.xmin::text AS account_xmin, "
+                  + "a.account_uuid_source_numeric_id AS account_source_numeric_id, "
+                  + "a.account_uuid_provenance AS account_provenance, s.account_uuid, "
+                  + "s.account_uuid_source_numeric_id, s.account_uuid_provenance, "
+                  + "s.global_roles, s.global_role_source_version, s.xmin::text AS source_xmin "
+                  + "FROM accounts a JOIN account_global_role_sources s "
+                  + "ON s.account_uuid = a.account_uuid WHERE a.account_uuid = ?",
+              result.accountUuid());
+      assertThat(roleSource.get("role", String.class)).isNull();
+      assertThat(roleSource.get("account_id", Long.class)).isEqualTo(result.accountId());
+      assertThat(roleSource.get("account_uuid", UUID.class)).isEqualTo(result.accountUuid());
+      assertThat(roleSource.get("account_uuid_source_numeric_id", Long.class))
+          .isEqualTo(roleSource.get("account_source_numeric_id", Long.class))
+          .isEqualTo(result.accountId());
+      assertThat(roleSource.get("account_uuid_provenance", String.class))
+          .isEqualTo(roleSource.get("account_provenance", String.class))
+          .isEqualTo("ACCOUNT_REPOSITORY_INSERT");
+      assertThat(roleSource.get("global_roles", String[].class)).isEmpty();
+      assertThat(roleSource.get("global_role_source_version", Long.class)).isEqualTo(1L);
+      assertThat(roleSource.get("source_xmin", String.class))
+          .isEqualTo(roleSource.get("account_xmin", String.class));
+      var outbox = new AccountAuthorityOutboxRepository(context.dsl);
+      for (var operation :
+          java.util.List.of(result.accountSecurityLock(), result.platformAccessBan())) {
+        var receipt = operation.receipt().orElseThrow();
+        var event = receipt.event();
+        assertThat(outbox.findEvent(event.outboxStreamKey(), event.outboxSequence()))
+            .contains(event);
+        assertThat(event.outboxSequence()).isEqualTo(receipt.sourceState().generation() - 1);
+        assertThat(
+                context
+                    .dsl
+                    .fetchSingle(
+                        "SELECT expected_generation FROM account_fresh_enrollment_decisions WHERE request_id = ?",
+                        operation.request().requestId())
+                    .get("expected_generation", Long.class))
+            .isEqualTo(receipt.sourceState().generation() - 1);
+      }
+      var generations = new AccountAuthorityGenerationRepository(context.dsl);
+      var state = generations.read(AuthorityScope.account(result.accountUuid()));
+      assertThat(state.generation()).isEqualTo(3);
+      assertThat(state.sourceVersion()).isEqualTo(3);
+      assertThat(state.issuanceFence().value()).isEqualTo(3);
+      assertThat(state.issuanceFence().sourceVersion()).isEqualTo(3);
+      var source = source(context.dsl).readCurrentSource(state.scope(), state);
+      assertThat(source.checkpoint().sequence()).isEqualTo(2);
+      assertThat(source.checkpoint().sourceEventId().orElseThrow())
+          .isEqualTo(result.platformAccessBan().receipt().orElseThrow().event().eventId());
+      assertThat(source.checkpoint().sourceEventDigest().orElseThrow())
+          .isEqualTo(result.platformAccessBan().receipt().orElseThrow().event().eventDigest());
+    });
     assertThat(
             context
                 .dsl
@@ -162,14 +161,12 @@ class AccountFreshEnrollmentPostgresIntegrationTest {
   void currentSchemaMissingProvenanceConstraintFailsClosedWithoutEnrolling() throws Exception {
     Context context = context(null);
     controlledPolicies(context);
-    assertThatThrownBy(
-            () ->
-                context.transaction.executeWithoutResult(
-                    status -> {
-                      context.dsl.execute(
-                          "DROP TRIGGER account_fence_provenance_consistent ON account_issuance_fence_provenance");
-                      producer(context).enroll(request());
-                    }))
+    assertThatThrownBy(() ->
+            context.transaction.executeWithoutResult(status -> {
+              context.dsl.execute(
+                  "DROP TRIGGER account_fence_provenance_consistent ON account_issuance_fence_provenance");
+              producer(context).enroll(request());
+            }))
         .rootCause()
         .isInstanceOf(org.postgresql.util.PSQLException.class)
         .hasMessageContaining("account_fence_provenance_consistent")

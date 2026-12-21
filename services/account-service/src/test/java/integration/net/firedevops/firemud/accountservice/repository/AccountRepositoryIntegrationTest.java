@@ -666,27 +666,23 @@ class AccountRepositoryIntegrationTest {
                 "SELECT row_to_json(g)::text FROM account_realm_access_grant g WHERE id = ?",
                 original.getId())
             .get(0, String.class);
-    assertThatThrownBy(
-            () ->
-                transaction.executeWithoutResult(
-                    status ->
-                        accountService.revokeRealmAccess(accountId, 7654323L, "world", "private")))
+    assertThatThrownBy(() ->
+            transaction.executeWithoutResult(status ->
+                accountService.revokeRealmAccess(accountId, 7654323L, "world", "private")))
         .isInstanceOf(
             net.firedevops.firemud.accountservice.service.exception.AuthenticationException.class)
         .hasMessage("Lifecycle-qualified realm-grant mutations are unavailable");
-    assertThatThrownBy(
-            () ->
-                transaction.execute(
-                    status ->
-                        accountService.grantRealmAccess(
-                            new RealmAccessGrantRequest(
-                                accountId,
-                                7654323L,
-                                "world",
-                                "private",
-                                "test",
-                                "regrant",
-                                "req-regrant-1"))))
+    assertThatThrownBy(() ->
+            transaction.execute(status ->
+                accountService.grantRealmAccess(
+                    new RealmAccessGrantRequest(
+                        accountId,
+                        7654323L,
+                        "world",
+                        "private",
+                        "test",
+                        "regrant",
+                        "req-regrant-1"))))
         .isInstanceOf(
             net.firedevops.firemud.accountservice.service.exception.AuthenticationException.class)
         .hasMessage("Lifecycle-qualified realm-grant mutations are unavailable");
@@ -699,10 +695,9 @@ class AccountRepositoryIntegrationTest {
         .isEqualTo(beforeDeniedMutation);
 
     // Direct fixture storage proves retained currentness, not lifecycle mutation authority.
-    transaction.executeWithoutResult(
-        status ->
-            grants.revokeByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
-                accountId, 7654323L, "world", "private"));
+    transaction.executeWithoutResult(status ->
+        grants.revokeByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(
+            accountId, 7654323L, "world", "private"));
     AccountRealmAccessGrant revoked =
         grants
             .findByAccountIdAndTenantIdAndWorldSlugAndRealmSlug(

@@ -107,11 +107,10 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
                       original.payload())));
       var fences = new DraftAuthorizationFenceRepository(f.dsl());
       f.transaction()
-          .executeWithoutResult(
-              status -> {
-                fences.reserve(holder);
-                fences.claimCommitOrder(holder);
-              });
+          .executeWithoutResult(status -> {
+            fences.reserve(holder);
+            fences.claimCommitOrder(holder);
+          });
       // Owner terminal evidence is stipulated, not an authenticated publisher.
       for (Owner owner : List.of(Owner.WORLD, Owner.GAME_DESIGN)) {
         Outcome outcome =
@@ -455,28 +454,27 @@ class AccountTenantAuthoritySourceSelectionPostgresIntegrationTest {
       return Objects.requireNonNull(
           fixture
               .transaction()
-              .execute(
-                  status -> {
-                    var source =
-                        new FreshTenantIdentityAssociationRepository(fixture.dsl(), "prod")
-                            .read(fixture.tenantId())
-                            .orElseThrow();
-                    return demos.provision(
-                        new DemoTenantEntitlementRequest(
-                            requestId,
-                            fixture.tenantId(),
-                            source.creationRequestId(),
-                            source.requestDigest(),
-                            prior == null ? null : prior.entitlementVersion(),
-                            prior == null ? null : prior.tenantAuthorityGeneration(),
-                            prior == null ? null : prior.tenantAuthoritySourceVersion(),
-                            true,
-                            publicJoin,
-                            true,
-                            true,
-                            new DemoTenantEntitlementRequest.Quotas(3, 1, 1024)),
-                        source);
-                  }));
+              .execute(status -> {
+                var source =
+                    new FreshTenantIdentityAssociationRepository(fixture.dsl(), "prod")
+                        .read(fixture.tenantId())
+                        .orElseThrow();
+                return demos.provision(
+                    new DemoTenantEntitlementRequest(
+                        requestId,
+                        fixture.tenantId(),
+                        source.creationRequestId(),
+                        source.requestDigest(),
+                        prior == null ? null : prior.entitlementVersion(),
+                        prior == null ? null : prior.tenantAuthorityGeneration(),
+                        prior == null ? null : prior.tenantAuthoritySourceVersion(),
+                        true,
+                        publicJoin,
+                        true,
+                        true,
+                        new DemoTenantEntitlementRequest.Quotas(3, 1, 1024)),
+                    source);
+              }));
     }
 
     private UUID activatePaid() {
