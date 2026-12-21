@@ -4143,6 +4143,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       GrpcChannelFactory channels,
       CanonicalGameplayRegionOwnerCompositionFixture.LiveMovementDispatch live) {
     try {
+      assertThat(live.placement()).isEqualTo(placement);
       var receiver = server("game-session-service", pki, live.service());
       try {
         var gsEndpoints = new ServiceEndpointsProperties();
@@ -4176,7 +4177,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   gs,
                   world,
                   locationClient,
-                  placement,
+                  live.placement(),
                   live.regionId(),
                   live.regionEpoch(),
                   live.executorFence(),

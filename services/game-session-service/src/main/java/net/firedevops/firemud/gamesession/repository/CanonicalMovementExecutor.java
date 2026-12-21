@@ -38,6 +38,7 @@ final class CanonicalMovementExecutor {
         || !identity.regionEpoch().equals(BigInteger.valueOf(plan.regionEpoch()))) {
       throw new IllegalStateException("Movement plan differs from the admitted region");
     }
+    binding.requirePlacementRequest();
     if (installation.status.executorFence().compareTo(BigInteger.valueOf(plan.executorFence()))
         > 0) {
       return recoverPriorFence(plan, installation, world);

@@ -239,6 +239,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
           activeReader.readMovementBinding(
               credential.selector(), "test", actual.finalSessionSha256());
       assertThat(movementBinding.identity()).isEqualTo(source.candidate().bindingIdentity());
+      assertThatThrownBy(movementBinding::requirePlacementRequest)
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessageContaining("World placement selector unavailable for movement");
       assertThatThrownBy(
               () -> activeReader.readMovementBinding(credential.selector(), "test", "0".repeat(64)))
           .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)

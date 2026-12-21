@@ -1080,9 +1080,25 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
                   namespace,
                   new CanonicalMovementRootRepository(dsl),
                   plan -> Optional.of(installation));
+          var retainedPlacement =
+              dsl.fetchSingle(
+                      "SELECT movement_placement_request"
+                          + " FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id = ?",
+                      existing.acknowledgement().obligation().transitionId())
+                  .get(0, byte[].class);
+          if (!java.util.Arrays.equals(retainedPlacement, worldRequest.toByteArray())) {
+            throw new IllegalStateException("Region acknowledgement lost the exact World selector");
+          }
+          final CanonicalInitialPlayerLocationRequest placement;
+          try {
+            placement = CanonicalInitialPlayerLocationRequest.parseFrom(retainedPlacement);
+          } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+            throw new IllegalStateException("Retained World selector is unavailable", invalid);
+          }
           exerciseMovement.accept(
               new LiveMovementDispatch(
                   service,
+                  placement,
                   status.regionId(),
                   status.regionEpoch(),
                   status.executorFence().longValueExact()));
@@ -1091,7 +1107,11 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
   }
 
   public record LiveMovementDispatch(
-      BindableService service, UUID regionId, long regionEpoch, long executorFence) {}
+      BindableService service,
+      CanonicalInitialPlayerLocationRequest placement,
+      UUID regionId,
+      long regionEpoch,
+      long executorFence) {}
 
   private static TwoBindingProof installAndBridgeInternal(
       DSLContext dsl,
@@ -1779,8 +1799,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           }
         };
     var executor = new CanonicalMovementExecutor(roots);
-    assertThatThrownBy(
-            () -> executor.recoverPriorFence(originalPlan, successor, world))
+    assertThatThrownBy(() -> executor.recoverPriorFence(originalPlan, successor, world))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Prior movement requires reconciliation");
     if (!roots.readRetained(originalPlan).orElseThrow().equals(originalMove)) {
@@ -1793,8 +1812,7 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact World movement receipt did not complete its root");
     offeredReceipt.set(retainedReceipt);
-    assertThatThrownBy(
-            () -> executor.recoverPriorFence(originalPlan, expiredOwner, world))
+    assertThatThrownBy(() -> executor.recoverPriorFence(originalPlan, expiredOwner, world))
         .isInstanceOf(IllegalStateException.class);
     if (roots.complete(originalPlan, retainedReceipt)) {
       throw new AssertionError("Expired fence was allowed to settle movement");

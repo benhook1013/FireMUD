@@ -1,5 +1,7 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.lettuce.core.RedisClient;
@@ -37,6 +39,7 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountIndexM
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerBindingLocalAcknowledgement.Evidence;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.impl.DSL;
@@ -110,7 +113,9 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
         || !verified.result().canonicalSessionSha256().equals(confirmedSessionSha256)) {
       throw conflict("Movement requires the same confirmed admission and a World-placed actor");
     }
-    return new MovementBinding(verified.source().candidate().bindingIdentity());
+    return new MovementBinding(
+        verified.source().candidate().bindingIdentity(),
+        verified.source().movementPlacementRequest());
   }
 
   private VerifiedFinalAdmission readVerifiedFinalAdmission(
@@ -246,12 +251,16 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
                               "candidateBytes", Base64.getEncoder().encodeToString(candidateBytes)),
                           Map.entry("leaseSha256", lease.sha256())));
               wipe(candidateBytes);
+              byte[] placementRequest = regionRow.get("movement_placement_request", byte[].class);
               return new SourceRows(
                   candidate,
                   issuerAckOperationId,
                   sourceFingerprint,
                   CanonicalGameplayRegionRuntimeStatusRepository.HUMAN_CAPTURE_SOURCE_KIND.equals(
                       requiredText(regionRow, "world_source_kind")),
+                  placementRequest == null
+                      ? ByteString.EMPTY
+                      : ByteString.copyFrom(placementRequest),
                   new FinalReceipt(
                       requiredText(transition, "original_new_final_session_sha256"),
                       requiredLong(transition, "original_new_admission_at_ms"),
@@ -273,7 +282,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
                 "sqlSource", rows.fingerprint(),
                 "issuerAcknowledgementSha256", issuerAck.digest()));
     return new SourceSnapshot(
-        rows.candidate(), fingerprint, rows.ordinaryWorldSource(), rows.finalReceipt());
+        rows.candidate(),
+        fingerprint,
+        rows.ordinaryWorldSource(),
+        rows.movementPlacementRequest(),
+        rows.finalReceipt());
   }
 
   private static AccountGameplayAdmissionLeaseEvidence requireOriginalSources(
@@ -1190,6 +1203,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       UUID issuerAckOperationId,
       String fingerprint,
       boolean ordinaryWorldSource,
+      ByteString movementPlacementRequest,
       FinalReceipt finalReceipt) {}
 
   private record FinalReceipt(
@@ -1202,15 +1216,46 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       CanonicalGameplayOriginalNewCandidate candidate,
       String fingerprint,
       boolean ordinaryWorldSource,
+      ByteString movementPlacementRequest,
       FinalReceipt finalReceipt) {}
 
   private record VerifiedFinalAdmission(FinalResult result, SourceSnapshot source) {}
 
   static final class MovementBinding {
+    private static final String PLACEMENT_UNAVAILABLE =
+        "Exact original World placement selector unavailable for movement";
     private final CanonicalGameplayBindingIdentity identity;
+    private final ByteString movementPlacementRequest;
 
-    private MovementBinding(CanonicalGameplayBindingIdentity identity) {
+    private MovementBinding(
+        CanonicalGameplayBindingIdentity identity, ByteString movementPlacementRequest) {
       this.identity = identity;
+      this.movementPlacementRequest = movementPlacementRequest;
+    }
+
+    CanonicalInitialPlayerLocationRequest requirePlacementRequest() {
+      if (movementPlacementRequest.isEmpty()) throw conflict(PLACEMENT_UNAVAILABLE);
+      final CanonicalInitialPlayerLocationRequest placement;
+      try {
+        placement = CanonicalInitialPlayerLocationRequest.parseFrom(movementPlacementRequest);
+      } catch (InvalidProtocolBufferException malformed) {
+        throw conflict(PLACEMENT_UNAVAILABLE);
+      }
+      var target = placement.getExpectedTarget();
+      if ((placement.getSchemaVersion() != 1 && placement.getSchemaVersion() != 2)
+          || !placement.getUnknownFields().asMap().isEmpty()
+          || !placement.toByteString().equals(movementPlacementRequest)
+          || !identity.accountId().toString().equals(placement.getCanonicalAccountUuid())
+          || !identity.characterId().toString().equals(placement.getCharacterUuid())
+          || !identity.tenantId().toString().equals(target.getCanonicalTenantUuid())
+          || !identity.gameInstanceId().toString().equals(target.getGameInstanceId())
+          || !identity
+              .playableStateNamespaceId()
+              .toString()
+              .equals(target.getPlayableStateNamespaceUuid())) {
+        throw conflict(PLACEMENT_UNAVAILABLE);
+      }
+      return placement;
     }
 
     CanonicalGameplayBindingIdentity identity() {

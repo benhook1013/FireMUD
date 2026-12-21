@@ -1509,12 +1509,23 @@ public final class CanonicalGameplayBindingInventoryRepository {
                   current.leaseTokenCorrelation(), ownerStatus.leaseTokenCorrelation())) {
             throw conflict("Prepared region bridge grant or source changed before acknowledgement");
           }
+          byte[] movementPlacementRequest =
+              CanonicalGameplayRegionRuntimeStatusRepository.HUMAN_CAPTURE_SOURCE_KIND.equals(
+                      regionRow.get("world_source_kind", String.class))
+                  ? worldRequest.toByteArray()
+                  : null;
           if (current.status()
               == CanonicalGameplayBindingRegionBridgeObligation.Status.ACKNOWLEDGED) {
             if (!ownerStatus.executorFence().equals(readback.executorFence())
                 || !current.redisReadbackDigest().equals(readback.digest())) {
               throw conflict(
                   "A completed region acknowledgement has different readback provenance");
+            }
+            byte[] retainedPlacement = regionRow.get("movement_placement_request", byte[].class);
+            if (retainedPlacement != null
+                && !Arrays.equals(retainedPlacement, movementPlacementRequest)) {
+              throw conflict(
+                  "A completed region acknowledgement has different placement provenance");
             }
             return new RegionBridgeAcknowledgement(current);
           }
@@ -1526,13 +1537,15 @@ public final class CanonicalGameplayBindingInventoryRepository {
                   "UPDATE "
                       + REGION_OBLIGATION
                       + " SET status = 'ACKNOWLEDGED', redis_readback_digest = ?,"
-                      + " acknowledged_at = ?::timestamptz, inventory_revision = ?"
+                      + " acknowledged_at = ?::timestamptz, inventory_revision = ?,"
+                      + " movement_placement_request = ?"
                       + " WHERE transition_id = ? AND status = 'REQUIRED'"
                       + " AND bridge_operation_id = ? AND executor_fence = ?"
                       + " AND lease_token_correlation = ? AND inventory_revision = ?",
                   readback.digest(),
                   OffsetDateTime.ofInstant(persistedAcknowledgedAt, ZoneOffset.UTC),
                   decimal(nextRevision),
+                  movementPlacementRequest,
                   prepared.transitionId(),
                   prepared.bridgeOperationId(),
                   decimal(ownerStatus.executorFence()),
@@ -1554,7 +1567,10 @@ public final class CanonicalGameplayBindingInventoryRepository {
               || !acknowledged.leaseTokenCorrelation().equals(ownerStatus.leaseTokenCorrelation())
               || !acknowledged.redisReadbackDigest().equals(readback.digest())
               || !acknowledged.acknowledgedAt().equals(persistedAcknowledgedAt)
-              || !acknowledged.inventoryRevision().equals(nextRevision)) {
+              || !acknowledged.inventoryRevision().equals(nextRevision)
+              || !Arrays.equals(
+                  acknowledgedRow.get("movement_placement_request", byte[].class),
+                  movementPlacementRequest)) {
             throw conflict("Region bridge acknowledgement did not survive exact SQL readback");
           }
           return new RegionBridgeAcknowledgement(acknowledged);

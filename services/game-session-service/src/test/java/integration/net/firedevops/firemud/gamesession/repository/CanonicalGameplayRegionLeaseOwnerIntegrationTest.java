@@ -1125,6 +1125,26 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                 entitySource.client());
 
         assertThat(proof.regionBridge().exactLostReplyRetry()).isTrue();
+        UUID transitionId = proof.regionBridge().transitionId();
+        var retainedPlacement =
+            testSchema
+                .dsl()
+                .fetchSingle(
+                    "SELECT movement_placement_request"
+                        + " FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id = ?",
+                    transitionId)
+                .get(0, byte[].class);
+        assertThat(retainedPlacement).containsExactly(world.request().toByteArray());
+        assertThatThrownBy(
+                () ->
+                    testSchema
+                        .dsl()
+                        .execute(
+                            "UPDATE game_session_canonical_binding_region_bridge_obligation"
+                                + " SET movement_placement_request = NULL WHERE transition_id = ?",
+                            transitionId))
+            .isInstanceOf(org.jooq.exception.DataAccessException.class)
+            .hasMessageContaining("Movement placement selector is retained");
         assertThat(proof.memberAcknowledgement().schemaVersion()).isEqualTo(2);
         assertThat(proof.memberAcknowledgement().transitionId())
             .isEqualTo(proof.regionBridge().transitionId());
@@ -1184,6 +1204,46 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       }
     } finally {
       dropSchema(testSchema.schema());
+    }
+  }
+
+  @Test
+  void movementPlacementUpgradePreservesTheExistingBridgeAndDoesNotInventASelector()
+      throws Exception {
+    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(POSTGRES);
+    TestSchema schema = newTestSchema("1075");
+    try {
+      var target =
+          CanonicalGameplayBindingRuntimeTestFixtures.seedRunningLaunch(
+              schema.dataSource(), UUID.randomUUID(), "firemud");
+      var world = WorldFixture.open(target);
+      UUID transitionId;
+      try (var entity = EntityReferenceFixture.open()) {
+        transitionId =
+            CanonicalGameplayRegionOwnerCompositionFixture.installHistoricalMaterializedRequiredBridge(
+                schema.dsl(), world.request(), target.playableTarget(), world.resolver(), entity.client());
+      }
+      String from = " FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id = ?";
+      String original = schema.dsl().fetchSingle(
+          "SELECT xmin::text || '/' || to_jsonb(game_session_canonical_binding_region_bridge_obligation)::text" + from,
+          transitionId).get(0, String.class);
+      var result = regionMigrations(schema.dataSource(), schema.schema()).target("1076").load().migrate();
+      assertThat(result.migrationsExecuted).isOne();
+      var migrated = schema.dsl().fetchSingle(
+          "SELECT xmin::text || '/' || (to_jsonb(game_session_canonical_binding_region_bridge_obligation)"
+              + " - 'movement_placement_request')::text, movement_placement_request" + from,
+          transitionId);
+      assertThat(migrated.get(0, String.class)).isEqualTo(original);
+      assertThat(migrated.get(1, byte[].class)).isNull();
+      assertThatThrownBy(() ->
+          schema.dsl().execute(
+              "UPDATE game_session_canonical_binding_region_bridge_obligation"
+                  + " SET movement_placement_request = ? WHERE transition_id = ?",
+              world.request().toByteArray(), transitionId))
+          .isInstanceOf(org.jooq.exception.DataAccessException.class)
+          .hasMessageContaining("Movement placement selector is retained");
+    } finally {
+      dropSchema(schema.schema());
     }
   }
 
@@ -1461,6 +1521,8 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                   assertThat(request.getPlacementOperationUuid())
                       .isNotEqualTo(origin.getCreationOperationUuid());
                   assertThat(obligation.get("status", String.class)).isEqualTo("ACKNOWLEDGED");
+                  assertThat(obligation.get("movement_placement_request", byte[].class))
+                      .containsExactly(request.toByteArray());
                   assertThat(obligation.get("redis_readback_digest", String.class)).isNotBlank();
                   assertThat(binding.acknowledgement().obligation().actorOrigin())
                       .isEqualTo(
