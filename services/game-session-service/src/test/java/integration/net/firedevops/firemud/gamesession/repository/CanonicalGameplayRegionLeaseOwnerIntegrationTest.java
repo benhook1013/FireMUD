@@ -1220,26 +1220,46 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
       UUID transitionId;
       try (var entity = EntityReferenceFixture.open()) {
         transitionId =
-            CanonicalGameplayRegionOwnerCompositionFixture.installHistoricalMaterializedRequiredBridge(
-                schema.dsl(), world.request(), target.playableTarget(), world.resolver(), entity.client());
+            CanonicalGameplayRegionOwnerCompositionFixture
+                .installHistoricalMaterializedRequiredBridge(
+                    schema.dsl(),
+                    world.request(),
+                    target.playableTarget(),
+                    world.resolver(),
+                    entity.client());
       }
-      String from = " FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id = ?";
-      String original = schema.dsl().fetchSingle(
-          "SELECT xmin::text || '/' || to_jsonb(game_session_canonical_binding_region_bridge_obligation)::text" + from,
-          transitionId).get(0, String.class);
-      var result = regionMigrations(schema.dataSource(), schema.schema()).target("1076").load().migrate();
+      String from =
+          " FROM game_session_canonical_binding_region_bridge_obligation WHERE transition_id = ?";
+      String original =
+          schema
+              .dsl()
+              .fetchSingle(
+                  "SELECT xmin::text || '/' || to_jsonb(game_session_canonical_binding_region_bridge_obligation)::text"
+                      + from,
+                  transitionId)
+              .get(0, String.class);
+      var result =
+          regionMigrations(schema.dataSource(), schema.schema()).target("1076").load().migrate();
       assertThat(result.migrationsExecuted).isOne();
-      var migrated = schema.dsl().fetchSingle(
-          "SELECT xmin::text || '/' || (to_jsonb(game_session_canonical_binding_region_bridge_obligation)"
-              + " - 'movement_placement_request')::text, movement_placement_request" + from,
-          transitionId);
+      var migrated =
+          schema
+              .dsl()
+              .fetchSingle(
+                  "SELECT xmin::text || '/' || (to_jsonb(game_session_canonical_binding_region_bridge_obligation)"
+                      + " - 'movement_placement_request')::text, movement_placement_request"
+                      + from,
+                  transitionId);
       assertThat(migrated.get(0, String.class)).isEqualTo(original);
       assertThat(migrated.get(1, byte[].class)).isNull();
-      assertThatThrownBy(() ->
-          schema.dsl().execute(
-              "UPDATE game_session_canonical_binding_region_bridge_obligation"
-                  + " SET movement_placement_request = ? WHERE transition_id = ?",
-              world.request().toByteArray(), transitionId))
+      assertThatThrownBy(
+              () ->
+                  schema
+                      .dsl()
+                      .execute(
+                          "UPDATE game_session_canonical_binding_region_bridge_obligation"
+                              + " SET movement_placement_request = ? WHERE transition_id = ?",
+                          world.request().toByteArray(),
+                          transitionId))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("Movement placement selector is retained");
     } finally {
