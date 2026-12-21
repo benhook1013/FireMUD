@@ -1,12 +1,18 @@
 """Offline post-OPEN callback budget witnesses; no transports are opened."""
 
+import sys
 import unittest
 from concurrent.futures import Future
+from importlib import import_module
+from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-import kind_serial_hold as hold
-import smoke_common as smoke
+bootstrap = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(bootstrap))
+sys.path.insert(0, str(bootstrap.parents[1] / "smoke"))
+hold = import_module("kind_serial_hold")
+smoke = import_module("smoke_common")
 
 
 class PostOpenBudgetTest(unittest.TestCase):
@@ -46,11 +52,11 @@ class PostOpenBudgetTest(unittest.TestCase):
         self.assertTrue(finished.is_set())
         self.assertEqual(hold.post_open_read_seconds(12), 12)
 
-
     def test_websocket_close_uses_remaining_budget_without_changing_uncapped_close(self):
         class Session:
             def __init__(self):
                 self.calls = []
+                self.sock = Mock(spec=["shutdown"])
 
             def gettimeout(self):
                 return 1.5
@@ -67,10 +73,27 @@ class PostOpenBudgetTest(unittest.TestCase):
             (lambda timeout: timeout, [("socket timeout", 1.5), ("close", {"timeout": 3})]),
         ):
             with self.subTest(expected=expected):
-                session = Session()
-                with patch.object(smoke, "run_websocket_command_plan", return_value=["done"]):
-                    self.assertEqual(smoke.run_websocket_smoke_session(lambda: session, [], 20, cap_timeout=cap), ["done"])
-                self.assertEqual(session.calls, expected)
+                self._assert_websocket_close_budget(Session(), cap, expected)
+
+    def _assert_websocket_close_budget(self, session, cap, expected):
+        with (
+            patch.object(smoke, "run_websocket_command_plan", return_value=["done"]),
+            patch.object(smoke.time, "monotonic", return_value=100.0),
+            patch.object(smoke.threading, "Timer") as timer,
+        ):
+            self.assertEqual(
+                smoke.run_websocket_smoke_session(lambda: session, [], 20, cap_timeout=cap),
+                ["done"],
+            )
+        self.assertEqual(session.calls, expected)
+        session.sock.shutdown.assert_not_called()
+        if cap is None:
+            timer.assert_not_called()
+        else:
+            timer.assert_called_once()
+            timer.return_value.start.assert_called_once_with()
+            timer.return_value.cancel.assert_called_once_with()
+            timer.return_value.join.assert_called_once_with()
 
     def test_expired_websocket_close_shuts_down_and_preserves_primary_failure(self):
         class Session:

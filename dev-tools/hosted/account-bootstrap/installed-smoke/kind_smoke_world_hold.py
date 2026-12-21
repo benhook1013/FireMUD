@@ -751,6 +751,10 @@ def hold_installed_world(
             for key, value in sorted(lineage.items())
             if key[0] == "ConfigMap"
         )
+        owner_migrations = first_open_migration_bindings(
+            (root / "fresh-owner-migration-receipt.json").read_bytes(),
+            json.loads((root / "postgres-installation-receipt.json").read_bytes())["podUid"],
+        )
         bindings = {
             "configurations": configurations,
             "secretContracts": [
@@ -768,7 +772,7 @@ def hold_installed_world(
                     "digest": digest((root / "coordination/same-run-coordination-receipt.json").read_bytes()),
                 }
             ],
-            "migrations": first_open_migration_bindings(root),
+            "migrations": owner_migrations,
         }
         classifications = sorted(
             {(obj["apiVersion"], obj["kind"]) for key, obj in expected.items() if key[0] not in ("Pod", "Deployment")}

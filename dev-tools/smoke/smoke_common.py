@@ -6,6 +6,7 @@ import re
 import socket
 import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -349,9 +350,12 @@ def run_transport_session(
             try:
                 close(session)
             except Exception as close_exc:
-                raise ProbeOperationalFailure(
+                failure = ProbeOperationalFailure(
                     f"Failed to close {session_label} after known PLAY refusal: {close_exc}"
-                ) from (primary if close_session is not None else close_exc)
+                )
+                if close_session is not None:
+                    raise failure from primary
+                raise failure from close_exc
             raise
         except retriable_exceptions as exc:
             try:
@@ -1085,13 +1089,38 @@ def run_websocket_command_plan(
 
 
 def _close_bounded_websocket(ws, cap_timeout):
-    # websocket-client uses its own close-frame wait, separate from the
-    # socket's existing timeout for the outbound close frame.
+    # websocket-client starts a new receive window after sending the frame.
+    # Its abort() will not wake close(), which clears connected before sending.
     try:
-        timeout = cap_timeout(3)
-        current = ws.gettimeout()
-        ws.settimeout(timeout if current is None else min(current, timeout))
-        ws.close(timeout=timeout)
+        deadline = time.monotonic() + cap_timeout(3)
+        transport = ws.sock
+        if transport is None:
+            ws.shutdown()
+            return
+
+        def interrupt_close():
+            # Only wake I/O on this session's socket. Foreground close still
+            # owns closing the object and clearing websocket-client's state.
+            with contextlib.suppress(OSError):
+                transport.shutdown(socket.SHUT_RDWR)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProbeCommandTimeout("WebSocket close deadline expired")
+        timer = threading.Timer(remaining, interrupt_close)
+        timer.start()
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProbeCommandTimeout("WebSocket close deadline expired")
+            current = ws.gettimeout()
+            ws.settimeout(remaining if current is None else min(current, remaining))
+            ws.close(timeout=remaining)
+        finally:
+            timer.cancel()
+            timer.join()
+        if time.monotonic() >= deadline:
+            raise ProbeCommandTimeout("WebSocket close deadline expired")
     except Exception:
         # An expired receiver still owns this transport until local cleanup.
         with contextlib.suppress(Exception):

@@ -984,11 +984,13 @@ def deliver():
                 except (OSError, ValueError):
                     pass
 
-    receipt = sql("""
+    # Retained plans from earlier rotations are not receipts for this delivery.
+    receipt = sql(f"""
       SELECT COALESCE(json_agg(row_to_json(probe)), '[]'::json)
       FROM (SELECT rotation_operation_id, validator_id, token_profile, probe_kind, state, verified_kid,
                    validator_instance_id, validator_peer_spki_sha256, verification_receipt_sha256
             FROM account_jwt_readiness_probe_entries
+            WHERE rotation_operation_id = '{UUID(plan["operation_id"])}'
             ORDER BY validator_id, token_profile, probe_kind) probe
     """)
     (home / "readiness-receipts.json").write_text(receipt + "\n")

@@ -18,6 +18,9 @@ class OwnerReadbackBindingTest(unittest.TestCase):
         )
         binding = current.body[0]
         self.assertIsInstance(binding, ast.If)
+        self.assertIsInstance(binding.test, ast.BoolOp)
+        self.assertIsInstance(binding.test.op, ast.Or)
+        self.assertIsInstance(binding.body[0], ast.Return)
         self.assertIs(binding.body[0].value.value, False)
         self.assertEqual(
             [ast.unparse(node) for node in binding.test.values],

@@ -57,8 +57,12 @@ def read_fence_status(root, payload, *, remaining=None):
 
 
 def _read_body(request, context):
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=context),
+    )
     try:
-        response = urllib.request.urlopen(request, timeout=_FENCE_SECONDS, context=context)
+        response = opener.open(request, timeout=_FENCE_SECONDS)
     except urllib.error.HTTPError as failure:
         response = failure
     with response:

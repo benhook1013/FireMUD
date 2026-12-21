@@ -674,7 +674,7 @@ def resolve_effective_artifacts(
             or (
                 len(api_pull_requests) == 1
                 and api_pull_requests[0]
-                != {"number": number, "base_sha": base_sha, "head_sha": head_sha}
+                != {"number": number, "head_sha": head_sha}
             )
         ):
             raise ValueError("workflow pull-request/run relationship does not match its event identity")

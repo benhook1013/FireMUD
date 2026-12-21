@@ -8,6 +8,7 @@ This helper owns the short-lived local kubectl forward within that invocation.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import selectors
@@ -30,6 +31,7 @@ from held_admission_qualification import (
     validate_out_of_service_response,
     validate_telnet_denial,
 )
+from kind_smoke_scope import _stop_owned_forward
 
 GATEWAY_CONTAINER = "spring-cloud-gateway"
 PROXY_CONTAINER = "tcp-proxy-service"
@@ -65,13 +67,15 @@ class HeldEdgeObservation:
 
 
 class _Kind:
-    def __init__(self, kubeconfig: Path, context: str, timeout: int):
+    def __init__(self, kubeconfig: Path, context: str, timeout: int, *, cap_timeout=None):
         if not re.fullmatch(r"kind-[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", context):
             raise QualificationFailure("Expected an explicit Kind context")
+        self.timeout = timeout
+        self.cap_timeout = cap_timeout
+        self.read_seconds(self.timeout)
         path = kubeconfig.resolve(strict=True)
         if not path.is_file():
             raise QualificationFailure("Expected an explicit disposable Kind kubeconfig file")
-        self.timeout = timeout
         self.command = [
             "kubectl",
             f"--kubeconfig={path}",
@@ -107,13 +111,23 @@ class _Kind:
         if any({"exec", "auth-provider"} & user.get("user", {}).keys() for user in config.get("users") or []):
             raise QualificationFailure("Kind kubeconfig must use direct credentials")
 
+    def read_seconds(self, timeout: float) -> float:
+        return timeout if self.cap_timeout is None else self.cap_timeout(timeout)
+
+    def probe_seconds(self) -> str:
+        timeout = math.floor(self.read_seconds(self.timeout))
+        if timeout < 1:
+            raise QualificationFailure("Held-edge probe lacks a full second in the owner deadline")
+        return str(timeout)
+
     def run(self, *args: str) -> bytes:
+        timeout = self.read_seconds(self.timeout + 5)
         try:
             result = subprocess.run(
                 [*self.command, *args],
                 capture_output=True,
                 check=False,
-                timeout=self.timeout + 5,
+                timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise QualificationFailure(f"kubectl {args[0]} failed to complete") from exc
@@ -147,16 +161,18 @@ class _Kind:
         ):
             raise QualificationFailure(f"Exact running {container} Pod identity changed")
 
-    def exec(self, pod: PodIdentity, container: str, *command: str) -> bytes:
+    def exec(self, pod: PodIdentity, container: str, command) -> bytes:
         self.check_pod(pod, container)
+        args = command(self.probe_seconds())
         try:
-            return self.run("exec", f"pod/{pod.name}", "--container", container, "--", *command)
+            return self.run("exec", f"pod/{pod.name}", "--container", container, "--", *args)
         finally:
             self.check_pod(pod, container)
 
     @contextmanager
     def proxy_forward(self, pod: PodIdentity, remote_port: int):
         self.check_pod(pod, PROXY_CONTAINER)
+        self.read_seconds(self.timeout)
         try:
             process = subprocess.Popen(
                 [*self.command, "port-forward", "--address", LOOPBACK, f"pod/{pod.name}", f":{remote_port}"],
@@ -167,26 +183,41 @@ class _Kind:
         except OSError as exc:
             raise QualificationFailure("Could not start the owned TCP Proxy Pod forward") from exc
         try:
-            port = _forward_port(process.stdout, remote_port, self.timeout)
+            port = _forward_port(process.stdout, remote_port, self.timeout, cap_timeout=self.cap_timeout)
             self.check_pod(pod, PROXY_CONTAINER)
             yield port
             if process.poll() is not None:
                 raise QualificationFailure("Owned TCP Proxy Pod forward exited during the probe")
-        finally:
+        except BaseException:
             try:
-                if process.poll() is None:
-                    process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                if self.cap_timeout is not None:
+                    _stop_owned_forward(process, self.cap_timeout, immediate=True)
+                else:
+                    self.stop_forward(process, pod)
             finally:
                 process.stdout.close()
-                self.check_pod(pod, PROXY_CONTAINER)
+            raise
+        else:
+            try:
+                self.stop_forward(process, pod)
+            finally:
+                process.stdout.close()
+
+    def stop_forward(self, process, pod):
+        if self.cap_timeout is not None:
+            _stop_owned_forward(process, self.cap_timeout)
+        else:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        self.check_pod(pod, PROXY_CONTAINER)
 
 
-def _forward_port(output, remote_port: int, timeout: int) -> int:
+def _forward_port(output, remote_port: int, timeout: int, *, cap_timeout=None) -> int:
     deadline = time.monotonic() + timeout
     received = b""
     announcement = re.compile(rf"(?m)^Forwarding from 127\.0\.0\.1:([0-9]{{1,5}}) -> {remote_port}\r?\n".encode())
@@ -194,7 +225,11 @@ def _forward_port(output, remote_port: int, timeout: int) -> int:
         selector.register(output, selectors.EVENT_READ)
         while len(received) < 4096:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
+            if remaining <= 0:
+                break
+            if cap_timeout is not None:
+                remaining = cap_timeout(remaining)
+            if not selector.select(remaining):
                 break
             chunk = os.read(output.fileno(), 4096)
             if not chunk:
@@ -212,18 +247,11 @@ def _readiness(kind: _Kind, pod: PodIdentity, container: str, component: str) ->
     output = kind.exec(
         pod,
         container,
-        "curl",
-        "--silent",
-        "--show-error",
-        "--noproxy",
-        "*",
-        "--max-time",
-        str(kind.timeout),
-        "--max-filesize",
-        str(MAX_HTTP_RESPONSE_BYTES),
-        "--write-out",
-        r"\n%{http_code}",
-        READINESS_URL,
+        lambda timeout: (
+            "curl", "--silent", "--show-error", "--noproxy", "*",
+            "--max-time", timeout, "--max-filesize", str(MAX_HTTP_RESPONSE_BYTES),
+            "--write-out", r"\n%{http_code}", READINESS_URL,
+        ),
     )
     body, separator, status = output.rpartition(b"\n")
     if not separator or not re.fullmatch(rb"[0-9]{3}", status) or len(body) > MAX_HTTP_RESPONSE_BYTES:
@@ -231,6 +259,32 @@ def _readiness(kind: _Kind, pod: PodIdentity, container: str, component: str) ->
     code = int(status)
     validate_out_of_service_response(code, body, container, component)
     return code
+
+
+def _proxy_readiness(kind: _Kind, port: int) -> tuple[int, bytes]:
+    if kind.cap_timeout is None:
+        status, _, body = _http_request(LOOPBACK, port, "GET", "/actuator/health/readiness", kind.timeout)
+        return status, body
+    # A socket inactivity timeout is not a total HTTP budget. Bound both the
+    # loopback-only request and the parent wait, with no curl config or proxy.
+    timeout = kind.read_seconds(kind.timeout)
+    try:
+        result = subprocess.run(
+            [
+                "curl", "--disable", "--silent", "--show-error", "--noproxy", "*", "--http1.1",
+                "--max-time", str(timeout), "--max-filesize", str(MAX_HTTP_RESPONSE_BYTES),
+                "--write-out", r"\n%{http_code}", f"http://{LOOPBACK}:{port}/actuator/health/readiness",
+            ],
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise QualificationFailure("TCP Proxy readiness failed to complete") from exc
+    body, separator, code = result.stdout.rpartition(b"\n")
+    if result.returncode or not separator or not re.fullmatch(rb"[0-9]{3}", code) or len(body) > MAX_HTTP_RESPONSE_BYTES:
+        raise QualificationFailure("TCP Proxy readiness returned a malformed or unsuccessful response")
+    return int(code), body
 
 
 def _telnet_denial(
@@ -285,16 +339,10 @@ def prove_held_edges(
         tls = ssl.create_default_context(cafile=os.fspath(telnet_ca_file))
     except (OSError, ValueError) as exc:
         raise QualificationFailure("Could not load the pinned Telnet TLS CA") from exc
-    kind = _Kind(kubeconfig, context, timeout_seconds)
+    kind = _Kind(kubeconfig, context, timeout_seconds, cap_timeout=cap_timeout)
     gateway_status = _readiness(kind, gateway, GATEWAY_CONTAINER, "gameplayRouteReadiness")
     with kind.proxy_forward(tcp_proxy, 8080) as port:
-        proxy_status, _, proxy_body = _http_request(
-            LOOPBACK,
-            port,
-            "GET",
-            "/actuator/health/readiness",
-            timeout_seconds,
-        )
+        proxy_status, proxy_body = _proxy_readiness(kind, port)
         validate_out_of_service_response(
             proxy_status,
             proxy_body,
@@ -304,15 +352,14 @@ def prove_held_edges(
     output = kind.exec(
         gateway,
         GATEWAY_CONTAINER,
-        "sh",
-        "-c",
-        GATEWAY_CONTAINER_PROBE_SCRIPT,
-        "held-admission-gateway-probe",
-        str(timeout_seconds),
+        lambda timeout: (
+            "sh", "-c", GATEWAY_CONTAINER_PROBE_SCRIPT, "held-admission-gateway-probe", timeout,
+        ),
     )
     trust, handshake = parse_gateway_container_probe_output(output.decode("ascii", errors="replace"))
     validate_gateway_container_first_party_result(trust, handshake)
     with kind.proxy_forward(tcp_proxy, TELNET_PORT) as port:
         denial = _telnet_denial(port, tls, telnet_hostname, timeout_seconds, cap_timeout=cap_timeout)
     kind.check_pod(gateway, GATEWAY_CONTAINER)
+    kind.read_seconds(timeout_seconds)
     return HeldEdgeObservation(gateway, tcp_proxy, gateway_status, proxy_status, trust, handshake, denial)
