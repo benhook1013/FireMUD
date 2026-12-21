@@ -427,19 +427,15 @@ class GameSessionOriginalStartSessionAssociationReadIntegrationTest {
       }
       ManagedChannel denied = historicalChannel(server.getPort(), serverIdentity, wrongIdentity);
       try {
-        assertThatThrownBy(
-                () ->
-                    HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc.newBlockingStub(
-                            denied)
-                        .withDeadlineAfter(10, TimeUnit.SECONDS)
-                        .readHistoricalOriginalStartSessionOwnerEvidence(
-                            HistoricalOriginalStartSessionOwnerEvidenceGrpcCodec.toRequest(
-                                request)))
+        assertThatThrownBy(() ->
+                HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc.newBlockingStub(denied)
+                    .withDeadlineAfter(10, TimeUnit.SECONDS)
+                    .readHistoricalOriginalStartSessionOwnerEvidence(
+                        HistoricalOriginalStartSessionOwnerEvidenceGrpcCodec.toRequest(request)))
             .isInstanceOf(StatusRuntimeException.class)
-            .satisfies(
-                failure ->
-                    assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                        .isEqualTo(Status.Code.PERMISSION_DENIED));
+            .satisfies(failure ->
+                assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                    .isEqualTo(Status.Code.PERMISSION_DENIED));
       } finally {
         denied.shutdownNow().awaitTermination(10, TimeUnit.SECONDS);
       }

@@ -386,13 +386,12 @@ class GameSessionRetainedTenantAssociationReadPostgresIntegrationTest {
 
   private static List<List<String>> physicalRows(DSLContext sql) {
     return PROTECTED_TABLES.stream()
-        .map(
-            table ->
-                sql.fetch(
-                        "SELECT to_jsonb(stored)::text || ':' || xmin::text FROM "
-                            + table
-                            + " stored ORDER BY 1")
-                    .getValues(0, String.class))
+        .map(table ->
+            sql.fetch(
+                    "SELECT to_jsonb(stored)::text || ':' || xmin::text FROM "
+                        + table
+                        + " stored ORDER BY 1")
+                .getValues(0, String.class))
         .toList();
   }
 

@@ -181,16 +181,15 @@ class GameSessionCanonicalLaunchPreparationServiceIntegrationTest {
     var source = freshSource();
     AuthoredWorldSourceClient controlledClient = mock(AuthoredWorldSourceClient.class);
     when(controlledClient.read(any(ReadRequest.class)))
-        .thenAnswer(
-            invocation -> {
-              ReadRequest request = invocation.getArgument(0);
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-              assertThat(request.targetNamespace()).isEqualTo(NAMESPACE);
-              assertThat(request.canonicalTenantId()).isEqualTo(TENANT);
-              assertThat(request.operationId()).isEqualTo(source.operationId());
-              assertThat(request.worldSlug()).isEqualTo(source.worldSlug());
-              return source;
-            });
+        .thenAnswer(invocation -> {
+          ReadRequest request = invocation.getArgument(0);
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+          assertThat(request.targetNamespace()).isEqualTo(NAMESPACE);
+          assertThat(request.canonicalTenantId()).isEqualTo(TENANT);
+          assertThat(request.operationId()).isEqualTo(source.operationId());
+          assertThat(request.worldSlug()).isEqualTo(source.worldSlug());
+          return source;
+        });
 
     var repository = spy(fixture.sourceRepository());
     doReturn(Optional.empty()).when(repository).read(any(), any(), any(), any());
@@ -217,14 +216,12 @@ class GameSessionCanonicalLaunchPreparationServiceIntegrationTest {
     assertThatThrownBy(
             () -> intake.intake(INTAKE_REQUEST, TENANT, source.operationId(), "other-world"))
         .isInstanceOf(GameSessionAuthoredWorldSourceRepository.RegistrationConflictException.class);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .transactions()
-                    .executeWithoutResult(
-                        status ->
-                            intake.intake(
-                                INTAKE_REQUEST, TENANT, source.operationId(), source.worldSlug())))
+    assertThatThrownBy(() ->
+            fixture
+                .transactions()
+                .executeWithoutResult(status ->
+                    intake.intake(
+                        INTAKE_REQUEST, TENANT, source.operationId(), source.worldSlug())))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("ambient transaction");
     verify(controlledClient).read(any(ReadRequest.class));

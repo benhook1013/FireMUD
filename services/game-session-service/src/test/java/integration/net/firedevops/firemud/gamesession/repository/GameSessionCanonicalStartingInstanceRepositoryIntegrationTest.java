@@ -435,16 +435,15 @@ class GameSessionCanonicalStartingInstanceRepositoryIntegrationTest {
 
   private static void assertUuidMutationRejected(
       Fixture fixture, StartingInstance original, UUID replacementUuid) {
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl()
-                    .execute(
-                        "UPDATE game_instances SET game_instance_uuid = CAST(? AS uuid) "
-                            + "WHERE tenant_id = ? AND id = ?",
-                        replacementUuid,
-                        fixture.tenantAssociation().legacyGameSessionTenantId(),
-                        original.gameInstanceId()))
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE game_instances SET game_instance_uuid = CAST(? AS uuid) "
+                        + "WHERE tenant_id = ? AND id = ?",
+                    replacementUuid,
+                    fixture.tenantAssociation().legacyGameSessionTenantId(),
+                    original.gameInstanceId()))
         .isInstanceOf(DataAccessException.class)
         .rootCause()
         .isInstanceOfSatisfying(

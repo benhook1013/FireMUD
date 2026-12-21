@@ -749,10 +749,9 @@ public final class GameSessionGrpcService
                   request.getWorldSlug(),
                   request.getRealmSlug(),
                   () -> gameplayAdmissionPointerAuthorityService.listPointersByTenant(tenantId))
-              .orElseThrow(
-                  () ->
-                      new GameplayWorldCatalog.AuthorityPointerUnavailableException(
-                          "Authoritative gameplay realm selection is missing"));
+              .orElseThrow(() ->
+                  new GameplayWorldCatalog.AuthorityPointerUnavailableException(
+                      "Authoritative gameplay realm selection is missing"));
       GetAdmissionPointerResponse response =
           GetAdmissionPointerResponse.newBuilder()
               .setAdmissionPointer(
