@@ -36,4 +36,43 @@ CREATE TRIGGER gs_movement_placement_request_retained
     BEFORE INSERT OR UPDATE OF movement_placement_request
     ON game_session_canonical_binding_region_bridge_obligation
     FOR EACH ROW EXECUTE FUNCTION gs_guard_movement_placement_request();
+
+DO $migration$
+DECLARE definition TEXT; original TEXT; replacement TEXT;
+BEGIN
+    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installed()')::regprocedure)
+        INTO STRICT definition;
+    original := $needle$WHERE version='1075'
+    ) AND ($needle$;
+    replacement := $replacement$WHERE version='1075'
+    ) AND (
+        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
+            AND script='V1076__retain_movement_placement_selector.sql' AND success),false)
+        FROM "${flyway:table}" WHERE version='1076'
+    ) AND ($replacement$;
+    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
+        RAISE EXCEPTION 'Expected exact predecessor catalog installation clause'; END IF;
+    EXECUTE replace(definition,original,replacement);
+
+    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_bytes(bigint)')::regprocedure)
+        INTO STRICT definition;
+    original := $needle$AND version IS DISTINCT FROM '1075'$needle$;
+    replacement := original||E'\n            AND version IS DISTINCT FROM ''1076''';
+    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
+        RAISE EXCEPTION 'Expected exact predecessor history exclusion'; END IF;
+    definition := replace(definition,original,replacement);
+    original := $needle$SELECT 'MIGRATION','catalog-installation:1075','V1075__canonical_movement_root.sql'$needle$;
+    replacement := original||E'\n        UNION ALL\n        SELECT ''MIGRATION'',''catalog-installation:1076'',''V1076__retain_movement_placement_selector.sql''';
+    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
+        RAISE EXCEPTION 'Expected exact predecessor catalog marker'; END IF;
+    EXECUTE replace(definition,original,replacement);
+END;
+$migration$;
+
+INSERT INTO game_session_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)
+SELECT epoch,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (
+    SELECT epoch,gs_runtime_family_catalog_bytes(epoch) AS bytes FROM (
+        SELECT coalesce(max(catalog_epoch),0)+1 AS epoch FROM game_session_runtime_family_catalog_epoch
+    ) next_epoch
+) seal;
 -- [jooq ignore stop]
