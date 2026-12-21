@@ -65,28 +65,36 @@ public final class AccountCharacterCreateWorldClient
     AccountCharacterCreateDelegationBindings.requireAccount(namespace, account);
     var selector = AccountCharacterCreateDelegationBindings.selector(account);
     var acquired =
-        calls()
-            .acquireCharacterCreateLifecycleProtection(
-                AcquireCharacterCreateLifecycleProtectionRequest.newBuilder()
-                    .setAccountProtection(selector)
-                    .build());
+        withPublishedInitializedStub(
+            "Creation lifecycle client is not initialized",
+            stub ->
+                bounded(stub)
+                    .acquireCharacterCreateLifecycleProtection(
+                        AcquireCharacterCreateLifecycleProtectionRequest.newBuilder()
+                            .setAccountProtection(selector)
+                            .build()));
     AccountCharacterCreateDelegationBindings.world(account, acquired);
     var readback =
-        calls()
-            .readOriginalCharacterCreateLifecycleProtection(
-                ReadOriginalCharacterCreateLifecycleProtectionRequest.newBuilder()
-                    .setAccountProtection(selector)
-                    .setWorldProtectionId(acquired.getWorldProtectionId())
-                    .setWorldProtectionFence(acquired.getWorldProtectionFence())
-                    .build());
+        withPublishedInitializedStub(
+            "Creation lifecycle client is not initialized",
+            stub ->
+                bounded(stub)
+                    .readOriginalCharacterCreateLifecycleProtection(
+                        ReadOriginalCharacterCreateLifecycleProtectionRequest.newBuilder()
+                            .setAccountProtection(selector)
+                            .setWorldProtectionId(acquired.getWorldProtectionId())
+                            .setWorldProtectionFence(acquired.getWorldProtectionFence())
+                            .build()));
     AccountCharacterCreateDelegationBindings.world(account, readback);
     if (!acquired.equals(readback)) throw AccountCharacterCreateDelegationBindings.invalid();
     return readback;
   }
 
-  private CharacterCreateLifecycleServiceGrpc.CharacterCreateLifecycleServiceBlockingStub calls() {
-    return requireInitializedStub("Creation lifecycle client is not initialized")
-        .withMaxInboundMessageSize(AccountCharacterCreateDelegationBindings.MAX_PROTECTION_BYTES)
+  private static CharacterCreateLifecycleServiceGrpc.CharacterCreateLifecycleServiceBlockingStub
+      bounded(
+          CharacterCreateLifecycleServiceGrpc.CharacterCreateLifecycleServiceBlockingStub stub) {
+    return stub.withMaxInboundMessageSize(
+            AccountCharacterCreateDelegationBindings.MAX_PROTECTION_BYTES)
         .withDeadlineAfter(5, TimeUnit.SECONDS);
   }
 }

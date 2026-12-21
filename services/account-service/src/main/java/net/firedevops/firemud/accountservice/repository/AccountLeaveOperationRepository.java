@@ -23,9 +23,9 @@ public final class AccountLeaveOperationRepository {
     requireTransaction();
     Objects.requireNonNull(binding);
     dsl.execute(
-        "INSERT INTO account_leave_operations "
-            + "(request_id, account_id, account_uuid, tenant_uuid, caller_binding, request_digest, status) "
-            + "VALUES (?, ?, ?, ?, ?, ?, 'PENDING') ON CONFLICT (request_id) DO NOTHING",
+        "INSERT INTO account_leave_operations (request_id, account_id, account_uuid, tenant_uuid,"
+            + " caller_binding, request_digest, status) VALUES (?, ?, ?, ?, ?, ?, 'PENDING') ON"
+            + " CONFLICT (request_id) DO NOTHING",
         binding.requestId(),
         privateAccountId,
         binding.accountId(),
@@ -52,13 +52,13 @@ public final class AccountLeaveOperationRepository {
     Objects.requireNonNull(terminal);
     int changed =
         dsl.execute(
-            "UPDATE account_leave_operations SET status = 'COMMITTED', outcome = ?, membership_id = ?, "
-                + "before_membership_version = ?, before_membership_generation = ?, before_fence = ?, "
-                + "membership_version = ?, membership_authority_generation = ?, issuance_fence = ?, "
-                + "membership_event_stream_key = ?, event_sequence = ?, event_id = ?, event_digest = ?, "
-                + "audit_event_id = ?, audit_payload_digest = ? "
-                + "WHERE request_id = ? AND account_uuid = ? AND tenant_uuid = ? "
-                + "AND caller_binding = ? AND request_digest = ? AND status = 'PENDING'",
+            "UPDATE account_leave_operations SET status = 'COMMITTED', outcome = ?, membership_id ="
+                + " ?, before_membership_version = ?, before_membership_generation = ?,"
+                + " before_fence = ?, membership_version = ?, membership_authority_generation = ?,"
+                + " issuance_fence = ?, membership_event_stream_key = ?, event_sequence = ?,"
+                + " event_id = ?, event_digest = ?, audit_event_id = ?, audit_payload_digest = ?"
+                + " WHERE request_id = ? AND account_uuid = ? AND tenant_uuid = ? AND"
+                + " caller_binding = ? AND request_digest = ? AND status = 'PENDING'",
             terminal.outcome(),
             terminal.membershipId(),
             terminal.beforeVersion(),
@@ -103,15 +103,15 @@ public final class AccountLeaveOperationRepository {
         || after.generation() != Math.incrementExact(before.generation())
         || after.sourceVersion() != Math.incrementExact(before.sourceVersion())
         || after.issuanceFence().value() != Math.incrementExact(before.issuanceFence().value())
-        || !event.requestId().equals("leave:" + binding.requestId())) {
+        || !event.requestId().equals(binding.membershipOutboxRequestId())) {
       throw new IllegalArgumentException("Exact LEAVE fence cause required");
     }
     dsl.execute(
-        "INSERT INTO account_issuance_fence_provenance "
-            + "(account_uuid, issuance_fence, source_version, prior_fence, cause_kind, tenant_uuid, "
-            + "source_stream_key, event_sequence, event_id, event_digest, prior_generation, generation, "
-            + "prior_authority_source_version, authority_source_version) "
-            + "VALUES (?, ?, ?, ?, 'MEMBERSHIP', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO account_issuance_fence_provenance (account_uuid, issuance_fence,"
+            + " source_version, prior_fence, cause_kind, tenant_uuid, source_stream_key,"
+            + " event_sequence, event_id, event_digest, prior_generation, generation,"
+            + " prior_authority_source_version, authority_source_version) VALUES (?, ?, ?, ?,"
+            + " 'MEMBERSHIP', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         binding.accountId(),
         after.issuanceFence().value(),
         after.issuanceFence().sourceVersion(),

@@ -130,9 +130,12 @@ def _bounded_websocket_client(websocket: Any) -> type:
                 previous_size = len(self.cont_data[1]) if self.cont_data else 0
                 if previous_size + len(frame.data) > MAX_WEBSOCKET_MESSAGE_BYTES:
                     raise _WebSocketReceiveLimitExceeded("WebSocket message exceeds its size limit")
-            elif frame.opcode == _abnf.ABNF.OPCODE_CONT and self.cont_data:
-                if len(self.cont_data[1]) + len(frame.data) > MAX_WEBSOCKET_MESSAGE_BYTES:
-                    raise _WebSocketReceiveLimitExceeded("WebSocket message exceeds its size limit")
+            elif (
+                frame.opcode == _abnf.ABNF.OPCODE_CONT
+                and self.cont_data
+                and len(self.cont_data[1]) + len(frame.data) > MAX_WEBSOCKET_MESSAGE_BYTES
+            ):
+                raise _WebSocketReceiveLimitExceeded("WebSocket message exceeds its size limit")
             super().add(frame)
 
     class BoundedWebSocket(websocket.WebSocket):
