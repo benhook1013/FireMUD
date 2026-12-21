@@ -177,10 +177,9 @@ class AccountPublicJwksWriterWindowPostgresIntegrationTest {
     try {
       Files.write(harness.privateMount.resolve("pending.key"), originalPending);
       harness.result =
-          harness.tx(
-              () ->
-                  harness.desired.readCurrentGenerationResult(
-                      harness.binding.accountBinding(), harness.trust));
+          harness.tx(() ->
+              harness.desired.readCurrentGenerationResult(
+                  harness.binding.accountBinding(), harness.trust));
       harness.readinessFixture =
           new AccountJwtPreparedPublicationPostgresFixture(
               harness.binding.accountBinding(),
