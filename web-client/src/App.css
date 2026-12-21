@@ -57,6 +57,7 @@
 }
 
 .email-link-panel {
+  box-sizing: border-box;
   width: min(100%, 32rem);
   padding: clamp(1.5rem, 5vw, 2.5rem);
   border: 1px solid #d7dce2;
