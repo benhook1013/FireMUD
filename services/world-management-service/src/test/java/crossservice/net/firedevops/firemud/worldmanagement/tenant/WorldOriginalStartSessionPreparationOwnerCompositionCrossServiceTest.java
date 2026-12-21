@@ -56,6 +56,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -4182,70 +4183,85 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             scope.namespaceId(),
             scope.playableStateScope(),
             characterId);
-    var root =
-        CanonicalGameplayRegionOwnerCompositionFixture.reserveMovementRoot(
-            gs.dsl(),
-            scope.tenantId(),
-            scope.gameInstanceId(),
-            scope.namespaceId(),
-            scope.playableStateScope(),
-            characterId,
+    var route =
+        new CanonicalGameplayRegionOwnerCompositionFixture.MovementRoute(
             regionId,
             regionEpoch,
             executorFence,
-            command.commandId(),
             from.roomInstanceId(),
             from.version(),
             destination);
-    assertThat(root.applied()).isFalse();
-    var move =
-        new WorldPlayerMovementRepository.Move(
-            actor,
-            root.effectId(),
-            root.requestDigest(),
-            regionId,
-            regionEpoch,
-            executorFence,
-            from,
-            destination);
+    var submitted = new AtomicReference<WorldPlayerMovementRepository.Move>();
+    var committed = new AtomicReference<WorldPlayerMovementRepository.Receipt>();
+    var worldOwner =
+        new CanonicalGameplayRegionOwnerCompositionFixture.MovementWorld() {
+          @Override
+          public Optional<CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt>
+              readReceipt(CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
+            return movement
+                .readReceipt(worldMove(root))
+                .map(
+                    receipt ->
+                        new CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt(
+                            receipt.effectId(),
+                            receipt.requestDigest(),
+                            receipt.destination().roomInstanceId(),
+                            receipt.destination().version()));
+          }
 
+          @Override
+          public CanonicalGameplayRegionOwnerCompositionFixture.MovementReceipt commit(
+              CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
+            var move = worldMove(root);
+            assertThat(submitted.compareAndSet(null, move)).isTrue();
+            committed.set(movement.commit(move));
+            throw new IllegalStateException("Controlled lost World reply");
+          }
+
+          private WorldPlayerMovementRepository.Move worldMove(
+              CanonicalGameplayRegionOwnerCompositionFixture.MovementRoot root) {
+            return new WorldPlayerMovementRepository.Move(
+                actor,
+                root.effectId(),
+                root.requestDigest(),
+                root.regionId(),
+                root.regionEpoch(),
+                root.executorFence(),
+                new WorldPlayerMovementRepository.Location(
+                    root.fromRoomId(), root.fromLocationVersion()),
+                root.toRoomId());
+          }
+        };
     assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
         .contains(characterId);
-    var committed = movement.commit(move);
+    assertThatThrownBy(
+            () ->
+                CanonicalGameplayRegionOwnerCompositionFixture.executeMovement(
+                    gs.dsl(), command, () -> route, worldOwner))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Controlled lost World reply");
+    var move = submitted.get();
     var current = new WorldPlayerMovementRepository.Location(destination, from.version() + 1);
-    assertThat(committed.destination()).isEqualTo(current);
+    assertThat(committed.get().destination()).isEqualTo(current);
     assertThat(movement.read(actor)).contains(current);
+    assertThat(
+            CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command)
+                .applied())
+        .isFalse();
     var recovered =
-        CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command);
-    assertThat(recovered.applied()).isFalse();
-    var recoveredMove =
-        new WorldPlayerMovementRepository.Move(
-            actor,
-            recovered.effectId(),
-            recovered.requestDigest(),
-            regionId,
-            regionEpoch,
-            executorFence,
-            new WorldPlayerMovementRepository.Location(
-                recovered.fromRoomId(), recovered.fromLocationVersion()),
-            recovered.toRoomId());
-    assertThat(recoveredMove).isEqualTo(move);
-    var worldReadback =
-        new WorldPlayerMovementRepository(world.dsl(), world.manager())
-            .readReceipt(recoveredMove)
-            .orElseThrow();
-    assertThat(worldReadback).isEqualTo(committed);
-    CanonicalGameplayRegionOwnerCompositionFixture.completeMovementRoot(
-        gs.dsl(),
-        recovered,
-        worldReadback.effectId(),
-        worldReadback.requestDigest(),
-        worldReadback.destination().roomInstanceId(),
-        worldReadback.destination().version());
+        CanonicalGameplayRegionOwnerCompositionFixture.executeMovement(
+            gs.dsl(),
+            command,
+            () -> {
+              throw new AssertionError("Recovery must use the retained plan");
+            },
+            worldOwner);
+    assertThat(recovered.effectId()).isEqualTo(move.effectId());
+    assertThat(recovered.requestDigest()).isEqualTo(move.requestDigest());
+    assertThat(recovered.roomId()).isEqualTo(current.roomInstanceId());
+    assertThat(recovered.locationVersion()).isEqualTo(current.version());
     var replayedRoot =
         CanonicalGameplayRegionOwnerCompositionFixture.readMovementRoot(gs.dsl(), command);
-    assertThat(replayedRoot.effectId()).isEqualTo(root.effectId());
-    assertThat(replayedRoot.requestDigest()).isEqualTo(root.requestDigest());
     assertThat(replayedRoot.applied()).isTrue();
     assertThat(movement.read(actor)).contains(current);
     assertThat(movement.readCurrentLocation(actor))
@@ -4255,7 +4271,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
         .doesNotContain(characterId);
     assertThat(movement.listOccupants(scope, destination, null, 10)).contains(characterId);
-    assertThat(movement.commit(move)).isEqualTo(committed);
+    assertThat(movement.commit(move)).isEqualTo(committed.get());
     assertThat(
             world
                 .dsl()
@@ -4265,14 +4281,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                         + " AND effect_id = ?",
                     scope.tenantId(),
                     scope.gameInstanceId(),
-                    root.effectId())
+                    move.effectId())
                 .get(0, Long.class))
         .isEqualTo(1L);
 
     var conflictingReplay =
         new WorldPlayerMovementRepository.Move(
             actor,
-            root.effectId(),
+            move.effectId(),
             "sha256:" + "b".repeat(64),
             regionId,
             regionEpoch,

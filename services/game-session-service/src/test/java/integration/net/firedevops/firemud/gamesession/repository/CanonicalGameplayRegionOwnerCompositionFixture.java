@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2228,74 +2229,56 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
     return value.getBytes(StandardCharsets.US_ASCII);
   }
 
-  /** Persists a real Game Session movement root before a controlled World MOVE is submitted. */
-  public static MovementRoot reserveMovementRoot(
+  /** Drives the same Game Session executor against the composed World owner. */
+  public static MovementReceipt executeMovement(
       DSLContext dsl,
-      UUID tenantId,
-      UUID gameInstanceId,
-      UUID namespaceId,
-      String playableStateScope,
-      UUID characterId,
-      UUID regionId,
-      long regionEpoch,
-      long executorFence,
-      String commandId,
-      long fromRoomId,
-      long fromLocationVersion,
-      long toRoomId) {
-    var plan =
-        new CanonicalMovementPlan(
-            tenantId,
-            gameInstanceId,
-            namespaceId,
-            playableStateScope,
-            characterId,
-            regionId,
-            regionEpoch,
-            executorFence,
-            commandId,
-            fromRoomId,
-            fromLocationVersion,
-            toRoomId);
-    var root =
-        new CanonicalMovementRootRepository(dsl)
-            .reserve(plan)
-            .orElseThrow(
-                () -> new IllegalStateException("Current Game Session movement owner refused"));
-    return new MovementRoot(plan, root);
-  }
+      MovementCommand command,
+      Supplier<MovementRoute> planner,
+      MovementWorld world) {
+    var executor = new CanonicalMovementExecutor(new CanonicalMovementRootRepository(dsl));
+    var receipt =
+        executor.execute(
+            command.actor(),
+            () -> {
+              var route = planner.get();
+              return new CanonicalMovementPlan(
+                  command.tenantId(),
+                  command.gameInstanceId(),
+                  command.namespaceId(),
+                  command.playableStateScope(),
+                  command.characterId(),
+                  route.regionId(),
+                  route.regionEpoch(),
+                  route.executorFence(),
+                  command.commandId(),
+                  route.fromRoomId(),
+                  route.fromLocationVersion(),
+                  route.toRoomId());
+            },
+            new CanonicalMovementExecutor.World() {
+              @Override
+              public Optional<CanonicalMovementRootRepository.WorldReceipt> readReceipt(
+                  CanonicalMovementRootRepository.RetainedMove move) {
+                return world
+                    .readReceipt(new MovementRoot(move.plan(), move.root()))
+                    .map(MovementReceipt::toOwnerReceipt);
+              }
 
-  /** Records only the exact persisted World receipt, then reconstructs the retained GS root. */
-  public static void completeMovementRoot(
-      DSLContext dsl,
-      MovementRoot root,
-      UUID receiptEffectId,
-      String receiptRequestDigest,
-      long receiptRoomId,
-      long receiptLocationVersion) {
-    var repository = new CanonicalMovementRootRepository(dsl);
-    boolean applied =
-        repository.complete(
-            root.plan(),
-            new CanonicalMovementRootRepository.WorldReceipt(
-                receiptEffectId, receiptRequestDigest, receiptRoomId, receiptLocationVersion));
-    if (!applied) {
-      throw new IllegalStateException("Exact World movement receipt did not complete its root");
-    }
+              @Override
+              public CanonicalMovementRootRepository.WorldReceipt commit(
+                  CanonicalMovementRootRepository.RetainedMove move) {
+                return world.commit(new MovementRoot(move.plan(), move.root())).toOwnerReceipt();
+              }
+            });
+    return new MovementReceipt(
+        receipt.effectId(), receipt.requestDigest(), receipt.roomId(), receipt.locationVersion());
   }
 
   /** Reconstructs the original plan using the command actor alone after World has moved it. */
   public static MovementRoot readMovementRoot(DSLContext dsl, MovementCommand command) {
     var retained =
         new CanonicalMovementRootRepository(dsl)
-            .readRetained(
-                new CanonicalMovementRootRepository.CommandActor(
-                    command.tenantId(),
-                    command.gameInstanceId(),
-                    command.commandId(),
-                    command.namespaceId(),
-                    command.playableStateScope(),
-                    command.characterId()))
+            .readRetained(command.actor())
             .orElseThrow(() -> new IllegalStateException("Retained Game Session root disappeared"));
     return new MovementRoot(retained.plan(), retained.root());
   }
@@ -2306,7 +2289,34 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       String commandId,
       UUID namespaceId,
       String playableStateScope,
-      UUID characterId) {}
+      UUID characterId) {
+    private CanonicalMovementRootRepository.CommandActor actor() {
+      return new CanonicalMovementRootRepository.CommandActor(
+          tenantId, gameInstanceId, commandId, namespaceId, playableStateScope, characterId);
+    }
+  }
+
+  public record MovementRoute(
+      UUID regionId,
+      long regionEpoch,
+      long executorFence,
+      long fromRoomId,
+      long fromLocationVersion,
+      long toRoomId) {}
+
+  public record MovementReceipt(
+      UUID effectId, String requestDigest, long roomId, long locationVersion) {
+    private CanonicalMovementRootRepository.WorldReceipt toOwnerReceipt() {
+      return new CanonicalMovementRootRepository.WorldReceipt(
+          effectId, requestDigest, roomId, locationVersion);
+    }
+  }
+
+  public interface MovementWorld {
+    Optional<MovementReceipt> readReceipt(MovementRoot root);
+
+    MovementReceipt commit(MovementRoot root);
+  }
 
   public static final class MovementRoot {
     private final CanonicalMovementPlan plan;
@@ -2317,8 +2327,16 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
       this.root = root;
     }
 
-    private CanonicalMovementPlan plan() {
-      return plan;
+    public UUID regionId() {
+      return plan.regionId();
+    }
+
+    public long regionEpoch() {
+      return plan.regionEpoch();
+    }
+
+    public long executorFence() {
+      return plan.executorFence();
     }
 
     public UUID effectId() {

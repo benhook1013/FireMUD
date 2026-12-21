@@ -10,7 +10,7 @@ This is a non-normative implementation tracker for world runtime and movement. C
 
 The prepared World owner transaction updates the existing `character_location` row along a canonical same-region exit and commits an immutable movement receipt with it. The player's current location and room occupancy use the same location row. Initial placement retains its original room and operation evidence through later moves. World can read an exact retained movement receipt independently of dispatch.
 
-Game Session has prepared a same-region MOVE root repository. It allocates the UUIDv7 once for the frozen command plan, serializes an actor's open moves, and retains the barrier until the exact World receipt is recorded under current Game Session authority. The current tick executor still needs canonical admission and World transport wiring. The Entity pickup transaction serializes competing claims on the same ground item. Move-then-pickup still requires the shared actor gate plus World targeting evidence validated at Entity commit.
+Game Session's same-region movement executor recovers a retained command plan before planning, allocates a UUIDv7 once for a new plan, and retains the actor barrier until the exact World receipt is recorded under current Game Session authority. Recovery reads the World receipt before dispatching a write. The current tick runtime still needs the genuine admitted actor and authenticated World transport wired into this executor. The Entity pickup transaction serializes competing claims on the same ground item. Move-then-pickup still requires the shared actor gate plus World targeting evidence validated at Entity commit.
 
 ### Canonical initial player location preparation
 
