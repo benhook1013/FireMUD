@@ -2,8 +2,11 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
@@ -12,11 +15,18 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountIndexMember;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIssuerIndexObligation;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.CommandActor;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
 import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -245,34 +255,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               () -> activeReader.readMovementBinding(credential.selector(), "test", "0".repeat(64)))
           .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
           .hasMessageContaining("same confirmed admission");
-      var movementExecutor =
-          new CanonicalMovementExecutor(new CanonicalMovementRootRepository(fixture.dsl()));
-      var world = mock(CanonicalMovementExecutor.World.class);
-      var installation = mock(CanonicalGameplayRegionLeaseOwner.Installation.class);
-      assertThatThrownBy(
-              () ->
-                  movementExecutor.executeAdmitted(
-                      movementBinding,
-                      installation,
-                      "move-with-different-region",
-                      actor ->
-                          new CanonicalMovementPlan(
-                              actor.tenantId(),
-                              actor.gameInstanceId(),
-                              actor.namespaceId(),
-                              actor.playableStateScope(),
-                              actor.characterId(),
-                              UUID.randomUUID(),
-                              movementBinding.identity().regionEpoch().longValueExact(),
-                              1,
-                              actor.commandId(),
-                              1,
-                              0,
-                              2),
-                      world))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Movement plan differs from the admitted region");
-      verifyNoInteractions(installation, world);
+      executeAndReplayMoveFromRetainedPlacement(movementBinding);
       var expiredReader =
           reader(
               Clock.fixed(
@@ -290,6 +273,89 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(sqlImage()).isEqualTo(retainedRows);
       assertThat(physicalImage()).isEqualTo(retainedPhysical);
     }
+  }
+
+  private void executeAndReplayMoveFromRetainedPlacement(MovementBinding binding) {
+    var roots = new CanonicalMovementRootRepository(fixture.dsl());
+    var executor = new CanonicalMovementExecutor(roots);
+    var world = mock(CanonicalWorldMovementClient.class);
+    var installation = regionBinding.installation();
+    var placement = installation.worldRequest;
+    var identity = binding.identity();
+    var route =
+        CanonicalWorldMovementRoute.newBuilder()
+            .setSchemaVersion(1)
+            .setPlacementOperationUuid(placement.getPlacementOperationUuid())
+            .setCharacterUuid(identity.characterId().toString())
+            .setDirection("EAST")
+            .setFromRoomInstanceId(17)
+            .setFromLocationVersion(3)
+            .setToRoomInstanceId(18)
+            .setOperationalRegionUuid(identity.regionId().toString())
+            .setLifecycleEpoch(placement.getActiveLifecycleEpoch())
+            .build();
+    when(world.readRoute(placement, identity.regionId(), "EAST")).thenReturn(Optional.of(route));
+    var command =
+        new CommandActor(
+            identity.tenantId(),
+            identity.gameInstanceId(),
+            "first-admitted-move",
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.characterId());
+
+    assertThatThrownBy(
+            () ->
+                executor.executeAdmitted(
+                    binding, installation, command.commandId(), "EAST", ignored -> 19, world))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Planned destination differs from the exact World route");
+    assertThat(roots.readRetained(command)).isEmpty();
+    verify(world, never()).commit(any());
+
+    var committed = new AtomicReference<WorldReceipt>();
+    when(world.readReceipt(any())).thenAnswer(ignored -> Optional.ofNullable(committed.get()));
+    when(world.commit(any()))
+        .thenAnswer(
+            invocation -> {
+              RetainedMove move = invocation.getArgument(0);
+              assertThat(move.plan().fromRoomId()).isEqualTo(route.getFromRoomInstanceId());
+              assertThat(move.plan().fromLocationVersion())
+                  .isEqualTo(route.getFromLocationVersion());
+              var receipt =
+                  new WorldReceipt(
+                      move.root().effectId(),
+                      move.root().requestDigest(),
+                      move.plan().toRoomId(),
+                      move.plan().fromLocationVersion() + 1);
+              committed.set(receipt);
+              return receipt;
+            });
+
+    var receipt =
+        executor.executeAdmitted(
+            binding,
+            installation,
+            command.commandId(),
+            "EAST",
+            CanonicalWorldMovementRoute::getToRoomInstanceId,
+            world);
+    assertThat(receipt.roomId()).isEqualTo(18);
+    assertThat(receipt.locationVersion()).isEqualTo(4);
+    assertThat(roots.readRetained(command).orElseThrow().root().applied()).isTrue();
+    assertThat(
+            executor.executeAdmitted(
+                binding,
+                installation,
+                command.commandId(),
+                "EAST",
+                ignored -> {
+                  throw new AssertionError("An exact retry must reuse the original plan");
+                },
+                world))
+        .isEqualTo(receipt);
+    verify(world, times(2)).readRoute(placement, identity.regionId(), "EAST");
+    verify(world).commit(any());
   }
 
   @Test

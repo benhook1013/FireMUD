@@ -872,19 +872,24 @@ final class CanonicalGameplayRegionLeaseOwner {
   }
 
   private void requireMovementExecutor(
-      Installation installation, CanonicalMovementPlan plan, long expectedFence) {
+      Installation installation,
+      UUID tenantId,
+      UUID gameInstanceId,
+      UUID regionId,
+      long regionEpoch,
+      long expectedFence) {
     requireNoAmbientTransaction();
     var source = installation.source;
     if (source.runOwnedFixture()
-        || !source.tenantId().equals(plan.tenantId())
-        || !source.gameInstanceId().equals(plan.gameInstanceId())
-        || !source.regionId().equals(plan.regionId())) {
+        || !source.tenantId().equals(tenantId)
+        || !source.gameInstanceId().equals(gameInstanceId)
+        || !source.regionId().equals(regionId)) {
       throw unavailable();
     }
     var status =
         statusRepository.find(source).orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
     if (status.paused()
-        || status.regionEpoch() != plan.regionEpoch()
+        || status.regionEpoch() != regionEpoch
         || !status.executorFence().equals(BigInteger.valueOf(expectedFence))
         || !status.executorFence().equals(installation.status.executorFence())
         || !status.leaseTokenCorrelation().equals(installation.status.leaseTokenCorrelation())
@@ -895,7 +900,7 @@ final class CanonicalGameplayRegionLeaseOwner {
     // Movement may have changed the actor's original location. Read the live region lease and
     // storage incarnation without using the first-placement read as current location authority.
     requireSameIncarnation(installation.incarnation, readCurrentIncarnation(source));
-    redisOwner.requireGrantScope(installation.grant, source, plan.regionEpoch(), runtimeIdentity);
+    redisOwner.requireGrantScope(installation.grant, source, regionEpoch, runtimeIdentity);
     redisOwner.requireCurrent(installation.grant);
   }
 
@@ -1624,15 +1629,32 @@ final class CanonicalGameplayRegionLeaseOwner {
       this.status = status;
     }
 
+    long requireMovementPlanning(CanonicalGameplayBindingIdentity identity) {
+      long fence = status.executorFence().longValueExact();
+      owner.requireMovementExecutor(
+          this,
+          identity.tenantId(),
+          identity.gameInstanceId(),
+          identity.regionId(),
+          identity.regionEpoch().longValueExact(),
+          fence);
+      return fence;
+    }
+
     void requireMovementExecutor(CanonicalMovementPlan plan) {
-      owner.requireMovementExecutor(this, plan, plan.executorFence());
+      requireMovementFence(plan, plan.executorFence());
     }
 
     long requireMovementReceiptRecovery(CanonicalMovementPlan original) {
       long currentFence = status.executorFence().longValueExact();
       if (currentFence <= original.executorFence()) throw unavailable();
-      owner.requireMovementExecutor(this, original, currentFence);
+      requireMovementFence(original, currentFence);
       return currentFence;
+    }
+
+    private void requireMovementFence(CanonicalMovementPlan plan, long fence) {
+      owner.requireMovementExecutor(
+          this, plan.tenantId(), plan.gameInstanceId(), plan.regionId(), plan.regionEpoch(), fence);
     }
   }
 

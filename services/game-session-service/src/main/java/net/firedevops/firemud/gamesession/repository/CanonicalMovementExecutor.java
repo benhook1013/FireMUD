@@ -3,12 +3,13 @@ package net.firedevops.firemud.gamesession.repository;
 import java.math.BigInteger;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.CommandActor;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
 
 /** Executes a frozen MOVE for an admitted actor on the current region executor. */
 final class CanonicalMovementExecutor {
@@ -22,8 +23,9 @@ final class CanonicalMovementExecutor {
       MovementBinding binding,
       CanonicalGameplayRegionLeaseOwner.Installation installation,
       String commandId,
-      Function<CommandActor, CanonicalMovementPlan> planner,
-      World world) {
+      String direction,
+      ToLongFunction<CanonicalWorldMovementRoute> planDestination,
+      CanonicalWorldMovementClient world) {
     var identity = binding.identity();
     var command =
         new CommandActor(
@@ -33,12 +35,41 @@ final class CanonicalMovementExecutor {
             identity.playableStateNamespaceId(),
             identity.playableStateScope(),
             identity.characterId());
-    var plan = resolvePlan(command, () -> planner.apply(command));
+    var placement = binding.requirePlacementRequest();
+    var plan =
+        resolvePlan(
+            command,
+            () -> {
+              long executorFence = installation.requireMovementPlanning(identity);
+              var route =
+                  world
+                      .readRoute(placement, identity.regionId(), direction)
+                      .orElseThrow(
+                          () ->
+                              new IllegalStateException("Exact World movement route unavailable"));
+              long destination = planDestination.applyAsLong(route);
+              if (route.getToRoomInstanceId() != destination) {
+                throw new IllegalStateException(
+                    "Planned destination differs from the exact World route");
+              }
+              return new CanonicalMovementPlan(
+                  command.tenantId(),
+                  command.gameInstanceId(),
+                  command.namespaceId(),
+                  command.playableStateScope(),
+                  command.characterId(),
+                  identity.regionId(),
+                  identity.regionEpoch().longValueExact(),
+                  executorFence,
+                  command.commandId(),
+                  route.getFromRoomInstanceId(),
+                  route.getFromLocationVersion(),
+                  destination);
+            });
     if (!identity.regionId().equals(plan.regionId())
         || !identity.regionEpoch().equals(BigInteger.valueOf(plan.regionEpoch()))) {
       throw new IllegalStateException("Movement plan differs from the admitted region");
     }
-    binding.requirePlacementRequest();
     if (installation.status.executorFence().compareTo(BigInteger.valueOf(plan.executorFence()))
         > 0) {
       return recoverPriorFence(plan, installation, world);
