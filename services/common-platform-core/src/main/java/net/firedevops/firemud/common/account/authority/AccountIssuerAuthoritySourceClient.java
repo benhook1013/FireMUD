@@ -116,10 +116,11 @@ public final class AccountIssuerAuthoritySourceClient
   }
 
   @Override
-  public synchronized void close() throws IOException {
-    clientClosed = true;
-    initialized = false;
-    super.close();
+  public void close() throws IOException {
+    closeWithLifecycle(() -> {
+      clientClosed = true;
+      initialized = false;
+    });
   }
 
   @Override
