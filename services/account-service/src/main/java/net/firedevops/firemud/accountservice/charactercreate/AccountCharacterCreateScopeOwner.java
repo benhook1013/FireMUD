@@ -92,31 +92,30 @@ public final class AccountCharacterCreateScopeOwner {
             catalog.getCatalogRevision(),
             response.getPointer().getPointerVersion());
     Instant evaluated = clock.instant().truncatedTo(ChronoUnit.MILLIS);
-    Instant expires = evaluated.plusMillis(lifetimeMillis);
+    Instant expires = wholeSecondExpiry(evaluated, lifetimeMillis);
     CanonicalJoinScopeV2 scope = mintScope(caller, target, evaluated, expires);
     // Credential calls remain outside SQL; Account/tenant identity is locked and rechecked by
     // insertCanonical. Selection is evidence only; original source and all owner authorities are
     // independently revalidated when the creation operation acquires protection.
     principal.authenticateCurrentAccount();
-    transaction.executeWithoutResult(
-        status -> {
-          var tenant =
-              tenants
-                  .read(target.canonicalTenantId())
-                  .orElseThrow(() -> unavailable("Fresh tenant source required", null));
-          if (!namespace.equals(tenant.targetNamespace())
-              || !target.canonicalTenantId().equals(tenant.canonicalTenantId())) {
-            throw unavailable("Tenant source differs from creation target", null);
-          }
-          scopes.insertCanonical(
-              caller.accountId(),
-              scope,
-              new VerifiedTenantProvenance(
-                  null,
-                  TenantProvenanceKind.FRESH_GAME_DESIGN,
-                  tenant.operationId(),
-                  tenant.evidenceDigest()));
-        });
+    transaction.executeWithoutResult(status -> {
+      var tenant =
+          tenants
+              .read(target.canonicalTenantId())
+              .orElseThrow(() -> unavailable("Fresh tenant source required", null));
+      if (!namespace.equals(tenant.targetNamespace())
+          || !target.canonicalTenantId().equals(tenant.canonicalTenantId())) {
+        throw unavailable("Tenant source differs from creation target", null);
+      }
+      scopes.insertCanonical(
+          caller.accountId(),
+          scope,
+          new VerifiedTenantProvenance(
+              null,
+              TenantProvenanceKind.FRESH_GAME_DESIGN,
+              tenant.operationId(),
+              tenant.evidenceDigest()));
+    });
     CanonicalJoinScopeV2 retained = reader.read(caller.accountUuid(), scope.connectScopeId());
     if (!scope.equals(retained)) throw unavailable("Creation scope readback differs", null);
     principal.authenticateCurrentAccount();
@@ -131,6 +130,15 @@ public final class AccountCharacterCreateScopeOwner {
     var scope = reader.read(account, opaqueScope);
     principal.authenticateCurrentAccount();
     return scope;
+  }
+
+  private static Instant wholeSecondExpiry(Instant evaluated, long lifetimeMillis) {
+    // Rounding down never extends the configured lifetime.
+    Instant expires = evaluated.plusMillis(lifetimeMillis).truncatedTo(ChronoUnit.SECONDS);
+    if (!expires.isAfter(evaluated)) {
+      throw unavailable("Whole-second expiry is not after evaluation", null);
+    }
+    return expires;
   }
 
   private static IllegalStateException unavailable(String message, Throwable cause) {

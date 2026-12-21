@@ -1,5 +1,6 @@
 package unit.net.firedevops.firemud.accountservice.repository;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
@@ -16,6 +17,9 @@ import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionMutat
 import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionMutationRequest.RestrictionState;
 import net.firedevops.firemud.accountservice.dto.AccountPlatformRestrictionMutationRequest.SourceKind;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
+import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.IssuanceFence;
+import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.ScopeState;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionBirthRepository;
@@ -27,6 +31,37 @@ import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 class AccountPlatformRestrictionOperationRepositoryTest {
+  @Test
+  void aNewerRestrictionCompositeFenceRequiresIndependentlyObservedProvenance() throws Exception {
+    var dsl = mock(DSLContext.class);
+    UUID account = UUID.fromString("11111111-1111-4111-8111-111111111111");
+    var scope = AuthorityScope.account(account);
+    var current = new ScopeState(scope, 2, 2, new IssuanceFence(account, 3, 3));
+    var older = new ScopeState(scope, 2, 2, new IssuanceFence(account, 2, 2));
+    var future = new ScopeState(scope, 2, 2, new IssuanceFence(account, 4, 4));
+    Method matches =
+        AccountPlatformRestrictionOperationRepository.class.getDeclaredMethod(
+            "matchesRestrictionReceiptSource",
+            DSLContext.class,
+            UUID.class,
+            ScopeState.class,
+            ScopeState.class);
+    matches.setAccessible(true);
+    assertThat(matches.invoke(null, dsl, account, current, current)).isEqualTo(true);
+    assertThat(matches.invoke(null, dsl, account, current, future)).isEqualTo(false);
+    verifyNoInteractions(dsl);
+    assertThat(matches.invoke(null, dsl, account, current, older)).isEqualTo(false);
+    var table = mock(Record.class);
+    when(table.get(0)).thenReturn("account_issuance_fence_provenance");
+    when(dsl.fetchOne("SELECT to_regclass('account_issuance_fence_provenance')")).thenReturn(table);
+    assertThat(matches.invoke(null, dsl, account, current, older)).isEqualTo(false);
+    var proof = mock(Record.class);
+    when(proof.get(0, Boolean.class)).thenReturn(true);
+    when(dsl.fetchOne("SELECT account_has_current_fence_provenance(?, ?, ?)", account, 3L, 3L))
+        .thenReturn(proof);
+    assertThat(matches.invoke(null, dsl, account, current, older)).isEqualTo(true);
+  }
+
   @Test
   void nonrestrictedProjectionAllowsPendingDeletionButRestrictedMismatchFailsClosed() {
     DSLContext dsl = mock(DSLContext.class);

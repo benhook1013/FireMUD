@@ -2965,6 +2965,53 @@ class PreviewArtifactFrontendValidationTest(unittest.TestCase):
             },
         )
 
+    def test_frontend_annotations_survive_runtime_preparation_in_both_identity_modes(self):
+        middleware_annotations = {
+            "traefik.ingress.kubernetes.io/router.middlewares": (
+                "pr-42-firemud-preview-auth-path-rewrite@kubernetescrd"
+            ),
+        }
+        for mode, service_type, port, expected_annotations in (
+            ("hosted-controller", "ClusterIP", 0, middleware_annotations),
+            (
+                "standalone",
+                "NodePort",
+                32000,
+                {"cert-manager.io/cluster-issuer": "letsencrypt-prod", **middleware_annotations},
+            ),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                labels = self.validator._expected_object_labels("pr-42")
+                documents = [
+                    self._frontend_deployment(),
+                    self._frontend_service(),
+                    self._frontend_policy(),
+                    self._frontend_middleware(),
+                    self._frontend_ingress(),
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {"name": "tcp-proxy-service"},
+                        "spec": {"type": service_type, "ports": [{"port": 2323}]},
+                    },
+                ]
+                for document in documents:
+                    document["metadata"]["labels"] = dict(labels)
+                documents[-1]["metadata"]["labels"][self.validator.CERTIFICATE_IDENTITY_LABEL] = mode
+                source = Path(directory) / "render.yaml"
+                sanitized = Path(directory) / "sanitized.yaml"
+                prepared = Path(directory) / "prepared.yaml"
+                source.write_text(yaml.safe_dump_all(documents), encoding="utf-8")
+                self.validator.sanitize(source, sanitized)
+                self.validator.inject_telnet_port(sanitized, prepared, port, "pr-42", mode)
+                self.validator.validate_runtime_target(prepared, "pr-42", port, mode)
+                ingress = next(
+                    document
+                    for document in yaml.safe_load_all(prepared.read_text(encoding="utf-8"))
+                    if document["kind"] == "Ingress"
+                )
+                self.assertEqual(ingress["metadata"]["annotations"], expected_annotations)
+
     def test_validate_manifest_accepts_complete_opt_in_closed_set(self):
         documents = [
             self._frontend_deployment(),

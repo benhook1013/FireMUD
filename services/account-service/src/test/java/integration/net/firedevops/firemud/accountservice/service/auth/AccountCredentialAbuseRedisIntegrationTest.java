@@ -396,7 +396,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
-  void candidateFailureBudgetIsSharedAcrossSourcesAndClientReplicas() {
+  void candidateFailureBudgetIsSharedAcrossSourcesAndClientReplicas() throws InterruptedException {
     var policy = candidateBudgetPolicy(4_096);
     String firstAddress = "198.51.100.41";
     String secondAddress = "::ffff:198.51.100.42";
@@ -409,38 +409,50 @@ class AccountCredentialAbuseRedisIntegrationTest {
         var inspector = admin.connect(ByteArrayCodec.INSTANCE);
         var firstConnection = firstReplica.connect(ByteArrayCodec.INSTANCE);
         var secondConnection = secondReplica.connect(ByteArrayCodec.INSTANCE)) {
-      var firstService = service(policy, key, firstConnection);
-      var secondService = service(policy, key, secondConnection);
+      for (int phase = 0; phase < 2; phase++) {
+        if (phase > 0) inspector.sync().flushdb();
+        Instant sample = freshWindowSample(inspector, policy);
+        var firstService = atSample(policy, key, firstConnection, sample);
+        var secondService = atSample(policy, key, secondConnection, sample);
 
-      var firstAttempt = firstService.admit(source(firstAddress), candidate);
-      assertThat(firstAttempt.outcome()).isEqualTo(Outcome.ADMITTED);
-      assertThat(firstService.recordFailure(firstAttempt.permit()).outcome())
-          .isEqualTo(Outcome.FAILURE_RECORDED);
+        var firstAttempt = firstService.admit(source(firstAddress), candidate);
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(firstAttempt.outcome()).isEqualTo(Outcome.ADMITTED);
+        var firstFailure = firstService.recordFailure(firstAttempt.permit());
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(firstFailure.outcome()).isEqualTo(Outcome.FAILURE_RECORDED);
 
-      var secondAttempt = secondService.admit(source(secondAddress), candidate);
-      assertThat(secondAttempt.outcome()).isEqualTo(Outcome.ADMITTED);
-      assertThat(secondService.recordFailure(secondAttempt.permit()).outcome())
-          .isEqualTo(Outcome.FAILURE_RECORDED);
+        var secondAttempt = secondService.admit(source(secondAddress), candidate);
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(secondAttempt.outcome()).isEqualTo(Outcome.ADMITTED);
+        var secondFailure = secondService.recordFailure(secondAttempt.permit());
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(secondFailure.outcome()).isEqualTo(Outcome.FAILURE_RECORDED);
 
-      var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
-      long window = Instant.now().toEpochMilli() / policy.window().toMillis();
-      assertThat(keys.source(firstAddress, window).redisKey())
-          .isNotEqualTo(keys.source(secondAddress, window).redisKey());
-      assertThat(keys.source(secondAddress, window).redisKey())
-          .isEqualTo(keys.source(normalizedSecondAddress, window).redisKey());
-      assertThat(firstService.admit(source(firstAddress), candidate).outcome())
-          .isEqualTo(Outcome.RETRY_LATER);
-      assertThat(firstService.admit(source(firstAddress), unrelatedCandidate).outcome())
-          .isEqualTo(Outcome.ADMITTED);
+        var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
+        long window = Math.floorDiv(sample.toEpochMilli(), policy.window().toMillis());
+        assertThat(keys.source(firstAddress, window).redisKey())
+            .isNotEqualTo(keys.source(secondAddress, window).redisKey());
+        assertThat(keys.source(secondAddress, window).redisKey())
+            .isEqualTo(keys.source(normalizedSecondAddress, window).redisKey());
+        var blocked = firstService.admit(source(firstAddress), candidate);
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(blocked.outcome()).isEqualTo(Outcome.RETRY_LATER);
+        var unrelated = firstService.admit(source(firstAddress), unrelatedCandidate);
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) continue;
+        assertThat(unrelated.outcome()).isEqualTo(Outcome.ADMITTED);
 
-      assertEnvelope(inspector, policy);
-      assertStoredStateOmitsRawInputs(
-          inspector,
-          firstAddress,
-          secondAddress,
-          normalizedSecondAddress,
-          candidate,
-          unrelatedCandidate);
+        assertEnvelope(inspector, policy);
+        assertStoredStateOmitsRawInputs(
+            inspector,
+            firstAddress,
+            secondAddress,
+            normalizedSecondAddress,
+            candidate,
+            unrelatedCandidate);
+        return;
+      }
+      throw new AssertionError("Replica proof did not stay in its Redis fixture window");
     } finally {
       firstReplica.shutdown();
       secondReplica.shutdown();
@@ -612,6 +624,17 @@ class AccountCredentialAbuseRedisIntegrationTest {
     Instant observed = redisNow(inspector);
     assertSameWindow(sample, observed, policy);
     assertThat(Duration.between(sample, observed).abs()).isLessThan(policy.maximumSignalSkew());
+  }
+
+  private static boolean replicaProbeIsCurrent(
+      Instant sample,
+      StatefulRedisConnection<byte[], byte[]> inspector,
+      AccountCredentialAbusePolicy policy) {
+    Instant observed = redisNow(inspector);
+    long millis = policy.window().toMillis();
+    return Math.floorDiv(sample.toEpochMilli(), millis)
+            == Math.floorDiv(observed.toEpochMilli(), millis)
+        && Duration.between(sample, observed).abs().compareTo(policy.maximumSignalSkew()) < 0;
   }
 
   private static Instant freshWindowSample(
