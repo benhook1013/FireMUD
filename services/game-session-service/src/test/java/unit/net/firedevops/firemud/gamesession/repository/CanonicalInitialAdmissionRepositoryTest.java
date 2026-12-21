@@ -58,10 +58,8 @@ class CanonicalInitialAdmissionRepositoryTest {
             uuid(2)))
         .thenReturn(emptyRows);
     try (var catalogs = mockConstruction(GameSessionCanonicalRealmCatalogRepository.class)) {
-      assertThatThrownBy(
-              () ->
-                  CanonicalInitialAdmissionRepository.requireFixtureBindingCurrentOpen(
-                      transaction, expected))
+      assertThatThrownBy(() -> CanonicalInitialAdmissionRepository.requireFixtureBindingCurrentOpen(
+              transaction, expected))
           .isInstanceOf(
               CanonicalInitialAdmissionRepository
                   .CanonicalInitialAdmissionReconciliationRequiredException.class)
