@@ -129,7 +129,6 @@ jobs:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
           build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: false
 
       - name: Load workflow tool versions
         id: workflow-tool-versions
@@ -147,7 +146,7 @@ jobs:
             --mount type=bind,source=${{ github.workspace }}/config/ort/curations,target=/home/ort/.ort/config/curations/firemud,readonly
             --mount type=bind,source=${{ github.workspace }}/config/ort/gatling.ort.yml,target=${{ github.workspace }}/config/ort/gatling.ort.yml,readonly
             --mount type=bind,source=${{ github.workspace }}/config/ort/custom-license-texts/LicenseRef-Gatling-Highcharts-3.16.0,target=/home/ort/.ort/config/custom-license-texts/LicenseRef-Gatling-Highcharts-3.16.0,readonly
-          run: 'cache-dependencies,labels,analyzer,evaluator,reporter'
+          run: 'labels,analyzer,evaluator,reporter'
           fail-on: 'violations'
           report-formats: 'CycloneDx,WebApp'
           ort-cli-report-args: '-O CycloneDX=output.file.formats=json,xml'
@@ -355,7 +354,6 @@ jobs:
           build-scan-publish: true
           build-scan-terms-of-use-url: 'https://gradle.com/help/legal-terms-of-use'
           build-scan-terms-of-use-agree: 'yes'
-          cache-read-only: false
 
       - name: Load workflow tool versions
         id: workflow-tool-versions
@@ -371,7 +369,7 @@ jobs:
           docker-cli-args: >-
             --mount type=bind,source=${{ github.workspace }}/config/ort/npm.ort.yml,target=${{ github.workspace }}/config/ort/npm.ort.yml,readonly
             --mount type=bind,source=${{ github.workspace }}/config/ort/curations,target=/home/ort/.ort/config/curations/firemud,readonly
-          run: 'cache-dependencies,labels,analyzer,evaluator,reporter'
+          run: 'labels,analyzer,evaluator,reporter'
           fail-on: 'violations'
           report-formats: 'CycloneDx,WebApp'
           ort-cli-report-args: '-O CycloneDX=output.file.formats=json,xml'
