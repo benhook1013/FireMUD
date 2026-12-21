@@ -6,6 +6,7 @@ import static org.mockito.Mockito.mock;
 
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -381,7 +382,7 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
     JournalFixture f = journalFixture();
     String original = f.bytes();
     for (String change :
-        java.util.List.of(
+        List.of(
             "status = 'FAILED', outcome = 'ENTITLEMENT_UNAVAILABLE'",
             "status = 'FAILED', outcome = 'CONNECT_SCOPE_INVALID', membership_id = 1",
             "status = 'COMMITTED', outcome = 'JOINED'",
@@ -400,7 +401,7 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
                 .bindCanonicalPolicyEvidence(f.requestId(), f.scope(), f.caller(), true, 23));
     String bound = f.bytes();
     for (String change :
-        java.util.List.of(
+        List.of(
             "entitlement_authority_availability = 'UNAVAILABLE'",
             "entitlement_version = 24",
             "request_digest = NULL",
@@ -636,13 +637,19 @@ class AccountCanonicalJoinScopePersistenceIntegrationTest {
 
     private void assertNoSuccessEffects() {
       for (String table :
-          java.util.List.of(
+          List.of(
               "account_tenant_membership",
               "account_authority_outbox_events",
               "account_audit_outbox")) assertThat(dsl.fetchCount(DSL.table(table))).isZero();
       assertThat(read().membershipId()).isNull();
       assertThat(read().terminalProof()).isNull();
     }
+  }
+
+  private static RetainedPhysicalRow retainedPhysicalRow(
+      DSLContext dsl, String query, Object... bindings) {
+    Record row = Objects.requireNonNull(dsl.fetchOne(query, bindings));
+    return new RetainedPhysicalRow(row.get(0, String.class), row.get(1, String.class));
   }
 
   private record RetainedPhysicalRow(String rowJson, String xmin) {}

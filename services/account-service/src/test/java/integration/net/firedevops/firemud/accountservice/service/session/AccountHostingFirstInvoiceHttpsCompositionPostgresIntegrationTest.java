@@ -117,7 +117,8 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
 
   // Dedicated run-owned Cache/Rate-Limit instance, never the Coordination Redis endpoint.
   @Container
-  static final GenericContainer<?> credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static final AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
 
   @TempDir Path temporary;
 
