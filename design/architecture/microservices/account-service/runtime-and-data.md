@@ -429,7 +429,6 @@ Email verification uses the token association only to locate the Account, then l
 
 Configured verification and password-reset URLs target the static frontend fragment-token landings defined in [API Contracts](./api-contracts.md). The browser consumes tokens only after explicit submission through Gateway; merely loading an emailed link makes no Account mutation. Local Vite proxies `/api` to Gateway. Hosted reachability, SMTP delivery and fresh browser completion remain unproved until the static artifact and its edge routing are qualified on the exact deployment. The existing synchronous-delivery timing limitation above is unchanged.
 
-
 ## Original StartSession Source-Protection Storage
 
 Forward V1006 aligns activation settlement with the exact prefixed result digest already required by World’s terminal owner and shared codec. It changes only that guard predicate, retains prior migration history and stored protection/source rows, and does not activate the standalone acquisition/read/settlement owners. [The protected-activation tracker](../../../project-management/implementation-tracking/player-access-and-session.md#original-startsession-protected-activation-source) records qualification and controlled-input limits.
