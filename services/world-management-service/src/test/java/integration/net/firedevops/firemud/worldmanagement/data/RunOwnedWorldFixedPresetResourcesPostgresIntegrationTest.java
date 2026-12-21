@@ -1187,17 +1187,30 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             "sha256:" + "b".repeat(64),
             false,
             Instant.now().truncatedTo(ChronoUnit.MICROS));
+    // The fixed owner does not yet produce a durable fixture abort. Keep the World hold
+    // fenced even if a synthetic owner returns a typed terminal without that qualification.
+    var unsupportedAbort =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            hold,
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.ABORTED,
+            null,
+            null,
+            "sha256:" + "a".repeat(64),
+            true,
+            Instant.now().truncatedTo(ChronoUnit.MICROS));
     var receipt = evidence.sourceReceipt();
     String provenance = receipt.fixturePolicySeal().evidenceDigest();
     var source = mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class);
     when(source.requireConfiguredFixtureReceipt()).thenReturn(receipt);
     var gameSession = mock(GrpcGameSessionCanonicalInitialAdmissionOwnerClient.class);
     when(gameSession.readFixture(hold, provenance, receipt.gameSessionLeafSha256()))
-        .thenReturn(pending, committed);
+        .thenReturn(pending, unsupportedAbort, committed);
     var fixtureReconciler =
         new RunOwnedFixtureInitialAdmissionHoldReconciler(holds, source, gameSession);
 
     var original = allRows(dsl);
+    fixtureReconciler.reconcilePendingHold();
+    assertThat(allRows(dsl)).isEqualTo(original);
     fixtureReconciler.reconcilePendingHold();
     assertThat(allRows(dsl)).isEqualTo(original);
     var genericOwner = new WorldCanonicalInitialAdmissionHoldOwner(holds, identity -> committed);
