@@ -90,6 +90,46 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
   }
 
   @Test
+  void reconciledExpiredAbortedEnvelopeCanBeRemovedButItsReceiptRemains() {
+    DSLContext db = database();
+    UUID id = UUID.randomUUID();
+    assertThat(
+            db.execute(
+                "INSERT INTO connect_token_issuance_operation "
+                    + "(operation_id,account_uuid,tenant_uuid,connect_scope_id,request_id,"
+                    + "request_digest_version,request_digest,status,created_at,"
+                    + "response_recovery_expires_at,receipt_retain_until) "
+                    + "VALUES (?,?,?,'scope','aborted-expired',1,?,'PENDING',"
+                    + "CURRENT_TIMESTAMP - INTERVAL '2 days',"
+                    + "CURRENT_TIMESTAMP - INTERVAL '1 day',CURRENT_TIMESTAMP + INTERVAL '1 day')",
+                id,
+                account(db),
+                UUID.randomUUID(),
+                digest('a')))
+        .isEqualTo(1);
+    envelope(db, id);
+    db.execute(
+        "UPDATE connect_token_issuance_operation SET status='ABORTED',"
+            + "failure_code='RECONCILIATION_REQUIRED' WHERE operation_id=?",
+        id);
+    assertThatThrownBy(() ->
+            db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
+        .hasMessageContaining("held");
+    db.execute(
+        "UPDATE connect_token_issuance_operation SET reconciliation_blocked=FALSE,"
+            + "reconciliation_evidence=? WHERE operation_id=?",
+        new byte[] {3},
+        id);
+    assertThat(db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
+        .isEqualTo(1);
+    assertThat(
+            db.fetchValue(
+                "SELECT status FROM connect_token_issuance_operation WHERE operation_id=?", id))
+        .isEqualTo("ABORTED");
+    assertThatThrownBy(() -> envelope(db, id)).hasMessageContaining("cannot be replaced");
+  }
+
+  @Test
   void expiredFailureEnvelopeCanBeRemovedOnlyAfterReconciliationAndNeverRecreated() {
     DSLContext db = database();
     UUID id = claim(db, UUID.randomUUID(), "failure", 1);
@@ -182,7 +222,8 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
   @Test
   void successfulEnvelopeExpiryPreservesReceiptAndRejectsRemint() {
     DSLContext db = database();
-    UUID id = claim(db, UUID.randomUUID(), "success", 1);
+    // The claim, reconciliation, and first DELETE each acquire a database connection.
+    UUID id = claim(db, UUID.randomUUID(), "success", 10);
     db.transaction(configuration -> {
       DSLContext tx = DSL.using(configuration);
       envelope(tx, id);
@@ -199,7 +240,11 @@ class ConnectTokenDurableReceiptPostgresIntegrationTest {
     assertThatThrownBy(() ->
             db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
         .hasMessageContaining("held");
-    db.execute("SELECT pg_sleep(1.1)");
+    db.execute(
+        "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM "
+            + "response_recovery_expires_at - clock_timestamp()))::double precision + 0.1) "
+            + "FROM connect_token_issuance_operation WHERE operation_id=?",
+        id);
     assertThat(db.execute("DELETE FROM connect_token_response_envelope WHERE operation_id=?", id))
         .isEqualTo(1);
     assertThat(
