@@ -102,30 +102,29 @@ public final class GameSessionRetainedTenantAssociationReadRepository {
       throw new IllegalStateException("Retained association requires an independent owner read");
     }
     Optional<Record> original =
-        database.connectionResult(
-            connection -> {
-              if (!connection.getAutoCommit()) {
-                throw new IllegalStateException(
-                    "Retained association requires a committed database snapshot");
-              }
-              return DSL.using(connection, database.dialect())
-                  .fetchOptional(
-                      FIND_ORIGINAL,
-                      workloadNamespace,
-                      target.tenantId(),
-                      target.gameInstanceId(),
-                      target.worldSlug(),
-                      target.realmSlug(),
-                      target.pointerVersion(),
-                      target.catalogRevision(),
-                      target.realmId(),
-                      target.playableStateNamespaceId(),
-                      target.visible(),
-                      target.publicProductionRealm(),
-                      target.requiresCharacterSelection(),
-                      target.stateScope(),
-                      target.characterCreationPolicy());
-            });
+        database.connectionResult(connection -> {
+          if (!connection.getAutoCommit()) {
+            throw new IllegalStateException(
+                "Retained association requires a committed database snapshot");
+          }
+          return DSL.using(connection, database.dialect())
+              .fetchOptional(
+                  FIND_ORIGINAL,
+                  workloadNamespace,
+                  target.tenantId(),
+                  target.gameInstanceId(),
+                  target.worldSlug(),
+                  target.realmSlug(),
+                  target.pointerVersion(),
+                  target.catalogRevision(),
+                  target.realmId(),
+                  target.playableStateNamespaceId(),
+                  target.visible(),
+                  target.publicProductionRealm(),
+                  target.requiresCharacterSelection(),
+                  target.stateScope(),
+                  target.characterCreationPolicy());
+        });
     return original.flatMap(row -> qualify(row, target));
   }
 

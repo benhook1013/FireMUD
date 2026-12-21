@@ -87,10 +87,9 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
     assertThat(independentReader.readByWorldSelector(NAMESPACE, TENANT, "unknown-world")).isEmpty();
     assertThatThrownBy(() -> independentReader.readByWorldSelector(NAMESPACE, TENANT, "Bad Slug"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                fixture.transactions.execute(
-                    status -> independentReader.readByWorldSelector(NAMESPACE, TENANT, slug)))
+    assertThatThrownBy(() ->
+            fixture.transactions.execute(
+                status -> independentReader.readByWorldSelector(NAMESPACE, TENANT, slug)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("committed-outcome owner read");
 

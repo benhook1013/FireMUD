@@ -93,22 +93,20 @@ class GameInstanceOwnerUuidMigrationIntegrationTest {
           .isInstanceOf(DataAccessException.class)
           .hasMessageContaining("uq_game_instances_running_tenant_owner_uuid");
 
-      assertThatThrownBy(
-              () ->
-                  insertUuidOwnedGameInstance(
-                      dsl,
-                      7006L,
-                      79L,
-                      UUID.fromString("00000000-0000-0000-0000-000000000000"),
-                      "STOPPED"))
+      assertThatThrownBy(() ->
+              insertUuidOwnedGameInstance(
+                  dsl,
+                  7006L,
+                  79L,
+                  UUID.fromString("00000000-0000-0000-0000-000000000000"),
+                  "STOPPED"))
           .isInstanceOf(DataAccessException.class)
           .hasMessageContaining("game_instances_owner_identity_present_and_valid");
 
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "INSERT INTO game_instances (id, tenant_id, runtime_version, status) "
-                          + "VALUES (7007, 79, '1.0.0', 'STOPPED')"))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "INSERT INTO game_instances (id, tenant_id, runtime_version, status) "
+                      + "VALUES (7007, 79, '1.0.0', 'STOPPED')"))
           .isInstanceOf(DataAccessException.class)
           .hasMessageContaining("game_instances_owner_identity_present_and_valid");
     }

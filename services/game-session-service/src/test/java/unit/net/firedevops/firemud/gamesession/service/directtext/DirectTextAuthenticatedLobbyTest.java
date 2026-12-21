@@ -101,9 +101,8 @@ class DirectTextAuthenticatedLobbyTest {
     String original = new String(f.scope.encode(), StandardCharsets.UTF_8);
     String changed = original.replace(ACCOUNT.toString(), accountAlias);
     assertThat(changed).isNotEqualTo(original);
-    assertThatThrownBy(
-            () ->
-                DirectTextAuthenticatedLobbyScope.decode(changed.getBytes(StandardCharsets.UTF_8)))
+    assertThatThrownBy(() ->
+            DirectTextAuthenticatedLobbyScope.decode(changed.getBytes(StandardCharsets.UTF_8)))
         .isInstanceOf(IllegalArgumentException.class);
     verifyNoInteractions(f.repository, f.account, f.selection);
   }
@@ -119,14 +118,13 @@ class DirectTextAuthenticatedLobbyTest {
             scopeResponse(),
             CLOCK);
 
-    assertThatThrownBy(
-            () ->
-                new DirectTextAuthenticatedLobbyScope(
-                    f.scope.recordId(),
-                    login,
-                    f.transport,
-                    f.scope.publicTarget(),
-                    issuedForAnotherAccount))
+    assertThatThrownBy(() ->
+            new DirectTextAuthenticatedLobbyScope(
+                f.scope.recordId(),
+                login,
+                f.transport,
+                f.scope.publicTarget(),
+                issuedForAnotherAccount))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

@@ -164,20 +164,18 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
             + "catalog.canonical_tenant_id, 'CLOSED' "
             + "FROM game_session_canonical_realm_catalog catalog "
             + "WHERE catalog.target_namespace = ? AND catalog.creation_request_id = ?";
-    assertThatThrownBy(
-            () ->
-                fixture.dsl.execute(
-                    insert, 917L, 501L, null, NAMESPACE, request.catalogCreationRequestId()))
+    assertThatThrownBy(() ->
+            fixture.dsl.execute(
+                insert, 917L, 501L, null, NAMESPACE, request.catalogCreationRequestId()))
         .hasStackTraceContaining("chk_gameplay_admission_pointer_representation");
-    assertThatThrownBy(
-            () ->
-                fixture.dsl.execute(
-                    insert,
-                    null,
-                    null,
-                    catalog.playableStateNamespaceId(),
-                    NAMESPACE,
-                    request.catalogCreationRequestId()))
+    assertThatThrownBy(() ->
+            fixture.dsl.execute(
+                insert,
+                null,
+                null,
+                catalog.playableStateNamespaceId(),
+                NAMESPACE,
+                request.catalogCreationRequestId()))
         .hasStackTraceContaining("chk_gameplay_admission_pointer_representation");
     assertThat(fixture.count("gameplay_admission_pointer")).isZero();
     assertThat(fixture.count("gameplay_admission_pointer_event")).isZero();
@@ -229,20 +227,15 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     assertThatThrownBy(
             () -> fixture.pointerRepository.prepareExpectedClosed(NAMESPACE, uuid(998), 1L, 1L))
         .hasMessageContaining("origin is missing");
-    assertThatThrownBy(
-            () ->
-                fixture.pointerRepository.prepareExpectedClosed(
-                    NAMESPACE + "-other", request.requestId(), 1L, 1L))
+    assertThatThrownBy(() ->
+            fixture.pointerRepository.prepareExpectedClosed(
+                NAMESPACE + "-other", request.requestId(), 1L, 1L))
         .hasMessageContaining("origin is missing");
-    assertThatThrownBy(
-            () ->
-                fixture.pointerRepository.prepareExpectedClosed(
-                    NAMESPACE, request.requestId(), 2L, 1L))
+    assertThatThrownBy(() ->
+            fixture.pointerRepository.prepareExpectedClosed(NAMESPACE, request.requestId(), 2L, 1L))
         .hasMessageContaining("versions do not match");
-    assertThatThrownBy(
-            () ->
-                fixture.pointerRepository.prepareExpectedClosed(
-                    NAMESPACE, request.requestId(), 1L, 2L))
+    assertThatThrownBy(() ->
+            fixture.pointerRepository.prepareExpectedClosed(NAMESPACE, request.requestId(), 1L, 2L))
         .hasMessageContaining("versions do not match");
   }
 
@@ -257,24 +250,20 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
         fixture.pointerRepository.readByRequest(NAMESPACE, request.requestId()).orElseThrow();
     // Real SQL integrity refuses both audit drift and partial history. This does not fabricate
     // committed corrupt rows or claim execution of the defensive corrupted-read branches.
-    assertThatThrownBy(
-            () ->
-                fixture.dsl.execute(
-                    "UPDATE gameplay_admission_pointer_event SET reason = 'changed after prepare' WHERE id = ?",
-                    before.auditEventId()))
+    assertThatThrownBy(() ->
+            fixture.dsl.execute(
+                "UPDATE gameplay_admission_pointer_event SET reason = 'changed after prepare' WHERE id = ?",
+                before.auditEventId()))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                fixture.dsl.execute(
-                    "DELETE FROM game_session_canonical_closed_admission_pointer_request WHERE target_namespace = ? AND request_id = ?",
-                    NAMESPACE,
-                    request.requestId()))
+    assertThatThrownBy(() ->
+            fixture.dsl.execute(
+                "DELETE FROM game_session_canonical_closed_admission_pointer_request WHERE target_namespace = ? AND request_id = ?",
+                NAMESPACE,
+                request.requestId()))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                fixture.dsl.execute(
-                    "DELETE FROM gameplay_admission_pointer_event WHERE id = ?",
-                    before.auditEventId()))
+    assertThatThrownBy(() ->
+            fixture.dsl.execute(
+                "DELETE FROM gameplay_admission_pointer_event WHERE id = ?", before.auditEventId()))
         .isInstanceOf(DataAccessException.class);
     var locked =
         fixture.transactions.execute(
@@ -297,36 +286,34 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
 
     // Transaction-local shadow tables expose inconsistent evidence to the real reader while
     // keeping the canonical tables and their triggers intact.
-    fixture.transactions.executeWithoutResult(
-        status -> {
-          fixture.dsl.execute(
-              """
-              CREATE TEMP TABLE gameplay_admission_pointer_event ON COMMIT DROP AS
-              SELECT * FROM gameplay_admission_pointer_event WHERE id = ?
-              """,
-              original.auditEventId());
-          assertThat(
-                  fixture.dsl.execute(
-                      "UPDATE pg_temp.gameplay_admission_pointer_event SET reason = ? WHERE id = ?",
-                      "conflicting audit reason",
-                      original.auditEventId()))
-              .isEqualTo(1);
-          assertThatThrownBy(() -> fixture.pointerRepository.lockExpectedClosed(prepared))
-              .isInstanceOf(InvalidCanonicalClosedPointerEvidenceException.class)
-              .hasMessageContaining("audit event conflicts");
-        });
-    fixture.transactions.executeWithoutResult(
-        status -> {
-          fixture.dsl.execute(
-              """
-              CREATE TEMP TABLE game_session_canonical_closed_admission_pointer_request
-              ON COMMIT DROP AS
-              SELECT * FROM game_session_canonical_closed_admission_pointer_request WHERE false
-              """);
-          assertThatThrownBy(() -> fixture.pointerRepository.lockExpectedClosed(prepared))
-              .isInstanceOf(InvalidCanonicalClosedPointerEvidenceException.class)
-              .hasMessageContaining("request outcome is missing");
-        });
+    fixture.transactions.executeWithoutResult(status -> {
+      fixture.dsl.execute(
+          """
+          CREATE TEMP TABLE gameplay_admission_pointer_event ON COMMIT DROP AS
+          SELECT * FROM gameplay_admission_pointer_event WHERE id = ?
+          """,
+          original.auditEventId());
+      assertThat(
+              fixture.dsl.execute(
+                  "UPDATE pg_temp.gameplay_admission_pointer_event SET reason = ? WHERE id = ?",
+                  "conflicting audit reason",
+                  original.auditEventId()))
+          .isEqualTo(1);
+      assertThatThrownBy(() -> fixture.pointerRepository.lockExpectedClosed(prepared))
+          .isInstanceOf(InvalidCanonicalClosedPointerEvidenceException.class)
+          .hasMessageContaining("audit event conflicts");
+    });
+    fixture.transactions.executeWithoutResult(status -> {
+      fixture.dsl.execute(
+          """
+          CREATE TEMP TABLE game_session_canonical_closed_admission_pointer_request
+          ON COMMIT DROP AS
+          SELECT * FROM game_session_canonical_closed_admission_pointer_request WHERE false
+          """);
+      assertThatThrownBy(() -> fixture.pointerRepository.lockExpectedClosed(prepared))
+          .isInstanceOf(InvalidCanonicalClosedPointerEvidenceException.class)
+          .hasMessageContaining("request outcome is missing");
+    });
 
     assertThat(fixture.pointerRepository.readByRequest(NAMESPACE, request.requestId()))
         .contains(original);
@@ -339,28 +326,23 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     fixture.commit(fixture.pointerRepository.prepareInitialClosed(request));
     var prepared =
         fixture.pointerRepository.prepareExpectedClosed(NAMESPACE, request.requestId(), 1L, 1L);
-    assertThatThrownBy(
-            () ->
-                fixture.transactions.execute(
-                    status ->
-                        fixture.pointerRepository.prepareExpectedClosed(
-                            NAMESPACE, request.requestId(), 1L, 1L)))
+    assertThatThrownBy(() ->
+            fixture.transactions.execute(status ->
+                fixture.pointerRepository.prepareExpectedClosed(
+                    NAMESPACE, request.requestId(), 1L, 1L)))
         .hasMessageContaining("committed-outcome owner read");
     assertThatThrownBy(() -> fixture.pointerRepository.lockExpectedClosed(prepared))
         .hasMessageContaining("active owner transaction");
     TransactionTemplate readOnly = new TransactionTemplate(fixture.transactionManager);
     readOnly.setReadOnly(true);
-    assertThatThrownBy(
-            () ->
-                readOnly.execute(status -> fixture.pointerRepository.lockExpectedClosed(prepared)))
+    assertThatThrownBy(() ->
+            readOnly.execute(status -> fixture.pointerRepository.lockExpectedClosed(prepared)))
         .hasMessageContaining("read-write transaction");
     TransactionTemplate serializable = new TransactionTemplate(fixture.transactionManager);
     serializable.setIsolationLevel(
         org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
-    assertThatThrownBy(
-            () ->
-                serializable.execute(
-                    status -> fixture.pointerRepository.lockExpectedClosed(prepared)))
+    assertThatThrownBy(() ->
+            serializable.execute(status -> fixture.pointerRepository.lockExpectedClosed(prepared)))
         .hasMessageContaining("READ COMMITTED");
     assertThat(
             fixture
@@ -516,12 +498,11 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
         closedRequest(fixture, uuid(34), "rollback actor", "rollback reason");
     PreparedInitialClosed prepared = fixture.pointerRepository.prepareInitialClosed(request);
     Void rolledBack =
-        fixture.transactions.execute(
-            status -> {
-              fixture.pointerRepository.createInitialClosed(prepared);
-              status.setRollbackOnly();
-              return null;
-            });
+        fixture.transactions.execute(status -> {
+          fixture.pointerRepository.createInitialClosed(prepared);
+          status.setRollbackOnly();
+          return null;
+        });
 
     assertThat(rolledBack).isNull();
     assertThat(fixture.count("gameplay_admission_pointer WHERE representation_version = 2"))
@@ -539,39 +520,32 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
         closedRequest(fixture, uuid(35), "boundary actor", "boundary reason");
     PreparedInitialClosed prepared = fixture.pointerRepository.prepareInitialClosed(request);
 
-    assertThatThrownBy(
-            () ->
-                fixture.transactions.execute(
-                    status -> fixture.pointerRepository.prepareInitialClosed(request)))
+    assertThatThrownBy(() ->
+            fixture.transactions.execute(
+                status -> fixture.pointerRepository.prepareInitialClosed(request)))
         .hasMessageContaining("committed-outcome owner read");
     assertThatThrownBy(() -> fixture.pointerRepository.createInitialClosed(prepared))
         .hasMessageContaining("active owner transaction");
     TransactionTemplate readOnly = new TransactionTemplate(fixture.transactionManager);
     readOnly.setReadOnly(true);
-    assertThatThrownBy(
-            () ->
-                readOnly.execute(
-                    status -> {
-                      fixture.pointerRepository.createInitialClosed(prepared);
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            readOnly.execute(status -> {
+              fixture.pointerRepository.createInitialClosed(prepared);
+              return null;
+            }))
         .hasMessageContaining("read-write transaction");
     TransactionTemplate serializable = new TransactionTemplate(fixture.transactionManager);
     serializable.setIsolationLevel(
         org.springframework.transaction.TransactionDefinition.ISOLATION_SERIALIZABLE);
-    assertThatThrownBy(
-            () ->
-                serializable.execute(
-                    status -> {
-                      fixture.pointerRepository.createInitialClosed(prepared);
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            serializable.execute(status -> {
+              fixture.pointerRepository.createInitialClosed(prepared);
+              return null;
+            }))
         .hasMessageContaining("READ COMMITTED");
-    assertThatThrownBy(
-            () ->
-                fixture.transactions.execute(
-                    status ->
-                        fixture.pointerRepository.readByRequest(NAMESPACE, request.requestId())))
+    assertThatThrownBy(() ->
+            fixture.transactions.execute(
+                status -> fixture.pointerRepository.readByRequest(NAMESPACE, request.requestId())))
         .hasMessageContaining("committed-outcome owner read");
     assertThat(fixture.pointerRepository.readByRequest(NAMESPACE, request.requestId())).isEmpty();
   }
@@ -582,24 +556,22 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     CreateCanonicalClosedAdmissionPointerRequest request =
         closedRequest(fixture, uuid(37), "partial actor", "partial reason");
 
-    assertThatThrownBy(
-            () ->
-                fixture.transactions.execute(
-                    status ->
-                        fixture.dsl.execute(
-                            "INSERT INTO gameplay_admission_pointer (world_slug, realm_slug, "
-                                + "world_display_name, realm_display_name, tenant_id, game_instance_id, "
-                                + "pointer_version, visible, requires_character_selection, state_scope, "
-                                + "character_creation_policy, last_updated_by, last_update_reason, "
-                                + "created_at, updated_at, public_production_realm, catalog_revision, "
-                                + "realm_id, playable_state_namespace_id, representation_version, "
-                                + "target_namespace, canonical_tenant_id, admission_state) "
-                                + "SELECT world_slug, realm_slug, NULL, NULL, NULL, NULL, 1, NULL, NULL, "
-                                + "NULL, NULL, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, "
-                                + "catalog_revision, realm_id, NULL, 2, target_namespace, "
-                                + "canonical_tenant_id, 'CLOSED' FROM game_session_canonical_realm_catalog "
-                                + "WHERE creation_request_id = ?",
-                            request.catalogCreationRequestId())))
+    assertThatThrownBy(() ->
+            fixture.transactions.execute(status ->
+                fixture.dsl.execute(
+                    "INSERT INTO gameplay_admission_pointer (world_slug, realm_slug, "
+                        + "world_display_name, realm_display_name, tenant_id, game_instance_id, "
+                        + "pointer_version, visible, requires_character_selection, state_scope, "
+                        + "character_creation_policy, last_updated_by, last_update_reason, "
+                        + "created_at, updated_at, public_production_realm, catalog_revision, "
+                        + "realm_id, playable_state_namespace_id, representation_version, "
+                        + "target_namespace, canonical_tenant_id, admission_state) "
+                        + "SELECT world_slug, realm_slug, NULL, NULL, NULL, NULL, 1, NULL, NULL, "
+                        + "NULL, NULL, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, "
+                        + "catalog_revision, realm_id, NULL, 2, target_namespace, "
+                        + "canonical_tenant_id, 'CLOSED' FROM game_session_canonical_realm_catalog "
+                        + "WHERE creation_request_id = ?",
+                    request.catalogCreationRequestId())))
         .isInstanceOf(RuntimeException.class)
         .hasStackTraceContaining(
             "Canonical CLOSED pointer, event, outcome and exact catalog must commit together");
@@ -623,13 +595,12 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     var prepared = fixture.pointerRepository.prepareInitialClosed(request);
     // TransactionAwareDataSourceProxy binds a distinct physical connection to each racer.
     // Bound server-side lock/statement waits as well as the Future wait and start barrier.
-    fixture.transactions.execute(
-        status -> {
-          fixture.dsl.execute("SET LOCAL lock_timeout = '10s'");
-          fixture.dsl.execute("SET LOCAL statement_timeout = '20s'");
-          fixture.pointerRepository.createInitialClosed(prepared);
-          return null;
-        });
+    fixture.transactions.execute(status -> {
+      fixture.dsl.execute("SET LOCAL lock_timeout = '10s'");
+      fixture.dsl.execute("SET LOCAL statement_timeout = '20s'");
+      fixture.pointerRepository.createInitialClosed(prepared);
+      return null;
+    });
     return null;
   }
 
@@ -3473,11 +3444,10 @@ class CanonicalInitialAdmissionRepositoryIntegrationTest {
     }
 
     void commit(PreparedInitialClosed prepared) {
-      transactions.execute(
-          status -> {
-            pointerRepository.createInitialClosed(prepared);
-            return null;
-          });
+      transactions.execute(status -> {
+        pointerRepository.createInitialClosed(prepared);
+        return null;
+      });
     }
 
     IntakeReceipt registerSource() {
