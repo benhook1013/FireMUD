@@ -2,451 +2,303 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-
-usage() {
-  cat <<'EOF' >&2
-Usage:
-  inspect-test-results.sh [--root <repo-root>] <service-name>
-  inspect-test-results.sh --strict [--root <repo-root>] \
-    --require-suite <fully-qualified-suite>... \
-    --require-case <fully-qualified-suite#test-case>... <service-name>
-
-Summarize parsed JUnit XML currently on disk under services/<service>/build/test-results.
-This is diagnostic only; it helps explain quiet Gradle tails but does not prove
-the original Gradle invocation completed cleanly.
-
-Strict mode fails closed unless every named suite has exactly one non-empty,
-green report and every named test case executed exactly once without a skip,
-failure, or error.
-EOF
-  exit 1
-}
-
-STRICT_MODE=0
-REQUIRED_SUITES=()
-REQUIRED_CASES=()
-
-while (($# > 0)); do
-  case "$1" in
-    --root)
-      [[ $# -ge 2 ]] || usage
-      ROOT_DIR="$2"
-      shift 2
-      ;;
-    --strict)
-      STRICT_MODE=1
-      shift
-      ;;
-    --require-suite)
-      [[ $# -ge 2 ]] || usage
-      REQUIRED_SUITES+=("$2")
-      shift 2
-      ;;
-    --require-case)
-      [[ $# -ge 2 ]] || usage
-      REQUIRED_CASES+=("$2")
-      shift 2
-      ;;
-    --help|-h)
-      usage
-      ;;
-    *)
-      break
-      ;;
-  esac
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+FIXTURE_ROOT="$TMP_DIR/checkout"
+mkdir -p "$FIXTURE_ROOT/dev-tools/validation" "$FIXTURE_ROOT/dev-tools/smoke" "$FIXTURE_ROOT/docker"
+for service_dir in "$ROOT_DIR"/services/*/; do
+  mkdir -p "$FIXTURE_ROOT/services/$(basename "$service_dir")"
 done
+cp "$ROOT_DIR/dev-tools/validation/"{run-locked-gradle.sh,gradle-run-supervisor.py,inspect-test-results.sh} "$FIXTURE_ROOT/dev-tools/validation/"
+cp "$ROOT_DIR/dev-tools/"{verify-fresh-bootstrap.sh,ensure-local-compose-env.sh} "$FIXTURE_ROOT/dev-tools/"
+cp "$ROOT_DIR/dev-tools/smoke/"{run-owned-compose.sh,held-admission-qualification.sh,pre-v1-signer-fixtures.sh} "$FIXTURE_ROOT/dev-tools/smoke/"
+cp "$ROOT_DIR/.env.sample" "$FIXTURE_ROOT/.env.sample"
+LOCKED_RUNNER="$FIXTURE_ROOT/dev-tools/validation/run-locked-gradle.sh"
+INSPECTOR="$FIXTURE_ROOT/dev-tools/validation/inspect-test-results.sh"
+BOOTSTRAP_PROOF="$FIXTURE_ROOT/dev-tools/verify-fresh-bootstrap.sh"
 
-[[ $# -eq 1 ]] || usage
+# These original checks prove output guards independently of the local resource guard.
+export CI=true
 
-if [[ "$STRICT_MODE" == "1" ]]; then
-  ((${#REQUIRED_SUITES[@]} > 0 && ${#REQUIRED_CASES[@]} > 0)) || usage
+cat >"$TMP_DIR/fake-gradlew.sh" <<'EOF'
+#!/usr/bin/env bash
+sleep "${FIREMUD_FAKE_GRADLE_SLEEP:-2}"
+EOF
+chmod +x "$TMP_DIR/fake-gradlew.sh"
 
-  for ((i = 0; i < ${#REQUIRED_SUITES[@]}; i++)); do
-    suite_name="${REQUIRED_SUITES[$i]}"
-    [[ -n "$suite_name" && ! "$suite_name" =~ [[:cntrl:]] && "$suite_name" != *'#'* ]] || usage
-    for ((j = 0; j < i; j++)); do
-      [[ "$suite_name" != "${REQUIRED_SUITES[$j]}" ]] || usage
-    done
-  done
+single_service="$(bash "$LOCKED_RUNNER" --print-lock-targets :game-session-service:check -PfullCheck)"
+[[ "$single_service" == "service:game-session-service" ]]
 
-  for ((i = 0; i < ${#REQUIRED_CASES[@]}; i++)); do
-    case_name="${REQUIRED_CASES[$i]}"
-    [[ "$case_name" == *'#'* && "${case_name#*#}" != *'#'* && ! "$case_name" =~ [[:cntrl:]] ]] || usage
-    case_suite="${case_name%%#*}"
-    case_test="${case_name#*#}"
-    [[ -n "$case_test" ]] || usage
-    suite_is_required=0
-    for required_suite in "${REQUIRED_SUITES[@]}"; do
-      if [[ "$case_suite" == "$required_suite" ]]; then
-        suite_is_required=1
-        break
-      fi
-    done
-    [[ "$suite_is_required" == "1" ]] || usage
-    for ((j = 0; j < i; j++)); do
-      [[ "$case_name" != "${REQUIRED_CASES[$j]}" ]] || usage
-    done
-  done
-elif ((${#REQUIRED_SUITES[@]} > 0 || ${#REQUIRED_CASES[@]} > 0)); then
-  usage
-fi
+single_service_with_tests="$(bash "$LOCKED_RUNNER" --print-lock-targets :game-session-service:test --tests net.firedevops.ExampleTest)"
+[[ "$single_service_with_tests" == "service:game-session-service" ]]
 
-SERVICE_NAME="$1"
-SERVICE_DIR="$ROOT_DIR/services/$SERVICE_NAME"
+single_service_with_exclusion="$(bash "$LOCKED_RUNNER" --print-lock-targets :game-session-service:check -x test)"
+[[ "$single_service_with_exclusion" == "service:game-session-service" ]]
 
-if [[ ! -d "$SERVICE_DIR" ]]; then
-  echo "Unknown service directory: $SERVICE_DIR" >&2
+multi_service="$(bash "$LOCKED_RUNNER" --print-lock-targets :tcp-proxy-service:check :game-session-service:check)"
+expected_multi=$'service:game-session-service\nservice:tcp-proxy-service'
+[[ "$multi_service" == "$expected_multi" ]]
+
+repo_wide="$(bash "$LOCKED_RUNNER" --print-lock-targets check)"
+[[ "$repo_wide" == "repo" ]]
+
+mixed_scope="$(bash "$LOCKED_RUNNER" --print-lock-targets :game-session-service:check check)"
+[[ "$mixed_scope" == "repo" ]]
+
+env FIREMUD_LOCK_GRADLE_EXEC="$TMP_DIR/fake-gradlew.sh" FIREMUD_FAKE_GRADLE_SLEEP=3 \
+  bash "$LOCKED_RUNNER" :game-session-service:check >/dev/null 2>"$TMP_DIR/service-lock.err" &
+service_holder_pid=$!
+sleep 0.3
+set +e
+service_conflict_output="$(env FIREMUD_LOCK_GRADLE_EXEC="$TMP_DIR/fake-gradlew.sh" bash "$LOCKED_RUNNER" check 2>&1)"
+service_conflict_status=$?
+set -e
+[[ $service_conflict_status -ne 0 ]]
+grep -q "Verification lock unavailable for repo." <<<"$service_conflict_output"
+wait "$service_holder_pid"
+
+env FIREMUD_LOCK_GRADLE_EXEC="$TMP_DIR/fake-gradlew.sh" FIREMUD_FAKE_GRADLE_SLEEP=3 \
+  bash "$LOCKED_RUNNER" check >/dev/null 2>"$TMP_DIR/repo-lock.err" &
+repo_holder_pid=$!
+sleep 0.3
+set +e
+repo_conflict_output="$(env FIREMUD_LOCK_GRADLE_EXEC="$TMP_DIR/fake-gradlew.sh" bash "$LOCKED_RUNNER" :game-session-service:check 2>&1)"
+repo_conflict_status=$?
+set -e
+[[ $repo_conflict_status -ne 0 ]]
+grep -q "Verification lock unavailable for repo." <<<"$repo_conflict_output"
+wait "$repo_holder_pid"
+
+mkdir -p "$TMP_DIR/services/demo-service/build/test-results/test"
+mkdir -p "$TMP_DIR/services/demo-service/build/test-results/integrationTest"
+
+cat >"$TMP_DIR/services/demo-service/build/test-results/test/TEST-demo-unit.xml" <<'XML'
+<testsuite name="demo-unit" tests="3" failures="0" errors="0" skipped="1"/>
+XML
+
+cat >"$TMP_DIR/services/demo-service/build/test-results/integrationTest/TEST-demo-integration.xml" <<'XML'
+<testsuite name="demo-integration" tests="2" failures="1" errors="0" skipped="0"/>
+XML
+
+inspection_output="$(bash "$INSPECTOR" --root "$TMP_DIR" demo-service)"
+grep -q "Service: demo-service" <<<"$inspection_output"
+grep -q "Per-suite summary from XML currently on disk:" <<<"$inspection_output"
+grep -q "test: 1 file(s), 3 test(s), 0 failure(s), 0 error(s), 1 skipped" <<<"$inspection_output"
+grep -q "integrationTest: 1 file(s), 2 test(s), 1 failure(s), 0 error(s), 0 skipped" <<<"$inspection_output"
+grep -q "Most recent XML on disk:" <<<"$inspection_output"
+grep -q "Failing XML files:" <<<"$inspection_output"
+grep -q "Diagnostic only:" <<<"$inspection_output"
+
+# Generic strict-mode fixtures; these names are parser samples, not current Account CI coverage.
+JOIN_SUITE="net.firedevops.firemud.accountservice.AccountJoinPostgresIntegrationTest"
+EXCHANGE_SUITE="integration.net.firedevops.firemud.accountservice.AccountBareLoginExchangeRepositoryIntegrationTest"
+JOIN_CASE="$JOIN_SUITE#positiveMembershipSnapshotRejectsScalarAndWrongTenantVersionMaps()"
+EXCHANGE_CASE="$EXCHANGE_SUITE#claimOnlyTransactionRollsBackPendingExchange()"
+
+inspect_strict() {
+  bash "$INSPECTOR" --root "$1" --strict \
+    --require-suite "$JOIN_SUITE" \
+    --require-suite "$EXCHANGE_SUITE" \
+    --require-case "$JOIN_CASE" \
+    --require-case "$EXCHANGE_CASE" \
+    account-service
+}
+
+new_strict_fixture() {
+  mkdir -p "$1/services/account-service/build/test-results/integrationTest"
+}
+
+STRICT_GREEN_ROOT="$TMP_DIR/strict-green"
+new_strict_fixture "$STRICT_GREEN_ROOT"
+cat >"$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" <<XML
+<testsuite name="$JOIN_SUITE" tests="2" failures="0" errors="0" skipped="0">
+  <testcase classname="$JOIN_SUITE" name="positiveMembershipSnapshotRejectsScalarAndWrongTenantVersionMaps()"/>
+  <testcase classname="$JOIN_SUITE" name="anotherMembershipCase()"/>
+  <system-out>STRICT_OUTPUT_SENTINEL</system-out>
+</testsuite>
+XML
+cat >"$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" <<XML
+<testsuite name="$EXCHANGE_SUITE" tests="1" failures="0" errors="0" skipped="0">
+  <testcase classname="$EXCHANGE_SUITE" name="claimOnlyTransactionRollsBackPendingExchange()"/>
+</testsuite>
+XML
+strict_green_output="$(inspect_strict "$STRICT_GREEN_ROOT")"
+grep -q '^Strict JUnit proof: passed$' <<<"$strict_green_output"
+grep -Fq "Suite $JOIN_SUITE: tests=2 skipped=0 failures=0 errors=0 outcome=passed" <<<"$strict_green_output"
+grep -Fq "Case $JOIN_CASE: executions=1 outcome=passed" <<<"$strict_green_output"
+grep -Fq "Case $EXCHANGE_CASE: executions=1 outcome=passed" <<<"$strict_green_output"
+if grep -q "STRICT_OUTPUT_SENTINEL" <<<"$strict_green_output"; then
+  echo "Strict inspection leaked test output." >&2
   exit 1
 fi
 
-python3 - "$SERVICE_DIR" "$STRICT_MODE" "${REQUIRED_SUITES[@]}" --required-cases "${REQUIRED_CASES[@]}" <<'PY'
-from __future__ import annotations
+STRICT_MISSING_SUITE_ROOT="$TMP_DIR/strict-missing-suite"
+new_strict_fixture "$STRICT_MISSING_SUITE_ROOT"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" \
+  "$STRICT_MISSING_SUITE_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml"
+if missing_suite_output="$(inspect_strict "$STRICT_MISSING_SUITE_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted a missing suite." >&2
+  exit 1
+fi
+grep -Fq "Missing required suite: $EXCHANGE_SUITE" <<<"$missing_suite_output"
 
-import datetime as dt
-import sys
-import xml.etree.ElementTree as ET
-from collections import defaultdict
-from pathlib import Path
+STRICT_NO_REPORTS_ROOT="$TMP_DIR/strict-no-reports"
+new_strict_fixture "$STRICT_NO_REPORTS_ROOT"
+if no_reports_output="$(inspect_strict "$STRICT_NO_REPORTS_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted an empty report directory." >&2
+  exit 1
+fi
+grep -Fq "No JUnit XML reports were found." <<<"$no_reports_output"
 
-service_dir = Path(sys.argv[1])
-strict_mode = sys.argv[2] == "1"
-case_separator = sys.argv.index("--required-cases", 3)
-required_suites = sys.argv[3:case_separator]
-required_cases = sys.argv[case_separator + 1 :]
-service_name = service_dir.name
-result_root = service_dir / "build" / "test-results"
+STRICT_MISSING_CASE_ROOT="$TMP_DIR/strict-missing-case"
+new_strict_fixture "$STRICT_MISSING_CASE_ROOT"
+cat >"$STRICT_MISSING_CASE_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" <<XML
+<testsuite name="$JOIN_SUITE" tests="1" failures="0" errors="0" skipped="0">
+  <testcase classname="$JOIN_SUITE" name="differentMembershipCase()"/>
+</testsuite>
+XML
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" \
+  "$STRICT_MISSING_CASE_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml"
+if missing_case_output="$(inspect_strict "$STRICT_MISSING_CASE_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted a missing case." >&2
+  exit 1
+fi
+grep -Fq "Missing required case: $JOIN_CASE" <<<"$missing_case_output"
 
+STRICT_ZERO_TESTS_ROOT="$TMP_DIR/strict-zero-tests"
+new_strict_fixture "$STRICT_ZERO_TESTS_ROOT"
+cat >"$STRICT_ZERO_TESTS_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" <<XML
+<testsuite name="$JOIN_SUITE" tests="0" failures="0" errors="0" skipped="0"/>
+XML
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" \
+  "$STRICT_ZERO_TESTS_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml"
+if zero_tests_output="$(inspect_strict "$STRICT_ZERO_TESTS_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted an empty required suite." >&2
+  exit 1
+fi
+grep -Fq "Required suite has zero tests: $JOIN_SUITE" <<<"$zero_tests_output"
 
-def strict_inspection() -> None:
-    xml_files = sorted(result_root.glob("**/TEST-*.xml")) if result_root.exists() else []
-    malformed_reports = 0
-    parsed_suite_count = 0
-    parsed_test_count = 0
-    suite_reports: dict[str, list[dict[str, object]]] = defaultdict(list)
-    required_suite_set = set(required_suites)
-    required_case_set = set(required_cases)
-    case_reports: dict[str, list[tuple[str, dict[str, object]]]] = defaultdict(list)
+STRICT_SKIPPED_ROOT="$TMP_DIR/strict-skipped"
+new_strict_fixture "$STRICT_SKIPPED_ROOT"
+cat >"$STRICT_SKIPPED_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" <<XML
+<testsuite name="$JOIN_SUITE" tests="1" failures="0" errors="0" skipped="1">
+  <testcase classname="$JOIN_SUITE" name="positiveMembershipSnapshotRejectsScalarAndWrongTenantVersionMaps()"><skipped/></testcase>
+</testsuite>
+XML
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" \
+  "$STRICT_SKIPPED_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml"
+if skipped_output="$(inspect_strict "$STRICT_SKIPPED_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted a skipped suite." >&2
+  exit 1
+fi
+grep -Fq "Required suite is failing, errored, or skipped: $JOIN_SUITE" <<<"$skipped_output"
+grep -Fq "Case $JOIN_CASE: executions=1 outcome=skipped" <<<"$skipped_output"
 
-    def non_negative_count(value: str | None) -> int | None:
-        if value is None or not value.isascii() or not value.isdecimal():
-            return None
-        try:
-            count = int(value)
-        except ValueError:
-            return None
-        return count if count >= 0 else None
+STRICT_FAILING_ROOT="$TMP_DIR/strict-failing"
+new_strict_fixture "$STRICT_FAILING_ROOT"
+cat >"$STRICT_FAILING_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" <<XML
+<testsuite name="$JOIN_SUITE" tests="1" failures="1" errors="0" skipped="0">
+  <testcase classname="$JOIN_SUITE" name="positiveMembershipSnapshotRejectsScalarAndWrongTenantVersionMaps()">
+    <failure message="SENSITIVE_FAILURE_SENTINEL">SENSITIVE_FAILURE_SENTINEL</failure>
+  </testcase>
+  <system-out>SENSITIVE_STDOUT_SENTINEL</system-out>
+</testsuite>
+XML
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" \
+  "$STRICT_FAILING_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml"
+if failing_output="$(inspect_strict "$STRICT_FAILING_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted a failing suite." >&2
+  exit 1
+fi
+grep -Fq "Required suite is failing, errored, or skipped: $JOIN_SUITE" <<<"$failing_output"
+grep -Fq "Case $JOIN_CASE: executions=1 outcome=failure" <<<"$failing_output"
+if grep -q "SENSITIVE_" <<<"$failing_output"; then
+  echo "Strict inspection leaked failure details." >&2
+  exit 1
+fi
 
-    for xml_file in xml_files:
-        try:
-            root = ET.parse(xml_file).getroot()
-        except (ET.ParseError, OSError, ValueError):
-            malformed_reports += 1
-            continue
+STRICT_DUPLICATE_SUITE_ROOT="$TMP_DIR/strict-duplicate-suite"
+new_strict_fixture "$STRICT_DUPLICATE_SUITE_ROOT"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" \
+  "$STRICT_DUPLICATE_SUITE_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" \
+  "$STRICT_DUPLICATE_SUITE_ROOT/services/account-service/build/test-results/integrationTest/TEST-join-copy.xml"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" \
+  "$STRICT_DUPLICATE_SUITE_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml"
+if duplicate_suite_output="$(inspect_strict "$STRICT_DUPLICATE_SUITE_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted a duplicate suite report." >&2
+  exit 1
+fi
+grep -Fq "Duplicate required suite: $JOIN_SUITE (2 report(s))" <<<"$duplicate_suite_output"
 
-        if root.tag == "testsuite":
-            suites = [root]
-        elif root.tag == "testsuites":
-            suites = list(root.findall(".//testsuite"))
-        else:
-            malformed_reports += 1
-            continue
+STRICT_DUPLICATE_CASE_ROOT="$TMP_DIR/strict-duplicate-case"
+new_strict_fixture "$STRICT_DUPLICATE_CASE_ROOT"
+cat >"$STRICT_DUPLICATE_CASE_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" <<XML
+<testsuite name="$JOIN_SUITE" tests="2" failures="0" errors="0" skipped="0">
+  <testcase classname="$JOIN_SUITE" name="positiveMembershipSnapshotRejectsScalarAndWrongTenantVersionMaps()"/>
+  <testcase classname="$JOIN_SUITE" name="positiveMembershipSnapshotRejectsScalarAndWrongTenantVersionMaps()"/>
+</testsuite>
+XML
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" \
+  "$STRICT_DUPLICATE_CASE_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml"
+if duplicate_case_output="$(inspect_strict "$STRICT_DUPLICATE_CASE_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted duplicate requested case execution." >&2
+  exit 1
+fi
+grep -Fq "Duplicate required case: $JOIN_CASE (2 execution(s))" <<<"$duplicate_case_output"
 
-        if not suites:
-            malformed_reports += 1
-            continue
+STRICT_CROSS_SUITE_CASE_ROOT="$TMP_DIR/strict-cross-suite-case"
+new_strict_fixture "$STRICT_CROSS_SUITE_CASE_ROOT"
+cross_suite_reports="$STRICT_CROSS_SUITE_CASE_ROOT/services/account-service/build/test-results/integrationTest"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" "$cross_suite_reports/"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" "$cross_suite_reports/"
+cat >"$cross_suite_reports/TEST-unrelated.xml" <<XML
+<testsuite name="example.Unrelated" tests="1" failures="0" errors="0" skipped="0">
+  <testcase classname="$JOIN_SUITE" name="${JOIN_CASE#*#}"/>
+</testsuite>
+XML
+if cross_suite_case_output="$(inspect_strict "$STRICT_CROSS_SUITE_CASE_ROOT" 2>&1)"; then
+  echo "Strict proof unexpectedly accepted a case duplicated in another suite" >&2
+  exit 1
+fi
+grep -Fq "Case $JOIN_CASE: executions=2 outcome=duplicate" <<<"$cross_suite_case_output"
+grep -Fq "Duplicate required case: $JOIN_CASE (2 execution(s))" <<<"$cross_suite_case_output"
+grep -Fq "Suite $JOIN_SUITE: tests=2 skipped=0 failures=0 errors=0 outcome=passed" <<<"$cross_suite_case_output"
 
-        file_is_malformed = False
-        file_suites: list[dict[str, object]] = []
-        for suite in suites:
-            suite_name = suite.attrib.get("name")
-            tests = non_negative_count(suite.attrib.get("tests"))
-            failures = non_negative_count(suite.attrib.get("failures"))
-            errors = non_negative_count(suite.attrib.get("errors"))
-            skipped = non_negative_count(suite.attrib.get("skipped"))
-            disabled = non_negative_count(suite.attrib.get("disabled", "0"))
-            testcases = list(suite.findall("./testcase"))
+STRICT_MALFORMED_ROOT="$TMP_DIR/strict-malformed"
+new_strict_fixture "$STRICT_MALFORMED_ROOT"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" \
+  "$STRICT_MALFORMED_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" \
+  "$STRICT_MALFORMED_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml"
+printf '<testsuite name="malformed"' >"$STRICT_MALFORMED_ROOT/services/account-service/build/test-results/integrationTest/TEST-malformed.xml"
+if malformed_output="$(inspect_strict "$STRICT_MALFORMED_ROOT" 2>&1)"; then
+  echo "Strict inspection unexpectedly accepted malformed JUnit XML." >&2
+  exit 1
+fi
+grep -Fq "malformed reports: 1" <<<"$malformed_output"
 
-            if (
-                not suite_name
-                or tests is None
-                or failures is None
-                or errors is None
-                or skipped is None
-                or disabled is None
-                or tests != len(testcases)
-            ):
-                file_is_malformed = True
+bootstrap_validation_output="$(
+  FIREMUD_SMOKE_COMPOSE_SERVICES=$'gateway\ngame-session-service\n' \
+  FIREMUD_SMOKE_NO_CACHE_SERVICES='gateway game-session-service' \
+  FIREMUD_SMOKE_VALIDATE_ONLY=1 \
+  bash "$BOOTSTRAP_PROOF"
+)"
+grep -q "Validation-only mode: compose service selector parsing succeeded." <<<"$bootstrap_validation_output"
 
-            parsed_cases: list[dict[str, object]] = []
-            for testcase in testcases:
-                classname = testcase.attrib.get("classname")
-                name = testcase.attrib.get("name")
-                if not classname or not name:
-                    file_is_malformed = True
-                    continue
-                parsed_cases.append(
-                    {
-                        "identity": f"{classname}#{name}",
-                        "failed": bool(testcase.findall("./failure")),
-                        "errored": bool(testcase.findall("./error")),
-                        "skipped": bool(testcase.findall("./skipped")),
-                    }
-                )
+set +e
+bootstrap_invalid_output="$(
+  FIREMUD_SMOKE_COMPOSE_SERVICES=$'gateway\ngame-session-service' \
+  FIREMUD_SMOKE_NO_CACHE_SERVICES='spring-cloud-gateway' \
+  FIREMUD_SMOKE_VALIDATE_ONLY=1 \
+  bash "$BOOTSTRAP_PROOF" 2>&1
+)"
+bootstrap_invalid_status=$?
+set -e
+[[ $bootstrap_invalid_status -ne 0 ]]
+grep -q "Use Docker Compose service ids here" <<<"$bootstrap_invalid_output"
 
-            suite_info: dict[str, object] = {
-                "name": suite_name,
-                "tests": tests,
-                "failures": failures,
-                "errors": errors,
-                "skipped": skipped,
-                "disabled": disabled,
-                "cases": parsed_cases,
-            }
-            file_suites.append(suite_info)
+python3 -m unittest discover -s "$ROOT_DIR/dev-tools/tests" -p '*gradle*test*.py'
+python3 -m unittest discover -s "$ROOT_DIR/dev-tools/tests" -p 'test_gradle_compile_failure.py'
 
-        if file_is_malformed:
-            malformed_reports += 1
-            continue
-
-        parsed_suite_count += len(file_suites)
-        parsed_test_count += sum(int(suite["tests"]) for suite in file_suites)
-        for suite in file_suites:
-            suite_name = str(suite["name"])
-            if suite_name in required_suite_set:
-                suite_reports[suite_name].append(suite)
-            for case in suite["cases"]:
-                identity = str(case["identity"])
-                if identity in required_case_set:
-                    case_reports[identity].append((suite_name, case))
-
-    problems: list[str] = []
-    suite_status: dict[str, tuple[str, dict[str, object] | None]] = {}
-    for suite_name in required_suites:
-        matches = suite_reports.get(suite_name, [])
-        if not matches:
-            suite_status[suite_name] = ("missing", None)
-            problems.append(f"Missing required suite: {suite_name}")
-            continue
-        if len(matches) != 1:
-            suite_status[suite_name] = ("duplicate", None)
-            problems.append(f"Duplicate required suite: {suite_name} ({len(matches)} report(s))")
-            continue
-
-        suite = matches[0]
-        suite_status[suite_name] = ("passed", suite)
-        if int(suite["tests"]) == 0:
-            suite_status[suite_name] = ("zero tests", suite)
-            problems.append(f"Required suite has zero tests: {suite_name}")
-        elif (
-            int(suite["failures"]) > 0
-            or int(suite["errors"]) > 0
-            or int(suite["skipped"]) > 0
-            or int(suite["disabled"]) > 0
-            or any(
-                bool(case["failed"]) or bool(case["errored"]) or bool(case["skipped"])
-                for case in suite["cases"]
-            )
-        ):
-            suite_status[suite_name] = ("failed or skipped", suite)
-            problems.append(f"Required suite is failing, errored, or skipped: {suite_name}")
-
-    case_status: dict[str, tuple[int, str]] = {}
-    for case_spec in required_cases:
-        case_suite, _ = case_spec.split("#", 1)
-        matches = case_reports.get(case_spec, [])
-        if not matches:
-            outcome = "missing"
-            problems.append(f"Missing required case: {case_spec}")
-        elif len(matches) != 1:
-            outcome = "duplicate"
-            problems.append(f"Duplicate required case: {case_spec} ({len(matches)} execution(s))")
-        else:
-            observed_suite, case = matches[0]
-            if observed_suite != case_suite:
-                outcome = "wrong suite"
-                problems.append(f"Required case did not execute in its named suite: {case_spec}")
-            elif bool(case["failed"]):
-                outcome = "failure"
-            elif bool(case["errored"]):
-                outcome = "error"
-            elif bool(case["skipped"]):
-                outcome = "skipped"
-            else:
-                outcome = "passed"
-            if outcome in ("failure", "error", "skipped"):
-                problems.append(f"Required case did not pass: {case_spec}")
-        case_status[case_spec] = (len(matches), outcome)
-
-    print("Strict JUnit proof: passed" if not problems and malformed_reports == 0 else "Strict JUnit proof: failed")
-    print(
-        f"Reports: {len(xml_files)}; suites: {parsed_suite_count}; tests: {parsed_test_count}; "
-        f"malformed reports: {malformed_reports}"
-    )
-
-    for suite_name in required_suites:
-        status, suite = suite_status[suite_name]
-        if suite is None:
-            print(f"Suite {suite_name}: outcome={status}")
-        else:
-            print(
-                f"Suite {suite_name}: tests={suite['tests']} skipped={int(suite['skipped']) + int(suite['disabled'])} "
-                f"failures={suite['failures']} errors={suite['errors']} outcome={status}"
-            )
-
-    for case_spec in required_cases:
-        count, outcome = case_status[case_spec]
-        print(f"Case {case_spec}: executions={count} outcome={outcome}")
-
-    if malformed_reports > 0:
-        problems.append(f"Malformed report(s): {malformed_reports}")
-    for problem in problems:
-        print(f"- {problem}")
-
-    if not xml_files:
-        print("No JUnit XML reports were found.")
-        raise SystemExit(1)
-    if problems:
-        raise SystemExit(1)
-
-
-if strict_mode:
-    strict_inspection()
-    raise SystemExit(0)
-
-if not result_root.exists():
-    print(f"Service: {service_name}")
-    print("No build/test-results directory exists yet.")
-    print("Diagnostic only: no parsed XML is available to inspect.")
-    raise SystemExit(0)
-
-xml_files = sorted(result_root.glob("**/TEST-*.xml"))
-if not xml_files:
-    print(f"Service: {service_name}")
-    print("No JUnit XML files were found under build/test-results.")
-    print("Diagnostic only: no parsed XML is available to inspect.")
-    raise SystemExit(0)
-
-per_bucket: dict[str, dict[str, object]] = {}
-overall = {
-    "files": 0,
-    "tests": 0,
-    "failures": 0,
-    "errors": 0,
-    "skipped": 0,
-}
-failing_files: list[tuple[str, int, int]] = []
-latest_file: Path | None = None
-latest_mtime = -1.0
-
-def empty_bucket() -> dict[str, object]:
-    return {
-        "files": 0,
-        "tests": 0,
-        "failures": 0,
-        "errors": 0,
-        "skipped": 0,
-        "latest_mtime": -1.0,
-        "latest_path": None,
-    }
-
-def parse_int(value: str | None) -> int:
-    if value in (None, ""):
-        return 0
-    return int(float(value))
-
-for xml_file in xml_files:
-    try:
-        root = ET.parse(xml_file).getroot()
-    except ET.ParseError as exc:
-        print(f"Service: {service_name}")
-        print(f"Failed to parse {xml_file}: {exc}")
-        raise SystemExit(1)
-
-    rel_parts = xml_file.relative_to(result_root).parts
-    bucket_name = rel_parts[0] if rel_parts else "unknown"
-    bucket = per_bucket.setdefault(bucket_name, empty_bucket())
-
-    if root.tag == "testsuite":
-        suites = [root]
-    else:
-        suites = list(root.findall("testsuite"))
-
-    file_tests = file_failures = file_errors = file_skipped = 0
-    for suite in suites:
-        file_tests += parse_int(suite.attrib.get("tests"))
-        file_failures += parse_int(suite.attrib.get("failures"))
-        file_errors += parse_int(suite.attrib.get("errors"))
-        file_skipped += parse_int(suite.attrib.get("skipped")) + parse_int(suite.attrib.get("disabled"))
-
-    mtime = xml_file.stat().st_mtime
-    if mtime > latest_mtime:
-        latest_mtime = mtime
-        latest_file = xml_file
-
-    bucket["files"] = int(bucket["files"]) + 1
-    bucket["tests"] = int(bucket["tests"]) + file_tests
-    bucket["failures"] = int(bucket["failures"]) + file_failures
-    bucket["errors"] = int(bucket["errors"]) + file_errors
-    bucket["skipped"] = int(bucket["skipped"]) + file_skipped
-    if mtime > float(bucket["latest_mtime"]):
-        bucket["latest_mtime"] = mtime
-        bucket["latest_path"] = xml_file
-
-    overall["files"] += 1
-    overall["tests"] += file_tests
-    overall["failures"] += file_failures
-    overall["errors"] += file_errors
-    overall["skipped"] += file_skipped
-
-    if file_failures or file_errors:
-        failing_files.append((str(xml_file.relative_to(service_dir)), file_failures, file_errors))
-
-def fmt_time(timestamp: float) -> str:
-    return dt.datetime.fromtimestamp(timestamp, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-print(f"Service: {service_name}")
-print(f"Result root: {result_root}")
-print()
-print("Per-suite summary from XML currently on disk:")
-for bucket_name in sorted(per_bucket):
-    bucket = per_bucket[bucket_name]
-    latest_path = Path(str(bucket["latest_path"])) if bucket["latest_path"] is not None else None
-    latest_suffix = latest_path.relative_to(service_dir) if latest_path is not None else "n/a"
-    print(
-        f"- {bucket_name}: "
-        f"{bucket['files']} file(s), "
-        f"{bucket['tests']} test(s), "
-        f"{bucket['failures']} failure(s), "
-        f"{bucket['errors']} error(s), "
-        f"{bucket['skipped']} skipped, "
-        f"latest {fmt_time(float(bucket['latest_mtime']))} "
-        f"({latest_suffix})"
-    )
-
-print()
-print(
-    "Overall: "
-    f"{overall['files']} file(s), "
-    f"{overall['tests']} test(s), "
-    f"{overall['failures']} failure(s), "
-    f"{overall['errors']} error(s), "
-    f"{overall['skipped']} skipped"
-)
-if latest_file is not None:
-    print(f"Most recent XML on disk: {latest_file.relative_to(service_dir)} at {fmt_time(latest_mtime)}")
-
-if failing_files:
-    print()
-    print("Failing XML files:")
-    for rel_path, failures, errors in sorted(failing_files)[:10]:
-        print(f"- {rel_path}: {failures} failure(s), {errors} error(s)")
-else:
-    print()
-    print("All parsed XML files are green.")
-
-print()
-print(
-    "Diagnostic only: fresh green XML suggests the meaningful suites may have finished, "
-    "but this does not prove the original Gradle process completed cleanly."
-)
-PY
+echo "gradle proof tooling contract checks passed"
