@@ -36,11 +36,16 @@ class AccountCharacterCreateScopeOwnerTest {
   private final ResolveCharacterCreatePublicTargetResponse response =
       mock(ResolveCharacterCreatePublicTargetResponse.class, RETURNS_DEEP_STUBS);
   private final UUID account = UUID.randomUUID(), tenant = UUID.randomUUID();
-  private final Instant now = Instant.parse("2026-11-16T00:00:00Z");
+  private final Instant now = Instant.parse("2026-11-16T00:00:00.123Z");
+  private final Instant expires = Instant.parse("2026-11-16T00:01:00Z");
 
   private AccountCharacterCreateScopeOwner owner() {
+    return owner(60000L);
+  }
+
+  private AccountCharacterCreateScopeOwner owner(long lifetimeMillis) {
     var properties = mock(AccountTokenProperties.class);
-    when(properties.getConnectScopeExpirationMs()).thenReturn(60000L);
+    when(properties.getConnectScopeExpirationMs()).thenReturn(lifetimeMillis);
     return new AccountCharacterCreateScopeOwner(
         "proof",
         jwt,
@@ -94,22 +99,30 @@ class AccountCharacterCreateScopeOwnerTest {
   }
 
   @Test
-  void persistsExactSignedTargetWithCurrentTenantAndReadsItBack() {
+  void skipsSigningAndPersistenceWhenNoFutureWholeSecondFitsTheLifetime() {
+    target();
+    assertThatThrownBy(() -> owner(100).issueCanonicalCharacterCreateScope(principal, target))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Whole-second expiry is not after evaluation");
+    verifyNoInteractions(jwt, scopes, tenants, reader, transactions);
+  }
+
+  @Test
+  void fractionalEvaluationPersistsTheSameWholeSecondExpiryUsedByTheSigner() {
     target();
     var signed = mock(Claims.class);
     Jws<Claims> jws = mock(Jws.class);
     when(jws.getPayload()).thenReturn(signed);
     when(jwt.parseToken("signed-scope")).thenReturn(jws);
-    when(jwt.generateToken(eq(account.toString()), eq(now.plusSeconds(60)), anyMap()))
-        .thenAnswer(
-            call -> {
-              Map<String, Object> claims = call.getArgument(2);
-              when(signed.get(anyString())).thenAnswer(read -> claims.get(read.getArgument(0)));
-              when(signed.getSubject()).thenReturn(account.toString());
-              when(signed.getExpiration()).thenReturn(Date.from(now.plusSeconds(60)));
-              when(signed.getIssuedAt()).thenReturn(Date.from(now));
-              return "signed-scope";
-            });
+    when(jwt.generateToken(eq(account.toString()), eq(expires), anyMap()))
+        .thenAnswer(call -> {
+          Map<String, Object> claims = call.getArgument(2);
+          when(signed.get(anyString())).thenAnswer(read -> claims.get(read.getArgument(0)));
+          when(signed.getSubject()).thenReturn(account.toString());
+          when(signed.getExpiration()).thenReturn(Date.from(expires));
+          when(signed.getIssuedAt()).thenReturn(Date.from(now));
+          return "signed-scope";
+        });
     var source = mock(FreshTenantCreationEvidence.class);
     when(source.targetNamespace()).thenReturn("proof");
     when(source.canonicalTenantId()).thenReturn(tenant);
@@ -129,7 +142,8 @@ class AccountCharacterCreateScopeOwnerTest {
     assertThat(result).isSameAs(retained[0]);
     assertThat(result.accountId()).isEqualTo(account);
     assertThat(result.tenantId()).isEqualTo(tenant);
-    assertThat(result.connectScopeExpiresAt()).isEqualTo(now.plusSeconds(60).toString());
+    assertThat(result.evaluatedAt()).isEqualTo(now.toString());
+    assertThat(result.connectScopeExpiresAt()).isEqualTo(expires.toString());
     verify(principal, times(2)).authenticateCurrentAccount();
     verify(scopes).insertCanonical(eq(42L), eq(result), any());
     verify(reader).read(account, "signed-scope");

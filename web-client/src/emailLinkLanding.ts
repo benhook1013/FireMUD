@@ -114,7 +114,47 @@ export function emailLinkFailureMessage(
 }
 
 // Capture and scrub before React mounts or any route can issue a request.
-export const emailLinkLanding =
-  typeof window === 'undefined'
-    ? null
-    : captureEmailLinkLanding(window.location, window.history);
+let page = {
+  pathname: typeof window === 'undefined' ? '/' : window.location.pathname,
+  route:
+    typeof window === 'undefined'
+      ? null
+      : captureEmailLinkLanding(window.location, window.history),
+  revision: 0,
+};
+
+const subscribers = new Set<() => void>();
+
+function handleEmailLinkNavigation(): void {
+  const { pathname, hash, search } = window.location;
+  // A single history traversal can emit both popstate and hashchange. Do not
+  // replace the captured route when the second event sees the scrubbed URL.
+  if (pathname === page.pathname && !hash && !search) return;
+
+  page = {
+    pathname,
+    route: captureEmailLinkLanding(window.location, window.history),
+    revision: page.revision + 1,
+  };
+  subscribers.forEach((update) => update());
+}
+
+export function readEmailLinkPage() {
+  return page;
+}
+
+export function subscribeToEmailLinkPage(update: () => void) {
+  if (subscribers.size === 0) {
+    window.addEventListener('popstate', handleEmailLinkNavigation);
+    window.addEventListener('hashchange', handleEmailLinkNavigation);
+  }
+  subscribers.add(update);
+  handleEmailLinkNavigation();
+  return () => {
+    subscribers.delete(update);
+    if (subscribers.size === 0) {
+      window.removeEventListener('popstate', handleEmailLinkNavigation);
+      window.removeEventListener('hashchange', handleEmailLinkNavigation);
+    }
+  };
+}
