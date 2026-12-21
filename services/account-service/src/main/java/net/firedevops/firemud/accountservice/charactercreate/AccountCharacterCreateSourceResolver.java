@@ -186,11 +186,10 @@ public final class AccountCharacterCreateSourceResolver
     var json = JsonMapper.builder().build();
     var selected =
         authored.projections().stream()
-            .filter(
-                projection ->
-                    RealmEntryPolicy.parseCanonical(projection.policy().canonicalJson(), json)
-                        .realmSlug()
-                        .equals(request.getRealmSlug()))
+            .filter(projection ->
+                RealmEntryPolicy.parseCanonical(projection.policy().canonicalJson(), json)
+                    .realmSlug()
+                    .equals(request.getRealmSlug()))
             .toList();
     if (selected.size() != 1) throw invalid();
     var projection = selected.getFirst();

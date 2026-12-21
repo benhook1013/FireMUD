@@ -141,34 +141,31 @@ class HostedTermsEnvironmentBindingPostgresIntegrationTest {
     assertThat(current.terms().acceptanceEvidenceId()).isEqualTo(acceptance.evidenceId());
     assertThat(current.sourceEvidence()).hasSize(3);
     assertThat(current.sourceEvidence())
-        .anySatisfy(
-            source -> {
-              assertThat(source.kind()).isEqualTo(SourceKind.HOSTED_TERMS);
-              assertThat(source.scopeId()).isEqualTo("environment-boundary/production");
-              assertThat(source.generation()).isNull();
-              assertThat(source.sourceVersion()).isEqualTo("1");
-              assertThat(source.evidence())
-                  .containsExactly(
-                      HostedTermsEnvironmentBindingEncoding.receipt(firstBinding.candidate()));
-            })
-        .anySatisfy(
-            source -> {
-              assertThat(source.kind()).isEqualTo(SourceKind.HOSTED_TERMS);
-              assertThat(source.scopeId()).isEqualTo(scopeId.toString());
-              assertThat(source.generation()).isEqualTo("1");
-              assertThat(source.sourceVersion()).isEqualTo("1");
-              assertThat(new String(source.evidence(), StandardCharsets.UTF_8))
-                  .contains("account-hosted-terms-currentness-source/v2")
-                  .contains(HostedTermsEncoding.digest(HostedTermsEncoding.acceptance(acceptance)));
-            })
-        .anySatisfy(
-            source -> {
-              assertThat(source.kind()).isEqualTo(SourceKind.CREATOR_PARTY);
-              assertThat(source.scopeId()).isEqualTo(partyId.toString());
-              assertThat(source.generation()).isEqualTo("1");
-              assertThat(source.sourceVersion()).isEqualTo("1");
-              assertThat(source.evidence()).containsExactly(CreatorPartyEncoding.party(party));
-            });
+        .anySatisfy(source -> {
+          assertThat(source.kind()).isEqualTo(SourceKind.HOSTED_TERMS);
+          assertThat(source.scopeId()).isEqualTo("environment-boundary/production");
+          assertThat(source.generation()).isNull();
+          assertThat(source.sourceVersion()).isEqualTo("1");
+          assertThat(source.evidence())
+              .containsExactly(
+                  HostedTermsEnvironmentBindingEncoding.receipt(firstBinding.candidate()));
+        })
+        .anySatisfy(source -> {
+          assertThat(source.kind()).isEqualTo(SourceKind.HOSTED_TERMS);
+          assertThat(source.scopeId()).isEqualTo(scopeId.toString());
+          assertThat(source.generation()).isEqualTo("1");
+          assertThat(source.sourceVersion()).isEqualTo("1");
+          assertThat(new String(source.evidence(), StandardCharsets.UTF_8))
+              .contains("account-hosted-terms-currentness-source/v2")
+              .contains(HostedTermsEncoding.digest(HostedTermsEncoding.acceptance(acceptance)));
+        })
+        .anySatisfy(source -> {
+          assertThat(source.kind()).isEqualTo(SourceKind.CREATOR_PARTY);
+          assertThat(source.scopeId()).isEqualTo(partyId.toString());
+          assertThat(source.generation()).isEqualTo("1");
+          assertThat(source.sourceVersion()).isEqualTo("1");
+          assertThat(source.evidence()).containsExactly(CreatorPartyEncoding.party(party));
+        });
 
     UUID nextTermsRequest = UUID.randomUUID();
     catalogPublications.put(
@@ -207,10 +204,8 @@ class HostedTermsEnvironmentBindingPostgresIntegrationTest {
     assertThat(count(db, "account_hosted_terms_environment_bindings")).isEqualTo(2);
     HostedTermsEnvironmentBinding retainedBinding =
         db.transactions()
-            .execute(
-                ignored ->
-                    bindingRepository.readBinding(
-                        "production", firstBinding.candidate().bindingId()));
+            .execute(ignored ->
+                bindingRepository.readBinding("production", firstBinding.candidate().bindingId()));
     assertThat(retainedBinding).isEqualTo(firstBinding.candidate());
     assertThat(service.requireCurrentnessForCurrentEnvironment(partyId).binding())
         .isEqualTo(secondBinding.candidate());
@@ -367,15 +362,14 @@ class HostedTermsEnvironmentBindingPostgresIntegrationTest {
     assertThat(currentness.sourceEvidence())
         .filteredOn(source -> source.scopeId().equals(scopeId.toString()))
         .singleElement()
-        .satisfies(
-            source -> {
-              assertThat(source.kind()).isEqualTo(SourceKind.HOSTED_TERMS);
-              assertThat(source.generation()).isEqualTo("1");
-              assertThat(source.sourceVersion()).isEqualTo("1");
-              assertThat(source.evidence()).containsExactly(exactTermsSource);
-              assertThat(new String(source.evidence(), StandardCharsets.UTF_8))
-                  .contains(HostedTermsEncoding.digest(HostedTermsEncoding.catalog(scheduled)));
-            });
+        .satisfies(source -> {
+          assertThat(source.kind()).isEqualTo(SourceKind.HOSTED_TERMS);
+          assertThat(source.generation()).isEqualTo("1");
+          assertThat(source.sourceVersion()).isEqualTo("1");
+          assertThat(source.evidence()).containsExactly(exactTermsSource);
+          assertThat(new String(source.evidence(), StandardCharsets.UTF_8))
+              .contains(HostedTermsEncoding.digest(HostedTermsEncoding.catalog(scheduled)));
+        });
   }
 
   private static DraftAuthorizationFenceBinding testDraftBinding(

@@ -95,10 +95,8 @@ class AccountCharacterCreateServiceTest {
         .thenReturn(Optional.of(intent));
     var denied = new IllegalStateException("credential revoked");
     when(principal.authenticateCurrentAccount()).thenReturn(intent.accountId()).thenThrow(denied);
-    assertThatThrownBy(
-            () ->
-                service()
-                    .submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            service().submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
         .isSameAs(denied);
     verify(owners).requireExactOriginalSource(intent);
     verify(repository, never()).acquire(any());
@@ -114,10 +112,8 @@ class AccountCharacterCreateServiceTest {
     when(principal.authenticateCurrentAccount())
         .thenReturn(intent.accountId(), intent.accountId())
         .thenThrow(denied);
-    assertThatThrownBy(
-            () ->
-                service()
-                    .submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            service().submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
         .isSameAs(denied);
     verify(repository).acquire(intent);
     verify(repository).findProtection(intent);
@@ -157,10 +153,8 @@ class AccountCharacterCreateServiceTest {
     when(repository.findOriginal(NAMESPACE, intent.accountId(), intent.createCharacterRequestId()))
         .thenReturn(Optional.of(intent));
 
-    assertThatThrownBy(
-            () ->
-                service()
-                    .submit(principal, intent.createCharacterRequestId(), "changed-issued-scope"))
+    assertThatThrownBy(() ->
+            service().submit(principal, intent.createCharacterRequestId(), "changed-issued-scope"))
         .isInstanceOf(StatusRuntimeException.class);
 
     verifyNoInteractions(owners);
@@ -177,10 +171,8 @@ class AccountCharacterCreateServiceTest {
         .when(owners)
         .requireExactOriginalSource(intent);
 
-    assertThatThrownBy(
-            () ->
-                service()
-                    .submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            service().submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
         .isInstanceOf(StatusRuntimeException.class);
 
     verify(repository, never()).acquire(any());
@@ -201,10 +193,8 @@ class AccountCharacterCreateServiceTest {
             NAMESPACE,
             Clock.fixed(NOW.plusSeconds(300), ZoneOffset.UTC));
 
-    assertThatThrownBy(
-            () ->
-                service.submit(
-                    principal, intent.createCharacterRequestId(), intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            service.submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
         .isInstanceOf(StatusRuntimeException.class)
         .hasMessageContaining("expired");
 
@@ -248,14 +238,12 @@ class AccountCharacterCreateServiceTest {
 
   @Test
   void missingCapabilityAndGenericSessionContextsCannotReachOwnerSources() {
-    assertThatThrownBy(
-            () ->
-                service().submit(null, intent.createCharacterRequestId(), intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            service().submit(null, intent.createCharacterRequestId(), intent.connectScopeId()))
         .isInstanceOf(StatusRuntimeException.class);
     SessionContext.setContext(intent.accountId().toString(), List.of("player"), Map.of());
-    assertThatThrownBy(
-            () ->
-                service().submit(null, intent.createCharacterRequestId(), intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            service().submit(null, intent.createCharacterRequestId(), intent.connectScopeId()))
         .isInstanceOf(StatusRuntimeException.class);
     SessionContext.setContext(
         intent.accountId().toString(),
@@ -264,9 +252,8 @@ class AccountCharacterCreateServiceTest {
         true,
         "game-session-service",
         "controlled-instance");
-    assertThatThrownBy(
-            () ->
-                service().submit(null, intent.createCharacterRequestId(), intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            service().submit(null, intent.createCharacterRequestId(), intent.connectScopeId()))
         .isInstanceOf(StatusRuntimeException.class);
     verifyNoInteractions(repository, owners, transactions);
   }
@@ -276,10 +263,8 @@ class AccountCharacterCreateServiceTest {
     when(principal.authenticateCurrentAccount())
         .thenThrow(Status.UNAUTHENTICATED.asRuntimeException());
 
-    assertThatThrownBy(
-            () ->
-                service()
-                    .submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            service().submit(principal, intent.createCharacterRequestId(), intent.connectScopeId()))
         .isInstanceOf(StatusRuntimeException.class);
 
     verifyNoInteractions(repository, owners, transactions);
@@ -295,18 +280,16 @@ class AccountCharacterCreateServiceTest {
         NAMESPACE,
         "social-groups-service",
         () -> {
-          assertThatThrownBy(
-                  () ->
-                      service().readOriginalForOwner(intent.operationId(), intent.mutationDigest()))
+          assertThatThrownBy(() ->
+                  service().readOriginalForOwner(intent.operationId(), intent.mutationDigest()))
               .isInstanceOf(StatusRuntimeException.class);
-          assertThatThrownBy(
-                  () ->
-                      service()
-                          .readProtectionForOwner(
-                              intent.operationId(),
-                              intent.mutationDigest(),
-                              protection.protectionId(),
-                              protection.protectionFence()))
+          assertThatThrownBy(() ->
+                  service()
+                      .readProtectionForOwner(
+                          intent.operationId(),
+                          intent.mutationDigest(),
+                          protection.protectionId(),
+                          protection.protectionFence()))
               .isInstanceOf(StatusRuntimeException.class);
         });
     for (String workload :
@@ -315,19 +298,16 @@ class AccountCharacterCreateServiceTest {
           "other-namespace",
           workload,
           () -> {
-            assertThatThrownBy(
-                    () ->
-                        service()
-                            .readOriginalForOwner(intent.operationId(), intent.mutationDigest()))
+            assertThatThrownBy(() ->
+                    service().readOriginalForOwner(intent.operationId(), intent.mutationDigest()))
                 .isInstanceOf(StatusRuntimeException.class);
-            assertThatThrownBy(
-                    () ->
-                        service()
-                            .readProtectionForOwner(
-                                intent.operationId(),
-                                intent.mutationDigest(),
-                                protection.protectionId(),
-                                protection.protectionFence()))
+            assertThatThrownBy(() ->
+                    service()
+                        .readProtectionForOwner(
+                            intent.operationId(),
+                            intent.mutationDigest(),
+                            protection.protectionId(),
+                            protection.protectionFence()))
                 .isInstanceOf(StatusRuntimeException.class);
           });
       peer(
@@ -351,40 +331,35 @@ class AccountCharacterCreateServiceTest {
             assertThatThrownBy(
                     () -> service().readOriginalForOwner(intent.operationId(), "0".repeat(64)))
                 .isInstanceOf(StatusRuntimeException.class);
-            assertThatThrownBy(
-                    () ->
-                        service()
-                            .readProtectionForOwner(
-                                intent.operationId(),
-                                intent.mutationDigest(),
-                                UUID.randomUUID(),
-                                protection.protectionFence()))
+            assertThatThrownBy(() ->
+                    service()
+                        .readProtectionForOwner(
+                            intent.operationId(),
+                            intent.mutationDigest(),
+                            UUID.randomUUID(),
+                            protection.protectionFence()))
                 .isInstanceOf(StatusRuntimeException.class);
-            assertThatThrownBy(
-                    () ->
-                        service()
-                            .readProtectionForOwner(
-                                intent.operationId(),
-                                intent.mutationDigest(),
-                                protection.protectionId(),
-                                protection.protectionFence() + 1L))
+            assertThatThrownBy(() ->
+                    service()
+                        .readProtectionForOwner(
+                            intent.operationId(),
+                            intent.mutationDigest(),
+                            protection.protectionId(),
+                            protection.protectionFence() + 1L))
                 .isInstanceOf(StatusRuntimeException.class);
             principal();
-            assertThatThrownBy(
-                    () ->
-                        service()
-                            .readOriginalForOwner(intent.operationId(), intent.mutationDigest()))
+            assertThatThrownBy(() ->
+                    service().readOriginalForOwner(intent.operationId(), intent.mutationDigest()))
                 .isInstanceOf(StatusRuntimeException.class);
             SessionContext.setContext(
                 null, List.of(), Map.of(), true, workload, "controlled-instance");
-            assertThatThrownBy(
-                    () ->
-                        service()
-                            .readProtectionForOwner(
-                                intent.operationId(),
-                                intent.mutationDigest(),
-                                protection.protectionId(),
-                                protection.protectionFence()))
+            assertThatThrownBy(() ->
+                    service()
+                        .readProtectionForOwner(
+                            intent.operationId(),
+                            intent.mutationDigest(),
+                            protection.protectionId(),
+                            protection.protectionFence()))
                 .isInstanceOf(StatusRuntimeException.class);
             SessionContext.clear();
           });
@@ -394,9 +369,8 @@ class AccountCharacterCreateServiceTest {
   @Test
   void missingGenuineOwnerClientsAreUnavailableAndNeverAssertAbort() {
     var unavailable = AccountCharacterCreateOwnerClients.unavailable();
-    assertThatThrownBy(
-            () ->
-                unavailable.resolvePublicProduction(NAMESPACE, principal, intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            unavailable.resolvePublicProduction(NAMESPACE, principal, intent.connectScopeId()))
         .isInstanceOf(StatusRuntimeException.class)
         .hasMessageContaining("UNAVAILABLE");
     assertThatThrownBy(() -> unavailable.requireExactOriginalSource(intent))
@@ -409,33 +383,30 @@ class AccountCharacterCreateServiceTest {
 
   @Test
   void immutableIntentRejectsAccountDigestPrivatePolicyAndSourceRebinding() {
-    assertThatThrownBy(
-            () ->
-                copy(
-                    intent.accountId(),
-                    "0".repeat(64),
-                    intent.actionBytes(),
-                    intent.originalSourceReadback()))
+    assertThatThrownBy(() ->
+            copy(
+                intent.accountId(),
+                "0".repeat(64),
+                intent.actionBytes(),
+                intent.originalSourceReadback()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                copy(
-                    UUID.randomUUID(),
-                    intent.mutationDigest(),
-                    intent.actionBytes(),
-                    intent.originalSourceReadback()))
+    assertThatThrownBy(() ->
+            copy(
+                UUID.randomUUID(),
+                intent.mutationDigest(),
+                intent.actionBytes(),
+                intent.originalSourceReadback()))
         .isInstanceOf(IllegalArgumentException.class);
     byte[] privateAction =
         new String(intent.actionBytes(), StandardCharsets.UTF_8)
             .replace("\"publicProduction\":true", "\"publicProduction\":false")
             .getBytes(StandardCharsets.UTF_8);
-    assertThatThrownBy(
-            () ->
-                copy(
-                    intent.accountId(),
-                    intent.mutationDigest(),
-                    privateAction,
-                    intent.originalSourceReadback()))
+    assertThatThrownBy(() ->
+            copy(
+                intent.accountId(),
+                intent.mutationDigest(),
+                privateAction,
+                intent.originalSourceReadback()))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(
             intent.sameBinding(

@@ -36,7 +36,7 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
         .placeholders(Map.of("serviceSchema", "public"))
         .locations("classpath:db/migration", "classpath:db/migration/saga")
         .table("flyway_schema_history_account_service")
-        .target("1048.1")
+        .target("1050.1")
         .load()
         .migrate();
     String existing = "ACCOUNT:" + UUID.randomUUID();
@@ -287,12 +287,11 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
       assertThatThrownBy(() -> sourceWriteBoundary(c, f)).isInstanceOf(SQLException.class);
       settle(c, f, t, t.toByteArray());
       sourceWriteBoundary(c, f);
-      assertThatThrownBy(
-              () ->
-                  execute(
-                      c,
-                      "DELETE FROM account_character_create_settlements WHERE protection_id=?",
-                      f.protection()))
+      assertThatThrownBy(() ->
+              execute(
+                  c,
+                  "DELETE FROM account_character_create_settlements WHERE protection_id=?",
+                  f.protection()))
           .isInstanceOf(SQLException.class);
     }
   }
@@ -359,13 +358,11 @@ class AccountCharacterCreateStoragePostgresIntegrationTest {
         .isTrue();
     org.mockito.Mockito.verify(members).readCurrent(first.accountId(), first.tenantId());
     org.mockito.Mockito.verify(members).readCurrent(second.accountId(), second.tenantId());
-    assertThatThrownBy(
-            () ->
-                tx.executeWithoutResult(
-                    status ->
-                        dsl.fetch(
-                            "SELECT account_control_ui_hold_required_sources(ARRAY[?]::TEXT[])",
-                            "ACCOUNT:" + first.accountId())))
+    assertThatThrownBy(() ->
+            tx.executeWithoutResult(status ->
+                dsl.fetch(
+                    "SELECT account_control_ui_hold_required_sources(ARRAY[?]::TEXT[])",
+                    "ACCOUNT:" + first.accountId())))
         .isInstanceOf(org.jooq.exception.DataAccessException.class);
   }
 
