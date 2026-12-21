@@ -208,9 +208,12 @@ class GameSessionClientTest {
     assertThat(realmFailure.getCode()).isEqualTo("ADMISSION_POINTER_UNAVAILABLE");
     assertThat(worldFailure.getMessage())
         .isEqualTo(
-            "Selected gameplay realm is no longer admissible; rerun realm discovery before retrying"
-                + " gameplay entry");
-    assertThat(realmFailure.getMessage()).isEqualTo(worldFailure.getMessage());
+            "Gameplay world discovery is unavailable while gameplay authority is incomplete;"
+                + " try again later");
+    assertThat(realmFailure.getMessage())
+        .isEqualTo(
+            "Gameplay realm discovery is unavailable while gameplay authority is incomplete;"
+                + " try again later");
     verify(stub, org.mockito.Mockito.times(2)).withDeadlineAfter(5L, TimeUnit.SECONDS);
   }
 
