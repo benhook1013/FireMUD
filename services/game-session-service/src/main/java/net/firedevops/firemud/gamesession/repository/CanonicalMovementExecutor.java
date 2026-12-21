@@ -20,6 +20,7 @@ final class CanonicalMovementExecutor {
 
   WorldReceipt executeAdmitted(
       MovementBinding binding,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
       String commandId,
       Function<CommandActor, CanonicalMovementPlan> planner,
       World world) {
@@ -37,11 +38,11 @@ final class CanonicalMovementExecutor {
         || !identity.regionEpoch().equals(BigInteger.valueOf(plan.regionEpoch()))) {
       throw new IllegalStateException("Movement plan differs from the admitted region");
     }
-    return executePlan(plan, world);
+    return executePlan(plan, world, () -> installation.requireMovementExecutor(plan));
   }
 
   WorldReceipt execute(CommandActor command, Supplier<CanonicalMovementPlan> planner, World world) {
-    return executePlan(resolvePlan(command, planner), world);
+    return executePlan(resolvePlan(command, planner), world, () -> {});
   }
 
   private CanonicalMovementPlan resolvePlan(
@@ -53,13 +54,23 @@ final class CanonicalMovementExecutor {
     return plan;
   }
 
-  private WorldReceipt executePlan(CanonicalMovementPlan plan, World world) {
+  private WorldReceipt executePlan(
+      CanonicalMovementPlan plan, World world, Runnable requireCurrentExecutor) {
+    requireCurrentExecutor.run();
     var root =
         roots
             .reserve(plan)
             .orElseThrow(() -> new IllegalStateException("Current movement authority unavailable"));
     var move = new RetainedMove(plan, root);
-    var receipt = world.readReceipt(move).orElseGet(() -> commitUnapplied(move, world));
+    var receipt =
+        world
+            .readReceipt(move)
+            .orElseGet(
+                () -> {
+                  requireCurrentExecutor.run();
+                  return commitUnapplied(move, world);
+                });
+    requireCurrentExecutor.run();
     if (!roots.complete(plan, receipt)) {
       throw new IllegalStateException("Exact World movement receipt did not complete its root");
     }

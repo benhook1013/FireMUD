@@ -1200,6 +1200,9 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
           || !"game-session-service".equals(status.ownerService())) {
         throw new IllegalStateException("Initial region SQL fence is not the expected live owner");
       }
+      if (secondBinding != null) {
+        requireWorldMovementGrant(identity, installation, status.executorFence().longValueExact());
+      }
       String initialMetaKey =
           CanonicalGameplayRegionRedisKeys.meta(
               identity.tenantId(), identity.gameInstanceId(), status.regionId());
@@ -2227,6 +2230,55 @@ public final class CanonicalGameplayRegionOwnerCompositionFixture {
 
   private static byte[] ascii(String value) {
     return value.getBytes(StandardCharsets.US_ASCII);
+  }
+
+  private static void requireWorldMovementGrant(
+      CanonicalGameplayBindingIdentity identity,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      long executorFence) {
+    var scope =
+        new MovementCommand(
+            identity.tenantId(),
+            identity.gameInstanceId(),
+            "current-world-movement",
+            identity.playableStateNamespaceId(),
+            identity.playableStateScope(),
+            identity.characterId());
+    var plan =
+        new CanonicalMovementPlan(
+            scope.tenantId(),
+            scope.gameInstanceId(),
+            scope.namespaceId(),
+            scope.playableStateScope(),
+            scope.characterId(),
+            identity.regionId(),
+            identity.regionEpoch().longValueExact(),
+            executorFence,
+            scope.commandId(),
+            1,
+            0,
+            2);
+    installation.requireMovementExecutor(plan);
+    var stale =
+        new CanonicalMovementPlan(
+            plan.tenantId(),
+            plan.gameInstanceId(),
+            plan.namespaceId(),
+            plan.playableStateScope(),
+            plan.characterId(),
+            plan.regionId(),
+            plan.regionEpoch(),
+            Math.incrementExact(plan.executorFence()),
+            plan.commandId(),
+            plan.fromRoomId(),
+            plan.fromLocationVersion(),
+            plan.toRoomId());
+    try {
+      installation.requireMovementExecutor(stale);
+    } catch (IllegalStateException expected) {
+      return;
+    }
+    throw new IllegalStateException("Mismatched World movement executor fence was accepted");
   }
 
   /** Drives the same Game Session executor against the composed World owner. */

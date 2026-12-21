@@ -246,10 +246,12 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       var movementExecutor =
           new CanonicalMovementExecutor(new CanonicalMovementRootRepository(fixture.dsl()));
       var world = mock(CanonicalMovementExecutor.World.class);
+      var installation = mock(CanonicalGameplayRegionLeaseOwner.Installation.class);
       assertThatThrownBy(
               () ->
                   movementExecutor.executeAdmitted(
                       movementBinding,
+                      installation,
                       "move-with-different-region",
                       actor ->
                           new CanonicalMovementPlan(
@@ -268,7 +270,7 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                       world))
           .isInstanceOf(IllegalStateException.class)
           .hasMessage("Movement plan differs from the admitted region");
-      verifyNoInteractions(world);
+      verifyNoInteractions(installation, world);
       var expiredReader =
           reader(
               Clock.fixed(

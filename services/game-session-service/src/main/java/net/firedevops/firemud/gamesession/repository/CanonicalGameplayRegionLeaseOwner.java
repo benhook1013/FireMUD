@@ -871,6 +871,33 @@ final class CanonicalGameplayRegionLeaseOwner {
     currentBridgeContext(installation);
   }
 
+  private void requireMovementExecutor(Installation installation, CanonicalMovementPlan plan) {
+    requireNoAmbientTransaction();
+    var source = installation.source;
+    if (source.runOwnedFixture()
+        || !source.tenantId().equals(plan.tenantId())
+        || !source.gameInstanceId().equals(plan.gameInstanceId())
+        || !source.regionId().equals(plan.regionId())) {
+      throw unavailable();
+    }
+    var status =
+        statusRepository.find(source).orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
+    if (status.paused()
+        || status.regionEpoch() != plan.regionEpoch()
+        || !status.executorFence().equals(BigInteger.valueOf(plan.executorFence()))
+        || !status.executorFence().equals(installation.status.executorFence())
+        || !status.leaseTokenCorrelation().equals(installation.status.leaseTokenCorrelation())
+        || !status.ownerService().equals(installation.status.ownerService())
+        || !status.ownerInstanceId().equals(installation.status.ownerInstanceId())) {
+      throw unavailable();
+    }
+    // Movement may have changed the actor's original location. Read the live region lease and
+    // storage incarnation without using the first-placement read as current location authority.
+    requireSameIncarnation(installation.incarnation, readCurrentIncarnation(source));
+    redisOwner.requireGrantScope(installation.grant, source, plan.regionEpoch(), runtimeIdentity);
+    redisOwner.requireCurrent(installation.grant);
+  }
+
   BridgeContext currentBridgeContext(Installation installation) {
     requireNoAmbientTransaction();
     Objects.requireNonNull(installation, "installation");
@@ -1594,6 +1621,10 @@ final class CanonicalGameplayRegionLeaseOwner {
       this.preparation = preparation;
       this.grant = grant;
       this.status = status;
+    }
+
+    void requireMovementExecutor(CanonicalMovementPlan plan) {
+      owner.requireMovementExecutor(this, plan);
     }
   }
 
