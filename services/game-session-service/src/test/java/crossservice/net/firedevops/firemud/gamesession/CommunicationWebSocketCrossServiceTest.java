@@ -208,7 +208,7 @@ class CommunicationWebSocketCrossServiceTest {
             response.contains(
                 "Sora [acct #"
                     + SORA_ACCOUNT_UUID
-                    + "] - online in Demo World / Live Realm (idle)"));
+                    + "] - online (idle)"));
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(), Long.toString(TENANT_ID), ACCOUNT_UUID);
   }
@@ -238,10 +238,9 @@ class CommunicationWebSocketCrossServiceTest {
   }
 
   @Test
-  void websocketLocationScopeFiltersFailClosedWithoutSocialQuery() throws Exception {
+  void websocketFriendsSharedQueriesCanonicalRosterWithoutLocation() throws Exception {
     ensureTestServicesStarted();
     long sessionId = prepareGameInstance();
-    var before = socialStub().lastFriendsRequest();
     List<String> responses =
         runCommunicationSequence(
             sessionId,
@@ -249,7 +248,7 @@ class CommunicationWebSocketCrossServiceTest {
             "Friends SHARED [1/1]:\n"
                 + "1) Sora [acct #"
                 + SORA_ACCOUNT_UUID
-                + "] - online in Demo World / Live Realm (idle)");
+                + "] - online (idle)");
 
     assertThat(responses)
         .anyMatch(response ->
@@ -257,7 +256,7 @@ class CommunicationWebSocketCrossServiceTest {
                 && response.contains(
                     "1) Sora [acct #"
                         + SORA_ACCOUNT_UUID
-                        + "] - online in Demo World / Live Realm (idle)"));
+                        + "] - online (idle)"));
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(),
         Long.toString(TENANT_ID),
@@ -281,7 +280,7 @@ class CommunicationWebSocketCrossServiceTest {
             response.contains(
                 "Sora [acct #"
                     + SORA_ACCOUNT_UUID
-                    + "] - online in Demo World / Live Realm (idle)"));
+                    + "] - online (idle)"));
   }
 
   @Test
@@ -640,10 +639,6 @@ class CommunicationWebSocketCrossServiceTest {
                               .setPlayableStateScope(
                                   net.firedevops.firemud.entitymanagement.v1.PlayableStateScope
                                       .PLAYABLE_STATE_SCOPE_SHARED)
-                              .setWorldSlug("demo")
-                              .setWorldDisplayName("Demo World")
-                              .setRealmSlug("production")
-                              .setRealmDisplayName("Live Realm")
                               .setActivityState(
                                   FriendPresenceActivityState
                                       .FRIEND_PRESENCE_ACTIVITY_STATE_AUTO_AFK)

@@ -821,7 +821,13 @@ class DirectTextWorldSelectionServiceTest {
     when(authority.listPointers()).thenReturn(List.of(secondPointer, firstPointer, hidden));
     var service = service(new GameplayWorldCatalog(authority), List.of(first, second));
     var menu = service.browse().orElseThrow();
+    byte[] stored = service.encodeSnapshot(menu).orElseThrow();
+    var restored = service.restoreSnapshot(stored).orElseThrow();
 
+    assertThat(restored.worlds()).isEqualTo(menu.worlds());
+    assertThat(restored.worlds().get(1).realms().getFirst().representationVersion())
+        .isEqualTo(GameplayAdmissionPointerSnapshot.ORDINARY_REPRESENTATION_VERSION);
+    assertThat(service.encodeSnapshot(restored).orElseThrow()).isEqualTo(stored);
     assertThat(menu.selectors()).containsExactly("other-tenant/other-world", "studio/forest");
     assertThat(service.resolve(menu, "2")).containsSame(first);
     when(authority.listPointers())
@@ -907,7 +913,8 @@ class DirectTextWorldSelectionServiceTest {
         target.characterCreationPolicy(),
         catalogRevision,
         target.realmId(),
-        target.playableStateNamespaceId());
+        target.playableStateNamespaceId(),
+        GameplayAdmissionPointerSnapshot.ORDINARY_REPRESENTATION_VERSION);
   }
 
   /** Controlled owner evidence uses real record invariants, never numeric-to-UUID derivation. */
