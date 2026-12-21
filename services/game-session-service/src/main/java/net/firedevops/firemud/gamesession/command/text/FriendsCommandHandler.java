@@ -491,10 +491,9 @@ public class FriendsCommandHandler {
     if (disclosureFiltered) {
       mapped =
           allEntries.stream()
-              .filter(
-                  entry ->
-                      "PUBLIC".equals(entry.visibilityPolicy())
-                          || "FRIENDS_ONLY".equals(entry.visibilityPolicy()))
+              .filter(entry ->
+                  "PUBLIC".equals(entry.visibilityPolicy())
+                      || "FRIENDS_ONLY".equals(entry.visibilityPolicy()))
               .filter(filter::matches)
               .toList();
     } else {

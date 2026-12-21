@@ -427,7 +427,7 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
         self.assertLess(fake_socket.bytes_read, len(websocket_frame(0x1, b"{}")))
 
     def test_bounded_close_observes_close_opcode_and_timeout(self):
-        close_frame = websocket_frame(0x8, b"\x03\xe8")
+        close_frame = websocket_frame(0x8, b"\x03\xe8logout")
         client, fake_socket = self.make_bounded_wire_client(close_frame)
         MODULE._await_websocket_close(client, self.config(timeout_seconds=1))
         self.assertFalse(client.connected)

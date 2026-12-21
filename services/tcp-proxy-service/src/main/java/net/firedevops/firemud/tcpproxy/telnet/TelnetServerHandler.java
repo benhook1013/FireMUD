@@ -538,7 +538,8 @@ public final class TelnetServerHandler extends SimpleChannelInboundHandler<Strin
         if (sanitized == null) {
           return;
         }
-        if ("HELP".equals(extractCommandName(sanitized))) {
+        // The line decoder retains the terminator for forwarded commands.
+        if ("HELP".equals(extractCommandName(sanitized.stripTrailing()))) {
           ctx.writeAndFlush(INITIAL_GUIDANCE_MESSAGE);
           return;
         }

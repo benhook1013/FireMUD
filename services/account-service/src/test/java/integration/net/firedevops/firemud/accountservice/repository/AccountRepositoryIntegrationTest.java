@@ -314,10 +314,8 @@ class AccountRepositoryIntegrationTest {
             () -> outbox.markDelivered(minimizedEnvelope, "receipt-minimized", "other-log", true))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Audit delivery state changed concurrently");
-    assertThatThrownBy(
-            () ->
-                outbox.markDelivered(
-                    minimizedEnvelope, "receipt-minimized", "log-minimized", false))
+    assertThatThrownBy(() ->
+            outbox.markDelivered(minimizedEnvelope, "receipt-minimized", "log-minimized", false))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Audit delivery state changed concurrently");
     assertThatThrownBy(

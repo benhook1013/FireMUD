@@ -216,15 +216,14 @@ class TcpProxyTlsListenerTest {
 
       Files.copy(fixture("tcp-proxy-client-ca.pem"), clientCa, StandardCopyOption.REPLACE_EXISTING);
       SslContext rotatedClient = clientContext("tcp-proxy-client.pem", "tcp-proxy-client-key.pem");
-      await(
-          () -> {
-            try {
-              return requestStatus(port, rotatedClient, "/actuator/health/liveness")
-                  == HttpStatus.NO_CONTENT.value();
-            } catch (RuntimeException handshakePending) {
-              return false;
-            }
-          });
+      await(() -> {
+        try {
+          return requestStatus(port, rotatedClient, "/actuator/health/liveness")
+              == HttpStatus.NO_CONTENT.value();
+        } catch (RuntimeException handshakePending) {
+          return false;
+        }
+      });
       assertThat(listener.isTlsMaterialHealthy()).isTrue();
       assertThat(websocket.isDisposed())
           .as("ordinary TLS rotation leaves the established WebSocket bridge open")

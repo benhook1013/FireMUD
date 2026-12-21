@@ -455,8 +455,10 @@ class TelnetServerHandlerTest {
 
       handler.channelActive(ctx);
       handler.channelRead0(ctx, "HELP");
+      handler.channelRead0(ctx, "HELP\n");
+      handler.channelRead0(ctx, "HELP\r\n");
 
-      verify(ctx, times(2))
+      verify(ctx, times(4))
           .writeAndFlush(
               "OK CONNECTED\n"
                   + "Type WORLDS to list available worlds.\n"
