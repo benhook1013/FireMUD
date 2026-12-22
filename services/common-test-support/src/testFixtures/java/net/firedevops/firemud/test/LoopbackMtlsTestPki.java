@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
@@ -145,6 +146,106 @@ public final class LoopbackMtlsTestPki {
       }
     }
     return new Pki(ca, issued);
+  }
+
+  /** Writes a fresh server leaf, intermediate and self-signed root with independent test dates. */
+  public static CommonGrpcClientProperties serverChainProperties(
+      Path directory,
+      Duration intermediateStartOffset,
+      Duration intermediateEndOffset,
+      Duration rootEndOffset)
+      throws Exception {
+    var keys = KeyPairGenerator.getInstance("RSA");
+    keys.initialize(2048);
+    var rootKey = keys.generateKeyPair();
+    var intermediateKey = keys.generateKeyPair();
+    var leafKey = keys.generateKeyPair();
+    var rootName = new X500Name("CN=fixture-chain-root");
+    var intermediateName = new X500Name("CN=fixture-chain-intermediate");
+    var leafName = new X500Name("CN=fixture-chain-leaf");
+    var now = Instant.now();
+    var root =
+        issueChainCertificate(
+            rootName,
+            rootName,
+            rootKey,
+            rootKey.getPrivate(),
+            now.minus(Duration.ofDays(4)),
+            now.plus(rootEndOffset),
+            true);
+    var intermediate =
+        issueChainCertificate(
+            rootName,
+            intermediateName,
+            intermediateKey,
+            rootKey.getPrivate(),
+            now.plus(intermediateStartOffset),
+            now.plus(intermediateEndOffset),
+            true);
+    var leaf =
+        issueChainCertificate(
+            intermediateName,
+            leafName,
+            leafKey,
+            intermediateKey.getPrivate(),
+            now.minus(Duration.ofDays(1)),
+            now.plus(Duration.ofDays(1)),
+            false);
+    root.verify(rootKey.getPublic());
+    intermediate.verify(rootKey.getPublic());
+    leaf.verify(intermediateKey.getPublic());
+
+    StringBuilder chain = new StringBuilder();
+    for (var certificate : List.of(leaf, intermediate, root)) {
+      chain
+          .append("-----BEGIN CERTIFICATE-----\n")
+          .append(
+              Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(certificate.getEncoded()))
+          .append("\n-----END CERTIFICATE-----\n");
+    }
+    var properties = new CommonGrpcClientProperties();
+    properties.setPlaintext(false);
+    properties.setCertChain(
+        Files.writeString(directory.resolve("chain.crt"), chain, StandardCharsets.US_ASCII)
+            .toString());
+    properties.setPrivateKey(
+        writePem(directory.resolve("chain.key"), "PRIVATE KEY", leafKey.getPrivate().getEncoded())
+            .toString());
+    return properties;
+  }
+
+  private static X509Certificate issueChainCertificate(
+      X500Name issuer,
+      X500Name subject,
+      KeyPair subjectKey,
+      PrivateKey signerKey,
+      Instant from,
+      Instant to,
+      boolean ca)
+      throws Exception {
+    var builder =
+        new JcaX509v3CertificateBuilder(
+            issuer,
+            new BigInteger(128, RANDOM).setBit(127),
+            Date.from(from),
+            Date.from(to),
+            subject,
+            subjectKey.getPublic());
+    builder.addExtension(Extension.basicConstraints, false, new BasicConstraints(ca));
+    builder.addExtension(
+        Extension.keyUsage,
+        false,
+        new KeyUsage(
+            ca
+                ? KeyUsage.keyCertSign | KeyUsage.cRLSign
+                : KeyUsage.digitalSignature | KeyUsage.keyEncipherment));
+    if (!ca) {
+      builder.addExtension(
+          Extension.extendedKeyUsage, false, new ExtendedKeyUsage(KeyPurposeId.id_kp_serverAuth));
+    }
+    return new JcaX509CertificateConverter()
+        .getCertificate(
+            builder.build(new JcaContentSignerBuilder("SHA384withRSA").build(signerKey)));
   }
 
   private static Pki create(
