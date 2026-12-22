@@ -10,18 +10,15 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
-import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
-import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec.IntakeRequest;
 import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository;
-import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository.DeliveryClaim;
+import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository.InvalidDeliveryClaimException;
+import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository.PendingDelivery;
 import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -35,16 +32,14 @@ class GameAuthoredWorldSourceDeliveryWorkerTest {
         mock(GameAuthoredWorldSourceDeliveryRepository.class);
     GameAuthoredWorldSourceDeliveryService deliveryService =
         mock(GameAuthoredWorldSourceDeliveryService.class);
-    DeliveryClaim first = claim(1);
-    DeliveryClaim second = claim(2);
+    PendingDelivery first = claim(1);
+    PendingDelivery second = claim(2);
     when(repository.readPending(NAMESPACE, null, 1)).thenReturn(List.of(first), List.of(first));
-    when(repository.readPending(NAMESPACE, first.request().intakeRequestId(), 1))
-        .thenReturn(List.of(second));
-    when(repository.readPending(NAMESPACE, second.request().intakeRequestId(), 1))
-        .thenReturn(List.of());
+    when(repository.readPending(NAMESPACE, first.intakeRequestId(), 1)).thenReturn(List.of(second));
+    when(repository.readPending(NAMESPACE, second.intakeRequestId(), 1)).thenReturn(List.of());
     doThrow(new IllegalStateException("ambiguous remote response"))
         .when(deliveryService)
-        .deliver(first.source().operationId());
+        .deliver(first.sourceOperationId());
 
     GameAuthoredWorldSourceDeliveryWorker worker =
         new GameAuthoredWorldSourceDeliveryWorker(repository, deliveryService, 1, NAMESPACE);
@@ -56,13 +51,13 @@ class GameAuthoredWorldSourceDeliveryWorkerTest {
 
     InOrder pageOrder = inOrder(repository);
     pageOrder.verify(repository).readPending(NAMESPACE, null, 1);
-    pageOrder.verify(repository).readPending(NAMESPACE, first.request().intakeRequestId(), 1);
-    pageOrder.verify(repository).readPending(NAMESPACE, second.request().intakeRequestId(), 1);
+    pageOrder.verify(repository).readPending(NAMESPACE, first.intakeRequestId(), 1);
+    pageOrder.verify(repository).readPending(NAMESPACE, second.intakeRequestId(), 1);
     pageOrder.verify(repository).readPending(NAMESPACE, null, 1);
     InOrder dispatchOrder = inOrder(deliveryService);
-    dispatchOrder.verify(deliveryService).deliver(first.source().operationId());
-    dispatchOrder.verify(deliveryService).deliver(second.source().operationId());
-    dispatchOrder.verify(deliveryService).deliver(first.source().operationId());
+    dispatchOrder.verify(deliveryService).deliver(first.sourceOperationId());
+    dispatchOrder.verify(deliveryService).deliver(second.sourceOperationId());
+    dispatchOrder.verify(deliveryService).deliver(first.sourceOperationId());
   }
 
   @Test
@@ -103,7 +98,7 @@ class GameAuthoredWorldSourceDeliveryWorkerTest {
         mock(GameAuthoredWorldSourceDeliveryRepository.class);
     GameAuthoredWorldSourceDeliveryService deliveryService =
         mock(GameAuthoredWorldSourceDeliveryService.class);
-    DeliveryClaim claim = claim(3);
+    PendingDelivery claim = claim(3);
     CountDownLatch pageReadStarted = new CountDownLatch(1);
     CountDownLatch releasePageRead = new CountDownLatch(1);
     when(repository.readPending(NAMESPACE, null, 1))
@@ -130,54 +125,34 @@ class GameAuthoredWorldSourceDeliveryWorkerTest {
     }
   }
 
-  private static DeliveryClaim claim(int suffix) {
+  @Test
+  void oneInvalidClaimDoesNotHoldBackTheOthersInItsPage() {
+    GameAuthoredWorldSourceDeliveryRepository repository =
+        mock(GameAuthoredWorldSourceDeliveryRepository.class);
+    GameAuthoredWorldSourceDeliveryService deliveryService =
+        mock(GameAuthoredWorldSourceDeliveryService.class);
+    PendingDelivery first = claim(1);
+    PendingDelivery invalid = claim(2);
+    PendingDelivery last = claim(3);
+    when(repository.readPending(NAMESPACE, null, 3)).thenReturn(List.of(first, invalid, last));
+    doThrow(new InvalidDeliveryClaimException("source no longer matches"))
+        .when(deliveryService)
+        .deliver(invalid.sourceOperationId());
+    GameAuthoredWorldSourceDeliveryWorker worker =
+        new GameAuthoredWorldSourceDeliveryWorker(repository, deliveryService, 3, NAMESPACE);
+
+    assertThat(worker.runPass()).isEqualTo(3);
+    assertThat(worker.runPass()).isZero();
+
+    verify(deliveryService).deliver(first.sourceOperationId());
+    verify(deliveryService).deliver(last.sourceOperationId());
+    verify(repository).readPending(NAMESPACE, last.intakeRequestId(), 3);
+  }
+
+  private static PendingDelivery claim(int suffix) {
     String tail = String.format("%012d", suffix);
-    UUID sourceOperationId = uuid("11111111-1111-4111-8111-" + tail);
-    UUID registrationRequestId = uuid("22222222-2222-4222-8222-" + tail);
-    UUID tenantId = uuid("33333333-3333-4333-8333-" + tail);
-    UUID intakeRequestId = uuid("44444444-4444-4444-8444-" + tail);
-    String tenantSlug = "tenant-" + suffix;
-    String worldSlug = "world-" + suffix;
-    String displayName = "World " + suffix;
-    String requestDigest =
-        AuthoredWorldSourceDigest.requestDigest(
-            NAMESPACE, registrationRequestId, tenantId, tenantSlug, worldSlug, displayName);
-    AuthoredWorldSourceEvidence source =
-        new AuthoredWorldSourceEvidence(
-            1,
-            NAMESPACE,
-            registrationRequestId,
-            sourceOperationId,
-            requestDigest,
-            tenantId,
-            tenantSlug,
-            worldSlug,
-            displayName,
-            100L + suffix,
-            "legacy-tenant-" + suffix,
-            "NEW_GAME_ROW",
-            AuthoredWorldSourceDigest.evidenceDigest(
-                NAMESPACE,
-                registrationRequestId,
-                sourceOperationId,
-                requestDigest,
-                tenantId,
-                tenantSlug,
-                worldSlug,
-                displayName,
-                100L + suffix,
-                "legacy-tenant-" + suffix,
-                "NEW_GAME_ROW"));
-    IntakeRequest request =
-        new IntakeRequest(
-            1,
-            NAMESPACE,
-            intakeRequestId,
-            tenantId,
-            worldSlug,
-            sourceOperationId,
-            source.evidenceDigest());
-    return new DeliveryClaim(source, request, Optional.empty());
+    return new PendingDelivery(
+        uuid("44444444-4444-4444-8444-" + tail), uuid("11111111-1111-4111-8111-" + tail));
   }
 
   private static UUID uuid(String value) {
