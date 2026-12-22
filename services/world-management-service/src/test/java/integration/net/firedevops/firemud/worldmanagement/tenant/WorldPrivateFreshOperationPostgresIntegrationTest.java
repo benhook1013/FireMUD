@@ -212,7 +212,7 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       assertThat(f.rows()).isEqualTo(rows);
       assertAppendedMigrationHistory(
           f.dsl, history, "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
-          "1070.6", "1071", "1072");
+          "1070.6", "1070.7", "1071", "1072");
       assertThat(
               f.dsl
                   .fetch(
@@ -385,14 +385,14 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
           .isEqualTo(snapshots);
       assertAppendedMigrationHistory(
           f.dsl, history, "1049", "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
-          "1070.6", "1071", "1072");
+          "1070.6", "1070.7", "1071", "1072");
       assertThatThrownBy(() -> oldOwner.readExact(oldSnapshot.request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       var catalog =
           new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NS)
               .read(new WorldRuntimeFamilyCatalog.Request(UUID.randomUUID(), NS))
               .catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(14);
+      assertThat(catalog.catalogEpoch()).isEqualTo(15);
       assertThat(catalog.families())
           .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
           .contains(

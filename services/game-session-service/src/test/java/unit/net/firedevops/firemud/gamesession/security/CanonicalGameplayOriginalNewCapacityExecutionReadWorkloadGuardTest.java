@@ -13,11 +13,14 @@ import io.grpc.Status;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamesession.v1.OriginalNewCapacityExecutionReadServiceGrpc;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.ArgumentCaptor;
 
 /** Controlled identity/context fixtures for the manually composed workload guard. */
@@ -66,10 +69,9 @@ class CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuardTest {
         invoke(method, peer(NAMESPACE, "world-management-service")), Status.Code.PERMISSION_DENIED);
   }
 
-  @Test
-  void refusesMissingForeignAndPlayerOrSyntheticCallerContexts() {
-    var method =
-        OriginalNewCapacityExecutionReadServiceGrpc.getReadOriginalNewCapacityExecutionMethod();
+  @ParameterizedTest
+  @MethodSource("readMethods")
+  void refusesMissingForeignAndPlayerOrSyntheticCallerContexts(MethodDescriptor<?, ?> method) {
     assertDenied(invoke(method, null), Status.Code.UNAUTHENTICATED);
     assertDenied(
         invoke(method, peer(NAMESPACE, "world-management-service")), Status.Code.PERMISSION_DENIED);
@@ -81,10 +83,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuardTest {
     assertDenied(invoke(method, peer(NAMESPACE, "account-service")), Status.Code.PERMISSION_DENIED);
   }
 
-  @Test
-  void refusesForwardedAuthorizationMetadataFromAnOtherwiseValidAccountPeer() {
-    var method =
-        OriginalNewCapacityExecutionReadServiceGrpc.getReadOriginalNewCapacityExecutionMethod();
+  @ParameterizedTest
+  @MethodSource("readMethods")
+  void refusesForwardedAuthorizationMetadataFromAnOtherwiseValidAccountPeer(
+      MethodDescriptor<?, ?> method) {
     for (String authorization : List.of("Bearer player-token", "")) {
       Metadata headers = new Metadata();
       headers.put(
@@ -93,6 +95,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionReadWorkloadGuardTest {
           invokeTyped(method, peer(NAMESPACE, "account-service"), headers),
           Status.Code.PERMISSION_DENIED);
     }
+  }
+
+  static Stream<MethodDescriptor<?, ?>> readMethods() {
+    return Stream.of(
+        OriginalNewCapacityExecutionReadServiceGrpc.getReadOriginalNewCapacityExecutionMethod(),
+        OriginalNewCapacityExecutionReadServiceGrpc
+            .getReadHistoricalOriginalNewCapacityFinalMethod());
   }
 
   private static void assertDenied(Invocation invocation, Status.Code code) {

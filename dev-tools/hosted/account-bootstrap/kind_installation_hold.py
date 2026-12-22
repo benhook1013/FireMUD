@@ -88,7 +88,7 @@ class KindInstallationHold:
         with self._lock:
             return self._uncertain
 
-    def serve(self, connection: socket.socket, *, idle_seconds: float = 120, stop_admission=None) -> None:
+    def serve(self, connection: socket.socket, *, idle_seconds: float = 120, stop_admission=None, on_close=None) -> None:
         """Handle one exchange. Interrupted issued scopes quarantine this owner."""
         connection.settimeout(idle_seconds)
         with self._lock, connection, connection.makefile("rb") as requests:
@@ -121,6 +121,8 @@ class KindInstallationHold:
                     connection.sendall(b"OK " + command + b" " + exchange_id + b"\n")
                     if command == b"CLOSE":
                         closed = True
+                        if on_close is not None:
+                            on_close(exchange_id.decode("ascii"))
                         return
             except Exception:  # noqa: BLE001 -- verifier failure denies the handle without leaking its inputs
                 try:

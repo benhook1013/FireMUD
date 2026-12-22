@@ -49,6 +49,7 @@ runtime_relevant() {
       dev-tools/build-compose-service-jars.sh | \
       dev-tools/validation/run-gradle-with-dependency-recovery.sh | \
       dev-tools/validation/run-locked-gradle.sh | \
+      dev-tools/validation/heavy-job-runner.sh | \
       dev-tools/validation/gradle-run-supervisor.py | \
       dev-tools/build-local-smoke-images.sh | \
       dev-tools/certs/generate-dev-certs.sh | \

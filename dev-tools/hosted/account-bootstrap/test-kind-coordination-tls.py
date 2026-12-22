@@ -25,6 +25,7 @@ from kind_coordination_tls import (
     _verify_tls,
     render,
 )
+from kind_installed_issuer_layout import installed_issuer_partition_key
 
 REPO = Path(__file__).resolve().parents[3]
 SCOPE = RunScope(
@@ -34,8 +35,8 @@ SCOPE = RunScope(
     "run-coordination",
 )
 URIS = {
-    "account_coord_app": "rediss://account_coord_app:fixture%40account@redis-coord:6379/0",
-    "gamesession_coord_app": "rediss://gamesession_coord_app:fixture%25session@redis-coord:6379/0",
+    "account_coord_app": "rediss://account_coord_app:fixture%40account@redis-coord:6380/0",
+    "gamesession_coord_app": "rediss://gamesession_coord_app:fixture%25session@redis-coord:6380/0",
 }
 REPLICA = ReplicaInput(SCOPE, ENDPOINT, REPLICA_HOST, "12bc" * 16)
 
@@ -114,33 +115,63 @@ class CoordinationTransportTest(unittest.TestCase):
         })
 
     def render(self, *, scope=SCOPE, pins=None, replica=REPLICA, uris=URIS, command_timeout=2000,
-               ack_timeout=1500, owner_probe=None):
+               ack_timeout=1500, owner_probe=None, installed_issuer_bootstrap=False):
         return render(scope, pins or self.pins(), replica=replica, client_uris=uris,
-                      command_timeout_ms=command_timeout, acknowledgement_timeout_ms=ack_timeout, owner_probe=owner_probe)
+                      command_timeout_ms=command_timeout, acknowledgement_timeout_ms=ack_timeout, owner_probe=owner_probe,
+                      installed_issuer_bootstrap=installed_issuer_bootstrap)
+
+    def test_installed_issuer_bootstrap_grants_one_exact_partition_to_game_session(self):
+        default_acl = self.render().redis_files["users.acl"].decode().splitlines()
+        with self.assertRaisesRegex(ValueError, "separate fixture ops"):
+            self.render(installed_issuer_bootstrap=True)
+        owner = OwnerProbeInput(SCOPE, "a" * 64, "b" * 64, "c" * 64)
+        applied = self.render(owner_probe=owner, installed_issuer_bootstrap=True)
+        for files in (applied.redis_files, applied.replica_files):
+            acl = files["users.acl"].decode()
+            self.assertIn("+acl|getuser +acl|dryrun +config|get", acl)
+            self.assertEqual(sum(line.startswith("user coord_ops_ro ") for line in acl.splitlines()), 1)
+            self.assertIn(b"protected-mode yes", files["redis.conf"])
+        self.assertTrue(all("coord_ops_ro" not in str(env) for env in applied.client_env.values()))
+        issued_acl = applied.redis_files["users.acl"].decode().splitlines()
+        expected = f" (~{installed_issuer_partition_key()} +evalsha +type +pttl +hlen +hgetall +hset)"
+        self.assertEqual(issued_acl[2], default_acl[2] + expected)
+        self.assertEqual(issued_acl[:2] + issued_acl[3:4], default_acl[:2] + default_acl[3:])
+        self.assertNotIn("issuer:", applied.replica_files["users.acl"].decode())
 
     def test_fixed_tls_aof_acl_and_replicated_protected_client_wiring(self):
         transport = self.render()
         self.assertEqual(transport, self.render())
         config = transport.redis_files["redis.conf"].decode().splitlines()
         for line in (
-            "port 0", "tls-port 6379", "tls-replication yes", "appendonly yes",
+            "port 0", "tls-port 6380", "tls-replication yes", "appendonly yes",
             "appendfsync always", f"aclfile {REDIS_ROOT / 'users.acl'}",
         ):
             self.assertIn(line, config)
         acl = transport.redis_files["users.acl"].decode().splitlines()
         self.assertEqual("user default reset off", acl[0])
         self.assertEqual(4, len(acl))
-        self.assertIn("~session:auth:generation:membership:*", acl[1])
-        self.assertIn("~session:game:initial-context:v1:*", acl[2])
-        self.assertNotIn("~session:game:", acl[1])
-        self.assertNotIn("~session:auth:", acl[2])
-        for line, password in zip(acl[1:3], (b"fixture@account", b"fixture%session"), strict=True):
-            self.assertIn("#" + sha256(password).hexdigest(), line)
-            self.assertIn("+waitaof", line)
-            self.assertNotIn("+@", line)
-            self.assertNotIn(password.decode(), line)
-            for command in ("+replconf", "+psync"):
-                self.assertNotIn(command, line)
+        expected_commands = [
+            "+hello", "+ping", "+client|setinfo", "+acl|whoami", "+script|load",
+            "+evalsha", "+get", "+set", "+pexpiretime", "+pttl", "+type", "+waitaof",
+        ]
+        expected_profiles = (
+            ("account_coord_app", b"fixture@account", [
+                "~session:auth:token:*", "~session:auth:generation:issuer:*",
+                "~session:auth:generation:account:*", "~session:auth:generation:tenant:*",
+                "~session:auth:generation:membership:*",
+            ]),
+            ("gamesession_coord_app", b"fixture%session", [
+                "~session:game:initial-context:v1:*",
+            ]),
+        )
+        for line, (principal, password, keys) in zip(acl[1:3], expected_profiles, strict=True):
+            with self.subTest(principal=principal):
+                self.assertEqual(
+                    ["user", principal, "reset", "on", "#" + sha256(password).hexdigest(),
+                     "resetchannels", *keys, *expected_commands],
+                    line.split(),
+                )
+                self.assertNotIn(password.decode(), line)
         self.assertEqual(URIS["account_coord_app"], transport.client_env["account-service"][ACCOUNT_PREFIX + "URI"])
         self.assertEqual("1", transport.client_env["account-service"][ACCOUNT_PREFIX + "REQUIRED_REPLICA_AOF_COUNT"])
         game_session = transport.client_env["game-session-service"]
@@ -173,8 +204,8 @@ class CoordinationTransportTest(unittest.TestCase):
         self.assertEqual(self.certificates["replica.key"], transport.replica_files["tls.key"])
         self.assertEqual(self.certificates["tls.key"], transport.redis_files["tls.key"])
         replica_config = transport.replica_files["redis.conf"].decode().splitlines()
-        for line in ("bind 127.0.0.1", "port 0", "tls-port 6379", "tls-replication yes",
-                     "replicaof redis-coord 6379", "tls-expected-peer-name redis-coord",
+        for line in ("bind 127.0.0.1", "port 0", "tls-port 6380", "tls-replication yes",
+                     "replicaof redis-coord 6380", "tls-expected-peer-name redis-coord",
                      "replica-read-only yes", "appendonly yes", "appendfsync always",
                      f"masteruser {REPLICA_PRINCIPAL}", f"masterauth {REPLICA.password}"):
             self.assertIn(line, replica_config)
@@ -207,7 +238,7 @@ class CoordinationTransportTest(unittest.TestCase):
 
     def test_rejects_wrong_replica_scope_endpoint_identity_and_shared_password(self):
         for override in (None, replace(REPLICA, scope=replace(SCOPE, run_id="wrong-run")),
-                         replace(REPLICA, primary_endpoint=f"{REPLICA_HOST}:6379"),
+                         replace(REPLICA, primary_endpoint=f"{REPLICA_HOST}:6380"),
                          replace(REPLICA, replica_host="redis-coord"),
                          replace(REPLICA, password="bad secret\n")):
             with self.subTest(replica=override), self.assertRaisesRegex(ValueError, "replica topology"):
@@ -257,17 +288,29 @@ class CoordinationTransportTest(unittest.TestCase):
             self.render()
 
     def test_rejects_wrong_client_scope_and_plaintext_without_disclosing_credentials(self):
-        actual = URIS["account_coord_app"]
-        for uri in (
-            actual.replace("rediss", "redis", 1), actual.replace("account_coord_app", "default", 1),
-            actual.replace("redis-coord", "redis-cache"), actual + "?verify=false",
-            actual.replace("fixture%40account", "fixture%00account"),
-            actual.replace("fixture%40account", "fixture%25session"),
+        for principal, encoded_password, other_password in (
+            ("account_coord_app", "fixture%40account", "fixture%25session"),
+            ("gamesession_coord_app", "fixture%25session", "fixture%40account"),
         ):
-            with self.subTest(suffix=uri.rsplit("@", 1)[-1]), self.assertRaises(ValueError) as failure:
-                self.render(uris={**URIS, "account_coord_app": uri})
-            self.assertNotIn("fixture%", str(failure.exception))
-            self.assertIsNone(failure.exception.__cause__)
+            actual = URIS[principal]
+            for mutation, uri in (
+                ("plaintext", actual.replace("rediss", "redis", 1)),
+                ("default principal", actual.replace(principal, "default", 1)),
+                ("wrong endpoint", actual.replace("redis-coord", "redis-cache")),
+                ("query override", actual + "?verify=false"),
+                ("control byte", actual.replace(encoded_password, "fixture%00invalid")),
+                ("shared credential", actual.replace(encoded_password, other_password)),
+            ):
+                with self.subTest(principal=principal, mutation=mutation):
+                    with self.assertRaises(ValueError) as failure:
+                        self.render(uris={**URIS, principal: uri})
+                    message = str(failure.exception)
+                    for secret in (
+                        "fixture@account", "fixture%session", "fixture%40account", "fixture%25session",
+                    ):
+                        self.assertNotIn(secret, message)
+                    self.assertNotIn("fixture%", message)
+                    self.assertIsNone(failure.exception.__cause__)
         with self.assertRaisesRegex(ValueError, "bounded"):
             self.render(command_timeout=1500)
 

@@ -14,11 +14,12 @@ import re
 from uuid import UUID
 
 from kind_application_manifest import INTERNAL_TCP_PORTS
+from kind_coordination_tls import REDIS_PORT
 from kind_receiver_lineage import VerifiedGameSessionPod
 
 REQUIRED_PORTS = {
     "postgres": 5432,
-    "redis-coord": 6379,
+    "redis-coord": REDIS_PORT,
     "redis-cache": 6379,
     "minio": 9000,
     "gateway": 8443,

@@ -170,6 +170,12 @@ class AccountCredentialAbuseRedisStoreTest {
     assertThat(replacement.calls).isEmpty();
 
     old.open.set(false);
+    // Closing the physical connection is not proof that its retirement has completed.
+    assertThat(store.admit(old.policy, old.buckets, old.now)).isNull();
+    assertThat(opened).hasValue(0);
+    assertThat(old.calls).hasSize(3);
+    assertThat(replacement.calls).isEmpty();
+
     retirement.complete(null);
     assertThat(store.admit(old.policy, old.buckets, old.now)).isNotNull();
     assertThat(opened).hasValue(1);
@@ -419,18 +425,27 @@ class AccountCredentialAbuseRedisStoreTest {
   @Test
   void laterRedisWaitUsesOnlyTheRemainingDecisionBudget() {
     var fixture = new AsyncFixture();
+    var waits = new java.util.ArrayList<Long>();
     fixture.completion =
         (command, evaluation, reply, timeout, unit) -> {
+          waits.add(timeout);
           if (command.equals("WHOAMI")) {
-            assertThat(timeout).isEqualTo(Duration.ofSeconds(2).toNanos());
             fixture.nanos.set(Duration.ofMillis(1500).toNanos());
           } else {
-            assertThat(timeout).isPositive().isLessThanOrEqualTo(Duration.ofMillis(500).toNanos());
+            fixture.nanos.addAndGet(Duration.ofMillis(50).toNanos());
           }
           return reply;
         };
     assertThat(fixture.store().admit(fixture.policy, fixture.buckets, fixture.now)).isNotNull();
     assertThat(fixture.calls).hasSize(6);
+    assertThat(waits)
+        .containsExactly(
+            Duration.ofSeconds(2).toNanos(),
+            Duration.ofMillis(500).toNanos(),
+            Duration.ofMillis(450).toNanos(),
+            Duration.ofMillis(400).toNanos(),
+            Duration.ofMillis(350).toNanos(),
+            Duration.ofMillis(300).toNanos());
   }
 
   @Test

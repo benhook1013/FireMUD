@@ -84,6 +84,42 @@ class AccountCredentialAbuseServiceTest {
   }
 
   @Test
+  void backendSignalAgeIsCheckedWhenTheReplyReturnsForBothAdmissionPaths() {
+    for (boolean prepared : List.of(false, true)) {
+      for (long age :
+          List.of(
+              policy().maximumSignalSkew().toNanos(), policy().maximumSignalSkew().toNanos() + 1)) {
+        var monotonicNanos = new AtomicLong();
+        var backend = new FakeBackend();
+        backend.beforeAdmissionReply = () -> monotonicNanos.set(age);
+        try (var key = key()) {
+          var owner =
+              new AccountCredentialAbuseService(
+                  AccountCredentialAbusePolicySource.controlled(policy(), key),
+                  backend,
+                  CLOCK,
+                  monotonicNanos::get);
+          var source = source(Transport.HTTP);
+          var decision =
+              prepared
+                  ? owner.admitPrepared(owner.prepare(source, "player@example.test"))
+                  : owner.admit(source, "player@example.test");
+          if (age == policy().maximumSignalSkew().toNanos()) {
+            assertThat(decision.outcome()).isEqualTo(Outcome.ADMITTED);
+            assertThat(decision.permit()).isNotNull();
+          } else {
+            assertThat(decision.outcome()).isEqualTo(Outcome.UNAVAILABLE);
+            assertThat(decision.retryAfter()).isEqualTo(policy().unavailableRetry());
+            assertThat(decision.permit()).isNull();
+          }
+          assertThat(backend.buckets).hasSize(1);
+          assertThat(backend.failures).isZero();
+        }
+      }
+    }
+  }
+
+  @Test
   void missingOrExpiredPolicyAndStoreNeverReachCredentialAdmission() {
     var backend = new FakeBackend();
     assertThat(
@@ -251,12 +287,14 @@ class AccountCredentialAbuseServiceTest {
         new AccountCredentialAbusePolicy.Signals(0, 0, 0);
     boolean recorded = true;
     RuntimeException admissionFailure;
+    Runnable beforeAdmissionReply = () -> {};
     int failures;
 
     public AccountCredentialAbusePolicy.Signals admit(
         AccountCredentialAbusePolicy policy, Buckets input, Instant now) {
       buckets.add(input);
       if (admissionFailure != null) throw admissionFailure;
+      beforeAdmissionReply.run();
       return signals;
     }
 

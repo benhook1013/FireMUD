@@ -33,6 +33,55 @@ class CanonicalGameplayLegacyMigrationRepositoryIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
+  void finiteDriverInventoryCoversFreshOwnerAndSagaMigrations() {
+    String schema = "gs_drv_" + UUID.randomUUID().toString().replace("-", "");
+    String sagaLocation =
+        "filesystem:"
+            + Path.of("../common-saga/src/main/resources/db/migration/saga")
+                .toAbsolutePath()
+                .normalize();
+    // The integration test classpath also carries other services' Flyway resources.
+    var flyway =
+        CanonicalGameplayMigrationDriverMain.configuredFlyway(schema, dataSource(schema))
+            .locations(MIGRATION_LOCATION, sagaLocation)
+            .load();
+    try {
+      var sources =
+          CanonicalGameplayMigrationDriverMain.migrationSourceInventory(flyway.info().all());
+      CanonicalGameplayMigrationDriverMain.requireCompletePackagedMigrationSources(sources);
+      assertThatThrownBy(() ->
+              CanonicalGameplayMigrationDriverMain.requireCompletePackagedMigrationSources(
+                  sources.subList(1, sources.size())))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("packaged migration source inventory was incomplete");
+
+      flyway.migrate();
+      flyway.validate();
+
+      var applied =
+          CanonicalGameplayMigrationDriverMain.migrationSourceInventory(flyway.info().all());
+      CanonicalGameplayMigrationDriverMain.requireCompletePackagedMigrationSources(applied);
+      assertThat(applied).isEqualTo(sources);
+      assertThat(flyway.info().pending()).isEmpty();
+      var catalog =
+          CanonicalGameplayMigrationDriverMain.readPhysicalSchemaSnapshot(dataSource(schema));
+      assertThat(catalog.triggers())
+          .anySatisfy(row ->
+              assertThat(row)
+                  .contains("game_instances_run_owned_fixture_running_completion")
+                  .containsIgnoringCase("WHEN")
+                  .containsIgnoringCase("OLD.status")
+                  .containsIgnoringCase("NEW.status"));
+      assertThat(
+              CanonicalGameplayMigrationDriverMain.readPhysicalSchemaSnapshot(dataSource(schema)))
+          .isEqualTo(catalog);
+      dslForSchema(dataSource(schema), schema);
+    } finally {
+      dropSchema(schema);
+    }
+  }
+
+  @Test
   void durableFenceAndPhysicalIdentityDoNotPublishV31BeforeReadback() {
     String schema = "gs_legacy_migration_" + UUID.randomUUID().toString().replace("-", "");
     DriverManagerDataSource dataSource = dataSource(schema);

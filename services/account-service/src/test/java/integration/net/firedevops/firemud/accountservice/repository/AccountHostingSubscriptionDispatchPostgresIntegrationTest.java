@@ -196,6 +196,50 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
   }
 
   @Test
+  void duplicateCommandClaimDoesNotReturnPermissionForAnExistingRow() {
+    var source = currentDataSource();
+    var f = CanonicalHostingSubscriptionTestFixture.create(source);
+    var checkout = f.withCheckoutDirectory(invoiceCheckoutDirectory).awaitFirstInvoice();
+    var dispatch =
+        checkout.prepareConfirmationDispatch(
+            CanonicalHostingSubscriptionTestFixture.BILLING_PASSWORD);
+    Duration budget = checkout.provider().confirmationTransportBudget();
+    var first =
+        in(
+            f.transaction(),
+            () ->
+                checkout
+                    .payments()
+                    .claimCommand(
+                        dispatch,
+                        checkout.invoice().ownerAccountId(),
+                        budget,
+                        dispatch.validUntil().plusSeconds(60)));
+    assertThat(first).isNotNull();
+
+    // A refused duplicate is a null result, which the non-null helper cannot return.
+    var duplicate =
+        f.transaction()
+            .execute(status ->
+                checkout
+                    .payments()
+                    .claimCommand(
+                        dispatch,
+                        checkout.invoice().ownerAccountId(),
+                        budget,
+                        dispatch.validUntil().plusSeconds(60)));
+    assertThat(duplicate).isNull();
+    assertThat(
+            f.dsl()
+                .fetchSingle(
+                    "SELECT count(*) FROM subscription_first_invoice_command_claims WHERE request_id = ?",
+                    dispatch.requestId())
+                .get(0, Integer.class))
+        .isOne();
+    assertThat(checkout.confirmations()).isZero();
+  }
+
+  @Test
   void expiredTransportBudgetRetainsExactWinningClaimWithoutConfirming() {
     var source = currentDataSource();
     var f = CanonicalHostingSubscriptionTestFixture.create(source);

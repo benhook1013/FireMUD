@@ -26,6 +26,8 @@ import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.Result;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -256,8 +258,9 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     assertThat(observation.blockers().get(Blocker.RETAINED_RESERVATION_SCOPE).rows()).isOne();
   }
 
-  @Test
-  void missingFenceInRetainedHistoryChainFailsClosed() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void missingFenceInRetainedHistoryChainFailsClosed(boolean fullHistoryCount) {
     DSLContext dsl = mock(DSLContext.class);
     metadata(dsl);
     TenantCapacityAdmission.Request request = CapacityAdmissionTestFixture.playerRequest();
@@ -271,9 +274,13 @@ class AccountCapacityEvaluationRetentionInspectionOwnerTest {
     when(reservations.iterator()).thenAnswer(ignored -> List.of(reservations.get(0)).iterator());
     doReturn(reservation(request, 3L)).when(reservations).get(0);
     Result<Record> historyKeys = result();
-    when(historyKeys.size()).thenReturn(1);
-    when(historyKeys.iterator()).thenAnswer(ignored -> List.of(historyKeys.get(0)).iterator());
-    doReturn(historyKey(request)).when(historyKeys).get(0);
+    var first = historyKey(request);
+    when(first.get("capacity_rearm_fence", Long.class)).thenReturn(1L);
+    var gap = historyKey(request, UUID.fromString("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"));
+    when(gap.get("capacity_rearm_fence", Long.class)).thenReturn(3L);
+    var keys = fullHistoryCount ? List.of(first, gap) : List.of(first);
+    when(historyKeys.size()).thenReturn(keys.size());
+    when(historyKeys.iterator()).thenAnswer(ignored -> keys.iterator());
     when(dsl.fetch(anyString(), any(Object[].class)))
         .thenAnswer(invocation -> {
           String query = invocation.getArgument(0);

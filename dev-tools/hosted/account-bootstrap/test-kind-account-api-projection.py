@@ -25,6 +25,7 @@ from kind_account_api_projection import (
     verify_account_api_projection_stage,
     verify_staged_account_api_projection,
 )
+from kind_shared_backing import ACCOUNT_SIGNER_READER_GID
 
 
 class AccountProjectionTest(unittest.TestCase):
@@ -81,7 +82,8 @@ if refresh_bearer; then exit 1; fi
     def test_refresh_retries_failed_publish_without_reusing_staging(self):
         entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
         refresh = self.bearer_functions(entrypoint)
-        for fail_stage, rotated in product(("mktemp", "ln", "mv"), (False, True)):
+        cases = (*product(("mktemp", "ln", "mv"), (False, True)), ("rotate-during-copy", True))
+        for fail_stage, rotated in cases:
             with self.subTest(fail_stage=fail_stage, rotated=rotated), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 projected = root / "projected"
@@ -107,7 +109,10 @@ install() {
   if [[ "$1" == "-d" ]]; then
     command install -d -m "$7" "$8"
   else
-    command install -m "$6" "$7" "$8"
+    command install -m "$6" "$7" "$8" || return 1
+    if [[ "$fail_stage" == rotate-during-copy ]]; then
+      command ln -sfn -- ..new "$projected/..data"
+    fi
   fi
 }
 fail_stage=$3
@@ -133,6 +138,9 @@ fi
 [[ $(cat "$protected/token") == "old inert fixture" ]]
 [[ ! -e "$protected/..failed/token" ]]
 [[ ! -d "$protected/..failed" ]]
+if [[ "$fail_stage" == rotate-during-copy ]]; then
+  [[ $(readlink "$projected/..data") == "..new" ]]
+fi
 if [[ "$4" == true ]]; then
   command ln -sfn -- ..new "$projected/..data"
 fi
@@ -172,22 +180,22 @@ refresh_bearer
             script = (
                 """
 set -euo pipefail
-export FIREMUD_PRE_V1_SIGNER_READER_GID=27001
-metadata=27001:750
+export FIREMUD_PRE_V1_SIGNER_READER_GID="$2"
+metadata="$2:750"
 fixture_lookup_status=2
 stat() { printf '%s\n' "$metadata"; }
 getent() { return "$fixture_lookup_status"; }
-id() { printf '%s\n' '1000 1001'; }
+id() { printf '%s\n' '999 1001'; }
 signer_groups() {"""
                 + groups
                 + """
 }
-[[ "$(signer_groups "$1/slot")" == "1000,1001,27001" ]]
+[[ "$(signer_groups "$1/slot")" == "999,1001,$2" ]]
 if signer_groups "$1/alias"; then exit 1; fi
-for metadata in 27002:750 27001:770; do
+for metadata in 999:750 "$2:770"; do
   if signer_groups "$1/slot"; then exit 1; fi
 done
-metadata=27001:750
+metadata="$2:750"
 for fixture_lookup_status in 0 1; do
   if signer_groups "$1/slot"; then exit 1; fi
 done
@@ -197,7 +205,7 @@ if (signer_groups "$1/slot"); then exit 1; fi
 """
             )
             completed = subprocess.run(
-                ["bash", "-c", script, "signer-group-fixture", str(root)],
+                ["bash", "-c", script, "signer-group-fixture", str(root), str(ACCOUNT_SIGNER_READER_GID)],
                 check=False,
                 capture_output=True,
                 text=True,

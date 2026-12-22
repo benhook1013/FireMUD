@@ -582,6 +582,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     assertThat(canceledWithoutConfirmation.state()).isEqualTo("CANCELED");
     assertThat(canceledWithoutConfirmation.confirmationRequestId()).isNull();
     assertThat(canceledWithoutConfirmation.preRowOriginalRequestId()).isNull();
+    verify(payments, never()).preRowOriginalRequestId(any(), any());
     verify(payments, times(2)).hasCommittedCancellationForPaidFailure(invoice, lifecycleRequestId);
     verifyNoInteractions(reauthentication, provider, lifecycle);
   }
@@ -1580,12 +1581,14 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     "source_evidence_unavailable, true",
     "authorization, false",
     "authorization, true",
+    "authorization_at_bearer_cutoff, true",
     "final_bearer_check, false",
     "final_bearer_check, true"
   })
   void finalDispatchAuthorizationUsesExactClaimActorEvidenceAndBudgetBeforeHandoff(
       String refusalPoint, boolean provedClaimExpiry) throws Exception {
     boolean authorized = "authorized".equals(refusalPoint);
+    boolean atBearerCutoff = "authorization_at_bearer_cutoff".equals(refusalPoint);
     UUID account = UUID.randomUUID(),
         subscription = UUID.randomUUID(),
         requestId = UUID.randomUUID(),
@@ -1660,7 +1663,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
                 .AccountHostingFirstInvoicePaymentRepository.CommandClaim.class);
     when(payments.claimCommand(dispatch, account, transportBudget, bearerExpiry)).thenReturn(claim);
     var exactRefusal = mock(ClaimTransportBudgetRefused.class);
-    var billingRefusalSample = bearerExpiry.minusMillis(1);
+    var billingRefusalSample = atBearerCutoff ? bearerExpiry : bearerExpiry.minusMillis(1);
     when(exactRefusal.observedAtFor(claim)).thenReturn(billingRefusalSample);
     when(payments.requireClaimTransportAvailable(dispatch, claim, account, transportBudget))
         .thenAnswer(call -> {
@@ -1683,7 +1686,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
               .doNothing()
               .when(actors)
               .requireCurrentOriginalToken(actor);
-      case "authorization" ->
+      case "authorization", "authorization_at_bearer_cutoff" ->
           org.mockito.Mockito.doThrow(originalRefusal)
               .when(payments)
               .authorizeClaimedDispatch(
@@ -1734,7 +1737,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
           return handoff;
         });
 
-    if (authorized || (provedClaimExpiry && !preserveAfterNoSend)) {
+    if (authorized || (provedClaimExpiry && !preserveAfterNoSend && !atBearerCutoff)) {
       var result =
           service.confirm(
               "bearer",
@@ -1750,15 +1753,20 @@ class AccountHostingFirstInvoicePaymentServiceTest {
         assertThat(result.clientSecret()).isNull();
       }
     } else {
-      assertThatThrownBy(() ->
+      var refusal =
+          assertThatThrownBy(() ->
               service.confirm(
                   "bearer",
                   subscription,
                   requestId,
                   expectedRowVersion,
                   evidenceId,
-                  acceptedTupleDigest))
-          .isSameAs(originalRefusal);
+                  acceptedTupleDigest));
+      if (atBearerCutoff) {
+        refusal.isExactlyInstanceOf(VerificationException.class);
+      } else {
+        refusal.isSameAs(originalRefusal);
+      }
     }
 
     verify(payments)
@@ -1788,7 +1796,7 @@ class AccountHostingFirstInvoicePaymentServiceTest {
     if (authorized || "final_bearer_check".equals(refusalPoint)) {
       finalAuthorization.verify(actors).requireCurrentOriginalToken(actor);
     } else {
-      verify(actors, times(provedClaimExpiry && !preserveAfterNoSend ? 2 : 1))
+      verify(actors, times(provedClaimExpiry && !preserveAfterNoSend && !atBearerCutoff ? 2 : 1))
           .requireCurrentOriginalToken(actor);
     }
     if (authorized) {

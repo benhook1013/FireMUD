@@ -1797,6 +1797,67 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   }
 
   @Test
+  void originResolutionCannotClaimAfterPermitExpiresUnderCustodyLock() throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var origin = prepareControlledOrigin(source);
+    var before = CLOCK.instant();
+    var clock = mock(Clock.class);
+    var stepped = new AtomicBoolean();
+    var permitExpiry = new AtomicReference<java.time.Instant>();
+    when(clock.instant())
+        .thenAnswer(ignored -> stepped.get() ? permitExpiry.get().plusMillis(1) : before);
+    when(clock.millis()).thenAnswer(ignored -> clock.instant().toEpochMilli());
+    var permitOwner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            fixture.dsl(), ownerClient, catalog, clock, tags);
+    var permit =
+        permitOwner.beginOriginObservation(origin.request(), before.plusSeconds(3).toEpochMilli());
+    permitExpiry.set(permit.deadline());
+    long callerDeadline = before.plusSeconds(5).toEpochMilli();
+    assertThat(permit.deadline().plusMillis(1))
+        .isBefore(java.time.Instant.ofEpochMilli(callerDeadline));
+    var refusal =
+        new AccountCapacityOriginResolution(
+            origin.request(),
+            AccountCapacityOriginResolution.Status.NO_ACCEPT_RETAINED,
+            null,
+            UUID.randomUUID());
+    assertThat(before).isBefore(refusal.continuationPolicy().deadline());
+    String imageQuery =
+        "SELECT to_jsonb(o)::text, xmin::text FROM game_session_original_new_capacity_origin o"
+            + " WHERE admission_attempt_id=?";
+    UUID attempt = origin.request().admissionAttemptId();
+    var original = fixture.dsl().fetchSingle(imageQuery, attempt);
+    var afterLock =
+        new DefaultExecuteListener() {
+          @Override
+          public void executeEnd(ExecuteContext context) {
+            String statement = context.sql();
+            if (statement != null
+                && statement.contains("SELECT owner_instance_id,executor_fence FROM")
+                && statement.contains("game_session_region_runtime_status")
+                && statement.endsWith("FOR UPDATE")
+                && stepped.compareAndSet(false, true)) {
+              assertThat(clock.instant()).isAfter(permit.deadline());
+            }
+          }
+        };
+    var observed = DSL.using(fixture.dsl().configuration().deriveAppending(afterLock));
+    var owner =
+        new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+            observed, ownerClient, catalog, clock, tags);
+    assertThatThrownBy(() -> owner.receiveOriginResolution(refusal, permit, callerDeadline))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(stepped).isTrue();
+    assertThat(fixture.dsl().fetchSingle(imageQuery, attempt)).isEqualTo(original);
+    assertThat(admin.hget(ascii(origin.redisKey()), ascii("state"))).containsExactly(ascii("OPEN"));
+    assertThat(fixture.dsl().fetchCount(DSL.table("game_session_original_new_capacity_execution")))
+        .isZero();
+  }
+
+  @Test
   void originRecoveryUsesTheTwoBackgroundSlotsAndTheFourOperationCeiling() throws Exception {
     repairAccountMember();
     bridge(false);

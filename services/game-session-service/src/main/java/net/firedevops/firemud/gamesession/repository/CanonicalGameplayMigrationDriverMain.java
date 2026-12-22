@@ -190,11 +190,12 @@ public final class CanonicalGameplayMigrationDriverMain {
           + " JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE "
           + USER_SCHEMA_FILTER
           + " ORDER BY n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid)";
+  // The full trigger definition includes WHEN and resolves both OLD and NEW references.
   private static final String TRIGGER_INVENTORY_SQL =
       "SELECT jsonb_build_object('schema', n.nspname, 'relation', c.relname, 'name', t.tgname,"
           + " 'definition', pg_catalog.pg_get_triggerdef(t.oid, true), 'enabled', t.tgenabled::text,"
           + " 'internal', t.tgisinternal, 'constraint', t.tgconstraint::regclass::text,"
-          + " 'arguments', encode(t.tgargs, 'hex'), 'when', pg_catalog.pg_get_expr(t.tgqual, t.tgrelid, true),"
+          + " 'arguments', encode(t.tgargs, 'hex'),"
           + " 'function', t.tgfoid::regprocedure::text)::text FROM pg_catalog.pg_trigger t"
           + " JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid"
           + " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE "
@@ -219,10 +220,8 @@ public final class CanonicalGameplayMigrationDriverMain {
           + " ORDER BY e.extname";
 
   /*
-   * This source cut is intentionally the complete packaged Game Session migration directory
-   * (V1-V15, V20-V34, V34.1, V34.2, and
-   * V34.3__canonical_initial_admission_intent_request_id_width.sql) plus the three common-saga
-   * migrations (V1000-V1002). Flyway computes checksums from those packaged SQL resources and
+   * This source cut pins the complete packaged Game Session and Common Saga migration inventory.
+   * Flyway computes checksums from those packaged SQL resources and
    * validates the applied schema history against them; no filesystem, callback, or additional
    * migration location is accepted.
    */
@@ -459,8 +458,7 @@ public final class CanonicalGameplayMigrationDriverMain {
     requireCompletePackagedMigrationSources(migrationSourceInventory(flyway));
   }
 
-  private static void requireCompletePackagedMigrationSources(
-      List<MigrationSourceIdentity> migrations) {
+  static void requireCompletePackagedMigrationSources(List<MigrationSourceIdentity> migrations) {
     if (migrations.size() != EXPECTED_MIGRATION_SCRIPTS.size()
         || migrations.stream()
             .anyMatch(migration ->
@@ -515,9 +513,107 @@ public final class CanonicalGameplayMigrationDriverMain {
         Map.entry("34.1", "V34.1__canonical_gameplay_integrity_guards.sql"),
         Map.entry("34.2", "V34.2__canonical_gameplay_runtime_update_and_identifier_guards.sql"),
         Map.entry("34.3", "V34.3__canonical_initial_admission_intent_request_id_width.sql"),
+        Map.entry("35", "V35__start_session_operator_owner_attempt.sql"),
+        Map.entry("37", "V37__start_session_template_association_pin.sql"),
+        Map.entry("38", "V38__start_session_launch_descriptor_pin.sql"),
+        Map.entry("39", "V39__canonical_initial_admission_fresh_scope_guard.sql"),
+        Map.entry("40", "V40__canonical_authored_world_source_provenance.sql"),
         Map.entry("1000", "V1000__create_saga_schema.sql"),
         Map.entry("1001", "V1001__saga_instance_table.sql"),
-        Map.entry("1002", "V1002__saga_step_table.sql"));
+        Map.entry("1002", "V1002__saga_step_table.sql"),
+        Map.entry("1003", "V1003__fresh_tenant_complete_creation_evidence.sql"),
+        Map.entry("1004", "V1004__canonical_catalog_complete_policy_evidence.sql"),
+        Map.entry("1005", "V1005__canonical_launch_exact_catalog_identity.sql"),
+        Map.entry("1006", "V1006__canonical_initial_admission_terminal_protection.sql"),
+        Map.entry("1010", "V1010__canonical_run_owned_fixture_launch_provenance.sql"),
+        Map.entry(
+            "1011", "V1011__canonical_launch_and_terminal_protection_history_safe_guards.sql"),
+        Map.entry("1011.1", "V1011.1__canonical_human_launch_policy_provenance.sql"),
+        Map.entry("1012", "V1012__initial_gameplay_login_coordination_journal.sql"),
+        Map.entry("1013", "V1013__retained_original_start_session_authored_core.sql"),
+        Map.entry("1015", "V1015__canonical_roster_reference_owner.sql"),
+        Map.entry("1017", "V1017__canonical_roster_retirement_observation.sql"),
+        Map.entry("1020", "V1020__player_created_roster_reference.sql"),
+        Map.entry("1021", "V1021__canonical_roster_recovery_attempt_scheduling.sql"),
+        Map.entry("1022", "V1022__canonical_roster_binary_safe_recovery_guard.sql"),
+        Map.entry("1025", "V1025__canonical_account_issuer_identity.sql"),
+        Map.entry("1026", "V1026__binding_local_account_member_repair.sql"),
+        Map.entry("1027", "V1027__canonical_account_admission_fence_intent.sql"),
+        Map.entry("1028", "V1028__canonical_tenant_gameplay_tag_mapping.sql"),
+        Map.entry("1029", "V1029__canonical_account_closed_barrier_receipt.sql"),
+        Map.entry("1030", "V1030__canonical_issuer_layout_bootstrap_intent.sql"),
+        Map.entry("1031", "V1031__canonical_issuer_partition_build_plan.sql"),
+        Map.entry("1032", "V1032__canonical_issuer_bootstrap_member_operation.sql"),
+        Map.entry("1033", "V1033__canonical_issuer_bootstrap_coverage.sql"),
+        Map.entry("1034", "V1034__canonical_issuer_binding_local_operation.sql"),
+        Map.entry("1035", "V1035__canonical_gameplay_first_new_abort_source.sql"),
+        Map.entry("1036", "V1036__canonical_issuer_first_new_release_proof.sql"),
+        Map.entry("1037", "V1037__single_first_new_issuer_release_guard.sql"),
+        Map.entry("1038", "V1038__canonical_issuer_partition_physical_retirement.sql"),
+        Map.entry("1038.1", "V1038.1__retained_first_new_abort_cleanup_account_control.sql"),
+        Map.entry("1038.2", "V1038.2__canonical_issuer_local_anchor_source_event_pair.sql"),
+        Map.entry("1038.3", "V1038.3__canonical_issuer_stale_bootstrap_supersession.sql"),
+        Map.entry("1038.4", "V1038.4__issuer_partition_mutation_head_lineage.sql"),
+        Map.entry("1039", "V1039__initial_admission_pending_account_protection.sql"),
+        Map.entry("1040", "V1040__canonical_human_runtime_completion.sql"),
+        Map.entry("1040.1", "V1040.1__retained_protected_initial_admission_abort.sql"),
+        Map.entry("1040.2", "V1040.2__protected_abort_retains_original_no_prior_origin.sql"),
+        Map.entry("1040.3", "V1040.3__protected_closed_abort_retains_immutable_origin.sql"),
+        Map.entry("1040.4", "V1040.4__human_completion_exact_original_launch_binding.sql"),
+        Map.entry("1040.5", "V1040.5__current_issuer_local_operation_membership.sql"),
+        Map.entry("1040.6", "V1040.6__issuer_bootstrap_membership_frozen_columns.sql"),
+        Map.entry("1041", "V1041__canonical_region_runtime_owner.sql"),
+        Map.entry("1042", "V1042__canonical_region_session_binding_bridge_ack.sql"),
+        Map.entry("1043", "V1043__region_timeline_canonical_binding_ref_bound.sql"),
+        Map.entry("1044", "V1044__canonical_human_binding_decision_runtime_fence.sql"),
+        Map.entry("1044.1", "V1044.1__retained_region_bridge_abort_source.sql"),
+        Map.entry("1044.2", "V1044.2__region_executor_and_human_runtime_fence.sql"),
+        Map.entry("1045", "V1045__canonical_issuer_binding_local_acknowledgement.sql"),
+        Map.entry("1046", "V1046__canonical_issuer_live_admission_control.sql"),
+        Map.entry("1047", "V1047__canonical_initial_account_admission_barrier.sql"),
+        Map.entry("1047.1", "V1047.1__issuer_admission_retained_evidence_guards.sql"),
+        Map.entry("1047.2", "V1047.2__issuer_admission_live_control_guards.sql"),
+        Map.entry("1047.3", "V1047.3__issuer_local_ack_counter_scope_comment.sql"),
+        Map.entry("1048", "V1048__canonical_original_new_candidate_installation.sql"),
+        Map.entry("1049", "V1049__canonical_original_new_final_admission_receipt.sql"),
+        Map.entry("1050", "V1050__canonical_original_new_final_runtime_fence.sql"),
+        Map.entry("1050.1", "V1050.1__final_human_runtime_completion_lower_bound.sql"),
+        Map.entry("1050.1.1", "V1050.1.1__required_issuer_obligation_delete_refusal.sql"),
+        Map.entry("1050.2", "V1050.2__original_new_abandonment.sql"),
+        Map.entry("1050.3", "V1050.3__original_new_negative_issuer_settlement.sql"),
+        Map.entry("1050.4", "V1050.4__installed_bootstrap_negative_issuer_cleanup.sql"),
+        Map.entry("1050.5", "V1050.5__restore_issuer_retirement_physical_mutation_lineage.sql"),
+        Map.entry("1050.6", "V1050.6__issuer_retirement_pending_insert_guard.sql"),
+        Map.entry("1051", "V1051__player_created_region_bridge_origin.sql"),
+        Map.entry("1051.1", "V1051.1__bound_first_new_abort_guard_join_planning.sql"),
+        Map.entry("1052", "V1052__direct_text_authenticated_lobby.sql"),
+        Map.entry("1053", "V1053__enforce_tenant_public_realm_cardinality.sql"),
+        Map.entry("1054", "V1054__initial_playtest_lifecycle_preparation.sql"),
+        Map.entry("1055", "V1055__current_private_playtest_preparation.sql"),
+        Map.entry("1056", "V1056__private_fresh_catalog_preparation.sql"),
+        Map.entry("1057", "V1057__game_session_owner_runtime_family_catalog.sql"),
+        Map.entry("1058", "V1058__game_session_catalog_view_options.sql"),
+        Map.entry("1059", "V1059__private_lifecycle_preparation_after_catalog_allocation.sql"),
+        Map.entry("1060", "V1060__private_catalog_lifecycle_revisions.sql"),
+        Map.entry("1061", "V1061__private_fresh_runtime_identity_allocation.sql"),
+        Map.entry("1062", "V1062__private_preparation_source_protection.sql"),
+        Map.entry("1063", "V1063__original_new_tenant_capacity_execution.sql"),
+        Map.entry("1065", "V1065__original_new_capacity_owner_transfer_fencing.sql"),
+        Map.entry("1065.0.13", "V1065.0.13__qualify_capacity_send_and_region_transfer_custody.sql"),
+        Map.entry("1065.1", "V1065.1__original_new_capacity_origin_custody.sql"),
+        Map.entry("1065.2", "V1065.2__account_fence_historical_final_observation.sql"),
+        Map.entry("1066", "V1066__original_new_admitted_logout_intent.sql"),
+        Map.entry("1066.1", "V1066.1__transferred_capacity_origin_recovery.sql"),
+        Map.entry("1067", "V1067__retain_ordinary_world_stop_dispatch.sql"),
+        Map.entry("1070", "V1070__game_session_run_owned_fixture_initial_admission.sql"),
+        Map.entry("1071", "V1071__run_owned_fixture_preseeded_only_catalog.sql"),
+        Map.entry("1071.1", "V1071.1__enforce_canonical_fixture_lifecycle_request_bytes.sql"),
+        Map.entry("1071.2", "V1071.2__protect_remote_followup_result_receipts.sql"),
+        Map.entry("1071.3", "V1071.3__game_session_run_owned_fixture_draining.sql"),
+        Map.entry("1072", "V1072__run_owned_fixture_region_world_source_kind.sql"),
+        Map.entry("1073", "V1073__run_owned_fixture_binding_runtime_fence.sql"),
+        Map.entry("1074", "V1074__run_owned_fixture_completion_version_floor.sql"),
+        Map.entry("1074.1", "V1074.1__index_gameplay_admission_pointer_event_tenant_lookup.sql"));
   }
 
   private static List<MigrationSourceIdentity> migrationSourceInventory(Flyway flyway) {
@@ -567,7 +663,7 @@ public final class CanonicalGameplayMigrationDriverMain {
     return script.substring(separator + 1);
   }
 
-  private static PhysicalSchemaSnapshot readPhysicalSchemaSnapshot(DataSource dataSource) {
+  static PhysicalSchemaSnapshot readPhysicalSchemaSnapshot(DataSource dataSource) {
     try (Connection connection = dataSource.getConnection()) {
       connection.setReadOnly(true);
       connection.setAutoCommit(false);
@@ -1081,7 +1177,7 @@ public final class CanonicalGameplayMigrationDriverMain {
 
   record MigrationSourceIdentity(String version, String script, String type, Integer checksum) {}
 
-  private record PhysicalSchemaSnapshot(
+  record PhysicalSchemaSnapshot(
       List<String> schemas,
       List<String> relations,
       List<String> columns,
@@ -1095,7 +1191,7 @@ public final class CanonicalGameplayMigrationDriverMain {
       List<String> triggers,
       List<String> policies,
       List<String> extensions) {
-    private PhysicalSchemaSnapshot {
+    PhysicalSchemaSnapshot {
       schemas = List.copyOf(schemas);
       relations = List.copyOf(relations);
       columns = List.copyOf(columns);
