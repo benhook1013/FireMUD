@@ -141,9 +141,9 @@ public final class EntityPreseededActorAssignmentReceiptClient
   private static void requireRequest(ReadPreseededActorAssignmentReceiptRequest request) {
     if (request == null
         || request.getSerializedSize() > MAX_WIRE_BYTES
-        || request.getSchemaVersion() != 1
         || !request.getUnknownFields().asMap().isEmpty()
         || !request.hasExpectedTarget()
+        || request.getSchemaVersion() != (request.getExpectedTarget().hasFixturePolicySeal() ? 2 : 1)
         || !request.getExpectedTarget().getUnknownFields().asMap().isEmpty()
         || !isCanonicalNonNilUuid(request.getAssignmentUuid())
         || !isCanonicalNonNilUuid(request.getCanonicalAccountUuid())

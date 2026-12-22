@@ -369,13 +369,24 @@ def prove_held_clients(scope, gateway, proxy, gs):
     )
     source = read_json(scope.root / "authored-source-owner-receipt.json")["sourceEvidence"]
     selector = f"{source['tenantSlug']}/{source['worldSlug']}"
+    actor_grant = None
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+        from kind_installed_actor_assignment import authorize_installed_fixture_actor
+
+        actor_grant = authorize_installed_fixture_actor(scope, post_open_read_seconds)
     # The authenticated route reports its canonical hold before the PLAY owner is enabled.
     plan = [
         ("WORLDS", ["OK WORLDS"], "WORLDS"),
         # One LOGIN must finish its repeated protected owner readbacks on the hosted runner.
         ("LOGIN demo@example.com swordfish", ["OK LOGIN"], "LOGIN", 100),
-        (f"PLAY {selector}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"),
     ]
+    if actor_grant:
+        plan.extend([
+            ("WORLDS", ["OK WORLDS"], "WORLDS"),
+            (f"REALMS {selector}", ["OK REALMS"], "REALMS"),
+            (f"JOIN {selector}", ["OK JOIN"], "JOIN", 65),
+        ])
+    plan.append((f"PLAY {selector}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"))
     rounds = []
     fixture_websocket_probe(
         scope,
@@ -390,6 +401,11 @@ def prove_held_clients(scope, gateway, proxy, gs):
     post_open_read_seconds(20)
     if rounds[-1]["response"] != "ERROR ADMISSION_UNAVAILABLE Canonical gameplay admission unavailable":
         raise ValueError("Protected PLAY did not return its exact held admission refusal")
+    if actor_grant:
+        from kind_installed_actor_assignment import read_installed_fixture_actor
+
+        write_json(scope.root / "installed-actor-placement-receipt.json",
+                   read_installed_fixture_actor(scope, actor_grant, post_open_read_seconds))
     print(
         "Installed held WebSocket proof: " + ", ".join(f"{entry['label']} {entry['latencyMs']}ms" for entry in rounds),
         file=sys.stderr,
@@ -671,6 +687,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 coordinate=bind_coordination,
                 held_login_storage=True,
                 issuer_backing=backing,
+                include_actor_placement=os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true",
                 after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
             )
     finally:

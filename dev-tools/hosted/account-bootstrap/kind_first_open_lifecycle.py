@@ -230,9 +230,15 @@ def read_committed_first_open(read_sql, operation_id: UUID, installation_digest:
     return operation, installation_digest, "committed"
 
 
-def first_open_owner_families(owner, source_id):
+def first_open_owner_families(owner, source_id, *, include_actor_placement=False):
     """Declare only the families covered by the restricted first-OPEN cleanup operations."""
+    families = _FAMILIES[owner]
     operation, acknowledgement, retention = _CLEANUP[owner]
+    if owner == _WORLD and include_actor_placement:
+        families = {**families, "character_location": "S3"}
+        operation = "world-cleanup-run-owned-fixed-preset/v2"
+        acknowledgement = "world-run-owned-fixed-preset-cleanup-ack/v2"
+        retention = "world-run-owned-fixed-preset-retain-fenced-placement/v2"
     return [
         {
             "familyId": family, "catalogSourceId": source_id, "replacementClass": replacement,
@@ -241,7 +247,7 @@ def first_open_owner_families(owner, source_id):
                 "acknowledgement": acknowledgement, "retention": retention,
             },
         }
-        for family, replacement in sorted(_FAMILIES[owner].items())
+        for family, replacement in sorted(families.items())
     ]
 
 

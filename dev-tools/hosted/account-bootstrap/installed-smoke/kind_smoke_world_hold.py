@@ -25,11 +25,11 @@ from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_serial_hold import current_read_deadline, current_read_seconds, terminal_read_seconds
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, CATALOG_OUTPUT_CLAIM, ENTITY_WRITER_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
 from kind_smoke_fence_http import read_fence_status
-from kind_smoke_scope import DOCKER_ARGV_PREFIX
+from kind_smoke_scope import ACTOR_OWNER_PATH, DOCKER_ARGV_PREFIX, ENTITY_WRITER_PATH
 from kind_world_socket_backing import (
     NODE_SOCKET_DIR,
     SOCKET_NAME,
@@ -161,7 +161,7 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
-    issuer_backing=None,
+    issuer_backing=None, include_actor_placement=False,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -402,9 +402,10 @@ def hold_installed_world(
             ]
             return pod
 
-        owner_pods = {
-            name: pod_for(name) for name in ("account-service", "game-session-service", "account-jwt-materializer")
-        }
+        materialized_workloads = ["account-service", "game-session-service", "account-jwt-materializer"]
+        if include_actor_placement:
+            materialized_workloads.append("entity-management-service")
+        owner_pods = {name: pod_for(name) for name in materialized_workloads}
         reference_fields = {
             "secret": ("Secret", "secretName"),
             "configMap": ("ConfigMap", "name"),
@@ -480,7 +481,21 @@ def hold_installed_world(
             f"{signer_location}/current.key": signer_digest,
         }
         assert mounted_file_digests(node_exec, files) == files
-        return {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
+        observed = {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
+        if include_actor_placement:
+            assignments = backing("game-session-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM)
+            assert backing("entity-management-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM) == assignments
+            writer = backing("entity-management-service", ENTITY_WRITER_PATH, ENTITY_WRITER_CLAIM)
+            actor_claims = {ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM}
+            actor_mounts = {(workload, path, resource[2]) for (workload, path), resource in pod_mounts.items()
+                            if resource[0] == "PersistentVolumeClaim" and resource[2] in actor_claims}
+            assert actor_mounts == {
+                ("game-session-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM),
+                ("entity-management-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM),
+                ("entity-management-service", ENTITY_WRITER_PATH, ENTITY_WRITER_CLAIM),
+            }
+            observed.update(actorAssignmentBacking=assignments, entityWriterBacking=writer)
+        return observed
 
     def observe_application_endpoints(items, lineage):
         by_uid = {obj["metadata"]["uid"]: obj for key, obj in items.items() if key[:2] == ("Pod", "dev")}
@@ -739,7 +754,9 @@ def hold_installed_world(
                             "digest": source["catalogDigest"],
                         }
                     ],
-                    families=first_open_owner_families(service, identifier),
+                    families=first_open_owner_families(
+                        service, identifier, include_actor_placement=include_actor_placement,
+                    ),
                 )
             else:
                 payload.update(ownership="NO_INSTANCE_STATE", ownerId="", catalogSources=[], families=[])
@@ -799,7 +816,10 @@ def hold_installed_world(
         declared_bytes = encoded(declarations)
         (root / "qualified-first-open-declarations.json").write_bytes(declared_bytes)
         stages = tuple(authored.values())
-        manifest = InstalledPlayManifest(stages[:-1], stages[-1], {}, request, first_open_only=True)
+        manifest = InstalledPlayManifest(
+            stages[:-1], stages[-1], {}, request, first_open_only=True,
+            include_actor_placement=include_actor_placement,
+        )
         pins = {k: world_socket[k] for k in ("nodeUid", "pvUid", "claimUid")}
         pins.update(
             namespaceUid=owner_input["namespaceUid"], worldUid=lineage[("active", "world-management-service")][0]

@@ -7,12 +7,17 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.testing.AuthoringFixtures;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient.FixtureStartRegion;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
@@ -137,6 +142,88 @@ class CanonicalRegionBootstrapAssignmentResolverTest {
     assertThat(resolved.lifecycleAssignment().lifecycleEpoch())
         .isEqualTo(activeEvidence.lifecycleEpoch());
     verify(lifecycleClient).read(request);
+  }
+
+  @Test
+  void fixtureInitialLocationRequiresIndependentExactStarterTopology() {
+    var initialClient = mock(CanonicalInitialPlayerLocationClient.class);
+    var base = initialLocationRegionResponse(initialLocationRequest, activeEvidence);
+    var fixtureRequest = initialLocationRequest.toBuilder().setSchemaVersion(3).build();
+    var fixtureEvidence =
+        new WorldRunOwnedFixtureLifecycleEvidence(
+            request,
+            request.expectedReleaseAttestationDigest(),
+            activeEvidence.preparationInputDigest(),
+            "ACTIVE",
+            activeEvidence.lifecycleEpoch(),
+            activeEvidence.rowVersion());
+    var response =
+        base.toBuilder()
+            .setSchemaVersion(2)
+            .clearLifecycle()
+            .setFixtureLifecycleEvidence(ByteString.copyFrom(fixtureEvidence.canonicalBytes()))
+            .build();
+    var deadline = Deadline.after(5, TimeUnit.SECONDS);
+    var topology =
+        new FixtureStartRegion(
+            fixtureEvidence,
+            response.getPrivateWorldInstanceKey(),
+            response.getObservedRuntimeRoomKey(),
+            uuid(response.getPlacementResult().getStartLocation().getRoomTemplateUuid()),
+            CANONICAL_REGION_ID,
+            OPERATIONAL_REGION_ID);
+    when(initialClient.readInitialPlayerLocationRegion(fixtureRequest, deadline))
+        .thenReturn(response);
+    when(lifecycleClient.readRunOwnedFixtureStartRegion(
+            request, fixtureEvidence.lifecycleEpoch(), deadline))
+        .thenReturn(topology);
+    var placementResolver =
+        new CanonicalInitialPlayerLocationRegionResolver(initialClient, resolver);
+
+    var resolved = placementResolver.resolve(fixtureRequest, deadline);
+
+    assertThat(resolved.runOwnedFixture()).isTrue();
+    assertThat(resolved.canonicalRegionInstanceId()).isEqualTo(CANONICAL_REGION_ID);
+    assertThat(resolved.operationalRegionId()).isEqualTo(OPERATIONAL_REGION_ID);
+    verify(lifecycleClient)
+        .readRunOwnedFixtureStartRegion(request, fixtureEvidence.lifecycleEpoch(), deadline);
+
+    for (var changed :
+        java.util.List.of(
+            new FixtureStartRegion(
+                fixtureEvidence,
+                topology.worldInstanceId(),
+                topology.runtimeRoomInstanceId(),
+                topology.roomTemplateId(),
+                CANONICAL_REGION_ID,
+                UNKNOWN_REGION_ID),
+            new FixtureStartRegion(
+                fixtureEvidence,
+                topology.worldInstanceId(),
+                topology.runtimeRoomInstanceId() + 1,
+                topology.roomTemplateId(),
+                CANONICAL_REGION_ID,
+                OPERATIONAL_REGION_ID),
+            new FixtureStartRegion(
+                new WorldRunOwnedFixtureLifecycleEvidence(
+                    request,
+                    fixtureEvidence.fixtureProvenanceDigest(),
+                    fixtureEvidence.preparationInputDigest(),
+                    "ACTIVE",
+                    fixtureEvidence.lifecycleEpoch(),
+                    fixtureEvidence.rowVersion() + 1),
+                topology.worldInstanceId(),
+                topology.runtimeRoomInstanceId(),
+                topology.roomTemplateId(),
+                CANONICAL_REGION_ID,
+                OPERATIONAL_REGION_ID))) {
+      when(lifecycleClient.readRunOwnedFixtureStartRegion(
+              request, fixtureEvidence.lifecycleEpoch(), deadline))
+          .thenReturn(changed);
+      assertThatThrownBy(() -> placementResolver.resolve(fixtureRequest, deadline))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("changed during independent topology revalidation");
+    }
   }
 
   @Test

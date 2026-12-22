@@ -1,6 +1,7 @@
 """Boot native World against the authored-source receipt and private socket backing."""
 
 import json
+import os
 import secrets
 import sys
 
@@ -41,7 +42,7 @@ def stage_world(repo, root, head):
     require(
         migrations["fresh"]
         and migrations["postgresPodUid"] == installed_db["podUid"]
-        and migrations["ownerMigrations"].get(name) == "1070.7",
+        and migrations["ownerMigrations"].get(name) == "1070.9",
         "World owner migration receipt differs from the installed Postgres pod",
     )
     runtime_ref_value = runtime_ref(root, ctr, "world", head)
@@ -138,9 +139,12 @@ def stage_world(repo, root, head):
         ),
         "FIREMUD_SERVICES_GAME_DESIGN_SERVICE": "game-design-service:6565",
         "FIREMUD_SERVICES_GAME_SESSION_SERVICE": "game-session-service:6565",
+        "FIREMUD_SERVICES_ENTITY_MANAGEMENT_SERVICE": "entity-management-service:6565",
         "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH": "/app/run-owned-initial-admission-capability.json",
         "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH": "/app/run-owned-authored-world-source/source-receipt.json",
     }
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+        extra["FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"] = "true"
     env.extend({"name": key, "value": value} for key, value in extra.items())
     source_container.update(name=name, image=runtime_ref_value, env=env)
     source_container["securityContext"].update(

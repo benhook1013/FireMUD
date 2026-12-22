@@ -386,7 +386,37 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
         || !matchesFixtureRequest(request, association)) {
       return Optional.empty();
     }
-    var lifecycle = readFixtureLifecycleEvidence(request, association, true);
+    return fixturePlacementTopology(
+        association, readFixtureLifecycleEvidence(request, association, true), expectedLifecycleEpoch);
+  }
+
+  /** Observes the exact fixture placement selectors before the writable owner rechecks them. */
+  public Optional<FixturePlacementTopology> readFixturePlacementTopology(
+      WorldCanonicalInstanceLifecycleEvidence.Request request, long expectedLifecycleEpoch) {
+    Objects.requireNonNull(request, "request");
+    if (expectedLifecycleEpoch <= 0) {
+      throw new IllegalArgumentException("Expected fixture lifecycle epoch must be positive");
+    }
+    requireNoActiveTransaction("World fixture placement topology read");
+    return Objects.requireNonNull(
+        transaction.execute(status ->
+            readFixturePlacementTopologyInSnapshot(request, expectedLifecycleEpoch)));
+  }
+
+  Optional<FixturePlacementTopology> readFixturePlacementTopologyInSnapshot(
+      WorldCanonicalInstanceLifecycleEvidence.Request request, long expectedLifecycleEpoch) {
+    requireReadOnlyRepeatableReadOwnerTransaction();
+    var snapshot = readRunOwnedFixtureSnapshotInCurrentOwnerTransaction(request);
+    return snapshot == null
+        ? Optional.empty()
+        : fixturePlacementTopology(
+            snapshot.association(), snapshot.lifecycle(), expectedLifecycleEpoch);
+  }
+
+  private Optional<FixturePlacementTopology> fixturePlacementTopology(
+      WorldCanonicalInstanceAssociation association,
+      WorldRunOwnedFixtureLifecycleEvidence lifecycle,
+      long expectedLifecycleEpoch) {
     if (lifecycle == null
         || !"ACTIVE".equals(lifecycle.lifecycleStatus())
         || expectedLifecycleEpoch != lifecycle.lifecycleEpoch()) {
@@ -420,7 +450,14 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
       long roomRowId,
       long runtimeRoomInstanceId,
       UUID canonicalRegionId,
-      UUID operationalRegionId) {}
+      UUID operationalRegionId) {
+    RoomTemplateRef startLocation() {
+      return new RoomTemplateRef(
+          lifecycle.request().canonicalTenantId(),
+          lifecycle.request().canonicalVersionId(),
+          roomTemplateId);
+    }
+  }
 
   boolean matchesFixtureRequest(
       WorldCanonicalInstanceLifecycleEvidence.Request request,

@@ -56,6 +56,51 @@ class RunOwnedPreseededActorAssignmentCapabilityTest {
   }
 
   @Test
+  void fixtureGrantRequiresDedicatedActionAndCannotImpersonatePublication() {
+    var old = request();
+    var target = old.expectedTarget();
+    var seal =
+        new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+            REALM_UUID, "sha256:" + target.frozenPolicyDigest());
+    var fixtureTarget =
+        new PreseededActorAssignmentExpectedTarget(
+            target.canonicalTenantUuid(),
+            target.realmUuid(),
+            target.worldSlug(),
+            target.realmSlug(),
+            target.gameInstanceId(),
+            target.catalogRevision(),
+            target.canonicalVersionUuid(),
+            target.frozenPolicyDigest(),
+            target.playableStateNamespaceId(),
+            null,
+            target.playableStateScope(),
+            seal);
+    var fixture =
+        new PreseededActorAssignmentRequest(
+            old.assignmentUuid(), old.canonicalAccountUuid(), old.corePayload(), fixtureTarget);
+    String grant =
+        validJson()
+            .replace(
+                "firemud.run-owned-preseeded-actor-assignment.v3",
+                "firemud.run-owned-preseeded-actor-assignment.v4")
+            .replace("PRESEEDED_ACTOR_ASSIGNMENT", "INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT")
+            .replace(
+                "\"publishedReleaseBundleRef\": \"release-bundle/test\"",
+                "\"fixturePolicySeal\": {\"operationUuid\": \""
+                    + seal.operationUuid()
+                    + "\", \"evidenceDigest\": \""
+                    + seal.evidenceDigest()
+                    + "\"}")
+            .replace(old.mutationIntentDigest(), fixture.mutationIntentDigest());
+    assertThat(parse(grant).matchesRequest(fixture)).isTrue();
+    assertThat(parse(grant).matchesRequest(old)).isFalse();
+    assertInvalid(
+        grant.replace(
+            "INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT", "PRESEEDED_ACTOR_ASSIGNMENT"));
+  }
+
+  @Test
   void permitsFullReleaseReferenceBoundWithoutRelaxingTargetValidation() {
     for (int length : new int[] {257, 1024}) {
       PreseededActorAssignmentRequest longReleaseRef =

@@ -26,6 +26,7 @@ from kind_first_open_storage import (
     first_open_storage_environment,
     stage_first_open_game_session_storage,
 )
+from kind_installed_issuer_layout import ISSUER_DATABASE_SECRET, issuer_database_reference
 from kind_installed_play_manifest import (
     _stage_account,
     installed_fixture_websocket_environment,
@@ -36,9 +37,10 @@ from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_PATH,
 from kind_receiver_deployments import _mount_catalog_output, catalog_capture_environment, stage_protected_pod_uid
 from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
 from kind_receiver_staging import exact_staged_receiver, receiver_pod_cohort, wait_for_staged_receivers
-from kind_shared_backing import ACCOUNT_SIGNER_READER_GID, CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import ACCOUNT_SIGNER_READER_GID, ACTOR_CAPABILITY_CLAIM, CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
 from kind_smoke_catalog_provenance import PRIOR_ABSENCE_PROBE
+from kind_smoke_scope import ACTOR_OWNER_PATH
 
 os.umask(0o077)
 fixture = runpy.run_path(str(repo / "dev-tools/smoke/pre-v1-signer-fixtures.py"))
@@ -58,6 +60,7 @@ stage = AccountApiProjectionStage(
 )
 roots = home / "keys"
 jwks_uri = "https://account-service:443/.well-known/jwks.json"
+issuer_bootstrap_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true"
 
 
 def run(command, raw=None, *, timeout=25):
@@ -245,6 +248,8 @@ def apply_receivers():
             )
         else:
             env["FIREMUD_SERVICES_ACCOUNT_SERVICE"] = "account-service:6565"
+            if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+                env["FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"] = "true"
         references = receiver_coordination_reference(workload)
         cred = references["valueFrom"]["secretKeyRef"]
         objects.append(
@@ -270,6 +275,8 @@ def apply_receivers():
                 FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REQUEST_DIGEST_KEYRING_PATH="/var/run/secrets/firemud/request-digest",
                 FIREMUD_ACCOUNT_RESPONSE_ENVELOPE_KEYRING_PATH="/var/run/secrets/firemud/response-envelope",
             )
+            if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+                env["FIREMUD_ACCOUNT_ACTOR_STAGING_ELIGIBILITY_ENABLED"] = "true"
         else:
             env.update(first_open_storage_environment())
             env.update(
@@ -295,33 +302,26 @@ def apply_receivers():
                 "game-design",
             ):
                 env[f"FIREMUD_SERVICES_{owner.upper().replace('-', '_')}_SERVICE"] = owner + "-service:6565"
-        literals = [{"name": k, "value": v} for k, v in env.items()]
-        env_rows = [*RECEIVER_IDENTITY_ENV, *literals, references]
-        if not is_account and os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
-            secret_name = "installed-issuer-postgres"
+        issuer_references = []
+        if not is_account and issuer_bootstrap_enabled:
             secret = obj(
                 "v1",
                 "Secret",
-                secret_name,
+                ISSUER_DATABASE_SECRET,
                 immutable=True,
                 stringData={"password": (home / "game-session/issuer-runtime.password").read_text().strip()},
             )
             run(kube + ["create", "-f", "-"], encoded(secret))
-            env_rows.extend([
-                {"name": "FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED", "value": "true"},
-                {
-                    "name": "FIREMUD_SMOKE_ISSUER_LAYOUT_PATH",
-                    "value": str(Path(SOCKET_PATH).with_name("issuer-layout.json")),
-                },
-                {
-                    "name": "FIREMUD_SMOKE_ISSUER_LAYOUT_SHA256",
-                    "value": hashlib.sha256((home / "coordination-hold/issuer-layout.json").read_bytes()).hexdigest(),
-                },
-                {
-                    "name": "FIREMUD_SMOKE_ISSUER_POSTGRES_PASSWORD",
-                    "valueFrom": {"secretKeyRef": {"name": secret_name, "key": "password"}},
-                },
-            ])
+            env.update(
+                FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED="true",
+                FIREMUD_SMOKE_ISSUER_LAYOUT_PATH=str(Path(SOCKET_PATH).with_name("issuer-layout.json")),
+                FIREMUD_SMOKE_ISSUER_LAYOUT_SHA256=hashlib.sha256(
+                    (home / "coordination-hold/issuer-layout.json").read_bytes()
+                ).hexdigest(),
+            )
+            issuer_references.append(issuer_database_reference())
+        literals = [{"name": k, "value": v} for k, v in env.items()]
+        env_rows = [*RECEIVER_IDENTITY_ENV, *literals, references, *issuer_references]
         literal_environments[workload] = literals
         volumes = [
             {
@@ -343,6 +343,14 @@ def apply_receivers():
                 "subPath": "initial-admission-capability.json",
             },
         ]
+        if not is_account and os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+            volumes.append({
+                "name": ACTOR_CAPABILITY_CLAIM,
+                "persistentVolumeClaim": {"claimName": ACTOR_CAPABILITY_CLAIM, "readOnly": True},
+            })
+            mounts.append({
+                "name": ACTOR_CAPABILITY_CLAIM, "mountPath": ACTOR_OWNER_PATH, "readOnly": True,
+            })
         container = {
             "name": workload,
             "image": images[workload],
@@ -514,6 +522,7 @@ def qualify_lineages(staged):
             {pod["metadata"]["uid"]: (pod["status"]["podIP"], container["containerID"])},
             coordination_credential=True,
             first_open_credential=(workload == "game-session-service"),
+            issuer_credential=(workload == "game-session-service" and issuer_bootstrap_enabled),
         )
     expected_deployments = frozenset(pin.deployment_uid for pin in pins.values())
 

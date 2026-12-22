@@ -4,6 +4,7 @@ import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
 import java.io.IOException;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -15,6 +16,7 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 
@@ -24,6 +26,7 @@ public final class WorldCanonicalInstanceLifecycleClient
         WorldCanonicalInstanceLifecycleReadServiceGrpc
             .WorldCanonicalInstanceLifecycleReadServiceBlockingStub> {
   private static final long CALL_DEADLINE_SECONDS = 5L;
+  private static final UUID NIL_UUID = new UUID(0, 0);
 
   private final String workloadNamespace;
   private static final String UNAVAILABLE =
@@ -104,32 +107,119 @@ public final class WorldCanonicalInstanceLifecycleClient
   /** Reads the World-owned first room and same-snapshot lifecycle of an exact ACTIVE fixture. */
   public FixtureStartRoom readRunOwnedFixtureStartRoom(
       WorldCanonicalInstanceLifecycleEvidence.Request request) {
+    var response = readFixtureStartRoomWire(request, null, null);
+    try {
+      if (response.hasRegion()) {
+        throw new IllegalArgumentException(
+            "World fixture start room returned an unsolicited region");
+      }
+      return fixtureStartRoom(request, response);
+    } catch (IllegalArgumentException invalid) {
+      throw new IllegalStateException(
+          "World returned invalid fixture start room evidence", invalid);
+    }
+  }
+
+  /** Independently reads the actual starter-room region at the exact ACTIVE fixture epoch. */
+  public FixtureStartRegion readRunOwnedFixtureStartRegion(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      long expectedLifecycleEpoch,
+      Deadline operationDeadline) {
+    if (expectedLifecycleEpoch <= 0) {
+      throw new IllegalArgumentException("Expected fixture lifecycle epoch must be positive");
+    }
+    var response = readFixtureStartRoomWire(request, expectedLifecycleEpoch, operationDeadline);
+    try {
+      var room = fixtureStartRoom(request, response);
+      var region = response.getRegion();
+      if (room.lifecycle().lifecycleEpoch() != expectedLifecycleEpoch
+          || !response.hasRegion()
+          || !region.getUnknownFields().asMap().isEmpty()) {
+        throw new IllegalArgumentException("World fixture starter region is stale or incomplete");
+      }
+      return new FixtureStartRegion(
+          room.lifecycle(),
+          region.getPrivateWorldInstanceKey(),
+          Long.parseLong(room.roomKey().substring(2)),
+          canonicalUuid(region.getRoomTemplateUuid()),
+          canonicalUuid(region.getCanonicalRegionInstanceUuid()),
+          canonicalUuid(region.getOperationalRegionUuid()));
+    } catch (IllegalArgumentException invalid) {
+      throw new IllegalStateException(
+          "World returned invalid fixture starter region evidence", invalid);
+    }
+  }
+
+  private ReadRunOwnedFixtureStartRoomResponse readFixtureStartRoomWire(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      Long expectedLifecycleEpoch,
+      Deadline operationDeadline) {
     Objects.requireNonNull(request, "request");
     if (!workloadNamespace.equals(request.targetNamespace())) {
       throw new IllegalArgumentException(
           "World canonical lifecycle request must use the configured workload namespace");
     }
-    var response =
-        withPublishedInitializedStub(
-            UNAVAILABLE,
-            stub ->
-                stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-                    .readRunOwnedFixtureStartRoom(
-                        ReadRunOwnedFixtureStartRoomRequest.newBuilder()
-                            .setLifecycle(
-                                WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request))
-                            .build()));
-    try {
-      if (!response.hasLifecycle() || !response.getUnknownFields().asMap().isEmpty()) {
-        throw new IllegalArgumentException("World fixture start room has no exact lifecycle");
+    var wire =
+        ReadRunOwnedFixtureStartRoomRequest.newBuilder()
+            .setLifecycle(WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request));
+    if (expectedLifecycleEpoch != null) {
+      wire.setExpectedRegionLifecycleEpoch(expectedLifecycleEpoch);
+    }
+    return withPublishedInitializedStub(
+        UNAVAILABLE,
+        stub -> {
+          var callDeadline = Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS);
+          return stub.withDeadline(
+                  operationDeadline == null
+                      ? callDeadline
+                      : operationDeadline.minimum(callDeadline))
+              .readRunOwnedFixtureStartRoom(wire.build());
+        });
+  }
+
+  private static FixtureStartRoom fixtureStartRoom(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      ReadRunOwnedFixtureStartRoomResponse response) {
+    if (!response.hasLifecycle() || !response.getUnknownFields().asMap().isEmpty()) {
+      throw new IllegalArgumentException("World fixture start room has no exact lifecycle");
+    }
+    return new FixtureStartRoom(
+        WorldCanonicalInstanceLifecycleGrpcCodec.fromFixtureResponse(
+            request, response.getLifecycle()),
+        response.getRoomInstanceKey());
+  }
+
+  private static UUID canonicalUuid(String value) {
+    UUID parsed = UUID.fromString(value);
+    if (!parsed.toString().equals(value) || parsed.equals(NIL_UUID)) {
+      throw new IllegalArgumentException(
+          "World fixture starter region requires canonical nonnil UUIDs");
+    }
+    return parsed;
+  }
+
+  public record FixtureStartRegion(
+      WorldRunOwnedFixtureLifecycleEvidence lifecycle,
+      long worldInstanceId,
+      long runtimeRoomInstanceId,
+      UUID roomTemplateId,
+      UUID canonicalRegionId,
+      UUID operationalRegionId) {
+    public FixtureStartRegion {
+      Objects.requireNonNull(lifecycle, "lifecycle");
+      Objects.requireNonNull(roomTemplateId, "roomTemplateId");
+      Objects.requireNonNull(canonicalRegionId, "canonicalRegionId");
+      Objects.requireNonNull(operationalRegionId, "operationalRegionId");
+      if (!"ACTIVE".equals(lifecycle.lifecycleStatus())
+          || worldInstanceId <= 0
+          || runtimeRoomInstanceId <= 0
+          || NIL_UUID.equals(roomTemplateId)
+          || NIL_UUID.equals(canonicalRegionId)
+          || NIL_UUID.equals(operationalRegionId)
+          || canonicalRegionId.equals(operationalRegionId)) {
+        throw new IllegalArgumentException(
+            "World fixture starter region has invalid owner identities");
       }
-      return new FixtureStartRoom(
-          WorldCanonicalInstanceLifecycleGrpcCodec.fromFixtureResponse(
-              request, response.getLifecycle()),
-          response.getRoomInstanceKey());
-    } catch (IllegalArgumentException invalid) {
-      throw new IllegalStateException(
-          "World returned invalid fixture start room evidence", invalid);
     }
   }
 

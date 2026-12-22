@@ -16,10 +16,11 @@ public final class PreseededActorAssignmentReceiptShape {
       ReadPreseededActorAssignmentReceiptResponse response) {
     return request != null
         && request.hasExpectedTarget()
+        && request.getSchemaVersion() == (request.getExpectedTarget().hasFixturePolicySeal() ? 2 : 1)
         && response != null
         && response.getSerializedSize() <= MAX_WIRE_BYTES
         && response.getUnknownFields().asMap().isEmpty()
-        && response.getSchemaVersion() == 1
+        && response.getSchemaVersion() == request.getSchemaVersion()
         && response.getPlacementOperationUuid().equals(request.getPlacementOperationUuid())
         && response.getAssignmentUuid().equals(request.getAssignmentUuid())
         && response.getCanonicalAccountUuid().equals(request.getCanonicalAccountUuid())

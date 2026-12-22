@@ -18,7 +18,7 @@ GRADLE_TOTAL_SECONDS = 300
 
 _FIRST_OPEN_OWNER_TARGETS = {
     "game-session-service": ("game_session_service", "1074"),
-    "world-management-service": ("world_management_service", "1070.7"),
+    "world-management-service": ("world_management_service", "1070.9"),
 }
 
 
@@ -170,7 +170,7 @@ def migrate_observer_owners(repo, root):
         {
             "automation-scripting-service": ("automation_scripting_service", "1007"),
             "social-groups-service": ("social_groups_service", "1007"),
-            "entity-management-service": ("entity_management_service", "1026"),
+            "entity-management-service": ("entity_management_service", "1027"),
         },
         "observer-migrations-receipt.json",
     )

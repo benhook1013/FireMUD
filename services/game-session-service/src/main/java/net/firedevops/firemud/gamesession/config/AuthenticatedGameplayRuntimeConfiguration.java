@@ -13,8 +13,11 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
 import net.firedevops.firemud.gamesession.client.AccountClient;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
+import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
+import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorAssignmentClient;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.GameplayWorldCatalog;
 import net.firedevops.firemud.gamesession.repository.DirectTextAuthenticatedLobbyRepository;
@@ -22,7 +25,9 @@ import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordin
 import net.firedevops.firemud.gamesession.repository.InstalledIssuerCoordinationPublisher;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
+import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
 import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
+import net.firedevops.firemud.gamesession.service.CanonicalRegionBootstrapAssignmentResolver;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginContextRedisClient;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinationQualification;
@@ -30,6 +35,7 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisAttemptClosure;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisScriptContribution;
+import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
@@ -51,6 +57,53 @@ import org.springframework.transaction.PlatformTransactionManager;
     name = "enabled",
     havingValue = "true")
 public class AuthenticatedGameplayRuntimeConfiguration {
+  @Configuration(proxyBeanMethods = false)
+  @Profile("installed-play-kind & !prod & !production")
+  @ConditionalOnProperty(
+      name = {
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+        "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"
+      },
+      havingValue = "true")
+  @ConditionalOnProperty(
+      name = PreV1GateWaivers.PROPERTY,
+      havingValue = "false",
+      matchIfMissing = true)
+  static class InstalledFixturePlacementConfiguration {
+    @Bean(initMethod = "init", destroyMethod = "close")
+    CanonicalPreseededActorAssignmentClient installedFixtureEntityAssignment(
+        ServiceEndpointsProperties endpoints,
+        CommonGrpcClientProperties tls,
+        GrpcChannelFactory channels,
+        @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+      return new CanonicalPreseededActorAssignmentClient(endpoints, tls, channels, namespace);
+    }
+
+    @Bean(initMethod = "init", destroyMethod = "close")
+    CanonicalInitialPlayerLocationClient installedFixtureWorldPlacement(
+        ServiceEndpointsProperties endpoints,
+        CommonGrpcClientProperties tls,
+        GrpcChannelFactory channels,
+        @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+      return new CanonicalInitialPlayerLocationClient(endpoints, tls, channels, namespace);
+    }
+
+    @Bean
+    InstalledFixtureActorPlacement installedFixtureActorPlacement(
+        CanonicalPreseededActorAssignmentClient entity,
+        CanonicalInitialPlayerLocationClient world,
+        WorldCanonicalInstanceLifecycleClient lifecycle,
+        @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId) {
+      return new InstalledFixtureActorPlacement(
+          Path.of("/firemud-owner-fixture-actor/capability.json"),
+          runId,
+          entity,
+          world,
+          new CanonicalInitialPlayerLocationRegionResolver(
+              world, new CanonicalRegionBootstrapAssignmentResolver(lifecycle)));
+    }
+  }
+
   @Configuration(proxyBeanMethods = false)
   @Profile("installed-play-kind & !prod & !production")
   @ConditionalOnProperty(

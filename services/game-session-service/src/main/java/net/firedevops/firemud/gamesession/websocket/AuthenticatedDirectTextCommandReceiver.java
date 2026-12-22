@@ -12,8 +12,10 @@ import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretation
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
+import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.WebSocketSession;
 
@@ -24,16 +26,28 @@ public final class AuthenticatedDirectTextCommandReceiver {
   private final ObjectProvider<InitialGameplayLoginOwner> logins;
   private final ObjectProvider<DirectTextWorldSelectionService> selections;
   private final ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies;
+  private final ObjectProvider<InstalledFixtureActorPlacement> fixturePlacements;
 
   public AuthenticatedDirectTextCommandReceiver(
       AuthenticatedDirectTextSessions sessions,
       ObjectProvider<InitialGameplayLoginOwner> logins,
       ObjectProvider<DirectTextWorldSelectionService> selections,
       ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies) {
+    this(sessions, logins, selections, lobbies, null);
+  }
+
+  @Autowired
+  public AuthenticatedDirectTextCommandReceiver(
+      AuthenticatedDirectTextSessions sessions,
+      ObjectProvider<InitialGameplayLoginOwner> logins,
+      ObjectProvider<DirectTextWorldSelectionService> selections,
+      ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies,
+      ObjectProvider<InstalledFixtureActorPlacement> fixturePlacements) {
     this.sessions = sessions;
     this.logins = logins;
     this.selections = selections;
     this.lobbies = lobbies;
+    this.fixturePlacements = fixturePlacements;
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
@@ -101,6 +115,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
             if (observation.status()
                     != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
                 || observation.currentReply().isEmpty()) throw new IllegalStateException();
+            if (fixturePlacements != null) {
+              var placement = fixturePlacements.getIfAvailable();
+              if (placement != null) placement.placeAfterJoin(result, selected);
+            }
             return success("Joined public production realm");
           });
         }
