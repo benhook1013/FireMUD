@@ -217,7 +217,6 @@ import net.firedevops.firemud.gamesession.service.impl.ProtectedCanonicalInitial
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.TestContainerImages;
-import net.firedevops.firemud.worldmanagement.client.CanonicalMovementDispatchClient;
 import net.firedevops.firemud.worldmanagement.client.EntityPlayerCreatedActorPlacementReceiptClient;
 import net.firedevops.firemud.worldmanagement.client.EntityPreseededActorAssignmentReceiptClient;
 import net.firedevops.firemud.worldmanagement.client.GameSessionCanonicalInitialAdmissionOwnerClient;
@@ -4148,19 +4147,16 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       try {
         var gsEndpoints = new ServiceEndpointsProperties();
         gsEndpoints.setGameSessionService("127.0.0.1:" + receiver.getPort());
-        try (var dispatch =
-            new CanonicalMovementDispatchClient(
-                gsEndpoints, pki.client("world-management-service"), channels, NAMESPACE)) {
-          dispatch.init();
-          var movementReceiver =
-              server(
-                  "world-management-service",
-                  pki,
-                  new CanonicalPlayerMovementGrpcService(
-                      NAMESPACE,
-                      new WorldPlayerMovementRepository(world.dsl(), world.manager()),
-                      worldLocationOwner,
-                      dispatch));
+        try (var movement =
+            CanonicalInitialPlayerLocationManualFactory.createMovement(
+                NAMESPACE,
+                world.dsl(),
+                world.manager(),
+                worldLocationOwner,
+                gsEndpoints,
+                pki.client("world-management-service"),
+                channels)) {
+          var movementReceiver = server("world-management-service", pki, movement);
           try {
             var worldEndpoints = new ServiceEndpointsProperties();
             worldEndpoints.setWorldManagementService("127.0.0.1:" + movementReceiver.getPort());

@@ -1,11 +1,16 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import io.grpc.BindableService;
+import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
 import java.io.IOException;
 import java.util.Objects;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.worldmanagement.client.CanonicalMovementDispatchClient;
 import net.firedevops.firemud.worldmanagement.client.EntityPlayerCreatedActorPlacementReceiptClient;
 import net.firedevops.firemud.worldmanagement.client.EntityPreseededActorAssignmentReceiptClient;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
@@ -65,7 +70,7 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       var grpcService = new CanonicalInitialPlayerLocationGrpcService(trustedNamespace, service);
       var interceptor = new CanonicalInitialPlayerLocationPeerInterceptor(trustedNamespace);
       return new Components(
-          grpcService, interceptor, entityClient, gameSessionClient, createdClient);
+          grpcService, interceptor, entityClient, gameSessionClient, createdClient, service);
     } catch (IOException | RuntimeException failure) {
       try {
         createdClient.close();
@@ -86,13 +91,67 @@ public final class CanonicalInitialPlayerLocationManualFactory {
     }
   }
 
+  /** Opens the dispatch client for an explicitly bound World movement owner. */
+  public static MovementBinding createMovement(
+      String trustedNamespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      CanonicalInitialPlayerLocationService locationOwner,
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProperties,
+      GrpcChannelFactory channelFactory)
+      throws IOException {
+    var movement = new WorldPlayerMovementRepository(dsl, transactionManager);
+    Objects.requireNonNull(locationOwner, "locationOwner");
+    var dispatch =
+        new CanonicalMovementDispatchClient(
+            endpoints, tlsProperties, channelFactory, trustedNamespace);
+    try {
+      dispatch.init();
+      return new MovementBinding(
+          new CanonicalPlayerMovementGrpcService(
+              trustedNamespace, movement, locationOwner, dispatch),
+          dispatch);
+    } catch (IOException | RuntimeException failure) {
+      try {
+        dispatch.close();
+      } catch (IOException closeFailure) {
+        failure.addSuppressed(closeFailure);
+      }
+      throw failure;
+    }
+  }
+
+  /** The caller owns binding the service to its mTLS server and closing it after shutdown. */
+  public static final class MovementBinding implements BindableService, AutoCloseable {
+    private final CanonicalPlayerMovementGrpcService service;
+    private final CanonicalMovementDispatchClient dispatch;
+
+    private MovementBinding(
+        CanonicalPlayerMovementGrpcService service, CanonicalMovementDispatchClient dispatch) {
+      this.service = service;
+      this.dispatch = dispatch;
+    }
+
+    @Override
+    public ServerServiceDefinition bindService() {
+      return ServerInterceptors.intercept(service, new GrpcPeerIdentityInterceptor());
+    }
+
+    @Override
+    public void close() throws IOException {
+      dispatch.close();
+    }
+  }
+
   /** Concrete standalone components for a caller-owned test or opt-in server composition. */
   public record Components(
       CanonicalInitialPlayerLocationGrpcService service,
       CanonicalInitialPlayerLocationPeerInterceptor peerInterceptor,
       EntityPreseededActorAssignmentReceiptClient entityClient,
       GrpcGameSessionCanonicalInitialAdmissionOwnerClient gameSessionClient,
-      EntityPlayerCreatedActorPlacementReceiptClient createdClient)
+      EntityPlayerCreatedActorPlacementReceiptClient createdClient,
+      CanonicalInitialPlayerLocationService locationOwner)
       implements AutoCloseable {
     public Components {
       Objects.requireNonNull(service, "service");
@@ -100,6 +159,7 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       Objects.requireNonNull(entityClient, "entityClient");
       Objects.requireNonNull(gameSessionClient, "gameSessionClient");
       Objects.requireNonNull(createdClient, "createdClient");
+      Objects.requireNonNull(locationOwner, "locationOwner");
     }
 
     @Override
