@@ -365,6 +365,36 @@ class KindReceiverDeploymentsTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, expected):
                         build_receiver_deployments("dev", self.pods, self.inputs, **args)
 
+    def test_receiver_literals_reject_case_variant_spring_json(self):
+        name = "account-service"
+        pin = self.inputs[name]
+        for key in ("SPRING_APPLICATION_JSON", "spring_application_json", "Spring_Application_Json"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "literal environment entries"):
+                env = [*pin.literal_env, {"name": key, "value": "{}"}]
+                self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+                build_receiver_deployments("fixture", self.pods, self.inputs)
+
+    def test_capture_refuses_alternate_workload_namespace_literals(self):
+        for pod in self.pods.values():
+            pod["metadata"]["namespace"] = "dev"
+        name = "game-session-service"
+        pin = self.inputs[name]
+        request = UUID(int=1)
+        capture = catalog_capture_environment(request)
+        base = [*pin.literal_env, *capture]
+        for key in ("firemud_grpc_workload_namespace", "FIREMUD_GRPC_WORKLOADNAMESPACE",
+                    "firemud_grpc_workloadnamespace"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "exact generated workload namespace"):
+                env = [*base, {"name": key, "value": "other"}]
+                self.inputs[name] = replace(pin, literal_env=env, literal_env_sha256=pinned_digest(env))
+                build_receiver_deployments(
+                    "dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001,
+                )
+        self.inputs[name] = replace(pin, literal_env=base, literal_env_sha256=pinned_digest(base))
+        self.assertIn(name, build_receiver_deployments(
+            "dev", self.pods, self.inputs, catalog_capture_request_id=request, catalog_writer_uid=10001,
+        ))
+
     def test_catalog_output_requires_canonical_existing_mounts(self):
         for path in ("//fixture-cache", "/fixture//cache", "fixture-cache"):
             with self.subTest(path=path):

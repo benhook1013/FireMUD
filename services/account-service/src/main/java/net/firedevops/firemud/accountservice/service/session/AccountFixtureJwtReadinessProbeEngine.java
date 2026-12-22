@@ -81,6 +81,8 @@ final class AccountFixtureJwtReadinessProbeEngine {
     if (now < selector.issuedAtEpochSecond() || now >= selector.expiresAtEpochSecond()) {
       throw new ReceiverUnavailableException();
     }
+    // This is point-in-time receiver evidence, not a reservation of owner state.
+    // Receipt storage rechecks the exact current operation and ISSUED entry under lock.
     return new Observation(ownerAfter, verifiedKid, now);
   }
 

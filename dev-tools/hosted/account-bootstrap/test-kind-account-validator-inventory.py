@@ -61,6 +61,10 @@ class KindAccountValidatorInventoryTest(unittest.TestCase):
         actual = self.render()
         self.assertEqual(actual.pop("bindingDigest"), self.digest(actual))
         self.assertEqual(actual["apiBindingDigest"], self.api["bindingDigest"])
+        self.assertCountEqual(
+            [row["validatorId"] for row in actual["validators"]],
+            ["account-service", "game-session-service"],
+        )
         for row in actual["validators"]:
             name = row["validatorId"]
             pin = self.pins[name]
