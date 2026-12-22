@@ -104,9 +104,8 @@ class WorldDesignEpochCasPostgresIntegrationTest {
             + "WHERE (tenant_id, version_id, aggregate_type, aggregate_id) <> (501, 71, 'ROOM', 6) "
             + "ORDER BY id";
     String scopeNeighbors =
-        "SELECT r.xmin::text, to_jsonb(r)::text FROM world_design_scope_epoch r "
-            + "WHERE (tenant_id, version_id, scope_type, scope_id) <> (501, 71, 'ZONE_SUBTREE', '6') "
-            + "ORDER BY id";
+        "SELECT r.xmin::text, to_jsonb(r)::text FROM world_design_scope_epoch r WHERE (tenant_id,"
+            + " version_id, scope_type, scope_id) <> (501, 71, 'ZONE_SUBTREE', '6') ORDER BY id";
     var aggregatesBefore = dsl.fetch(aggregateNeighbors);
     var scopesBefore = dsl.fetch(scopeNeighbors);
     assertThat(aggregatesBefore).hasSize(4);
@@ -163,8 +162,8 @@ class WorldDesignEpochCasPostgresIntegrationTest {
         scopeId);
     String regionImage = "SELECT r.xmin::text, to_jsonb(r)::text FROM region r WHERE id = ?";
     String aggregateImage =
-        "SELECT e.xmin::text, to_jsonb(e)::text FROM world_design_aggregate_epoch e "
-            + "WHERE tenant_id = 501 AND version_id = 71 AND aggregate_type = 'REGION' AND aggregate_id = ?";
+        "SELECT e.xmin::text, to_jsonb(e)::text FROM world_design_aggregate_epoch e WHERE tenant_id"
+            + " = 501 AND version_id = 71 AND aggregate_type = 'REGION' AND aggregate_id = ?";
     var regionBefore = dsl.fetchSingle(regionImage, regionId);
     var aggregateBefore = dsl.fetchSingle(aggregateImage, regionId);
 
