@@ -1,6 +1,5 @@
 package net.firedevops.firemud.entitymanagement.service.impl;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
@@ -62,9 +61,6 @@ public final class RunOwnedFixtureLookEntityGrpcService
   private final Path capabilityPath;
   private final Path receiptPath;
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "Reads fixture ground state through the shared jOOQ context.")
   public RunOwnedFixtureLookEntityGrpcService(
       DSLContext dsl,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
@@ -95,9 +91,6 @@ public final class RunOwnedFixtureLookEntityGrpcService
         dsl, transactions, namespace, runId, runId, capabilityPath, receiptPath, gameLogicLeaf);
   }
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "Reads fixture ground state through the shared jOOQ context.")
   private RunOwnedFixtureLookEntityGrpcService(
       DSLContext dsl,
       PlatformTransactionManager transactions,

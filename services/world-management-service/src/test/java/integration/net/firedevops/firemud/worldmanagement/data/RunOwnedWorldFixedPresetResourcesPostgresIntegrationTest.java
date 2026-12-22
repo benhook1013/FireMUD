@@ -1891,11 +1891,18 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                             association.worldPrivateKeys().versionId())
                         .get(0, Boolean.class)))
         .isFalse();
-    for (String table :
+    record RawInsertRefusal(String table, String sqlState, String reason) {}
+    for (var refusal :
         List.of(
-            "world_canonical_initial_player_location_operation",
-            "character_location",
-            "world_canonical_player_admission_hold"))
+            new RawInsertRefusal(
+                "world_canonical_initial_player_location_operation",
+                "23514",
+                "Initial-location request must be a closed object"),
+            new RawInsertRefusal("character_location", "P0002", "query returned no rows"),
+            new RawInsertRefusal(
+                "world_canonical_player_admission_hold",
+                "23514",
+                "Run-owned fixture World player-admission holds are disabled")))
       for (boolean omitCanonical : List.of(false, true)) {
         Map<String, Object> selectors = new LinkedHashMap<>();
         selectors.put("world_instance_id", omitCanonical ? id : null);
@@ -1906,13 +1913,13 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             () ->
                 dsl.execute(
                     "INSERT INTO "
-                        + DSL.name(table)
+                        + DSL.name(refusal.table())
                         + " SELECT (jsonb_populate_record(NULL::"
-                        + DSL.name(table)
+                        + DSL.name(refusal.table())
                         + ", ?::jsonb)).*",
                     json(selectors)),
-            "23514",
-            "disabled");
+            refusal.sqlState(),
+            refusal.reason());
       }
     for (boolean omitCanonical : List.of(false, true)) {
       Map<String, Object> selectors = new LinkedHashMap<>();
@@ -2759,6 +2766,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1070.5");
     versions.add("1070.6");
     versions.add("1070.7");
+    versions.add("1070.8");
+    versions.add("1070.9");
     return List.copyOf(versions);
   }
 
