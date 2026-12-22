@@ -184,7 +184,9 @@ public class ScriptPatchPublicationSealService {
   }
 
   private static void validateText(String value, int maximumLength, String field) {
-    if (value == null || value.isBlank() || value.length() > maximumLength) {
+    if (value == null
+        || value.isBlank()
+        || value.codePointCount(0, value.length()) > maximumLength) {
       throw new IllegalArgumentException(field + " is invalid");
     }
   }

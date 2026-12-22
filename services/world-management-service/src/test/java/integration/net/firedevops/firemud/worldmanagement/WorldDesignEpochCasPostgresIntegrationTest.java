@@ -223,37 +223,31 @@ class WorldDesignEpochCasPostgresIntegrationTest {
       var entered = new CountDownLatch(1);
       var mutationPid = new AtomicInteger();
       var losingMutation =
-          transaction.execute(
-              status -> {
-                int ownerPid = backendPid(dsl);
-                assertThat(
-                        scope.compareAndAdvance(
-                            501L, 71L, "REGION_SUBTREE", scopeId, 7L, WINNING_TIME))
-                    .isTrue();
-                var pending =
-                    executor.submit(
-                        () ->
-                            assertThatThrownBy(
-                                    () ->
-                                        transaction.execute(
-                                            mutationStatus -> {
-                                              mutationPid.set(backendPid(dsl));
-                                              entered.countDown();
-                                              return mutation.applyMutation(request);
-                                            }))
-                                .isInstanceOf(IllegalArgumentException.class)
-                                .hasMessageStartingWith(
-                                    "DRAFT_WRITE_CONFLICT: expected Draft scope epoch"));
-                assertBlockingSession(dsl, entered, ownerPid, mutationPid);
-                assertThat(
-                        dsl.fetchSingle(
-                                "SELECT query FROM pg_stat_activity WHERE pid = ?",
-                                mutationPid.get())
-                            .get(0, String.class))
-                    .containsIgnoringCase("update")
-                    .contains("world_design_scope_epoch");
-                return pending;
-              });
+          transaction.execute(status -> {
+            int ownerPid = backendPid(dsl);
+            assertThat(
+                    scope.compareAndAdvance(501L, 71L, "REGION_SUBTREE", scopeId, 7L, WINNING_TIME))
+                .isTrue();
+            var pending =
+                executor.submit(() ->
+                    assertThatThrownBy(() ->
+                            transaction.execute(mutationStatus -> {
+                              mutationPid.set(backendPid(dsl));
+                              entered.countDown();
+                              return mutation.applyMutation(request);
+                            }))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageStartingWith(
+                            "DRAFT_WRITE_CONFLICT: expected Draft scope epoch"));
+            assertBlockingSession(dsl, entered, ownerPid, mutationPid);
+            assertThat(
+                    dsl.fetchSingle(
+                            "SELECT query FROM pg_stat_activity WHERE pid = ?", mutationPid.get())
+                        .get(0, String.class))
+                .containsIgnoringCase("update")
+                .contains("world_design_scope_epoch");
+            return pending;
+          });
       Objects.requireNonNull(losingMutation).get(10, TimeUnit.SECONDS);
     }
 
@@ -300,22 +294,19 @@ class WorldDesignEpochCasPostgresIntegrationTest {
       var contenderPid = new AtomicInteger();
       var entered = new CountDownLatch(1);
       var loser =
-          transaction.execute(
-              status -> {
-                int ownerPid = backendPid(dsl);
-                assertThat(first.getAsBoolean()).isTrue();
-                var pending =
-                    executor.submit(
-                        () ->
-                            transaction.execute(
-                                competingStatus -> {
-                                  contenderPid.set(backendPid(dsl));
-                                  entered.countDown();
-                                  return contender.getAsBoolean();
-                                }));
-                assertBlockingSession(dsl, entered, ownerPid, contenderPid);
-                return pending;
-              });
+          transaction.execute(status -> {
+            int ownerPid = backendPid(dsl);
+            assertThat(first.getAsBoolean()).isTrue();
+            var pending =
+                executor.submit(() ->
+                    transaction.execute(competingStatus -> {
+                      contenderPid.set(backendPid(dsl));
+                      entered.countDown();
+                      return contender.getAsBoolean();
+                    }));
+            assertBlockingSession(dsl, entered, ownerPid, contenderPid);
+            return pending;
+          });
       assertThat(Objects.requireNonNull(loser).get(10, TimeUnit.SECONDS)).isFalse();
     }
   }

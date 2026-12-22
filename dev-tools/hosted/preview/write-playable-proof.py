@@ -3,8 +3,10 @@
 
 This helper does not contact a cluster, run a probe, or establish promotion/runtime
 readiness. Callers must independently obtain the exact trusted comparison tuple,
-Kubernetes snapshots and diagnostic outcomes. Output is explicitly diagnostic,
-not an acceptance of the canonical PLAY transition exception as successful PLAY.
+Kubernetes snapshots and diagnostic outcomes. Each image tag is the declared
+PodSpec image; the digest is an observed runtime image ID, not a verified
+resolution of that tag. Output is explicitly diagnostic, not an acceptance of
+the canonical PLAY transition exception as successful PLAY.
 """
 
 from __future__ import annotations
@@ -208,6 +210,8 @@ def _validate_identity(
     ):
         fail("identity input must be a HostedEnvironmentIdentity")
     metadata = _metadata(identity_obj, "HostedEnvironmentIdentity")
+    if metadata.get("deletionTimestamp") is not None:
+        fail("HostedEnvironmentIdentity is terminating")
     if metadata.get("namespace") != "firemud-system":
         fail("HostedEnvironmentIdentity namespace must be firemud-system")
     if metadata.get("name") != namespace_record["name"]:
@@ -361,6 +365,8 @@ def _validate_pods(
         if len(matching_statuses) != 1 or matching_statuses[0].get("ready") is not True:
             fail(f"application container {service} is not Ready")
         image_id, digest = _validate_image_id(matching_statuses[0].get("imageID"), service)
+        # The declared tag and observed runtime digest are separate observations.
+        # Neither Pod readiness nor repository identity proves tag resolution.
         observed.append(
             {
                 "service": service,
