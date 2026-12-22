@@ -88,7 +88,8 @@ public class ScriptPatchPublicationSealRepository {
     validateIdentity(tenantId, scriptPatchVersion);
     Long validatedBaseVersionId = validateBaseVersionId(baseVersionId);
     if (manifestSchemaVersion != 1 || contentDigestSchemaVersion != 5) {
-      throw new IllegalArgumentException("snapshot schema versions must be positive");
+      throw new IllegalArgumentException(
+          "publication snapshot requires manifest schema version 1 and content digest schema version 5");
     }
     if (contentDigest == null || !contentDigest.matches("[0-9a-f]{64}") || snapshotJson == null) {
       throw new IllegalArgumentException("publication snapshot is incomplete");

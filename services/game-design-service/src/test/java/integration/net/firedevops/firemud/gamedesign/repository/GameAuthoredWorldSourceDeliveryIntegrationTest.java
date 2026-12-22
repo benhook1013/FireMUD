@@ -131,26 +131,24 @@ class GameAuthoredWorldSourceDeliveryIntegrationTest {
 
     var firstPage = fixture.deliveryRepository().readPending(NAMESPACE, null, 1);
     var secondPage =
-        fixture
-            .deliveryRepository()
-            .readPending(NAMESPACE, firstPage.get(0).request().intakeRequestId(), 1);
+        fixture.deliveryRepository().readPending(NAMESPACE, firstPage.get(0).intakeRequestId(), 1);
     var otherNamespacePage = fixture.deliveryRepository().readPending(otherNamespace, null, 10);
 
     assertThat(firstPage).hasSize(1);
     assertThat(secondPage).hasSize(1);
-    assertThat(firstPage.get(0).source().operationId())
-        .isNotEqualTo(secondPage.get(0).source().operationId());
-    assertThat(
-            List.of(
-                firstPage.get(0).source().operationId(), secondPage.get(0).source().operationId()))
+    assertThat(firstPage.get(0).sourceOperationId())
+        .isNotEqualTo(secondPage.get(0).sourceOperationId());
+    assertThat(List.of(firstPage.get(0).sourceOperationId(), secondPage.get(0).sourceOperationId()))
         .containsExactlyInAnyOrder(
             firstNamespaceSource.operationId(), secondNamespaceSource.operationId());
     assertThat(otherNamespacePage)
         .singleElement()
-        .extracting(claim -> claim.source().operationId())
+        .extracting(claim -> claim.sourceOperationId())
         .isEqualTo(otherNamespaceSource.operationId());
 
-    DeliveryClaim pending = firstPage.get(0);
+    DeliveryClaim pending =
+        fixture.deliveryRepository().read(firstPage.get(0).sourceOperationId()).orElseThrow();
+    assertThat(pending.request().intakeRequestId()).isEqualTo(firstPage.get(0).intakeRequestId());
     CommittedReceipt receipt =
         committedReceipt(pending.request(), uuid("15151515-1515-4515-8515-151515151515"), 'a');
     DeliveryClaim acknowledged =
@@ -161,7 +159,7 @@ class GameAuthoredWorldSourceDeliveryIntegrationTest {
     assertThat(acknowledged).isNotNull();
     assertThat(fixture.deliveryRepository().readPending(NAMESPACE, null, 10))
         .singleElement()
-        .extracting(claim -> claim.source().operationId())
+        .extracting(claim -> claim.sourceOperationId())
         .isEqualTo(
             firstNamespaceSource.operationId().equals(pending.source().operationId())
                 ? secondNamespaceSource.operationId()
