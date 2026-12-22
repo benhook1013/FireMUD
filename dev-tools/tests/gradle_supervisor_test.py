@@ -23,6 +23,9 @@ SPEC.loader.exec_module(SUPERVISOR)
 
 class GradleSupervisorTest(unittest.TestCase):
     def setUp(self):
+        queue_env = mock.patch.dict(os.environ, {"HEAVY_JOB_RUNNER": ""})
+        queue_env.start()
+        self.addCleanup(queue_env.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="firemud-gradle-supervisor-test-")
         self.root = Path(self.temp.name)
         self.resource = self.root / "resource"
@@ -120,7 +123,7 @@ time.sleep(float(os.environ.get('FIXTURE_SLEEP', '60')))
         if destination.exists():
             return destination / "run-locked-gradle.sh"
         destination.mkdir(parents=True)
-        for filename in ("run-locked-gradle.sh", "gradle-run-supervisor.py"):
+        for filename in ("run-locked-gradle.sh", "heavy-job-runner.sh", "gradle-run-supervisor.py"):
             shutil.copy(ROOT / "dev-tools" / "validation" / filename, destination)
         for service in ("account-service", "game-session-service"):
             (root / "services" / service).mkdir(parents=True)

@@ -7,6 +7,8 @@ if [[ $# -ne 1 || ! "$1" =~ ^[0-9a-f]{40}$ ]]; then
 fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/dev-tools/validation/heavy-job-runner.sh"
+firemud_maybe_queue_heavy_job bash "$ROOT_DIR/dev-tools/build-local-smoke-images.sh" "$@"
 IMAGE_TAG="$1"
 BASE_IMAGE="ghcr.io/benhook1013/firemud-base:${IMAGE_TAG}"
 SERVICES=(
