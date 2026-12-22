@@ -1195,7 +1195,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                       "SET CONSTRAINTS trg_world_run_owned_fixture_activation_result IMMEDIATE");
                 }),
         "23514",
-        "Run-owned fixture activation receipt did not commit its exact ACTIVE CAS");
+        "Run-owned fixture activation requires its committed World transition");
 
     var retained =
         dsl.fetchSingle(
