@@ -613,7 +613,10 @@ def install_coordination(scope, *, migration_observer_password=None):
     pins = RunScope(scope.cluster, UUID(scope.cluster_uid), UUID(scope.namespace_uid), scope.cluster + "-protected")
     principals = ("account_coord_app", "gamesession_coord_app")
     tokens = {name: secrets.token_hex(32) for name in principals}
-    owner = OwnerProbeInput(pins, secrets.token_hex(32), secrets.token_hex(32))
+    owner = OwnerProbeInput(
+        pins, secrets.token_hex(32), secrets.token_hex(32),
+        secrets.token_hex(32) if migration_observer_password is not None else None,
+    )
     with tempfile.TemporaryDirectory(prefix="tls-", dir=output) as private:
         directory = Path(private)
         _tls_inputs(scope.repo, directory, REPLICA_HOST)
@@ -629,6 +632,7 @@ def install_coordination(scope, *, migration_observer_password=None):
             acknowledgement_timeout_ms=2000,
             owner_probe=owner,
             migration_observer_password=migration_observer_password,
+            installed_issuer_bootstrap=migration_observer_password is not None,
         )
         write_private(output / "ca.crt", (directory / "ca.crt").read_bytes())
     require(transport.image == REDIS_IMAGE, "Unexpected Coordination image")

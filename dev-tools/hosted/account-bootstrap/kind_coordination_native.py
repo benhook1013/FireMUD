@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from kind_coordination_live_readback import LiveRedisState, RetainedAofReceipt
+from kind_coordination_live_readback import LiveRedisState, RetainedAofReceipt, expected_installed_configuration
+from kind_coordination_ops_policy import OPS_PRINCIPAL, AclDecision, verify_held_ops_acl
 from kind_coordination_tls import OWNER_PRINCIPAL, PRIMARY_HOST, REPLICA_HOST, CoordinationTransport, OwnerProbeInput
 
 _MAX_REPLY = 64 * 1024
@@ -19,27 +20,38 @@ def _require(ok):
 
 
 def _read_reply(stream):
-    row = stream.readline(_MAX_REPLY + 1)
-    _require(2 < len(row) <= _MAX_REPLY and row.endswith(b"\r\n"))
-    kind, value = row[:1], row[1:-2]
-    if kind == b"+":
-        return value
-    if kind == b":":
-        return int(value)
-    if kind == b"$":
-        size = int(value)
-        if size == -1:
-            return None
-        _require(0 <= size <= _MAX_REPLY)
-        data = stream.read(size + 2)
-        _require(len(data) == size + 2 and data.endswith(b"\r\n"))
-        return data[:-2]
-    if kind == b"*" and value == b"2":
-        rows = [stream.readline(24), stream.readline(24)]
-        _require(all(value.startswith(b":") and value.endswith(b"\r\n") for value in rows))
-        return tuple(int(value[1:-2]) for value in rows)
-    # Neither credentials nor remote error messages belong in diagnostic output.
-    raise ValueError("Protected fixture Redis native observation unavailable")
+    remaining = _MAX_REPLY
+
+    def consume(size):
+        nonlocal remaining
+        _require(0 <= size <= remaining)
+        remaining -= size
+
+    def frame(depth):
+        row = stream.readline(remaining + 1)
+        consume(len(row))
+        _require(2 < len(row) and row.endswith(b"\r\n"))
+        kind, value = row[:1], row[1:-2]
+        if kind == b"+":
+            return value
+        if kind == b":":
+            return int(value)
+        if kind == b"$":
+            size = int(value)
+            if size == -1:
+                return None
+            consume(size + 2)
+            data = stream.read(size + 2)
+            _require(len(data) == size + 2 and data.endswith(b"\r\n"))
+            return data[:-2]
+        if kind == b"*":
+            count = int(value)
+            _require(depth < 2 and 0 <= count <= 64)
+            return tuple(frame(depth + 1) for _ in range(count))
+        # Neither credentials nor remote error messages belong in diagnostic output.
+        raise ValueError("Protected fixture Redis native observation unavailable")
+
+    return frame(0)
 
 
 def _request(connection, stream, *arguments):
@@ -62,6 +74,54 @@ def _read_info(connection, stream):
         _require(bool(key) and separator == ":" and key not in observed)
         observed[key] = value
     return observed
+
+
+def _read_configuration(connection, stream):
+    keys = tuple(key for key, _ in expected_installed_configuration())
+    response = _request(connection, stream, "CONFIG", "GET", *keys)
+    _require(
+        type(response) is tuple and len(response) == 2 * len(keys)
+        and all(type(item) is bytes for item in response)
+    )
+    pairs = tuple(
+        (response[index].decode("ascii"), response[index + 1].decode("ascii"))
+        for index in range(0, len(response), 2)
+    )
+    ordered = tuple(sorted(pairs))
+    _require(tuple(key for key, _ in ordered) == keys)
+    return ordered
+
+
+@dataclass(frozen=True)
+class _HeldOpsReadback:
+    connection: object
+    stream: object
+    run_id: str
+    credential_sha256: bytes
+
+    def require_current(self):
+        _require(_read_info(self.connection, self.stream)["run_id"] == self.run_id)
+
+    def getuser(self, principal):
+        _require(principal == OPS_PRINCIPAL)
+        reply = _request(self.connection, self.stream, "ACL", "GETUSER", principal)
+        _require(type(reply) is tuple and len(reply) == 12)
+        observed = dict(zip(reply[::2], reply[1::2]))
+        _require(observed.get(b"passwords") == (self.credential_sha256,))
+        return reply
+
+    def dry_run(self, principal, arguments):
+        _require(principal == OPS_PRINCIPAL)
+        response = _request(self.connection, self.stream, "ACL", "DRYRUN", principal, *arguments)
+        _require(type(response) is bytes)
+        if response == b"OK":
+            return AclDecision.ALLOWED
+        prefix = f"User {OPS_PRINCIPAL} has no permissions to ".encode("ascii")
+        if response.startswith(prefix + b"run the "):
+            return AclDecision.COMMAND_DENIED
+        if response.startswith(prefix + b"access "):
+            return AclDecision.KEY_DENIED
+        raise ValueError("Protected fixture Redis ACL probe did not return a decision")
 
 
 @dataclass(frozen=True)
@@ -103,6 +163,16 @@ class CoordinationNativeProbe:
         except (OSError, UnicodeError, ValueError, KeyError):
             raise ValueError("Protected fixture Redis native observation unavailable") from None
 
+    def verify_installed_ops_policy(self, retained: RetainedAofReceipt):
+        _require(self.transport.installed_issuer_bootstrap and self.owner.ops_password is not None)
+        credential = sha256(self.owner.ops_password.encode("ascii")).hexdigest().encode("ascii")
+        verified = []
+        for host, run_id in ((PRIMARY_HOST, retained.primary_run_id), (REPLICA_HOST, retained.replica_run_id)):
+            with self._connected(host) as (connection, stream, _):
+                verified.append(verify_held_ops_acl(_HeldOpsReadback(connection, stream, run_id, credential)))
+        _require(verified[0] == verified[1])
+        return verified[0]
+
     def capture_retained_aof(self, dispatch_epoch: UUID, migration_redis_run_id: str) -> RetainedAofReceipt:
         _require(type(dispatch_epoch) is UUID and dispatch_epoch.int != 0)
         key = self.owner.key
@@ -134,8 +204,10 @@ class CoordinationNativeProbe:
     def read_current(self) -> LiveRedisState:
         with self._connected(PRIMARY_HOST) as (connection, stream, primary_cert):
             primary = _read_info(connection, stream)
+            primary_config = _read_configuration(connection, stream) if self.transport.installed_issuer_bootstrap else ()
         with self._connected(REPLICA_HOST) as (connection, stream, replica_cert):
             replica = _read_info(connection, stream)
+            replica_config = _read_configuration(connection, stream) if self.transport.installed_issuer_bootstrap else ()
         try:
             connected_replicas = int(primary["connected_slaves"])
             follower = dict(field.split("=", 1) for field in primary["slave0"].split(","))
@@ -145,7 +217,7 @@ class CoordinationNativeProbe:
                 primary["role"], replica["role"], connected_replicas, follower["ip"],
                 replica["master_host"], int(replica["master_port"]), replica["master_link_status"],
                 primary["aof_enabled"] == "1", replica["aof_enabled"] == "1",
-                primary_cert, replica_cert, self.transport.ca_sha256,
+                primary_cert, replica_cert, self.transport.ca_sha256, primary_config, replica_config,
             )
         except (KeyError, ValueError):
             raise ValueError("Protected fixture Redis native replication observation unavailable") from None

@@ -4,6 +4,7 @@ import http.client
 import json
 import ssl
 from base64 import b64decode
+from hashlib import sha256
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -174,4 +175,44 @@ def build_coordination_owner(
         owned_backing,
         owner_images,
     )
+    if installation.transport.installed_issuer_bootstrap:
+        owner()
+        digest = native.verify_installed_ops_policy(retained)
+        current = owner.read_verified_current()
+        # This receipt contains native deployment facts for the issuer consumer. It carries
+        # no application credential, authority decision or replacement permission.
+        configuration = json.dumps(
+            {
+                "deployment": run_scope.protected_binding_id,
+                "generation": protection.generation,
+                "primary": dict(current.native.primary_configuration),
+                "replica": dict(current.native.replica_configuration),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("ascii")
+        from kind_native_backing import write_private
+
+        write_private(
+            scope.artifacts / "installed-issuer-coordination-observation.json",
+            json.dumps(
+                {
+                    "runId": run_scope.run_id,
+                    "namespaceUid": str(run_scope.namespace_uid),
+                    "deployment": run_scope.protected_binding_id,
+                    "fenceGeneration": protection.generation,
+                    "installedImage": installation.transport.image,
+                    "primaryPodUid": members["redis-coord"].pod_uid,
+                    "replicaPodUid": members["redis-coord-replica"].pod_uid,
+                    "primaryRedisRunId": retained.primary_run_id,
+                    "replicaRedisRunId": retained.replica_run_id,
+                    "opsPolicySha256": digest,
+                    "observedConfigurationSha256": "sha256:" + sha256(configuration).hexdigest(),
+                    "aofProbeReadbackSha256": retained.readback_sha256,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+        held()
     return owner

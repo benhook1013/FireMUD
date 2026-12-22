@@ -5,6 +5,7 @@ from base64 import b64encode
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from io import BytesIO
 from unittest import mock
 from uuid import UUID
 
@@ -14,8 +15,9 @@ from kind_coordination_live_readback import (
     LiveRedisState,
     RedisMemberPin,
     RetainedAofReceipt,
+    expected_installed_configuration,
 )
-from kind_coordination_native import CoordinationNativeProbe
+from kind_coordination_native import CoordinationNativeProbe, _read_configuration
 from kind_coordination_tls import (
     GAME_SESSION_PREFIX,
     PRIMARY_HOST,
@@ -248,6 +250,41 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
         ):
             native.capture_retained_aof(EPOCH, "a" * 40)
         command.assert_not_called()
+
+    def test_installed_owner_requires_both_live_configurations(self):
+        installed = replace(
+            self.owner,
+            transport=replace(self.transport, installed_issuer_bootstrap=True),
+        )
+        expected = expected_installed_configuration()
+        self.current = replace(
+            self.current,
+            native=replace(self.current.native, primary_configuration=expected, replica_configuration=expected),
+        )
+        self.assertEqual(PROTECTION, installed())
+        changed = tuple((key, "everysec" if key == "appendfsync" else value) for key, value in expected)
+        self.current = replace(self.current, native=replace(self.current.native, replica_configuration=changed))
+        with self.assertRaisesRegex(ValueError, "settings differ"):
+            installed()
+
+    def test_native_config_read_accepts_only_the_requested_complete_key_set(self):
+        class Wire:
+            def sendall(self, data):
+                self.request = data
+
+        def response(pairs):
+            fields = [item.encode("ascii") for pair in pairs for item in pair]
+            return BytesIO(
+                f"*{len(fields)}\r\n".encode("ascii")
+                + b"".join(f"${len(item)}\r\n".encode("ascii") + item + b"\r\n" for item in fields)
+            )
+
+        expected = expected_installed_configuration()
+        socket = Wire()
+        self.assertEqual(_read_configuration(socket, response(reversed(expected))), expected)
+        self.assertIn(b"CONFIG\r\n", socket.request)
+        with self.assertRaisesRegex(ValueError, "observation unavailable"):
+            _read_configuration(socket, response((*expected[:-1], expected[0])))
 
 
 if __name__ == "__main__":

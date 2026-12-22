@@ -25,6 +25,7 @@ from kind_coordination_tls import (
     _verify_tls,
     render,
 )
+from kind_installed_issuer_layout import installed_issuer_partition_key
 
 REPO = Path(__file__).resolve().parents[3]
 SCOPE = RunScope(
@@ -114,9 +115,28 @@ class CoordinationTransportTest(unittest.TestCase):
         })
 
     def render(self, *, scope=SCOPE, pins=None, replica=REPLICA, uris=URIS, command_timeout=2000,
-               ack_timeout=1500, owner_probe=None):
+               ack_timeout=1500, owner_probe=None, installed_issuer_bootstrap=False):
         return render(scope, pins or self.pins(), replica=replica, client_uris=uris,
-                      command_timeout_ms=command_timeout, acknowledgement_timeout_ms=ack_timeout, owner_probe=owner_probe)
+                      command_timeout_ms=command_timeout, acknowledgement_timeout_ms=ack_timeout, owner_probe=owner_probe,
+                      installed_issuer_bootstrap=installed_issuer_bootstrap)
+
+    def test_installed_issuer_bootstrap_grants_one_exact_partition_to_game_session(self):
+        default_acl = self.render().redis_files["users.acl"].decode().splitlines()
+        with self.assertRaisesRegex(ValueError, "separate fixture ops"):
+            self.render(installed_issuer_bootstrap=True)
+        owner = OwnerProbeInput(SCOPE, "a" * 64, "b" * 64, "c" * 64)
+        applied = self.render(owner_probe=owner, installed_issuer_bootstrap=True)
+        for files in (applied.redis_files, applied.replica_files):
+            acl = files["users.acl"].decode()
+            self.assertIn("+acl|getuser +acl|dryrun +config|get", acl)
+            self.assertEqual(sum(line.startswith("user coord_ops_ro ") for line in acl.splitlines()), 1)
+            self.assertIn(b"protected-mode yes", files["redis.conf"])
+        self.assertTrue(all("coord_ops_ro" not in str(env) for env in applied.client_env.values()))
+        issued_acl = applied.redis_files["users.acl"].decode().splitlines()
+        expected = f" (~{installed_issuer_partition_key()} +evalsha +type +pttl +hlen +hgetall +hset)"
+        self.assertEqual(issued_acl[2], default_acl[2] + expected)
+        self.assertEqual(issued_acl[:2] + issued_acl[3:4], default_acl[:2] + default_acl[3:])
+        self.assertNotIn("issuer:", applied.replica_files["users.acl"].decode())
 
     def test_fixed_tls_aof_acl_and_replicated_protected_client_wiring(self):
         transport = self.render()
