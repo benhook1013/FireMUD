@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -362,7 +363,11 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       ownerClient.removeListener(finalObserver);
     }
     assertThat(finalCalls).as("FINAL Redis EVALSHA dispatch").hasValue(1);
-    assertThat(finalResult).as("FINAL missing-state Redis result").hasValue(-1L);
+    // Lettuce wakes the caller just before it reports the command to listeners.
+    await()
+        .atMost(Duration.ofSeconds(5))
+        .untilAsserted(
+            () -> assertThat(finalResult).as("FINAL missing-state Redis result").hasValue(-1L));
     assertThat(admin.type(key)).isEqualTo("none");
     assertThat(sqlImage()).isEqualTo(rows);
     assertThat(physicalImage()).isEqualTo(physical);
@@ -1759,7 +1764,10 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         ownerClient.removeListener(ttlObserver);
         assertThat(admin.persist(originKey)).isTrue();
       }
-      assertThat(observedTtl.get()).isNotNull().isPositive();
+      // Lettuce wakes the caller just before it reports the command to listeners.
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .untilAsserted(() -> assertThat(observedTtl.get()).isNotNull().isPositive());
       assertThat(mutationCalls).hasValue(0);
       assertThat(sqlImage()).isEqualTo(retainedBeforeOrdinary);
       assertThat(fixture.dsl().fetchSingle(originImageQuery, origin.request().admissionAttemptId()))
@@ -1866,7 +1874,13 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
       ownerClient.removeListener(dispatchObserver);
     }
     assertThat(evalshaCalls).as("origin DISPATCH is the only mutation; no INSTALL").hasValue(1);
-    assertThat(dispatchResult).as("exact expired origin DISPATCH Redis result").hasValue(-1L);
+    // Lettuce wakes the caller just before it reports the command to listeners.
+    await()
+        .atMost(Duration.ofSeconds(5))
+        .untilAsserted(() ->
+            assertThat(dispatchResult)
+                .as("exact expired origin DISPATCH Redis result")
+                .hasValue(-1L));
     assertThat(admin.hget(ascii(origin.redisKey()), ascii("state"))).containsExactly(ascii("OPEN"));
     assertThat(admin.exists(ascii(capacityKey(assignment)))).isZero();
     var repository = new CanonicalGameplayCapacityOriginRepository(fixture.dsl());
@@ -1988,7 +2002,8 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     } finally {
       ownerClient.removeListener(listener);
     }
-    assertThat(missingReads.get()).isEqualTo(1);
+    // Lettuce wakes the caller just before it reports the command to listeners.
+    await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> assertThat(missingReads).hasValue(1));
     assertThat(fixture.dsl().fetchSingle(imageQuery, attempt)).isEqualTo(before);
     assertThat(admin.pttl(ascii(origin.redisKey()))).isEqualTo(-2L);
     assertThat(fixture.dsl().fetchCount(DSL.table("game_session_original_new_capacity_execution")))

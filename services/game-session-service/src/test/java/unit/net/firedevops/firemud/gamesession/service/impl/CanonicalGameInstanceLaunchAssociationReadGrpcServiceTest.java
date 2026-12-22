@@ -282,13 +282,13 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
             new LoopbackMtlsTestPki.IdentitySpec(
                 "client", "spiffe://firemud/ns/" + NAMESPACE + "/sa/game-design-service", false));
     // The sole SQL owner is a controlled positive fixture; factory, TLS and receiver are real.
-    try (var registry = new SimpleMeterRegistry();
-        var owners =
-            mockConstruction(
-                CanonicalGameInstanceLaunchAssociationRepository.class,
-                (owner, context) ->
-                    when(owner.readOriginalStartSessionAssociation(request))
-                        .thenReturn(Optional.of(fixture.original())))) {
+    var registry = new SimpleMeterRegistry();
+    try (var owners =
+        mockConstruction(
+            CanonicalGameInstanceLaunchAssociationRepository.class,
+            (owner, context) ->
+                when(owner.readOriginalStartSessionAssociation(request))
+                    .thenReturn(Optional.of(fixture.original())))) {
       var server =
           PendingWorldLaunchVerificationManualFactory.createUnregisteredServer(
               "127.0.0.1:0",

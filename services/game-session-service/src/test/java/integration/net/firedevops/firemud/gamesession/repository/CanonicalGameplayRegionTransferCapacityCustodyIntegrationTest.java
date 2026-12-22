@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -1108,7 +1109,10 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         proof.redis.removeListener(setup);
       }
       assertThat(scriptLoads).hasValue(1);
-      assertThat(observations).hasValue(2);
+      // Lettuce wakes the caller just before it reports the command to listeners.
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .untilAsserted(() -> assertThat(observations).hasValue(2));
     }
   }
 

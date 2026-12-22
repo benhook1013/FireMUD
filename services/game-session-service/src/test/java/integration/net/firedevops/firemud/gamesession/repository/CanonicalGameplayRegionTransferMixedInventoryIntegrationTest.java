@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.event.command.CommandListener;
@@ -825,7 +826,10 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
           } finally {
             proof.redis.removeListener(readback);
           }
-          assertThat(missingMarkerReads.get()).isEqualTo(1);
+          // Lettuce wakes the caller just before it reports the command to listeners.
+          await()
+              .atMost(Duration.ofSeconds(5))
+              .untilAsserted(() -> assertThat(missingMarkerReads).hasValue(1));
         } else {
           installed =
               proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline);
