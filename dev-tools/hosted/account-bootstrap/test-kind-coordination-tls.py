@@ -34,8 +34,8 @@ SCOPE = RunScope(
     "run-coordination",
 )
 URIS = {
-    "account_coord_app": "rediss://account_coord_app:fixture%40account@redis-coord:6379/0",
-    "gamesession_coord_app": "rediss://gamesession_coord_app:fixture%25session@redis-coord:6379/0",
+    "account_coord_app": "rediss://account_coord_app:fixture%40account@redis-coord:6380/0",
+    "gamesession_coord_app": "rediss://gamesession_coord_app:fixture%25session@redis-coord:6380/0",
 }
 REPLICA = ReplicaInput(SCOPE, ENDPOINT, REPLICA_HOST, "12bc" * 16)
 
@@ -123,7 +123,7 @@ class CoordinationTransportTest(unittest.TestCase):
         self.assertEqual(transport, self.render())
         config = transport.redis_files["redis.conf"].decode().splitlines()
         for line in (
-            "port 0", "tls-port 6379", "tls-replication yes", "appendonly yes",
+            "port 0", "tls-port 6380", "tls-replication yes", "appendonly yes",
             "appendfsync always", f"aclfile {REDIS_ROOT / 'users.acl'}",
         ):
             self.assertIn(line, config)
@@ -173,8 +173,8 @@ class CoordinationTransportTest(unittest.TestCase):
         self.assertEqual(self.certificates["replica.key"], transport.replica_files["tls.key"])
         self.assertEqual(self.certificates["tls.key"], transport.redis_files["tls.key"])
         replica_config = transport.replica_files["redis.conf"].decode().splitlines()
-        for line in ("bind 127.0.0.1", "port 0", "tls-port 6379", "tls-replication yes",
-                     "replicaof redis-coord 6379", "tls-expected-peer-name redis-coord",
+        for line in ("bind 127.0.0.1", "port 0", "tls-port 6380", "tls-replication yes",
+                     "replicaof redis-coord 6380", "tls-expected-peer-name redis-coord",
                      "replica-read-only yes", "appendonly yes", "appendfsync always",
                      f"masteruser {REPLICA_PRINCIPAL}", f"masterauth {REPLICA.password}"):
             self.assertIn(line, replica_config)
@@ -207,7 +207,7 @@ class CoordinationTransportTest(unittest.TestCase):
 
     def test_rejects_wrong_replica_scope_endpoint_identity_and_shared_password(self):
         for override in (None, replace(REPLICA, scope=replace(SCOPE, run_id="wrong-run")),
-                         replace(REPLICA, primary_endpoint=f"{REPLICA_HOST}:6379"),
+                         replace(REPLICA, primary_endpoint=f"{REPLICA_HOST}:6380"),
                          replace(REPLICA, replica_host="redis-coord"),
                          replace(REPLICA, password="bad secret\n")):
             with self.subTest(replica=override), self.assertRaisesRegex(ValueError, "replica topology"):

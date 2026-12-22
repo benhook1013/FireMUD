@@ -604,7 +604,7 @@ class InstalledPlayManifestTest(unittest.TestCase):
         resources = coordination_data_resources(namespace, transport)
         pods = {obj["metadata"]["name"]: obj for obj in resources if obj["kind"] == "Pod"}
         primary, replica = pods["redis-coord"], pods["redis-coord-replica"]
-        self.assertEqual(primary["spec"]["containers"][0]["ports"][0]["name"], "tcp-6379")
+        self.assertEqual(primary["spec"]["containers"][0]["ports"][0]["name"], "tcp-6380")
         self.assertNotIn("ports", replica["spec"]["containers"][0])
         for name, pod in pods.items():
             spec = pod["spec"]
@@ -1827,7 +1827,7 @@ def _coordination_transport():
             name: {
                 receiver_coordination_prefix(name) + "INSTALLED_CA_PEM_BASE64": b64encode(ca).decode(),
                 receiver_coordination_prefix(name) + "INSTALLED_CA_SHA256": digest,
-                receiver_coordination_prefix(name) + "URI": f"rediss://{name}:fixture@redis-coord:6379/0",
+                receiver_coordination_prefix(name) + "URI": f"rediss://{name}:fixture@redis-coord:6380/0",
             }
             for name in ("account-service", "game-session-service")
         },
@@ -2014,7 +2014,7 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             with (
                 patch.object(ingress, "selected_pod", side_effect=lambda _scope, name: name),
                 patch.object(self.scope_module.RetainedPod, "read", return_value=Mock(uid="retained-game-session")),
-                patch.object(self.scope_module, "port_forward", return_value=nullcontext(Mock(port=6379))),
+                patch.object(self.scope_module, "port_forward", return_value=nullcontext(Mock(port=6380))),
                 patch.object(coordination, "private_coordination_socket", return_value=nullcontext(Mock())),
             ):
                 for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal"):

@@ -57,6 +57,15 @@ def migrate_owners(repo, root, targets, receipt_name):
             port = bound_port(tunnel, output.fileno())
             for service, (schema, version) in targets.items():
                 postgres_pod(kube, backing)
+                if service == "game-session-service" and "gameSessionMigration" in backing:
+                    from kind_smoke_legacy_migration import verify_runtime_migration
+
+                    # Verified storage is already migrated before the runtime receives its TCP endpoint.
+                    # Running Gradle Flyway again would discard the distinction between the two phases.
+                    verify_runtime_migration(kube, backing["gameSessionMigration"], backing)
+                    postgres_pod(kube, backing)
+                    results[service] = version
+                    continue
                 locations = (repo / "services" / service / "src/main/resources/db/migration", saga)
                 env = dict(
                     os.environ,

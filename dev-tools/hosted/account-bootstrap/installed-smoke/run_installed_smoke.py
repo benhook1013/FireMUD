@@ -4,12 +4,14 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import time
 from contextlib import ExitStack, redirect_stdout
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -392,6 +394,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     from kind_receiver_staging import InitialReceiverStage, receiver_staging_pin
     from kind_smoke_images import install_smoke_image
     from kind_smoke_ingress import initial_receiver_observation, install_cache, install_held_ingress
+    from kind_smoke_legacy_migration import stage_game_session_migration
     from kind_smoke_scope import create_installed_smoke_scope
     from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners
     from stage_catalog_observers import stage_catalog_observers
@@ -410,7 +413,6 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         docker_node_id=scope.container_id,
     )
     install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
-    stage_installed_postgres(repo, scope, backing, install_postgres)
     coordination_ref = "docker.io/library/" + REDIS_IMAGE
     subprocess.run(
         (*backing.ctr, "images", "pull", "--platform", "linux/amd64", coordination_ref),
@@ -428,7 +430,11 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
             timeout=12,
             stdout=subprocess.DEVNULL,
         )
-    redis_installation = install_coordination(backing)
+    observer_password = secrets.token_hex(32)
+    redis_installation = install_coordination(backing, migration_observer_password=observer_password)
+    driver = install_smoke_image(scope, f"firemud-game-session-migration-driver:{head}", head)
+    stage_migration = partial(stage_game_session_migration, scope, backing, redis_installation, observer_password, driver)
+    stage_installed_postgres(repo, scope, backing, partial(install_postgres, game_session_migration=stage_migration))
     install_cache(scope, backing, coordination_ref)
 
     migrate_first_open_owners(repo, root)
@@ -508,6 +514,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
 
 
 def finish_installed_smoke(repo, scope, backing, redis_installation):
+    from kind_coordination_tls import REDIS_PORT
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
     from kind_smoke_ingress import selected_pod
@@ -534,8 +541,8 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
         print(f"Unqualified before-first-OPEN diagnostic unavailable: {type(failure).__name__}", file=sys.stderr)
     try:
         with ExitStack() as context:
-            primary = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord"), 6379))
-            replica = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord-replica"), 6379))
+            primary = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord"), REDIS_PORT))
+            replica = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord-replica"), REDIS_PORT))
             coordination = context.enter_context(
                 private_coordination_socket(root / "coordination-hold/coordination.sock")
             )

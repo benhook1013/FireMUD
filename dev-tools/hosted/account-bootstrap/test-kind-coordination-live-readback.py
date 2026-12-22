@@ -29,7 +29,7 @@ from kind_play_mutation_fence import FenceIdentity, render_fence
 NODE = "play-control-plane"
 FENCE = "world-hold-run"
 COMMAND = ("redis-server", str(REDIS_ROOT / "redis.conf"))
-PORT = {"name": "tcp-6379", "protocol": "TCP"}
+PORT = {"name": "tcp-6380", "protocol": "TCP"}
 SCOPE = RunScope("held-run", UUID(int=1), UUID(int=2), "held-redis")
 PROTECTION = CoordinationProtection(SCOPE, "sha256:" + "0" * 64, 4)
 EPOCH = UUID(int=3)
@@ -58,7 +58,7 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
                                                    },
                                                })
         native = LiveRedisState("1" * 40, "2" * 40, "3" * 40, "3" * 40, "master", "slave", 1, "10.8.0.2",
-                                PRIMARY_HOST, 6379, "up", True, True, "b" * 64, "c" * 64, "a" * 64)
+                                PRIMARY_HOST, 6380, "up", True, True, "b" * 64, "c" * 64, "a" * 64)
         receipt = RetainedAofReceipt(EPOCH, "1" * 40, "2" * 40, "3" * 40, 12, 12, (1, 1), "d" * 64, "d" * 64)
         node = resource("Node", NODE, uid(10), status={"conditions": [{"type": "Ready", "status": "True"}]})
         node["metadata"]["labels"] = {"kubernetes.io/hostname": NODE}
@@ -71,7 +71,7 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
             volume, claim, secret, pod = self.objects(index, name, pin)
             volumes[pin.claim.volume_name], claims[pin.claim_name], secrets[pin.secret_name] = volume, claim, secret
             pods.append(pod)
-        ports = {"tcp-6379": 6379}
+        ports = {"tcp-6380": 6380}
         primary = {
             "podUid": members[PRIMARY_HOST].pod_uid, "podIp": "10.8.0.1",
             "serviceUid": uid(30), "clusterIp": "10.7.0.1", "ports": ports,
@@ -79,10 +79,10 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
         service = resource("Service", PRIMARY_HOST, primary["serviceUid"], namespaced=True, spec={
             "selector": {"firemud.dev/workload": PRIMARY_HOST}, "type": "ClusterIP",
             "clusterIP": primary["clusterIp"], "clusterIPs": [primary["clusterIp"]], "ipFamilies": ["IPv4"],
-            "ports": [{**PORT, "port": 6379, "targetPort": "tcp-6379"}],
+            "ports": [{**PORT, "port": 6380, "targetPort": "tcp-6380"}],
         })
         endpoint = resource("EndpointSlice", f"{PRIMARY_HOST}-slice", uid(31), namespaced=True,
-                            addressType="IPv4", ports=[{**PORT, "port": 6379}], endpoints=[{
+                            addressType="IPv4", ports=[{**PORT, "port": 6380}], endpoints=[{
                                 "addresses": [primary["podIp"]], "nodeName": NODE, "conditions": {"ready": True},
                                 "targetRef": {"kind": "Pod", "namespace": SCOPE.namespace, "name": PRIMARY_HOST,
                                               "uid": primary["podUid"]},
@@ -150,7 +150,7 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
             "containers": [{
                 "name": name, "image": REDIS_IMAGE, "command": list(COMMAND),
                 "securityContext": {"allowPrivilegeEscalation": False},
-                "ports": [{**PORT, "containerPort": 6379}] if index == 1 else [],
+                "ports": [{**PORT, "containerPort": 6380}] if index == 1 else [],
                 "volumeMounts": [{"name": "data", "mountPath": "/data"},
                                  {"name": "tls", "mountPath": str(REDIS_ROOT), "readOnly": True}],
             }],

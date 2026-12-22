@@ -14,11 +14,15 @@ REDIS_IMAGE = "redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2
 REDIS_ROOT = Path("/etc/firemud/coordination-redis")
 PRIMARY_HOST = "redis-coord"
 REPLICA_HOST = "redis-coord-replica"
-REDIS_PORT = 6379
+# The finite migration driver and the runtime fixture must use the same
+# protected Redis process, including its TLS port and server incarnation.
+REDIS_PORT = 6380
 ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
 OWNER_PRINCIPAL = "coord_fixture_owner"
+MIGRATION_OBSERVER = "coord_migration_observer"
 _OWNER_READ_COMMANDS = "+hello +ping +client|setinfo +client|id +info"
+_MIGRATION_READ_COMMANDS = "+hello +ping +info +config|get +client|setinfo +client|list +select +quit +scan +acl|users +dbsize"
 BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201c9d9f0"
 
 ACCOUNT_PREFIX = "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_"
@@ -222,7 +226,8 @@ def _encode_installed_ca(pem: bytes) -> str:
 
 def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client_uris: dict[str, str],
            command_timeout_ms: int, acknowledgement_timeout_ms: int,
-           owner_probe: OwnerProbeInput | None = None) -> CoordinationTransport:
+           owner_probe: OwnerProbeInput | None = None,
+           migration_observer_password: str | None = None) -> CoordinationTransport:
     """Return private install inputs. The caller retains deployment and evidence custody."""
     files = _inputs(scope, pins)
     if (
@@ -290,6 +295,16 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
             f"~{owner_probe.key} {_OWNER_READ_COMMANDS} +get +set +waitaof"
         )
         replica_acl.append(f"user {OWNER_PRINCIPAL} reset on #{replica_digest} resetchannels {_OWNER_READ_COMMANDS}")
+    if migration_observer_password is not None:
+        used = {*credentials.values(), replica.password.encode("ascii")}
+        if owner_probe is not None:
+            used.update((owner_probe.primary_password.encode("ascii"), owner_probe.replica_password.encode("ascii")))
+        if (not isinstance(migration_observer_password, str)
+                or not _SHA256.fullmatch(migration_observer_password)
+                or migration_observer_password.encode("ascii") in used):
+            raise ValueError("Migration requires a separate read-only Coordination credential")
+        observer_digest = sha256(migration_observer_password.encode("ascii")).hexdigest()
+        acl.append(f"user {MIGRATION_OBSERVER} reset on #{observer_digest} resetchannels {_MIGRATION_READ_COMMANDS}")
     common_config = files["redis.conf"].replace(b"appendfsync everysec\n", b"appendfsync always\n") + (
         f"port 0\ntls-port {REDIS_PORT}\n"
         f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"

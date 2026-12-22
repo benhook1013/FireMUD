@@ -45,7 +45,7 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
             .getBytes(StandardCharsets.US_ASCII);
     var environment = new MockEnvironment().withProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "dev");
     environment.setActiveProfiles("installed-play-kind");
-    String configuredUri = "rediss://account_coord_app:password@redis-coord:6379/0";
+    String configuredUri = "rediss://account_coord_app:password@redis-coord:6380/0";
     var uri =
         AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
             configuredUri, 500);
@@ -54,6 +54,13 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
     var options = InstalledPlayCoordinationTls.options(uri, environment, encoded, pin);
     assertThat(options.orElseThrow().createSslContextBuilder().build()).isNotNull();
     assertThat(uri.isVerifyPeer()).isTrue();
+    var previousPort =
+        AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+            configuredUri.replace(":6380/", ":6379/"), 500);
+    assertThatThrownBy(
+            () -> InstalledPlayCoordinationTls.options(previousPort, environment, encoded, pin))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasNoCause();
 
     var waivers = new StaticListableBeanFactory().getBeanProvider(PreV1GateWaivers.class);
     var pinnedOptions = options.orElseThrow();
@@ -88,7 +95,7 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
         .hasNoCause();
     var plaintext =
         AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
-            "redis://account_coord_app:password@redis-coord:6379/0", 500, true);
+            "redis://account_coord_app:password@redis-coord:6380/0", 500, true);
     assertThatThrownBy(
             () -> InstalledPlayCoordinationTls.options(plaintext, environment, encoded, pin))
         .isInstanceOf(IllegalArgumentException.class)
