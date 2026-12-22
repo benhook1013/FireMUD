@@ -2,8 +2,10 @@
 
 import unittest
 from base64 import b64encode
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from unittest import mock
 from uuid import UUID
 
 from kind_coordination_live_readback import (
@@ -13,6 +15,7 @@ from kind_coordination_live_readback import (
     RedisMemberPin,
     RetainedAofReceipt,
 )
+from kind_coordination_native import CoordinationNativeProbe
 from kind_coordination_tls import (
     GAME_SESSION_PREFIX,
     PRIMARY_HOST,
@@ -20,6 +23,7 @@ from kind_coordination_tls import (
     REDIS_ROOT,
     REPLICA_HOST,
     CoordinationTransport,
+    OwnerProbeInput,
     RunScope,
 )
 from kind_installed_play_manifest import PreboundClaim
@@ -232,6 +236,18 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "lost exclusive restore authority"):
             replace(self.owner, require_exclusion=excluded)()
+
+    def test_migration_primary_replacement_refuses_before_the_runtime_aof_write(self):
+        owner = OwnerProbeInput(SCOPE, "1" * 64, "2" * 64)
+        native = CoordinationNativeProbe(self.transport, owner, 14001, 14002)
+        with (
+            mock.patch.object(CoordinationNativeProbe, "_connected", return_value=nullcontext((None, None, None))),
+            mock.patch("kind_coordination_native._read_info", side_effect=[{"run_id": "b" * 40}, {"run_id": "c" * 40}]),
+            mock.patch("kind_coordination_native._request") as command,
+            self.assertRaisesRegex(ValueError, "differs from the verified Game Session migration"),
+        ):
+            native.capture_retained_aof(EPOCH, "a" * 40)
+        command.assert_not_called()
 
 
 if __name__ == "__main__":

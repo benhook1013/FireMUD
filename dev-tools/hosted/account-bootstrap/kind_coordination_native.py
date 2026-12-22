@@ -103,7 +103,7 @@ class CoordinationNativeProbe:
         except (OSError, UnicodeError, ValueError, KeyError):
             raise ValueError("Protected fixture Redis native observation unavailable") from None
 
-    def capture_retained_aof(self, dispatch_epoch: UUID) -> RetainedAofReceipt:
+    def capture_retained_aof(self, dispatch_epoch: UUID, migration_redis_run_id: str) -> RetainedAofReceipt:
         _require(type(dispatch_epoch) is UUID and dispatch_epoch.int != 0)
         key = self.owner.key
         value = uuid4().hex
@@ -111,6 +111,8 @@ class CoordinationNativeProbe:
             replica = _read_info(connection, stream)
         with self._connected(PRIMARY_HOST) as (connection, stream, _):
             primary = _read_info(connection, stream)
+            if primary["run_id"] != migration_redis_run_id:
+                raise ValueError("Installed Coordination primary differs from the verified Game Session migration")
             writer = _request(connection, stream, "CLIENT", "ID")
             _require(type(writer) is int and writer > 0)
             _require(_request(connection, stream, "SET", key, value, "NX", "PX", "30000") == b"OK")

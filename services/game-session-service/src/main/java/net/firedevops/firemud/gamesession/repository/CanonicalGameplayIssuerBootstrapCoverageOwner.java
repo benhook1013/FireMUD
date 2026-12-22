@@ -32,8 +32,12 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
     this.currentStateSource = Objects.requireNonNull(currentStateSource, "currentStateSource");
   }
 
-  /** Installs from the real Account read and a separately supplied deployment-authorized layout. */
-  static CanonicalGameplayIssuerInstalledAnchor installFromCurrentSources(
+  /**
+   * Installs the issuer anchor and its initial live OPEN control from the same independently
+   * qualified sources. The bootstrap repository requires durable VERIFIED legacy disposition.
+   * Tenant-local barriers still require their own owner operation.
+   */
+  static InitialOpenInstallation installInitialOpenFromCurrentSources(
       DSLContext dsl,
       RedisClient redis,
       RedisScriptCatalog scripts,
@@ -52,9 +56,17 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
                     checkpoint.exactCheckpointBytes(), checkpoint.latestIssuerEventBytes()));
     var partitionOwner =
         new CanonicalGameplayIssuerBootstrapPartitionRedisOwner(redis, scripts, source);
-    return new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, source)
-        .completeInitialBootstrap(operation.operationId(), operation.requestId());
+    var anchor =
+        new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, source)
+            .completeInitialBootstrap(operation.operationId(), operation.requestId());
+    var control =
+        new CanonicalGameplayIssuerAdmissionControlRepository(dsl).installInitialOpen(anchor, source);
+    return new InitialOpenInstallation(anchor, control);
   }
+
+  record InitialOpenInstallation(
+      CanonicalGameplayIssuerInstalledAnchor anchor,
+      CanonicalGameplayIssuerAdmissionControlValue control) {}
 
   /**
    * Completes one initial installation or returns the retained result for its exact original retry.

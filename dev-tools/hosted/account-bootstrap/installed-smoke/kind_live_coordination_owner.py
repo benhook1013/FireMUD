@@ -78,6 +78,7 @@ def build_coordination_owner(
     primary_forward_port,
     replica_forward_port,
     require_exclusion,
+    migration_redis_run_id,
     owner_images=None,
 ):
     """Bind observations after terminal LOGIN and hold custody through final delivery.
@@ -120,7 +121,7 @@ def build_coordination_owner(
             pod["status"]["containerStatuses"][0]["containerID"] == member.container_id,
             "Redis container changed before owner dispatch",
         )
-    retained = native.capture_retained_aof(dispatch_epoch)
+    retained = native.capture_retained_aof(dispatch_epoch, migration_redis_run_id)
     held()
 
     def owned_backing(path):

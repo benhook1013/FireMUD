@@ -129,7 +129,8 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
   }
 
   @Test
-  void accountMtlsSnapshotFeedsTheActualIssuerBootstrap(@TempDir Path directory) throws Exception {
+  void accountMtlsSnapshotFeedsTheActualIssuerBootstrapAndInitialOpenControl(
+      @TempDir Path directory) throws Exception {
     String namespace = "issuer-coverage";
     String caller = "spiffe://firemud/ns/" + namespace + "/sa/game-session-service";
     var pki =
@@ -194,8 +195,6 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
         // deployment publisher are controlled inputs across the physical mTLS transport.
         TestSchema schema = newTestSchemaAtVersion("gs_issuer_account_", "1030");
         schemas.add(schema);
-        establishActualLegacyDisposition(schema.dsl());
-        migrateRemaining(schema);
         var incarnation = stableIncarnation("account-source");
         var changed = new AtomicBoolean(true);
         var observations = new AtomicInteger();
@@ -215,7 +214,7 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
                 List.of(new CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution()));
 
         assertThatThrownBy(() ->
-                CanonicalGameplayIssuerBootstrapCoverageOwner.installFromCurrentSources(
+                CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
                     schema.dsl(), ownerClient, scripts, layout, source))
             .hasMessage("Issuer Redis incarnation changed during Account read");
         assertThat(
@@ -225,15 +224,50 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
             .isZero();
 
         changed.set(false);
-        var anchor =
-            CanonicalGameplayIssuerBootstrapCoverageOwner.installFromCurrentSources(
+        assertThatThrownBy(() ->
+                CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
+                    schema.dsl(), ownerClient, scripts, layout, source))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("actual VERIFIED legacy disposition");
+        assertThat(
+                schema
+                    .dsl()
+                    .fetchCount(DSL.table("game_session_canonical_issuer_layout_bootstrap_intent")))
+            .isZero();
+
+        establishActualLegacyDisposition(schema.dsl());
+        migrateRemaining(schema);
+        var installation =
+            CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
                 schema.dsl(), ownerClient, scripts, layout, source);
+        var anchor = installation.anchor();
         assertThat(anchor.bootstrapRequestId()).isEqualTo(requestId);
         assertThat(anchor.sourceCheckpointBytes())
             .containsExactly(snapshot.canonicalProjectionUtf8());
         assertThat(anchor.sourceEventBytes()).isNull();
         assertThat(anchor.partitionProofCount()).isEqualTo(2);
         assertThat(anchor.physicalBindingCount()).isZero();
+
+        var current = source.readFreshCurrentState();
+        var persistedControl =
+            schema.dsl().transactionResult(configuration -> {
+              DSLContext transaction = DSL.using(configuration);
+              CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+              return CanonicalGameplayIssuerAdmissionControlRepository.requireOpenInTransaction(
+                  transaction, anchor, current);
+            });
+        assertThat(persistedControl.state())
+            .isEqualTo(CanonicalGameplayIssuerAdmissionControlValue.State.OPEN);
+        assertThat(persistedControl.liveBarrierEpoch()).isEqualTo(BigInteger.ONE);
+        assertThat(persistedControl.bootstrapRequestId()).isEqualTo(requestId);
+        assertThat(persistedControl.exactBytes())
+            .containsExactly(installation.control().exactBytes());
+
+        var replay =
+            CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
+                schema.dsl(), ownerClient, scripts, layout, source);
+        assertThat(replay.anchor().exactAnchorBytes()).containsExactly(anchor.exactAnchorBytes());
+        assertThat(replay.control().exactBytes()).containsExactly(persistedControl.exactBytes());
         assertThat(calls.get()).isGreaterThan(2);
       }
     } finally {

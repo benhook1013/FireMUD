@@ -550,6 +550,9 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
             def bind_coordination(custody, digest, fence, identities, volumes):
                 [policy, _] = fence
                 policy_identity, binding_identity = identities
+                migration = read_json(root / "postgres-installation-receipt.json")["gameSessionMigration"]
+                if migration["legacyDisposition"] != "VERIFIED":
+                    raise ValueError("Installed runtime requires the verified Game Session migration")
 
                 custody.require_current()
 
@@ -570,6 +573,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                     primary_forward_port=primary.port,
                     replica_forward_port=replica.port,
                     require_exclusion=require_exclusion,
+                    migration_redis_run_id=migration["redisRunId"],
                 )
 
             hold_installed_world(
