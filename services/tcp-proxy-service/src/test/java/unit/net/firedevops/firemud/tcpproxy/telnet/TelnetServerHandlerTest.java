@@ -466,8 +466,7 @@ class TelnetServerHandlerTest {
                 + "Type LOGIN <email> <password> to authenticate.\n"
                 + "Type PLAY <world> after LOGIN to enter a world.\n"
                 + "Type HELP for commands.\n");
-    verify(executor, times(4))
-        .schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
+    verify(executor, times(4)).schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
   }
 
   @Test

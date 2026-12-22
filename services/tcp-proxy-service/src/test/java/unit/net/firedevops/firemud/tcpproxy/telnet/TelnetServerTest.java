@@ -33,6 +33,7 @@ import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.tcpproxy.health.GatewayGameplayReadinessProbe;
 import net.firedevops.firemud.tcpproxy.service.TcpProxyEventService;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -345,7 +346,13 @@ class TelnetServerTest {
     server.start();
     assertTrue(server.isTlsMaterialHealthy());
 
-    SSLContext clientContext = tlsClientContext();
+    var rotatedPki =
+        LoopbackMtlsTestPki.createInProcess(
+            "telnet-rotation-ca",
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "telnet-rotation", "spiffe://firemud/ns/dev/sa/tcp-proxy-service", true));
+    var rotatedFiles = rotatedPki.clientProperties(tempDir, rotatedPki.identity("telnet-rotation"));
+    SSLContext clientContext = tlsClientContext(rotatedPki.caCertificate());
     try (SSLSocket existingConnection = connectTls(server, clientContext)) {
       X509Certificate initialCertificate = peerCertificate(existingConnection);
       assertGuidance(existingConnection.getInputStream()); // Drain the unsolicited greeting.
@@ -355,11 +362,11 @@ class TelnetServerTest {
       Object initialContext = contextField.get(server);
       assertNotNull(initialContext);
 
-      switchProjectedGeneration(
-          mount,
-          "..2026_09_24_00_00_01",
-          "/certs/rotated-gateway-client.crt",
-          "/certs/rotated-gateway-client.key");
+      String rotatedGeneration = "..2026_09_24_00_00_01";
+      Path rotatedDirectory = Files.createDirectory(mount.resolve(rotatedGeneration));
+      Files.copy(Path.of(rotatedFiles.getCertChain()), rotatedDirectory.resolve("tls.crt"));
+      Files.copy(Path.of(rotatedFiles.getPrivateKey()), rotatedDirectory.resolve("tls.key"));
+      activateProjectedGeneration(mount, rotatedGeneration);
       // Only the filesystem watcher may install this valid generation.
       awaitObservedContextReplacement(server, contextField, initialContext);
 
@@ -463,6 +470,11 @@ class TelnetServerTest {
       Path mount, String generation, String certificateResource, String keyResource)
       throws IOException {
     createProjectedGeneration(mount, generation, certificateResource, keyResource);
+    activateProjectedGeneration(mount, generation);
+  }
+
+  private static void activateProjectedGeneration(Path mount, String generation)
+      throws IOException {
     Path nextPointer = mount.resolve("..data-next");
     Files.createSymbolicLink(nextPointer, Path.of(generation));
     Files.move(
@@ -495,19 +507,17 @@ class TelnetServerTest {
     return invokeReload.invoke(watcher, false).toString();
   }
 
-  private static SSLContext tlsClientContext() throws Exception {
+  private static SSLContext tlsClientContext(X509Certificate rotatedCa) throws Exception {
     KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
     trustStore.load(null, null);
-    for (String fixture :
-        new String[] {"/certs/dev-cert.pem", "/certs/rotated-gateway-client.crt"}) {
-      try (InputStream certificate = TelnetServerTest.class.getResourceAsStream(fixture)) {
-        assertNotNull(certificate);
-        X509Certificate x509Certificate =
-            (X509Certificate)
-                CertificateFactory.getInstance("X.509").generateCertificate(certificate);
-        trustStore.setCertificateEntry(fixture, x509Certificate);
-      }
+    try (InputStream certificate =
+        TelnetServerTest.class.getResourceAsStream("/certs/dev-cert.pem")) {
+      assertNotNull(certificate);
+      trustStore.setCertificateEntry(
+          "initial-telnet-server",
+          CertificateFactory.getInstance("X.509").generateCertificate(certificate));
     }
+    trustStore.setCertificateEntry("rotated-telnet-server-ca", rotatedCa);
     TrustManagerFactory trustManagers =
         TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
     trustManagers.init(trustStore);

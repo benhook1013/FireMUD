@@ -565,6 +565,96 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
             self.assertEqual(exact_error_response.status, 401)
             self.assertEqual(len(exact_error_response.body), MODULE.MAX_HTTP_RESPONSE_BYTES)
 
+    def test_default_http_response_budget_arms_and_cancels_for_success_and_http_error(self):
+        timers = []
+        responses = []
+        connections = []
+        original_http = MODULE.http.client.HTTPConnection
+
+        class PassiveTimer:
+            def __init__(self, interval, callback, args=()):
+                self.interval = interval
+                self.target = args[0]
+                self.started = False
+                self.cancelled = False
+                timers.append(self)
+
+            def start(self):
+                self.started = True
+
+            def cancel(self):
+                self.cancelled = True
+
+        class FixtureResponse:
+            def __init__(self, transport):
+                self.code = self.status = transport.status
+                self.reason = "Fixture"
+                self.headers = Message()
+                self.closed = False
+                responses.append(self)
+                test.assertIs(timers[-1].target, transport)
+                test.assertTrue(timers[-1].started)
+                test.assertFalse(timers[-1].cancelled)
+
+            def info(self):
+                return self.headers
+
+            def read(self, limit):
+                test.assertEqual(limit, MODULE.MAX_HTTP_RESPONSE_BYTES + 1)
+                test.assertFalse(timers[-1].cancelled)
+                return b"fixture"
+
+            def close(self):
+                self.closed = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        class FixtureConnection:
+            debuglevel = original_http.debuglevel
+            _http_vsn = original_http._http_vsn
+
+            def __init__(self, host, **options):
+                self.options = options
+                self.sock = SimpleNamespace(status=status)
+                self.response_class = FixtureResponse
+                connections.append(self)
+
+            def set_debuglevel(self, _level):
+                pass
+
+            def request(self, *args, **options):
+                test.assertTrue(all(timer.cancelled for timer in timers))
+
+            def getresponse(self):
+                response = self.response_class(self.sock)
+                self.sock = None
+                return response
+
+        test = self
+        for scheme in ("http", "https"):
+            for status in (200, 404):
+                with (
+                    self.subTest(scheme=scheme, status=status),
+                    patch.object(MODULE.threading, "Timer", PassiveTimer),
+                    patch.object(MODULE.http.client, "HTTPConnection", FixtureConnection),
+                    patch.object(MODULE.http.client, "HTTPSConnection", FixtureConnection),
+                    patch.object(MODULE.urllib.request, "getproxies", return_value={}),
+                ):
+                    result = MODULE._default_http_request(
+                        "GET", f"{scheme}://fixture.invalid/data", None, {}, 2
+                    )
+                    self.assertEqual(result.status, status)
+                    self.assertEqual(result.body, b"fixture")
+                    self.assertEqual(connections[-1].options["timeout"], 2)
+                    self.assertGreater(timers[-1].interval, 0)
+                    self.assertLessEqual(timers[-1].interval, 2)
+                    self.assertTrue(timers[-1].cancelled)
+                    self.assertTrue(responses[-1].closed)
+
     def test_default_http_transport_closes_http_error_responses(self):
         url = "https://preview.example/auth/connect-token"
         response_body = io.BytesIO(b"error response")
@@ -1220,6 +1310,62 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
             MODULE.run_smoke(self.config(), http_request=FakeHttp(), websocket_factory=lambda *args: socket)
         self.assertNotIn("LOOK", socket.commands)
         self.assertTrue(socket.closed)
+
+    def test_cli_watchdog_cancels_and_preserves_normal_result(self):
+        config = Mock()
+        result = {"classification": "diagnostic-operator-smoke"}
+        timer = Mock()
+        with (
+            patch.object(MODULE.time, "monotonic", side_effect=[10, 11]),
+            patch.object(MODULE.threading, "Timer", return_value=timer) as make_timer,
+            patch.object(MODULE, "run_smoke", return_value=result) as run,
+            patch.object(MODULE.os, "_exit") as exit_process,
+        ):
+            self.assertIs(MODULE._run_with_cli_watchdog(config, 5), result)
+            make_timer.call_args.args[1]()
+        self.assertEqual(make_timer.call_args.args[0], 5)
+        self.assertTrue(timer.daemon)
+        timer.start.assert_called_once_with()
+        timer.cancel.assert_called_once_with()
+        self.assertEqual(run.call_args.args, (config,))
+        self.assertTrue(callable(run.call_args.kwargs["_report_phase"]))
+        exit_process.assert_not_called()
+
+    def test_cli_watchdog_callback_reports_fixed_phase_and_exits_this_process(self):
+        config = Mock()
+        timer = Mock()
+        writer = Mock()
+
+        def finish_early(_config, *, _report_phase):
+            _report_phase("gameplay upgrade/session")
+            make_timer.call_args.args[1]()
+
+        with (
+            patch.object(MODULE.time, "monotonic", side_effect=[10, 11]),
+            patch.object(MODULE.threading, "Timer", return_value=timer) as make_timer,
+            patch.object(MODULE.threading, "Thread", return_value=writer) as make_writer,
+            patch.object(MODULE, "run_smoke", side_effect=finish_early),
+            patch.object(MODULE.os, "_exit", side_effect=SystemExit(124)) as exit_process,
+        ):
+            with self.assertRaisesRegex(SystemExit, "124"):
+                MODULE._run_with_cli_watchdog(config, 5)
+        make_writer.assert_called_once_with(
+            target=MODULE._write_cli_watchdog_message,
+            args=(b"Hosted first-party WSS smoke timed out during gameplay upgrade/session.\n",),
+            daemon=True,
+        )
+        writer.start.assert_called_once_with()
+        writer.join.assert_called_once_with(0.02)
+        exit_process.assert_called_once_with(124)
+
+    def test_cli_watchdog_exits_if_the_diagnostic_writer_cannot_start(self):
+        with (
+            patch.object(MODULE.threading, "Thread", side_effect=RuntimeError),
+            patch.object(MODULE.os, "_exit", side_effect=SystemExit(124)) as exit_process,
+        ):
+            with self.assertRaisesRegex(SystemExit, "124"):
+                MODULE._exit_cli_watchdog("initial setup/readiness")
+        exit_process.assert_called_once_with(124)
 
     def test_timeout_is_bounded_before_any_transport(self):
         for timeout in (0, -1, float("inf"), float("nan")):
