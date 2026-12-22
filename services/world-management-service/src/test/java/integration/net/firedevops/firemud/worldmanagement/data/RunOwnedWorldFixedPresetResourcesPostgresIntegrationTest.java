@@ -1184,7 +1184,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                       .isEqualTo(1L);
                 }),
         "23514",
-        "Run-owned fixture activation requires its committed World transition");
+        "Run-owned fixture activation receipt did not commit its exact ACTIVE CAS");
 
     var retained =
         dsl.fetchSingle(

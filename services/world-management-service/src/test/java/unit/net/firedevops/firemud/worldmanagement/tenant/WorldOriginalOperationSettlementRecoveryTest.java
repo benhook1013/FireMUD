@@ -57,9 +57,11 @@ class WorldOriginalOperationSettlementRecoveryTest {
   void exactTerminalSettlesWithOriginalIdentityAndRetriesSameCorrelation() {
     identity();
     var terminal = terminal((byte) 1);
+    // Account returns its own decoded terminal, so only the canonical bytes match.
+    var settledTerminal = terminal((byte) 1);
     var receipt =
         new AccountStartSessionWorldParticipationSettlementEvidence(
-            requestId, terminal, Instant.parse("2026-11-19T00:00:00Z"));
+            requestId, settledTerminal, Instant.parse("2026-11-19T00:00:00Z"));
     when(preparation.recoverExactTerminal(original)).thenReturn(Optional.of(terminal));
     var request =
         new AccountStartSessionWorldParticipationSettlementInput(
@@ -116,7 +118,11 @@ class WorldOriginalOperationSettlementRecoveryTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("reply lost");
     verify(preparation).recoverExactTerminal(original);
-    verifyNoMoreInteractions(preparation);
+    verify(account)
+        .settle(
+            new AccountStartSessionWorldParticipationSettlementInput(
+                "test", requestId, participation, 7L));
+    verifyNoMoreInteractions(preparation, account);
   }
 
   @Test

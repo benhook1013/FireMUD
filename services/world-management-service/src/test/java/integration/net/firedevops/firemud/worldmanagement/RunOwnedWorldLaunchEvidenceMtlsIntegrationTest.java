@@ -91,6 +91,7 @@ import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -309,7 +310,7 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
       int writesAfterPrepare = worldSaves.get();
       int readsAfterPrepare = descriptorReads.get();
       SessionContext.setContext(PLAYER_ACCOUNT_UUID, List.of("tenantAdmin"), java.util.Map.of());
-      var playerContextFailure =
+      assertPlayerContextDenied(() ->
           authenticatedPlayerGameSessionStub()
               .failPreparedWorldInstance(
                   FailPreparedWorldInstanceRequest.newBuilder()
@@ -317,10 +318,8 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
                       .setGameInstanceId("101")
                       .setExpectedLifecycleEpoch(1L)
                       .setReason("denied player context")
-                      .build());
+                      .build()));
       SessionContext.clear();
-      assertThat(playerContextFailure.hasError()).isTrue();
-      assertThat(playerContextFailure.getError().getCode()).isEqualTo("PERMISSION_DENIED");
       assertThat(worldSaves).hasValue(writesAfterPrepare);
       assertThat(descriptorReads).hasValue(readsAfterPrepare);
 
@@ -394,17 +393,15 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
           .isEqualTo(GS_URI);
 
       SessionContext.setContext(PLAYER_ACCOUNT_UUID, List.of("tenantAdmin"), java.util.Map.of());
-      var ordinaryCaller =
+      assertPlayerContextDenied(() ->
           authenticatedPlayerGameSessionStub()
               .activatePreparedWorldInstance(
                   ActivatePreparedWorldInstanceRequest.newBuilder()
                       .setTenantId("42")
                       .setGameInstanceId("101")
                       .setExpectedLifecycleEpoch(1L)
-                      .build());
+                      .build()));
       SessionContext.clear();
-      assertThat(ordinaryCaller.hasError()).isTrue();
-      assertThat(ordinaryCaller.getError().getCode()).isEqualTo("PERMISSION_DENIED");
       assertThat(worldSaves).hasValue(writesAfterActivation);
       assertThat(descriptorReads).hasValue(4);
 
@@ -661,11 +658,9 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
       int readsBeforeDeniedTermination = descriptorReads.get();
 
       SessionContext.setContext(PLAYER_ACCOUNT_UUID, List.of("tenantAdmin"), java.util.Map.of());
-      var playerContextTermination =
-          authenticatedPlayerGameSessionStub().terminateWorldInstance(terminationRequest);
+      assertPlayerContextDenied(
+          () -> authenticatedPlayerGameSessionStub().terminateWorldInstance(terminationRequest));
       SessionContext.clear();
-      assertThat(playerContextTermination.hasError()).isTrue();
-      assertThat(playerContextTermination.getError().getCode()).isEqualTo("PERMISSION_DENIED");
       assertThat(worldSaves).hasValue(writesBeforeTermination);
       assertThat(entityCleanupCalls).hasValue(0);
       assertThat(descriptorReads).hasValue(readsBeforeDeniedTermination);
@@ -1746,5 +1741,13 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
         throw new IllegalStateException("keytool failed: " + output);
       }
     }
+  }
+
+  private static void assertPlayerContextDenied(ThrowingCallable call) {
+    assertThatThrownBy(call)
+        .isInstanceOfSatisfying(
+            StatusRuntimeException.class,
+            denied ->
+                assertThat(denied.getStatus().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED));
   }
 }

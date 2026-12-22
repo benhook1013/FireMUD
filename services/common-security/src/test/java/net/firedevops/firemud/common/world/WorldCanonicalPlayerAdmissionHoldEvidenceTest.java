@@ -142,7 +142,9 @@ class WorldCanonicalPlayerAdmissionHoldEvidenceTest {
   void rejectsUtf8Base64ByteAndNestingBoundsWithoutMockedNestedDecoders() throws Exception {
     assertRejected(new byte[] {(byte) 0xc3, 0x28});
     assertRejected(new byte[WorldCanonicalPlayerAdmissionHoldEvidence.MAX_EVIDENCE_BYTES + 1]);
-    assertRejected("{\"request\":{\"a\":{\"b\":{\"c\":{}}}}}".getBytes(StandardCharsets.UTF_8));
+    assertRejected(
+        "{\"request\":{\"a\":{\"b\":{\"c\":{}}}}}".getBytes(StandardCharsets.UTF_8),
+        "closed nesting bound");
     var original = hold();
     var invalidBase64 = JSON.readTree(original.canonicalBytes());
     ((tools.jackson.databind.node.ObjectNode) invalidBase64)
@@ -155,7 +157,7 @@ class WorldCanonicalPlayerAdmissionHoldEvidenceTest {
             Base64.getEncoder()
                 .encodeToString(
                     new byte[WorldCanonicalPlayerAdmissionHoldEvidence.MAX_LIFECYCLE_BYTES + 1]));
-    assertRejected(canonical(oversizedLifecycle));
+    assertRejected(canonical(oversizedLifecycle), "exceeds its byte bound");
     var corruptedWorld = JSON.readTree(original.canonicalBytes());
     ((tools.jackson.databind.node.ObjectNode) corruptedWorld)
         .put(
@@ -165,9 +167,14 @@ class WorldCanonicalPlayerAdmissionHoldEvidenceTest {
   }
 
   private static void assertRejected(byte[] bytes) throws Exception {
+    assertRejected(bytes, "");
+  }
+
+  private static void assertRejected(byte[] bytes, String reason) throws Exception {
     String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     assertThatThrownBy(() -> WorldCanonicalPlayerAdmissionHoldEvidence.fromCanonical(bytes, digest))
-        .isInstanceOf(IllegalArgumentException.class);
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(reason);
   }
 
   private static WorldCanonicalPlayerAdmissionHoldEvidence hold() throws Exception {

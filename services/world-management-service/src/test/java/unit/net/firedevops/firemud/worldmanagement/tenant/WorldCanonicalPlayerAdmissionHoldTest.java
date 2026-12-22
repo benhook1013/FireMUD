@@ -1,6 +1,7 @@
 package unit.net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -62,6 +63,12 @@ class WorldCanonicalPlayerAdmissionHoldTest {
     assertThat(hold.worldEvidence().lifecycleEpoch()).isEqualTo(7L);
     assertThat(hold.diagnosticExpiresAtMillis())
         .isEqualTo(Long.parseLong((String) request.lease().carrier().get("expiresAt")));
+    assertThatCode(() -> request.requireExactActiveWorld(evidence)).doesNotThrowAnyException();
+    when(evidence.rowVersion()).thenReturn(9L);
+    assertThatThrownBy(() -> request.requireExactActiveWorld(evidence))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("exact expected ACTIVE");
+    when(evidence.rowVersion()).thenReturn(8L);
     when(evidence.lifecycleEpoch()).thenReturn(9L);
     assertThatThrownBy(() -> request.requireExactActiveWorld(evidence))
         .isInstanceOf(IllegalArgumentException.class)
