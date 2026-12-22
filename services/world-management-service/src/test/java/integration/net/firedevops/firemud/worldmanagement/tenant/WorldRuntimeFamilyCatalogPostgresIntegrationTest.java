@@ -154,7 +154,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   @Test
   void exactReplayRestartAndIndependentReadbackRetainBytesDigestsAndSnapshotIdentity()
       throws Exception {
-    try (Fixture f = independentlyMigratedCurrentFixture()) {
+    try (Fixture f = fixture(null)) {
       Request read = request();
       var original = f.owner().read(read);
       assertThat(f.owner().read(read)).isEqualTo(original);
@@ -336,8 +336,49 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void earlierMigrationChecksumDriftInvalidatesExactReadbackWithoutRewritingSnapshot()
+      throws Exception {
+    try (Fixture f = fixture(null)) {
+      Request read = request();
+      var original = f.owner().read(read);
+      var retained = f.retainedRows("world_runtime_family_catalog_snapshot");
+      assertThat(retained).hasSize(1);
+      String version = "1042.8";
+      Integer checksum =
+          f.dsl
+              .fetchSingle(
+                  "SELECT checksum FROM flyway_schema_history_world_management_service WHERE version=?",
+                  version)
+              .get(0, Integer.class);
+      assertThat(checksum).isNotNull();
+
+      try {
+        assertThat(
+                f.dsl.execute(
+                    "UPDATE flyway_schema_history_world_management_service SET checksum=? WHERE version=?",
+                    checksum ^ 1,
+                    version))
+            .isOne();
+        assertCatalogDrift(() -> f.owner().readExact(read));
+        assertCatalogDrift(() -> f.owner().read(request()));
+        assertThat(f.retainedRows("world_runtime_family_catalog_snapshot")).isEqualTo(retained);
+      } finally {
+        assertThat(
+                f.dsl.execute(
+                    "UPDATE flyway_schema_history_world_management_service SET checksum=? WHERE version=?",
+                    checksum,
+                    version))
+            .isOne();
+      }
+
+      assertThat(f.owner().readExact(read)).isEqualTo(original);
+      assertThat(f.retainedRows("world_runtime_family_catalog_snapshot")).isEqualTo(retained);
+    }
+  }
+
+  @Test
   void directSnapshotInsertRequiresBothSuccessfulExactCatalogMigrationRows() throws Exception {
-    try (Fixture f = independentlyMigratedCurrentFixture()) {
+    try (Fixture f = fixture(null)) {
       var catalog = f.owner().read(request()).catalog();
       for (String version :
           List.of(
@@ -389,7 +430,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void directSqlPoisonFramesRefuseWithoutConsumingRequestIdentity() throws Exception {
-    try (Fixture f = independentlyMigratedCurrentFixture()) {
+    try (Fixture f = fixture(null)) {
       var catalog = f.owner().read(request()).catalog();
       for (int mismatch = 0; mismatch < 9; mismatch++) {
         Request read = request();
@@ -480,7 +521,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void epochMetadataAndSnapshotsAreRetainedAndWrongSealsCannotBeInserted() throws Exception {
-    try (Fixture f = independentlyMigratedCurrentFixture()) {
+    try (Fixture f = fixture(null)) {
       f.owner().read(request());
       for (String table :
           List.of(
@@ -546,10 +587,6 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   private static Fixture fixture(String target, String history) {
     if (target == null && HISTORY.equals(history)) return currentFixture();
     return migratedFixture(target, history);
-  }
-
-  private static Fixture independentlyMigratedCurrentFixture() {
-    return migratedFixture(null, HISTORY);
   }
 
   private static Fixture migratedFixture(String target, String history) {

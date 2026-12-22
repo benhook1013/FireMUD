@@ -131,6 +131,27 @@ class LocalKindProtectedInstallationSourceIntegrationTest {
         });
   }
 
+  @Test
+  void silentAcquisitionTimesOutAndReleasesTheScope() throws Exception {
+    runWithOwner(
+        server -> {
+          try (var connection = server.accept()) {
+            var input = input(connection);
+            assertThat(input.readLine()).isEqualTo("ACQUIRE");
+            // Stay connected without replying until the client closes the timed-out exchange.
+            assertThat(input.readLine()).isNull();
+          }
+          serveHealthyReplacement(server);
+        },
+        path -> {
+          var source = new LocalKindProtectedInstallationSource(path, PIN);
+          assertThatThrownBy(source::acquireCurrent)
+              .isInstanceOf(RegistryUnavailableException.class)
+              .hasRootCauseMessage("Owner exchange timed out or was interrupted");
+          assertHealthyReplacement(source);
+        });
+  }
+
   @ParameterizedTest
   @MethodSource("invalidAcquisitionReplies")
   void rejectsInvalidLengthTruncationAndWrongDigest(String reply, String reason) throws Exception {

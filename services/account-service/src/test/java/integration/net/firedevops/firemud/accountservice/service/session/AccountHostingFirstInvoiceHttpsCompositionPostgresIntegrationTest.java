@@ -344,6 +344,36 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
                       secondReauthenticationRequest)
                   .get(0, Long.class))
           .isOne();
+
+      UUID firstEvidence =
+          reauthenticateInitialInvoice(
+              payments,
+              first,
+              firstTuple,
+              firstReauthenticationRequest,
+              firstAuthorizationRequest,
+              "test-only-paused-billing-otp");
+      assertThat(firstEvidence).isNotNull();
+      assertThat(otpRowImage(firstHosting, first.account().getId())).isEqualTo("<absent>");
+      assertThat(
+              firstHosting
+                  .dsl()
+                  .fetchSingle(
+                      "SELECT evidence.request_id, evidence.billing_context_digest,"
+                          + " fence.binding_digest, fence.account_uuid FROM"
+                          + " account_recent_reauthentication_evidence evidence JOIN"
+                          + " subscription_first_invoice_operation_fences fence ON"
+                          + " fence.reauthentication_evidence_id = evidence.evidence_id"
+                          + " WHERE evidence.evidence_id = ? AND fence.subscription_id = ?",
+                      firstEvidence,
+                      firstTuple.subscriptionId()))
+          .satisfies(row -> {
+            assertThat(row.get("request_id", UUID.class)).isEqualTo(firstReauthenticationRequest);
+            assertThat(row.get("account_uuid", UUID.class))
+                .isEqualTo(first.account().getAccountUuid());
+            assertThat(row.get("billing_context_digest", String.class))
+                .isEqualTo(row.get("binding_digest", String.class));
+          });
     }
   }
 
@@ -610,6 +640,19 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         assertThat(hosting.firstInvoiceConfirmations()).isEqualTo(1);
         assertThat(count(hosting, "SELECT count(*) FROM subscription_first_invoice_command_claims"))
             .isOne();
+        var providerReadArrivals = new CountDownLatch(2);
+        var releaseProviderReads = new CountDownLatch(1);
+        hosting.duringFirstInvoiceRead(() -> {
+          providerReadArrivals.countDown();
+          try {
+            if (!releaseProviderReads.await(60, TimeUnit.SECONDS)) {
+              throw new IllegalStateException("Test provider-read gate did not release");
+            }
+          } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted test provider-read gate", failure);
+          }
+        });
         exactRetryGate.arm();
         var exactRetryOne =
             asyncRequest(
@@ -617,12 +660,23 @@ class AccountHostingFirstInvoiceHttpsCompositionPostgresIntegrationTest {
         var exactRetryTwo =
             asyncRequest(
                 https, "POST", path + "/confirm", issued.compact(), consent, null, requestExecutor);
-        assertThat(exactRetryGate.arrived.await(30, TimeUnit.SECONDS))
-            .as("both exact retries reached the Account owner while still in flight")
-            .isTrue();
-        assertThat(exactRetryOne.isDone()).isFalse();
-        assertThat(exactRetryTwo.isDone()).isFalse();
-        releaseExactRetryGate.releaseNow();
+        try {
+          assertThat(exactRetryGate.arrived.await(30, TimeUnit.SECONDS))
+              .as("both exact retries reached the Account owner while still in flight")
+              .isTrue();
+          assertThat(exactRetryOne.isDone()).isFalse();
+          assertThat(exactRetryTwo.isDone()).isFalse();
+          releaseExactRetryGate.releaseNow();
+          assertThat(providerReadArrivals.await(30, TimeUnit.SECONDS))
+              .as("both exact retries reached the same controlled provider invoice read")
+              .isTrue();
+          assertThat(exactRetryOne.isDone()).isFalse();
+          assertThat(exactRetryTwo.isDone()).isFalse();
+        } finally {
+          releaseProviderReads.countDown();
+          hosting.duringFirstInvoiceRead(null);
+          releaseExactRetryGate.releaseNow();
+        }
         var handoff = exactRetryOne.get(60, TimeUnit.SECONDS);
         var duplicateHandoff = exactRetryTwo.get(60, TimeUnit.SECONDS);
         for (var retryHandoff : List.of(handoff, duplicateHandoff)) {

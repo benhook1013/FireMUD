@@ -78,7 +78,13 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
   void unavailableCurrentRestrictionRollsBackActualOtpAndRetainsSameChallengeAcrossRetries()
       throws Exception {
     try (var abuse = new AccountCredentialAbuseCacheFixture(credentialCache)) {
-      var fixture = fixture(abuse.service());
+      var fixture =
+          AccountControlUiOwnerSourcesFixture.withPinnedCredentialCustody(
+              postgres.getJdbcUrl(),
+              postgres.getUsername(),
+              postgres.getPassword(),
+              temporary,
+              abuse);
       var account = fixture.createGlobalAccount(PASSWORD);
       var original = fixture.installGlobalOtp(account, OTP);
       var request =
@@ -103,6 +109,10 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
           assertThat(retained.getCodeHash()).isEqualTo(original.getCodeHash());
           assertThat(retained.getInvalidAttemptCount())
               .isEqualTo(original.getInvalidAttemptCount());
+          assertThat(
+                  fixture.dsl.fetchCount(
+                      org.jooq.impl.DSL.table("account_credential_admission_reservations")))
+              .isZero();
           assertNoMembership(fixture, account);
           fixture.assertNoIssuance();
         }
