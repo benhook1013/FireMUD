@@ -8,7 +8,7 @@ firemud_maybe_queue_heavy_job() {
     return 0
   fi
   local -a runner=()
-  read -r -a runner <<< "$HEAVY_JOB_RUNNER"
+  IFS=$' \t\n' read -r -a runner <<< "${HEAVY_JOB_RUNNER//$'\n'/ }"
   (("${#runner[@]}" > 0)) || return 0
   runner[0]="$(type -P -- "${runner[0]}")" || return 0
   exec env -u HEAVY_JOB_RUNNER "${runner[@]}" "$@"

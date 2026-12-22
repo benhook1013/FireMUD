@@ -66,12 +66,15 @@ for runner in '' '   ' "$TMP_DIR/missing-heavy --require-limit"; do
 done
 [[ ! -e "$QUEUE_FIXTURE_LOG" ]]
 nested='source "$1"; [[ ! ${HEAVY_JOB_RUNNER+x} ]]; firemud_maybe_queue_heavy_job false; printf "%s\n" "$2"'
-[[ "$(env -u CI -u FIREMUD_LOCAL_RESOURCE_SESSION_FD -u QUEUE_FIXTURE_REFUSE HEAVY_JOB_RUNNER="$queue_prefix" \
-  bash -eu -c 'source "$1"; firemud_maybe_queue_heavy_job bash -eu -c "$2" fixture "$1" "$3"' \
+# Literal newline and tab separators must not silently discard queue flags.
+queue_multiline_prefix="$TMP_DIR/fake-heavy"$'\n\t--require-limit\t '
+[[ "$(env -u CI -u FIREMUD_LOCAL_RESOURCE_SESSION_FD -u QUEUE_FIXTURE_REFUSE HEAVY_JOB_RUNNER="$queue_multiline_prefix" \
+  bash -eu -c 'IFS=,; source "$1"; firemud_maybe_queue_heavy_job bash -eu -c "$2" fixture "$1" "$3"' \
   fixture "$QUEUE_HELPER" "$nested" 'two words * $HOME')" == 'two words * $HOME' ]]
 
 # Direct smoke entrypoints use the same queue helper; all heavy commands are fake.
 python3 "$ROOT_DIR/dev-tools/validation/test-heavy-job-direct-entrypoints.py"
+python3 "$ROOT_DIR/dev-tools/validation/test-heavy-job-installed-smoke.py"
 
 # These original checks prove output guards independently of the local resource guard.
 export CI=true
