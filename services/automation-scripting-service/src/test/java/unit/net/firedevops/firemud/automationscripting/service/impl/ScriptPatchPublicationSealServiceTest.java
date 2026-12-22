@@ -144,6 +144,19 @@ class ScriptPatchPublicationSealServiceTest {
   }
 
   @Test
+  void refusesPatchVersionLongerThanTwentyCodePointsBeforeSealing() {
+    var publication =
+        PublicationDigestRequestBinding.patch(
+            "23", "6", Character.toString(0x1F600).repeat(21), "request-7");
+    org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+            service.sealSnapshot(
+                publication, publication.derivedWorkflowIdentity(), publication.requestDigest()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("scriptPatchVersion");
+    Mockito.verifyNoInteractions(seals);
+  }
+
+  @Test
   void refusesChangedRequestBeforeReadingOrSealing() {
     org.assertj.core.api.Assertions.assertThatThrownBy(
             () -> service.sealSnapshot(binding(), "wrong", binding().requestDigest()))

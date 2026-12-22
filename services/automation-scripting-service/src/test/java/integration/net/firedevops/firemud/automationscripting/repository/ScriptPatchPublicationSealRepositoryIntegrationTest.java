@@ -20,6 +20,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -198,6 +200,12 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
 
   @Test
   void sealRequiresPhysicalTransactionAndExactRetainedBase() {
+    assertThatThrownBy(() ->
+            inTransaction(tx ->
+                new ScriptPatchPublicationSealRepository(tx)
+                    .lockForUpdate(23L, Character.toString(0x1F600).repeat(21))))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("scriptPatchVersion");
     assertThatThrownBy(
             () -> new ScriptPatchPublicationSealRepository(dsl).lockForUpdate(23L, "patch-7"))
         .isInstanceOf(IllegalStateException.class)
@@ -210,13 +218,23 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
         .isEqualTo(0L);
   }
 
-  @Test
-  void actualOwnerCapturesExactStoredRowsAndRequestAndResealsIdentically() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void actualOwnerCapturesExactStoredRowsAndRequestAndResealsIdentically(boolean supplementary) {
+    String patchVersion = supplementary ? Character.toString(0x1F600).repeat(20) : "patch-7";
+    if (supplementary) {
+      dsl.execute(
+          "INSERT INTO script_patch_base_bindings(tenant_id,script_patch_version,base_version_id)"
+              + " VALUES ('23',?,7)",
+          patchVersion);
+    }
     dsl.execute(
-        "INSERT INTO scripts(tenant_id,name,version,base_version_id,definition) VALUES(23,'alpha','patch-7',7,'{}')");
+        "INSERT INTO scripts(tenant_id,name,version,base_version_id,definition)"
+            + " VALUES(23,'alpha',?,7,'{}')",
+        patchVersion);
     var binding =
         net.firedevops.firemud.common.publication.PublicationDigestRequestBinding.patch(
-            "23", "7", "patch-7", "request-7");
+            "23", "7", patchVersion, "request-7");
     java.util.function.Function<
             DSLContext, net.firedevops.firemud.automationscripting.model.ScriptPatchPublicationSeal>
         capture =
@@ -240,6 +258,7 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
     var first = inTransaction(capture);
     assertThat(inTransaction(capture)).isEqualTo(first);
     assertThat(first.contentDigestSchemaVersion()).isEqualTo(5);
+    assertThat(first.scriptPatchVersion()).isEqualTo(patchVersion);
     assertThat(first.snapshotJson()).contains(binding.requestDigest()).contains("alpha");
     assertThat(first.snapshotJson()).doesNotContain("onLoadHandlerIds");
   }
