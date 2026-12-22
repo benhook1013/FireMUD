@@ -5,6 +5,7 @@ import os
 import re
 import socket
 import struct
+import sys
 import time
 from base64 import b64encode
 from contextlib import contextmanager
@@ -68,6 +69,7 @@ def _registry_digest(repo):
 def serve_installed_initial_account_observations(scope, actor_grant, backing, owner, repo, require_custody):
     """Publish a fresh trust pin solely from the current held installer, before serving reads."""
     from kind_live_coordination_owner import read_installed_issuer_deployment
+    from kind_serial_hold import bind_post_open_owner_read
 
     require_custody()
     access = owner.require_initial_account_access
@@ -100,7 +102,10 @@ def serve_installed_initial_account_observations(scope, actor_grant, backing, ow
             require_custody()
 
         attestor = InstalledInitialAccountAttestor(
-            scope, actor_grant, key, key_id, read_current_binding, require_current, access,
+            scope, actor_grant, key, key_id,
+            bind_post_open_owner_read(read_current_binding),
+            bind_post_open_owner_read(require_current),
+            bind_post_open_owner_read(access),
         )
         trust = attestor.trust_bytes()
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
@@ -155,22 +160,41 @@ class InstalledInitialAccountAttestor:
 
     def serve(self, connection, *, idle_seconds, stop_admission):
         connection.settimeout(min(idle_seconds, _MAX_WINDOW_MILLIS / 1000))
+        started = time.monotonic()
+        phase = "PEER"
+        phase_started = started
+        expires_at = None
+
+        def mark(next_phase):
+            nonlocal phase, phase_started
+            phase = next_phase
+            phase_started = time.monotonic()
+
         try:
             credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
             _, uid, _ = struct.unpack("3i", credentials)
             require(uid == os.getuid(), "The INITIAL observer peer is outside the installed owner")
+            mark("REQUEST_FRAME")
             with connection.makefile("rb") as incoming:
                 raw = incoming.readline(_MAX_REQUEST + 1)
             require(raw.endswith(b"\n") and len(raw) <= _MAX_REQUEST, "Invalid INITIAL observation frame")
             challenge = json.loads(raw)
             require(type(challenge) is dict and raw == _encode(challenge) + b"\n", "Invalid INITIAL challenge")
-            reply = self._reply(challenge, stop_admission)
+            expires_at = challenge.get("observationExpiresAtEpochMillis")
+            reply = self._reply(challenge, stop_admission, mark)
+            mark("RESPONSE_WRITE")
             connection.sendall(reply + b"\n")
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, TimeoutExpired):
-            # Close without attestation on malformed, stale or unqualified input.
-            return
+            # Close without attestation and report only the fixed stage, never owner inputs.
+            stopped = time.monotonic()
+            elapsed_ms = int((stopped - started) * 1000)
+            phase_ms = int((stopped - phase_started) * 1000)
+            expired = type(expires_at) is int and _now_millis() >= expires_at
+            print(f"Installed INITIAL Account attestor refused phase={phase} elapsed_ms={elapsed_ms} "
+                  f"phase_ms={phase_ms} deadline_expired={expired}", file=sys.stderr, flush=True)
 
-    def _reply(self, challenge, stop_admission):
+    def _reply(self, challenge, stop_admission, mark):
+        mark("REQUEST_BINDING")
         require(set(challenge) == _REQUEST_FIELDS and challenge["schema"] == _REQUEST,
                 "Invalid INITIAL observation request")
         require(re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge["observationNonce"]), "Invalid INITIAL nonce")
@@ -185,23 +209,32 @@ class InstalledInitialAccountAttestor:
         require(type(issued) is int and type(expires) is int and 0 < expires - issued <= _MAX_WINDOW_MILLIS,
                 "Invalid INITIAL observation window")
         remaining_seconds()
+        mark("INSTALLATION_CUSTODY")
         self.require_current()
+        mark("REQUEST_BINDING")
         require({key: challenge[key] for key in _BINDING_FIELDS} == self.binding,
                 "INITIAL challenge deployment differs from installer binding")
         request_id = challenge["owner"]["originalRequestId"]
         require(self.original_request_id in (None, request_id), "The installed INITIAL request changed")
+        mark("INITIAL_SQL_OWNER")
         context = read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
         require(context == (challenge["owner"], challenge["target"]), "INITIAL challenge differs from actual SQL owner")
+        mark("REDIS_DEPLOYMENT")
         require(self.read_current_binding() == self.binding, "The held INITIAL deployment changed")
+        mark("INSTALLATION_CUSTODY")
         self.require_current()
+        mark("INITIAL_SQL_REREAD")
         require(read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
                 == context, "The INITIAL Account SQL owner changed")
+        mark("INSTALLATION_CUSTODY")
         self.require_current()
+        mark("REDIS_PERMISSIONS")
         remaining_seconds()
         owner, target = context
         self.require_initial_account_access(target["tenantGameplayTag"], owner["accountId"],
                                             target["playableStateNamespaceId"])
         remaining_seconds()
+        mark("SIGN_RESPONSE")
         payload = _encode({
             **self.binding, "schema": _SIGNED, "attestorKeyId": self.key_id,
             "observationNonce": challenge["observationNonce"], "observationIssuedAtEpochMillis": issued,

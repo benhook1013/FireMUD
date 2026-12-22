@@ -337,8 +337,12 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
     from kind_smoke_scope import RetainedPod
 
     signature = re.compile(
-        r"Installed fixture command unavailable command=[A-Z_]+ type=[A-Za-z0-9_]+"
-        r" origin=(?:net\.firedevops\.firemud\.[A-Za-z0-9_.$<>]+:-?[0-9]+|unavailable)$"
+        r"(?:Installed fixture command unavailable command=[A-Z_]+ type=[A-Za-z0-9_]+"
+        r" origin=(?:net\.firedevops\.firemud\.[A-Za-z0-9_.$<>]+:-?[0-9]+|unavailable)"
+        r"|Installed INITIAL Account observation transport failed reason="
+        r"(?:REQUEST_EXPIRED|SOCKET_OPEN|SOCKET_METADATA|SOCKET_CONNECT|PEER_CREDENTIAL"
+        r"|REQUEST_ENCODING|REQUEST_WRITE|RESPONSE_READ|RESPONSE_EOF|RESPONSE_ENVELOPE)"
+        r"(?: deadlineExpired=(?:true|false))?)$"
     )
     def read_diagnostic_pod():
         try:
@@ -409,7 +413,6 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
                 f" Next expected command: {next(iter(expected_labels[len(completed):]), 'none')}.",
                 file=sys.stderr,
             )
-        if transport == "websocket":
             report_installed_fixture_command_failure(scope, gs, deadline_seconds)
         raise
     if [step["label"] for step in rounds] != expected_labels:

@@ -2403,15 +2403,22 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
             "Installed fixture command unavailable command=JOIN "
             "type=IllegalStateException origin=net.firedevops.firemud.gamesession.Owner.ensure:34"
         )
+        observation = (
+            "Installed INITIAL Account observation transport failed reason=RESPONSE_EOF "
+            "deadlineExpired=false"
+        )
         with (
             patch.object(scope_module.RetainedPod, "read", return_value=pod) as read,
-            patch.object(subprocess, "check_output", return_value=f"private test text\nWARN {diagnostic}\n"),
+            patch.object(subprocess, "check_output", return_value=(
+                f"private test text\nWARN {diagnostic}\nWARN {observation}\n"
+                f"WARN {observation} private suffix\n"
+            )),
             patch("builtins.print") as output,
         ):
             runner["report_installed_fixture_command_failure"](scope, pod, lambda value: value)
 
         self.assertEqual(read.call_count, 2)
-        output.assert_called_once_with(diagnostic, file=sys.stderr)
+        self.assertEqual([record.args[0] for record in output.call_args_list], [diagnostic, observation])
 
 
     def test_malformed_diagnostic_pod_does_not_mask_the_original_command_failure(self):

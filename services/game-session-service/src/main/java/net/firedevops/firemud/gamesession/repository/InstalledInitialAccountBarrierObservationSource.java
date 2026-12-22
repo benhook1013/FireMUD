@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
@@ -39,6 +40,8 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedI
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.ProtectedObservationChannel;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.SignedObservation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.TrustedConfiguration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -47,6 +50,8 @@ import tools.jackson.databind.json.JsonMapper;
 
 /** Private installed-run transport for the existing INITIAL Account observation verifier. */
 final class InstalledInitialAccountBarrierObservationSource implements ProtectedObservationChannel {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(InstalledInitialAccountBarrierObservationSource.class);
   private static final String SCHEMA_PREFIX = "firemud-kind-initial-account-barrier-observation-";
   private static final int MAX_SIGNED_BYTES = 16 * 1024;
   private static final int MAX_WIRE_BYTES = 24 * 1024;
@@ -177,12 +182,17 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
   @Override
   public SignedObservation observe(ObservationRequest request) {
     long remainingMillis = request.expiresAtEpochMillis() - clock.millis();
-    if (remainingMillis <= 0) throw unavailable();
+    if (remainingMillis <= 0) {
+      LOG.warn("Installed INITIAL Account observation transport failed reason=REQUEST_EXPIRED");
+      throw unavailable();
+    }
     long deadline =
         System.nanoTime()
             + TimeUnit.MILLISECONDS.toNanos(Math.min(remainingMillis, OBSERVATION_TTL.toMillis()));
+    TransportFailure failure = TransportFailure.SOCKET_OPEN;
     try (var channel = SocketChannel.open(StandardProtocolFamily.UNIX);
         var selector = Selector.open()) {
+      failure = TransportFailure.SOCKET_METADATA;
       var self = Files.getOwner(Path.of("/proc/self"));
       var parent = socket.getParent();
       if (parent == null) throw unavailable();
@@ -197,25 +207,36 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
           || (mode & 0170000) != 0140000) {
         throw unavailable();
       }
+      failure = TransportFailure.SOCKET_CONNECT;
       channel.configureBlocking(false);
       if (!channel.connect(UnixDomainSocketAddress.of(socket))) {
         while (!channel.finishConnect()) {
           await(channel, selector, SelectionKey.OP_CONNECT, deadline);
         }
       }
+      failure = TransportFailure.PEER_CREDENTIAL;
       if (!self.equals(channel.getOption(ExtendedSocketOptions.SO_PEERCRED).user())) {
         throw unavailable();
       }
+      failure = TransportFailure.REQUEST_ENCODING;
       var outgoing = ByteBuffer.wrap(encodeRequest(request));
+      failure = TransportFailure.REQUEST_WRITE;
       while (outgoing.hasRemaining()) {
         requireRemaining(deadline);
         if (channel.write(outgoing) == 0) await(channel, selector, SelectionKey.OP_WRITE, deadline);
       }
+      failure = TransportFailure.RESPONSE_READ;
       byte[] response = readLine(channel, selector, deadline);
       requireRemaining(deadline);
+      failure = TransportFailure.RESPONSE_ENVELOPE;
       return decodeResponse(response);
     } catch (IOException | IllegalArgumentException | SecurityException invalid) {
+      logTransportFailure(
+          invalid instanceof EOFException ? TransportFailure.RESPONSE_EOF : failure, deadline);
       throw unavailable();
+    } catch (RuntimeException invalid) {
+      logTransportFailure(failure, deadline);
+      throw invalid;
     }
   }
 
@@ -288,7 +309,7 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
     while (line.size() < MAX_WIRE_BYTES) {
       requireRemaining(deadline);
       int count = channel.read(chunk);
-      if (count < 0) throw unavailable();
+      if (count < 0) throw new EOFException();
       if (count == 0) {
         await(channel, selector, SelectionKey.OP_READ, deadline);
         continue;
@@ -300,7 +321,9 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
           if (chunk.hasRemaining()) throw unavailable();
           return line.toByteArray();
         }
-        if (value < ' ' || value > '~' || line.size() >= MAX_WIRE_BYTES) throw unavailable();
+        if (value < ' ' || value > '~' || line.size() >= MAX_WIRE_BYTES) {
+          throw unavailable();
+        }
         line.write(value);
       }
       chunk.clear();
@@ -349,5 +372,24 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
   private static ObservationUnavailableException unavailable() {
     return new ObservationUnavailableException(
         "Installed INITIAL Account observation is unavailable");
+  }
+
+  private static void logTransportFailure(TransportFailure failure, long deadline) {
+    LOG.warn(
+        "Installed INITIAL Account observation transport failed reason={} deadlineExpired={}",
+        failure,
+        deadline - System.nanoTime() <= 0);
+  }
+
+  private enum TransportFailure {
+    SOCKET_OPEN,
+    SOCKET_METADATA,
+    SOCKET_CONNECT,
+    PEER_CREDENTIAL,
+    REQUEST_ENCODING,
+    REQUEST_WRITE,
+    RESPONSE_READ,
+    RESPONSE_EOF,
+    RESPONSE_ENVELOPE
   }
 }
