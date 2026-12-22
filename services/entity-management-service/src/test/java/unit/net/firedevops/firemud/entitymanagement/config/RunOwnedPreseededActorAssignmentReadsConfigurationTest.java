@@ -38,17 +38,16 @@ class RunOwnedPreseededActorAssignmentReadsConfigurationTest {
             "FIREMUD_SMOKE_RUN_ID=run-1",
             "spring.grpc.server.ssl.enabled=true",
             "spring.grpc.server.ssl.client-auth=REQUIRE")
-        .run(
-            application -> {
-              assertThat(application).hasSingleBean(BindableService.class);
-              var service = application.getBean(BindableService.class).bindService();
-              assertThat(service.getMethods())
-                  .extracting(method -> method.getMethodDescriptor().getFullMethodName())
-                  .containsExactlyInAnyOrder(
-                      CanonicalPreseededActorAssignmentPeerInterceptor.RECEIPT_READ_METHOD_NAME,
-                      CanonicalPreseededActorAssignmentPeerInterceptor
-                          .RUNTIME_REFERENCE_READ_METHOD_NAME);
-            });
+        .run(application -> {
+          assertThat(application).hasSingleBean(BindableService.class);
+          var service = application.getBean(BindableService.class).bindService();
+          assertThat(service.getMethods())
+              .extracting(method -> method.getMethodDescriptor().getFullMethodName())
+              .containsExactlyInAnyOrder(
+                  CanonicalPreseededActorAssignmentPeerInterceptor.RECEIPT_READ_METHOD_NAME,
+                  CanonicalPreseededActorAssignmentPeerInterceptor
+                      .RUNTIME_REFERENCE_READ_METHOD_NAME);
+        });
   }
 
   @Test
@@ -61,10 +60,9 @@ class RunOwnedPreseededActorAssignmentReadsConfigurationTest {
             "FIREMUD_SMOKE_RUN_ID=run-1",
             "spring.grpc.server.ssl.enabled=true",
             "spring.grpc.server.ssl.client-auth=OPTIONAL")
-        .run(
-            application ->
-                assertThat(application)
-                    .getFailure()
-                    .hasRootCauseMessage("Fixture preseeded actor reads require a run and mTLS"));
+        .run(application ->
+            assertThat(application)
+                .getFailure()
+                .hasRootCauseMessage("Fixture preseeded actor reads require a run and mTLS"));
   }
 }
