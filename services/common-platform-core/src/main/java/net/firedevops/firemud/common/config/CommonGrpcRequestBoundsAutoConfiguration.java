@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
@@ -132,10 +133,22 @@ public class CommonGrpcRequestBoundsAutoConfiguration {
     duration(keepAlive.getMaxIdle(), builder::maxConnectionIdle);
     duration(keepAlive.getMaxAge(), builder::maxConnectionAge);
     duration(keepAlive.getMaxAgeGrace(), builder::maxConnectionAgeGrace);
-    duration(keepAlive.getPermitTime(), builder::permitKeepAliveTime);
-    builder.permitKeepAliveWithoutCalls(keepAlive.isPermitWithoutCalls());
+    applyKeepAlivePermits(
+        keepAlive.getPermitTime(),
+        keepAlive.isPermitWithoutCalls(),
+        builder::permitKeepAliveTime,
+        builder::permitKeepAliveWithoutCalls);
     builder.maxInboundMetadataSize(
         Math.toIntExact(properties.getMaxInboundMetadataSize().toBytes()));
+  }
+
+  static void applyKeepAlivePermits(
+      Duration permitTime,
+      boolean permitWithoutCalls,
+      BiConsumer<Long, TimeUnit> setTime,
+      Consumer<Boolean> setWithoutCalls) {
+    duration(permitTime, setTime);
+    setWithoutCalls.accept(permitWithoutCalls);
   }
 
   private static void duration(Duration duration, BiConsumer<Long, TimeUnit> apply) {

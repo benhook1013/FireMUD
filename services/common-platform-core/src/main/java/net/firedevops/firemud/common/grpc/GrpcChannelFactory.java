@@ -6,10 +6,17 @@ import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import java.io.File;
 import java.io.InputStream;
+import java.time.Duration;
 import javax.net.ssl.SSLException;
 
 /** Builds outbound gRPC channels with FireMUD's standard TLS and keepalive behavior. */
 public class GrpcChannelFactory {
+
+  /**
+   * Interval at which platform channels ping, including while idle. Platform gRPC servers must
+   * admit pings at this rate or they answer with GOAWAY {@code too_many_pings}.
+   */
+  public static final Duration KEEP_ALIVE_TIME = Duration.ofSeconds(30);
 
   public ManagedChannel buildChannel(
       String target, int defaultPort, CommonGrpcClientProperties properties, boolean keepAlive)
