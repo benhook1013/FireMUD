@@ -167,9 +167,15 @@ class _Kind:
         self.check_pod(pod, container)
         args = command(self.probe_seconds())
         try:
-            return self.run("exec", f"pod/{pod.name}", "--container", container, "--", *args)
-        finally:
-            self.check_pod(pod, container)
+            output = self.run("exec", f"pod/{pod.name}", "--container", container, "--", *args)
+        except BaseException as probe_error:
+            try:
+                self.check_pod(pod, container)
+            except BaseException as identity_error:  # noqa: BLE001 - retain the primary probe failure and cause
+                probe_error.add_note(f"Final Pod identity check failed: {identity_error}")
+            raise
+        self.check_pod(pod, container)
+        return output
 
     @contextmanager
     def proxy_forward(self, pod: PodIdentity, remote_port: int):

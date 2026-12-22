@@ -5,13 +5,81 @@ import subprocess
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import installed_kind_held_edge_proof as held
 import installed_kind_ingress_spec as ingress
 
 
 class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
+    def _mocked_exec(self):
+        kind = held._Kind.__new__(held._Kind)
+        pod = held.PodIdentity("gateway", "fixture-gateway", "container-gateway")
+        container = held.GATEWAY_CONTAINER
+        calls = Mock()
+        kind.check_pod = calls.check_pod
+        kind.probe_seconds = calls.probe_seconds
+        kind.run = calls.run
+        calls.probe_seconds.return_value = "4"
+        calls.command.return_value = ["fixture-probe", "4"]
+        calls.run.return_value = b"fixture output"
+        expected = [
+            call.check_pod(pod, container),
+            call.probe_seconds(),
+            call.command("4"),
+            call.run("exec", "pod/gateway", "--container", container, "--", "fixture-probe", "4"),
+            call.check_pod(pod, container),
+        ]
+        return kind, pod, container, calls, expected
+
+    def test_exec_keeps_probe_failure_when_final_identity_check_also_fails(self):
+        kind, pod, container, calls, expected = self._mocked_exec()
+        primary = held.QualificationFailure("kubectl exec failed to complete")
+        secondary = held.QualificationFailure("Exact running gateway Pod identity changed")
+        calls.run.side_effect = primary
+        calls.check_pod.side_effect = [None, secondary]
+
+        with self.assertRaises(held.QualificationFailure) as raised:
+            kind.exec(pod, container, calls.command)
+
+        self.assertIs(raised.exception, primary)
+        self.assertEqual(str(raised.exception), "kubectl exec failed to complete")
+        self.assertEqual(raised.exception.__notes__, [f"Final Pod identity check failed: {secondary}"])
+        self.assertEqual(calls.mock_calls, expected)
+
+    def test_exec_keeps_probe_failure_when_final_identity_check_succeeds(self):
+        kind, pod, container, calls, expected = self._mocked_exec()
+        primary = held.QualificationFailure("kubectl exec failed to complete")
+        calls.run.side_effect = primary
+
+        with self.assertRaises(held.QualificationFailure) as raised:
+            kind.exec(pod, container, calls.command)
+
+        self.assertIs(raised.exception, primary)
+        self.assertFalse(getattr(raised.exception, "__notes__", []))
+        self.assertEqual(calls.mock_calls, expected)
+
+    def test_exec_rejects_successful_probe_when_final_identity_or_deadline_fails(self):
+        for secondary in (
+            held.QualificationFailure("Exact running gateway Pod identity changed"),
+            RuntimeError("receiver expired"),
+        ):
+            with self.subTest(error=secondary):
+                kind, pod, container, calls, expected = self._mocked_exec()
+                calls.check_pod.side_effect = [None, secondary]
+
+                with self.assertRaises(type(secondary)) as raised:
+                    kind.exec(pod, container, calls.command)
+
+                self.assertIs(raised.exception, secondary)
+                self.assertEqual(calls.mock_calls, expected)
+
+    def test_exec_accepts_probe_output_only_after_final_identity_check_succeeds(self):
+        kind, pod, container, calls, expected = self._mocked_exec()
+
+        self.assertEqual(kind.exec(pod, container, calls.command), b"fixture output")
+        self.assertEqual(calls.mock_calls, expected)
+
     def test_completed_held_edge_proof_caps_every_operation_and_reaps_forwards(self):
         seconds = 8.75
         deadlines = []

@@ -53,6 +53,9 @@ def read_fence_status(root, payload, *, remaining=None):
         raise ValueError("Installed fence readback had an invalid JSON response") from None
     if not isinstance(status, dict):
         raise TypeError("Installed fence readback did not return a JSON object")
+    # The child may finish in time but credential cleanup or decoding may exhaust the owner deadline.
+    if remaining is not None:
+        remaining(_FENCE_SECONDS)
     return status
 
 

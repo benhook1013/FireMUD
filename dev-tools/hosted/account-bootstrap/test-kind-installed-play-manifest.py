@@ -2599,7 +2599,9 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
                     patch.dict(sys.modules, {"kind_smoke_legacy_migration": SimpleNamespace(verify_runtime_migration=verify)}),
                     patch.object(migrations, "commands", return_value=(None, ["kubectl"], None)),
                     patch.object(migrations, "read_json", side_effect=(backing, {"owners": {}})),
-                    patch.object(migrations, "postgres_pod", side_effect=lambda *_, events=events: events.append("pod")),
+                    patch.object(migrations, "postgres_pod", side_effect=lambda *_, timeout=None, events=events: events.append(
+                        "pod" if timeout is None else "timed-pod"
+                    )),
                     patch.object(migrations, "bound_port", return_value=12345),
                     patch.object(migrations, "save_receipt", return_value="receipt") as receipt,
                     patch.object(migrations, "run", side_effect=read_version) as read,
@@ -2615,12 +2617,12 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
                             "ownerMigrations": {"game-session-service": "1074.1"},
                             "postgresPodUid": "fixture-pod", "fresh": True,
                         })
-                        self.assertEqual(events, ["pod", "pod", "verified", "version", "pod"])
+                        self.assertEqual(events, ["pod", "timed-pod", "pod", "verified", "version", "pod"])
                     else:
                         with self.assertRaisesRegex(RuntimeError, "owner migration version differs: 1074"):
                             migrations.migrate_owners(Path("/fixture/repo"), Path("/fixture"), targets, "receipt.json")
                         receipt.assert_not_called()
-                        self.assertEqual(events, ["pod", "pod", "verified", "version"])
+                        self.assertEqual(events, ["pod", "timed-pod", "pod", "verified", "version"])
                     gradle.assert_not_called()
                     verify.assert_called_once_with(["kubectl"], backing["gameSessionMigration"], backing)
                     read.assert_called_once_with([
@@ -2730,6 +2732,183 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
         tunnel.terminate.assert_called_once_with()
         tunnel.wait.assert_called_once_with(timeout=12)
 
+
+    def test_tunnel_start_waits_for_live_forwarder_within_original_bound(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        tunnel = Mock()
+        tunnel.poll.return_value = None
+        clock = [100.0]
+        self.assertEqual(15, migrations.TUNNEL_START_SECONDS)
+        deadline = clock[0] + migrations.TUNNEL_START_SECONDS
+
+        def read(_fd, _count, _offset):
+            return b"Forwarding from 127.0.0.1:12345 -> 5432\n" if clock[0] >= 114.5 else b""
+
+        def sleep(seconds):
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(seconds, 0.1)
+            clock[0] += seconds
+
+        with (
+            patch.object(migrations.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(migrations.time, "sleep", side_effect=sleep),
+            patch.object(migrations.os, "pread", side_effect=read),
+        ):
+            self.assertEqual(12345, migrations.bound_port(tunnel, 7, deadline))
+        self.assertGreaterEqual(clock[0], 114.5)
+        self.assertLess(clock[0], deadline)
+
+    def test_tunnel_start_rejects_dead_forwarder_before_or_after_read(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        for polls, expected_reads in (([1], 0), ([None, 1], 1)):
+            with self.subTest(polls=polls):
+                tunnel = Mock()
+                tunnel.poll.side_effect = polls
+                with (
+                    patch.object(migrations.time, "monotonic", return_value=100.0),
+                    patch.object(migrations.time, "sleep") as sleep,
+                    patch.object(migrations.os, "pread",
+                        return_value=b"Forwarding from 127.0.0.1:12345 -> 5432\n") as read,
+                    self.assertRaisesRegex(RuntimeError, "exited before binding"),
+                ):
+                    migrations.bound_port(tunnel, 7, 106.0)
+                self.assertEqual(expected_reads, read.call_count)
+                sleep.assert_not_called()
+
+    def test_tunnel_start_rejects_readiness_observed_at_expiry(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        tunnel = Mock()
+        tunnel.poll.return_value = None
+        clock = [100.0]
+
+        def read(_fd, _count, _offset):
+            clock[0] = 106.0
+            return b"Forwarding from 127.0.0.1:12345 -> 5432\n"
+
+        with (
+            patch.object(migrations.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(migrations.time, "sleep") as sleep,
+            patch.object(migrations.os, "pread", side_effect=read) as output,
+            self.assertRaisesRegex(RuntimeError, "did not bind"),
+        ):
+            migrations.bound_port(tunnel, 7, 106.0)
+        output.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_tunnel_start_caps_last_sleep_and_refuses_unbound_expiry(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        tunnel = Mock()
+        tunnel.poll.return_value = None
+        clock = [105.96]
+
+        def sleep(seconds):
+            self.assertAlmostEqual(0.04, seconds)
+            clock[0] += seconds
+
+        with (
+            patch.object(migrations.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(migrations.time, "sleep", side_effect=sleep) as wait,
+            patch.object(migrations.os, "pread", return_value=b"") as read,
+            self.assertRaisesRegex(RuntimeError, "did not bind"),
+        ):
+            migrations.bound_port(tunnel, 7, 106.0)
+        read.assert_called_once()
+        wait.assert_called_once()
+
+    def test_tunnel_start_refuses_final_owner_or_liveness_failure(self):
+        for failure in ("owner", "tunnel", "expiry"):
+            with self.subTest(failure=failure):
+                self._assert_tunnel_start_rejects_final_failure(failure)
+
+    def _assert_tunnel_start_rejects_final_failure(self, failure):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        tunnel = Mock()
+        tunnel.__enter__ = Mock(return_value=tunnel)
+        tunnel.__exit__ = Mock(return_value=False)
+        tunnel.poll.return_value = None
+        output = Mock()
+        output.fileno.return_value = 7
+        clock = [100.0]
+        deadline = clock[0] + migrations.TUNNEL_START_SECONDS
+        backing = {"podUid": "fixture-pod"}
+        owner_calls = []
+
+        def start(*_args, **_kwargs):
+            clock[0] = 100.25
+            return tunnel
+
+        def check_owner(_kube, _backing, **kwargs):
+            owner_calls.append(kwargs)
+            self.assertEqual(backing, _backing)
+            if len(owner_calls) == 1:
+                self.assertEqual({}, kwargs)
+                return
+            self.assertAlmostEqual(deadline - 100.25, kwargs["timeout"])
+            if failure == "owner":
+                raise RuntimeError("synthetic owner changed")
+            if failure == "tunnel":
+                tunnel.poll.return_value = 1
+            if failure == "expiry":
+                clock[0] = deadline
+
+        with (
+            patch.dict(os.environ, {"CI": "true"}, clear=True),
+            patch.object(migrations, "commands", return_value=(None, ["kubectl"], None)),
+            patch.object(migrations, "read_json",
+                side_effect=(backing, {"owners": {"world": "dummy"}})),
+            patch.object(migrations, "postgres_pod", side_effect=check_owner),
+            patch.object(migrations, "bound_port", return_value=12345) as bound,
+            patch.object(migrations, "save_receipt") as receipt,
+            patch.object(migrations, "run") as read,
+            patch.object(migrations.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(migrations.tempfile, "TemporaryFile", return_value=nullcontext(output)),
+            patch.object(migrations.subprocess, "Popen", side_effect=start),
+            patch.object(migrations.subprocess, "run") as exercise,
+            self.assertRaises(RuntimeError),
+        ):
+            migrations.migrate_owners(Path("/fixture-repo"), Path("/fixture"),
+                {"world": ("world", "1070.5")}, "receipt.json")
+        bound.assert_called_once_with(tunnel, 7, deadline)
+        self.assertEqual(2, len(owner_calls))
+        exercise.assert_not_called()
+        read.assert_not_called()
+        receipt.assert_not_called()
+        if failure == "tunnel":
+            tunnel.terminate.assert_not_called()
+        else:
+            tunnel.terminate.assert_called_once_with()
+            tunnel.wait.assert_called_once_with(timeout=12)
+
+    def test_bounded_postgres_owner_read_preserves_exact_receipt_and_deletion_checks(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            support = importlib.import_module("native_catalog_support")
+        kube = ["inert-kubectl"]
+        backing = {"podUid": "fixture-owner"}
+        expected = {"metadata": {"uid": "fixture-owner"}}
+        for response, valid in (
+            (expected, True),
+            ({"metadata": {"uid": "different"}}, False),
+            ({"metadata": {"uid": "fixture-owner", "deletionTimestamp": "fixture-time"}}, False),
+        ):
+            with self.subTest(response=response):
+                with patch.object(support, "run", return_value=json.dumps(response)) as read:
+                    if valid:
+                        self.assertEqual(expected, support.postgres_pod(kube, backing, timeout=0.25))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "does not match its installation receipt"):
+                            support.postgres_pod(kube, backing, timeout=0.25)
+                read.assert_called_once_with(kube + ["get", "pod", "postgres", "-o", "json"], timeout=0.25)
 
 if __name__ == "__main__":
     unittest.main()
