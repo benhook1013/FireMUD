@@ -6,6 +6,7 @@ import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.ExpiredWorldSelectionException;
+import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.StaleWorldSelectionException;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.UnknownWorldSelectorException;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
@@ -115,6 +116,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
     } catch (ExpiredWorldSelectionException expiredSelection) {
       return failure(
           "INVALID_ARGUMENT", "World menu expired. Run WORLDS and choose a listed selector again.");
+    } catch (StaleWorldSelectionException staleSelection) {
+      return failure("SELECTION_STALE", "World selection is stale. Run WORLDS, then REALMS.");
     } catch (UnknownWorldSelectorException unknownSelector) {
       return failure(
           "INVALID_ARGUMENT",

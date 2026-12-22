@@ -356,10 +356,10 @@ def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False
             entry["name"] in {
                 "FIREMUD_KIND_POD_IP",
                 "FIREMUD_KIND_POD_UID",
-                "SPRING_APPLICATION_JSON",
                 "FIREMUD_AUTH_JWT_SECRET",
                 "FIREMUD_AUTH_JWT_SECRET_PATH",
             }
+            or entry["name"].upper() == "SPRING_APPLICATION_JSON"
             or entry["name"] in RUNTIME_CATALOG_JVM_OPTIONS
             or (
                 entry["name"] in _CAPTURE_CONTROLS
@@ -377,6 +377,12 @@ def _verify_literal_environment(name, pin, capture=(), *, installed_signer=False
         raise ValueError(f"{name} first-OPEN profile requires the exact generated capture selector")
     if any(entry not in capture and _authored_catalog_activation(entry) for entry in env):
         raise ValueError(f"{name} runtime catalog activation requires the explicit fixture opt-in")
+    if capture and any(
+        entry not in capture and entry["name"].upper() in {
+            "FIREMUD_GRPC_WORKLOAD_NAMESPACE", "FIREMUD_GRPC_WORKLOADNAMESPACE",
+        } for entry in env
+    ):
+        raise ValueError(f"{name} catalog capture requires its exact generated workload namespace")
     # The signer stage independently validates the exact authored ACTIVE value.
     # Do not let another Spring alias add a profile around that pinned value.
     if installed_signer and any(

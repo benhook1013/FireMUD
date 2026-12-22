@@ -103,7 +103,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(22);
+      assertThat(catalog.catalogEpoch()).isEqualTo(23);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -222,7 +222,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1071.3",
               "catalog-installation:1072",
               "catalog-installation:1073",
-              "catalog-installation:1074")
+              "catalog-installation:1074",
+              "catalog-installation:1074.1")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -245,7 +246,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1071.3:")
                   || identity.contains(":1072:")
                   || identity.contains(":1073:")
-                  || identity.contains(":1074:"));
+                  || identity.contains(":1074:")
+                  || identity.contains(":1074.1:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -358,10 +360,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
         // Create actual PostgreSQL views before the real catalog migrations install their seals.
         f.dsl.execute("CREATE VIEW catalog_probe_view AS SELECT id,description FROM game_manifest");
         f.dsl.execute(
-            "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM game_manifest WITH NO DATA");
+            "CREATE MATERIALIZED VIEW catalog_probe_materialized AS SELECT id,description FROM"
+                + " game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(22);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(23);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -437,7 +440,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             "ALTER SEQUENCE game_manifest_id_seq INCREMENT BY 2",
             "CREATE FUNCTION future_runtime_writer() RETURNS INTEGER LANGUAGE SQL AS 'SELECT 1'",
             "ALTER FUNCTION guard_initial_gameplay_login_journal() RENAME TO renamed_login_guard",
-            "CREATE OR REPLACE FUNCTION guard_initial_gameplay_login_journal() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$")) {
+            "CREATE OR REPLACE FUNCTION guard_initial_gameplay_login_journal() RETURNS TRIGGER"
+                + " LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$")) {
       try (Fixture f = fixture(null)) {
         var original = f.owner().capture(request());
         f.dsl.execute(change);
@@ -482,7 +486,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           "INSERT INTO "
               + f.history
               + "(installed_rank,version,description,type,script,checksum,installed_by,execution_time,success)"
-              + " VALUES(10000,'1099','controlled later migration','SQL','V1099__probe.sql',1,current_user,0,true)");
+              + " VALUES(10000,'1099','controlled later"
+              + " migration','SQL','V1099__probe.sql',1,current_user,0,true)");
       assertThatThrownBy(() -> f.owner().readExact(original.request()))
           .isInstanceOf(GameSessionRuntimeFamilyCatalogRepository.CatalogConflictException.class);
     }
@@ -510,7 +515,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1071.3",
               "1072",
               "1073",
-              "1074")) {
+              "1074",
+              "1074.1")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -544,8 +550,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   + f.history
                   + "("
                   + columns
-                  + ")"
-                  + " SELECT 10000,version,description,type,script,checksum,installed_by,execution_time,success"
+                  + ") SELECT"
+                  + " 10000,version,description,type,script,checksum,installed_by,execution_time,success"
                   + " FROM "
                   + f.history
                   + " WHERE version=?",
@@ -555,7 +561,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(22);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(23);
     }
   }
 
@@ -632,7 +638,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   "INSERT INTO "
                       + SNAPSHOTS
                       + "(read_request_id,target_namespace,request_bytes,request_digest,snapshot_id,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest)"
-                      + " SELECT ?,target_namespace,request_bytes,request_digest,?,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest"
+                      + " SELECT"
+                      + " ?,target_namespace,request_bytes,request_digest,?,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest"
                       + " FROM "
                       + SNAPSHOTS
                       + " WHERE read_request_id=?",
@@ -645,7 +652,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   "INSERT INTO "
                       + SNAPSHOTS
                       + "(read_request_id,target_namespace,request_bytes,request_digest,snapshot_id,catalog_epoch,catalog_digest,evidence_bytes,evidence_digest)"
-                      + " SELECT ?,target_namespace,request_bytes,request_digest,?,catalog_epoch,'sha256:'||repeat('0',64),evidence_bytes,evidence_digest"
+                      + " SELECT"
+                      + " ?,target_namespace,request_bytes,request_digest,?,catalog_epoch,'sha256:'||repeat('0',64),evidence_bytes,evidence_digest"
                       + " FROM "
                       + SNAPSHOTS
                       + " WHERE read_request_id=?",
@@ -974,14 +982,12 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     var triggerFacts =
         f.dsl.fetch(
             "SELECT c.relname||'.'||t.tgname AS identity,t.tgtype::integer AS event_mask,"
-                + " t.tgenabled::text AS enabled,t.tgdeferrable,t.tginitdeferred,"
-                + " t.tgattr::text AS update_columns,"
-                + " 'sha256:'||encode(sha256(convert_to(jsonb_build_array("
+                + " t.tgenabled::text AS enabled,t.tgdeferrable,t.tginitdeferred, t.tgattr::text AS"
+                + " update_columns, 'sha256:'||encode(sha256(convert_to(jsonb_build_array("
                 + " pg_get_triggerdef(t.oid,true),t.tgenabled,t.tgtype,t.tgdeferrable,t.tginitdeferred"
-                + " )::text,'UTF8')),'hex') AS digest"
-                + " FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid"
-                + " JOIN pg_namespace n ON n.oid=c.relnamespace"
-                + " WHERE n.nspname=? AND NOT t.tgisinternal",
+                + " )::text,'UTF8')),'hex') AS digest FROM pg_trigger t JOIN pg_class c ON"
+                + " c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=?"
+                + " AND NOT t.tgisinternal",
             f.schema);
     expectedEventMasks.forEach((identity, eventMask) -> {
       var trigger =
@@ -1048,7 +1054,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(
               f.dsl
                   .fetchSingle(
-                      "SELECT status FROM game_session_canonical_binding_transition WHERE transition_id=?",
+                      "SELECT status FROM game_session_canonical_binding_transition WHERE"
+                          + " transition_id=?",
                       admission)
                   .get(0, String.class))
           .isEqualTo("PROVISIONAL");
@@ -1064,10 +1071,11 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               f.dsl.transaction(configuration ->
                   DSL.using(configuration)
                       .execute(
-                          "UPDATE game_session_capacity_evidence_charge SET account_send_state='RELEASED_UNSENT'"
-                              + ", account_send_evidence_expires_at=clock_timestamp()"
-                              + ", account_unsent_released_at=clock_timestamp()"
-                              + " WHERE admission_attempt_id=?",
+                          "UPDATE game_session_capacity_evidence_charge SET"
+                              + " account_send_state='RELEASED_UNSENT',"
+                              + " account_send_evidence_expires_at=clock_timestamp(),"
+                              + " account_unsent_released_at=clock_timestamp() WHERE"
+                              + " admission_attempt_id=?",
                           attempt)))
           .isInstanceOfSatisfying(
               org.jooq.exception.DataAccessException.class,
@@ -1091,11 +1099,10 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
     CanonicalGameplayBindingRuntimeTestFixtures.markProvisional(f.dsl, target, binding);
     var transition =
         f.dsl.fetchSingle(
-            "UPDATE game_session_canonical_binding_transition"
-                + " SET original_new_candidate_bytes=?,"
+            "UPDATE game_session_canonical_binding_transition SET original_new_candidate_bytes=?,"
                 + " original_new_candidate_digest='sha256:'||encode(sha256(?),'hex'),"
-                + " original_new_candidate_state='DISPATCH_POSSIBLE'"
-                + " WHERE candidate_binding_ref=? RETURNING transition_id,admission_request_id,original_new_candidate_digest",
+                + " original_new_candidate_state='DISPATCH_POSSIBLE' WHERE candidate_binding_ref=?"
+                + " RETURNING transition_id,admission_request_id,original_new_candidate_digest",
             binding,
             binding,
             binding);
@@ -1203,7 +1210,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           origin + ".gs_capacity_origin_guard",
           "BEFORE INSERT",
           List.of(
-              "e.admission_attempt_id=NEW.admission_attempt_id OR e.transition_id=NEW.transition_id",
+              "e.admission_attempt_id=NEW.admission_attempt_id OR"
+                  + " e.transition_id=NEW.transition_id",
               "Historical execution cannot acquire fabricated pre-Account origin"));
       assertThat(f.guards().get(origin + ".gs_capacity_origin_guard")).contains("UPDATE", "DELETE");
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
@@ -1573,7 +1581,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           List.of(
               "NEW.status IN ('AUTHORIZED','COMMITTED','CLOSED')",
               "NEW.terminal_readback IS NOT NULL",
-              "Original NEW capacity execution cannot start with an authorization or terminal proof"));
+              "Original NEW capacity execution cannot start with an authorization or terminal"
+                  + " proof"));
       Map<String, List<String>> retainedTransferContracts =
           Map.of(
               "reject_gs_capacity_close_after_final_receipt()",
@@ -1773,14 +1782,15 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
             fixture
                 .dsl
                 .fetchSingle(
-                    "SELECT count(*) FROM game_session_current_private_catalog_revisions head "
-                        + "LEFT JOIN game_session_canonical_realm_catalog original USING (realm_id) "
-                        + "WHERE original.realm_id IS NULL "
-                        + "OR original.private_preparation_request_id IS NULL "
-                        + "OR head.catalog_revision IS DISTINCT FROM 1 "
-                        + "OR head.revision_request_id IS DISTINCT FROM original.creation_request_id "
-                        + "OR head.preparation_request_id IS DISTINCT FROM original.private_preparation_request_id "
-                        + "OR head.playtest_lifecycle_id IS DISTINCT FROM original.private_playtest_lifecycle_id")
+                    "SELECT count(*) FROM game_session_current_private_catalog_revisions head LEFT"
+                        + " JOIN game_session_canonical_realm_catalog original USING (realm_id)"
+                        + " WHERE original.realm_id IS NULL OR"
+                        + " original.private_preparation_request_id IS NULL OR"
+                        + " head.catalog_revision IS DISTINCT FROM 1 OR head.revision_request_id IS"
+                        + " DISTINCT FROM original.creation_request_id OR"
+                        + " head.preparation_request_id IS DISTINCT FROM"
+                        + " original.private_preparation_request_id OR head.playtest_lifecycle_id"
+                        + " IS DISTINCT FROM original.private_playtest_lifecycle_id")
                 .get(0, Long.class))
         .isZero();
   }
@@ -1885,7 +1895,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
         result.put(
             table,
             dsl.fetchSingle(
-                    "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]'::jsonb)::text FROM "
+                    "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY"
+                        + " to_jsonb(t)::text),'[]'::jsonb)::text FROM "
                         + table
                         + " t")
                 .get(0, String.class));
@@ -1919,7 +1930,10 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   + history
                   + " h"
                   + (excludeCatalogInstalls
-                      ? " WHERE version IS DISTINCT FROM '1057' AND version IS DISTINCT FROM '1058' AND version IS DISTINCT FROM '1059' AND version IS DISTINCT FROM '1060' AND version IS DISTINCT FROM '1061' AND version IS DISTINCT FROM '1062' AND version IS DISTINCT FROM '1063'"
+                      ? " WHERE version IS DISTINCT FROM '1057' AND version IS DISTINCT FROM '1058'"
+                          + " AND version IS DISTINCT FROM '1059' AND version IS DISTINCT FROM"
+                          + " '1060' AND version IS DISTINCT FROM '1061' AND version IS DISTINCT"
+                          + " FROM '1062' AND version IS DISTINCT FROM '1063'"
                       : "")
                   + " ORDER BY installed_rank")
           .getValues(0, String.class);
@@ -1935,27 +1949,31 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
 
     Map<String, String> guards() {
       return dsl.fetch(
-              "SELECT c.relname||'.'||t.tgname,pg_get_triggerdef(t.oid,true)||':'||t.tgenabled::TEXT"
-                  + " FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace"
-                  + " WHERE n.nspname=? AND NOT t.tgisinternal ORDER BY c.relname,t.tgname",
+              "SELECT"
+                  + " c.relname||'.'||t.tgname,pg_get_triggerdef(t.oid,true)||':'||t.tgenabled::TEXT"
+                  + " FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON"
+                  + " n.oid=c.relnamespace WHERE n.nspname=? AND NOT t.tgisinternal ORDER BY"
+                  + " c.relname,t.tgname",
               schema)
           .intoMap(row -> row.get(0, String.class), row -> row.get(1, String.class));
     }
 
     Map<String, String> constraints() {
       return dsl.fetch(
-              "SELECT c.relname||'.'||k.conname,pg_get_constraintdef(k.oid,true)||':'||k.convalidated"
-                  + " FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace"
-                  + " WHERE n.nspname=? ORDER BY c.relname,k.conname",
+              "SELECT"
+                  + " c.relname||'.'||k.conname,pg_get_constraintdef(k.oid,true)||':'||k.convalidated"
+                  + " FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n"
+                  + " ON n.oid=c.relnamespace WHERE n.nspname=? ORDER BY c.relname,k.conname",
               schema)
           .intoMap(row -> row.get(0, String.class), row -> row.get(1, String.class));
     }
 
     Map<String, String> routines() {
       return dsl.fetch(
-              "SELECT p.proname||'('||pg_get_function_identity_arguments(p.oid)||')',pg_get_functiondef(p.oid)"
-                  + " FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace"
-                  + " WHERE n.nspname=? AND p.prokind IN ('f','p') ORDER BY 1",
+              "SELECT"
+                  + " p.proname||'('||pg_get_function_identity_arguments(p.oid)||')',pg_get_functiondef(p.oid)"
+                  + " FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=?"
+                  + " AND p.prokind IN ('f','p') ORDER BY 1",
               schema)
           .intoMap(row -> row.get(0, String.class), row -> row.get(1, String.class));
     }
@@ -1971,16 +1989,17 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       dsl.execute(
           "INSERT INTO "
               + CLASSIFICATIONS
-              + " VALUES('game_manifest.description','game_manifest','description','SOURCE','UNRESOLVED',"
-              + "'UNSUPPORTED_SOURCE_BLOCKING','UNRESOLVED_RETAINED','Controlled component revision; legacy source still blocks FRESH.')");
+              + " VALUES('game_manifest.description','game_manifest','description','SOURCE','UNRESOLVED','UNSUPPORTED_SOURCE_BLOCKING','UNRESOLVED_RETAINED','Controlled"
+              + " component revision; legacy source still blocks FRESH.')");
     }
 
     void installEpoch(long epoch) {
       dsl.execute(
           "INSERT INTO "
               + EPOCHS
-              + "(catalog_epoch,catalog_bytes,catalog_digest)"
-              + " SELECT ?,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (SELECT gs_runtime_family_catalog_bytes(?) AS bytes) revision",
+              + "(catalog_epoch,catalog_bytes,catalog_digest) SELECT"
+              + " ?,bytes,'sha256:'||encode(sha256(bytes),'hex') FROM (SELECT"
+              + " gs_runtime_family_catalog_bytes(?) AS bytes) revision",
           epoch,
           epoch);
     }
@@ -2418,46 +2437,59 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       // SQL fixture values preserve existing bytes; none is passed off as a live authority
       // producer.
       dsl.execute(
-          "INSERT INTO game_instances(tenant_id,runtime_version,owner_account_id,status) VALUES(7001,'legacy',9,'STOPPED')");
+          "INSERT INTO game_instances(tenant_id,runtime_version,owner_account_id,status)"
+              + " VALUES(7001,'legacy',9,'STOPPED')");
       dsl.execute(
-          "INSERT INTO game_manifest(version_id,description) VALUES('unqualified-legacy','retain unresolved lineage')");
+          "INSERT INTO game_manifest(version_id,description) VALUES('unqualified-legacy','retain"
+              + " unresolved lineage')");
       dsl.execute(
-          "INSERT INTO feature_flag(tenant_id,name,enabled) VALUES(7001,'retained-override',false)");
+          "INSERT INTO feature_flag(tenant_id,name,enabled)"
+              + " VALUES(7001,'retained-override',false)");
       dsl.execute(
-          "INSERT INTO gameplay_command(command_id,tenant_id,game_instance_id,session_id,account_id,character_id,command_name,"
+          "INSERT INTO"
+              + " gameplay_command(command_id,tenant_id,game_instance_id,session_id,account_id,character_id,command_name,"
               + "sanitized_command_text,requires_solo_tick,execution_outcome,gameplay_result,accepted_at,command_text,declared_effects_json)"
               + " VALUES('retained-command',7001,1,3,9,7,'LOOK','LOOK',false,'ACCEPTED','PENDING',CURRENT_TIMESTAMP,'LOOK','[]')");
       dsl.execute(
-          "INSERT INTO player_command_history(tenant_id,game_instance_id,character_id,command_text,accepted_at)"
+          "INSERT INTO"
+              + " player_command_history(tenant_id,game_instance_id,character_id,command_text,accepted_at)"
               + " VALUES(7001,1,7,'LOOK',CURRENT_TIMESTAMP)");
       dsl.execute(
-          "INSERT INTO resume_transcript_entry(tenant_id,game_instance_id,character_id,protocol_text,line_count,byte_size,appended_at)"
+          "INSERT INTO"
+              + " resume_transcript_entry(tenant_id,game_instance_id,character_id,protocol_text,line_count,byte_size,appended_at)"
               + " VALUES(7001,1,7,'retained',1,8,CURRENT_TIMESTAMP)");
       dsl.execute(
-          "INSERT INTO script_pin_operation(tenant_id,game_instance_id,control_plane_request_id,operation_kind,"
+          "INSERT INTO"
+              + " script_pin_operation(tenant_id,game_instance_id,control_plane_request_id,operation_kind,"
               + "target_script_patch_version,expected_pin_kind,actor_principal,reason,mutation_digest,outcome,resulting_script_patch_version,resulting_script_pin_epoch)"
               + " VALUES(7001,1,'retained-pin','SET','patch','EXPECT_UNPINNED','controlled','retained',?,'COMMITTED','patch',1)",
           "a".repeat(64));
       dsl.execute(
-          "INSERT INTO tick_batch(tick_batch_id,tenant_id,game_instance_id,region_epoch,executor_fence,batch_source,status,"
+          "INSERT INTO"
+              + " tick_batch(tick_batch_id,tenant_id,game_instance_id,region_epoch,executor_fence,batch_source,status,"
               + "requires_solo_tick,command_count,staged_at,selected_work_manifest_json)"
               + " VALUES('retained-batch',7001,1,1,'retained-fence','PLAYER','STAGED',false,1,CURRENT_TIMESTAMP,'{}')");
       dsl.execute(
-          "INSERT INTO tick_effect(effect_id,tick_batch_id,command_id,effect_type,target_aggregate,status,staged_at,effect_key)"
+          "INSERT INTO"
+              + " tick_effect(effect_id,tick_batch_id,command_id,effect_type,target_aggregate,status,staged_at,effect_key)"
               + " VALUES('retained-effect','retained-batch','retained-command','MOVE','actor','STAGED',CURRENT_TIMESTAMP,'retained-effect-key')");
       dsl.execute(
-          "INSERT INTO remote_followup(followup_id,tenant_id,origin_game_instance_id,origin_region_id,origin_region_epoch,"
+          "INSERT INTO"
+              + " remote_followup(followup_id,tenant_id,origin_game_instance_id,origin_region_id,origin_region_epoch,"
               + "target_game_instance_id,target_region_id,target_region_epoch,due_tick_id,effect_key,status,created_at,updated_at,claim_target_aggregate)"
               + " VALUES('retained-followup',7001,1,'origin',1,2,'target',1,4,'retained-remote-effect','PENDING',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'actor')");
       dsl.execute(
-          "INSERT INTO remote_followup_result(result_id,tenant_id,coordinator_id,followup_id,origin_region_id,origin_region_epoch,"
+          "INSERT INTO"
+              + " remote_followup_result(result_id,tenant_id,coordinator_id,followup_id,origin_region_id,origin_region_epoch,"
               + "target_region_id,target_region_epoch,outcome,observed_at,origin_game_instance_id,target_game_instance_id)"
               + " VALUES('retained-result',7001,'retained-coordinator','retained-followup','origin',1,'target',1,'APPLIED',CURRENT_TIMESTAMP,1,2)");
       dsl.execute(
-          "INSERT INTO game_session_start_session_operator_attempt(target_namespace,control_plane_request_id,canonical_tenant_id,"
+          "INSERT INTO"
+              + " game_session_start_session_operator_attempt(target_namespace,control_plane_request_id,canonical_tenant_id,"
               + "owner_attempt_id,owner_mutation_id,claim_owner_id,owner_fence,post_authorization_execution_tuple,mutation_digest,"
               + "authorization_reference_fingerprint,lease_expires_at)"
-              + " VALUES('test','retained-start',?,?,?,?,nextval('game_session_start_session_operator_owner_fence_seq'),?,?,?,clock_timestamp()+interval '1 hour')",
+              + " VALUES('test','retained-start',?,?,?,?,nextval('game_session_start_session_operator_owner_fence_seq'),?,?,?,clock_timestamp()+interval"
+              + " '1 hour')",
           UUID.randomUUID(),
           UUID.randomUUID(),
           UUID.randomUUID(),
@@ -2466,11 +2498,14 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           "b".repeat(64),
           "arfp/v1/controlled/" + "c".repeat(64));
       dsl.execute(
-          "INSERT INTO game_session_initial_gameplay_login_journal(request_id,caller_context_id,expected_attempt_fence) VALUES(?,?,1)",
+          "INSERT INTO"
+              + " game_session_initial_gameplay_login_journal(request_id,caller_context_id,expected_attempt_fence)"
+              + " VALUES(?,?,1)",
           UUID.randomUUID(),
           UUID.randomUUID());
       dsl.execute(
-          "INSERT INTO game_session_canonical_account_coverage_control(account_id,state,last_operation_fence)"
+          "INSERT INTO"
+              + " game_session_canonical_account_coverage_control(account_id,state,last_operation_fence)"
               + " VALUES(?,'NO_ACTIVE_ACCOUNT_WIDE_FLOW',0)",
           UUID.randomUUID());
       dsl.execute("INSERT INTO saga_instance(saga_name,state) VALUES('retained','PENDING')");

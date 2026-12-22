@@ -59,6 +59,10 @@ public final class InstalledFixedDemoAutomationObserver {
     try {
       coverage.observe(request);
     } catch (IllegalStateException refused) {
+      if (refused instanceof FixedDemoAutomationSqlCoverage.CoverageRefusal) {
+        org.slf4j.LoggerFactory.getLogger(InstalledFixedDemoAutomationObserver.class)
+            .warn("{}", refused.getMessage());
+      }
       throw new AutomationRuntimeFamilyCatalogRepository.CatalogConflictException(
           "Fixed-demo Automation SQL coverage refused");
     }
