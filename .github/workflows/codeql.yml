@@ -209,7 +209,8 @@ jobs:
         if: matrix.language == 'java' && github.event_name != 'pull_request'
         # CodeQL analysis uses most of the runner's memory, so no Gradle daemon may outlive this build.
         # Two workers keep the traced compilers within the heap.
-        run: ./gradlew codeqlClasses --no-daemon --max-workers=2
+        # CodeQL only sees code that is compiled here, so compiled classes must not come from the build cache.
+        run: ./gradlew codeqlClasses --no-daemon --max-workers=2 --no-build-cache
 
       - name: 📊 Perform CodeQL Analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
