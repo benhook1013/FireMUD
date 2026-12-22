@@ -11,6 +11,8 @@ import io.lettuce.core.RedisURI;
 import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.codec.ByteArrayCodec;
+import io.lettuce.core.output.IntegerOutput;
+import io.lettuce.core.protocol.CommandArgs;
 import io.lettuce.core.protocol.CommandKeyword;
 import io.lettuce.core.protocol.CommandType;
 import java.nio.charset.StandardCharsets;
@@ -551,7 +553,15 @@ class AccountCredentialAbuseRedisIntegrationTest {
           byte[] controlValue = bytes("working-cluster-control");
           assertThat(connection.sync().set(controlKey, controlValue)).isEqualTo("OK");
           assertThat(connection.sync().get(controlKey)).containsExactly(controlValue);
-          assertThat(connection.sync().del(new byte[][] {controlKey})).isEqualTo(1L);
+          assertThat(
+                  connection
+                      .sync()
+                      .dispatch(
+                          CommandType.DEL,
+                          new IntegerOutput<>(ByteArrayCodec.INSTANCE),
+                          new CommandArgs<>(ByteArrayCodec.INSTANCE).addKey(controlKey)))
+              .isEqualTo(1L);
+          assertThat(connection.sync().get(controlKey)).isNull();
           assertThat(
                   service(policy(4_096), key, connection)
                       .admit(source("192.0.2.1"), "player@example.test")
