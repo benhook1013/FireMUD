@@ -223,25 +223,24 @@ class EntityDigestRetainedBaselineCensusPostgresIntegrationTest {
             .orElseThrow();
     assertThat(entity.digestSchemaVersion()).isEqualTo(3);
     PublishedReleaseBundle release =
-        fixture.inTransaction(
-            () ->
-                IsolatedPublicationOwnerSetup.commitStorage(
-                    dsl,
-                    new VersionRepository(dsl),
-                    operation,
-                    () -> {
-                      PublishedReleaseBundle candidate =
-                          bundle(
-                              draft,
-                              operation.workflowId(),
-                              JSON.writeValueAsString(selectedParticipants));
-                      candidate.setAttestationSchemaVersion("v4");
-                      candidate.setManifestSchemaVersion(1);
-                      candidate.setArtifactDigestsJson("[]");
-                      candidate.setWorldPublishedStartLocationEvidenceJson(
-                          new String(operation.world().canonicalBytes(), StandardCharsets.UTF_8));
-                      return new PublishedReleaseBundleRepository(dsl).save(candidate);
-                    }));
+        fixture.inTransaction(() ->
+            IsolatedPublicationOwnerSetup.commitStorage(
+                dsl,
+                new VersionRepository(dsl),
+                operation,
+                () -> {
+                  PublishedReleaseBundle candidate =
+                      bundle(
+                          draft,
+                          operation.workflowId(),
+                          JSON.writeValueAsString(selectedParticipants));
+                  candidate.setAttestationSchemaVersion("v4");
+                  candidate.setManifestSchemaVersion(1);
+                  candidate.setArtifactDigestsJson("[]");
+                  candidate.setWorldPublishedStartLocationEvidenceJson(
+                      new String(operation.world().canonicalBytes(), StandardCharsets.UTF_8));
+                  return new PublishedReleaseBundleRepository(dsl).save(candidate);
+                }));
     assertThat(release.getAttestationSchemaVersion()).isEqualTo("v4");
     insertBaseline(
         dsl,
@@ -321,13 +320,13 @@ class EntityDigestRetainedBaselineCensusPostgresIntegrationTest {
         insertedId(
             dsl,
             """
-        INSERT INTO published_release_bundle (
-          tenant_id, version_id, version_number, canonical_tenant_id, canonical_version_id,
-          published_release_bundle_ref, attestation_schema_version, publish_workflow_id,
-          manifest_hash, generation_config_revision, required_manifest_asset_keys_json,
-          participant_digests_json
-        ) VALUES (?, ?, ?, ?, ?, ?, 'v1', ?, ?, 'retained-revision', '[]', ?) RETURNING id
-        """,
+            INSERT INTO published_release_bundle (
+              tenant_id, version_id, version_number, canonical_tenant_id, canonical_version_id,
+              published_release_bundle_ref, attestation_schema_version, publish_workflow_id,
+              manifest_hash, generation_config_revision, required_manifest_asset_keys_json,
+              participant_digests_json
+            ) VALUES (?, ?, ?, ?, ?, ?, 'v1', ?, ?, 'retained-revision', '[]', ?) RETURNING id
+            """,
             tenant,
             version.getId(),
             version.getVersionNumber(),
@@ -399,19 +398,18 @@ class EntityDigestRetainedBaselineCensusPostgresIntegrationTest {
             draft.getIdentitySourceGameRowId(),
             draft.getIdentitySourceGameTenantKey(),
             draft.getIdentitySourceProvenanceKind());
-    return fixture.inTransaction(
-        () -> {
-          try {
-            return IsolatedPublicationOwnerSetup.retainFrozenSourceBackedSelectedFull(
-                fixture.dsl(),
-                target,
-                draft.getVersionStateEpoch(),
-                "Census selected control",
-                List.of());
-          } catch (Exception failure) {
-            throw new IllegalStateException(failure);
-          }
-        });
+    return fixture.inTransaction(() -> {
+      try {
+        return IsolatedPublicationOwnerSetup.retainFrozenSourceBackedSelectedFull(
+            fixture.dsl(),
+            target,
+            draft.getVersionStateEpoch(),
+            "Census selected control",
+            List.of());
+      } catch (Exception failure) {
+        throw new IllegalStateException(failure);
+      }
+    });
   }
 
   private static long insertAttempt(
@@ -504,15 +502,14 @@ class EntityDigestRetainedBaselineCensusPostgresIntegrationTest {
 
   private static List<List<String>> physicalRows(Fixture fixture) {
     return EVIDENCE_TABLES.stream()
-        .map(
-            table ->
-                fixture
-                    .dsl()
-                    .fetch(
-                        "SELECT row_to_json(r)::text || ':' || r.xmin::text FROM "
-                            + table
-                            + " r ORDER BY row_to_json(r)::text")
-                    .getValues(0, String.class))
+        .map(table ->
+            fixture
+                .dsl()
+                .fetch(
+                    "SELECT row_to_json(r)::text || ':' || r.xmin::text FROM "
+                        + table
+                        + " r ORDER BY row_to_json(r)::text")
+                .getValues(0, String.class))
         .toList();
   }
 
@@ -555,12 +552,11 @@ class EntityDigestRetainedBaselineCensusPostgresIntegrationTest {
     }
 
     List<RetainedBaselineFinding> read(UUID tenant, long cursor, int limit) {
-      return inTransaction(
-          () -> {
-            dsl.execute("SET TRANSACTION READ ONLY");
-            return new EntityDigestRetainedBaselineCensusRepository(dsl)
-                .findPage(tenant, cursor, limit);
-          });
+      return inTransaction(() -> {
+        dsl.execute("SET TRANSACTION READ ONLY");
+        return new EntityDigestRetainedBaselineCensusRepository(dsl)
+            .findPage(tenant, cursor, limit);
+      });
     }
   }
 }
