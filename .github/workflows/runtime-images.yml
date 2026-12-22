@@ -399,9 +399,10 @@ jobs:
             }
             if ! verified_base="$(exact_merge "$MERGE_SHA")"; then
               # A retarget event can carry the previous test merge. Look for a
-              # ready merge for this comparison and wait briefly if it is still computing.
+              # ready merge for this comparison, retaining the original bounded
+              # retarget recovery window even while GitHub reports a stale merge.
               MERGE_SHA=""
-              for attempt in 1 2 3; do
+              for attempt in 1 2 3 4 5 6; do
                 live_pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
                 live_merge="$(jq -er --arg head "$HEAD_SHA" --arg base "$BASE_REF" \
                   'select(.state == "open" and .head.sha == $head and .base.ref == $base)
@@ -414,10 +415,9 @@ jobs:
                     MERGE_SHA="$live_merge"
                     break
                   fi
-                  echo "PR test merge does not match the event head and eligible base branch ancestry." >&2
-                  exit 1
+                  echo "PR test merge is not yet eligible for the event head and base branch ancestry." >&2
                 fi
-                (( attempt < 3 )) && sleep 2
+                (( attempt < 6 )) && sleep 10
               done
               [[ -n "$MERGE_SHA" ]] || {
                 echo "GitHub did not report a ready PR test merge for this comparison after a bounded wait." >&2

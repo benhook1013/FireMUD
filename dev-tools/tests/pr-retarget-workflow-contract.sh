@@ -1211,7 +1211,7 @@ require_contains "$runtime_images_path" 'Runtime PR refresh must run from the re
 require_contains "$runtime_images_path" 'Runtime PR refresh base SHA is not the current ${BASE_REF} branch ref.'
 require_contains "$runtime_images_path" 'Runtime PR refresh payload is stale, conflicted, fork-owned, closed, or has an invalid merge tuple.'
 require_contains "$runtime_images_path" 'Runtime PR refresh merge commit does not have the exact current base/head parents.'
-require_contains "$runtime_images_path" 'PR test merge does not match the event head and eligible base branch ancestry.'
+require_contains "$runtime_images_path" 'PR test merge is not yet eligible for the event head and base branch ancestry.'
 require_contains "$runtime_images_path" 'GH_TOKEN: ${{ github.token }}'
 require_contains "$runtime_images_path" "format('trusted-branch branch-{0} sha-{1}'"
 require_contains "$runtime_images_path" "format('base-refresh-only branch-{0} sha-{1} ci-{2}'"

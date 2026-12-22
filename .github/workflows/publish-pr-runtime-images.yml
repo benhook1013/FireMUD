@@ -23,6 +23,7 @@ jobs:
       source: ${{ steps.resolve.outputs.source }}
       title: ${{ steps.resolve.outputs.title }}
       artifact_name: ${{ steps.resolve.outputs.artifact_name }}
+      merge_sha: ${{ steps.resolve.outputs.merge_sha }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -135,6 +136,7 @@ jobs:
                 core.setOutput("source", JSON.stringify(run));
                 core.setOutput("title", run.display_title);
                 core.setOutput("artifact_name", artifactName);
+                core.setOutput("merge_sha", title[4]);
                 break;
               }
               if (callback || !["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status) ||
@@ -149,8 +151,10 @@ jobs:
     needs: [source]
     if: ${{ needs.source.outputs.source != '' }}
     concurrency:
-      group: publish-pr-merge-images-${{ needs.source.outputs.title }}
+      # The immutable tag set is named by merge SHA, not the event PR/base title.
+      group: publish-pr-merge-images-${{ needs.source.outputs.merge_sha }}
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       # This trusted default-branch workflow reads one successful run artifact and publishes immutable merge tags.

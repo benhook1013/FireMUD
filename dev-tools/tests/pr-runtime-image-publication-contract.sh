@@ -42,7 +42,9 @@ require_contains 'source_image_ids=()'
 require_contains 'docker pull "$image"'
 require_contains 'does not match the validated source artifact'
 require_contains 'uses: ./.github/actions/setup-gh'
-require_contains 'group: publish-pr-merge-images-${{ needs.source.outputs.title }}'
+require_contains 'group: publish-pr-merge-images-${{ needs.source.outputs.merge_sha }}'
+require_contains 'merge_sha: ${{ steps.resolve.outputs.merge_sha }}'
+require_contains 'queue: max'
 require_contains 'cancel-in-progress: false'
 if grep -Fq -- 'pr-runtime-images-${{ github.event.workflow_run.head_sha }}' "$WORKFLOW"; then
   echo "publisher must not fall back to a PR head-SHA artifact name" >&2
@@ -179,14 +181,14 @@ const repository = { full_name: "benhook1013/FireMUD", default_branch: "develop"
 const source = { id: 4242, workflow_id: 777, path: ".github/workflows/runtime-images.yml", name: title, display_title: title, event: "repository_dispatch", repository, head_repository: repository, head_branch: "develop", head_sha: sha("b"), status: "completed", conclusion: "success" };
 const baseContext = { eventName: "repository_dispatch", ref: "refs/heads/develop", repo: {owner: "benhook1013", repo: "FireMUD"}, runId: 4242, payload: { repository, action: "pr-runtime-image-publication", client_payload: { source_run_id: "4242" } } };
 const archive = {name: `pr-runtime-images-pr-merge-${sha("c")}`, expired: false};
-async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifacts = [archive], artifactError = false } = {}) {
+async function resolve({ context = baseContext, runs = [source], workflow = { id: 777, name: "Build Runtime Images", path: source.path }, error = false, jobs, artifacts = [archive], artifactError = false, expectedArchiveName = archive.name } = {}) {
   let reads = 0, clock = 0;
   const output = {};
   const github = { paginate: async (method, request) => {
     assert.equal(request.run_id, 4242, "lookups must use the admitted source run");
     if (method === "jobs") return jobs ?? [];
     assert.equal(method, "artifacts");
-    assert.equal(request.name, archive.name);
+    assert.equal(request.name, expectedArchiveName);
     if (artifactError) throw Error("artifact lookup unavailable");
     return artifacts;
   }, rest: { actions: {
@@ -199,6 +201,7 @@ async function resolve({ context = baseContext, runs = [source], workflow = { id
   if (jobs || artifacts[0] !== archive) return {reads, output};
   assert.equal(output.title, title);
   assert.equal(output.artifact_name, `pr-runtime-images-pr-merge-${sha("c")}`);
+  assert.equal(output.merge_sha, sha("c"));
   assert.equal(JSON.parse(output.source).status, "completed");
   return {reads, output};
 }
@@ -296,6 +299,23 @@ for (const publishable of ["false", "", undefined]) {
   const prCallback = {...callbackContext, payload: {repository, workflow_run: prSource}};
   assert.equal((await resolve({runs: [prSource]})).output.artifact_name, direct.output.artifact_name);
   assert.equal((await resolve({runs: [prSource], context: prCallback})).output.artifact_name, direct.output.artifact_name);
+  // Native titles may encode an older event base; they still write the same merge tags.
+  const olderTitle = title.replace(`base-${sha("b")}`, `base-${sha("d")}`);
+  const older = {...prSource, name: olderTitle, display_title: olderTitle};
+  const olderOutput = (await resolve({runs: [older], jobs: []})).output;
+  assert.equal(olderOutput.title, olderTitle);
+  assert.equal(olderOutput.merge_sha, direct.output.merge_sha);
+  assert.equal(olderOutput.artifact_name, direct.output.artifact_name);
+  // Different PR numbers must not split a lock over the same globally named tag set.
+  const otherPrTitle = title.replace("pr-42 ", "pr-43 ");
+  const otherPr = {...prSource, name: otherPrTitle, display_title: otherPrTitle};
+  assert.equal((await resolve({runs: [otherPr], jobs: []})).output.merge_sha, direct.output.merge_sha);
+  const otherMergeTitle = title.replace(`merge-${sha("c")}`, `merge-${sha("e")}`);
+  const otherMerge = {...source, name: otherMergeTitle, display_title: otherMergeTitle};
+  const otherArchive = {...archive, name: `pr-runtime-images-pr-merge-${sha("e")}`};
+  const otherOutput = (await resolve({runs: [otherMerge], artifacts: [otherArchive], expectedArchiveName: otherArchive.name})).output;
+  assert.equal(otherOutput.merge_sha, sha("e"));
+  assert.notEqual(otherOutput.merge_sha, direct.output.merge_sha);
   const publisherWorkflow = fs.readFileSync(process.argv[5], "utf8");
   assert.ok(publisherWorkflow.includes("if: ${{ needs.source.outputs.source != '' }}"), "no source must skip privileged publication");
   const download = publisherWorkflow.split("      - name: Download successful PR image artifacts\n")[1]
@@ -306,6 +326,8 @@ for (const publishable of ["false", "", undefined]) {
   assert.equal(inputs.path, "/tmp/pr-runtime-artifacts/${{ needs.source.outputs.artifact_name }}");
   assert.equal(inputs["run-id"], "${{ fromJSON(needs.source.outputs.source).id }}");
   assert.ok(publisherWorkflow.includes("artifact_name: ${{ steps.resolve.outputs.artifact_name }}"));
+  const publishJob = publisherWorkflow.split("  publish:\n")[1];
+  assert.match(publishJob, /^    concurrency:\n      #[^\n]+\n      group: publish-pr-merge-images-\$\{\{ needs\.source\.outputs\.merge_sha \}\}\n      cancel-in-progress: false\n      queue: max$/m);
   const upload = runtimeWorkflow.split("      - name: Upload preview image artifact\n")[1]
     .split("      - name: Summarize secure PR runtime artifact\n")[0];
   assert.match(upload, /^        uses: actions\/upload-artifact@[0-9a-f]{40}(?:[ \t]+#.*)?[ \t]*$/m);
@@ -433,7 +455,14 @@ case "${2:-}" in
     cat "$FIXTURE_DIR/base-ref.json"
     ;;
   repos/benhook1013/FireMUD/commits/*)
-    jq -e --arg sha "${2##*/}" 'select(.sha == $sha)' "$FIXTURE_DIR/merge-commit.json"
+    if [[ -n "${SYNTHETIC_GIT_DIR:-}" ]]; then
+      sha="${2##*/}"
+      parents="$(git -C "$SYNTHETIC_GIT_DIR" show -s --format=%P "$sha")"
+      jq -n --arg sha "$sha" --arg parents "$parents" \
+        '{sha:$sha, parents:($parents | split(" ") | map({sha:.}))}'
+    else
+      jq -e --arg sha "${2##*/}" 'select(.sha == $sha)' "$FIXTURE_DIR/merge-commit.json"
+    fi
     ;;
   repos/benhook1013/FireMUD/compare/*)
     if [[ -n "${SYNTHETIC_GIT_DIR:-}" ]]; then
@@ -462,6 +491,13 @@ printf 'registry operation unexpectedly reached validation: %s\n' "$*" >> "$REGI
 exit 99
 EOF
 chmod +x "$fake_bin/docker"
+
+# Record the exact retry budget without real waits in this offline contract.
+cat > "$fake_bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${META_SLEEP_CALLS:?}"
+EOF
+chmod +x "$fake_bin/sleep"
 
 # Execute the real credential-free metadata admission for a feature-base bot PR.
 # Preview admission is a separate privileged boundary; exact tuple checks remain.
@@ -509,7 +545,9 @@ def admit(current_request, current_merge, current_branch, overrides=None, event_
     Path(env["GITHUB_OUTPUT"]).write_text("")
     calls = fixture / "runtime-meta-ref-calls"
     calls.write_text("")
-    current_env = {**env, **(overrides or {})}
+    sleep_calls = fixture / "runtime-meta-sleep-calls"
+    sleep_calls.write_text("")
+    current_env = {**env, "META_SLEEP_CALLS": str(sleep_calls), **(overrides or {})}
     current_env.update({
         "BASE_REF_CALLS": str(calls),
         "EXPECTED_BASE_REF_ENDPOINT": "repos/benhook1013/FireMUD/git/ref/heads/" + quote(current_env["EVENT_BASE_REF"], safe="/"),
@@ -646,29 +684,58 @@ try:
     stale_merge = commit("previous retarget merge", earlier, pr_head)
     new_merge = commit("recomputed retarget merge", advanced, pr_head)
     ready = {**graph_request, "merge_commit_sha": new_merge}
-    merge_sequence = fixture / "merge-sequence"
-    merge_sequence.mkdir()
-    (merge_sequence / "1.json").write_text(json.dumps({**ready, "mergeable": None, "merge_commit_sha": None}))
-    (merge_sequence / "last.json").write_text(json.dumps(ready))
-    resolved = admit(
-        ready,
-        {"sha": new_merge, "parents": [{"sha": advanced}, {"sha": pr_head}]},
-        graph_branch,
-        {
-            "EVENT_BASE_SHA": event_base,
-            "EVENT_HEAD_SHA": pr_head,
-            "GITHUB_SHA": stale_merge,
-            "PULL_REQUEST_SEQUENCE_DIR": str(merge_sequence),
-            "SYNTHETIC_GIT_DIR": str(graph),
-        },
-        event_name="pull_request",
+    not_ready = {**ready, "mergeable": None, "merge_commit_sha": None}
+    stale = {**ready, "merge_commit_sha": stale_merge}
+    def resolve_sequence(name, sequence, last):
+        merge_sequence = fixture / name
+        merge_sequence.mkdir()
+        for index, payload in enumerate(sequence, 1):
+            (merge_sequence / f"{index}.json").write_text(json.dumps(payload))
+        (merge_sequence / "last.json").write_text(json.dumps(last))
+        result = admit(
+            ready,
+            {"sha": new_merge, "parents": [{"sha": advanced}, {"sha": pr_head}]},
+            graph_branch,
+            {
+                "EVENT_BASE_SHA": event_base,
+                "EVENT_HEAD_SHA": pr_head,
+                "GITHUB_SHA": stale_merge,
+                "PULL_REQUEST_SEQUENCE_DIR": str(merge_sequence),
+                "SYNTHETIC_GIT_DIR": str(graph),
+            },
+            event_name="pull_request",
+        )
+        return result, (fixture / "runtime-meta-sleep-calls").read_text().splitlines(), int(
+            (merge_sequence / "count").read_text()
+        )
+
+    resolved, sleeps, reads = resolve_sequence(
+        "merge-sequence", [not_ready, stale, not_ready, stale, stale], ready
     )
     assert resolved.returncode == 0, resolved.stderr
-    assert f"checkout_ref={new_merge}\n" in Path(env["GITHUB_OUTPUT"]).read_text()
+    output = Path(env["GITHUB_OUTPUT"]).read_text()
+    assert f"checkout_ref={new_merge}\n" in output
+    assert f"base_sha={advanced}\n" in output
+    assert sleeps == ["10"] * 5 and reads >= 6, (sleeps, reads)
+
+    exhausted, sleeps, reads = resolve_sequence("exhausted", [], stale)
+    assert exhausted.returncode != 0 and reads == 6 and sleeps == ["10"] * 5
+    assert not Path(env["GITHUB_OUTPUT"]).read_text()
+    for name, changed in (
+        ("changed-head", {**ready, "head": {**ready["head"], "sha": other_head}}),
+        ("changed-base", {**ready, "base": {**ready["base"], "ref": "feature/other-parent"}}),
+        ("closed", {**ready, "state": "closed"}),
+    ):
+        refused, sleeps, reads = resolve_sequence(name, [not_ready], changed)
+        assert refused.returncode != 0 and reads == 2 and sleeps == ["10"], name
+        assert "no longer has the event's open head/base comparison" in refused.stderr
+        assert not Path(env["GITHUB_OUTPUT"]).read_text()
 finally:
     for path, original in zip(paths, originals):
         path.write_text(original)
 PY
+
+rm -f "$fake_bin/sleep"
 
 # A stacked grandchild has no published feature-base image, JARs, or cache.
 # Execute both real source-build scripts; only their Gradle and Docker sinks
