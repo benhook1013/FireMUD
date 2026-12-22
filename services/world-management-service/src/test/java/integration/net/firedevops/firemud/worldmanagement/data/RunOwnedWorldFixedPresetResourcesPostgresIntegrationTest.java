@@ -1149,6 +1149,53 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void fixtureActivationReceiptCannotCommitWithoutItsWorldTransition() {
+    var evidence = controlledEvidence();
+    prepareWithInstallation(nativeService(evidence), evidence);
+    var association =
+        associationRepository()
+            .readRunOwnedFixtureAssociation(
+                evidence, RunOwnedWorldFixtureEvidenceTestFixtures.request(evidence));
+    long id = association.worldInstanceId();
+
+    assertSqlState(
+        () ->
+            ownerTransaction(evidence)
+                .executeWithoutResult(status -> {
+                  assertThat(
+                          dsl.execute(
+                              "INSERT INTO world_run_owned_fixture_activation (world_instance_id, "
+                                  + "canonical_game_instance_id, fixture_binding_sha256, expected_lifecycle_epoch, "
+                                  + "expected_row_version, result_lifecycle_epoch, result_row_version) "
+                                  + "SELECT id, canonical_game_instance_id, run_owned_fixture_binding_sha256, "
+                                  + "lifecycle_epoch, row_version, lifecycle_epoch + 1, row_version + 1 "
+                                  + "FROM world_instance WHERE id = ? AND status = 'PREPARING'",
+                              id))
+                      .isEqualTo(1);
+                  // The valid receipt is visible to its transaction, but no lifecycle CAS occurs.
+                  assertThat(
+                          scalarLong(
+                              "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
+                              id))
+                      .isEqualTo(1L);
+                }),
+        "23514",
+        "Run-owned fixture activation requires its committed World transition");
+
+    var retained =
+        dsl.fetchSingle(
+            "SELECT status, lifecycle_epoch, row_version FROM world_instance WHERE id = ?", id);
+    assertThat(retained.get(0, String.class)).isEqualTo("PREPARING");
+    assertThat(retained.get(1, Long.class)).isEqualTo(1L);
+    assertThat(retained.get(2, Long.class)).isZero();
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
+                id))
+        .isZero();
+  }
+
+  @Test
   void privateFixtureCleanupRejectsWrongIdentityAndActiveLifecycleWithoutMutatingRows()
       throws Exception {
     var evidence = controlledEvidence();
@@ -1647,6 +1694,88 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 "UPDATE world_instance SET status = 'TERMINATING', lifecycle_epoch = 3, row_version = 2 WHERE id = ?",
                 association.worldInstanceId()),
         "55000");
+  }
+
+  @Test
+  void fixtureHoldGuardRefusesEachIndependentlyChangedBinding() throws Exception {
+    var fixture = prepareActiveFixtureHold();
+    var exact = fixture.holdRequest();
+    var keys = fixture.association().worldPrivateKeys();
+    for (boolean changedRealm : List.of(true, false)) {
+      var changed =
+          new WorldCanonicalInitialAdmissionHold.Request(
+              exact.targetNamespace(),
+              exact.canonicalTenantId(),
+              exact.worldSlug(),
+              changedRealm ? UUID.randomUUID() : exact.realmId(),
+              exact.playableStateNamespaceId(),
+              exact.playableStateScope(),
+              exact.canonicalGameInstanceId(),
+              exact.canonicalVersionId(),
+              exact.activeLifecycleEpoch(),
+              exact.initialAdmissionRequestId(),
+              exact.initialAdmissionRequestDigest(),
+              exact.initialAdmissionOrigin(),
+              changedRealm ? exact.expectedCatalogRevision() : exact.expectedCatalogRevision() + 1L,
+              exact.expectedPriorPointerVersion());
+      // Supply the complete typed row and canonical bytes/digest, not a partial-row refusal.
+      assertSqlState(
+          () ->
+              ownerTransaction()
+                  .executeWithoutResult(status -> {
+                    status.setRollbackOnly();
+                    dsl.execute(
+                        "INSERT INTO initial_admission_bind_hold ("
+                            + "hold_id,hold_fence,tenant_id,realm_uuid,playable_state_namespace_uuid,"
+                            + "playable_state_scope,game_instance_id,version_id,active_lifecycle_epoch,"
+                            + "initial_admission_request_id,request_digest,expected_no_prior_pointer,"
+                            + "expected_catalog_revision,status,diagnostic_expires_at,canonical_target_namespace,"
+                            + "canonical_tenant_id,canonical_world_slug,canonical_game_instance_id,"
+                            + "canonical_version_id,initial_admission_origin,expected_prior_pointer_version,"
+                            + "canonical_request_bytes,hold_binding_digest) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',CURRENT_TIMESTAMP + INTERVAL '15 minutes',?,?,?,?,?,?,?,?,?)",
+                        UUID.randomUUID(),
+                        UUID.randomUUID(),
+                        keys.tenantId(),
+                        changed.realmId(),
+                        changed.playableStateNamespaceId(),
+                        changed.playableStateScope(),
+                        keys.gameInstanceId(),
+                        keys.versionId(),
+                        changed.activeLifecycleEpoch(),
+                        changed.initialAdmissionRequestId(),
+                        changed.initialAdmissionRequestDigest(),
+                        changed.initialAdmissionOrigin()
+                            == WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin
+                                .NO_PRIOR_POINTER,
+                        changed.expectedCatalogRevision(),
+                        changed.targetNamespace(),
+                        changed.canonicalTenantId(),
+                        changed.worldSlug(),
+                        changed.canonicalGameInstanceId(),
+                        changed.canonicalVersionId(),
+                        changed.initialAdmissionOrigin().name(),
+                        changed.expectedPriorPointerVersion(),
+                        changed.canonicalRequestBytes(),
+                        changed.holdBindingDigest());
+                  }),
+          "23514",
+          "Canonical initial-admission hold differs from its actual World association");
+      assertThat(
+              scalarLong(
+                  "SELECT count(*) FROM initial_admission_bind_hold WHERE canonical_game_instance_id = ?",
+                  exact.canonicalGameInstanceId()))
+          .isZero();
+    }
+
+    var acquired = fixture.holds().acquire(exact, fixture.lifecycleRequest());
+    assertThat(
+            fixture
+                .holds()
+                .readState(acquired, fixture.lifecycleRequest())
+                .orElseThrow()
+                .isPendingAtExpectedActiveEpoch())
+        .isTrue();
   }
 
   @Test

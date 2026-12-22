@@ -311,6 +311,44 @@ class MaterializerStateTest(unittest.TestCase):
                 self.assertIsNone(secret.read_slot("pending"))
                 self.assertEqual(marker.read_text(), "new-fixture")
 
+    def test_prepared_generation_read_only_polls_promotion_for_exact_phase_unavailable(self):
+        pb = SimpleNamespace(
+            GetCurrentGenerationRequestRequest=Report,
+            GetCurrentPromotionRequestRequest=Report,
+        )
+        cases = (
+            ("No exact current Account JWT signer generation phase is available", True),
+            ("Unrelated generation precondition", False),
+        )
+        for detail, can_poll in cases:
+            with self.subTest(detail=detail):
+                failure = RpcError(GRPC.StatusCode.FAILED_PRECONDITION, detail)
+                generation = mock.Mock(side_effect=failure)
+                promotion = mock.Mock(side_effect=RpcError(
+                    GRPC.StatusCode.NOT_FOUND,
+                    "No Account-authorized signer promotion is pending",
+                ))
+                stub = materializer.TimedStub(
+                    SimpleNamespace(
+                        GetCurrentGenerationRequest=generation,
+                        GetCurrentPromotionRequest=promotion,
+                    ),
+                    1.0,
+                    GRPC,
+                )
+                secret = SimpleNamespace(state={}, resource_version="1")
+                if can_poll:
+                    self.assertFalse(materializer.reconcile(pb, stub, secret))
+                    promotion.assert_called_once()
+                else:
+                    with self.assertRaises(RpcError) as caught:
+                        materializer.reconcile(pb, stub, secret)
+                    self.assertIs(caught.exception, failure)
+                    promotion.assert_not_called()
+                generation.assert_called_once()
+                self.assertEqual(secret.state, {})
+                self.assertEqual(secret.resource_version, "1")
+
     def test_staged_generation_and_promotion_keep_exact_reports_and_restore_health(self):
         pb = SimpleNamespace(
             RecordGenerationResultRequest=Report,

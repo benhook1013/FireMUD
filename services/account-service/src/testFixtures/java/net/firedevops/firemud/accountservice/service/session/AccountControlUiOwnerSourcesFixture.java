@@ -43,6 +43,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuditOutboxReposi
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCredentialAdmissionReservationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountEmailLoginChallengeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentPolicyRepository;
 import net.firedevops.firemud.accountservice.repository.AccountFreshEnrollmentRepository;
@@ -60,7 +61,9 @@ import net.firedevops.firemud.accountservice.repository.RetainedSubscriptionEvid
 import net.firedevops.firemud.accountservice.service.AccountCreatorMembershipSourceReader;
 import net.firedevops.firemud.accountservice.service.AccountTenantCreationBootstrapAuthorizationSource;
 import net.firedevops.firemud.accountservice.service.AccountTenantCreationBootstrapService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseCacheFixture;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAdmissionCoordinator;
 import net.firedevops.firemud.accountservice.service.impl.AccountServiceImpl;
 import net.firedevops.firemud.accountservice.service.session.AccountCoordinationPinnedConnectionProvider.AcknowledgementRequirements;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -227,7 +230,30 @@ final class AccountControlUiOwnerSourcesFixture {
         ownedCompositionConnections,
         creationEvidence,
         false,
-        credentialAbuse);
+        credentialAbuse,
+        null);
+  }
+
+  /** Explicit disposable Cache and SQL custody for the negative global issuer proof. */
+  static AccountControlUiOwnerSourcesFixture withPinnedCredentialCustody(
+      String jdbcUrl,
+      String username,
+      String password,
+      Path root,
+      AccountCredentialAbuseCacheFixture cache)
+      throws Exception {
+    UUID tenant = UUID.randomUUID();
+    return new AccountControlUiOwnerSourcesFixture(
+        new DriverManagerDataSource(jdbcUrl, username, password),
+        root,
+        true,
+        tenant,
+        null,
+        false,
+        defaultCreation(tenant),
+        false,
+        null,
+        Objects.requireNonNull(cache));
   }
 
   static void migrateCurrentTemplate(ConnectionSettings settings) {
@@ -247,6 +273,7 @@ final class AccountControlUiOwnerSourcesFixture {
         false,
         defaultCreation(tenant),
         true,
+        null,
         null);
   }
 
@@ -263,7 +290,8 @@ final class AccountControlUiOwnerSourcesFixture {
       boolean ownedCompositionConnections,
       FreshTenantCreationEvidence creationEvidence,
       boolean currentClone,
-      AccountCredentialAbuseService credentialAbuse)
+      AccountCredentialAbuseService credentialAbuse,
+      AccountCredentialAbuseCacheFixture pinnedCredentialAbuse)
       throws Exception {
     this.creationEvidence = Objects.requireNonNull(creationEvidence, "creationEvidence");
     if (!creationEvidence.canonicalTenantId().equals(tenant)) {
@@ -551,10 +579,25 @@ final class AccountControlUiOwnerSourcesFixture {
               fences,
               manager,
               Clock.systemUTC());
+      var abuseControl =
+          pinnedCredentialAbuse == null
+              ? credentialAbuse
+              : pinnedCredentialAbuse.pinAndService(dsl);
+      if (pinnedCredentialAbuse != null) {
+        primary.warmGuardedPrimaryCredentialVerification();
+      }
+      var custody =
+          pinnedCredentialAbuse == null
+              ? null
+              : new AccountCredentialAdmissionCoordinator(
+                  abuseControl,
+                  new AccountCredentialAdmissionReservationRepository(dsl),
+                  abuseControl::settleRetainedFailure,
+                  manager);
       service =
           new AccountControlUiIssuanceService(
               primary,
-              credentialAbuse,
+              abuseControl,
               operations,
               authority,
               fences,
@@ -565,7 +608,8 @@ final class AccountControlUiOwnerSourcesFixture {
               manager,
               Clock.systemUTC(),
               300_000L,
-              CALLER);
+              CALLER,
+              custody);
     } catch (Exception | Error failure) {
       try {
         closeOwnedConnections();

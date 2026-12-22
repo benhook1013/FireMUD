@@ -1101,10 +1101,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
 
   public java.util.Map<String, String> capacityExecutionPhysicalImage(UUID attemptId) {
     return redisHashImage(
-        "session:game:capacity-execution:{"
-            + tags.assignmentForTransition(decisionId()).tenantGameplayTag()
-            + "}:"
-            + attemptId);
+        CanonicalGameplaySessionRedisKeys.capacityExecution(
+            tags.assignmentForTransition(decisionId()).tenantGameplayTag(), attemptId));
   }
 
   private java.util.Map<String, String> redisHashImage(String key) {
@@ -1234,7 +1232,22 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
       org.assertj.core.api.Assertions.assertThat(before.get("state", String.class))
           .isEqualTo("COMPLETED");
       if (beforeRecovery != null) beforeRecovery.call();
+      byte[] leaseKey = ascii(original.grant.key());
+      byte[] retainedGrant = administration.sync().get(leaseKey);
+      long retainedExpiry = administration.sync().pexpiretime(leaseKey);
+      org.assertj.core.api.Assertions.assertThat(retainedGrant).isNotEmpty();
+      org.assertj.core.api.Assertions.assertThat(retainedExpiry).isGreaterThan(CLOCK.millis());
+      String retainedCorrelation =
+          CanonicalGameplayIssuerMemberV2Codec.sha256(retainedGrant).substring("sha256:".length());
+      org.assertj.core.api.Assertions.assertThat(retainedCorrelation)
+          .isEqualTo(before.get("new_lease_correlation", String.class));
       installed = successor.resumeCompletedTransfer(unconfirmed, CLOCK.millis() + 5000);
+      org.assertj.core.api.Assertions.assertThat(installed.grant.tokenCorrelation())
+          .isEqualTo(retainedCorrelation);
+      org.assertj.core.api.Assertions.assertThat(administration.sync().get(leaseKey))
+          .containsExactly(retainedGrant);
+      org.assertj.core.api.Assertions.assertThat(administration.sync().pexpiretime(leaseKey))
+          .isEqualTo(retainedExpiry);
       org.assertj.core.api.Assertions.assertThat(
               sql.fetchSingle("SELECT * FROM game_session_region_owner_transfer"))
           .isEqualTo(before);

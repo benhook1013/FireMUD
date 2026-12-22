@@ -59,6 +59,15 @@ public final class LoopbackMtlsTestPki {
   /** Issues a fresh CA and role-specific leaves entirely in memory. */
   public static Pki createInProcess(String caCommonName, IdentitySpec... identities)
       throws Exception {
+    return createInProcessForServerAuthority(caCommonName, "localhost", identities);
+  }
+
+  /** Issues in-memory test leaves with the server's exact DNS authority. */
+  public static Pki createInProcessForServerAuthority(
+      String caCommonName, String serverAuthority, IdentitySpec... identities) throws Exception {
+    if (serverAuthority == null || serverAuthority.isBlank()) {
+      throw new IllegalArgumentException("test server authority is required");
+    }
     var keys = KeyPairGenerator.getInstance("RSA");
     keys.initialize(2048);
     var caKey = keys.generateKeyPair();
@@ -114,7 +123,7 @@ public final class LoopbackMtlsTestPki {
           new GeneralNames(
               new GeneralName[] {
                 new GeneralName(GeneralName.uniformResourceIdentifier, spec.workloadUri()),
-                new GeneralName(GeneralName.dNSName, "localhost"),
+                new GeneralName(GeneralName.dNSName, spec.server() ? serverAuthority : "localhost"),
                 new GeneralName(GeneralName.iPAddress, "127.0.0.1")
               }));
       leaf.addExtension(
