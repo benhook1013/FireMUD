@@ -1,6 +1,8 @@
 package net.firedevops.firemud.common.account.authority;
 
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
+import io.grpc.Status;
 import jakarta.annotation.PostConstruct;
 import java.io.IOException;
 import java.io.InputStream;
@@ -86,16 +88,23 @@ public final class AccountIssuerAuthoritySourceClient
    */
   public AccountIssuerSourceSnapshotEvidence read(
       AccountIssuerSourceSnapshotGrpcCodec.ReadRequest request) {
+    return read(request, Deadline.after(RPC_DEADLINE.toMillis(), TimeUnit.MILLISECONDS));
+  }
+
+  /** Reads within the caller's existing absolute deadline. */
+  public AccountIssuerSourceSnapshotEvidence read(
+      AccountIssuerSourceSnapshotGrpcCodec.ReadRequest request, Deadline deadline) {
     requireReadableCall(request);
+    if (Objects.requireNonNull(deadline, "deadline").isExpired()) {
+      throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    }
     var wireRequest =
         AccountIssuerSourceSnapshotGrpcCodec.toRequest(
             request, configuredNamespace, clientWorkloadUri);
     AccountIssuerAuthoritySourceSnapshot wireResponse =
         withPublishedInitializedStub(
             "issuer-source client is not initialized",
-            stub ->
-                stub.withDeadlineAfter(RPC_DEADLINE.toMillis(), TimeUnit.MILLISECONDS)
-                    .readCurrentIssuerAuthoritySource(wireRequest));
+            stub -> stub.withDeadline(deadline).readCurrentIssuerAuthoritySource(wireRequest));
     return decodeResponse(wireResponse, request, clientWorkloadUri);
   }
 

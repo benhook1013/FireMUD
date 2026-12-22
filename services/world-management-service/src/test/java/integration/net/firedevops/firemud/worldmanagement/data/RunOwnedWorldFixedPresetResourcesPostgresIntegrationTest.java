@@ -473,6 +473,14 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 association.worldInstanceId()))
         .isZero();
     assertPresetContent(association);
+    assertSqlState(
+        () ->
+            dsl.execute(
+                "UPDATE region_instance SET operational_region_id = ? WHERE world_instance_id = ?",
+                UUID.randomUUID(),
+                association.worldInstanceId()),
+        "23514",
+        "operational assignment tuple is immutable");
     var original = allRows(dsl);
     var fresh = RunOwnedWorldFixtureEvidenceTestFixtures.freshObservation(evidence);
     var replay = prepareWithInstallation(nativeService(fresh), fresh);
@@ -2596,8 +2604,14 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(6L);
     var region =
         dsl.fetchSingle(
-            "SELECT t.name, t.spacing_multiplier, t.generation_seed, r.name AS runtime_name, r.spacing_multiplier AS runtime_spacing, r.generation_seed AS runtime_seed FROM world_authored_topology_identity m JOIN region t ON t.id = m.private_row_key JOIN world_canonical_instance_topology_identity mi ON mi.world_instance_id = m.fixture_world_instance_id AND mi.template_id = m.template_id JOIN region_instance r ON r.id = mi.runtime_row_id WHERE m.fixture_world_instance_id = ? AND m.family = 'REGION'",
+            "SELECT t.name, t.spacing_multiplier, t.generation_seed, r.name AS runtime_name, r.spacing_multiplier AS runtime_spacing, r.generation_seed AS runtime_seed, r.canonical_region_instance_id, r.operational_region_id, mi.runtime_identity FROM world_authored_topology_identity m JOIN region t ON t.id = m.private_row_key JOIN world_canonical_instance_topology_identity mi ON mi.world_instance_id = m.fixture_world_instance_id AND mi.template_id = m.template_id JOIN region_instance r ON r.id = mi.runtime_row_id WHERE m.fixture_world_instance_id = ? AND m.family = 'REGION'",
             worldId);
+    UUID canonicalRegion = region.get("canonical_region_instance_id", UUID.class);
+    assertThat(canonicalRegion).isNotNull().isEqualTo(region.get("runtime_identity", UUID.class));
+    assertThat(region.get("operational_region_id", UUID.class))
+        .isNotNull()
+        .isNotEqualTo(new UUID(0, 0))
+        .isNotEqualTo(canonicalRegion);
     assertThat(region.get("name", String.class)).isEqualTo(definition.region().name());
     assertThat(region.get("runtime_name", String.class)).isEqualTo(definition.region().name());
     assertThat(region.get("spacing_multiplier", Double.class))
@@ -2700,6 +2714,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1070.4");
     versions.add("1070.5");
     versions.add("1070.6");
+    versions.add("1070.7");
     return List.copyOf(versions);
   }
 

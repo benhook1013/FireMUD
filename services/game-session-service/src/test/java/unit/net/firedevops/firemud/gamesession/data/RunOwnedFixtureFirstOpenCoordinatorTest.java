@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -38,6 +39,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanc
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository.FixtureCanonicalRealmCatalog;
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository;
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository.Completion;
+import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialAdmissionWorldVerifier;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot;
@@ -63,6 +65,31 @@ class RunOwnedFixtureFirstOpenCoordinatorTest {
   private static final long TENANT_ROW = 4L;
   private static final long INSTANCE_ROW = 5L;
   private static final Instant NOW = Instant.parse("2026-01-02T03:04:05Z");
+
+  @Test
+  void firstOpenDriverRetriesIssuerUntilTheOwnerCompletionWitnessSucceeds() {
+    var coordinator = mock(RunOwnedFixtureFirstOpenCoordinator.class);
+    var bootstrap = mock(RunOwnedIssuerBootstrap.class);
+    var first = mock(RunOwnedIssuerBootstrap.QualifiedOpen.class);
+    var second = mock(RunOwnedIssuerBootstrap.QualifiedOpen.class);
+    when(coordinator.openFirstRealm()).thenReturn(mock(CanonicalInitialAdmissionOwnerProof.class));
+    when(bootstrap.ensureOpen()).thenReturn(first, second);
+    doThrow(new IllegalStateException("Completion unavailable")).when(first).witness();
+    var driver = new RunOwnedFixtureFirstOpenDriver(coordinator, () -> bootstrap);
+
+    driver.openWhenReady();
+    driver.openWhenReady();
+    driver.openWhenReady();
+    driver.openWhenReady();
+
+    var order = inOrder(coordinator, bootstrap, first, second);
+    order.verify(coordinator).openFirstRealm();
+    order.verify(bootstrap).ensureOpen();
+    order.verify(first).witness();
+    order.verify(bootstrap).ensureOpen();
+    order.verify(second).witness();
+    order.verifyNoMoreInteractions();
+  }
 
   @Test
   void reusesCommittedLifecycleBytesWhileTheLaunchIsStillStarting() {

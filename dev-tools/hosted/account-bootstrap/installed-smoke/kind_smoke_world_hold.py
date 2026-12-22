@@ -21,6 +21,7 @@ from kind_application_custody import FixtureInstallationCustody
 from kind_catalog_output_readback import CatalogOutputReadback, _validate
 from kind_endpoint_readback import _complete_items
 from kind_first_open_lifecycle import first_open_owner_families
+from kind_first_open_storage import FIRST_OPEN_DATABASE_ROLE, FIRST_OPEN_LIFECYCLE_PASSWORD, FIRST_OPEN_LIFECYCLE_ROLE
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
@@ -161,6 +162,7 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
+    issuer_backing=None,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -615,12 +617,17 @@ def hold_installed_world(
                 raise ValueError("terminal deadline applies only to native read-only SQL")
             terminal_read_seconds(deadline, 15)
         schema = owner.replace("-", "_")
-        role = "game_session_first_open" if restricted else schema
-        password = (
-            (root / "game-session/first-open-runtime.password").read_text().strip()
-            if restricted
-            else (json.loads((root / "database-credentials.json").read_bytes())["owners"][schema])
-        )
+        if restricted:
+            if schema != "game_session_service" or not read_only:
+                raise ValueError("The restricted Game Session runtime connection is read-only")
+            role = FIRST_OPEN_DATABASE_ROLE
+            password = (root / "game-session/first-open-runtime.password").read_text().strip()
+        elif schema == "game_session_service":
+            role = FIRST_OPEN_LIFECYCLE_ROLE
+            password = (root / FIRST_OPEN_LIFECYCLE_PASSWORD).read_text().strip()
+        else:
+            role = schema
+            password = json.loads((root / "database-credentials.json").read_bytes())["owners"][schema]
         args = kube + [
             "exec",
             "-i",
@@ -641,7 +648,10 @@ def hold_installed_world(
             schema,
         ]
         bindings = [f"--set={key}={value}" for key, value in fields.items()]
+        bindings.append(f"--set=fixture_owner_schema={schema}")
         opening = "BEGIN READ ONLY;" if read_only else "BEGIN;"
+        # Deferred owner triggers execute at COMMIT, outside the called routine's search_path.
+        opening += '\nSET LOCAL search_path TO pg_catalog, :"fixture_owner_schema", pg_temp;'
         if deadline is None:
             payload = f"{password}\n{opening}\n{statement}\nCOMMIT;\n".encode()
             return run(args + bindings, payload).decode().strip()
@@ -913,6 +923,20 @@ def hold_installed_world(
                 execute_owner_sql=lambda *args: pg(*args, read_only=False),
             )
 
+        def check_installed_clients(terminal):
+            if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") != "true":
+                return after_terminal(terminal) if after_terminal is not None else None
+
+            from kind_installed_issuer_hold import serve_installed_issuer_hold
+
+            # The ordinary Coordination owner was independently sealed before this callback.
+            if native_coordination is None or issuer_backing is None:
+                raise RuntimeError("The issuer requires the held Coordination owner")
+            with serve_installed_issuer_hold(
+                issuer_backing, native_coordination, repo, root, custody.require_current,
+            ):
+                return after_terminal(terminal) if after_terminal is not None else None
+
         def record_termination(result):
             termination = {
                 "operation": result[0],
@@ -923,7 +947,9 @@ def hold_installed_world(
             (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
             return termination
 
-        return _complete_with_held_client_check(serve, record_first_open, after_terminal, record_termination)
+        return _complete_with_held_client_check(
+            serve, record_first_open, check_installed_clients, record_termination
+        )
     finally:
         if not (home / "expected-digest").exists():
             _delete_uncommitted_fence(run, kube, fence, fence_identities, encoded)

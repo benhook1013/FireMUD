@@ -168,6 +168,25 @@ class InitialReceiverStageTest(unittest.TestCase):
             "states=[unknown/Ready=unknown/deleting=false:1]",
         )
 
+    def test_lifecycle_evidence_retains_only_bounded_failure_reasons(self):
+        old, new = self.pod("old"), self.pod("new")
+        old["status"] = {
+            "phase": "Failed", "reason": "Evicted", "message": "private detail",
+            "containerStatuses": [{"name": "private-container-id", "state": {"terminated": {
+                "reason": "OOMKilled", "exitCode": 137, "message": "private container data",
+            }}, "lastState": {"terminated": {"reason": "private-reason", "exitCode": "private-exit"}}}],
+        }
+        new["status"] = {"phase": "Pending", "conditions": [{
+            "type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "private event",
+        }]}
+        result = _receiver_lifecycle_evidence(self.replica_set, [old, new])
+        self.assertIn("Failed/PodReason=Evicted", result)
+        self.assertIn("Failed/containerStatuses/state=OOMKilled/exit=137", result)
+        self.assertIn("Pending/SchedulingReason=Unschedulable", result)
+        self.assertNotIn("private", result)
+        with self.assertRaisesRegex(ValueError, "Multiple nondeleting exact receiver Pods"):
+            self.stage.observe(self.deployment, [self.replica_set], [old, new])
+
     def test_drains_verified_terminating_pod_only_before_receiver_pin(self):
         old, new = self.pod("old", deleting=True), self.pod("new")
         self.assertIsNone(self.stage.observe(self.deployment, [], []))
@@ -389,6 +408,7 @@ class CatalogMarkerOrderingTest(unittest.TestCase):
             "home": home, "services": workloads, "ns": "dev", "node": "fixture-node", "name": "fixture",
             "docker": ["docker"], "kube": ["kubectl"], "get": get, "run": run, "json": json,
             "hashlib": hashlib, "os": SimpleNamespace(getuid=lambda: 1000, environ={}),
+            "issuer_bootstrap_enabled": False,
             "time": SimpleNamespace(monotonic=lambda: 0), "sys": SimpleNamespace(stderr=None),
             "print": Mock(), "fixture": {"api_binding_digest": lambda _api: "fixture-binding"},
             "stage": object(), "jwks_uri": "fixture-jwks", "leaf_inputs": lambda _work: "fixture-leaf",

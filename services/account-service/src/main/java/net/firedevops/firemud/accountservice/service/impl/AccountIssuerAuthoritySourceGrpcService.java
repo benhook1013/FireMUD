@@ -14,7 +14,7 @@ import net.firedevops.firemud.account.v1.ReadExactIssuerAuthorityEventRequest;
 import net.firedevops.firemud.accountservice.repository.AccountIssuerSourceSnapshotReadOwner;
 import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotGrpcCodec;
 
-/** Unregistered adapter for the protected Account issuer-source owner read. */
+/** Private gRPC adapter for the protected Account issuer-source owner read. */
 public final class AccountIssuerAuthoritySourceGrpcService
     extends AccountIssuerAuthoritySourceServiceGrpc.AccountIssuerAuthoritySourceServiceImplBase {
   private final AccountIssuerSourceSnapshotReadOwner owner;
@@ -104,6 +104,8 @@ public final class AccountIssuerAuthoritySourceGrpcService
           Status.FAILED_PRECONDITION
               .withDescription("Account issuer source snapshot is unavailable or conflicts")
               .asRuntimeException();
+      case DEADLINE_EXCEEDED -> Status.DEADLINE_EXCEEDED.asRuntimeException();
+      case CANCELLED -> Status.CANCELLED.asRuntimeException();
       default ->
           Status.UNAVAILABLE
               .withDescription("Account issuer source is temporarily unavailable")

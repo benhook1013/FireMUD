@@ -77,6 +77,8 @@ firemud:
       public-methods:
         - entity_management.v1.RunOwnedFixtureLookEntityService/ReadRunOwnedFixtureGround
         - entity_management.v1.EntityManagementService/Ping
+        - entity_management.v1.CanonicalPreseededActorAssignmentService/ReadPreseededActorAssignmentReceipt
+        - entity_management.v1.CanonicalPreseededActorAssignmentService/ReadPreseededActorRuntimeReference
   grpc:
     workload-namespace: ${FIREMUD_GRPC_WORKLOAD_NAMESPACE:}
     cert-chain: ${FIREMUD_GRPC_CERT_CHAIN_PATH:certs/client.crt}

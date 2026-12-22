@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -15,6 +16,7 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEv
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository.SourceCheckpoint;
 import net.firedevops.firemud.accountservice.service.IssuerGenerationProjection;
 import net.firedevops.firemud.common.account.authority.AccountAuthoritySourceEventV1Codec;
+import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotEvidence;
 import net.firedevops.firemud.common.security.GameSessionAccountDelegationProfile;
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +29,7 @@ class IssuerGenerationProjectionTest {
     var projection = IssuerGenerationProjection.fromSource(source(1L, Optional.empty()));
     assertThat(IssuerGenerationProjection.parse(projection.toJson())).isEqualTo(projection);
     assertThat(projection.key()).isEqualTo("session:auth:generation:issuer:" + ISSUER);
+    assertSnapshotHasExactProjectionBytes(projection);
     assertThat(projection.toJson())
         .doesNotContain("sourceEvent", "lastAppliedSourceEventId", "lastAppliedSourceEventDigest");
     assertThatThrownBy(() -> IssuerGenerationProjection.keyForIssuer("other-issuer"))
@@ -41,6 +44,7 @@ class IssuerGenerationProjectionTest {
     assertThat(projection.lastAppliedSourceEventId()).contains(event.eventId());
     assertThat(projection.lastAppliedSourceEventDigest()).contains(event.eventDigest());
     assertThat(projection.sourceEvent()).contains(event.canonicalJson());
+    assertSnapshotHasExactProjectionBytes(projection);
     assertThatThrownBy(() ->
             new IssuerGenerationProjection(
                 ISSUER,
@@ -162,6 +166,24 @@ class IssuerGenerationProjectionTest {
                 Optional.empty(),
                 Optional.empty()))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  private static void assertSnapshotHasExactProjectionBytes(IssuerGenerationProjection projection) {
+    byte[] expected = projection.toJson().getBytes(StandardCharsets.UTF_8);
+    for (String namespace : List.of("test", "other-test")) {
+      var exact =
+          new AccountIssuerSourceSnapshotEvidence(
+              UUID.randomUUID(),
+              namespace,
+              "spiffe://firemud/ns/" + namespace + "/sa/game-session-service",
+              projection.issuerId(),
+              projection.issuerAuthGeneration(),
+              projection.sourceVersion(),
+              projection.outboxStreamKey(),
+              projection.lastAppliedSourceOutboxSequence(),
+              projection.sourceEvent());
+      assertThat(exact.canonicalProjectionUtf8()).containsExactly(expected);
+    }
   }
 
   private static AccountAuthoritySourceEventV1Codec.IssuerPreimage eventFields(

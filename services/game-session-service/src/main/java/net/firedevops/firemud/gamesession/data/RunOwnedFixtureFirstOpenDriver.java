@@ -2,6 +2,8 @@ package net.firedevops.firemud.gamesession.data;
 
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
+import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -16,14 +18,25 @@ public final class RunOwnedFixtureFirstOpenDriver {
 
   private final RunOwnedFixtureFirstOpenCoordinator coordinator;
   private final AtomicBoolean opened = new AtomicBoolean();
+  private final AtomicBoolean issuerOpened = new AtomicBoolean();
+  private final Supplier<RunOwnedIssuerBootstrap> issuer;
 
   public RunOwnedFixtureFirstOpenDriver(RunOwnedFixtureFirstOpenCoordinator coordinator) {
+    this(coordinator, () -> null);
+  }
+
+  public RunOwnedFixtureFirstOpenDriver(
+      RunOwnedFixtureFirstOpenCoordinator coordinator, Supplier<RunOwnedIssuerBootstrap> issuer) {
     this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
+    this.issuer = Objects.requireNonNull(issuer, "issuer");
   }
 
   @Scheduled(initialDelay = RETRY_INTERVAL_MS, fixedDelay = RETRY_INTERVAL_MS)
   public void openWhenReady() {
-    if (opened.get()) return;
+    if (opened.get()) {
+      openIssuer();
+      return;
+    }
     try {
       var proof = coordinator.openFirstRealm();
       opened.set(true);
@@ -32,6 +45,21 @@ public final class RunOwnedFixtureFirstOpenDriver {
           proof.committedPointerVersion());
     } catch (RuntimeException notYet) {
       LOG.warn("Run-owned fixture first OPEN not complete yet: {}", notYet.toString());
+    }
+  }
+
+  private void openIssuer() {
+    if (issuerOpened.get()) return;
+    try {
+      var bootstrap = issuer.get();
+      if (bootstrap == null) return;
+      bootstrap.ensureOpen().witness();
+      issuerOpened.set(true);
+      LOG.info("Run-owned fixture issuer OPEN committed");
+    } catch (RuntimeException unavailable) {
+      LOG.warn(
+          "Run-owned fixture issuer OPEN unavailable (type={})",
+          unavailable.getClass().getSimpleName());
     }
   }
 
