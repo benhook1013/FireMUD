@@ -816,6 +816,46 @@ def verify_cleanup(root):
     verify_smoke_scope_disposed(owner["scope"], read_cleanup_volume(intent, owner))
 
 
+def maybe_queue_heavy_job(repo):
+    """Take the shared opt-in queue before starting an installed proof."""
+    if "FIREMUD_LOCAL_RESOURCE_SESSION_FD" in os.environ:
+        # An inherited session must be the exact live FireMUD resource owner,
+        # not merely an environment flag that bypasses queue admission.
+        fd_text = os.environ["FIREMUD_LOCAL_RESOURCE_SESSION_FD"]
+        if not re.fullmatch(r"[0-9]+", fd_text):
+            raise ValueError("Installed Smoke requires a valid inherited FireMUD resource session")
+        try:
+            fd = int(fd_text)
+            if fd < 3:
+                raise ValueError("invalid resource session descriptor")
+            subprocess.run(
+                [sys.executable, str(repo / "dev-tools/validation/gradle-run-supervisor.py"), "--verify-resource-session"],
+                check=True,
+                pass_fds=(fd,),
+            )
+        except (OSError, OverflowError, ValueError, subprocess.CalledProcessError) as error:
+            raise ValueError("Installed Smoke requires a valid inherited FireMUD resource session") from error
+        return
+    if os.environ.get("CI", "").lower() in {"true", "1"}:
+        return
+    prefix = os.environ.get("HEAVY_JOB_RUNNER", "").strip(" \t\n")
+    if not prefix:
+        return
+    runner = re.split(r"[ \t\n]+", prefix)
+    executable = shutil.which(runner[0])
+    if executable is None:
+        return
+    env = os.environ.copy()
+    env.pop("HEAVY_JOB_RUNNER", None)
+    # Replace this process so the queue's status (including admission refusal
+    # 75) is the caller's status, and the nested proof cannot queue again.
+    os.execve(
+        executable,
+        [executable, *runner[1:], sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+        env,
+    )
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] in {"--verify-cleanup", "--resume-cleanup"}:
         root = Path(sys.argv[2]).resolve(strict=True)
@@ -842,6 +882,7 @@ def main():
         or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", args.image_tag)
     ):
         raise ValueError("Installed Smoke requires the exact CI checkout and local image tag")
+    maybe_queue_heavy_job(repo)
     sys.path[:0] = [str(repo / "dev-tools/hosted/account-bootstrap"), str(repo / "dev-tools/smoke")]
     qualify_installed_smoke(repo, args.run_directory, args.kind_binary, args.node_image, args.image_tag, actual)
 

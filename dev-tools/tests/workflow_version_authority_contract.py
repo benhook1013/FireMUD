@@ -1858,17 +1858,91 @@ def main() -> int:
     daemon_jdk_managers = [
         manager for manager in custom_managers if manager.get("depNameTemplate") == "temurin-25-daemon-jdk"
     ]
+    daemon_platforms = {
+        "LINUX.AARCH64": ("aarch64_linux", "tar.gz"),
+        "LINUX.X86_64": ("x64_linux", "tar.gz"),
+        "MAC_OS.AARCH64": ("aarch64_mac", "tar.gz"),
+        "MAC_OS.X86_64": ("x64_mac", "tar.gz"),
+        "WINDOWS.X86_64": ("x64_windows", "zip"),
+    }
+    daemon_authority = {"toolchainVendor": "ADOPTIUM", "toolchainVersion": "25"}
+
+    def daemon_jdk_release(criteria):
+        properties = {}
+        for line in criteria.split("\n"):
+            if not line or line.startswith(("#", "!")):
+                continue
+            key, separator, value = line.partition("=")
+            if not separator or key in properties:
+                fail(f"Gradle daemon JDK criteria contain a malformed or duplicate property: {key}")
+            properties[key] = value
+        if set(properties) != set(daemon_authority) | {f"toolchainUrl.{platform}" for platform in daemon_platforms}:
+            fail("Gradle daemon JDK criteria must contain the exact five supported platform URLs and JVM properties")
+        if any(properties[key] != value for key, value in daemon_authority.items()):
+            fail("Gradle daemon JDK criteria must select Java 25 from Adoptium")
+
+        releases = set()
+        for platform, (asset_platform, archive) in daemon_platforms.items():
+            key = f"toolchainUrl.{platform}"
+            match = re.fullmatch(
+                r"https://github\.com/adoptium/temurin25-binaries/releases/download/"
+                r"jdk-(?P<version>25(?:\.[0-9]+){2,3})%2B(?P<build>[0-9]+)/"
+                rf"OpenJDK25U-jdk_{asset_platform}_hotspot_(?P=version)_(?P=build)\.{re.escape(archive)}",
+                properties[key].replace(r"\:", ":"),
+            )
+            if match is None:
+                fail(f"{key} must name its exact official Adoptium release archive")
+            releases.add(f"{match['version']}+{match['build']}")
+        if len(releases) != 1:
+            fail("Gradle daemon JDK platforms must share one Adoptium release and build")
+        return releases.pop()
+
     daemon_criteria = (root / "gradle/gradle-daemon-jvm.properties").read_text(encoding="utf-8")
-    daemon_links = re.findall(r"^toolchainUrl\..*$", daemon_criteria, re.MULTILINE)
-    if (
-        len(daemon_jdk_managers) != 1
-        or not daemon_links
-        or not all(
-            re.fullmatch(daemon_jdk_managers[0]["matchStrings"][0].replace("(?<", "(?P<"), link)
-            for link in daemon_links
-        )
-    ):
-        fail("Every Gradle daemon JDK link must match the Renovate rule that updates it")
+    current_daemon_release = daemon_jdk_release(daemon_criteria)
+    if len(daemon_jdk_managers) != 1 or len(daemon_jdk_managers[0].get("matchStrings", [])) != 1:
+        fail("Gradle daemon JDK authority must have one Renovate manager and match pattern")
+    daemon_manager = daemon_jdk_managers[0]
+    daemon_pattern = re.compile(daemon_manager["matchStrings"][0].replace("(?<", "(?P<"))
+    daemon_replacement = re.fullmatch(
+        r"\{\{\{replace '([^']+)' \(replace '\[\+\]' '%2B' newValue\)"
+        r" \(replace '([^']+)' \(replace '\[\+\]' '_' newValue\) replaceString\)\}\}\}",
+        daemon_manager.get("autoReplaceStringTemplate", ""),
+    )
+    if daemon_replacement is None:
+        fail("Renovate must update the Gradle daemon JDK release path and filename together")
+    synthetic_daemon_release = "25.0.5.1+2"
+    synthetic_criteria = []
+    for line in daemon_criteria.split("\n"):
+        if line.startswith("toolchainUrl."):
+            match = daemon_pattern.fullmatch(line)
+            if match is None or match["currentValue"].replace("%2B", "+") != current_daemon_release:
+                fail("Every Gradle daemon JDK link must match the Renovate rule that updates it")
+            # Exercise the manager's two replacements offline with a four-component release.
+            line = re.sub(daemon_replacement[2], synthetic_daemon_release.replace("+", "_"), line)
+            line = re.sub(daemon_replacement[1], synthetic_daemon_release.replace("+", "%2B"), line)
+            match = daemon_pattern.fullmatch(line)
+            if match is None or match["currentValue"].replace("%2B", "+") != synthetic_daemon_release:
+                fail("Renovate must recognize the refreshed Gradle daemon JDK release")
+        synthetic_criteria.append(line)
+    if daemon_jdk_release("\n".join(synthetic_criteria)) != synthetic_daemon_release:
+        fail("Renovate must refresh all Gradle daemon platform archives to the same release")
+    # read_text normalizes CR/LF, while Java properties comments retain other separators.
+    first_platform = next(iter(daemon_platforms))
+    incomplete_criteria = "\n".join(
+        line for line in daemon_criteria.split("\n")
+        if not line.startswith(f"toolchainUrl.{first_platform}=")
+    )
+    for separator in ("\v", "\f", "\x1c", "\x85", "\u2028"):
+        commented_criteria = f"# generated{separator}comment\n{daemon_criteria}"
+        if daemon_jdk_release(commented_criteria) != current_daemon_release:
+            fail("Comment whitespace must preserve Gradle daemon JDK criteria")
+        try:
+            daemon_jdk_release(f"# generated{separator}comment\n{incomplete_criteria}")
+        except SystemExit as error:
+            if str(error) != "Gradle daemon JDK criteria must contain the exact five supported platform URLs and JVM properties":
+                raise
+        else:
+            fail(f"Gradle daemon JDK criteria accepted a missing platform URL with comment separator {separator!r}")
     bsr_managers = [
         manager for manager in custom_managers if manager.get("datasourceTemplate", "").startswith("custom.bsr-")
     ]
