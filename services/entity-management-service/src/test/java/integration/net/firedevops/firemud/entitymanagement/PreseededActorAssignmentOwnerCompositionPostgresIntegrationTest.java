@@ -434,6 +434,29 @@ class PreseededActorAssignmentOwnerCompositionPostgresIntegrationTest {
         // Actual persisted projection comes from the production assignment writer, never fixture
         // SQL.
         var runtimeRead = callRuntimeRead(entityServer, "game-session-client", runtimeSelector);
+        Server installedReads =
+            boundedEntityServer(
+                configuration.bindRunOwnedPreseededActorReads(
+                    NAMESPACE,
+                    characterRepository,
+                    configuration.preseededActorAssignmentReceiptService(characterRepository)),
+                new GrpcPeerIdentityInterceptor());
+        try {
+          assertThat(callReceiptRead(installedReads, "world-client", receiptReadRequest))
+              .isEqualTo(persistedRead);
+          assertThat(callRuntimeRead(installedReads, "game-session-client", runtimeSelector))
+              .isEqualTo(runtimeRead);
+          assertReceiptReadCallDenied(
+              installedReads,
+              "game-session-client",
+              receiptReadRequest,
+              Status.Code.PERMISSION_DENIED);
+          assertCallDenied(
+              installedReads, "game-session-client", wireRequest, Status.Code.UNIMPLEMENTED);
+          assertNoMutation(assignedBaseline, assignment);
+        } finally {
+          installedReads.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+        }
         assertThat(runtimeRead.getRuntimeEntityId()).isPositive();
         assertThat(runtimeRead.getProjectionGeneration()).isEqualTo(1);
         assertThat(runtimeRead.getProjectionFence()).isEqualTo(1);

@@ -621,6 +621,35 @@ class CanonicalPreseededActorAssignmentGrpcServiceTest {
       assertThat(observer.value).isNull();
       assertThat(observer.terminalCount).isEqualTo(1);
     }
+    for (String sqlState :
+        List.of("08001", "08003", "08006", "57P01", "57P02", "57P03", "40001", "40P01", "55P03")) {
+      doThrow(
+              new org.jooq.exception.DataAccessException(
+                  "private SQL detail",
+                  new java.sql.SQLException("private driver detail", sqlState)))
+          .when(receiptService)
+          .readRuntimeReference(selector);
+      var observer = invokeRuntimeRead(handler, wire);
+      assertThat(observer.errorCode).isEqualTo(Status.Code.UNAVAILABLE);
+      assertThat(observer.errorDescription).isEqualTo("Runtime reference owner is unavailable");
+      assertThat(observer.errorHasCause).isFalse();
+      assertThat(observer.value).isNull();
+      assertThat(observer.terminalCount).isEqualTo(1);
+    }
+    for (String sqlState : List.of("08P01", "42501", "42000", "23514", "28000", "00000", "57014")) {
+      doThrow(
+              new org.jooq.exception.DataAccessException(
+                  "private SQL detail",
+                  new java.sql.SQLException("private driver detail", sqlState)))
+          .when(receiptService)
+          .readRuntimeReference(selector);
+      var observer = invokeRuntimeRead(handler, wire);
+      assertThat(observer.errorCode).isEqualTo(Status.Code.INTERNAL);
+      assertThat(observer.errorDescription).isEqualTo("Runtime reference read failed");
+      assertThat(observer.errorHasCause).isFalse();
+      assertThat(observer.value).isNull();
+      assertThat(observer.terminalCount).isEqualTo(1);
+    }
     for (RuntimeException unexpected :
         List.of(
             new IllegalStateException("private unexpected detail"),

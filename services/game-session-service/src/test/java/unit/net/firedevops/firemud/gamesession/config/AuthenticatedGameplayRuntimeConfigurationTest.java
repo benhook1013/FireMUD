@@ -44,6 +44,22 @@ class AuthenticatedGameplayRuntimeConfigurationTest {
   private static final String ENABLED = "firemud.game-session.authenticated-gameplay.enabled=true";
 
   @Test
+  void installedIssuerUsesFiniteDedicatedPostgresBudgets() {
+    var source =
+        AuthenticatedGameplayRuntimeConfiguration.InstalledIssuerBootstrapConfiguration
+            .installedIssuerDataSource("a".repeat(64));
+    assertThat(source.getUrl())
+        .isEqualTo(
+            "jdbc:postgresql://postgres:5432/game_session_service?currentSchema=game_session_service");
+    assertThat(source.getUsername()).isEqualTo("game_session_fixture_issuer_owner");
+    assertThat(source.getConnectionProperties())
+        .containsEntry("connectTimeout", "5")
+        .containsEntry("loginTimeout", "10")
+        .containsEntry("socketTimeout", "30")
+        .containsEntry("options", "-c statement_timeout=20s");
+  }
+
+  @Test
   void absentOrFalseSelectorLeavesRuntimeUnregisteredEvenWithAllAuthorities() {
     for (String property :
         new String[] {"", "firemud.game-session.authenticated-gameplay.enabled=false"}) {

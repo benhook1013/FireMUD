@@ -70,7 +70,8 @@ public final class EntityRuntimeFamilyCatalogClient
       throw new IllegalArgumentException("Wrong workload namespace");
     var response =
         requireInitializedStub("Entity catalog client unavailable")
-            .withDeadlineAfter(5, TimeUnit.SECONDS)
+            // The installed owner checks its cold SQL catalog on both sides of the durable capture.
+            .withDeadlineAfter(15, TimeUnit.SECONDS)
             .withMaxInboundMessageSize(EntityRuntimeFamilyCatalogCodec.MAX_RESPONSE_BYTES)
             .withMaxOutboundMessageSize(EntityRuntimeFamilyCatalogCodec.MAX_REQUEST_BYTES)
             .readEntityRuntimeFamilyCatalog(EntityRuntimeFamilyCatalogCodec.toRequest(request));

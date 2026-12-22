@@ -1,9 +1,16 @@
 package net.firedevops.firemud.accountservice.repository;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.ReadCurrentIssuerAuthoritySourceRequest;
 import net.firedevops.firemud.account.v1.ReadExactIssuerAuthorityEventRequest;
@@ -15,16 +22,19 @@ import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapsh
 import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotGrpcCodec.ExactEventRequest;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
+import org.jooq.DSLContext;
 import org.jooq.exception.DataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Unregistered, authenticated owner for current and retained Account issuer source reads. */
+/** Authenticated owner for bounded current and retained Account issuer source reads. */
 public final class AccountIssuerSourceSnapshotReadOwner {
+  private static final int MAX_READ_SECONDS = 5;
+  private static final Semaphore SOURCE_READ_SLOTS = new Semaphore(4);
   private final AccountAuthoritySourceEvidenceRepository sourceRepository;
+  private final DSLContext dsl;
   private final TransactionTemplate transaction;
   private final String workloadNamespace;
 
@@ -33,14 +43,17 @@ public final class AccountIssuerSourceSnapshotReadOwner {
       justification = "Private injected source repository collaborator; the owner never exposes it")
   public AccountIssuerSourceSnapshotReadOwner(
       AccountAuthoritySourceEvidenceRepository sourceRepository,
+      DSLContext dsl,
       PlatformTransactionManager transactionManager,
       String workloadNamespace) {
     this.sourceRepository = Objects.requireNonNull(sourceRepository);
+    this.dsl = Objects.requireNonNull(dsl);
     this.workloadNamespace = Objects.requireNonNull(workloadNamespace);
     transaction = new TransactionTemplate(Objects.requireNonNull(transactionManager));
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
     transaction.setReadOnly(false);
+    transaction.setTimeout(MAX_READ_SECONDS);
   }
 
   /**
@@ -77,23 +90,123 @@ public final class AccountIssuerSourceSnapshotReadOwner {
   }
 
   private <T> T readInOwnerTransaction(Supplier<T> read) {
-    try {
-      return Objects.requireNonNull(
-          transaction.execute(ignored -> {
-            if (!TransactionSynchronizationManager.isActualTransactionActive()
-                || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
-              throw failedPrecondition("Owned writable Account source transaction required");
-            }
-            return read.get();
-          }),
-          "Account issuer source transaction returned no evidence");
+    Context call = Context.current();
+    Deadline localLimit = Deadline.after(MAX_READ_SECONDS, TimeUnit.SECONDS);
+    Deadline callerLimit = call.getDeadline();
+    Deadline deadline = callerLimit == null ? localLimit : callerLimit.minimum(localLimit);
+    requireActive(call, deadline);
+    try (var work = call.withCancellation()) {
+      var result = new CompletableFuture<T>();
+      Context.CancellationListener onCancel =
+          ignored -> result.completeExceptionally(Status.CANCELLED.asRuntimeException());
+      work.addListener(onCancel, Runnable::run);
+      try {
+        startOwnerRead(
+            work,
+            result,
+            () -> {
+              requireActive(work, deadline);
+              return transaction.execute(ignored -> {
+                if (!TransactionSynchronizationManager.isActualTransactionActive()
+                    || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+                  throw failedPrecondition("Owned writable Account source transaction required");
+                }
+                requireActive(work, deadline);
+                boundReadTransaction(deadline);
+                requireActive(work, deadline);
+                T value = read.get();
+                requireActive(work, deadline);
+                return value;
+              });
+            });
+        T value = result.get(deadline.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
+        requireActive(work, deadline);
+        return Objects.requireNonNull(
+            value, "Account issuer source transaction returned no evidence");
+      } catch (TimeoutException timeout) {
+        throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        requireActive(call, deadline);
+        throw unavailable();
+      } catch (ExecutionException failed) {
+        requireActive(call, deadline);
+        if (failed.getCause() instanceof StatusRuntimeException failure) throw failure;
+        if (failed.getCause() instanceof Error error) throw error;
+        throw unavailable();
+      } finally {
+        work.removeListener(onCancel);
+      }
     } catch (StatusRuntimeException failure) {
+      requireActive(call, deadline);
       throw failure;
-    } catch (DataAccessException | TransactionException unavailable) {
-      throw unavailable();
-    } catch (RuntimeException unavailable) {
+    } catch (RuntimeException failure) {
+      requireActive(call, deadline);
       throw unavailable();
     }
+  }
+
+  private static <T> void startOwnerRead(
+      Context work, CompletableFuture<T> result, Supplier<T> transaction) {
+    if (!SOURCE_READ_SLOTS.tryAcquire()) throw unavailable();
+    try {
+      Thread.ofPlatform()
+          .daemon(true)
+          .inheritInheritableThreadLocals(false)
+          .name("account-issuer-source-read")
+          .start(() -> {
+            T value;
+            try {
+              try {
+                Context previous = work.attach();
+                try {
+                  value = transaction.get();
+                } finally {
+                  work.detach(previous);
+                }
+              } finally {
+                // Spring owns the loan until execute finishes, including late rollback/close.
+                SOURCE_READ_SLOTS.release();
+              }
+            } catch (RuntimeException | Error failure) {
+              result.completeExceptionally(failure);
+              return;
+            }
+            result.complete(value);
+          });
+    } catch (RuntimeException | Error failure) {
+      SOURCE_READ_SLOTS.release();
+      throw failure;
+    }
+  }
+
+  private static void requireActive(Context call, Deadline deadline) {
+    if (deadline.isExpired()) throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+    if (call.isCancelled()) throw Status.CANCELLED.asRuntimeException();
+  }
+
+  private void boundReadTransaction(Deadline deadline) {
+    // Stop even a statement waiting on a PostgreSQL lock, while preserving stricter settings.
+    long millis =
+        Math.max(
+            1L,
+            TimeUnit.NANOSECONDS.toMillis(deadline.timeRemaining(TimeUnit.NANOSECONDS) + 999_999));
+    dsl.fetchSingle(
+        """
+        SELECT CASE
+          WHEN setting::bigint = 0
+            THEN set_config(name, ?::text, true)
+          WHEN setting::bigint - EXTRACT(EPOCH FROM clock_timestamp() - transaction_timestamp()) * 1000 > ?
+            THEN CASE WHEN set_config(name, '0', true) = '0'
+              THEN set_config(name, ?::text, true)
+            END
+          ELSE setting
+        END
+        FROM pg_settings WHERE name = 'transaction_timeout'
+        """,
+        millis,
+        millis,
+        millis);
   }
 
   private AccountIssuerSourceSnapshotEvidence readCurrent(

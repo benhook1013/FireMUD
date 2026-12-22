@@ -99,6 +99,21 @@ def stage_catalog_observers(repo, root, head):
             if label == "automation"
             else ""
         )
+        assignment_receipt_columns = (
+            "assignment_uuid,intent_digest,account_uuid,account_uuid_provenance,"
+            "account_identity_schema_version,account_identity_target_namespace,source_account_row_id,eligibility,"
+            "eligibility_evaluated_at,membership_authority_generation,eligibility_evidence_digest,"
+            "account_authority_snapshot_digest,account_purpose,account_currentness,published_owner_proof_digest,"
+            "published_release_bundle_ref,tenant_uuid,realm_uuid,world_slug,realm_slug,game_instance_id,"
+            "catalog_revision,canonical_version_uuid,publication_evidence_format,frozen_policy_digest,"
+            "playable_state_namespace_id,playable_state_scope,entry_policy,actor_kind,status,character_uuid,"
+            "display_name,completed_at"
+        )
+        receipt_grant = (
+            f"GRANT SELECT ({assignment_receipt_columns}) ON {db}.entity_preseeded_actor_assignment_operations TO {role};"
+            if label == "entity"
+            else ""
+        )
         postgres_pod(kube, backing)
         psql(
             db,
@@ -111,6 +126,7 @@ def stage_catalog_observers(repo, root, head):
         GRANT SELECT ON {",".join(f"{db}.{name}" for name in dict.fromkeys(tables))} TO {role};
         GRANT SELECT (installed_rank,version,type,script,checksum,success) ON {db}.flyway_schema_history_{db} TO {role};
         {gap_grant}
+        {receipt_grant}
         GRANT INSERT ON {db}.{snapshot} TO {role};
         COMMIT;""",
         )
