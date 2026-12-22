@@ -69,6 +69,9 @@ BEGIN
             AND active_binding.lifecycle = 'ACTIVE'
             AND active_binding.account_id = NEW.account_uuid
             AND active_binding.runtime_game_instance_id = NEW.game_instance_id
+            AND active_binding.playable_state_scope = NEW.playable_state_scope
+            AND active_binding.region_id::text = NEW.region_id
+            AND active_binding.region_epoch = NEW.region_epoch
         FOR SHARE OF admission_transition, active_binding
     ) THEN
         RAISE EXCEPTION 'Original MOVE admission requires the exact active original NEW final receipt'
@@ -81,6 +84,34 @@ $$;
 CREATE TRIGGER gameplay_command_original_move_admission_guard
     BEFORE INSERT OR UPDATE ON gameplay_command
     FOR EACH ROW EXECUTE FUNCTION guard_gameplay_command_original_move_admission();
+
+DO $tenant_scope$
+DECLARE
+    definition TEXT;
+    numeric_only_denial CONSTANT TEXT :=
+        $needle$    IF current_kind IS DISTINCT FROM 'LEGACY_OCCUPIED' THEN$needle$;
+BEGIN
+    SELECT pg_get_functiondef(
+        (quote_ident(current_schema()) || '.reserve_game_session_tenant_scope()')::regprocedure)
+        INTO STRICT definition;
+    IF (length(definition) - length(replace(definition, numeric_only_denial, '')))
+        / length(numeric_only_denial) <> 1 THEN
+        RAISE EXCEPTION 'Expected exact numeric-only tenant scope guard';
+    END IF;
+
+    -- The separate command guard requires a matching active original receipt for this insert.
+    -- Rows without a locator still follow the existing numeric-only tenant rules.
+    EXECUTE replace(definition, numeric_only_denial, $branch$
+    IF current_kind = 'FRESH_SOURCE_BOUND' AND TG_TABLE_NAME = 'gameplay_command'
+       AND TG_OP = 'INSERT' THEN
+        IF NEW.original_move_transition_id IS NOT NULL THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+
+$branch$ || numeric_only_denial);
+END;
+$tenant_scope$;
 
 INSERT INTO game_session_runtime_family_classification
     (family_id,relation_name,component_name,family_role,state_class,fresh_disposition,retention_disposition,owner_consequence)

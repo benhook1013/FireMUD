@@ -1576,6 +1576,19 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThatThrownBy(() -> commands.save(command))
         .isInstanceOf(org.jooq.exception.DataAccessException.class)
         .hasMessageContaining("requires the exact active original NEW final receipt");
+
+    command.setAccountUuid(identity.accountId());
+    command.setRegionId(UUID.randomUUID().toString());
+    assertThatThrownBy(() -> commands.save(command))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessageContaining("requires the exact active original NEW final receipt");
+
+    command.setRegionId(identity.regionId().toString());
+    command.setOriginalMoveTransitionId(null);
+    command.setOriginalMoveFinalSessionSha256(null);
+    assertThatThrownBy(() -> commands.save(command))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessageContaining("Numeric-only tenant scope cannot use a fresh source-bound key");
   }
 
   @Test
