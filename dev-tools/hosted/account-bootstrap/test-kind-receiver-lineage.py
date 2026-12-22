@@ -154,6 +154,25 @@ class FixtureReceiverTest(unittest.TestCase):
                     spec["enableServiceLinks"] = False
         self.verify(lambda *_: True)
 
+    def test_regular_receiver_restart_never_is_required_at_every_lineage_level(self):
+        for workload, (dep, rs, (pod,)) in self.observed.items():
+            specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
+            for level, spec in enumerate(specs):
+                with self.subTest(workload=workload, level=level):
+                    container = spec["containers"][0]
+                    del container["restartPolicy"]
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    container["restartPolicy"] = "Always"
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    container["restartPolicy"] = "Never"
+                    container["restartPolicyRules"] = [{"action": "Restart"}]
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    del container["restartPolicyRules"]
+        self.verify(lambda *_: True)
+
     def test_kubernetes_omitted_empty_literal_matches_canonical_digest(self):
         dep, rs, (pod,) = self.observed["account-service"]
         specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])

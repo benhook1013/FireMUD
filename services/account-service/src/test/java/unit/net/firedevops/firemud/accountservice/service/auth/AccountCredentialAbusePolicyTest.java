@@ -127,6 +127,27 @@ class AccountCredentialAbusePolicyTest {
   }
 
   @Test
+  void rejectsSignalsPresentOnlyInShadowedRules() {
+    assertThatThrownBy(() ->
+            fixture(
+                List.of(
+                    new Rule(3, 2, 0, Duration.ofSeconds(1)),
+                    new Rule(0, 1, 0, Duration.ofSeconds(2)),
+                    new Rule(0, 1, 10, Duration.ofSeconds(5)))))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Invalid explicit credential-abuse policy");
+    var accepted =
+        fixture(
+            List.of(
+                new Rule(3, 2, 0, Duration.ofSeconds(1)),
+                new Rule(4, 1, 0, Duration.ofSeconds(2)),
+                new Rule(4, 1, 10, Duration.ofSeconds(5))));
+    assertThat(accepted.retryAfter(new Signals(3, 2, 0))).contains(Duration.ofSeconds(1));
+    assertThat(accepted.retryAfter(new Signals(4, 1, 0))).contains(Duration.ofSeconds(2));
+    assertThat(accepted.retryAfter(new Signals(4, 1, 10))).contains(Duration.ofSeconds(5));
+  }
+
+  @Test
   void retainsImmutableRulesAndExactValidityBoundary() {
     var mutable = new ArrayList<>(rules());
     var policy = fixture(mutable);

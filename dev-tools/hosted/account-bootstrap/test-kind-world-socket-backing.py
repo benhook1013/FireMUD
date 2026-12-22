@@ -177,6 +177,15 @@ class WorldSocketManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "socket identity changed"):
             self._verify(replace(self.witness, socket_identity=(1, 22)))
 
+    def test_refuses_changed_hostname_label_before_socket_readback(self):
+        self._verify()
+        self.calls.clear()
+        # The same Node name and UID do not imply its PV-affinity label is unchanged.
+        self.node_read["metadata"]["labels"]["kubernetes.io/hostname"] = "different-host"
+        with self.assertRaisesRegex(ValueError, "held node affinity identity differs"):
+            self._verify()
+        self.assertEqual(self.calls, [])
+
     def test_refuses_wrong_node_or_pod_and_does_not_modify_credentials(self):
         same = deepcopy(self.mounted["spec"]["containers"][0]["securityContext"])
         self.mounted["spec"]["nodeName"] = "other-fixture"

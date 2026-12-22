@@ -1,0 +1,222 @@
+package net.firedevops.firemud.gamelogic.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+import io.grpc.Context;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.entitymanagement.v1.ListRoomEntitiesResponse;
+import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundRequest;
+import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundResponse;
+import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc.RunOwnedFixtureLookEntityServiceBlockingStub;
+import net.firedevops.firemud.gamelogic.service.impl.RunOwnedFixtureLookGrpcService;
+import net.firedevops.firemud.gamelogic.v1.LookResult;
+import net.firedevops.firemud.gamelogic.v1.ResolveRunOwnedFixtureLookRequest;
+import net.firedevops.firemud.gamelogic.v1.ResolveRunOwnedFixtureLookResponse;
+import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomResponse;
+import net.firedevops.firemud.worldmanagement.v1.RoomSnapshot;
+import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldServiceGrpc.RunOwnedFixtureLookWorldServiceBlockingStub;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.mock.env.MockEnvironment;
+
+/** Controlled orchestration only; no installed fixture or workload transport qualification. */
+class RunOwnedFixtureLookGrpcServiceTest {
+  private final RunOwnedFixtureLookWorldServiceBlockingStub world =
+      mock(RunOwnedFixtureLookWorldServiceBlockingStub.class);
+  private final RunOwnedFixtureLookEntityServiceBlockingStub entity =
+      mock(RunOwnedFixtureLookEntityServiceBlockingStub.class);
+  private final LookAggregationService look = mock(LookAggregationService.class);
+  private final RunOwnedFixtureLookGrpcService service =
+      new RunOwnedFixtureLookGrpcService(
+          world,
+          entity,
+          look,
+          new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "true"),
+          "test");
+
+  private enum Outcome {
+    SUCCESS,
+    POPULATED_GROUND,
+    CHANGED_WORLD
+  }
+
+  @ParameterizedTest
+  @EnumSource(Outcome.class)
+  void requiresExactWorldEntityWorldObservationBeforeProjection(Outcome outcome) {
+    var selector =
+        new WorldCanonicalInstanceLifecycleEvidence.Request(
+            1,
+            UUID.fromString("41000000-0000-4000-8000-000000000002"),
+            "test",
+            UUID.fromString("41000000-0000-4000-8000-000000000005"),
+            "demo",
+            UUID.fromString("41000000-0000-4000-8000-000000000001"),
+            UUID.fromString("41000000-0000-4000-8000-000000000003"),
+            "SHARED",
+            true,
+            "fixture-world-operation",
+            UUID.fromString("41000000-0000-4000-8000-000000000004"),
+            digest('1'),
+            digest('2'),
+            digest('3'));
+    var evidence =
+        new WorldRunOwnedFixtureLifecycleEvidence(
+            selector, selector.expectedReleaseAttestationDigest(), digest('4'), "ACTIVE", 1, 2);
+    var room =
+        RoomInstanceRef.newBuilder()
+            .setTenantId(selector.canonicalTenantId().toString())
+            .setGameInstanceId(selector.canonicalGameInstanceId().toString())
+            .setRoomInstanceId("R-1")
+            .build();
+    var request =
+        ReadRunOwnedFixtureLookRoomRequest.newBuilder()
+            .setLifecycle(WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(selector))
+            .setExpectedRoomInstanceKey(room.getRoomInstanceId())
+            .setPreferredLocale("en")
+            .build();
+    var snapshot =
+        RoomSnapshot.newBuilder()
+            .setTenantId(room.getTenantId())
+            .setGameInstanceId(room.getGameInstanceId())
+            .setRoomInstanceId(room.getRoomInstanceId())
+            .setRoomName("Fixture room")
+            .build();
+    var first =
+        ReadRunOwnedFixtureLookRoomResponse.newBuilder()
+            .setLifecycle(
+                WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(selector, evidence))
+            .setSnapshot(snapshot)
+            .build();
+    var second =
+        outcome == Outcome.CHANGED_WORLD
+            ? first.toBuilder()
+                .setSnapshot(snapshot.toBuilder().setRoomName("Changed room"))
+                .build()
+            : first;
+    var groundRequest =
+        ReadRunOwnedFixtureGroundRequest.newBuilder()
+            .setRoom(room)
+            .setWorldFixtureLifecycle(first.getLifecycle().getCanonicalResponseBytes())
+            .build();
+    var ground =
+        ReadRunOwnedFixtureGroundResponse.newBuilder()
+            .setRoom(room)
+            .setEmptyGroundVerified(outcome != Outcome.POPULATED_GROUND)
+            .setEntitySnapshotId("fixture-ground")
+            .build();
+    when(world.withDeadlineAfter(2, TimeUnit.SECONDS)).thenReturn(world);
+    when(entity.withDeadlineAfter(2, TimeUnit.SECONDS)).thenReturn(entity);
+    var calls = new ArrayList<String>();
+    when(world.readRunOwnedFixtureLookRoom(request))
+        .thenAnswer(ignored -> {
+          calls.add("world");
+          return calls.size() == 1 ? first : second;
+        });
+    when(entity.readRunOwnedFixtureGround(groundRequest))
+        .thenAnswer(ignored -> {
+          calls.add("entity");
+          return ground;
+        });
+    var entities =
+        ListRoomEntitiesResponse.newBuilder()
+            .setEntitySnapshotId(ground.getEntitySnapshotId())
+            .build();
+    var projected =
+        LookResult.newBuilder().setRoomInstance(room).setRoomName("Fixture room").build();
+    if (outcome == Outcome.SUCCESS) {
+      when(look.project(snapshot, entities))
+          .thenAnswer(ignored -> {
+            calls.add("project");
+            return projected;
+          });
+    }
+
+    var result = new Result();
+    runAs(
+        "game-session-service",
+        () ->
+            service.resolveRunOwnedFixtureLook(
+                ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
+
+    List<String> expected =
+        switch (outcome) {
+          case SUCCESS -> List.of("world", "entity", "world", "project");
+          case POPULATED_GROUND -> List.of("world", "entity");
+          case CHANGED_WORLD -> List.of("world", "entity", "world");
+        };
+    assertThat(calls).containsExactlyElementsOf(expected);
+    if (outcome == Outcome.SUCCESS) {
+      assertThat(result.failure).isNull();
+      assertThat(result.completed).isTrue();
+      assertThat(result.response.getLook()).isEqualTo(projected);
+    } else {
+      assertThat(result.failure).isEqualTo(Status.Code.FAILED_PRECONDITION);
+      assertThat(result.completed).isFalse();
+      assertThat(result.response).isNull();
+      verifyNoInteractions(look);
+    }
+  }
+
+  @Test
+  void wrongWorkloadStopsBeforeDownstreamAccess() {
+    var result = new Result();
+    runAs(
+        "world-management-service",
+        () ->
+            service.resolveRunOwnedFixtureLook(
+                ResolveRunOwnedFixtureLookRequest.getDefaultInstance(), result));
+    assertThat(result.failure).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(result.response).isNull();
+    assertThat(result.completed).isFalse();
+    verifyNoInteractions(world, entity, look);
+  }
+
+  private static String digest(char digit) {
+    return "sha256:" + String.valueOf(digit).repeat(64);
+  }
+
+  private static void runAs(String workload, Runnable action) {
+    Context.ROOT
+        .withValue(
+            GrpcPeerIdentity.CONTEXT_KEY,
+            new GrpcPeerIdentity("spiffe://firemud/ns/test/sa/" + workload, "test", workload))
+        .run(action);
+  }
+
+  private static final class Result implements StreamObserver<ResolveRunOwnedFixtureLookResponse> {
+    private Status.Code failure;
+    private ResolveRunOwnedFixtureLookResponse response;
+    private boolean completed;
+
+    @Override
+    public void onNext(ResolveRunOwnedFixtureLookResponse response) {
+      this.response = response;
+    }
+
+    @Override
+    public void onError(Throwable error) {
+      failure = Status.fromThrowable(error).getCode();
+    }
+
+    @Override
+    public void onCompleted() {
+      completed = true;
+    }
+  }
+}

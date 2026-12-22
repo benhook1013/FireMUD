@@ -75,6 +75,146 @@ class AccountJwtValidatorInventorySourceTest {
   }
 
   @Test
+  void installedAccountSignerAllowanceIsAppliedDuringEveryInventoryRead() throws Exception {
+    String installedCluster = "firemud-play-abcd1234";
+    var installed = installedAccountInventory(installedCluster, true);
+    InventorySnapshot snapshot = installed.source().observe();
+    assertThat(snapshot.environmentId()).isEqualTo("dev");
+    assertThat(snapshot.validators()).hasSize(1);
+    assertThat(snapshot.validators().get(0).validatorId()).isEqualTo("account-service");
+    assertThat(snapshot.validators().get(0).pods())
+        .extracting(AccountJwtValidatorInventorySource.PodObservation::uid)
+        .containsExactly(POD_UID);
+    assertThat(snapshot.validators().get(0).replicaSets()).hasSize(1);
+    verify(installed.operation(), times(2))
+        .readValidatorDeployment(same(installed.inventory()), same(installed.validator()));
+    verify(installed.operation(), times(2))
+        .listValidatorPods(same(installed.inventory()), same(installed.validator()), isNull());
+    verify(installed.operation(), times(2))
+        .readValidatorReplicaSet(
+            same(installed.inventory()), same(installed.validator()), eq("account-service-abcde"));
+
+    // Both protected bindings agree on the alternate cluster. The signer claim itself
+    // must be refused, not a mismatched API identity, and the flag alone is insufficient.
+    var outsideFixture = installedAccountInventory("cluster-test", true);
+    var disabledAllowance = installedAccountInventory(installedCluster, false);
+    for (var unavailable : List.of(outsideFixture, disabledAllowance)) {
+      assertThatThrownBy(unavailable.source()::observe)
+          .isInstanceOf(InventoryUnavailableException.class)
+          .hasNoCause();
+      verify(unavailable.operation())
+          .readValidatorDeployment(same(unavailable.inventory()), same(unavailable.validator()));
+      verify(unavailable.operation(), times(0))
+          .listValidatorPods(same(unavailable.inventory()), same(unavailable.validator()), any());
+    }
+  }
+
+  private record InstalledAccountInventory(
+      AccountJwtValidatorInventorySource source,
+      ApiOperation operation,
+      ProtectedInventory inventory,
+      ValidatorExpectation validator) {}
+
+  @SuppressFBWarnings(
+      value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+      justification = "Canonical protected paths are fixed synthetic binding inputs")
+  private static InstalledAccountInventory installedAccountInventory(
+      String clusterId, boolean allowSigner) throws Exception {
+    ObjectNode root = (ObjectNode) JSON.readTree(validInventoryBytes());
+    root.put("environmentId", "dev");
+    root.put("clusterId", clusterId);
+    root.put("namespace", "dev");
+    ObjectNode account = (ObjectNode) root.path("validators").get(0);
+    account.put("validatorId", "account-service");
+    account.put("deploymentName", "account-service");
+    account.put("containerName", "account-service");
+    account.set("selector", JSON.readTree("{\"app\":\"account-service\"}"));
+    account.put("receiverServiceUri", "spiffe://firemud/ns/dev/sa/account-service");
+    root.put("bindingDigest", "0".repeat(64));
+    root.put("bindingDigest", AccountJwtValidatorInventoryBinding.computeBindingDigest(root));
+    var inventory =
+        AccountJwtValidatorInventoryBinding.parseProtectedBytes(JSON.writeValueAsBytes(root));
+    var validator = inventory.validators().get(0);
+
+    var api = mock(AccountJwtJwksApiBinding.class);
+    var protectedInventory = mock(AccountJwtValidatorInventoryBinding.class);
+    var operation = mock(ApiOperation.class);
+    String username = "system:serviceaccount:dev:account-service";
+    var binding =
+        new ParsedBinding(
+            "api-r1",
+            "dev",
+            clusterId,
+            URI.create("https://kubernetes.test:6443"),
+            "kubernetes.test",
+            Path.of("/etc/firemud/account-jwt-api/serving-ca.pem"),
+            "c".repeat(64),
+            Path.of("/var/run/secrets/firemud/account-jwt-api-token/token"),
+            "dev",
+            CLUSTER_UID,
+            NAMESPACE_UID,
+            username,
+            API_DIGEST);
+    when(api.beginOperation()).thenReturn(operation);
+    when(operation.binding()).thenReturn(binding);
+    when(protectedInventory.current()).thenReturn(Optional.of(inventory));
+    when(operation.send(eq(ApiCall.REVIEW_AUTHENTICATED_PRINCIPAL), any(byte[].class)))
+        .thenReturn(new ApiResponse(201, selfReviewJson(username)));
+    when(operation.send(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null))
+        .thenReturn(new ApiResponse(200, namespaceJson("kube-system", CLUSTER_UID)));
+    when(operation.send(ApiCall.READ_TARGET_NAMESPACE, null))
+        .thenReturn(new ApiResponse(200, namespaceJson("dev", NAMESPACE_UID)));
+
+    ObjectNode deployment = accountResource(deploymentJson("10", 1, 1, 1, false));
+    installReadOnlySignerClaim((ObjectNode) deployment.path("spec").path("template").path("spec"));
+    when(operation.readValidatorDeployment(same(inventory), same(validator)))
+        .thenReturn(new ApiResponse(200, JSON.writeValueAsBytes(deployment)));
+
+    ObjectNode pods = accountResource(podListJson());
+    installReadOnlySignerClaim((ObjectNode) pods.path("items").get(0).path("spec"));
+    when(operation.listValidatorPods(same(inventory), same(validator), isNull()))
+        .thenReturn(new ApiResponse(200, JSON.writeValueAsBytes(pods)));
+
+    ObjectNode replicaSet =
+        accountResource(replicaSetJson("40", REPLICA_SET_UID, "player-service", DEPLOYMENT_UID));
+    installReadOnlySignerClaim((ObjectNode) replicaSet.path("spec").path("template").path("spec"));
+    when(operation.readValidatorReplicaSet(
+            same(inventory), same(validator), eq("account-service-abcde")))
+        .thenReturn(new ApiResponse(200, JSON.writeValueAsBytes(replicaSet)));
+
+    return new InstalledAccountInventory(
+        new AccountJwtValidatorInventorySource(api, protectedInventory, CLOCK, allowSigner),
+        operation,
+        inventory,
+        validator);
+  }
+
+  private static ObjectNode accountResource(byte[] template) throws Exception {
+    return (ObjectNode)
+        JSON.readTree(
+            new String(template, StandardCharsets.UTF_8)
+                .replace("player-service", "account-service")
+                .replace(NAMESPACE, "dev"));
+  }
+
+  private static void installReadOnlySignerClaim(ObjectNode spec) throws Exception {
+    spec.put("serviceAccountName", "account-service");
+    spec.set(
+        "volumes",
+        JSON.readTree(
+            """
+            [{"name":"signer","persistentVolumeClaim":{"claimName":"pre-v1-jwt-secret","readOnly":true}}]
+            """));
+    ((ObjectNode) spec.path("containers").get(0))
+        .set(
+            "volumeMounts",
+            JSON.readTree(
+                """
+                [{"name":"signer","mountPath":"/var/run/secrets/firemud/jwt","readOnly":true}]
+                """));
+  }
+
+  @Test
   void rejectsPrivateSignerMaterialInInitAndEphemeralContainersAndProjectedVolumes()
       throws Exception {
     Fixture initContainer = new Fixture();

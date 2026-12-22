@@ -138,11 +138,10 @@ class AccountCredentialAbuseRedisIntegrationTest {
         assertThat(inspector.sync().exists(seedSubjects.toArray(byte[][]::new))).isEqualTo(2);
         Instant retrySample = redisNow(inspector);
         if (Math.floorDiv(retrySample.toEpochMilli(), windowMillis) != window) return false;
-        assertThat(
-                atSample(policy, key, connection, retrySample)
-                    .admit(seedSource, seedCandidate)
-                    .outcome())
-            .isEqualTo(Outcome.ADMITTED);
+        var retainedAdmission =
+            atSample(policy, key, connection, retrySample).admit(seedSource, seedCandidate);
+        if (!replicaProbeIsCurrent(retrySample, inspector, policy)) return false;
+        assertThat(retainedAdmission.outcome()).isEqualTo(Outcome.ADMITTED);
         assertThat(inspector.sync().keys(pressurePattern)).hasSize(1);
         assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
         sample = redisNow(inspector);
@@ -150,16 +149,20 @@ class AccountCredentialAbuseRedisIntegrationTest {
       }
       var service = atSample(policy, key, connection, sample);
       if (i < 24) {
-        service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
+        var outcome =
+            service.admit(source("192.0.2." + (i + 1)), "candidate" + i + "@example.test");
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
+        // First new candidate reuses the seed's source (four keys); the next two each
+        // need both source and candidate (six and eight keys).
+        assertThat(outcome.outcome()).isEqualTo(i < 3 ? Outcome.ADMITTED : Outcome.UNAVAILABLE);
+        assertThat(inspector.sync().dbsize())
+            .isEqualTo(i < 3 ? 4L + 2L * i : policy.maximumActiveSubjects());
       } else {
         int n = i - 24;
         var outcome = service.admit(source("198.51.100." + (n + 1)), "new" + n + "@example.test");
-        if (n == 0) {
-          if (Math.floorDiv(redisNow(inspector).toEpochMilli(), windowMillis) != window)
-            return false;
-          assertThat(outcome.outcome()).isEqualTo(Outcome.UNAVAILABLE);
-          assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
-        }
+        if (!replicaProbeIsCurrent(sample, inspector, policy)) return false;
+        assertThat(outcome.outcome()).isEqualTo(Outcome.UNAVAILABLE);
+        assertThat(inspector.sync().dbsize()).isEqualTo(policy.maximumActiveSubjects());
       }
       assertEnvelope(inspector, policy);
     }
@@ -188,8 +191,39 @@ class AccountCredentialAbuseRedisIntegrationTest {
           .isEqualTo(Outcome.UNAVAILABLE);
       assertThat(inspector.sync().dbsize()).isZero();
 
-      // The composed refusal happens in pressure admission, so witness subject cleanup directly.
+      // The composed refusal does not prove that pressure admission created and cleaned a key.
       var smallPolicy = policy(1);
+      var descriptors = new AccountCredentialAbuseRedisScriptContribution().descriptors();
+      var pressureScript =
+          descriptors.stream()
+              .filter(descriptor ->
+                  descriptor
+                      .scriptId()
+                      .equals(AccountCredentialAbuseRedisScriptContribution.ADMISSION_ID))
+              .findFirst()
+              .orElseThrow();
+      Instant pressureSample = freshWindowSample(inspector, smallPolicy);
+      long pressureWindow = pressureSample.toEpochMilli() / smallPolicy.window().toMillis();
+      String pressureKey =
+          new AccountCredentialAbuseSubjectKeys(smallPolicy.scope(), key).pressure(pressureWindow);
+      var pressureCleaned =
+          invokeOwnedScript(
+              connection,
+              pressureScript.resourcePath(),
+              smallPolicy,
+              pressureSample,
+              pressureWindow,
+              pressureKey,
+              "pressure-v1",
+              "ADMIT");
+      assertProbeStayedCurrent(pressureSample, inspector, smallPolicy);
+      assertThat(new String((byte[]) pressureCleaned.getFirst(), StandardCharsets.US_ASCII))
+          .isEqualTo("CLEANED_UNAVAILABLE");
+      assertThat(pressureCleaned.subList(1, pressureCleaned.size())).containsExactly(0L, 0L);
+      assertThat(inspector.sync().exists(bytes(pressureKey))).isZero();
+      assertThat(inspector.sync().dbsize()).isZero();
+
+      // Witness subject-script cleanup separately.
       Instant now = freshWindowSample(inspector, smallPolicy);
       long window = now.toEpochMilli() / smallPolicy.window().toMillis();
       var subject =
@@ -260,12 +294,14 @@ class AccountCredentialAbuseRedisIntegrationTest {
     }
   }
 
-  @Test
-  void deniedExpiryCapabilityRefusesBothScriptsBeforeCreatingAnyKey() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void deniedCleanupOrExpiryCapabilityRefusesBothScriptsBeforeCreatingAnyKey(boolean denyCleanup)
+      throws Exception {
     var policy = policy(4_096);
     try (var key = key();
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      configurePrincipal(inspector, true, false);
+      configurePrincipal(inspector, !denyCleanup, denyCleanup);
       try (var connection = application.connect(ByteArrayCodec.INSTANCE)) {
         var service = service(policy, key, connection);
         assertThat(service.admit(source("192.0.2.1"), "player@example.test").outcome())
@@ -320,12 +356,20 @@ class AccountCredentialAbuseRedisIntegrationTest {
     try (var key = key();
         var connection = application.connect(ByteArrayCodec.INSTANCE);
         var inspector = admin.connect(ByteArrayCodec.INSTANCE)) {
-      var service = service(policy, key, connection);
+      Instant seedSample = freshWindowSample(inspector, policy);
       assertThat(
-              inActiveWindow(policy, key, connection, inspector)
+              atSample(policy, key, connection, seedSample)
                   .admit(source("192.0.2.1"), "player@example.test")
                   .outcome())
           .isEqualTo(Outcome.ADMITTED);
+      var seededKeys = inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "*");
+      assertThat(seededKeys).hasSize(3);
+      long earliestExpiry = Long.MAX_VALUE;
+      for (byte[] seededKey : seededKeys) {
+        long expiry = inspector.sync().pexpiretime(seededKey);
+        assertThat(expiry).isGreaterThan(redisNow(inspector).toEpochMilli());
+        earliestExpiry = Math.min(earliestExpiry, expiry);
+      }
       long before = metric(inspector.sync().info("stats"), "evicted_keys");
       byte[] payload = new byte[64 * 1024];
       List<byte[]> fillers = new ArrayList<>();
@@ -336,8 +380,18 @@ class AccountCredentialAbuseRedisIntegrationTest {
         inspector.sync().set(filler, payload);
       }
       assertThat(metric(inspector.sync().info("stats"), "evicted_keys")).isGreaterThan(before);
-      assertThat(service.admit(source("192.0.2.2"), "other@example.test").outcome())
+      assertThat(inspector.sync().exists(seededKeys.toArray(byte[][]::new)))
+          .isLessThan(seededKeys.size());
+      assertThat(redisNow(inspector).toEpochMilli()).isLessThan(earliestExpiry);
+      assertThat(inspector.sync().dbsize()).isGreaterThan(policy.maximumActiveSubjects());
+      Instant pressureSample = freshWindowSample(inspector, policy);
+      assertThat(inspector.sync().dbsize()).isGreaterThan(policy.maximumActiveSubjects());
+      assertThat(
+              atSample(policy, key, connection, pressureSample)
+                  .admit(source("192.0.2.2"), "other@example.test")
+                  .outcome())
           .isEqualTo(Outcome.UNAVAILABLE);
+      assertProbeStayedCurrent(pressureSample, inspector, policy);
       inspector.sync().del(fillers.toArray(byte[][]::new));
       assertThat(
               inActiveWindow(policy, key, connection, inspector)
@@ -460,7 +514,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
   }
 
   @Test
-  void wrongPrincipalAndClusterTopologyRefuseWithoutAStandaloneFallback() {
+  void wrongPrincipalAndClusterTopologyRefuseWithoutAStandaloneFallback() throws Exception {
     var policy = policy(4_096);
     try (var key = key();
         var wrong = admin.connect(ByteArrayCodec.INSTANCE)) {
@@ -479,15 +533,31 @@ class AccountCredentialAbuseRedisIntegrationTest {
       try {
         try (var adminConnection = clusterAdmin.connect(ByteArrayCodec.INSTANCE)) {
           configurePrincipal(adminConnection, true);
+          assertThat(
+                  adminConnection
+                      .sync()
+                      .clusterAddSlots(java.util.stream.IntStream.range(0, 16_384).toArray()))
+              .isEqualTo("OK");
+          long stop = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+          while (!adminConnection.sync().clusterInfo().contains("cluster_state:ok")) {
+            assertThat(System.nanoTime()).isLessThan(stop);
+            Thread.sleep(25);
+          }
         }
         clusterApp = client(cluster, true);
         try (var key = key();
             var connection = clusterApp.connect(ByteArrayCodec.INSTANCE)) {
+          byte[] controlKey = bytes(AccountCredentialAbuseSubjectKeys.PREFIX + "fixture-control");
+          byte[] controlValue = bytes("working-cluster-control");
+          assertThat(connection.sync().set(controlKey, controlValue)).isEqualTo("OK");
+          assertThat(connection.sync().get(controlKey)).containsExactly(controlValue);
+          assertThat(connection.sync().del(controlKey)).isEqualTo(1L);
           assertThat(
                   service(policy(4_096), key, connection)
                       .admit(source("192.0.2.1"), "player@example.test")
                       .outcome())
               .isEqualTo(Outcome.UNAVAILABLE);
+          assertThat(connection.sync().dbsize()).isZero();
         }
       } finally {
         if (clusterApp != null) clusterApp.shutdown();

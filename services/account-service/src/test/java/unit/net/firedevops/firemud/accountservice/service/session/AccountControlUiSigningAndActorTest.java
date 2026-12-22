@@ -650,8 +650,13 @@ class AccountControlUiSigningAndActorTest {
   }
 
   @Test
-  void accountOnlyActorHasNoTenantCaptureCapability() {
-    Fixture f = new Fixture(true);
+  void accountOnlyActorHasNoTenantCaptureCapability() throws Exception {
+    Fixture f = new Fixture();
+    String compact = f.sign(f.claims);
+    f.owner(compact);
+    var tenantActor = f.actors.authenticate(compact, f.tenant, f.environment);
+    assertThat(tenantActor.accountId()).isEqualTo(f.actor);
+    assertThat(tenantActor.tenantId()).isEqualTo(f.tenant);
     var accountOnly =
         new net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority(
             mock(net.firedevops.firemud.accountservice.repository.AccountRepository.class),
@@ -672,7 +677,7 @@ class AccountControlUiSigningAndActorTest {
             f.fences,
             f.transactions,
             Clock.fixed(NOW, ZoneOffset.UTC));
-    assertThatThrownBy(() -> actor.authenticate("not-a-token", f.tenant, f.environment))
+    assertThatThrownBy(() -> actor.authenticate(compact, f.tenant, f.environment))
         .isInstanceOf(IllegalStateException.class);
   }
 

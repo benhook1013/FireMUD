@@ -513,7 +513,18 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     try (Session session = session()) {
       session.enableOriginReceiving();
       var request = session.prepareReceivingOriginWithRetainedQuotaDenial();
-      var permit = session.beginOriginObservation(request, CLOCK);
+      Clock observationClock = Clock.fixed(CLOCK.instant(), ZoneOffset.UTC);
+      var permit = session.beginOriginObservation(request, observationClock);
+      var beforeOverlap = session.gs.originBudgetImage();
+      assertThatThrownBy(() -> session.beginOriginObservation(request, observationClock))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Origin continuation held");
+              });
+      assertThat(session.gs.originBudgetImage()).isEqualTo(beforeOverlap);
       var denied = session.capacityOwner.resolveOrigin(request, GS, true);
       assertThat(denied.status().name()).isEqualTo("NO_ACCEPT_RETAINED");
       var before = session.gs.originBudgetImage();
@@ -530,10 +541,16 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
         assertThat(moved.get(field)).isEqualTo(before.get(field));
       assertThat((Long) moved.get("custody_owner_fence"))
           .isGreaterThan((Long) before.get("custody_owner_fence"));
-      assertThat(CLOCK.instant()).isBefore(permit.deadline());
+      assertThat(observationClock.instant()).isBefore(permit.deadline());
       var physical = session.gs.originPhysicalImage();
-      assertThatThrownBy(() -> session.deliverOriginResolution(denied, permit, CLOCK))
-          .isInstanceOf(StatusRuntimeException.class);
+      assertThatThrownBy(() -> session.deliverOriginResolution(denied, permit, observationClock))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Exact origin custody unavailable");
+              });
       var rebound =
           new Permit(
               permit.requestDigest(),
@@ -542,16 +559,22 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               (Long) moved.get("custody_owner_fence"),
               permit.ordinal(),
               permit.deadline());
-      assertThatThrownBy(() -> session.deliverOriginResolution(denied, rebound, CLOCK))
-          .isInstanceOf(StatusRuntimeException.class);
+      assertThatThrownBy(() -> session.deliverOriginResolution(denied, rebound, observationClock))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Exact origin custody unavailable");
+              });
       assertThat(session.gs.originBudgetImage()).isEqualTo(moved);
       assertThat(session.gs.originPhysicalImage()).isEqualTo(physical);
-      var successor = session.beginOriginObservation(request, CLOCK);
+      var successor = session.beginOriginObservation(request, observationClock);
       assertThat(successor.ordinal()).isEqualTo(2);
       assertThat(successor.custodyFence()).isGreaterThan(permit.custodyFence());
       assertThat(session.gs.originBudgetImage())
           .containsEntry("last_observation_custody_fence", successor.custodyFence());
-      session.deliverOriginResolution(denied, successor, CLOCK);
+      session.deliverOriginResolution(denied, successor, observationClock);
       assertThat(session.gs.originPhysicalImage()).containsEntry("state", "DENIED");
     }
   }
@@ -565,7 +588,18 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // GS records that its Account send may have happened before Account commits.
       var reservation = session.gs.commitWithReceivingOrigin(session.capacityClient, request);
       assertThat(reservation.state()).isEqualTo(TenantCapacityAdmission.State.RESERVED);
-      var original = session.beginOriginObservation(CLOCK);
+      Clock observationClock = Clock.fixed(CLOCK.instant(), ZoneOffset.UTC);
+      var original = session.beginOriginObservation(observationClock);
+      var beforeOverlap = session.gs.originBudgetImage();
+      assertThatThrownBy(() -> session.beginOriginObservation(observationClock))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Origin continuation held");
+              });
+      assertThat(session.gs.originBudgetImage()).isEqualTo(beforeOverlap);
       var resolution = session.capacityOwner.resolveOrigin(request, GS, false);
       assertThat(resolution.reservation()).isEqualTo(reservation);
       String accountBefore = session.capacityImage();
@@ -585,19 +619,26 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .containsEntry("state", "OPEN")
           .containsEntry("recovery_observations", 1)
           .containsEntry("last_observation_custody_fence", original.custodyFence());
-      assertThat(CLOCK.instant()).isBefore(original.deadline());
-      assertThatThrownBy(() -> session.deliverOriginResolution(resolution, original, CLOCK))
-          .isInstanceOf(StatusRuntimeException.class);
+      assertThat(observationClock.instant()).isBefore(original.deadline());
+      assertThatThrownBy(
+              () -> session.deliverOriginResolution(resolution, original, observationClock))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure -> {
+                assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+                assertThat(failure.getStatus().getDescription())
+                    .isEqualTo("Exact origin custody unavailable");
+              });
       assertThat(session.gs.originBudgetImage()).isEqualTo(moved);
       assertThat(session.gs.capacityExecutionPhysicalImage(request.admissionAttemptId()))
           .containsOnlyKeys("pttl")
           .containsEntry("pttl", "-2");
 
       String transitionBefore = session.gsReceiptImage();
-      var successor = session.beginOriginObservation(CLOCK);
+      var successor = session.beginOriginObservation(observationClock);
       assertThat(successor.ordinal()).isEqualTo(2);
       assertThat(successor.custodyFence()).isGreaterThan(original.custodyFence());
-      session.deliverOriginResolution(resolution, successor, CLOCK);
+      session.deliverOriginResolution(resolution, successor, observationClock);
       assertThat(session.gs.originBudgetImage())
           .containsEntry("state", "CLOSURE_CLAIMED")
           .containsEntry("last_observation_custody_fence", successor.custodyFence());
@@ -1047,6 +1088,19 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
                       reservation.admissionAttemptId())
                   .get(0, Long.class))
           .isEqualTo(2L);
+      assertThat(
+              session
+                  .dsl
+                  .fetchSingle(
+                      "SELECT count(*) FROM account_tenant_capacity_recovery_evidence"
+                          + " WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?"
+                          + " AND admission_attempt_id = ? AND outcome = 'SOURCE_UNAVAILABLE'",
+                      reservation.identity().tenantId(),
+                      reservation.identity().requestId(),
+                      reservation.identity().admissionId(),
+                      reservation.admissionAttemptId())
+                  .get(0, Long.class))
+          .isOne();
       var committedEvidence =
           session.dsl.fetchSingle(
               "SELECT canonical_readback, readback_digest FROM account_tenant_capacity_recovery_evidence"

@@ -6,6 +6,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
@@ -27,7 +28,6 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -38,10 +38,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
-import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.account.v1.AccountSourceIdentity;
 import net.firedevops.firemud.account.v1.ReadinessReceiverLocalIdentity;
 import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
@@ -71,6 +70,7 @@ import net.firedevops.firemud.accountservice.repository.AccountJwtSignerDesiredS
 import net.firedevops.firemud.accountservice.repository.AccountJwtValidatorInventoryRepository;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessProbeOwnerSelector.LocalIdentity;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.AuthenticatedAcceptance;
+import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.PodTarget;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtReadinessReceiverInvocationPort.ProbeExpectation;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.InventorySnapshot;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.ObservationContext;
@@ -80,6 +80,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountJwtValidator
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.awaitility.Awaitility;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
@@ -574,47 +575,22 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     Clock clock = Clock.fixed(Instant.ofEpochSecond(now), java.time.ZoneOffset.UTC);
     String uri = "spiffe://firemud/ns/" + BINDING.namespace() + "/sa/account-service";
     String authority = AccountFixtureOwnPodReadinessClient.authority(BINDING.namespace());
-    Path store = tempDirectory.resolve("readiness-loopback.p12");
-    Path diagnostic = tempDirectory.resolve("readiness-keytool.log");
-    var keytool =
-        new ProcessBuilder(
-                Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
-                "-genkeypair",
-                "-alias",
-                "account",
-                "-keyalg",
-                "RSA",
-                "-storetype",
-                "PKCS12",
-                "-keystore",
-                store.toString(),
-                "-storepass",
-                "fixture-only",
-                "-dname",
-                "CN=" + authority,
-                "-ext",
-                "SAN=dns:" + authority + ",uri:" + uri,
-                "-ext",
-                "EKU=serverAuth,clientAuth",
-                "-validity",
-                "1")
-            .redirectErrorStream(true)
-            .redirectOutput(diagnostic.toFile())
-            .start();
-    ReadinessKeytoolSetup.await(keytool, () -> keytoolFailureCategory(diagnostic));
-    var keys = java.security.KeyStore.getInstance("PKCS12");
-    try (var input = Files.newInputStream(store)) {
-      keys.load(input, "fixture-only".toCharArray());
-    }
-    var leaf = keys.getCertificate("account");
-    String pin = sha256(leaf.getPublicKey().getEncoded());
-    var keyManager = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-    keyManager.init(keys, "fixture-only".toCharArray());
-    var trustStore = java.security.KeyStore.getInstance("PKCS12");
-    trustStore.load(null, null);
-    trustStore.setCertificateEntry("account", leaf);
-    var trustManager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-    trustManager.init(trustStore);
+    var pki =
+        LoopbackMtlsTestPki.createInProcessForServerAuthority(
+            "Account readiness test CA",
+            authority,
+            new LoopbackMtlsTestPki.IdentitySpec("account-server", uri, true),
+            new LoopbackMtlsTestPki.IdentitySpec("account-client", uri, false),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "other-client",
+                "spiffe://firemud/ns/" + BINDING.namespace() + "/sa/game-session-service",
+                false));
+    var serverIdentity = pki.identity("account-server");
+    String pin = sha256(serverIdentity.certificate().getPublicKey().getEncoded());
+    var serverKeyManager = pki.keyManagerFactory(serverIdentity);
+    var accountKeyManager = pki.keyManagerFactory(pki.identity("account-client"));
+    var deniedKeyManager = pki.keyManagerFactory(pki.identity("other-client"));
+    var trustManager = pki.trustManagerFactory();
 
     var materializer = org.mockito.Mockito.mock(AccountJwtSignerMaterializerTrustBinding.class);
     var binding = org.mockito.Mockito.mock(AccountJwtSignerMaterializerTrustBinding.Binding.class);
@@ -673,18 +649,24 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             new AccountFixtureJwtReadinessProbeCrypto(
                 new AccountAsymmetricJwtVerifier(cache, clock), 1),
             clock);
+    var receiverVerifications = new AtomicInteger();
     var server =
         NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
             .sslContext(
                 GrpcSslContexts.configure(
                         io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder.forServer(
-                            keyManager))
+                            serverKeyManager))
                     .trustManager(trustManager)
                     .clientAuth(ClientAuth.REQUIRE)
                     .build())
             .addService(
                 AccountFixtureJwtReadinessReceiverGrpcService.bindFixture(
-                    guard, new AccountJwtReadinessProbeOwnerProtoMapper(), engine))
+                    guard,
+                    new AccountJwtReadinessProbeOwnerProtoMapper(),
+                    (selector, compact, metadata) -> {
+                      receiverVerifications.incrementAndGet();
+                      return engine.verify(selector, compact, metadata);
+                    }))
             .build()
             .start();
     try (AutoCloseable shutdown =
@@ -743,7 +725,17 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       Files.writeString(publicMount.resolve("jwks.json"), owner.desiredJwks());
       var client =
           new AccountFixtureOwnPodReadinessClient(
-              GrpcSslContexts.forClient().keyManager(keyManager).trustManager(trustManager).build(),
+              GrpcSslContexts.forClient()
+                  .keyManager(accountKeyManager)
+                  .trustManager(trustManager)
+                  .build(),
+              clock);
+      var deniedClient =
+          new AccountFixtureOwnPodReadinessClient(
+              GrpcSslContexts.forClient()
+                  .keyManager(deniedKeyManager)
+                  .trustManager(trustManager)
+                  .build(),
               clock);
       AccountMountedJwtSignerBundle.signReadinessProbeDigest(
           privateMount,
@@ -841,6 +833,23 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     issued.plannedIssuedAtEpochSecond(),
                     issued.expiresAtEpochSecond(),
                     pod.target());
+            var wire = AccountFixtureOwnPodInvocationPort.request(invocation, identityWire);
+            assertThatThrownBy(() -> client.receive(wrongPodPin(pod.target()), wire))
+                .isInstanceOf(StatusRuntimeException.class)
+                .satisfies(failure ->
+                    assertThat(Status.fromThrowable(failure).getCode())
+                        .isEqualTo(Status.Code.UNAUTHENTICATED));
+            assertThat(receiverVerifications.get()).isZero();
+            assertThat(count(context, "account_jwt_readiness_pod_receipts")).isZero();
+
+            assertThatThrownBy(() -> deniedClient.receive(pod.target(), wire))
+                .isInstanceOf(StatusRuntimeException.class)
+                .satisfies(failure ->
+                    assertThat(Status.fromThrowable(failure).getCode())
+                        .isEqualTo(Status.Code.PERMISSION_DENIED));
+            assertThat(receiverVerifications.get()).isZero();
+            assertThat(count(context, "account_jwt_readiness_pod_receipts")).isZero();
+
             AuthenticatedAcceptance result;
             try {
               result =
@@ -851,6 +860,7 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                   "Account readiness canary delivery failed: "
                       + deliveryFailure.getStatus().getCode());
             }
+            assertThat(receiverVerifications.get()).isEqualTo(1);
             assertThat(result.verifiedKid()).isEqualTo(issued.targetKid());
             assertThat(result.podUid()).isEqualTo(pod.target().podUid());
             reader.recordPodAcceptance(BINDING, owner.trust(), issued, pod, result);
@@ -872,27 +882,31 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     }
   }
 
-  private static String keytoolFailureCategory(Path diagnostic) throws java.io.IOException {
-    // Never print arbitrary child output or paths; report only a fixed diagnostic category.
-    try (var output = Files.newInputStream(diagnostic)) {
-      String prefix =
-          new String(output.readNBytes(4096), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-      if (prefix.contains("accessdenied")
-          || prefix.contains("access is denied")
-          || prefix.contains("permission denied")) {
-        return "keystore access denied";
-      }
-      if (prefix.contains("filenotfound") || prefix.contains("no such file")) {
-        return "keystore path not found";
-      }
-      if (prefix.contains("already exists")) {
-        return "keystore entry already exists";
-      }
-      if (prefix.contains("keytool error")) {
-        return "keytool reported an error (raw output omitted)";
-      }
-      return prefix.isBlank() ? "no diagnostic output" : "unclassified output omitted";
-    }
+  private static PodTarget wrongPodPin(PodTarget target) {
+    String pin = target.podLeafSpkiSha256().orElseThrow();
+    String otherPin = (pin.startsWith("0") ? "1" : "0") + pin.substring(1);
+    return new PodTarget(
+        target.inventorySnapshotDigest(),
+        target.environmentId(),
+        target.clusterId(),
+        target.clusterIncarnationUid(),
+        target.namespace(),
+        target.namespaceUid(),
+        target.apiBindingRevision(),
+        target.apiBindingDigest(),
+        target.inventoryBindingRevision(),
+        target.inventoryBindingDigest(),
+        target.validatorId(),
+        target.deploymentUid(),
+        target.podUid(),
+        target.podIp(),
+        target.image(),
+        target.verifierConfigSha256(),
+        target.applicabilityMatrixDigest(),
+        target.expectation(),
+        target.exactPodEndpoint(),
+        target.canonicalServiceUri(),
+        Optional.of(otherPin));
   }
 
   private static String receiverAuthenticatedReceiptDigest(

@@ -7,7 +7,13 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
 import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -22,6 +28,37 @@ class AccountControlUiAccountAuthorityTest {
     try {
       var actual = source.captureAccount(f.id);
       assertThat(actual.evidence()).isEqualTo(existing);
+      // Build the expected role source from the fixture independently of either capture path.
+      byte[] rolePayload =
+          AccountControlUiAuthority.canonical(
+              Map.of(
+                  "accountId",
+                  f.id.toString(),
+                  "sourceNumericId",
+                  7L,
+                  "provenance",
+                  "ACCOUNT_REPOSITORY_INSERT",
+                  "globalRoleSourceVersion",
+                  7L,
+                  "globalRoles",
+                  List.of()));
+      var expectedRoleSource =
+          new SourceEvidence(
+              SourceKind.GLOBAL_ROLES,
+              f.id.toString(),
+              "1",
+              "7",
+              "account:auth-authority:v1:account/" + f.id,
+              "0",
+              rolePayload);
+      assertThat(actual.sources())
+          .filteredOn(value -> value.kind() == SourceKind.GLOBAL_ROLES)
+          .containsExactly(expectedRoleSource);
+      assertThat(new String(actual.evidence(), StandardCharsets.UTF_8))
+          .contains(
+              "\""
+                  + Base64.getEncoder().encodeToString(expectedRoleSource.canonicalBytes())
+                  + "\"");
       assertThat(actual.optionalTenantId()).isEmpty();
       assertThat(actual.scopedRoles()).isEmpty();
       assertThat(source).isNotInstanceOf(AccountControlUiAuthority.class);

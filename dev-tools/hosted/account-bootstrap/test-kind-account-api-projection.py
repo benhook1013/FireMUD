@@ -81,7 +81,8 @@ if refresh_bearer; then exit 1; fi
     def test_refresh_retries_failed_publish_without_reusing_staging(self):
         entrypoint = Path(__file__).with_name("kind-account-owned-entrypoint.sh").read_text(encoding="utf-8")
         refresh = self.bearer_functions(entrypoint)
-        for fail_stage, rotated in product(("mktemp", "ln", "mv"), (False, True)):
+        cases = (*product(("mktemp", "ln", "mv"), (False, True)), ("rotate-during-copy", True))
+        for fail_stage, rotated in cases:
             with self.subTest(fail_stage=fail_stage, rotated=rotated), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 projected = root / "projected"
@@ -107,7 +108,10 @@ install() {
   if [[ "$1" == "-d" ]]; then
     command install -d -m "$7" "$8"
   else
-    command install -m "$6" "$7" "$8"
+    command install -m "$6" "$7" "$8" || return 1
+    if [[ "$fail_stage" == rotate-during-copy ]]; then
+      command ln -sfn -- ..new "$projected/..data"
+    fi
   fi
 }
 fail_stage=$3
@@ -133,6 +137,9 @@ fi
 [[ $(cat "$protected/token") == "old inert fixture" ]]
 [[ ! -e "$protected/..failed/token" ]]
 [[ ! -d "$protected/..failed" ]]
+if [[ "$fail_stage" == rotate-during-copy ]]; then
+  [[ $(readlink "$projected/..data") == "..new" ]]
+fi
 if [[ "$4" == true ]]; then
   command ln -sfn -- ..new "$projected/..data"
 fi

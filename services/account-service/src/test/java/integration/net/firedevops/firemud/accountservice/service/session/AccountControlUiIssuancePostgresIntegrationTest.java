@@ -121,6 +121,56 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     }
   }
 
+  @Test
+  void replayLockTimesOutWhileExactRequestIsHeldAndCanAcquireAfterRelease() throws Exception {
+    Context c = context();
+    UUID requestId = UUID.randomUUID();
+    try (var holder = c.dataSource.getConnection();
+        var contender = c.dataSource.getConnection()) {
+      var holderDsl = DSL.using(holder, SQLDialect.POSTGRES);
+      var contenderSource = new SingleConnectionDataSource(contender, true);
+      var contenderDsl =
+          DSL.using(new TransactionAwareDataSourceProxy(contenderSource), SQLDialect.POSTGRES);
+      var observerDsl = DSL.using(contender, SQLDialect.POSTGRES);
+      var operations = new AccountControlUiIssuanceRepository(contenderDsl);
+      var transaction = new TransactionTemplate(new DataSourceTransactionManager(contenderSource));
+      transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+      int holderPid = holderDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+      holder.setAutoCommit(false);
+      try {
+        holderDsl.fetch(
+            "SELECT pg_advisory_xact_lock(hashtextextended(?::text, ?))",
+            requestId,
+            "control-ui-issuance-replay".hashCode());
+        assertThat(advisoryLockCount(observerDsl, holderPid)).isOne();
+        // The statement timeout is a distinct server-side backstop. A removed cap
+        // or an overwritten stricter timeout would be 57014 rather than 55P03.
+        for (String[] bounds :
+            List.of(
+                new String[] {"0", "5s"},
+                new String[] {"100ms", "500ms"},
+                new String[] {"3s", "2s"})) {
+          assertThatThrownBy(() ->
+                  transaction.executeWithoutResult(ignored -> {
+                    contenderDsl.fetch("SELECT set_config('lock_timeout', ?, true)", bounds[0]);
+                    contenderDsl.fetch(
+                        "SELECT set_config('statement_timeout', ?, true)", bounds[1]);
+                    operations.lockReplayRequest(requestId);
+                  }))
+              .isInstanceOfSatisfying(
+                  DataAccessException.class,
+                  failure -> assertThat(failure.sqlState()).isEqualTo("55P03"));
+          assertThat(advisoryLockCount(observerDsl, holderPid)).isOne();
+        }
+      } finally {
+        holder.rollback();
+        holder.setAutoCommit(true);
+      }
+      assertThat(advisoryLockCount(observerDsl, holderPid)).isZero();
+      transaction.executeWithoutResult(ignored -> operations.lockReplayRequest(requestId));
+    }
+  }
+
   private static long advisoryLockCount(DSLContext observer, int ownerPid) {
     return observer
         .fetchSingle(
@@ -250,28 +300,36 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     UUID held = UUID.randomUUID();
     UUID settler = UUID.randomUUID();
     var facts = new Facts(0, 120_000, "{}");
-    assertThat(
-            tx.<Boolean>execute(
-                unused -> repository.tryClaim(generation, candidate, held, 3_000, facts)))
-        .isTrue();
+    var verifierReady = new CountDownLatch(1);
+    var claimed = new CountDownLatch(1);
     var locked = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     try (var executor = Executors.newSingleThreadExecutor()) {
       var verifier =
-          executor.submit(() ->
-              tx.executeWithoutResult(unused -> {
-                assertThat(repository.lockForVerification(generation, candidate, held)).isTrue();
-                locked.countDown();
-                try {
-                  assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
-                } catch (InterruptedException e) {
-                  Thread.currentThread().interrupt();
-                  throw new AssertionError(e);
-                }
-              }));
+          executor.submit(() -> {
+            verifierReady.countDown();
+            assertThat(claimed.await(5, TimeUnit.SECONDS)).isTrue();
+            tx.executeWithoutResult(unused -> {
+              assertThat(repository.lockForVerification(generation, candidate, held)).isTrue();
+              locked.countDown();
+              try {
+                assertThat(release.await(15, TimeUnit.SECONDS)).isTrue();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+              }
+            });
+            return null;
+          });
       try {
+        assertThat(verifierReady.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(
+                tx.<Boolean>execute(
+                    unused -> repository.tryClaim(generation, candidate, held, 5_000, facts)))
+            .isTrue();
+        claimed.countDown();
         assertThat(locked.await(3, TimeUnit.SECONDS)).isTrue();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
         boolean expired = false;
         do {
           expired =
@@ -291,10 +349,15 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             .isInstanceOfSatisfying(
                 DataAccessException.class, e -> assertThat(e.sqlState()).isEqualTo("55P03"));
       } finally {
+        claimed.countDown();
         release.countDown();
       }
       verifier.get(3, TimeUnit.SECONDS);
     }
+    assertThat(
+            tx.<Boolean>execute(
+                unused -> repository.lockForVerification(generation, candidate, held)))
+        .isFalse();
     assertThat(
             tx.<SettlementClaim>execute(
                 unused -> repository.claimSettlement(generation, candidate, null, settler, 8_000)))
@@ -968,12 +1031,27 @@ class AccountControlUiIssuancePostgresIntegrationTest {
     var primary = mock(AccountServiceImpl.class);
     var cryptography = mock(AccountControlUiResponseCryptography.class);
     when(cryptography.requestDigest(anyString(), any(byte[].class))).thenReturn("a".repeat(64));
+    var firstLockHeld = new CountDownLatch(1);
+    var releaseFirstLock = new CountDownLatch(1);
+    var holderPid = new AtomicReference<Integer>();
     var replayOperations =
         new AccountControlUiIssuanceRepository(c.dsl) {
           @Override
           void lockReplayRequest(UUID requestId) {
             try {
               super.lockReplayRequest(requestId);
+              int pid = c.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+              if (holderPid.compareAndSet(null, pid)) {
+                firstLockHeld.countDown();
+                try {
+                  if (!releaseFirstLock.await(5, TimeUnit.SECONDS)) {
+                    throw new AssertionError("First replay lock was not released");
+                  }
+                } catch (InterruptedException failure) {
+                  Thread.currentThread().interrupt();
+                  throw new AssertionError("Interrupted first replay lock holder", failure);
+                }
+              }
             } catch (DataAccessException failure) {
               // Only this pre-credential acquisition is safe to retry after transaction rollback.
               if ("55P03".equals(failure.sqlState())) {
@@ -1007,8 +1085,31 @@ class AccountControlUiIssuancePostgresIntegrationTest {
             }));
       }
       start.countDown();
+      assertThat(firstLockHeld.await(5, TimeUnit.SECONDS)).isTrue();
+      long contentionDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+      boolean observedWaiter = false;
+      while (System.nanoTime() - contentionDeadline < 0) {
+        observedWaiter =
+            c.dsl
+                .fetchSingle(
+                    """
+                    SELECT EXISTS (
+                      SELECT 1 FROM pg_locks held JOIN pg_locks waiting
+                      USING (locktype, database, classid, objid, objsubid)
+                      WHERE held.locktype = 'advisory' AND held.pid = ?
+                        AND held.granted AND NOT waiting.granted AND waiting.pid <> held.pid
+                    )
+                    """,
+                    holderPid.get())
+                .get(0, Boolean.class);
+        if (observedWaiter) break;
+        Thread.sleep(10);
+      }
+      assertThat(observedWaiter).as("another replay backend waits on the held request").isTrue();
+      releaseFirstLock.countDown();
       for (var attempt : attempts) attempt.get(15, TimeUnit.SECONDS);
     } finally {
+      releaseFirstLock.countDown();
       attempts.forEach(attempt -> attempt.cancel(true));
       workers.shutdownNow();
       assertThat(workers.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
