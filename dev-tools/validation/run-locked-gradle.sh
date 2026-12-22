@@ -6,6 +6,7 @@ LOCK_DIR="$ROOT_DIR/.gradle/firemud-validation-locks"
 GRADLE_EXEC="${FIREMUD_LOCK_GRADLE_EXEC:-$ROOT_DIR/gradlew}"
 PRINT_LOCK_TARGETS=0
 RESOURCE_SESSION=0
+original_args=("$@")
 
 usage() {
   cat <<'EOF' >&2
@@ -64,6 +65,12 @@ fi
 
 if ((${#gradle_args[@]} == 0)); then
   usage
+fi
+
+# Acquire the PC-wide queue before local locks or the supervisor's time budgets.
+if ((!PRINT_LOCK_TARGETS)); then
+  source "$ROOT_DIR/dev-tools/validation/heavy-job-runner.sh"
+  firemud_maybe_queue_heavy_job bash "$ROOT_DIR/dev-tools/validation/run-locked-gradle.sh" "${original_args[@]}"
 fi
 
 mkdir -p "$LOCK_DIR"

@@ -20,6 +20,10 @@ if [[ ! "$timeout_seconds" =~ ^[1-9][0-9]{0,2}$ ]] || ((timeout_seconds > 300));
   exit 2
 fi
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+source "$ROOT_DIR/dev-tools/validation/heavy-job-runner.sh"
+firemud_maybe_queue_heavy_job bash "$ROOT_DIR/dev-tools/hosted/controller/smoke-paused-controller-image.sh" "$@"
+
 readonly container_name="hosted-identity-controller-smoke-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}-$$-${RANDOM}"
 
 cleanup() {
