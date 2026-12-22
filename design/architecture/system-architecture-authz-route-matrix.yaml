@@ -3901,7 +3901,7 @@ routes:
     end_user_token_required: false
     implementation_status:
       known_drift:
-        - local_Account_mTLS_receipt_readback_is_implemented_but_not_invoked_by_Account; historical_evidence_retention_lifecycle_and_PostgreSQL_end_to_end_proof_remain_activation_gates
+        - Account_offline_V1_delivery_uses_the_exact_receipt_read_after_ambiguous_Create; automatic_delivery_remains_disabled; guarded_historical_evidence_retention_cleanup_and_PostgreSQL_authenticated_end_to_end_proof_remain_activation_gates
   - service: logging-admin-service
     route: ReadCurrentClaimEvidence
     transport: grpc
