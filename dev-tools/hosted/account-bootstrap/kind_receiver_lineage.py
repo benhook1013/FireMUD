@@ -15,6 +15,7 @@ from kind_first_open_storage import (
     first_open_database_reference,
     first_open_storage_environment,
 )
+from kind_installed_issuer_layout import issuer_database_reference
 from kind_receiver_deployments import (
     _STAGED_READINESS_PREFIX,
     FIRST_OPEN_CAPTURE_SELECTOR,
@@ -43,6 +44,7 @@ class ReceiverPin:
     pods: dict[str, tuple[str, str]]  # Pod UID -> (canonical IP, container incarnation ID)
     coordination_credential: bool = False
     first_open_credential: bool = False
+    issuer_credential: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,10 +212,15 @@ def _verify_container(spec, workload, pin):
         _require(env[:2] == RECEIVER_IDENTITY_ENV)
     literals = env[2:] if staged or installed_account else env
     ca_prefix = receiver_coordination_prefix(workload) + "INSTALLED_CA_"
-    _require(type(pin.coordination_credential) is bool and type(pin.first_open_credential) is bool)
+    _require(all(type(value) is bool for value in (
+        pin.coordination_credential, pin.first_open_credential, pin.issuer_credential,
+    )))
     expected_references = []
     if pin.coordination_credential:
         expected_references.append(receiver_coordination_reference(workload))
+    if pin.issuer_credential:
+        _require(workload == "game-session-service" and staged and pin.first_open_credential)
+        expected_references.append(issuer_database_reference())
     if pin.first_open_credential:
         _require(staged and _readiness_command(container) == FIRST_OPEN_READINESS_COMMAND)
         expected_references.append(first_open_database_reference())
@@ -237,6 +244,10 @@ def _verify_container(spec, workload, pin):
     literals = [{"name": entry["name"], "value": entry.get("value", "")} for entry in literals]
     _require(any(entry["name"] == "FIREMUD_JWT_VERIFIER_CONFIG" and entry["value"] for entry in literals))
     environment = {entry["name"]: entry["value"] for entry in literals}
+    if pin.issuer_credential:
+        _require(environment.get("FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED") == "true")
+    else:
+        _require("FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED" not in environment)
     first_open_selectors = [entry for entry in literals if selects_first_open_profile(entry)]
     expected_selector = {"name": "SPRING_PROFILES_INCLUDE", "value": FIRST_OPEN_CAPTURE_SELECTOR}
     _require(first_open_selectors == ([expected_selector] if pin.first_open_credential else []))

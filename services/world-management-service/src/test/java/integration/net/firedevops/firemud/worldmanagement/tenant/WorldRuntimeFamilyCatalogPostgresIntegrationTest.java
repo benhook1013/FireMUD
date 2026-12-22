@@ -84,11 +84,11 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
     try (Fixture f = fixture(null)) {
       var evidence = f.owner().read(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(20);
+      assertThat(catalog.catalogEpoch()).isEqualTo(21);
       assertThat(catalog.schemaFacts())
           .anyMatch(fact ->
               fact.kind() == FactKind.MIGRATION
-                  && fact.identity().equals("catalog-installation:1070.6"))
+                  && fact.identity().equals("catalog-installation:1070.7"))
           .anyMatch(fact ->
               fact.kind() == FactKind.MIGRATION
                   && fact.identity().equals("catalog-installation:1071"))
@@ -162,7 +162,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   @Test
   void exactReplayRestartAndIndependentReadbackRetainBytesDigestsAndSnapshotIdentity()
       throws Exception {
-    try (Fixture f = independentlyMigratedCurrentFixture()) {
+    try (Fixture f = fixture(null)) {
       Request read = request();
       var original = f.owner().read(read);
       assertThat(f.owner().read(read)).isEqualTo(original);
@@ -241,8 +241,8 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
                   .subList(historyBefore.size(), historyAfter.size()))
           .containsExactly(
               "1046", "1047", "1048", "1049", "1050", "1070", "1070.1", "1070.2", "1070.3",
-              "1070.4", "1070.5", "1070.6", "1071", "1072", "1073", "1074", "1075", "1076", "1077",
-              "1078");
+              "1070.4", "1070.5", "1070.6", "1070.7", "1071", "1072", "1073", "1074", "1075",
+              "1076", "1077", "1078");
       f.owner().read(request());
       assertThat(f.jsonRows("region")).isEqualTo(regionBefore);
       assertThat(f.count("world_instance")).isZero();
@@ -349,7 +349,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
         migration(f.source, f.schema, null).migrate();
         Request read = request();
         var original = f.owner().read(read);
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(20);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(21);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_option_probe"))
@@ -400,19 +400,60 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
-      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(20);
+      assertThat(f.count("world_runtime_family_catalog_epoch")).isEqualTo(21);
+    }
+  }
+
+  @Test
+  void earlierMigrationChecksumDriftInvalidatesExactReadbackWithoutRewritingSnapshot()
+      throws Exception {
+    try (Fixture f = fixture(null)) {
+      Request read = request();
+      var original = f.owner().read(read);
+      var retained = f.retainedRows("world_runtime_family_catalog_snapshot");
+      assertThat(retained).hasSize(1);
+      String version = "1042.8";
+      Integer checksum =
+          f.dsl
+              .fetchSingle(
+                  "SELECT checksum FROM flyway_schema_history_world_management_service WHERE version=?",
+                  version)
+              .get(0, Integer.class);
+      assertThat(checksum).isNotNull();
+
+      try {
+        assertThat(
+                f.dsl.execute(
+                    "UPDATE flyway_schema_history_world_management_service SET checksum=? WHERE version=?",
+                    checksum ^ 1,
+                    version))
+            .isOne();
+        assertCatalogDrift(() -> f.owner().readExact(read));
+        assertCatalogDrift(() -> f.owner().read(request()));
+        assertThat(f.retainedRows("world_runtime_family_catalog_snapshot")).isEqualTo(retained);
+      } finally {
+        assertThat(
+                f.dsl.execute(
+                    "UPDATE flyway_schema_history_world_management_service SET checksum=? WHERE version=?",
+                    checksum,
+                    version))
+            .isOne();
+      }
+
+      assertThat(f.owner().readExact(read)).isEqualTo(original);
+      assertThat(f.retainedRows("world_runtime_family_catalog_snapshot")).isEqualTo(retained);
     }
   }
 
   @Test
   void directSnapshotInsertRequiresEverySuccessfulExactCatalogMigrationRow() throws Exception {
-    try (Fixture f = independentlyMigratedCurrentFixture()) {
+    try (Fixture f = fixture(null)) {
       var catalog = f.owner().read(request()).catalog();
       for (String version :
           List.of(
               "1046", "1047", "1048", "1049", "1050", "1070", "1070.1", "1070.2", "1070.3",
-              "1070.4", "1070.5", "1070.6", "1071", "1072", "1073", "1074", "1075", "1076", "1077",
-              "1078")) {
+              "1070.4", "1070.5", "1070.6", "1070.7", "1071", "1072", "1073", "1074", "1075",
+              "1076", "1077", "1078")) {
         for (String column : List.of("success", "script")) {
           Request read = request();
           var evidence = new Evidence(read, UUID.randomUUID(), catalog);
@@ -461,7 +502,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void directSqlPoisonFramesRefuseWithoutConsumingRequestIdentity() throws Exception {
-    try (Fixture f = independentlyMigratedCurrentFixture()) {
+    try (Fixture f = fixture(null)) {
       var catalog = f.owner().read(request()).catalog();
       for (int mismatch = 0; mismatch < 9; mismatch++) {
         Request read = request();
@@ -518,7 +559,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       Request read = request();
       var original = f.owner().read(read);
       long installedEpoch = original.catalog().catalogEpoch();
-      assertThat(installedEpoch).isEqualTo(20);
+      assertThat(installedEpoch).isEqualTo(21);
       long installedRows = f.count("world_runtime_family_catalog_epoch");
       assertThat(installedRows).isEqualTo(installedEpoch);
       long futureEpoch = installedEpoch + 1;
@@ -554,7 +595,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void epochMetadataAndSnapshotsAreRetainedAndWrongSealsCannotBeInserted() throws Exception {
-    try (Fixture f = independentlyMigratedCurrentFixture()) {
+    try (Fixture f = fixture(null)) {
       f.owner().read(request());
       for (String table :
           List.of(
@@ -623,10 +664,6 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
   private static Fixture fixture(String target, String history) {
     if (target == null && HISTORY.equals(history)) return currentFixture();
     return migratedFixture(target, history);
-  }
-
-  private static Fixture independentlyMigratedCurrentFixture() {
-    return migratedFixture(null, HISTORY);
   }
 
   private static Fixture migratedFixture(String target, String history) {

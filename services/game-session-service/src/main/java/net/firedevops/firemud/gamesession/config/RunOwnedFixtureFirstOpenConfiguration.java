@@ -16,6 +16,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissi
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository;
 import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository;
+import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
 import net.firedevops.firemud.gamesession.service.impl.AuthenticatedCanonicalInitialAdmissionWorldVerifier;
 import org.jooq.DSLContext;
 import org.springframework.beans.factory.ObjectProvider;
@@ -108,7 +109,8 @@ public class RunOwnedFixtureFirstOpenConfiguration {
 
   @Bean
   RunOwnedFixtureFirstOpenDriver runOwnedFixtureFirstOpenDriver(
-      RunOwnedFixtureFirstOpenCoordinator coordinator) {
-    return new RunOwnedFixtureFirstOpenDriver(coordinator);
+      RunOwnedFixtureFirstOpenCoordinator coordinator,
+      ObjectProvider<RunOwnedIssuerBootstrap> issuer) {
+    return new RunOwnedFixtureFirstOpenDriver(coordinator, issuer::getIfAvailable);
   }
 }

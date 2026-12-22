@@ -77,6 +77,7 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
       assertThat(terminal.publicExecuteGrant()).isFalse();
       assertThat(terminal.securityDefiner()).isTrue();
       assertThat(terminal.triggerEnabled()).isEqualTo("O");
+      assertThat(terminal.triggerDefinition()).contains("BEFORE INSERT");
       exerciseTerminalAffectedUnitProbe(source, schema, terminal.functionSource());
 
       LocationFunctionMetadata location = locationFunctionMetadata(dsl, schema);
@@ -84,6 +85,7 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
       assertThat(location.triggerDeferrable()).isTrue();
       assertThat(location.triggerInitiallyDeferred()).isTrue();
       assertThat(location.triggerEnabled()).isEqualTo("O");
+      assertThat(location.triggerDefinition()).contains("AFTER INSERT");
       exerciseLocationOperationProbe(source, schema, location.functionSource(), true, true);
       exerciseLocationOperationProbe(source, schema, location.functionSource(), false, false);
       exerciseLocationOperationProbe(
@@ -868,7 +870,9 @@ class WorldTerminalAndLocationOwnerGuardsPostgresIntegrationTest {
                 + "FROM pg_proc p JOIN pg_namespace pn ON pn.oid=p.pronamespace "
                 + "JOIN pg_language l ON l.oid=p.prolang JOIN pg_trigger t ON t.tgfoid=p.oid "
                 + "JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace tn ON tn.oid=c.relnamespace "
-                + "WHERE pn.nspname=? AND tn.nspname=? AND p.proname=? AND t.tgname=?",
+                + "WHERE pn.nspname=? AND tn.nspname=? AND p.proname=? AND t.tgname=? "
+                + "AND c.relname='world_canonical_initial_player_location_operation'"
+                + " AND NOT t.tgisinternal",
             schema,
             schema,
             LOCATION_FUNCTION,

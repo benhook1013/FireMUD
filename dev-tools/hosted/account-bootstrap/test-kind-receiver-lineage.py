@@ -154,6 +154,25 @@ class FixtureReceiverTest(unittest.TestCase):
                     spec["enableServiceLinks"] = False
         self.verify(lambda *_: True)
 
+    def test_regular_receiver_restart_never_is_required_at_every_lineage_level(self):
+        for workload, (dep, rs, (pod,)) in self.observed.items():
+            specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
+            for level, spec in enumerate(specs):
+                with self.subTest(workload=workload, level=level):
+                    container = spec["containers"][0]
+                    del container["restartPolicy"]
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    container["restartPolicy"] = "Always"
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    container["restartPolicy"] = "Never"
+                    container["restartPolicyRules"] = [{"action": "Restart"}]
+                    with self.assertRaises(ValueError):
+                        self.verify(lambda *_: True)
+                    del container["restartPolicyRules"]
+        self.verify(lambda *_: True)
+
     def test_kubernetes_omitted_empty_literal_matches_canonical_digest(self):
         dep, rs, (pod,) = self.observed["account-service"]
         specs = (dep["spec"]["template"]["spec"], rs["spec"]["template"]["spec"], pod["spec"])
@@ -354,7 +373,26 @@ class FixtureReceiverTest(unittest.TestCase):
         self.assertEqual(proof.readiness_command, tuple(command))
         marker = receiver_address_marker(self.namespace, pod, "pod-2", "10.9.0.2", verified_receiver=proof)
         self.assertEqual(marker["data"], {"pod-uid": "pod-2", "pod-ip": "10.9.0.2"})
-        specs[2]["containers"][0]["env"][-1]["valueFrom"]["secretKeyRef"]["name"] = "ordinary-game-session-database"
+
+        entries = specs[2]["containers"][0]["env"]
+        entries[-1]["valueFrom"]["secretKeyRef"]["name"] = "ordinary-game-session-database"
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+        entries[-1] = first_open_database_reference()
+
+        from kind_installed_issuer_layout import issuer_database_reference
+
+        for spec in specs:
+            entries = spec["containers"][0]["env"]
+            entries.insert(-1, {"name": "FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED", "value": "true"})
+            entries.insert(-1, issuer_database_reference())
+        literals = specs[0]["containers"][0]["env"][2:-2]
+        digest = sha256(json.dumps(literals, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with self.assertRaises(ValueError):
+            self.verify(lambda *_: True)
+        self.pins[name] = replace(self.pins[name], literal_env_sha256=digest, issuer_credential=True)
+        self.verify(lambda *_: True)
+        specs[2]["containers"][0]["env"][-2]["valueFrom"]["secretKeyRef"]["name"] = "different-issuer-database"
         with self.assertRaises(ValueError):
             self.verify(lambda *_: True)
 

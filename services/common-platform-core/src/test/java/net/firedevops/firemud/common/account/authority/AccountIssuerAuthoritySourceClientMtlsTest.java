@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
+import io.grpc.Deadline;
 import io.grpc.ForwardingServerCallListener.SimpleForwardingServerCallListener;
 import io.grpc.Metadata;
 import io.grpc.Server;
@@ -23,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import net.firedevops.firemud.account.v1.AccountIssuerAuthoritySourceServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountIssuerAuthoritySourceSnapshot;
@@ -57,7 +59,9 @@ class AccountIssuerAuthoritySourceClientMtlsTest {
       client.init();
 
       UUID zeroOperation = UUID.randomUUID();
-      var initialZero = client.read(request(zeroOperation, Optional.empty()));
+      var initialZero =
+          client.read(
+              request(zeroOperation, Optional.empty()), Deadline.after(4, TimeUnit.SECONDS));
       assertThat(initialZero.lastCommittedOutboxSequence()).isEqualTo("0");
       assertThat(initialZero.sourceEvent()).isEmpty();
       assertThat(client.read(request(zeroOperation, Optional.of(initialZero))))
@@ -69,6 +73,15 @@ class AccountIssuerAuthoritySourceClientMtlsTest {
       assertThat(client.read(request(positiveOperation, Optional.of(positive))))
           .isEqualTo(positive);
       assertThat(positive.sourceEvent()).isPresent();
+      assertThatThrownBy(() ->
+              client.read(
+                  request(positiveOperation, Optional.empty()),
+                  Deadline.after(-1, TimeUnit.SECONDS)))
+          .isInstanceOfSatisfying(
+              StatusRuntimeException.class,
+              failure ->
+                  assertThat(failure.getStatus().getCode())
+                      .isEqualTo(Status.Code.DEADLINE_EXCEEDED));
 
       assertThat(owner.observation.metadataCount()).isEqualTo(3);
       assertThat(owner.observation.messageCount()).isEqualTo(3);

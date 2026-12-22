@@ -6,6 +6,7 @@ import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.Signature;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import javax.net.ssl.SSLException;
@@ -25,6 +26,23 @@ public final class TlsServerCredentialCheck {
   private TlsServerCredentialCheck() {}
 
   public static void requireUsable(Path certificateChain, Path privateKey) throws SSLException {
+    withUsableServerCredentials(certificateChain, privateKey, (key, chain) -> null);
+  }
+
+  /** Builds a consumer from the exact parsed key and ordered chain that passed validation. */
+  @FunctionalInterface
+  public interface ValidatedCredentialsAction<T> {
+    T apply(PrivateKey key, X509Certificate[] chain) throws SSLException;
+  }
+
+  /**
+   * Loads and validates one credential snapshot, then passes those same objects to the consumer
+   * without reopening either path. The consumer may use the key only to construct its context.
+   */
+  public static <T> T withUsableServerCredentials(
+      Path certificateChain, Path privateKey, ValidatedCredentialsAction<T> action)
+      throws SSLException {
+    Objects.requireNonNull(action, "Validated credentials action required");
     PemSslBundleProperties properties = new PemSslBundleProperties();
     PemSslBundleProperties.Store store = properties.getKeystore();
     store.setCertificate(certificateChain.toUri().toString());
@@ -32,16 +50,23 @@ public final class TlsServerCredentialCheck {
     store.setVerifyKeys(true);
     List<String> extendedKeyUsage;
     boolean[] keyUsage;
+    PrivateKey key;
+    X509Certificate[] chain;
     try {
       KeyStore keyStore =
           Objects.requireNonNull(PropertiesSslBundle.get(properties).getStores().getKeyStore());
       String alias = keyStore.aliases().nextElement();
       X509Certificate leaf = (X509Certificate) keyStore.getCertificate(alias);
-      requireLeafKey((PrivateKey) keyStore.getKey(alias, null), leaf);
+      key = (PrivateKey) keyStore.getKey(alias, null);
+      requireLeafKey(key, leaf);
       leaf.checkValidity();
-      var chain = Objects.requireNonNull(keyStore.getCertificateChain(alias));
+      var certificates = Objects.requireNonNull(keyStore.getCertificateChain(alias));
+      chain = Arrays.copyOf(certificates, certificates.length, X509Certificate[].class);
+      if (chain.length == 0 || !leaf.equals(chain[0])) {
+        throw new GeneralSecurityException("TLS server leaf differs from the presented chain");
+      }
       for (int index = 1; index < chain.length; index++) {
-        X509Certificate link = (X509Certificate) chain[index];
+        X509Certificate link = chain[index];
         if (index != chain.length - 1 || !isSelfSignedRoot(link)) {
           link.checkValidity();
         }
@@ -61,6 +86,7 @@ public final class TlsServerCredentialCheck {
     if (keyUsage != null && (keyUsage.length == 0 || !keyUsage[0])) {
       throw new SSLException("TLS server certificate is not valid for server authentication");
     }
+    return action.apply(key, chain);
   }
 
   private static void requireLeafKey(PrivateKey privateKey, X509Certificate leaf)

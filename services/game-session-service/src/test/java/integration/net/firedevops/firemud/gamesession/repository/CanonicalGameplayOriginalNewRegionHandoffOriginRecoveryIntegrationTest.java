@@ -12,7 +12,6 @@ import java.util.TreeMap;
 import java.util.UUID;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.test.TestContainerImages;
-import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -30,8 +29,10 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
     return REDIS;
   }
 
-  @Test
-  void frozenTransferResumesAfterAdvanceAndInstallFailuresWithTheSameLiveGrant() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void frozenTransferResumesAfterAdvanceAndInstallFailuresWithTheSameLiveGrant(
+      boolean expireWhileFrozen) throws Exception {
     repairAccountMember();
     bridge();
     var original = regionBinding.installation();
@@ -116,6 +117,24 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
         .containsExactly(ascii("FENCED_INDETERMINATE"));
     String frozenSql = sqlImage();
     Map<String, String> frozenPhysical = physicalImage();
+    byte[] leaseKey = ascii(original.grant.key());
+    byte[] frozenGrant = admin.get(leaseKey);
+    assertThat(frozenGrant).isNotEmpty();
+    String frozenGrantCorrelation =
+        CanonicalGameplayIssuerMemberV2Codec.sha256(frozenGrant).substring("sha256:".length());
+    assertThat(frozenGrantCorrelation).isNotEqualTo(original.grant.tokenCorrelation());
+
+    if (expireWhileFrozen) {
+      admin.pexpire(leaseKey, 0);
+      assertThat(admin.get(leaseKey)).isNull();
+      assertThatThrownBy(() -> successor.resumeFrozenTransfer(frozenFailure, deadline()))
+          .isInstanceOf(CanonicalGameplayRegionLeaseOwner.FrozenTransferUnconfirmed.class)
+          .hasRootCauseMessage("Canonical Game Session region lease is unavailable");
+      assertThat(sqlImage()).isEqualTo(frozenSql);
+      assertThat(admin.get(leaseKey)).isNull();
+      assertThat(failInstallCompletion).isTrue();
+      return;
+    }
 
     var differentOwner =
         CanonicalGameplayRegionLeaseOwnerFactory.compose(
@@ -157,6 +176,7 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
             CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,
             () -> successor.resumeFrozenTransfer(frozenFailure, deadline()));
     assertThat(failInstallCompletion).isFalse();
+    assertThat(admin.get(leaseKey)).containsExactly(frozenGrant);
     assertThat(
             fixture
                 .dsl()
@@ -172,8 +192,9 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
             .get(0, Long.class);
     var recovered = successor.resumeFrozenTransfer(installFailure, deadline());
     assertThat(recovered.status.executorFence()).isEqualTo(reservedFence);
-    assertThat(recovered.grant.tokenCorrelation())
-        .isEqualTo(recovered.status.leaseTokenCorrelation());
+    assertThat(recovered.grant.tokenCorrelation()).isEqualTo(frozenGrantCorrelation);
+    assertThat(recovered.status.leaseTokenCorrelation()).isEqualTo(frozenGrantCorrelation);
+    assertThat(admin.get(leaseKey)).containsExactly(frozenGrant);
     var completed =
         fixture
             .dsl()

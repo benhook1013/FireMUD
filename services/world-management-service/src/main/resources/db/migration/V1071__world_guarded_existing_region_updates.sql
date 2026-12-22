@@ -284,6 +284,8 @@ AS $$
         AND script='V1070.5__world_run_owned_fixture_finish_termination.sql' AND success)
     AND EXISTS (SELECT 1 FROM "${flyway:table}" WHERE version='1070.6'
         AND script='V1070.6__world_run_owned_fixture_committed_cleanup.sql' AND success)
+    AND EXISTS (SELECT 1 FROM "${flyway:table}" WHERE version='1070.7'
+        AND script='V1070.7__world_run_owned_fixed_preset_operational_region.sql' AND success)
     AND EXISTS (SELECT 1 FROM "${flyway:table}" WHERE version='1071'
         AND script='V1071__world_guarded_existing_region_updates.sql' AND success);
 $$;

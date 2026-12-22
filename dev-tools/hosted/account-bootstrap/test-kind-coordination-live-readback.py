@@ -2,8 +2,11 @@
 
 import unittest
 from base64 import b64encode
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from io import BytesIO
+from unittest import mock
 from uuid import UUID
 
 from kind_coordination_live_readback import (
@@ -12,7 +15,9 @@ from kind_coordination_live_readback import (
     LiveRedisState,
     RedisMemberPin,
     RetainedAofReceipt,
+    expected_installed_configuration,
 )
+from kind_coordination_native import CoordinationNativeProbe, _read_configuration
 from kind_coordination_tls import (
     GAME_SESSION_PREFIX,
     PRIMARY_HOST,
@@ -20,6 +25,7 @@ from kind_coordination_tls import (
     REDIS_ROOT,
     REPLICA_HOST,
     CoordinationTransport,
+    OwnerProbeInput,
     RunScope,
 )
 from kind_installed_play_manifest import PreboundClaim
@@ -29,7 +35,7 @@ from kind_play_mutation_fence import FenceIdentity, render_fence
 NODE = "play-control-plane"
 FENCE = "world-hold-run"
 COMMAND = ("redis-server", str(REDIS_ROOT / "redis.conf"))
-PORT = {"name": "tcp-6379", "protocol": "TCP"}
+PORT = {"name": "tcp-6380", "protocol": "TCP"}
 SCOPE = RunScope("held-run", UUID(int=1), UUID(int=2), "held-redis")
 PROTECTION = CoordinationProtection(SCOPE, "sha256:" + "0" * 64, 4)
 EPOCH = UUID(int=3)
@@ -58,7 +64,7 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
                                                    },
                                                })
         native = LiveRedisState("1" * 40, "2" * 40, "3" * 40, "3" * 40, "master", "slave", 1, "10.8.0.2",
-                                PRIMARY_HOST, 6379, "up", True, True, "b" * 64, "c" * 64, "a" * 64)
+                                PRIMARY_HOST, 6380, "up", True, True, "b" * 64, "c" * 64, "a" * 64)
         receipt = RetainedAofReceipt(EPOCH, "1" * 40, "2" * 40, "3" * 40, 12, 12, (1, 1), "d" * 64, "d" * 64)
         node = resource("Node", NODE, uid(10), status={"conditions": [{"type": "Ready", "status": "True"}]})
         node["metadata"]["labels"] = {"kubernetes.io/hostname": NODE}
@@ -71,7 +77,7 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
             volume, claim, secret, pod = self.objects(index, name, pin)
             volumes[pin.claim.volume_name], claims[pin.claim_name], secrets[pin.secret_name] = volume, claim, secret
             pods.append(pod)
-        ports = {"tcp-6379": 6379}
+        ports = {"tcp-6380": 6380}
         primary = {
             "podUid": members[PRIMARY_HOST].pod_uid, "podIp": "10.8.0.1",
             "serviceUid": uid(30), "clusterIp": "10.7.0.1", "ports": ports,
@@ -79,10 +85,10 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
         service = resource("Service", PRIMARY_HOST, primary["serviceUid"], namespaced=True, spec={
             "selector": {"firemud.dev/workload": PRIMARY_HOST}, "type": "ClusterIP",
             "clusterIP": primary["clusterIp"], "clusterIPs": [primary["clusterIp"]], "ipFamilies": ["IPv4"],
-            "ports": [{**PORT, "port": 6379, "targetPort": "tcp-6379"}],
+            "ports": [{**PORT, "port": 6380, "targetPort": "tcp-6380"}],
         })
         endpoint = resource("EndpointSlice", f"{PRIMARY_HOST}-slice", uid(31), namespaced=True,
-                            addressType="IPv4", ports=[{**PORT, "port": 6379}], endpoints=[{
+                            addressType="IPv4", ports=[{**PORT, "port": 6380}], endpoints=[{
                                 "addresses": [primary["podIp"]], "nodeName": NODE, "conditions": {"ready": True},
                                 "targetRef": {"kind": "Pod", "namespace": SCOPE.namespace, "name": PRIMARY_HOST,
                                               "uid": primary["podUid"]},
@@ -150,7 +156,7 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
             "containers": [{
                 "name": name, "image": REDIS_IMAGE, "command": list(COMMAND),
                 "securityContext": {"allowPrivilegeEscalation": False},
-                "ports": [{**PORT, "containerPort": 6379}] if index == 1 else [],
+                "ports": [{**PORT, "containerPort": 6380}] if index == 1 else [],
                 "volumeMounts": [{"name": "data", "mountPath": "/data"},
                                  {"name": "tls", "mountPath": str(REDIS_ROOT), "readOnly": True}],
             }],
@@ -232,6 +238,53 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "lost exclusive restore authority"):
             replace(self.owner, require_exclusion=excluded)()
+
+    def test_migration_primary_replacement_refuses_before_the_runtime_aof_write(self):
+        owner = OwnerProbeInput(SCOPE, "1" * 64, "2" * 64)
+        native = CoordinationNativeProbe(self.transport, owner, 14001, 14002)
+        with (
+            mock.patch.object(CoordinationNativeProbe, "_connected", return_value=nullcontext((None, None, None))),
+            mock.patch("kind_coordination_native._read_info", side_effect=[{"run_id": "b" * 40}, {"run_id": "c" * 40}]),
+            mock.patch("kind_coordination_native._request") as command,
+            self.assertRaisesRegex(ValueError, "differs from the verified Game Session migration"),
+        ):
+            native.capture_retained_aof(EPOCH, "a" * 40)
+        command.assert_not_called()
+
+    def test_installed_owner_requires_both_live_configurations(self):
+        installed = replace(
+            self.owner,
+            transport=replace(self.transport, installed_issuer_bootstrap=True),
+        )
+        expected = expected_installed_configuration()
+        self.current = replace(
+            self.current,
+            native=replace(self.current.native, primary_configuration=expected, replica_configuration=expected),
+        )
+        self.assertEqual(PROTECTION, installed())
+        changed = tuple((key, "everysec" if key == "appendfsync" else value) for key, value in expected)
+        self.current = replace(self.current, native=replace(self.current.native, replica_configuration=changed))
+        with self.assertRaisesRegex(ValueError, "settings differ"):
+            installed()
+
+    def test_native_config_read_accepts_only_the_requested_complete_key_set(self):
+        class Wire:
+            def sendall(self, data):
+                self.request = data
+
+        def response(pairs):
+            fields = [item.encode("ascii") for pair in pairs for item in pair]
+            return BytesIO(
+                f"*{len(fields)}\r\n".encode("ascii")
+                + b"".join(f"${len(item)}\r\n".encode("ascii") + item + b"\r\n" for item in fields)
+            )
+
+        expected = expected_installed_configuration()
+        socket = Wire()
+        self.assertEqual(_read_configuration(socket, response(reversed(expected))), expected)
+        self.assertIn(b"CONFIG\r\n", socket.request)
+        with self.assertRaisesRegex(ValueError, "observation unavailable"):
+            _read_configuration(socket, response((*expected[:-1], expected[0])))
 
 
 if __name__ == "__main__":

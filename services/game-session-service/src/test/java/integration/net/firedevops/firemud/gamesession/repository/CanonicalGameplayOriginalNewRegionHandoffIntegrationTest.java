@@ -80,7 +80,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
           fixture
               .dsl()
               .fetchSingle(
-                  "SELECT intent_digest FROM game_session_region_owner_transfer WHERE transfer_id=?",
+                  "SELECT intent_digest FROM game_session_region_owner_transfer WHERE"
+                      + " transfer_id=?",
                   capturedId)
               .get(0, String.class);
       assertThat(capturedIntent).isNotBlank();
@@ -887,9 +888,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                     fixture
                         .dsl()
                         .execute(
-                            "UPDATE game_session_region_runtime_status"
-                                + " SET last_committed_tick_id = 0, last_committed_tick_batch_id = 'batch-0'"
-                                + " WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?",
+                            "UPDATE game_session_region_runtime_status SET last_committed_tick_id ="
+                                + " 0, last_committed_tick_batch_id = 'batch-0' WHERE tenant_id = ?"
+                                + " AND game_instance_id = ? AND region_id = ?",
                             source.tenantId(),
                             source.gameInstanceId(),
                             source.regionId()))
@@ -1238,7 +1239,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
             fixture
                 .dsl()
                 .fetchSingle(
-                    "SELECT status FROM game_session_canonical_binding_transition WHERE transition_id = ?",
+                    "SELECT status FROM game_session_canonical_binding_transition WHERE"
+                        + " transition_id = ?",
                     original.transitionId)
                 .get(0, String.class))
         .isEqualTo("PROVISIONAL");
@@ -1406,7 +1408,8 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 fixture
                     .dsl()
                     .fetchSingle(
-                        "SELECT count(*) FROM game_session_region_owner_transfer_item WHERE transfer_id=?",
+                        "SELECT count(*) FROM game_session_region_owner_transfer_item WHERE"
+                            + " transfer_id=?",
                         transferId)
                     .get(0, long.class))
             .isZero();
@@ -1763,8 +1766,15 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 controlledCapacity.digest())
             .get(0, String.class);
     long sequence = regionFenceSequence();
+    byte[] frozenGrant = admin.get(ascii(original.grant.key()));
+    assertThat(frozenGrant).isNotEmpty();
+    String frozenGrantCorrelation =
+        CanonicalGameplayIssuerMemberV2Codec.sha256(frozenGrant).substring("sha256:".length());
+    assertThat(frozenGrantCorrelation).isNotEqualTo(original.grant.tokenCorrelation());
     failRetention.set(false);
     var recovered = successor.resumeFrozenTransfer(frozenFailure, deadline());
+    assertThat(recovered.grant.tokenCorrelation()).isEqualTo(frozenGrantCorrelation);
+    assertThat(admin.get(ascii(recovered.grant.key()))).containsExactly(frozenGrant);
     assertThat(recovered.status.ownerInstanceId()).isEqualTo("final-owner-handoff");
     var completed = fixture.dsl().fetchSingle("SELECT * FROM game_session_region_owner_transfer");
     assertThat(completed.get("transfer_id", UUID.class)).isEqualTo(transferId);

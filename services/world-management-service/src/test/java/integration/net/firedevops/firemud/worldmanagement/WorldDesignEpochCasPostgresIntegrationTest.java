@@ -21,7 +21,9 @@ import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.client.EntityManagementClient;
 import net.firedevops.firemud.worldmanagement.client.GameDesignClient;
 import net.firedevops.firemud.worldmanagement.dto.WorldDesignMutationRequestDto;
+import net.firedevops.firemud.worldmanagement.entity.GenerationRule;
 import net.firedevops.firemud.worldmanagement.entity.Region;
+import net.firedevops.firemud.worldmanagement.entity.Zone;
 import net.firedevops.firemud.worldmanagement.repository.GenerationRuleRepository;
 import net.firedevops.firemud.worldmanagement.repository.RegionRepository;
 import net.firedevops.firemud.worldmanagement.repository.RoomExitRepository;
@@ -259,6 +261,201 @@ class WorldDesignEpochCasPostgresIntegrationTest {
             .orElseThrow();
     assertThat(winningScope.getDraftScopeRevisionEpoch()).isEqualTo(8L);
     assertThat(winningScope.getUpdatedAt()).isEqualTo(WINNING_TIME);
+  }
+
+  @Test
+  void lateScopeConflictRollsBackGenerationRuleReplacementAndAggregateAdvance() throws Exception {
+    var fixture = fixture();
+    var dsl = fixture.dsl();
+    var transaction = fixture.transaction();
+    var region = new Region();
+    region.setTenantId(501L);
+    region.setVersionId(71L);
+    region.setName("Parent region");
+    var savedRegion = new RegionRepository(dsl).save(region);
+    var zone = new Zone();
+    zone.setTenantId(501L);
+    zone.setVersionId(71L);
+    zone.setName("Target zone");
+    zone.setRegion(savedRegion);
+    String scopeId = Long.toString(new ZoneRepository(dsl).save(zone).getId());
+    var rule = new GenerationRule();
+    rule.setTenantId(501L);
+    rule.setVersionId(71L);
+    rule.setScopeType("ZONE_SUBTREE");
+    rule.setScopeId(scopeId);
+    rule.setName("density");
+    rule.setValue("original");
+    long originalId = new GenerationRuleRepository(dsl).save(rule).getId();
+    dsl.execute(
+        "INSERT INTO world_design_aggregate_epoch (tenant_id, version_id, aggregate_type, "
+            + "aggregate_id, draft_revision_epoch) VALUES (501, 71, 'GENERATION_RULE', ?, 7)",
+        originalId);
+    dsl.execute(
+        "INSERT INTO world_design_scope_epoch (tenant_id, version_id, scope_type, scope_id, "
+            + "draft_scope_revision_epoch) VALUES (501, 71, 'ZONE_SUBTREE', ?, 7)",
+        scopeId);
+    String ruleImages = "SELECT r.xmin::text, to_jsonb(r)::text FROM generation_rule r ORDER BY id";
+    String aggregateImages =
+        "SELECT e.xmin::text, to_jsonb(e)::text FROM world_design_aggregate_epoch e ORDER BY id";
+    var rulesBefore = dsl.fetch(ruleImages);
+    var aggregatesBefore = dsl.fetch(aggregateImages);
+    assertThat(rulesBefore).hasSize(1);
+    assertThat(aggregatesBefore).hasSize(1);
+    var scope = new WorldDesignScopeEpochRepository(dsl);
+    var mutation = controlledMutation(dsl, scope);
+    var request =
+        new WorldDesignMutationRequestDto(
+            501L,
+            71L,
+            "competing-generation-rule",
+            "revision-1",
+            "UPSERT",
+            "GENERATION_RULE",
+            "",
+            0L,
+            "ZONE_SUBTREE",
+            scopeId,
+            7L,
+            "REPLACE_SCOPE",
+            null,
+            null,
+            null,
+            null,
+            new WorldDesignMutationRequestDto.GenerationRuleMutationDto("population", "dense"),
+            null,
+            null);
+
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      var entered = new CountDownLatch(1);
+      var mutationPid = new AtomicInteger();
+      var losingMutation =
+          transaction.execute(status -> {
+            int ownerPid = backendPid(dsl);
+            assertThat(
+                    scope.compareAndAdvance(501L, 71L, "ZONE_SUBTREE", scopeId, 7L, WINNING_TIME))
+                .isTrue();
+            var pending =
+                executor.submit(() ->
+                    assertThatThrownBy(() ->
+                            transaction.execute(mutationStatus -> {
+                              mutationPid.set(backendPid(dsl));
+                              entered.countDown();
+                              return mutation.applyMutation(request);
+                            }))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageStartingWith(
+                            "DRAFT_WRITE_CONFLICT: expected Draft scope epoch"));
+            assertBlockingSession(dsl, entered, ownerPid, mutationPid);
+            assertThat(
+                    dsl.fetchSingle(
+                            "SELECT query FROM pg_stat_activity WHERE pid = ?", mutationPid.get())
+                        .get(0, String.class))
+                .containsIgnoringCase("update")
+                .contains("world_design_scope_epoch");
+            return pending;
+          });
+      Objects.requireNonNull(losingMutation).get(10, TimeUnit.SECONDS);
+    }
+
+    // Exact whole-table images prove both old-rule retention and new-rule/epoch absence.
+    assertThat(dsl.fetch(ruleImages)).isEqualTo(rulesBefore);
+    assertThat(dsl.fetch(aggregateImages)).isEqualTo(aggregatesBefore);
+    assertThat(dsl.fetchCount(DSL.table("world_design_revision_ledger"))).isZero();
+    var winningScope =
+        scope
+            .findByTenantIdAndVersionIdAndScopeTypeAndScopeId(501L, 71L, "ZONE_SUBTREE", scopeId)
+            .orElseThrow();
+    assertThat(winningScope.getDraftScopeRevisionEpoch()).isEqualTo(8L);
+    assertThat(winningScope.getUpdatedAt()).isEqualTo(WINNING_TIME);
+  }
+
+  @Test
+  void lateAggregateConflictRollsBackNewRegionWithoutScopeOrLedgerWrites() {
+    var fixture = fixture();
+    var dsl = fixture.dsl();
+    var transaction = fixture.transaction();
+    // A fresh isolated schema controls the next generated region ID. Persist the opposing
+    // epoch first without an authored row, then exercise the actual insert and SQL CAS.
+    long regionId = 100_000L;
+    dsl.fetch("SELECT setval(pg_get_serial_sequence('region', 'id'), ?, false)", regionId);
+    dsl.execute(
+        "INSERT INTO world_design_aggregate_epoch (tenant_id, version_id, aggregate_type, "
+            + "aggregate_id, draft_revision_epoch) VALUES (501, 71, 'REGION', ?, 7)",
+        regionId);
+    String aggregateImages =
+        "SELECT e.xmin::text, to_jsonb(e)::text FROM world_design_aggregate_epoch e ORDER BY id";
+    var aggregatesBefore = dsl.fetch(aggregateImages);
+    String regionImages = "SELECT r.xmin::text, to_jsonb(r)::text FROM region r ORDER BY id";
+    var regionsBefore = dsl.fetch(regionImages);
+    assertThat(dsl.fetch("SELECT id FROM region WHERE id = ?", regionId)).isEmpty();
+    assertThat(aggregatesBefore).hasSize(1);
+    var mutation = controlledMutation(dsl, new WorldDesignScopeEpochRepository(dsl));
+    var request =
+        new WorldDesignMutationRequestDto(
+            501L,
+            71L,
+            "competing-region-create",
+            "revision-1",
+            "UPSERT",
+            "REGION",
+            "",
+            0L,
+            "",
+            "",
+            0L,
+            "",
+            new WorldDesignMutationRequestDto.RegionMutationDto(
+                "Losing region", "rain", 0, 17L, "", "", 1.0),
+            null,
+            null,
+            null,
+            null,
+            null,
+            null);
+
+    assertThatThrownBy(() -> transaction.execute(status -> mutation.applyMutation(request)))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage(
+            "DRAFT_WRITE_CONFLICT: expected Draft aggregate epoch 0 changed before the mutation could commit");
+
+    // PostgreSQL sequence allocation survives rollback: the actual insert consumed the pinned ID.
+    var sequence = dsl.fetchSingle("SELECT last_value, is_called FROM region_id_seq");
+    assertThat(sequence.get("last_value", Long.class)).isEqualTo(regionId);
+    assertThat(sequence.get("is_called", Boolean.class)).isTrue();
+    assertThat(dsl.fetch(regionImages)).isEqualTo(regionsBefore);
+    assertThat(dsl.fetch("SELECT id FROM region WHERE id = ?", regionId)).isEmpty();
+    assertThat(dsl.fetch(aggregateImages)).isEqualTo(aggregatesBefore);
+    assertThat(dsl.fetchCount(DSL.table("world_design_scope_epoch"))).isZero();
+    assertThat(dsl.fetchCount(DSL.table("world_design_revision_ledger"))).isZero();
+  }
+
+  private static WorldDesignMutationServiceImpl controlledMutation(
+      DSLContext dsl, WorldDesignScopeEpochRepository scope) {
+    var gameDesign = mock(GameDesignClient.class);
+    when(gameDesign.getVersionState(501L, 71L))
+        .thenReturn(
+            GetVersionStateResponse.newBuilder()
+                .setVersionState(
+                    VersionStateSnapshot.newBuilder()
+                        .setTenantId("501")
+                        .setVersionId(71L)
+                        .setVersionState(VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT)
+                        .setVersionStateEpoch(1L))
+                .build());
+    return new WorldDesignMutationServiceImpl(
+        new RegionRepository(dsl),
+        new ZoneRepository(dsl),
+        new RoomRepository(dsl),
+        new RoomExitRepository(dsl),
+        new GenerationRuleRepository(dsl),
+        new WorldEntitySpawnBindingRepository(dsl),
+        new WorldDesignRevisionLedgerRepository(dsl),
+        new WorldDesignAggregateEpochRepository(dsl),
+        scope,
+        gameDesign,
+        mock(EntityManagementClient.class),
+        mock(WorldDesignPublicationFenceRepository.class));
   }
 
   private static Fixture fixture() {

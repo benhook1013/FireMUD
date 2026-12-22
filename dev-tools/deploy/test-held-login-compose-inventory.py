@@ -140,6 +140,19 @@ class HeldLoginComposeInventoryTest(unittest.TestCase):
             },
         })
 
+    def test_effective_fractional_healthcheck_interval_is_rejected(self):
+        config = {
+            "services": {
+                "game-session-service": {
+                    "healthcheck": {"test": ["CMD", "probe"], "interval": "2s"},
+                },
+            },
+        }
+        check_kind_healthchecks(config)
+        config["services"]["game-session-service"]["healthcheck"]["interval"] = "1500ms"
+        with self.assertRaisesRegex(ValueError, "game-session-service normalized healthcheck: .*whole-second"):
+            check_kind_healthchecks(config)
+
     def test_isolation_exposes_only_selected_compose_plugin(self):
         for customized in (False, True):
             with self.subTest(customized=customized), tempfile.TemporaryDirectory() as temporary:
@@ -192,10 +205,28 @@ class HeldLoginComposeInventoryTest(unittest.TestCase):
             self.assertIn(str(extra / "docker-compose"), str(denied.exception))
             self.assertFalse((isolated_home / "docker-config" / "cli-plugins").exists())
 
+    def assert_account_keyring_mounts(self, census):
+        keyring_mounts = []
+        for workload, inputs in census["workloads"].items():
+            for kind, source, target, mode in inputs["mounts"]:
+                if kind != "bind":
+                    continue
+                # A broad bind exposes the Account keyring even when the target path
+                # does not name it. An updated inventory must not normalize that away.
+                self.assertNotIn(source, {"run:.", "run:signer"}, workload)
+                if source == "run:signer/keyrings" or source.startswith("run:signer/keyrings/"):
+                    keyring_mounts.append((workload, source, target, mode))
+        self.assertEqual(
+            keyring_mounts,
+            [("account-service", "run:signer/keyrings", "/pre-v1-fixtures/keyrings", "ro")],
+        )
+
     def test_authored_inputs_cover_the_normalized_compose_profile(self):
         inventory = json.loads((HERE / "held-login-compose-inventory.json").read_text())
         config = render(inventory["composeFiles"])
-        self.assertEqual(config_census(config), inventory["renderedInventory"])
+        census = config_census(config)
+        self.assertEqual(census, inventory["renderedInventory"])
+        self.assert_account_keyring_mounts(census)
         check_kind_healthchecks(config)
         self.assertEqual(set(config["services"]), set(inventory["workloadDeclarations"]))
         for declaration in inventory["workloadDeclarations"].values():

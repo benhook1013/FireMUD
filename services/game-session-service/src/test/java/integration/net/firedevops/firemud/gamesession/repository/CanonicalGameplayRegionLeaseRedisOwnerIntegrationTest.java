@@ -56,15 +56,22 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       admin.set(key, ascii("unchanged"));
       byte[] persistent =
           CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key);
-      long expiresAt = System.currentTimeMillis() + 60_000L;
+      long expiresAt = (System.currentTimeMillis() / 1_000L + 60L) * 1_000L + 100L;
       admin.pexpireat(key, expiresAt);
       byte[] expiring =
           CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key);
-      assertThat(expiring).isNotEqualTo(persistent);
+      String firstDeadline = Long.toString(expiresAt);
+      assertThat(expiring)
+          .isEqualTo(
+              ascii("6:string" + firstDeadline.length() + ":" + firstDeadline + "9:unchanged"))
+          .isNotEqualTo(persistent);
       assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
           .isEqualTo(expiring);
-      admin.pexpireat(key, expiresAt + 600_000L);
+      long nextExpiry = expiresAt + 1L;
+      admin.pexpireat(key, nextExpiry);
+      String nextDeadline = Long.toString(nextExpiry);
       assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))
+          .isEqualTo(ascii("6:string" + nextDeadline.length() + ":" + nextDeadline + "9:unchanged"))
           .isNotEqualTo(expiring);
       admin.persist(key);
       assertThat(CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, key))

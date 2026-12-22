@@ -4153,6 +4153,61 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
     assertThat(f.service().readCurrent(f.creation().tenantId()).gameplayAvailable()).isFalse();
   }
 
+  @ParameterizedTest
+  @CsvSource({"false, true, true", "true, true, false", "true, false, true"})
+  void reconciliationOnlyIntakeDistinguishesCanceledFromProvisioning(
+      boolean canceled, boolean decimalAmounts, boolean qualifies) throws Exception {
+    Context c = context("latest");
+    Fixture f = fixture(c);
+    var checkout = prepareFirstInvoice(f);
+    if (canceled) {
+      long version =
+          in(
+              c,
+              () ->
+                  checkout
+                      .payments()
+                      .ownerRowVersion(
+                          checkout.invoice().subscriptionId(),
+                          checkout.invoice().ownerAccountId()));
+      f.transport().json = response(f, "canceled");
+      assertThat(
+              f.service()
+                  .reconcileUnpaidFirstInvoiceCancellation(
+                      UUID.randomUUID(), f.creation().requestId(), version, f.providerId())
+                  .outcome())
+          .isEqualTo(Outcome.COMMITTED);
+    }
+    f.clock()
+        .advanceToAtLeast(
+            one(c, "SELECT clock_timestamp()").get(0, OffsetDateTime.class).toInstant());
+    String originalPayload = checkout.syntheticSignedSuccess().payload();
+    String amounts = "\"amount\":2400,\"amount_received\":2400,";
+    assertThat(originalPayload).contains(amounts);
+    var signed =
+        checkout.signWebhookPayload(
+            decimalAmounts
+                ? originalPayload.replace(amounts, "\"amount\":2400.0,\"amount_received\":2400.0,")
+                : originalPayload);
+    var verified = checkout.verifier().verify(signed.payload(), signed.signature());
+    var inbox = new StripeEventInboxRepository(c.dsl());
+    assertThat(in(c, () -> inbox.retainOrReplay(verified)).providerEventId())
+        .isEqualTo(verified.providerEventId());
+
+    assertThat(count(c, "subscription_first_invoice_confirmations")).isZero();
+    assertThat(count(c, "subscription_first_invoice_completions")).isZero();
+    assertThat(count(c, "stripe_event_inbox")).isOne();
+    assertThat(
+            in(
+                c,
+                () ->
+                    checkout
+                        .payments()
+                        .hasReconciliationOnlySignedSuccessIntake(checkout.invoice())))
+        .isEqualTo(qualifies);
+    assertThat(checkout.confirmations()).isZero();
+  }
+
   @Test
   void signedPaymentAfterCancellationBeforeConsentRetainsOperatorConflict() throws Exception {
     Context c = context("latest");
