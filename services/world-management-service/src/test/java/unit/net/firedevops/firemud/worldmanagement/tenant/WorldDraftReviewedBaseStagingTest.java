@@ -73,10 +73,14 @@ class WorldDraftReviewedBaseStagingTest {
         .containsExactly(operation.accountBindingBytes());
     assertThat(staged.companion()).isSameAs(companion);
     assertThat(staged.historicalBase()).isSameAs(graph);
-    assertThat(staged.historicalBase().rows().getFirst().content().getRegion().getName())
-        .isEqualTo("Historical region");
-    assertThat(staged.delta().revisions().getFirst().mutation().getRegion().getName())
-        .isEqualTo("Incoming delta");
+    var historicalMutation = staged.historicalBase().rows().getFirst().content();
+    var incomingMutation = staged.delta().revisions().getFirst().mutation();
+    assertThat(historicalMutation.getRegion().getName()).isEqualTo("Historical region");
+    assertThat(incomingMutation.getRegion().getName()).isEqualTo("Incoming delta");
+    assertThat(historicalMutation.getExpectedDraftRevisionEpoch()).isEqualTo(3L);
+    assertThat(historicalMutation.getExpectedDraftScopeRevisionEpoch()).isEqualTo(6L);
+    assertThat(incomingMutation.getExpectedDraftRevisionEpoch()).isEqualTo(4L);
+    assertThat(incomingMutation.getExpectedDraftScopeRevisionEpoch()).isEqualTo(7L);
     assertThat(staged.delta().binding()).isSameAs(incoming);
     verify(repository).readSynchronized(companion.baseVisibility());
   }
@@ -331,20 +335,15 @@ class WorldDraftReviewedBaseStagingTest {
   }
 
   private static DraftCommitBinding incoming(String base) {
-    return binding(COMMIT, id(6), base, mutation("Incoming delta", COMMIT), "4", "7");
+    return binding(COMMIT, id(6), base, mutation("Incoming delta", COMMIT, 4L, 7L));
   }
 
   private static DraftCommitBinding base() {
-    return binding(BASE, id(7), id(8).toString(), mutation("Historical region", BASE), "3", "6");
+    return binding(BASE, id(7), id(8).toString(), baseMutation());
   }
 
   private static DraftCommitBinding binding(
-      UUID commit,
-      UUID request,
-      String base,
-      WorldDesignMutationRevision mutation,
-      String aggregateEpoch,
-      String scopeEpoch) {
+      UUID commit, UUID request, String base, WorldDesignMutationRevision mutation) {
     try {
       return DraftCommitBinding.create(
           new DraftCommitBinding.TargetProof(
@@ -365,14 +364,14 @@ class WorldDraftReviewedBaseStagingTest {
                   REGION.toString(),
                   "AGGREGATE",
                   REGION.toString(),
-                  aggregateEpoch),
+                  Long.toString(mutation.getExpectedDraftRevisionEpoch())),
               new AffectedUnit(
                   Owner.WORLD_MANAGEMENT,
                   "REGION",
                   REGION.toString(),
                   "REGION_SUBTREE",
                   REGION.toString(),
-                  scopeEpoch),
+                  Long.toString(mutation.getExpectedDraftScopeRevisionEpoch())),
               new AffectedUnit(Owner.GAME_LOGIC, "SCRIPT", "script", "AGGREGATE", "script", "0"),
               new AffectedUnit(
                   Owner.GAME_DESIGN_CONTROL_PLANE,
@@ -386,7 +385,12 @@ class WorldDraftReviewedBaseStagingTest {
     }
   }
 
-  private static WorldDesignMutationRevision mutation(String name, UUID commit) {
+  private static WorldDesignMutationRevision baseMutation() {
+    return mutation("Historical region", BASE, 3L, 6L);
+  }
+
+  private static WorldDesignMutationRevision mutation(
+      String name, UUID commit, long aggregateEpoch, long scopeEpoch) {
     return WorldDesignMutationRevision.newBuilder()
         .setCommitId(commit.toString())
         .setLogicalRevisionId(id(11).toString())
@@ -395,8 +399,8 @@ class WorldDraftReviewedBaseStagingTest {
         .setScopeId(REGION.toString())
         .setScopeType(WorldDesignScopeType.WORLD_DESIGN_SCOPE_TYPE_REGION_SUBTREE)
         .setOperation(WorldDesignMutationOperation.WORLD_DESIGN_MUTATION_OPERATION_UPSERT)
-        .setExpectedDraftRevisionEpoch(4)
-        .setExpectedDraftScopeRevisionEpoch(7)
+        .setExpectedDraftRevisionEpoch(aggregateEpoch)
+        .setExpectedDraftScopeRevisionEpoch(scopeEpoch)
         .setRegion(RegionDesignMutation.newBuilder().setName(name))
         .build();
   }
@@ -501,7 +505,7 @@ class WorldDraftReviewedBaseStagingTest {
   }
 
   private static WorldCanonicalAuthoredGraph graph(UUID tenant, UUID version, boolean region) {
-    var mutation = mutation("Historical region", BASE);
+    var mutation = baseMutation();
     var node = new WorldDraftTopologyInputGraph.Node("1", id(11), REGION, REGION, mutation, null);
     return new WorldCanonicalAuthoredGraph(
         tenant,
