@@ -3,10 +3,8 @@ package net.firedevops.firemud.accountservice.service.session;
 import java.util.Objects;
 import java.util.function.Function;
 import net.firedevops.firemud.account.v1.GetCurrentReadinessProbeOwnerRequest;
-import net.firedevops.firemud.account.v1.ReadinessProbeCoordinates;
 import net.firedevops.firemud.account.v1.ReadinessReceiverLocalIdentity;
 import net.firedevops.firemud.account.v1.ReceiveOwnPodReadinessProbeRequest;
-import net.firedevops.firemud.accountservice.service.session.AccountMountedJwtSignerBundle.ProbeKind;
 
 /** Explicit fixture adapter; never constructs an acceptance without the authenticated RPC. */
 final class AccountFixtureOwnPodInvocationPort extends AccountJwtReadinessReceiverInvocationPort {
@@ -56,39 +54,7 @@ final class AccountFixtureOwnPodInvocationPort extends AccountJwtReadinessReceiv
         || invocation.expectation() != ProbeExpectation.ACCEPT) {
       throw new ReceiverUnavailableException();
     }
-    var coordinates =
-        ReadinessProbeCoordinates.newBuilder()
-            .setRotationOperationId(invocation.rotationOperationId().toString())
-            .setOperationDigest(invocation.operationDigest())
-            .setPlanDigest(invocation.planDigest())
-            .setPlanVersion(invocation.planVersion())
-            .setRegistryVersion(invocation.registryVersion())
-            .setValidatorId(invocation.validatorId())
-            .setTokenProfile(invocation.tokenProfile())
-            .setAudience(invocation.audience())
-            .setProbeKind(
-                invocation.probeKind() == ProbeKind.CANARY
-                    ? ReadinessProbeCoordinates.ProbeKind.CANARY
-                    : ReadinessProbeCoordinates.ProbeKind.REPRESENTATIVE)
-            .setExpectedOutcome(ReadinessProbeCoordinates.ExpectedOutcome.ACCEPT)
-            .setJti(invocation.jti().toString())
-            .setEntryVersion(invocation.sourceEntryVersion())
-            .setTargetGeneration(invocation.targetGeneration())
-            .setTargetKid(invocation.targetKid())
-            .setIssuedAtEpochSeconds(invocation.issuedAtEpochSecond())
-            .setExpiresAtEpochSeconds(invocation.expiresAtEpochSecond())
-            .setPlanExpiresAtEpochSeconds(invocation.planExpiresAtEpochSecond());
-    invocation
-        .expectedActiveGeneration()
-        .ifPresentOrElse(
-            generation ->
-                coordinates
-                    .setExpectedActiveState(ReadinessProbeCoordinates.ExpectedActiveState.PRESENT)
-                    .setExpectedActiveGeneration(generation)
-                    .setExpectedActiveKid(invocation.expectedActiveKid().orElseThrow()),
-            () ->
-                coordinates.setExpectedActiveState(
-                    ReadinessProbeCoordinates.ExpectedActiveState.ABSENT));
+    var coordinates = AccountFixtureReadinessCoordinates.encode(invocation);
     return ReceiveOwnPodReadinessProbeRequest.newBuilder()
         .setExactProbe(
             GetCurrentReadinessProbeOwnerRequest.newBuilder()

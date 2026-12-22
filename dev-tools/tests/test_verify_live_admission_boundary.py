@@ -100,13 +100,40 @@ class VerifyLiveAdmissionBoundaryTests(unittest.TestCase):
             MODULE.read_live_spec("fixture", MODULE.POLICY_KIND, MODULE.POLICY_NAMES[0])
 
     def test_json_ambiguity_and_size_are_rejected(self):
-        for payload in ('{"x":1,"x":2}', '{"x":NaN}', "[] []", "x" * (MODULE.MAX_RESPONSE_BYTES + 1)):
+        kind, name = MODULE.POLICY_KIND, MODULE.POLICY_NAMES[0]
+        valid = {
+            "apiVersion": MODULE.API_VERSION,
+            "kind": kind,
+            "metadata": {"name": name},
+            "spec": {"failurePolicy": "Fail"},
+        }
+        valid_json = json.dumps(valid)
+
+        # Each strict control must reject an otherwise acceptable response.
+        # Identical duplicate values keep permissive last-key-wins parsing valid.
+        duplicate = valid_json[:-1] + ', "spec": ' + json.dumps(valid["spec"]) + "}"
+        nonfinite = copy.deepcopy(valid)
+        nonfinite["metadata"]["ignored"] = float("nan")
+        oversized = copy.deepcopy(valid)
+        oversized["metadata"]["annotations"] = {"padding": "x" * MODULE.MAX_RESPONSE_BYTES}
+
+        with patch.object(
+            MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, valid_json, "")
+        ):
+            self.assertEqual(MODULE.read_live_spec("fixture", kind, name), valid["spec"])
+
+        for label, payload, reason in (
+            ("duplicate-key", duplicate, "invalid-json"),
+            ("non-finite", json.dumps(nonfinite), "invalid-json"),
+            ("malformed", "[] []", "invalid-json"),
+            ("oversized-valid-json", json.dumps(oversized), "response-too-large"),
+        ):
             with (
-                self.subTest(payload=payload[:20]),
+                self.subTest(case=label),
                 patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, payload, "")),
-                self.assertRaises(MODULE.ProofError),
+                self.assertRaisesRegex(MODULE.ProofError, f"^{reason}$"),
             ):
-                MODULE.read_live_spec("fixture", MODULE.POLICY_KIND, MODULE.POLICY_NAMES[0])
+                MODULE.read_live_spec("fixture", kind, name)
 
     def test_source_duplicate_yaml_keys_refused(self):
         with self.assertRaisesRegex(ValueError, "duplicate mapping key"):

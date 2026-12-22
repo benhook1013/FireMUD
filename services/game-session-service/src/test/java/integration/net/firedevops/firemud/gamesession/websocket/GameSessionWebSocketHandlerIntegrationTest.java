@@ -634,11 +634,12 @@ class GameSessionWebSocketHandlerIntegrationTest {
       client.awaitClosed();
 
       verify(screenBufferService, never()).get(22L, 1L, 123L);
+      verify(screenBufferService, never()).clear(22L, 1L, 123L);
     }
   }
 
   @Test
-  void freshEntryAfterAcceptedLogoutDoesNotReplayRetainedOutput() throws Exception {
+  void freshEntryAfterAcceptedLogoutDoesNotReadOrReplayRetainedOutput() throws Exception {
     String staleReplay = "STALE REPLAY SHOULD NOT APPEAR";
     try (GameplayWebSocketDriver client = openAdmittedGameplayDriver("41")) {
       when(screenBufferService.get(eq(22L), eq(1L), eq(123L)))
@@ -653,11 +654,15 @@ class GameSessionWebSocketHandlerIntegrationTest {
       client.awaitStartsWith("OK LOGOUT");
       assertThat(client.awaitClosed().reason()).isEqualTo("logout");
     }
+    verify(screenBufferService, never()).clear(22L, 1L, 123L);
 
+    clearInvocations(screenBufferService);
     try (GameplayWebSocketDriver client = openAdmittedGameplayDriver("42")) {
       client.lookUntilReady("Room: Login Hall");
       assertThat(client.responses()).noneMatch(payload -> payload.contains(staleReplay));
     }
+    verify(screenBufferService, never()).get(22L, 1L, 123L);
+    verify(screenBufferService, never()).clear(22L, 1L, 123L);
   }
 
   @Test

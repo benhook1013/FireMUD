@@ -377,14 +377,11 @@ class TcpProxyTlsListenerTest {
     serverField.setAccessible(true);
     serverField.set(listener, server);
 
+    var certificate = Path.of(properties.getCertificateChainPath()).toRealPath().toFile();
+    var privateKey = Path.of(properties.getPrivateKeyPath()).toRealPath().toFile();
     Throwable startupFailure;
     try (MockedStatic<SslContextBuilder> mocked = Mockito.mockStatic(SslContextBuilder.class)) {
-      mocked
-          .when(() ->
-              SslContextBuilder.forServer(
-                  Path.of(properties.getCertificateChainPath()).toFile(),
-                  Path.of(properties.getPrivateKeyPath()).toFile()))
-          .thenReturn(builder);
+      mocked.when(() -> SslContextBuilder.forServer(certificate, privateKey)).thenReturn(builder);
       startupFailure = catchThrowable(listener::start);
     }
 
@@ -392,7 +389,7 @@ class TcpProxyTlsListenerTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Unable to start TCP Proxy internal TLS listener")
         .satisfies(failure -> {
-          assertThat(failure.getCause()).isNotNull();
+          assertThat(failure.getCause()).isSameAs(startupCause);
           assertThat(failure.getCause().getSuppressed()).containsExactly(cleanupFailure);
         });
   }
