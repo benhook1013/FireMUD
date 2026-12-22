@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import http.client
 import ipaddress
 import json
 import math
 import os
+import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -27,7 +30,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 DEFAULT_USERNAME = "demo@example.com"
 DEFAULT_PASSWORD = "swordfish"
@@ -320,6 +323,76 @@ class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _HTTPResponseBudget:
+    """An absolute response-read budget, not a DNS, connect or request-write deadline."""
+
+    def __init__(self, timeout: float):
+        self.deadline = time.monotonic() + timeout
+        self.timer: threading.Timer | None = None
+
+    def check(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("HTTP response deadline expired")
+
+    def register(self, transport: socket.socket) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP response deadline expired")
+        self.timer = threading.Timer(remaining, self._interrupt, args=(transport,))
+        self.timer.daemon = True
+        self.timer.start()
+
+    @staticmethod
+    def _interrupt(transport: socket.socket) -> None:
+        # Wake the reading thread; it owns and closes the response body.
+        try:
+            transport.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+
+
+class _BudgetedResponseHandler:
+    def __init__(self, budget: _HTTPResponseBudget):
+        super().__init__()
+        self.budget = budget
+
+    def do_open(self, connection_factory, request, **kwargs):
+        def make_connection(*args, **options):
+            connection = connection_factory(*args, **options)
+            make_response = connection.response_class
+
+            def response_class(transport, *args, **options):
+                self.budget.register(transport)
+                return make_response(transport, *args, **options)
+
+            # Arm only for origin response parsing; request() may open a proxy tunnel.
+            get_response = connection.getresponse
+
+            def getresponse(*args, **options):
+                connection.response_class = response_class
+                try:
+                    return get_response(*args, **options)
+                finally:
+                    connection.response_class = make_response
+
+            connection.getresponse = getresponse
+            return connection
+
+        return super().do_open(make_connection, request, **kwargs)
+
+
+class _BudgetedHTTPHandler(_BudgetedResponseHandler, urllib.request.HTTPHandler):
+    pass
+
+
+class _BudgetedHTTPSHandler(_BudgetedResponseHandler, urllib.request.HTTPSHandler):
+    pass
+
+
 def _read_http_body(response: Any) -> tuple[bytes, bool]:
     # Socket timeouts bound stalls, not bytes; the sentinel independently caps
     # memory use and JSON input while allowing an exactly-at-limit response.
@@ -336,28 +409,40 @@ def _default_http_request(
 ) -> HttpResponse:
     body = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
-    opener = urllib.request.build_opener(_RejectRedirectHandler())
+    budget = _HTTPResponseBudget(timeout)
+    opener = urllib.request.build_opener(
+        _RejectRedirectHandler(),
+        _BudgetedHTTPHandler(budget),
+        _BudgetedHTTPSHandler(budget),
+    )
     try:
-        with opener.open(request, timeout=timeout) as response:
-            response_body, oversized = _read_http_body(response)
-            if oversized:
-                raise HostedWebSocketPlayableSmokeError(
-                    f"{method} returned HTTP {response.status} with a response body exceeding "
-                    f"{MAX_HTTP_RESPONSE_BYTES} bytes"
-                )
-            return HttpResponse(
-                response.status,
-                dict(response.headers.items()),
-                response_body,
-            )
-    except urllib.error.HTTPError as exc:
         try:
-            response_body, _ = _read_http_body(exc)
-            return HttpResponse(exc.code, dict(exc.headers.items()), response_body)
-        finally:
-            exc.close()
-    except (OSError, urllib.error.URLError) as exc:
+            with opener.open(request, timeout=timeout) as response:
+                response_body, oversized = _read_http_body(response)
+                budget.check()
+                if oversized:
+                    raise HostedWebSocketPlayableSmokeError(
+                        f"{method} returned HTTP {response.status} with a response body exceeding "
+                        f"{MAX_HTTP_RESPONSE_BYTES} bytes"
+                    )
+                return HttpResponse(
+                    response.status,
+                    dict(response.headers.items()),
+                    response_body,
+                )
+        except urllib.error.HTTPError as exc:
+            try:
+                response_body, _ = _read_http_body(exc)
+                budget.check()
+                return HttpResponse(exc.code, dict(exc.headers.items()), response_body)
+            finally:
+                exc.close()
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+        if time.monotonic() >= budget.deadline:
+            raise HostedWebSocketPlayableSmokeError(f"{method} HTTP response deadline expired") from exc
         raise HostedWebSocketPlayableSmokeError(f"{method} transport failed: {exc.__class__.__name__}") from exc
+    finally:
+        budget.close()
 
 
 def _request(
@@ -894,6 +979,7 @@ def run_smoke(
     *,
     http_request: HttpRequest = _default_http_request,
     websocket_factory: WebSocketFactory | None = None,
+    _report_phase: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run the diagnostic flow; injected transports keep tests offline."""
     if not math.isfinite(config.timeout_seconds) or config.timeout_seconds <= 0:
@@ -924,14 +1010,20 @@ def run_smoke(
                 origin=config.origin,
             )
 
+    if _report_phase:
+        _report_phase("bootstrap")
     bootstrap_token = _bootstrap(config, http_request)
     sessions: list[dict[str, str]] = []
+    if _report_phase:
+        _report_phase("context")
     cookie, target = _connect_context(
         config,
         http_request,
         bootstrap_token,
         f"hosted-websocket-playable-smoke-{uuid.uuid4()}",
     )
+    if _report_phase:
+        _report_phase("gameplay upgrade/session")
     sessions.append(
         _run_gameplay_session(
             config,
@@ -942,6 +1034,8 @@ def run_smoke(
         )
     )
     if config.exercise_reconnect:
+        if _report_phase:
+            _report_phase("reconnect")
         _require_replayed_cookie_rejected(config, websocket_factory, cookie)
         second_bootstrap = _bootstrap(config, http_request)
         cookie, second_target = _connect_context(
@@ -961,6 +1055,8 @@ def run_smoke(
             )
         )
     if config.revoke_url:
+        if _report_phase:
+            _report_phase("revoke")
         response = _request(
             http_request,
             config,
@@ -1011,7 +1107,67 @@ def _config_from_args(args: argparse.Namespace) -> SmokeConfig:
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+CLI_WATCHDOG_EXIT = 124
+_CLI_PHASES = frozenset(
+    ("initial setup/readiness", "bootstrap", "context", "gameplay upgrade/session", "reconnect", "revoke")
+)
+
+
+def _write_cli_watchdog_message(message: bytes) -> None:
+    try:
+        os.write(sys.stderr.fileno(), message)
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+
+def _exit_cli_watchdog(phase: str) -> NoReturn:
+    # Never let a blocked stderr pipe or a non-fd stream keep the CLI alive.
+    # Do not toggle inherited file flags, which may also affect the launcher.
+    try:
+        writer = threading.Thread(
+            target=_write_cli_watchdog_message,
+            args=(f"Hosted first-party WSS smoke timed out during {phase}.\n".encode("ascii"),),
+            daemon=True,
+        )
+        writer.start()
+        writer.join(0.02)
+    finally:
+        os._exit(CLI_WATCHDOG_EXIT)
+
+
+def _run_with_cli_watchdog(config: SmokeConfig, timeout: int) -> dict[str, Any]:
+    """Cap this dedicated CLI process without changing its transport adapters."""
+    deadline = time.monotonic() + timeout
+    decision = threading.Lock()
+    finished = False
+    phase = "initial setup/readiness"
+
+    def report_phase(value: str) -> None:
+        nonlocal phase
+        if value in _CLI_PHASES:
+            phase = value
+
+    def expire() -> None:
+        with decision:
+            if not finished:
+                # Exit only this process. The OS closes its sockets; server-side
+                # logout or revocation cannot be guaranteed at this deadline.
+                _exit_cli_watchdog(phase)
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        return run_smoke(config, _report_phase=report_phase)
+    finally:
+        with decision:
+            if time.monotonic() >= deadline:
+                _exit_cli_watchdog(phase)
+            finished = True
+        timer.cancel()
+
+
+def main(argv: Sequence[str] | None = None, *, cli_watchdog: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gateway-base", default=os.environ.get("SMOKE_GATEWAY_API_BASE", DEFAULT_GATEWAY_BASE))
     parser.add_argument("--auth-base", default=os.environ.get("PLAYER_EXPERIENCE_AUTH_API_BASE"))
@@ -1041,15 +1197,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--timeout", type=float, default=float(os.environ.get("SMOKE_TIMEOUT_SECONDS", "10")))
     parser.add_argument(
+        "--overall-timeout",
+        type=int,
+        default=300,
+        help="CLI-only overall seconds (1–1800; defaults to 300). On expiry the process exits 124 "
+        "and closes its sockets; logout or token revocation may not finish.",
+    )
+    parser.add_argument(
         "--logout",
         action="store_true",
         help="Opt into LOGOUT diagnostics (currently expected to fail with LOGOUT_UNAVAILABLE)",
     )
     parser.add_argument("--reconnect", action="store_true")
     args = parser.parse_args(argv)
+    if not 1 <= args.overall_timeout <= 1800:
+        parser.error("--overall-timeout must be between 1 and 1800 seconds")
     config = _config_from_args(args)
     try:
-        result = run_smoke(config)
+        result = _run_with_cli_watchdog(config, args.overall_timeout) if cli_watchdog else run_smoke(config)
     except HostedWebSocketPlayableSmokeError as exc:
         print(
             f"Hosted first-party WSS smoke failed: {redact_credentials(exc, config.username, config.password)}",
@@ -1061,4 +1226,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(cli_watchdog=True))
