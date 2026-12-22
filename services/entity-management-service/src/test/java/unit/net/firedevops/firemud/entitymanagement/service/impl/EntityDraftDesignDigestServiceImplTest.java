@@ -256,6 +256,14 @@ class EntityDraftDesignDigestServiceImplTest {
         .findByTenantIdAndVersionIdOrderBySlotKeyAsc(1L, 7L);
     Mockito.verify(bodyLayoutSlotDefinitionRepository)
         .findByTenantIdAndVersionIdOrderByBodyLayoutKeyAscSlotKeyAsc(1L, 7L);
+    Mockito.verify(equipmentSlotDefinitionRepository)
+        .findByTenantIdAndVersionIdOrderBySlotKeyAsc(1L, 8L);
+    Mockito.verify(bodyLayoutSlotDefinitionRepository)
+        .findByTenantIdAndVersionIdOrderByBodyLayoutKeyAscSlotKeyAsc(1L, 8L);
+    Mockito.verify(equipmentSlotDefinitionRepository)
+        .findByTenantIdAndVersionIdOrderBySlotKeyAsc(2L, 7L);
+    Mockito.verify(bodyLayoutSlotDefinitionRepository)
+        .findByTenantIdAndVersionIdOrderByBodyLayoutKeyAscSlotKeyAsc(2L, 7L);
   }
 
   @Test

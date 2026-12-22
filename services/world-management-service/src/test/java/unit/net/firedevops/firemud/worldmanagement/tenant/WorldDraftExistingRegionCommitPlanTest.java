@@ -106,8 +106,32 @@ class WorldDraftExistingRegionCommitPlanTest {
   }
 
   @Test
-  void rejectsEpochOverflowAndInvalidPropertyLimits() {
-    rejected(mutation().toBuilder().setExpectedDraftRevisionEpoch(Long.MAX_VALUE).build());
+  void rejectsEpochOverflowWithMatchingAffectedUnitVectors() {
+    for (var overflow :
+        List.of(
+            mutation().toBuilder().setExpectedDraftRevisionEpoch(Long.MAX_VALUE).build(),
+            mutation().toBuilder().setExpectedDraftScopeRevisionEpoch(Long.MAX_VALUE).build())) {
+      var binding =
+          binding(
+              json(overflow),
+              units(
+                  overflow.getExpectedDraftRevisionEpoch(),
+                  overflow.getExpectedDraftScopeRevisionEpoch()));
+      assertThatIllegalArgumentException()
+          .isThrownBy(() -> WorldDraftExistingRegionCommitPlan.create(binding, owner()))
+          .withMessage("REGION epochs must be nonnegative and incrementable");
+    }
+    var incrementable =
+        mutation().toBuilder()
+            .setExpectedDraftRevisionEpoch(Long.MAX_VALUE - 1)
+            .setExpectedDraftScopeRevisionEpoch(Long.MAX_VALUE - 1)
+            .build();
+    var binding = binding(json(incrementable), units(Long.MAX_VALUE - 1, Long.MAX_VALUE - 1));
+    assertThat(WorldDraftExistingRegionCommitPlan.create(binding, owner()).revisions()).hasSize(1);
+  }
+
+  @Test
+  void rejectsNegativeScopeEpochAndInvalidPropertyLimits() {
     rejected(mutation().toBuilder().setExpectedDraftScopeRevisionEpoch(-1).build());
     for (var bad :
         List.of(
@@ -249,6 +273,10 @@ class WorldDraftExistingRegionCommitPlanTest {
   }
 
   private static List<AffectedUnit> units() {
+    return units(4, 7);
+  }
+
+  private static List<AffectedUnit> units(long aggregateEpoch, long scopeEpoch) {
     return List.of(
         new AffectedUnit(
             Owner.WORLD_MANAGEMENT,
@@ -256,14 +284,14 @@ class WorldDraftExistingRegionCommitPlanTest {
             REGION.toString(),
             "AGGREGATE",
             REGION.toString(),
-            "4"),
+            Long.toString(aggregateEpoch)),
         new AffectedUnit(
             Owner.WORLD_MANAGEMENT,
             "REGION",
             REGION.toString(),
             "REGION_SUBTREE",
             REGION.toString(),
-            "7"));
+            Long.toString(scopeEpoch)));
   }
 
   private static DraftCommitBinding binding(String payload, List<AffectedUnit> units) {
