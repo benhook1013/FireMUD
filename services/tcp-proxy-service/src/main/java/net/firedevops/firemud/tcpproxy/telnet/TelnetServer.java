@@ -338,10 +338,11 @@ public final class TelnetServer {
             "TCP proxy Telnet TLS certificate and key resolve to different Secret generations");
       }
 
-      TlsServerCredentialCheck.requireUsable(certificateSnapshot, privateKeySnapshot);
       SslContext candidate =
-          SslContextBuilder.forServer(certificateSnapshot.toFile(), privateKeySnapshot.toFile())
-              .build();
+          TlsServerCredentialCheck.withUsableServerCredentials(
+              certificateSnapshot,
+              privateKeySnapshot,
+              (key, chain) -> SslContextBuilder.forServer(key, chain).build());
 
       if (!certificateSnapshot.equals(certificatePath.toRealPath())
           || !privateKeySnapshot.equals(privateKeyPath.toRealPath())) {
