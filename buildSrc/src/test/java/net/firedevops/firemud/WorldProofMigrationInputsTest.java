@@ -64,6 +64,7 @@ public class WorldProofMigrationInputsTest {
     write(migration(relocated, GS, "V1__owner.sql"), "select 'same';");
     outcome(first, "crossServiceTest", TaskOutcome.SUCCESS);
     outcome(relocated, "crossServiceTest", TaskOutcome.FROM_CACHE);
+    assertTrue(Files.isDirectory(first.getParent().resolve("local-cache")));
     assertEquals(Files.readString(first.resolve("build/crossServiceTest.txt")),
         Files.readString(relocated.resolve("build/crossServiceTest.txt")));
   }
@@ -95,11 +96,10 @@ public class WorldProofMigrationInputsTest {
   }
 
   private Path fixture(String name) throws IOException {
-    Path root = temporary.getRoot().toPath().resolve(name);
+    Path root = temporary.getRoot().toPath().resolve("proof'fixtures").resolve(name);
     Files.createDirectories(root);
-    Path cache = temporary.getRoot().toPath().resolve("local-cache");
     write(root.resolve("settings.gradle"), "rootProject.name='proof-input-fixture'\n"
-        + "buildCache { local { directory = file('" + cache.toString().replace("\\", "/") + "') } }\n");
+        + "buildCache { local { directory = file('../local-cache') } }\n");
     write(root.resolve("gradle.properties"), "org.gradle.jvmargs=-Xmx256m\norg.gradle.workers.max=1\n");
     Files.copy(Path.of(System.getProperty("firemud.proofInputsScript")), root.resolve("proof-inputs.gradle"));
     write(root.resolve("build.gradle"), """
