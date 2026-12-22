@@ -7,6 +7,7 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
+import net.firedevops.firemud.worldmanagement.v1.FixtureStartRegion;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleRequest;
@@ -175,6 +176,8 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
     try {
       if (request == null
           || !request.hasLifecycle()
+          || (request.hasExpectedRegionLifecycleEpoch()
+              && request.getExpectedRegionLifecycleEpoch() <= 0)
           || !request.getUnknownFields().asMap().isEmpty()) {
         throw new IllegalArgumentException("A complete fixture lifecycle selector is required");
       }
@@ -189,19 +192,14 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
     }
     final ReadRunOwnedFixtureStartRoomResponse response;
     try {
-      var placement = repository.readRunOwnedFixtureStartRoom(selector);
-      if (placement.isEmpty()) {
+      response =
+          request.hasExpectedRegionLifecycleEpoch()
+              ? fixtureStartRegionResponse(selector, request.getExpectedRegionLifecycleEpoch())
+              : fixtureStartRoomResponse(selector);
+      if (response == null) {
         observer.onError(Status.NOT_FOUND.asRuntimeException());
         return;
       }
-      var startRoom = placement.orElseThrow();
-      response =
-          ReadRunOwnedFixtureStartRoomResponse.newBuilder()
-              .setLifecycle(
-                  WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
-                      selector, startRoom.lifecycle()))
-              .setRoomInstanceKey(startRoom.roomKey())
-              .build();
     } catch (
         WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
             invalidEvidence) {
@@ -237,6 +235,42 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
     }
     observer.onNext(response);
     observer.onCompleted();
+  }
+
+  private ReadRunOwnedFixtureStartRoomResponse fixtureStartRoomResponse(
+      WorldCanonicalInstanceLifecycleEvidence.Request selector) {
+    return repository
+        .readRunOwnedFixtureStartRoom(selector)
+        .map(
+            room ->
+                ReadRunOwnedFixtureStartRoomResponse.newBuilder()
+                    .setLifecycle(
+                        WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                            selector, room.lifecycle()))
+                    .setRoomInstanceKey(room.roomKey())
+                    .build())
+        .orElse(null);
+  }
+
+  private ReadRunOwnedFixtureStartRoomResponse fixtureStartRegionResponse(
+      WorldCanonicalInstanceLifecycleEvidence.Request selector, long expectedEpoch) {
+    return repository
+        .readFixturePlacementTopology(selector, expectedEpoch)
+        .map(
+            topology ->
+                ReadRunOwnedFixtureStartRoomResponse.newBuilder()
+                    .setLifecycle(
+                        WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                            selector, topology.lifecycle()))
+                    .setRoomInstanceKey("R-" + topology.runtimeRoomInstanceId())
+                    .setRegion(
+                        FixtureStartRegion.newBuilder()
+                            .setPrivateWorldInstanceKey(topology.worldInstanceId())
+                            .setRoomTemplateUuid(topology.roomTemplateId().toString())
+                            .setCanonicalRegionInstanceUuid(topology.canonicalRegionId().toString())
+                            .setOperationalRegionUuid(topology.operationalRegionId().toString()))
+                    .build())
+        .orElse(null);
   }
 
   private boolean requireAuthenticatedGameSessionPeer(StreamObserver<?> responseObserver) {

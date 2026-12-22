@@ -1544,6 +1544,50 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void activeFixturePlacementReadsLockedStarterRoomAndOperationalRegion() throws Exception {
+    var fixture = prepareActiveFixtureHold();
+    var association = fixture.association();
+    var repository = fixture.lifecycleRepository();
+    var request = fixture.lifecycleRequest();
+    var startupRoom = repository.readRunOwnedFixtureStartRoom(request).orElseThrow();
+    long epoch = startupRoom.lifecycle().lifecycleEpoch();
+    var stored =
+        dsl.fetchSingle(
+            "SELECT r.id,r.room_instance_row_id,ri.canonical_region_instance_id,ri.operational_region_id "
+                + "FROM room_instance r JOIN zone_instance z ON z.id=r.zone_instance_id "
+                + "JOIN region_instance ri ON ri.id=z.region_instance_id "
+                + "WHERE ri.world_instance_id=? AND r.name='Candle-lit Antechamber'",
+            association.worldInstanceId());
+
+    var topology =
+        ownerTransaction()
+            .execute(
+                status -> repository.readFixturePlacementTopologyInOwnerTransaction(request, epoch))
+            .orElseThrow();
+    assertThat(topology.lifecycle()).isEqualTo(startupRoom.lifecycle());
+    assertThat(topology.worldInstanceId()).isEqualTo(association.worldInstanceId());
+    assertThat(topology.roomTemplateId())
+        .isEqualTo(RunOwnedWorldFixedPresetResources.starterRoomTemplateId());
+    assertThat(topology.roomRowId()).isEqualTo(stored.get("id", Long.class));
+    assertThat(topology.runtimeRoomInstanceId())
+        .isEqualTo(stored.get("room_instance_row_id", Long.class));
+    assertThat(topology.canonicalRegionId())
+        .isEqualTo(stored.get("canonical_region_instance_id", UUID.class));
+    assertThat(topology.operationalRegionId())
+        .isEqualTo(stored.get("operational_region_id", UUID.class))
+        .isNotEqualTo(topology.canonicalRegionId());
+
+    var stale =
+        ownerTransaction()
+            .execute(status ->
+                repository.readFixturePlacementTopologyInOwnerTransaction(request, epoch + 1));
+    assertThat(stale).isEmpty();
+    assertThatThrownBy(
+            () -> repository.readFixturePlacementTopologyInOwnerTransaction(request, epoch))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
   void activeFixtureAcquiresAndReadsTypedInitialAdmissionHoldWithFixtureLifecycle()
       throws Exception {
     var fixture = prepareActiveFixtureHold();

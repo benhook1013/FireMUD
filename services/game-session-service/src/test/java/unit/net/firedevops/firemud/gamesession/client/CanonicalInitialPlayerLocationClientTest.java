@@ -13,6 +13,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Attributes;
 import io.grpc.CallOptions;
@@ -28,6 +29,7 @@ import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -36,8 +38,10 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationLifecycleConsequence;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationOutcome;
@@ -153,6 +157,91 @@ class CanonicalInitialPlayerLocationClientTest {
     verify(stub, never()).placeInitialPlayer(mixed);
     verify(stub, never()).readInitialPlayerLocation(mixed);
     verify(stub, never()).readInitialPlayerLocationRegion(mixed);
+  }
+
+  @Test
+  void fixturePlacementRequiresExactSealedPurposeAndFixtureRegionEnvelope() throws Exception {
+    var base = request();
+    var seal =
+        PreseededActorAssignmentFixturePolicySeal.newBuilder()
+            .setOperationUuid(OPERATION_UUID)
+            .setEvidenceDigest("sha256:" + base.getExpectedTarget().getFrozenPolicyDigest())
+            .build();
+    var target =
+        base.getExpectedTarget().toBuilder()
+            .clearPublishedReleaseBundleRef()
+            .setFixturePolicySeal(seal)
+            .build();
+    var fixture = base.toBuilder().setSchemaVersion(3).setExpectedTarget(target).build();
+    var placement =
+        appliedResponse(fixture).toBuilder().setSchemaVersion(3).setFixturePolicySeal(seal).build();
+    var lifecycleRequest =
+        new WorldCanonicalInstanceLifecycleEvidence.Request(
+            1,
+            WorldCanonicalInstanceLifecycleEvidence.initialLocationReadRequestId(
+                UUID.fromString(OPERATION_UUID)),
+            NAMESPACE,
+            UUID.fromString(target.getCanonicalTenantUuid()),
+            target.getWorldSlug(),
+            UUID.fromString(target.getGameInstanceId()),
+            UUID.fromString(target.getPlayableStateNamespaceUuid()),
+            "SHARED",
+            true,
+            seal.getOperationUuid(),
+            UUID.fromString(target.getCanonicalVersionUuid()),
+            "sha256:" + "1".repeat(64),
+            "sha256:" + "2".repeat(64),
+            seal.getEvidenceDigest());
+    var lifecycle =
+        new WorldRunOwnedFixtureLifecycleEvidence(
+            lifecycleRequest,
+            seal.getEvidenceDigest(),
+            "sha256:" + "5".repeat(64),
+            "ACTIVE",
+            fixture.getActiveLifecycleEpoch(),
+            4);
+    var authoredEnvelope = regionResponse(fixture);
+    var region =
+        authoredEnvelope.toBuilder()
+            .setSchemaVersion(2)
+            .setPlacementResult(placement)
+            .clearLifecycle()
+            .setFixtureLifecycleEvidence(ByteString.copyFrom(lifecycle.canonicalBytes()))
+            .build();
+    var stub = mockStub();
+    var client = clientWithStub(stub);
+    when(stub.placeInitialPlayer(fixture)).thenReturn(placement);
+    when(stub.readInitialPlayerLocation(fixture)).thenReturn(placement);
+    when(stub.readInitialPlayerLocationRegion(fixture)).thenReturn(region);
+
+    assertThat(client.placeInitialPlayer(fixture)).isEqualTo(placement);
+    assertThat(client.readInitialPlayerLocation(fixture)).isEqualTo(placement);
+    assertThat(client.readInitialPlayerLocationRegion(fixture)).isEqualTo(region);
+
+    var changedSeal =
+        placement.toBuilder()
+            .setFixturePolicySeal(seal.toBuilder().setOperationUuid(ASSIGNMENT_UUID))
+            .build();
+    when(stub.placeInitialPlayer(fixture)).thenReturn(changedSeal);
+    assertThatThrownBy(() -> client.placeInitialPlayer(fixture))
+        .isInstanceOf(IllegalStateException.class);
+    for (var invalid :
+        List.of(
+            region.toBuilder().setLifecycle(authoredEnvelope.getLifecycle()).build(),
+            region.toBuilder().clearFixtureLifecycleEvidence().build(),
+            region.toBuilder().setSchemaVersion(1).build(),
+            region.toBuilder().setPlacementResult(changedSeal).build())) {
+      when(stub.readInitialPlayerLocationRegion(fixture)).thenReturn(invalid);
+      assertThatThrownBy(() -> client.readInitialPlayerLocationRegion(fixture))
+          .isInstanceOf(IllegalStateException.class);
+    }
+    var mixed =
+        fixture.toBuilder()
+            .setExpectedTarget(target.toBuilder().setPublishedReleaseBundleRef("published/test/v1"))
+            .build();
+    assertThatThrownBy(() -> client.placeInitialPlayer(mixed))
+        .isInstanceOf(IllegalArgumentException.class);
+    verify(stub, never()).placeInitialPlayer(mixed);
   }
 
   @Test

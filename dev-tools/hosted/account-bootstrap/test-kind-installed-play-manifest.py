@@ -1220,9 +1220,51 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "world-management-service first-OPEN cleanup contract"):
             _verify_catalog_bindings(installation, request, capture, first_open_only=True)
         family["replacementClass"] = "S3"
+        with self.assertRaisesRegex(ValueError, "world-management-service first-OPEN cleanup contract"):
+            _verify_catalog_bindings(
+                installation, request, capture, first_open_only=True, include_actor_placement=True,
+            )
+        v1_world = installation["members"][-1]["families"]
+        installation["members"][-1]["families"] = first_open_owner_families(
+            "world-management-service", "native-sql", include_actor_placement=True,
+        )
+        _verify_catalog_bindings(
+            installation, request, capture, first_open_only=True, include_actor_placement=True,
+        )
+        with self.assertRaisesRegex(ValueError, "world-management-service first-OPEN cleanup contract"):
+            _verify_catalog_bindings(installation, request, capture, first_open_only=True)
+        installation["members"][-1]["families"] = v1_world
         installation["members"][-1]["catalogSources"][0]["epoch"] = "3"
         with self.assertRaisesRegex(ValueError, "world-management-service catalog"):
             _verify_catalog_bindings(installation, request, capture, first_open_only=True)
+
+    def test_first_open_placement_manifest_adds_only_the_exact_world_location_family(self):
+        world = "world-management-service"
+        gs = "game-session-service"
+        source = "world-native-postgresql"
+        v1 = first_open_owner_families(world, source)
+        placed = first_open_owner_families(world, source, include_actor_placement=True)
+        self.assertNotIn("character_location", {family["familyId"] for family in v1})
+        self.assertEqual(
+            {family["familyId"] for family in placed},
+            {family["familyId"] for family in v1} | {"character_location"},
+        )
+        location = next(family for family in placed if family["familyId"] == "character_location")
+        self.assertEqual(location, {
+            "familyId": "character_location",
+            "catalogSourceId": source,
+            "replacementClass": "S3",
+            "cleanupContract": {
+                "operation": "world-cleanup-run-owned-fixed-preset/v2",
+                "requestIdentity": "world-runtime-termination-snapshot/v1",
+                "acknowledgement": "world-run-owned-fixed-preset-cleanup-ack/v2",
+                "retention": "world-run-owned-fixed-preset-retain-fenced-placement/v2",
+            },
+        })
+        self.assertEqual(
+            first_open_owner_families(gs, "gs-native-postgresql", include_actor_placement=True),
+            first_open_owner_families(gs, "gs-native-postgresql"),
+        )
 
     def captured_installation(
         self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED",
@@ -2468,13 +2510,13 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             migrations = importlib.import_module("native_owner_migrations")
         receipt = {
-            "ownerMigrations": {"game-session-service": "1074.1", "world-management-service": "1070.7"},
+            "ownerMigrations": {"game-session-service": "1074.1", "world-management-service": "1070.9"},
             "postgresPodUid": "fixture-pod", "fresh": True,
         }
         raw = json.dumps(receipt).encode()
         digest = "sha256:" + sha256(raw).hexdigest()
         self.assertEqual(migrations.first_open_migration_bindings(raw, "fixture-pod"), [
-            {"name": "world-management-service", "version": "1070.7", "digest": digest},
+            {"name": "world-management-service", "version": "1070.9", "digest": digest},
             {"name": "game-session-service", "version": "1074.1", "digest": digest},
         ])
         with self.assertRaisesRegex(ValueError, "differ from the installed PostgreSQL receipt"):

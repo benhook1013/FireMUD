@@ -6,6 +6,7 @@ import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
+import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient.FixtureStartRegion;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 
@@ -63,6 +64,24 @@ public final class CanonicalRegionBootstrapAssignmentResolver {
     return new Assignment(evidence, canonicalRegionId, operationalRegionId);
   }
 
+  /** Resolves the actual fixed-preset starter region through a separate owner observation. */
+  public Assignment resolveFixture(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      long expectedLifecycleEpoch,
+      Deadline operationDeadline) {
+    var observed =
+        lifecycleClient.readRunOwnedFixtureStartRegion(
+            request, expectedLifecycleEpoch, operationDeadline);
+    if (observed == null
+        || !request.equals(observed.lifecycle().request())
+        || !"ACTIVE".equals(observed.lifecycle().lifecycleStatus())
+        || observed.lifecycle().lifecycleEpoch() != expectedLifecycleEpoch) {
+      throw new IllegalStateException(
+          "World fixture starter region differs from its requested lifecycle");
+    }
+    return new Assignment(observed);
+  }
+
   private static void requireNonNil(UUID value, String fieldName) {
     if (value == null || NIL_UUID.equals(value)) {
       throw new IllegalArgumentException(fieldName + " must be a non-nil UUID");
@@ -70,8 +89,8 @@ public final class CanonicalRegionBootstrapAssignmentResolver {
   }
 
   /**
-   * Immutable owner-read result. Construction is restricted to this authenticated resolver, or to
-   * the pre-v1 run-owned fixture stand-in below. A fixture assignment has no capture or graph.
+   * Immutable region assignment. Real fixture assignments carry the authenticated World starter
+   * room and region observation.
    */
   public static final class Assignment {
     private final WorldCanonicalInstanceLifecycleEvidence.Request request;
@@ -83,6 +102,7 @@ public final class CanonicalRegionBootstrapAssignmentResolver {
     private final UUID captureId;
     private final String graphSha256;
     private final String preparationInputDigest;
+    private final FixtureStartRegion fixtureRegion;
 
     private Assignment(
         WorldCanonicalInstanceLifecycleEvidence evidence,
@@ -97,12 +117,23 @@ public final class CanonicalRegionBootstrapAssignmentResolver {
       this.captureId = evidence.captureId();
       this.graphSha256 = evidence.graphSha256();
       this.preparationInputDigest = evidence.preparationInputDigest();
+      this.fixtureRegion = null;
+    }
+
+    private Assignment(FixtureStartRegion fixtureRegion) {
+      this(
+          fixtureRegion.lifecycle(),
+          fixtureRegion.canonicalRegionId(),
+          fixtureRegion.operationalRegionId(),
+          fixtureRegion);
     }
 
     private Assignment(
         WorldRunOwnedFixtureLifecycleEvidence evidence,
         UUID canonicalRegionId,
-        UUID operationalRegionId) {
+        UUID operationalRegionId,
+        FixtureStartRegion fixtureRegion) {
+      this.fixtureRegion = fixtureRegion;
       this.request = evidence.request();
       this.canonicalRegionId = canonicalRegionId;
       this.operationalRegionId = operationalRegionId;
@@ -115,9 +146,8 @@ public final class CanonicalRegionBootstrapAssignmentResolver {
     }
 
     /**
-     * Pre-v1 gate waiver (ADR 0185) stand-in: the run-owned fixture world has no region graph or
-     * operational region assignment map, so the caller supplies its fixed region identities over
-     * World's ACTIVE fixture lifecycle. Refuses without the waivers (and so under prod).
+     * Pre-v1 gate waiver (ADR 0185) stand-in for callers that still supply their fixture region
+     * identities. The authenticated fixture placement flow uses the independent topology read.
      */
     public static Assignment preV1RunOwnedFixture(
         PreV1GateWaivers waivers,
@@ -133,12 +163,16 @@ public final class CanonicalRegionBootstrapAssignmentResolver {
       }
       requireNonNil(canonicalRegionId, "canonicalRegionId");
       requireNonNil(operationalRegionId, "operationalRegionId");
-      return new Assignment(evidence, canonicalRegionId, operationalRegionId);
+      return new Assignment(evidence, canonicalRegionId, operationalRegionId, null);
     }
 
-    /** True for the run-owned fixture stand-in, which has no capture or graph. */
+    /** True for fixture lifecycle evidence, which has no capture or graph. */
     public boolean runOwnedFixture() {
       return captureId == null;
+    }
+
+    FixtureStartRegion fixtureRegion() {
+      return fixtureRegion;
     }
 
     public WorldCanonicalInstanceLifecycleEvidence.Request request() {

@@ -758,10 +758,22 @@ class PreseededActorAssignmentIntegrationTest {
               Map.entry("entity_playable_state_namespace_scopes", "tenant_uuid"),
               Map.entry("characters", "tenant_uuid"),
               Map.entry("entity_preseeded_actor_assignment_operations", "tenant_uuid"))) {
+        String columns =
+            retained
+                .fetchSingle(
+                    "SELECT string_agg(quote_ident(column_name), ',' ORDER BY ordinal_position) "
+                        + "FROM information_schema.columns WHERE table_schema = current_schema() "
+                        + "AND table_name = ?",
+                    table.getKey())
+                .get(0, String.class);
         retained.execute(
             "INSERT INTO "
                 + table.getKey()
-                + " SELECT * FROM \""
+                + " ("
+                + columns
+                + ") SELECT "
+                + columns
+                + " FROM \""
                 + sourceSchema
                 + "\"."
                 + table.getKey()
@@ -780,9 +792,6 @@ class PreseededActorAssignmentIntegrationTest {
                   "SELECT to_jsonb(a)::text AS image FROM entity_preseeded_actor_assignment_operations a WHERE assignment_uuid = ?",
                   assignmentUuid)
               .get("image", String.class);
-      var repository = new CharacterRepository(DSL.using(connection, SQLDialect.POSTGRES));
-      assertThat(repository.readPreseededActorAssignmentReceipt(selector))
-          .contains(originalReceipt);
     }
     var originalHistory = appliedMigrationHistory(schema);
     migrationFlyway(schema).load().migrate();
@@ -792,7 +801,7 @@ class PreseededActorAssignmentIntegrationTest {
       var dsl = DSL.using(connection, SQLDialect.POSTGRES);
       assertThat(
               dsl.fetchSingle(
-                      "SELECT to_jsonb(a)::text AS image FROM entity_preseeded_actor_assignment_operations a WHERE assignment_uuid = ?",
+                      "SELECT (to_jsonb(a) - 'fixture_source_bytes' - 'fixture_owner_proof_digest')::text AS image FROM entity_preseeded_actor_assignment_operations a WHERE assignment_uuid = ?",
                       assignmentUuid)
                   .get("image", String.class))
           .isEqualTo(retainedAssignment);

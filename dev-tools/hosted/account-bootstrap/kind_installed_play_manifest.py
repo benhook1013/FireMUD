@@ -220,6 +220,7 @@ class InstalledPlayManifest:
     catalog_capture_request_id: UUID | None = None
     late_config_maps: tuple[tuple[str, str], ...] = ()
     first_open_only: bool = False
+    include_actor_placement: bool = False
 
     def rendered_bytes(self, applied_stages: tuple[bytes, ...], *, limit: int | None = None) -> bytes:
         """Retain exact stage bytes in actual apply order, including late owner inputs."""
@@ -301,6 +302,7 @@ def serve_installed_play_fixture(
     coordination_endpoint=None,
     read_coordination_owner=None,
     coordination_exchange_seconds=20,
+    post_open_seconds=None,
     termination_request_id=None,
     execute_owner_sql=None,
 ):
@@ -313,6 +315,8 @@ def serve_installed_play_fixture(
         raise ValueError("Invalid fixture installation socket")
     if not isinstance(operation_id, UUID) or operation_id.int == 0:
         raise ValueError("Installed PLAY requires a nonnil fixture operation")
+    if manifest.include_actor_placement and not manifest.first_open_only:
+        raise ValueError("Actor placement cleanup requires the restricted first-OPEN fixture")
     if held_login_storage and not manifest.first_open_only:
         raise ValueError("Held LOGIN storage readback requires first-OPEN mode")
     if manifest.first_open_only and read_game_session_runtime_sql is None:
@@ -354,6 +358,7 @@ def serve_installed_play_fixture(
         _verify_catalog_bindings(
             installation, manifest.catalog_capture_request_id, captured,
             first_open_only=manifest.first_open_only,
+            include_actor_placement=manifest.include_actor_placement,
         )
 
     else:
@@ -422,6 +427,7 @@ def serve_installed_play_fixture(
         # First OPEN runs separate, bounded World preparation and activation calls under this owner.
         total_seconds=180 if manifest.first_open_only else 120,
         idle_seconds=15 if manifest.first_open_only else 5,
+        post_open_seconds=post_open_seconds,
         after_terminal=complete if coordination_requested or after_terminal is not None or termination_requested else None,
         after_receiver=terminate_after_receiver if termination_requested else None,
     )
@@ -735,7 +741,9 @@ def _verify_no_catalog_capture_binding(installation):
         raise ValueError("Installation catalog capture binding requires an applied capture request")
 
 
-def _verify_catalog_bindings(installation, request_id, captured, *, first_open_only=False):
+def _verify_catalog_bindings(
+    installation, request_id, captured, *, first_open_only=False, include_actor_placement=False,
+):
     if (
         type(captured) is not CatalogOutputReadback
         or captured.request_id != request_id
@@ -778,7 +786,9 @@ def _verify_catalog_bindings(installation, request_id, captured, *, first_open_o
                     and entry["epoch"] == str(source["catalogEpoch"]) and entry["digest"] == source["catalogDigest"]
                 ]
                 if len(matching_sources) != 1 or sorted(member["families"], key=lambda family: family["familyId"]) != (
-                    first_open_owner_families(workload, matching_sources[0])
+                    first_open_owner_families(
+                        workload, matching_sources[0], include_actor_placement=include_actor_placement,
+                    )
                 ):
                     raise ValueError(f"Installation does not bind the {workload} first-OPEN cleanup contract")
         return

@@ -332,11 +332,78 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
     assertThat(admitted.error).isNull();
     assertThat(admitted.completed).isTrue();
     assertThat(admitted.value.getRoomInstanceKey()).isEqualTo("R-37");
+    assertThat(admitted.value.hasRegion()).isFalse();
     assertThat(
             WorldCanonicalInstanceLifecycleGrpcCodec.fromFixtureResponse(
                 read, admitted.value.getLifecycle()))
         .isEqualTo(evidence);
     verify(repository).readRunOwnedFixtureStartRoom(read);
+  }
+
+  @Test
+  void fixtureStartRegionRequiresExactEpochAndAuthenticatedOwnerRead() {
+    var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    var service = WorldCanonicalInstanceLifecycleReadGrpcService.fixtureOnly(repository, "test");
+    var selector = request("test");
+    var request =
+        ReadRunOwnedFixtureStartRoomRequest.newBuilder()
+            .setLifecycle(WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(selector))
+            .setExpectedRegionLifecycleEpoch(3)
+            .build();
+    var fixture =
+        new WorldRunOwnedFixtureLifecycleEvidence(
+            selector, selector.expectedReleaseAttestationDigest(), "sha256:" + "e".repeat(64),
+            "ACTIVE", 3, 4);
+    UUID template = UUID.randomUUID();
+    UUID canonical = UUID.randomUUID();
+    UUID operational = UUID.randomUUID();
+    when(repository.readFixturePlacementTopology(selector, 3))
+        .thenReturn(Optional.of(new WorldCanonicalInstanceLifecycleReadRepository.FixturePlacementTopology(
+            fixture, 21, template, 37, 37, canonical, operational)));
+    when(repository.readFixturePlacementTopology(selector, 4)).thenReturn(Optional.empty());
+
+    var rejected = new Collector<ReadRunOwnedFixtureStartRoomResponse>();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-logic-service", "test"))
+        .run(() -> service.readRunOwnedFixtureStartRoom(request, rejected));
+    assertThat(rejected.error).isEqualTo(Status.Code.PERMISSION_DENIED);
+    verifyNoInteractions(repository);
+
+    var admitted = new Collector<ReadRunOwnedFixtureStartRoomResponse>();
+    var stale = new Collector<ReadRunOwnedFixtureStartRoomResponse>();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-session-service", "test"))
+        .run(
+            () -> {
+              service.readRunOwnedFixtureStartRoom(request, admitted);
+              service.readRunOwnedFixtureStartRoom(
+                  request.toBuilder().setExpectedRegionLifecycleEpoch(4).build(), stale);
+            });
+    assertThat(admitted.error).isNull();
+    assertThat(admitted.value.getRoomInstanceKey()).isEqualTo("R-37");
+    assertThat(admitted.value.getRegion().getPrivateWorldInstanceKey()).isEqualTo(21);
+    assertThat(admitted.value.getRegion().getRoomTemplateUuid()).isEqualTo(template.toString());
+    assertThat(admitted.value.getRegion().getCanonicalRegionInstanceUuid()).isEqualTo(canonical.toString());
+    assertThat(admitted.value.getRegion().getOperationalRegionUuid()).isEqualTo(operational.toString());
+    assertThat(stale.error).isEqualTo(Status.Code.NOT_FOUND);
+  }
+
+  @Test
+  void installedFixtureLookRequiresThePinnedGameLogicLeaf() {
+    var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    var rooms = mock(RoomService.class);
+    var placements = mock(CanonicalInitialPlayerLocationService.class);
+    var look =
+        RunOwnedFixtureLookWorldGrpcService.installed(repository, rooms, "dev", placements, "a".repeat(64));
+    var result = new Collector<ReadRunOwnedFixtureLookRoomResponse>();
+
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-logic-service", "dev"))
+        .run(() -> look.readRunOwnedFixtureLookRoom(
+            ReadRunOwnedFixtureLookRoomRequest.getDefaultInstance(), result));
+
+    assertThat(result.error).isEqualTo(Status.Code.PERMISSION_DENIED);
+    verifyNoInteractions(repository, rooms, placements);
   }
 
   @Test

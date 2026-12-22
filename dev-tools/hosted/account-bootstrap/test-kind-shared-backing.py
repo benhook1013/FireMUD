@@ -1,6 +1,6 @@
 import unittest
 
-from kind_shared_backing import declarations, verify
+from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM, declarations, verify
 from kind_world_socket_backing import world_socket_backing
 
 
@@ -20,6 +20,16 @@ class SharedBackingTest(unittest.TestCase):
 
     def test_exact_distinct_prebound_claims(self):
         self.assertEqual(len(self.proof()), 3)
+
+    def test_disposable_actor_capability_and_writer_have_distinct_backing(self):
+        claims = {
+            pvc["metadata"]["name"]: pv["spec"]["local"]["path"]
+            for pv, pvc in declarations("dev", "kind-node", actor_assignment=True)
+        }
+        self.assertEqual(claims[ACTOR_CAPABILITY_CLAIM], "/var/lib/firemud-fixture/dev/fixture-actor-owner")
+        self.assertEqual(claims[ENTITY_WRITER_CLAIM], "/var/lib/firemud-fixture/dev/fixture-entity-writer")
+        with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
+            declarations("fixture-one", "kind-node", actor_assignment=True)
 
     def test_namespace_matches_manifest_and_node_remains_separately_validated(self):
         for namespace in ("a", "1-fixture", "n" * 63):

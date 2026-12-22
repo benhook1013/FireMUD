@@ -11,7 +11,9 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.common.world.CanonicalGameplayRunOwnedFixtureSourceEvidence;
 import net.firedevops.firemud.common.world.PreseededActorAssignmentOwnerReadEvidence;
+import net.firedevops.firemud.common.world.PreseededActorAssignmentOwnerReadEvidence.FixtureRequest;
 import net.firedevops.firemud.common.world.PreseededActorAssignmentOwnerReadGrpcCodec;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GetPreseededActorAssignmentOwnerReadResponse;
@@ -102,5 +104,25 @@ public final class GameSessionPreseededActorAssignmentOwnerReadClient
       throw new IllegalStateException(
           "Game Session actor assignment owner response is invalid", exception);
     }
+  }
+
+  /**
+   * Reads only a committed, current sealed fixture route through the same exact Game Session peer.
+   */
+  public CanonicalGameplayRunOwnedFixtureSourceEvidence getFixtureAssignmentOwnerRead(
+      FixtureRequest request) {
+    Objects.requireNonNull(request, "request");
+    if (!workloadNamespace.equals(request.targetNamespace())) {
+      throw new IllegalArgumentException(
+          "Fixture actor assignment source belongs to another namespace");
+    }
+    var response =
+        requireInitializedStub("Game Session actor assignment owner read client is not initialized")
+            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+            .withMaxInboundMessageSize(
+                CanonicalGameplayRunOwnedFixtureSourceEvidence.MAX_CANONICAL_BYTES + 2048)
+            .getPreseededActorAssignmentOwnerRead(
+                PreseededActorAssignmentOwnerReadGrpcCodec.toFixtureRequest(request));
+    return PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureResponse(request, response);
   }
 }
