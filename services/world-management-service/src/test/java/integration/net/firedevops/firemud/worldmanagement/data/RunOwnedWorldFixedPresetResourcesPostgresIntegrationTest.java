@@ -1182,9 +1182,12 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                               "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
                               id))
                       .isEqualTo(1L);
+                  // Check the transition constraint independently of the deferred manifest guard.
+                  dsl.execute(
+                      "SET CONSTRAINTS trg_world_run_owned_fixture_activation_result IMMEDIATE");
                 }),
         "23514",
-        "Run-owned fixture activation receipt did not commit its exact ACTIVE CAS");
+        "Run-owned fixture activation requires its committed World transition");
 
     var retained =
         dsl.fetchSingle(
