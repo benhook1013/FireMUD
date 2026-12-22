@@ -1455,6 +1455,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set OS package date
+        id: os_packages
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       - name: Build and push runtime base image
         id: build_base_image_first
         continue-on-error: true
@@ -1463,6 +1467,8 @@ jobs:
           context: .
           file: ./docker/base.Dockerfile
           push: true
+          build-args: |
+            OS_PACKAGES_DATE=${{ steps.os_packages.outputs.date }}
           tags: ${{ needs.image-meta.outputs.base_image }}
           cache-from: |
             type=registry,ref=ghcr.io/benhook1013/firemud-base:buildcache
@@ -1480,6 +1486,8 @@ jobs:
           context: .
           file: ./docker/base.Dockerfile
           push: true
+          build-args: |
+            OS_PACKAGES_DATE=${{ steps.os_packages.outputs.date }}
           tags: ${{ needs.image-meta.outputs.base_image }}
           cache-from: |
             type=registry,ref=ghcr.io/benhook1013/firemud-base:buildcache
