@@ -565,6 +565,96 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
             self.assertEqual(exact_error_response.status, 401)
             self.assertEqual(len(exact_error_response.body), MODULE.MAX_HTTP_RESPONSE_BYTES)
 
+    def test_default_http_response_budget_arms_and_cancels_for_success_and_http_error(self):
+        timers = []
+        responses = []
+        connections = []
+        original_http = MODULE.http.client.HTTPConnection
+
+        class PassiveTimer:
+            def __init__(self, interval, callback, args=()):
+                self.interval = interval
+                self.target = args[0]
+                self.started = False
+                self.cancelled = False
+                timers.append(self)
+
+            def start(self):
+                self.started = True
+
+            def cancel(self):
+                self.cancelled = True
+
+        class FixtureResponse:
+            def __init__(self, transport):
+                self.code = self.status = transport.status
+                self.reason = "Fixture"
+                self.headers = Message()
+                self.closed = False
+                responses.append(self)
+                test.assertIs(timers[-1].target, transport)
+                test.assertTrue(timers[-1].started)
+                test.assertFalse(timers[-1].cancelled)
+
+            def info(self):
+                return self.headers
+
+            def read(self, limit):
+                test.assertEqual(limit, MODULE.MAX_HTTP_RESPONSE_BYTES + 1)
+                test.assertFalse(timers[-1].cancelled)
+                return b"fixture"
+
+            def close(self):
+                self.closed = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        class FixtureConnection:
+            debuglevel = original_http.debuglevel
+            _http_vsn = original_http._http_vsn
+
+            def __init__(self, host, **options):
+                self.options = options
+                self.sock = SimpleNamespace(status=status)
+                self.response_class = FixtureResponse
+                connections.append(self)
+
+            def set_debuglevel(self, _level):
+                pass
+
+            def request(self, *args, **options):
+                test.assertTrue(all(timer.cancelled for timer in timers))
+
+            def getresponse(self):
+                response = self.response_class(self.sock)
+                self.sock = None
+                return response
+
+        test = self
+        for scheme in ("http", "https"):
+            for status in (200, 404):
+                with (
+                    self.subTest(scheme=scheme, status=status),
+                    patch.object(MODULE.threading, "Timer", PassiveTimer),
+                    patch.object(MODULE.http.client, "HTTPConnection", FixtureConnection),
+                    patch.object(MODULE.http.client, "HTTPSConnection", FixtureConnection),
+                    patch.object(MODULE.urllib.request, "getproxies", return_value={}),
+                ):
+                    result = MODULE._default_http_request(
+                        "GET", f"{scheme}://fixture.invalid/data", None, {}, 2
+                    )
+                    self.assertEqual(result.status, status)
+                    self.assertEqual(result.body, b"fixture")
+                    self.assertEqual(connections[-1].options["timeout"], 2)
+                    self.assertGreater(timers[-1].interval, 0)
+                    self.assertLessEqual(timers[-1].interval, 2)
+                    self.assertTrue(timers[-1].cancelled)
+                    self.assertTrue(responses[-1].closed)
+
     def test_default_http_transport_closes_http_error_responses(self):
         url = "https://preview.example/auth/connect-token"
         response_body = io.BytesIO(b"error response")
