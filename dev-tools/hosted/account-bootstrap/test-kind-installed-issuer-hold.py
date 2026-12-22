@@ -14,15 +14,20 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 
-from kind_installed_issuer_hold import (IssuerDeploymentObservation, IssuerStorageMember,
-    issuer_completion_digest, read_issuer_completion, seal_issuer_hold)
-import kind_installed_issuer_storage
-from kind_installed_issuer_layout import installed_issuer_layout
-from kind_login_coordination_hold import private_coordination_socket
 import kind_coordination_native
+import kind_installed_issuer_storage
 import kind_live_coordination_owner
 import kind_native_backing
 import kind_serial_hold
+from kind_installed_issuer_hold import (
+    IssuerDeploymentObservation,
+    IssuerStorageMember,
+    issuer_completion_digest,
+    read_issuer_completion,
+    seal_issuer_hold,
+)
+from kind_installed_issuer_layout import installed_issuer_layout
+from kind_login_coordination_hold import private_coordination_socket
 
 
 def _uid(number):
@@ -96,19 +101,21 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                 endpoint = Mock()
                 calls = []
 
-                def read():
+                def read(calls=calls, expire_on=expire_on, clock=clock):
                     calls.append(kind_serial_hold.current_read_seconds(50))
                     if len(calls) == expire_on:
                         clock[0] = 10
                     return _observation()
 
-                def seal(_terminal):
+                def seal(_terminal, endpoint=endpoint, read=read):
                     return seal_issuer_hold(endpoint, read_current=read, run="proof", namespace="dev",
                                            capability=capability, layout=layout)
 
-                with patch.object(kind_serial_hold.time, "monotonic", side_effect=lambda: clock[0]):
-                    with self.assertRaises(kind_serial_hold.TerminalHoldUnavailable):
-                        kind_serial_hold._check_post_open_clients(seal, None, 10, receiver, finished)
+                with (
+                    patch.object(kind_serial_hold.time, "monotonic", side_effect=lambda clock=clock: clock[0]),
+                    self.assertRaises(kind_serial_hold.TerminalHoldUnavailable),
+                ):
+                    kind_serial_hold._check_post_open_clients(seal, None, 10, receiver, finished)
                 self.assertEqual(calls, [10] * expire_on)
                 self.assertEqual(endpoint.publish_digest.call_count, int(expire_on == 3))
 
@@ -278,9 +285,11 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                 with patch("kind_installed_issuer_hold.read_issuer_completion", return_value=witness):
                     result = kind_installed_issuer_storage.read_committed_issuer(scope, 1)
                     self.assertEqual(result["owner_completion_digest"], witness)
-                with patch("kind_installed_issuer_hold.read_issuer_completion", return_value="sha256:" + "c" * 64):
-                    with self.assertRaises(RuntimeError):
-                        kind_installed_issuer_storage.read_committed_issuer(scope, 1)
+                with (
+                    patch("kind_installed_issuer_hold.read_issuer_completion", return_value="sha256:" + "c" * 64),
+                    self.assertRaises(RuntimeError),
+                ):
+                    kind_installed_issuer_storage.read_committed_issuer(scope, 1)
 
     def test_post_open_socket_watchdog_is_scoped_and_joins_a_racing_callback(self):
         receiver = Mock()
@@ -308,10 +317,9 @@ class InstalledIssuerHoldTest(unittest.TestCase):
         owned.shutdown.side_effect = lambda *_: events.append("interrupt")
 
         def read(_terminal):
-            with self.assertRaisesRegex(RuntimeError, "synthetic"):
-                with kind_serial_hold.bound_post_open_socket(owned):
-                    events.append("read")
-                    raise RuntimeError("synthetic")
+            with self.assertRaisesRegex(RuntimeError, "synthetic"), kind_serial_hold.bound_post_open_socket(owned):
+                events.append("read")
+                raise RuntimeError("synthetic")
             events.append("released")
 
         with (

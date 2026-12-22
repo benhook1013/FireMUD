@@ -1,9 +1,9 @@
 """Offline regression for the installed migration driver's bounded owner observations."""
 import hashlib
 import json
-from pathlib import Path
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID
 
@@ -76,10 +76,10 @@ class MigrationDriverDeadlineTest(unittest.TestCase):
             patch.object(driver, "_read_challenges", return_value=iter([challenge])),
             patch.object(driver, "_send_frame") as send,
             patch.object(driver.time, "monotonic", return_value=0),
+            self.assertRaisesRegex(TimeoutError, "synthetic observation timeout"),
         ):
-            with self.assertRaisesRegex(TimeoutError, "synthetic observation timeout"):
-                driver.run_fenced_migration(scope, "pod/postgres", initialization,
-                    require_fence=observers[0], observe_postgres=observers[1], observe_redis=observers[2])
+            driver.run_fenced_migration(scope, "pod/postgres", initialization,
+                require_fence=observers[0], observe_postgres=observers[1], observe_redis=observers[2])
         self.assertEqual(events, ["close", "terminate", "wait", "join"])
         send.assert_called_once_with(child.stdin, initialization)
         child.kill.assert_not_called()

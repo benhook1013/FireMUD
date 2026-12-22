@@ -611,10 +611,10 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
     from kind_coordination_tls import REDIS_PORT
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
+    from kind_serial_hold import post_open_read_seconds
     from kind_smoke_ingress import selected_pod
     from kind_smoke_scope import RetainedPod, port_forward
     from kind_smoke_world_hold import hold_installed_world
-    from kind_serial_hold import post_open_read_seconds
 
     root = scope.root
     pods_ready(scope, "pod/account-jwt-materializer")

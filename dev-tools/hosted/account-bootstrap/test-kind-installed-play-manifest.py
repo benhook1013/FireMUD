@@ -2417,9 +2417,9 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
                 tunnel = Mock()
                 tunnel.poll.return_value = None
                 events = []
-                verify = Mock(side_effect=lambda *_: events.append("verified"))
+                verify = Mock(side_effect=lambda *_, events=events: events.append("verified"))
 
-                def read_version(*_):
+                def read_version(*_, events=events, live_version=live_version):
                     events.append("version")
                     return live_version + "\n"
 
@@ -2428,7 +2428,7 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
                     patch.dict(sys.modules, {"kind_smoke_legacy_migration": SimpleNamespace(verify_runtime_migration=verify)}),
                     patch.object(migrations, "commands", return_value=(None, ["kubectl"], None)),
                     patch.object(migrations, "read_json", side_effect=(backing, {"owners": {}})),
-                    patch.object(migrations, "postgres_pod", side_effect=lambda *_: events.append("pod")),
+                    patch.object(migrations, "postgres_pod", side_effect=lambda *_, events=events: events.append("pod")),
                     patch.object(migrations, "bound_port", return_value=12345),
                     patch.object(migrations, "save_receipt", return_value="receipt") as receipt,
                     patch.object(migrations, "run", side_effect=read_version) as read,
@@ -2455,8 +2455,10 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
                     read.assert_called_once_with([
                         "kubectl", "exec", "postgres", "--", "psql", "-XqAt", "-U", "postgres",
                         "-d", "game_session_service", "-v", "ON_ERROR_STOP=1", "-c",
-                        "SELECT version FROM game_session_service.flyway_schema_history_game_session_service "
-                        "WHERE success ORDER BY installed_rank DESC LIMIT 1;",
+                        (
+                            "SELECT version FROM game_session_service.flyway_schema_history_game_session_service "
+                            "WHERE success ORDER BY installed_rank DESC LIMIT 1;"
+                        ),
                     ])
                     tunnel.terminate.assert_called_once()
                     tunnel.wait.assert_called_once_with(timeout=12)

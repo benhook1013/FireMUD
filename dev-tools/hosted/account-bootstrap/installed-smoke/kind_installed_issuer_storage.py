@@ -95,9 +95,10 @@ def provision_issuer_storage(scope):
 
 def read_committed_issuer(scope, seconds):
     """Read the owner completion witness, then independently reread matching SQL."""
-    from kind_installed_issuer_hold import issuer_completion_digest, read_issuer_completion
     from hashlib import md5, sha256
     from uuid import UUID
+
+    from kind_installed_issuer_hold import issuer_completion_digest, read_issuer_completion
 
     capability = (scope.root / "capability.json").read_bytes()
     capability_digest = sha256(capability).hexdigest()

@@ -12,7 +12,10 @@ from uuid import UUID, uuid4
 
 from kind_native_backing import require, run, write_private
 from kind_serial_hold import (
-    bound_post_open_socket, current_read_seconds, post_open_read_deadline, post_open_read_seconds,
+    bound_post_open_socket,
+    current_read_seconds,
+    post_open_read_deadline,
+    post_open_read_seconds,
 )
 
 
