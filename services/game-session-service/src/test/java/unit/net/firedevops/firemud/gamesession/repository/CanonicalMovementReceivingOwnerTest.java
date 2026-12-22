@@ -8,7 +8,6 @@ import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
 import java.util.UUID;
-import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
@@ -33,7 +32,6 @@ class CanonicalMovementReceivingOwnerTest {
   private final CanonicalWorldMovementClient world = mock(CanonicalWorldMovementClient.class);
   private final CanonicalMovementReceivingOwner receiver =
       new CanonicalMovementReceivingOwner(NAMESPACE, admissions, executor, planner, world);
-  private final Selector selector = mock(Selector.class);
   private final MovementBinding binding = mock(MovementBinding.class);
   private final CanonicalGameplayBindingIdentity identity =
       mock(CanonicalGameplayBindingIdentity.class);
@@ -47,8 +45,7 @@ class CanonicalMovementReceivingOwnerTest {
     ReflectionTestUtils.setField(installation, "transitionId", TRANSITION);
     ReflectionTestUtils.setField(
         installation, "worldRequest", CanonicalInitialPlayerLocationRequest.getDefaultInstance());
-    when(selector.bindingDecisionId()).thenReturn(TRANSITION);
-    when(admissions.readMovementBinding(selector, NAMESPACE, SESSION_DIGEST)).thenReturn(binding);
+    when(admissions.readMovementBinding(TRANSITION, NAMESPACE, SESSION_DIGEST)).thenReturn(binding);
     when(binding.identity()).thenReturn(identity);
     when(binding.requirePlacementRequest())
         .thenReturn(CanonicalInitialPlayerLocationRequest.getDefaultInstance());
@@ -62,7 +59,8 @@ class CanonicalMovementReceivingOwnerTest {
             binding, installation, "command-1", "north", NAMESPACE, planner, world))
         .thenReturn(receipt);
 
-    assertThat(receiver.execute(selector, SESSION_DIGEST, command, installation)).isSameAs(receipt);
+    assertThat(receiver.execute(TRANSITION, SESSION_DIGEST, command, installation))
+        .isSameAs(receipt);
   }
 
   @Test
@@ -85,7 +83,7 @@ class CanonicalMovementReceivingOwnerTest {
   }
 
   private void assertMoveRefused(AdmittedMove command) {
-    assertThatThrownBy(() -> receiver.execute(selector, SESSION_DIGEST, command, installation))
+    assertThatThrownBy(() -> receiver.execute(TRANSITION, SESSION_DIGEST, command, installation))
         .isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(executor, planner, world);
   }

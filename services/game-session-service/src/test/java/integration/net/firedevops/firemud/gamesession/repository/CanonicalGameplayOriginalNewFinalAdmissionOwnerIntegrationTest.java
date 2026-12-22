@@ -1483,22 +1483,31 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(observed.continuityExpiresAtMillis())
           .isEqualTo(actual.continuityExpiresAtMillis());
       assertThat(observed.canonicalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+      var transitionId = credential.selector().bindingDecisionId();
       var movementBinding =
-          activeReader.readMovementBinding(
-              credential.selector(), "test", actual.finalSessionSha256());
+          activeReader.readMovementBinding(transitionId, "test", actual.finalSessionSha256());
       assertThat(movementBinding.identity()).isEqualTo(source.candidate().bindingIdentity());
       assertThat(movementBinding.requirePlacementRequest())
           .isEqualTo(regionBinding.installation().worldRequest);
       assertThatThrownBy(
-              () -> activeReader.readMovementBinding(credential.selector(), "test", "0".repeat(64)))
+              () -> activeReader.readMovementBinding(transitionId, "test", "0".repeat(64)))
           .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
           .hasMessageContaining("same confirmed admission");
+      assertThatThrownBy(() ->
+              activeReader.readMovementBinding(
+                  UUID.randomUUID(), "test", actual.finalSessionSha256()))
+          .isInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessage("Original NEW transition is unavailable");
       var expiredReader =
           reader(
               Clock.fixed(
                   Instant.ofEpochMilli(actual.continuityExpiresAtMillis()), ZoneOffset.UTC));
       assertThatThrownBy(
               () -> expiredReader.readActualOriginalFinalAdmission(credential.selector(), "test"))
+          .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessage("Finalized original admission is outside its retained current time bounds");
+      assertThatThrownBy(() ->
+              expiredReader.readMovementBinding(transitionId, "test", actual.finalSessionSha256()))
           .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
           .hasMessage("Finalized original admission is outside its retained current time bounds");
       assertThat(
