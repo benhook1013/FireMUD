@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import http.client
 import ipaddress
 import json
 import math
 import os
+import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -320,6 +323,76 @@ class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _HTTPResponseBudget:
+    """An absolute response-read budget, not a DNS, connect or request-write deadline."""
+
+    def __init__(self, timeout: float):
+        self.deadline = time.monotonic() + timeout
+        self.timer: threading.Timer | None = None
+
+    def check(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("HTTP response deadline expired")
+
+    def register(self, transport: socket.socket) -> None:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP response deadline expired")
+        self.timer = threading.Timer(remaining, self._interrupt, args=(transport,))
+        self.timer.daemon = True
+        self.timer.start()
+
+    @staticmethod
+    def _interrupt(transport: socket.socket) -> None:
+        # Wake the reading thread; it owns and closes the response body.
+        try:
+            transport.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+
+
+class _BudgetedResponseHandler:
+    def __init__(self, budget: _HTTPResponseBudget):
+        super().__init__()
+        self.budget = budget
+
+    def do_open(self, connection_factory, request, **kwargs):
+        def make_connection(*args, **options):
+            connection = connection_factory(*args, **options)
+            make_response = connection.response_class
+
+            def response_class(transport, *args, **options):
+                self.budget.register(transport)
+                return make_response(transport, *args, **options)
+
+            # Arm only for origin response parsing; request() may open a proxy tunnel.
+            get_response = connection.getresponse
+
+            def getresponse(*args, **options):
+                connection.response_class = response_class
+                try:
+                    return get_response(*args, **options)
+                finally:
+                    connection.response_class = make_response
+
+            connection.getresponse = getresponse
+            return connection
+
+        return super().do_open(make_connection, request, **kwargs)
+
+
+class _BudgetedHTTPHandler(_BudgetedResponseHandler, urllib.request.HTTPHandler):
+    pass
+
+
+class _BudgetedHTTPSHandler(_BudgetedResponseHandler, urllib.request.HTTPSHandler):
+    pass
+
+
 def _read_http_body(response: Any) -> tuple[bytes, bool]:
     # Socket timeouts bound stalls, not bytes; the sentinel independently caps
     # memory use and JSON input while allowing an exactly-at-limit response.
@@ -336,28 +409,40 @@ def _default_http_request(
 ) -> HttpResponse:
     body = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=body, method=method, headers=dict(headers))
-    opener = urllib.request.build_opener(_RejectRedirectHandler())
+    budget = _HTTPResponseBudget(timeout)
+    opener = urllib.request.build_opener(
+        _RejectRedirectHandler(),
+        _BudgetedHTTPHandler(budget),
+        _BudgetedHTTPSHandler(budget),
+    )
     try:
-        with opener.open(request, timeout=timeout) as response:
-            response_body, oversized = _read_http_body(response)
-            if oversized:
-                raise HostedWebSocketPlayableSmokeError(
-                    f"{method} returned HTTP {response.status} with a response body exceeding "
-                    f"{MAX_HTTP_RESPONSE_BYTES} bytes"
-                )
-            return HttpResponse(
-                response.status,
-                dict(response.headers.items()),
-                response_body,
-            )
-    except urllib.error.HTTPError as exc:
         try:
-            response_body, _ = _read_http_body(exc)
-            return HttpResponse(exc.code, dict(exc.headers.items()), response_body)
-        finally:
-            exc.close()
-    except (OSError, urllib.error.URLError) as exc:
+            with opener.open(request, timeout=timeout) as response:
+                response_body, oversized = _read_http_body(response)
+                budget.check()
+                if oversized:
+                    raise HostedWebSocketPlayableSmokeError(
+                        f"{method} returned HTTP {response.status} with a response body exceeding "
+                        f"{MAX_HTTP_RESPONSE_BYTES} bytes"
+                    )
+                return HttpResponse(
+                    response.status,
+                    dict(response.headers.items()),
+                    response_body,
+                )
+        except urllib.error.HTTPError as exc:
+            try:
+                response_body, _ = _read_http_body(exc)
+                budget.check()
+                return HttpResponse(exc.code, dict(exc.headers.items()), response_body)
+            finally:
+                exc.close()
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+        if time.monotonic() >= budget.deadline:
+            raise HostedWebSocketPlayableSmokeError(f"{method} HTTP response deadline expired") from exc
         raise HostedWebSocketPlayableSmokeError(f"{method} transport failed: {exc.__class__.__name__}") from exc
+    finally:
+        budget.close()
 
 
 def _request(
