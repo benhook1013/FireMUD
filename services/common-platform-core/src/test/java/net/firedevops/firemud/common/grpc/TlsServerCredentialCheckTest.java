@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateNotYetValidException;
@@ -137,6 +138,30 @@ class TlsServerCredentialCheckTest {
     assertDoesNotThrow(() ->
         TlsServerCredentialCheck.requireUsable(
             Path.of(credentials.getCertChain()), Path.of(credentials.getPrivateKey())));
+  }
+
+  @Test
+  void misorderedCertificateChainIsRejectedBeforeListenerStartup(@TempDir Path directory)
+      throws Exception {
+    var credentials =
+        LoopbackMtlsTestPki.serverChainProperties(
+            directory, Duration.ofDays(-1), Duration.ofDays(1), Duration.ofDays(3));
+    Path key = Path.of(credentials.getPrivateKey());
+    Path ordered = Path.of(credentials.getCertChain());
+    assertDoesNotThrow(() -> TlsServerCredentialCheck.requireUsable(ordered, key));
+    String[] certificates = Files.readString(ordered).split("(?=-----BEGIN CERTIFICATE-----)");
+    assertEquals(3, certificates.length);
+    Path misordered =
+        Files.writeString(
+            directory.resolve("misordered.crt"),
+            certificates[1] + certificates[0] + certificates[2]);
+
+    SSLException failure =
+        assertThrows(
+            SSLException.class, () -> TlsServerCredentialCheck.requireUsable(misordered, key));
+    assertEquals(
+        "TLS server certificate and private key are not a usable pair", failure.getMessage());
+    assertNotNull(failure.getCause());
   }
 
   private static CommonGrpcClientProperties credentials(
