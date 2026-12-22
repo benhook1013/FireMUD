@@ -1617,6 +1617,21 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var holds = fixture.holds();
     var holdRequest = fixture.holdRequest();
     var lifecycleRequest = fixture.lifecycleRequest();
+    var association = fixture.association();
+    long worldInstanceId = association.worldInstanceId();
+    String activationRead =
+        """
+        SELECT world_instance_id, canonical_game_instance_id, fixture_binding_sha256,
+               expected_lifecycle_epoch, result_lifecycle_epoch, result_row_version
+        FROM world_run_owned_fixture_activation WHERE world_instance_id = ?
+        """;
+    var activation = dsl.fetchSingle(activationRead, worldInstanceId);
+    assertThat(activation.get("canonical_game_instance_id", UUID.class))
+        .isEqualTo(holdRequest.canonicalGameInstanceId());
+    assertThat(activation.get("expected_lifecycle_epoch", Long.class))
+        .isEqualTo(association.runOwnedFixture().preparingLifecycleEpoch());
+    assertThat(activation.get("result_lifecycle_epoch", Long.class))
+        .isEqualTo(holdRequest.activeLifecycleEpoch());
 
     var hold = holds.acquire(holdRequest, lifecycleRequest);
     assertThat(
@@ -1713,6 +1728,25 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?",
                 hold.holdId()))
         .isEqualTo(rowVersion);
+
+    assertThat(dsl.fetchSingle(activationRead, worldInstanceId).intoMap())
+        .isEqualTo(activation.intoMap());
+    var active =
+        dsl.fetchSingle(
+            """
+            SELECT status, canonical_game_instance_id, run_owned_fixture_binding_sha256,
+                   lifecycle_epoch, row_version FROM world_instance WHERE id = ?
+            """,
+            worldInstanceId);
+    assertThat(active.get("status", String.class)).isEqualTo("ACTIVE");
+    assertThat(active.get("canonical_game_instance_id", UUID.class))
+        .isEqualTo(activation.get("canonical_game_instance_id", UUID.class));
+    assertThat(active.get("run_owned_fixture_binding_sha256", String.class))
+        .isEqualTo(activation.get("fixture_binding_sha256", String.class));
+    assertThat(active.get("lifecycle_epoch", Long.class))
+        .isEqualTo(activation.get("result_lifecycle_epoch", Long.class));
+    assertThat(active.get("row_version", Long.class))
+        .isEqualTo(activation.get("result_row_version", Long.class));
   }
 
   private record FixtureScan(
