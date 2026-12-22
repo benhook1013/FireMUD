@@ -34,6 +34,7 @@ class LogEventServiceImplTest {
   private static final String AUDIT_EVENT_ID = "d2719d4f-3b2a-4f64-a994-0f9ccdfdd2b3";
   private static final UUID RECEIPT_ID = UUID.fromString("c0c1f03b-31b7-4281-aaf8-2d66f29e8770");
   private static final long LOG_EVENT_ID = 192L;
+  private static final UUID TENANT_UUID = UUID.fromString("ceb1270a-5305-4fc5-a0cc-487940388916");
 
   private final AccountAuditReceiptRepository repository =
       Mockito.mock(AccountAuditReceiptRepository.class);
@@ -57,7 +58,14 @@ class LogEventServiceImplTest {
 
   @Test
   void exactRetryReturnsOriginalReceiptAsDuplicate() {
-    CreateLogEventRequest request = request(AccountAuditScope.TENANT, 42L, Instant.EPOCH, "{}");
+    assertExactRetry(AccountAuditScope.TENANT, 1, 42L, null);
+    assertExactRetry(AccountAuditScope.TENANT, 2, null, TENANT_UUID);
+  }
+
+  private void assertExactRetry(
+      AccountAuditScope scope, int tenantIdentityVersion, Long tenantId, UUID tenantUuid) {
+    CreateLogEventRequest request =
+        request(scope, tenantIdentityVersion, tenantId, tenantUuid, Instant.EPOCH, "{}");
     AccountAuditReceipt receipt =
         receipt(request, request.payload().toByteArray(), "COMMITTED", "ACCEPTED");
     when(repository.insertIfAbsent(eq(request), any(UUID.class)))
@@ -67,9 +75,12 @@ class LogEventServiceImplTest {
 
     assertEquals(AccountAuditReceiptStatus.COMMITTED, result.status());
     assertEquals(AccountAuditReceiptOutcome.DUPLICATE, result.outcome());
-    assertEquals(42L, result.tenantId());
+    assertEquals(tenantIdentityVersion, result.tenantIdentityVersion());
+    assertEquals(tenantId, result.tenantId());
+    assertEquals(tenantUuid, result.tenantUuid());
     assertEquals(LOG_EVENT_ID, result.logEventId());
     assertEquals(RECEIPT_ID.toString(), result.receiptId());
+    verify(repository).insertIfAbsent(eq(request), any(UUID.class));
   }
 
   @Test
@@ -385,12 +396,22 @@ class LogEventServiceImplTest {
 
   private static CreateLogEventRequest request(
       AccountAuditScope scope, Long tenantId, Instant occurredAt, String payloadText) {
+    return request(scope, 1, tenantId, null, occurredAt, payloadText);
+  }
+
+  private static CreateLogEventRequest request(
+      AccountAuditScope scope,
+      int tenantIdentityVersion,
+      Long tenantId,
+      UUID tenantUuid,
+      Instant occurredAt,
+      String payloadText) {
     ByteString payload = ByteString.copyFrom(payloadText, StandardCharsets.UTF_8);
     return new CreateLogEventRequest(
         scope,
-        1,
+        tenantIdentityVersion,
         tenantId,
-        null,
+        tenantUuid,
         AUDIT_EVENT_ID,
         "account-service",
         "ACCOUNT_REGISTERED",
@@ -464,9 +485,9 @@ class LogEventServiceImplTest {
         LOG_EVENT_ID,
         RECEIPT_ID,
         request.scope().databaseValue(),
-        1,
+        request.tenantIdentityVersion(),
         request.tenantId(),
-        null,
+        request.tenantUuid(),
         request.auditEventId(),
         request.producerService(),
         request.eventType(),
