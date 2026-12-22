@@ -4,6 +4,7 @@ import os
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Event, Timer
 
@@ -14,11 +15,18 @@ _CURRENT_DEADLINE = ContextVar("fixture_current_owner_deadline", default=None)
 _POST_OPEN_RECEIVER = ContextVar("fixture_post_open_receiver", default=None)
 
 
+def post_open_read_deadline():
+    context = _POST_OPEN_RECEIVER.get()
+    return context[0] if context is not None else None
+
+
 def current_read_deadline():
-    return _CURRENT_DEADLINE.get()
+    deadlines = [value for value in (_CURRENT_DEADLINE.get(), post_open_read_deadline()) if value is not None]
+    return min(deadlines) if deadlines else None
 
 
 def current_read_seconds(cap):
+    cap = post_open_read_seconds(cap)
     deadline = current_read_deadline()
     if deadline is None:
         return cap
@@ -62,6 +70,25 @@ def post_open_read_seconds(cap):
     return min(cap, remaining)
 
 
+def bind_post_open_owner_read(read):
+    """Carry the exact receiver lifetime into subsequent owner-reader threads."""
+    context = _POST_OPEN_RECEIVER.get()
+    if context is None:
+        return read
+
+    def bounded_read(*args, **kwargs):
+        token = _POST_OPEN_RECEIVER.set(context)
+        try:
+            post_open_read_seconds(float("inf"))
+            result = read(*args, **kwargs)
+            post_open_read_seconds(float("inf"))
+            return result
+        finally:
+            _POST_OPEN_RECEIVER.reset(token)
+
+    return bounded_read
+
+
 def _check_post_open_clients(callback, terminal, deadline, receiver, finished):
     token = _POST_OPEN_RECEIVER.set((deadline, receiver))
     try:
@@ -76,6 +103,27 @@ def _interrupt(connection):
         connection.shutdown(socket.SHUT_RDWR)
     except OSError:
         pass
+
+
+@contextmanager
+def bound_post_open_socket(connection):
+    """Interrupt only this owned socket at the absolute post-OPEN deadline."""
+    if post_open_read_deadline() is None:
+        yield
+        return
+    if connection is None:
+        raise TerminalHoldUnavailable("no owned socket for post-OPEN deadline")
+    remaining = post_open_read_seconds(float("inf"))
+    timer = Timer(remaining, _interrupt, args=(connection,))
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        # Cancellation alone can race an already-started callback. Join before
+        # the caller releases this exact socket so no late callback escapes.
+        timer.cancel()
+        timer.join()
 
 
 def serve_until_terminal(path, hold, *, operation_id, digest, verify_terminal, total_seconds=120, idle_seconds=5):

@@ -304,6 +304,17 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
                 + "JOIN room_instance r ON r.id=m.runtime_row_id "
                 + "JOIN region_instance ri ON ri.id=r.region_instance_id "
                 + "JOIN zone_instance zi ON zi.id=r.zone_instance_id "
+                + "JOIN world_canonical_instance_topology_identity zone_mapping "
+                + "ON zone_mapping.world_instance_id=m.world_instance_id "
+                + "AND zone_mapping.canonical_game_instance_id=m.canonical_game_instance_id "
+                + "AND zone_mapping.family='ZONE' AND zone_mapping.runtime_row_id=zi.id "
+                + "AND zone_mapping.runtime_identity=zi.canonical_zone_instance_id "
+                + "AND zone_mapping.template_private_row_key=zi.template_zone_id "
+                + "JOIN world_canonical_instance_topology_identity region_mapping "
+                + "ON region_mapping.world_instance_id=m.world_instance_id "
+                + "AND region_mapping.canonical_game_instance_id=m.canonical_game_instance_id "
+                + "AND region_mapping.family='REGION' AND region_mapping.runtime_row_id=ri.id "
+                + "AND region_mapping.runtime_identity=ri.canonical_region_instance_id "
                 + "WHERE m.world_instance_id=? AND m.canonical_game_instance_id=? "
                 + "AND m.family='ROOM' AND m.template_id=? "
                 + "AND r.tenant_id=? AND r.game_instance_id=? "
@@ -321,7 +332,7 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
             keys.tenantId(),
             keys.gameInstanceId());
     if (room == null) {
-      throw invalid("Active run-owned fixture lacks its exact mapped scoped starter room");
+      throw invalid("Active fixture lacks its exact mapped starter room, zone, or region");
     }
     Long roomId = room.get("runtime_room_instance_id", Long.class);
     Long templateRowId = room.get("template_private_row_key", Long.class);

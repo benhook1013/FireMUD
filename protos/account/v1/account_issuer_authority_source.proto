@@ -5,8 +5,8 @@ package account.v1;
 option java_package = "net.firedevops.firemud.account.v1";
 option java_multiple_files = true;
 
-// Source-only, unregistered owner read. The receiving Account service authenticates the exact
-// same-namespace Game Session mTLS peer before opening its issuer-source snapshot.
+// Private issuer source reads. Account authenticates the exact same-namespace Game Session
+// mTLS workload before opening its bounded issuer-source snapshot.
 service AccountIssuerAuthoritySourceService {
   rpc ReadCurrentIssuerAuthoritySource(ReadCurrentIssuerAuthoritySourceRequest)
       returns (AccountIssuerAuthoritySourceSnapshot);

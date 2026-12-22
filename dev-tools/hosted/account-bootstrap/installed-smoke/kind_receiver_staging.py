@@ -4,6 +4,15 @@ import time
 from collections import Counter
 from copy import deepcopy
 
+_POD_FAILURE_REASONS = frozenset((
+    "DeadlineExceeded", "Evicted", "NodeLost", "Preempted", "Shutdown",
+    "UnexpectedAdmissionError",
+))
+_SCHEDULING_REASONS = frozenset(("SchedulingGated", "Unschedulable"))
+_CONTAINER_TERMINATION_REASONS = frozenset((
+    "Completed", "ContainerCannotRun", "Error", "OOMKilled", "StartError",
+))
+
 
 def _controller_uid(obj, kind):
     references = [item for item in obj["metadata"].get("ownerReferences", []) if item.get("controller")]
@@ -61,6 +70,7 @@ def _receiver_lifecycle_evidence(replica_set, pods):
         revision = "unknown"
 
     states = Counter()
+    failures = Counter()
     for pod in pods:
         deleting = bool(pod["metadata"].get("deletionTimestamp"))
         status = pod.get("status")
@@ -75,14 +85,42 @@ def _receiver_lifecycle_evidence(replica_set, pods):
         ] if isinstance(conditions, list) else []
         readiness = ready[0] if len(ready) == 1 and ready[0] in ("True", "False", "Unknown") else "unknown"
         states[phase, readiness, deleting] += 1
+        reason = status.get("reason")
+        if isinstance(reason, str) and reason in _POD_FAILURE_REASONS:
+            failures[f"{phase}/PodReason={reason}"] += 1
+        for condition in conditions if isinstance(conditions, list) else ():
+            if (isinstance(condition, dict) and condition.get("type") == "PodScheduled"
+                    and condition.get("status") == "False"):
+                reason = condition.get("reason")
+                if isinstance(reason, str) and reason in _SCHEDULING_REASONS:
+                    failures[f"{phase}/SchedulingReason={reason}"] += 1
+        for key in ("initContainerStatuses", "containerStatuses"):
+            containers = status.get(key)
+            for container in containers if isinstance(containers, list) else ():
+                if not isinstance(container, dict):
+                    continue
+                for source in ("state", "lastState"):
+                    state = container.get(source)
+                    terminated = state.get("terminated") if isinstance(state, dict) else None
+                    if not isinstance(terminated, dict):
+                        continue
+                    reason = terminated.get("reason")
+                    exit_code = terminated.get("exitCode")
+                    reason = (reason if isinstance(reason, str) and reason in _CONTAINER_TERMINATION_REASONS
+                              else "unknown")
+                    exit_code = exit_code if type(exit_code) is int and 0 <= exit_code <= 255 else "unknown"
+                    failures[f"{phase}/{key}/{source}={reason}/exit={exit_code}"] += 1
     summary = ",".join(
         f"{phase}/Ready={ready}/deleting={str(deleting).lower()}:{count}"
         for (phase, ready, deleting), count in sorted(states.items())
     )
-    return (
+    result = (
         f"candidates={len(pods)} replicaSets=1 revision={revision} "
         f"ownership=exact-deployment-and-replicaset states=[{summary}]"
     )
+    if failures:
+        result += " details=[" + ",".join(f"{failure}:{count}" for failure, count in sorted(failures.items())) + "]"
+    return result
 
 class InitialReceiverStage:
     """Resolve the one exact fresh receiver, before a Pod has been pinned."""
@@ -165,7 +203,8 @@ class InitialReceiverStage:
             self.wait_reason = f"waiting for {terminating} same-ReplicaSet terminating receiver(s)"
             return None
         if not running_cohort or running_cohort[0]["status"].get("phase") != "Running":
-            self.wait_reason = "exact receiver Pod is not Running"
+            evidence = _receiver_lifecycle_evidence(replica_set, running_cohort)
+            self.wait_reason = f"exact receiver Pod is not Running; {evidence}"
             return None
         [pod] = running_cohort
         return deployment, pod

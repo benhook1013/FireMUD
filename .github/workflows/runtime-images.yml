@@ -2030,6 +2030,7 @@ jobs:
         id: runtime-images-build
         env:
           MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
+          FIREMUD_BUILD_MIGRATION_DRIVER: ${{ github.event_name == 'pull_request' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         run: |
           set -euo pipefail
           bash ./dev-tools/build-local-smoke-images.sh "$MERGE_SHA"
@@ -2299,6 +2300,8 @@ jobs:
             ${{ runner.temp }}/firemud-installed-smoke/first-open-terminal-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/catalog-provenance-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/held-player-smoke-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/postgres-installation-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/game-session/first-open-runtime-role.json
             ${{ runner.temp }}/firemud-installed-smoke/first-open-termination-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/smoke-cleanup-receipt.json
           if-no-files-found: ignore

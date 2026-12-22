@@ -4,12 +4,19 @@ import http.client
 import json
 import ssl
 from base64 import b64decode
+from dataclasses import replace
+from hashlib import sha256
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from kind_native_backing import require, run
-from kind_serial_hold import current_read_seconds
+from kind_native_backing import require, run, write_private
+from kind_serial_hold import (
+    bound_post_open_socket,
+    current_read_seconds,
+    post_open_read_deadline,
+    post_open_read_seconds,
+)
 
 
 def _api_client(scope):
@@ -50,20 +57,81 @@ def _api_client(scope):
 
 def _dry_run(client, probe):
     port, context = client
-    connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=5)
+    connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=post_open_read_seconds(5))
     try:
-        connection.request(
-            "POST",
-            "/api/v1/namespaces/dev/configmaps?dryRun=All",
-            body=json.dumps(probe),
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-        )
-        response = connection.getresponse()
-        payload = response.read(65537)
-        require(len(payload) <= 65536 and response.status == 403, "Installed fence did not deny the server dry-run")
-        return json.loads(payload)
+        # Post-OPEN only: connect with the capped timeout, then interrupt the
+        # exact connected socket at the receiver deadline even during trickle.
+        bound_socket = None
+        if post_open_read_deadline() is not None:
+            connection.timeout = post_open_read_seconds(5)
+            connection.connect()
+            bound_socket = connection.sock
+            require(bound_socket is not None, "Installed fence response lost its bounded socket")
+        with bound_post_open_socket(bound_socket):
+            connection.request(
+                "POST",
+                "/api/v1/namespaces/dev/configmaps?dryRun=All",
+                body=json.dumps(probe),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            if bound_socket is not None:
+                bound_socket.settimeout(post_open_read_seconds(5))
+            response = connection.getresponse()
+            if bound_socket is not None:
+                bound_socket.settimeout(post_open_read_seconds(5))
+            payload = response.read(65537)
+            post_open_read_seconds(5)
+            require(len(payload) <= 65536 and response.status == 403, "Installed fence did not deny the server dry-run")
+            return json.loads(payload)
     finally:
         connection.close()
+
+
+def _configuration_digest(protection, current):
+    configuration = json.dumps(
+        {
+            "deployment": protection.scope.protected_binding_id,
+            "generation": protection.generation,
+            "primary": dict(current.native.primary_configuration),
+            "replica": dict(current.native.replica_configuration),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    return "sha256:" + sha256(configuration).hexdigest()
+
+
+def read_installed_issuer_deployment(scope, owner, registry_digest):
+    """Recheck the actual retained Pods, TLS, config, AOF and exact volume incarnations."""
+    from kind_installed_issuer_hold import IssuerDeploymentObservation, IssuerStorageMember
+
+    require(owner.issuer_ops_digest is not None, "Issuer ops policy has no verified observation")
+    current = owner.read_verified_current()
+    members = []
+    for name, redis_run_id in (
+        ("redis-coord", current.native.primary_run_id),
+        ("redis-coord-replica", current.native.replica_run_id),
+    ):
+        pin = owner.members[name]
+        device, inode = pin.backing_identity
+        aof_path = pin.backing_path + "/appendonlydir"
+        metadata = run(
+            scope.dock + ["stat", "-c", "%F:%d:%i:%u:%g", aof_path],
+            timeout=current_read_seconds(5),
+        ).strip().split(":")
+        require(len(metadata) == 5 and metadata[0] == "directory" and metadata[-2:] == ["999", "999"],
+                "The retained Redis AOF directory is not on the expected owner backing")
+        members.append(IssuerStorageMember(
+            pin.pod_uid, pin.container_id, redis_run_id, pin.claim.volume_uid, pin.claim.claim_uid,
+            device, inode, int(metadata[1]), int(metadata[2]),
+        ))
+    owner.require_exclusion()
+    return IssuerDeploymentObservation(
+        owner.protection.scope.protected_binding_id, owner.protection.generation, owner.node_uid,
+        owner.transport.image, tuple(members), owner.issuer_ops_digest,
+        _configuration_digest(owner.protection, current),
+        "sha256:" + owner.retained_aof.readback_sha256, registry_digest,
+    )
 
 
 def build_coordination_owner(
@@ -78,6 +146,7 @@ def build_coordination_owner(
     primary_forward_port,
     replica_forward_port,
     require_exclusion,
+    migration_redis_run_id,
     owner_images=None,
 ):
     """Bind observations after terminal LOGIN and hold custody through final delivery.
@@ -120,7 +189,7 @@ def build_coordination_owner(
             pod["status"]["containerStatuses"][0]["containerID"] == member.container_id,
             "Redis container changed before owner dispatch",
         )
-    retained = native.capture_retained_aof(dispatch_epoch)
+    retained = native.capture_retained_aof(dispatch_epoch, migration_redis_run_id)
     held()
 
     def owned_backing(path):
@@ -173,4 +242,33 @@ def build_coordination_owner(
         owned_backing,
         owner_images,
     )
+    if installation.transport.installed_issuer_bootstrap:
+        owner()
+        digest = native.verify_installed_ops_policy(retained)
+        current = owner.read_verified_current()
+        # This receipt contains native deployment facts for the issuer consumer. It carries
+        # no application credential, authority decision or replacement permission.
+        write_private(
+            scope.artifacts / "installed-issuer-coordination-observation.json",
+            json.dumps(
+                {
+                    "runId": run_scope.run_id,
+                    "namespaceUid": str(run_scope.namespace_uid),
+                    "deployment": run_scope.protected_binding_id,
+                    "fenceGeneration": protection.generation,
+                    "installedImage": installation.transport.image,
+                    "primaryPodUid": members["redis-coord"].pod_uid,
+                    "replicaPodUid": members["redis-coord-replica"].pod_uid,
+                    "primaryRedisRunId": retained.primary_run_id,
+                    "replicaRedisRunId": retained.replica_run_id,
+                    "opsPolicySha256": digest,
+                    "observedConfigurationSha256": _configuration_digest(protection, current),
+                    "aofProbeReadbackSha256": retained.readback_sha256,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+        held()
+        owner = replace(owner, issuer_ops_digest=digest)
     return owner
