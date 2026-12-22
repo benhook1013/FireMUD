@@ -891,9 +891,12 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         new DefaultExecuteListener() {
           @Override
           public void exception(ExecuteContext context) {
-            if (observeOverflow.get()
-                && context.sql() != null
-                && context.sql().contains("INSERT INTO game_session_capacity_evidence_charge")
+            if (!observeOverflow.get()) {
+              return;
+            }
+            String sql = context.sql();
+            if (sql != null
+                && sql.contains("INSERT INTO game_session_capacity_evidence_charge")
                 && context.sqlException() instanceof PSQLException failure) {
               assertThat(refusal.compareAndSet(null, failure)).isTrue();
             }

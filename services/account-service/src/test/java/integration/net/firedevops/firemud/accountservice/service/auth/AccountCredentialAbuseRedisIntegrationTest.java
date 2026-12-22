@@ -551,7 +551,7 @@ class AccountCredentialAbuseRedisIntegrationTest {
           byte[] controlValue = bytes("working-cluster-control");
           assertThat(connection.sync().set(controlKey, controlValue)).isEqualTo("OK");
           assertThat(connection.sync().get(controlKey)).containsExactly(controlValue);
-          assertThat(connection.sync().del(controlKey)).isEqualTo(1L);
+          assertThat(connection.sync().del(new byte[][] {controlKey})).isEqualTo(1L);
           assertThat(
                   service(policy(4_096), key, connection)
                       .admit(source("192.0.2.1"), "player@example.test")

@@ -17,12 +17,12 @@ import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.entitymanagement.v1.EntityManagementServiceGrpc.EntityManagementServiceBlockingStub;
 import net.firedevops.firemud.entitymanagement.v1.ListRoomEntitiesResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundResponse;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc.RunOwnedFixtureLookEntityServiceBlockingStub;
 import net.firedevops.firemud.gamelogic.service.impl.RunOwnedFixtureLookGrpcService;
-import net.firedevops.firemud.gamelogic.v1.LookResult;
 import net.firedevops.firemud.gamelogic.v1.ResolveRunOwnedFixtureLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRunOwnedFixtureLookResponse;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
@@ -30,6 +30,7 @@ import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomRequ
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.RoomSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.RunOwnedFixtureLookWorldServiceGrpc.RunOwnedFixtureLookWorldServiceBlockingStub;
+import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc.WorldManagementServiceBlockingStub;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -90,12 +91,15 @@ class RunOwnedFixtureLookGrpcServiceTest {
             .setExpectedRoomInstanceKey(room.getRoomInstanceId())
             .setPreferredLocale("en")
             .build();
+    String readFence =
+        room.getTenantId() + ":" + room.getGameInstanceId() + ":" + room.getRoomInstanceId();
     var snapshot =
         RoomSnapshot.newBuilder()
             .setTenantId(room.getTenantId())
             .setGameInstanceId(room.getGameInstanceId())
             .setRoomInstanceId(room.getRoomInstanceId())
             .setRoomName("Fixture room")
+            .setWorldSnapshotId(readFence)
             .build();
     var first =
         ReadRunOwnedFixtureLookRoomResponse.newBuilder()
@@ -118,7 +122,7 @@ class RunOwnedFixtureLookGrpcServiceTest {
         ReadRunOwnedFixtureGroundResponse.newBuilder()
             .setRoom(room)
             .setEmptyGroundVerified(outcome != Outcome.POPULATED_GROUND)
-            .setEntitySnapshotId("fixture-ground")
+            .setEntitySnapshotId(readFence)
             .build();
     when(world.withDeadlineAfter(2, TimeUnit.SECONDS)).thenReturn(world);
     when(entity.withDeadlineAfter(2, TimeUnit.SECONDS)).thenReturn(entity);
@@ -137,13 +141,15 @@ class RunOwnedFixtureLookGrpcServiceTest {
         ListRoomEntitiesResponse.newBuilder()
             .setEntitySnapshotId(ground.getEntitySnapshotId())
             .build();
-    var projected =
-        LookResult.newBuilder().setRoomInstance(room).setRoomName("Fixture room").build();
+    var ordinaryWorld = mock(WorldManagementServiceBlockingStub.class);
+    var ordinaryEntity = mock(EntityManagementServiceBlockingStub.class);
+    var projector =
+        new LookAggregationService(ordinaryWorld, ordinaryEntity, new LookResultRenderer());
     if (outcome == Outcome.SUCCESS) {
       when(look.project(snapshot, entities))
           .thenAnswer(ignored -> {
             calls.add("project");
-            return projected;
+            return projector.project(snapshot, entities);
           });
     }
 
@@ -164,13 +170,20 @@ class RunOwnedFixtureLookGrpcServiceTest {
     if (outcome == Outcome.SUCCESS) {
       assertThat(result.failure).isNull();
       assertThat(result.completed).isTrue();
-      assertThat(result.response.getLook()).isEqualTo(projected);
+      var projected = result.response.getLook();
+      assertThat(projected.getRoomInstance()).isEqualTo(room);
+      assertThat(projected.getRoomName()).isEqualTo("Fixture room");
+      assertThat(projected.getWorldSnapshotId()).isEqualTo(readFence);
+      assertThat(projected.getEntitySnapshotId()).isEqualTo(readFence);
+      assertThat(projected.getLookSnapshotId()).isEqualTo(readFence);
+      assertThat(projected.getEntitiesList()).isEmpty();
     } else {
       assertThat(result.failure).isEqualTo(Status.Code.FAILED_PRECONDITION);
       assertThat(result.completed).isFalse();
       assertThat(result.response).isNull();
       verifyNoInteractions(look);
     }
+    verifyNoInteractions(ordinaryWorld, ordinaryEntity);
   }
 
   @Test

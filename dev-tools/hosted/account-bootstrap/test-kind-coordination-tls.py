@@ -284,7 +284,12 @@ class CoordinationTransportTest(unittest.TestCase):
                 with self.subTest(principal=principal, mutation=mutation):
                     with self.assertRaises(ValueError) as failure:
                         self.render(uris={**URIS, principal: uri})
-                    self.assertNotIn("fixture%", str(failure.exception))
+                    message = str(failure.exception)
+                    for secret in (
+                        "fixture@account", "fixture%session", "fixture%40account", "fixture%25session",
+                    ):
+                        self.assertNotIn(secret, message)
+                    self.assertNotIn("fixture%", message)
                     self.assertIsNone(failure.exception.__cause__)
         with self.assertRaisesRegex(ValueError, "bounded"):
             self.render(command_timeout=1500)
