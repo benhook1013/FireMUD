@@ -742,12 +742,14 @@ assert not evaluate("'room!=hall' == 'room != hall'", "edited", None)
 
 
 def effective_group(group, action, base_ref, workflow_name="Required Gate", *,
-                    pr_number=42, push_branch=None, run_id="123", base_sha="a" * 40, head_sha="b" * 40):
+                    pr_number=42, push_branch=None, run_id="123", base_sha="a" * 40, head_sha="b" * 40,
+                    base_branch="develop"):
     values = {
         "github.event.changes.base.ref": repr(base_ref),
         "github.event.pull_request.number": repr("") if push_branch else repr(pr_number),
         "github.event.pull_request.base.sha": repr("" if push_branch else base_sha),
         "github.event.pull_request.head.sha": repr("" if push_branch else head_sha),
+        "github.event.pull_request.base.ref": repr("" if push_branch else base_branch),
         "github.event.action": repr(action),
         "github.event_name": repr("push" if push_branch else "pull_request"),
         "github.workflow": repr(workflow_name),
@@ -1102,16 +1104,20 @@ for workflow, (workflow_name, *_rest) in gates.items():
             ))
     if workflow != "runtime-images.yml":
         # Model a late old-base event arriving after the same-head retarget.
-        # GitHub cancels or replaces pending work by group, not event order.
+        # GitHub cancels or replaces pending work by group, not event order, so
+        # the old base branch must not share the retargeted comparison's group.
+        # Newer heads and base moves on the same branch share it and cancel.
         current = effective_group(group, "edited", "develop", workflow_name, base_sha="a" * 40, run_id="420")
-        late_old_base = effective_group(group, "synchronize", None, workflow_name, base_sha="c" * 40, run_id="421")
+        late_old_base = effective_group(group, "synchronize", None, workflow_name, base_sha="c" * 40,
+                                        base_branch="feature/parent", run_id="421")
         newer_head = effective_group(group, "synchronize", None, workflow_name, head_sha="d" * 40, run_id="422")
-        duplicate = effective_group(group, "reopened", None, workflow_name, run_id="423")
-        assert len({key.casefold() for key in (current, late_old_base, newer_head)}) == 3, workflow
-        assert current.casefold() == duplicate.casefold(), workflow
-        for incomplete in ({"base_sha": None}, {"head_sha": ""}, {"pr_number": 0}):
+        moved_base = effective_group(group, "synchronize", None, workflow_name, base_sha="e" * 40, run_id="423")
+        duplicate = effective_group(group, "reopened", None, workflow_name, run_id="424")
+        assert current.casefold() != late_old_base.casefold(), workflow
+        assert len({key.casefold() for key in (current, newer_head, moved_base, duplicate)}) == 1, workflow
+        for incomplete in ({"base_branch": None}, {"base_branch": ""}, {"pr_number": 0}):
             first, second = (effective_group(group, "synchronize", None, workflow_name, run_id=run_id, **incomplete)
-                             for run_id in ("424", "425"))
+                             for run_id in ("425", "426"))
             assert len({key.casefold() for key in (current, first, second)}) == 3, (workflow, incomplete)
     pr_group_owners = {}
     for action, base_ref in (("opened", None), ("synchronize", None), ("reopened", None),
@@ -1174,7 +1180,7 @@ assert concurrency_group_collisions([
 assert not concurrency_group_collisions([
     ("ci.yml", ("pr", 42), "required-pr-42"),
     ("ci.yml", ("pr", 42), "REQUIRED-PR-42"),
-]), "substantive events of the same exact PR comparison may share its concurrency group"
+]), "substantive events of the same PR and base branch may share its concurrency group"
 PY
 
 # shellcheck disable=SC2016 # Match the checked-in arithmetic assignment literally.
