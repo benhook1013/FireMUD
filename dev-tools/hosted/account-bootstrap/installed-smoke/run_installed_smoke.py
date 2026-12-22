@@ -591,7 +591,11 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     pods_ready(scope, "deployment/game-session-service")
 
     def matured_plan():
-        plan = capture_signer_plan(scope)
+        try:
+            plan = capture_signer_plan(scope)
+        except subprocess.TimeoutExpired:
+            print("Installed signer plan read timed out; waiting for fresh owner evidence.", file=sys.stderr)
+            return False
         return (
             plan
             and plan["validator_inventory_complete"]
