@@ -345,10 +345,10 @@ def prove_held_clients(scope, gateway, proxy, gs):
         issuer = wait_for(
             lambda: read_committed_issuer(scope, post_open_read_seconds(12)),
             post_open_read_seconds(80),
-            "the exact run-owned issuer OPEN",
+            "the completed exact run-owned issuer OPEN",
         )
         write_json(scope.root / "installed-issuer-open-receipt.json", issuer)
-        print("Installed run-owned issuer OPEN and physical partition readback verified.", file=sys.stderr)
+        print("Installed run-owned issuer completion and matching physical partition readback verified.", file=sys.stderr)
 
     # This read phase uses its existing independent bounded transport.
     post_open_read_seconds(10)
@@ -614,6 +614,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
     from kind_smoke_ingress import selected_pod
     from kind_smoke_scope import RetainedPod, port_forward
     from kind_smoke_world_hold import hold_installed_world
+    from kind_serial_hold import post_open_read_seconds
 
     root = scope.root
     pods_ready(scope, "pod/account-jwt-materializer")
@@ -653,8 +654,8 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 def require_exclusion():
                     # The custody hold revalidates World on each exchange before reading
                     # Coordination. Keep the Redis transport pins current independently.
-                    primary.require_current(scope)
-                    replica.require_current(scope)
+                    primary.require_current(scope, cap_timeout=post_open_read_seconds)
+                    replica.require_current(scope, cap_timeout=post_open_read_seconds)
 
                 return build_coordination_owner(
                     backing,

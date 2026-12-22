@@ -3,7 +3,10 @@ package net.firedevops.firemud.gamesession.repository;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import io.grpc.Deadline;
 import java.io.BufferedReader;
@@ -16,11 +19,14 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Duration;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.smoke.RunOwnedFixtureOwnerHoldClient.HeldRecord;
 import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap.Scope;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
@@ -71,6 +77,53 @@ class InstalledIssuerCoordinationPublisherTest {
               LUA_DIGEST);
 
   @TempDir Path directory;
+
+  @Test
+  void currentExchangeReceivesOnlyTheRemainingCallerBudget() throws Exception {
+    var hold = mock(HeldRecord.class);
+    var elapsed = new AtomicLong();
+    var deadline = Deadline.after(5, TimeUnit.SECONDS, ticker(elapsed));
+    elapsed.set(TimeUnit.SECONDS.toNanos(2));
+
+    InstalledIssuerCoordinationPublisher.requireCurrentWithin(hold, deadline);
+
+    verify(hold).requireCurrent(Duration.ofSeconds(3));
+  }
+
+  @Test
+  void refusesExpiredEvidenceEvenWhenTheOwnerAcknowledgesCurrent() throws Exception {
+    var hold = mock(HeldRecord.class);
+    var elapsed = new AtomicLong();
+    var deadline = Deadline.after(5, TimeUnit.SECONDS, ticker(elapsed));
+    elapsed.set(TimeUnit.SECONDS.toNanos(2));
+    doAnswer(
+            invocation -> {
+              elapsed.set(TimeUnit.SECONDS.toNanos(6));
+              return null;
+            })
+        .when(hold)
+        .requireCurrent(Duration.ofSeconds(3));
+
+    assertThatThrownBy(
+            () -> InstalledIssuerCoordinationPublisher.requireCurrentWithin(hold, deadline))
+        .isInstanceOf(IllegalStateException.class);
+    verify(hold).requireCurrent(Duration.ofSeconds(3));
+
+    var expired = mock(HeldRecord.class);
+    assertThatThrownBy(
+            () -> InstalledIssuerCoordinationPublisher.requireCurrentWithin(expired, deadline))
+        .isInstanceOf(IllegalStateException.class);
+    verifyNoInteractions(expired);
+  }
+
+  private static Deadline.Ticker ticker(AtomicLong elapsed) {
+    return new Deadline.Ticker() {
+      @Override
+      public long nanoTime() {
+        return elapsed.get();
+      }
+    };
+  }
 
   @Test
   void returnsOnlyPinnedTypedEvidenceWithOnlineCurrentAndCloseAcknowledgements() throws Exception {

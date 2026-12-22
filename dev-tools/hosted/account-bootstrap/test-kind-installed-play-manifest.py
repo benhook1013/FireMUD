@@ -2396,6 +2396,83 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
 
 
 class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
+    def test_verified_game_session_migration_reads_actual_version_before_receipt(self):
+        from types import SimpleNamespace
+
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        targets = {"game-session-service": ("game_session_service", "1074.1")}
+        backing = {"podUid": "fixture-pod", "gameSessionMigration": {"fixture": "verified"}}
+        for live_version in ("1074.1", "1074"):
+            with self.subTest(live_version=live_version):
+                tunnel = Mock()
+                tunnel.poll.return_value = None
+                events = []
+                verify = Mock(side_effect=lambda *_: events.append("verified"))
+
+                def read_version(*_):
+                    events.append("version")
+                    return live_version + "\n"
+
+                with (
+                    patch.dict(os.environ, {}, clear=True),
+                    patch.dict(sys.modules, {"kind_smoke_legacy_migration": SimpleNamespace(verify_runtime_migration=verify)}),
+                    patch.object(migrations, "commands", return_value=(None, ["kubectl"], None)),
+                    patch.object(migrations, "read_json", side_effect=(backing, {"owners": {}})),
+                    patch.object(migrations, "postgres_pod", side_effect=lambda *_: events.append("pod")),
+                    patch.object(migrations, "bound_port", return_value=12345),
+                    patch.object(migrations, "save_receipt", return_value="receipt") as receipt,
+                    patch.object(migrations, "run", side_effect=read_version) as read,
+                    patch.object(migrations.tempfile, "TemporaryFile", return_value=nullcontext(Mock())),
+                    patch.object(migrations.subprocess, "Popen", return_value=nullcontext(tunnel)),
+                    patch.object(migrations.subprocess, "run") as gradle,
+                ):
+                    if live_version == "1074.1":
+                        self.assertEqual("receipt", migrations.migrate_owners(
+                            Path("/fixture/repo"), Path("/fixture"), targets, "receipt.json",
+                        ))
+                        receipt.assert_called_once_with(Path("/fixture"), "receipt.json", {
+                            "ownerMigrations": {"game-session-service": "1074.1"},
+                            "postgresPodUid": "fixture-pod", "fresh": True,
+                        })
+                        self.assertEqual(events, ["pod", "pod", "verified", "version", "pod"])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "owner migration version differs: 1074"):
+                            migrations.migrate_owners(Path("/fixture/repo"), Path("/fixture"), targets, "receipt.json")
+                        receipt.assert_not_called()
+                        self.assertEqual(events, ["pod", "pod", "verified", "version"])
+                    gradle.assert_not_called()
+                    verify.assert_called_once_with(["kubectl"], backing["gameSessionMigration"], backing)
+                    read.assert_called_once_with([
+                        "kubectl", "exec", "postgres", "--", "psql", "-XqAt", "-U", "postgres",
+                        "-d", "game_session_service", "-v", "ON_ERROR_STOP=1", "-c",
+                        "SELECT version FROM game_session_service.flyway_schema_history_game_session_service "
+                        "WHERE success ORDER BY installed_rank DESC LIMIT 1;",
+                    ])
+                    tunnel.terminate.assert_called_once()
+                    tunnel.wait.assert_called_once_with(timeout=12)
+
+    def test_first_open_owner_bindings_require_exact_applied_version_and_pod(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            migrations = importlib.import_module("native_owner_migrations")
+        receipt = {
+            "ownerMigrations": {"game-session-service": "1074.1", "world-management-service": "1070.7"},
+            "postgresPodUid": "fixture-pod", "fresh": True,
+        }
+        raw = json.dumps(receipt).encode()
+        digest = "sha256:" + sha256(raw).hexdigest()
+        self.assertEqual(migrations.first_open_migration_bindings(raw, "fixture-pod"), [
+            {"name": "world-management-service", "version": "1070.7", "digest": digest},
+            {"name": "game-session-service", "version": "1074.1", "digest": digest},
+        ])
+        with self.assertRaisesRegex(ValueError, "differ from the installed PostgreSQL receipt"):
+            migrations.first_open_migration_bindings(raw, "wrong-pod")
+        receipt["ownerMigrations"]["game-session-service"] = "1074"
+        with self.assertRaisesRegex(ValueError, "differ from the installed PostgreSQL receipt"):
+            migrations.first_open_migration_bindings(json.dumps(receipt).encode(), "fixture-pod")
+
     def test_fixture_reserves_migration_time_inside_existing_total_cap(self):
         from types import SimpleNamespace
 

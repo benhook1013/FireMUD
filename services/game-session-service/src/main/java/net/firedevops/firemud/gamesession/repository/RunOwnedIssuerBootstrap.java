@@ -79,7 +79,7 @@ public final class RunOwnedIssuerBootstrap {
   }
 
   /** Ensures the owner has installed initial issuer OPEN for the exact fixture request. */
-  public CanonicalGameplayIssuerInstalledAnchor ensureOpen() {
+  public QualifiedOpen ensureOpen() {
     var publisher = sources.coordinationProvider().get();
     if (publisher == null) throw unavailable();
     var layout = sources.layout();
@@ -95,9 +95,41 @@ public final class RunOwnedIssuerBootstrap {
       var scripts =
           RedisScriptCatalog.fromContributions(
               List.of(new CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution()));
-      return CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
-              dsl, writer, scripts, layout, current)
-          .anchor();
+      var installed =
+          CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
+              dsl, writer, scripts, layout, current);
+      var original = installed.anchor();
+      // Even an ambiguous acknowledgment retry must independently revalidate the original
+      // frozen physical coverage; the retained anchor alone is historical installation evidence.
+      var partitionOwner =
+          new CanonicalGameplayIssuerBootstrapPartitionRedisOwner(writer, scripts, current);
+      var verified =
+          new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, current)
+              .verifyInstalledPhysicalCoverage(
+                  original.bootstrapOperationId(), original.bootstrapRequestId());
+      if (!original.exactAnchorDigest().equals(verified.exactAnchorDigest())) throw unavailable();
+      return new QualifiedOpen(
+          verified, installed.control().liveBarrierEpoch().toString(), coordination);
+    }
+  }
+
+  /** Returned only after the original held scope has successfully closed. */
+  public static final class QualifiedOpen {
+    private final CanonicalGameplayIssuerInstalledAnchor anchor;
+    private final String liveEpoch;
+    private final HeldCoordination coordination;
+
+    private QualifiedOpen(
+        CanonicalGameplayIssuerInstalledAnchor anchor,
+        String liveEpoch,
+        HeldCoordination coordination) {
+      this.anchor = anchor;
+      this.liveEpoch = liveEpoch;
+      this.coordination = coordination;
+    }
+
+    public void witness() {
+      coordination.witnessCompletion(anchor, liveEpoch);
     }
   }
 
@@ -206,6 +238,11 @@ public final class RunOwnedIssuerBootstrap {
   /** Owns the same qualified Redis deployment during the physical issuer operation. */
   public interface HeldCoordination extends ProtectedIssuerRedisSource, AutoCloseable {
     PinnedRedisClient writer();
+
+    default void witnessCompletion(
+        CanonicalGameplayIssuerInstalledAnchor anchor, String liveEpoch) {
+      throw unavailable();
+    }
 
     @Override
     void close();

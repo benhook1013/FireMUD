@@ -60,7 +60,11 @@ def absolute(path):
 
 
 def run(command, body=None, *, timeout=50):
-    result = subprocess.run(command, input=body, text=True, capture_output=True, timeout=timeout, check=False)
+    from kind_serial_hold import post_open_read_seconds
+
+    result = subprocess.run(command, input=body, text=True, capture_output=True,
+                            timeout=post_open_read_seconds(timeout), check=False)
+    post_open_read_seconds(timeout)
     require(not result.returncode, f"Scoped {command[0]} operation failed ({result.returncode})")
     return result.stdout
 

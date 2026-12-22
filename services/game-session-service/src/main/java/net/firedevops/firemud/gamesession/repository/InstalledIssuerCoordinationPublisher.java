@@ -12,6 +12,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotEvidence;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureOwnerHoldClient;
@@ -97,7 +98,7 @@ public final class InstalledIssuerCoordinationPublisher implements CoordinationP
         var incarnation =
             decode(hold.exactRecordBytes(), scope, authorizedLayoutDigest.substring(7));
         hold.requireCurrent();
-        return new LiveHold(hold, writer, scope.issuerId(), incarnation);
+        return new LiveHold(owner, hold, writer, scope, incarnation);
       } catch (IOException | RuntimeException invalid) {
         try (hold) {
           throw unavailable();
@@ -183,8 +184,23 @@ public final class InstalledIssuerCoordinationPublisher implements CoordinationP
     return new IllegalStateException("Held installed issuer Coordination evidence is unavailable");
   }
 
+  static void requireCurrentWithin(HeldRecord hold, Deadline deadline) {
+    long remaining = deadline.timeRemaining(TimeUnit.NANOSECONDS);
+    if (remaining <= 0) throw unavailable();
+    try {
+      hold.requireCurrent(Duration.ofNanos(remaining));
+    } catch (IOException invalid) {
+      throw unavailable();
+    }
+    if (deadline.isExpired()) throw unavailable();
+  }
+
   private record LiveHold(
-      HeldRecord hold, PinnedRedisClient redisWriter, String issuerId, Incarnation incarnation)
+      RunOwnedFixtureOwnerHoldClient owner,
+      HeldRecord hold,
+      PinnedRedisClient redisWriter,
+      Scope scope,
+      Incarnation incarnation)
       implements HeldCoordination {
     @Override
     @SuppressFBWarnings(
@@ -197,17 +213,41 @@ public final class InstalledIssuerCoordinationPublisher implements CoordinationP
 
     @Override
     public Incarnation readCurrent(String issuer, Deadline deadline) {
-      if (!issuerId.equals(issuer) || deadline == null || deadline.isExpired()) {
+      if (!scope.issuerId().equals(issuer) || deadline == null || deadline.isExpired()) {
         throw unavailable();
       }
-      requireCurrent();
-      if (deadline.isExpired()) throw unavailable();
+      requireCurrentWithin(hold, deadline);
       return incarnation;
     }
 
     private void requireCurrent() {
       try {
         hold.requireCurrent();
+      } catch (IOException invalid) {
+        throw unavailable();
+      }
+    }
+
+    @Override
+    public void witnessCompletion(CanonicalGameplayIssuerInstalledAnchor anchor, String liveEpoch) {
+      if (!scope.requestId().equals(anchor.bootstrapRequestId())
+          || !scope.issuerId().equals(anchor.issuerId())) {
+        throw unavailable();
+      }
+      try {
+        owner.acknowledgeIssuerCompletion(
+            String.join(
+                " ",
+                hold.confirmedCloseChallenge(),
+                anchor.bootstrapRequestId().toString(),
+                anchor.bootstrapOperationId().toString(),
+                liveEpoch,
+                anchor.exactAnchorDigest(),
+                anchor.layoutDescriptorDigest(),
+                anchor.incarnationDigest(),
+                anchor.partitionProofRootDigest(),
+                anchor.sourceCheckpointDigest(),
+                Objects.toString(anchor.sourceEventDigest(), "-")));
       } catch (IOException invalid) {
         throw unavailable();
       }

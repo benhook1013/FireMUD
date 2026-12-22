@@ -53,7 +53,7 @@ public final class RunOwnedFixtureFirstOpenDriver {
     try {
       var bootstrap = issuer.get();
       if (bootstrap == null) return;
-      bootstrap.ensureOpen();
+      bootstrap.ensureOpen().witness();
       issuerOpened.set(true);
       LOG.info("Run-owned fixture issuer OPEN committed");
     } catch (RuntimeException unavailable) {

@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from kind_coordination_live_readback import LiveRedisState, RetainedAofReceipt, expected_installed_configuration
 from kind_coordination_ops_policy import OPS_PRINCIPAL, AclDecision, verify_held_ops_acl
 from kind_coordination_tls import OWNER_PRINCIPAL, PRIMARY_HOST, REPLICA_HOST, CoordinationTransport, OwnerProbeInput
+from kind_serial_hold import bound_post_open_socket, post_open_read_deadline, post_open_read_seconds
 
 _MAX_REPLY = 64 * 1024
 
@@ -19,7 +20,12 @@ def _require(ok):
         raise ValueError("Protected fixture Redis native observation unavailable")
 
 
-def _read_reply(stream):
+def _cap_post_open_socket(connection):
+    if post_open_read_deadline() is not None:
+        connection.settimeout(post_open_read_seconds(5))
+
+
+def _read_reply(stream, connection=None):
     remaining = _MAX_REPLY
 
     def consume(size):
@@ -28,6 +34,8 @@ def _read_reply(stream):
         remaining -= size
 
     def frame(depth):
+        if connection is not None:
+            _cap_post_open_socket(connection)
         row = stream.readline(remaining + 1)
         consume(len(row))
         _require(2 < len(row) and row.endswith(b"\r\n"))
@@ -41,6 +49,8 @@ def _read_reply(stream):
             if size == -1:
                 return None
             consume(size + 2)
+            if connection is not None:
+                _cap_post_open_socket(connection)
             data = stream.read(size + 2)
             _require(len(data) == size + 2 and data.endswith(b"\r\n"))
             return data[:-2]
@@ -56,11 +66,14 @@ def _read_reply(stream):
 
 def _request(connection, stream, *arguments):
     items = [argument.encode("ascii") for argument in arguments]
+    _cap_post_open_socket(connection)
     connection.sendall(
         f"*{len(items)}\r\n".encode("ascii")
         + b"".join(f"${len(item)}\r\n".encode("ascii") + item + b"\r\n" for item in items),
     )
-    return _read_reply(stream)
+    response = _read_reply(stream, connection)
+    post_open_read_seconds(5)
+    return response
 
 
 def _read_info(connection, stream):
@@ -150,16 +163,18 @@ class CoordinationNativeProbe:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.load_verify_locations(cadata=ca_bytes.decode("ascii"))
         try:
-            with (
-                socket.create_connection(("127.0.0.1", port), timeout=5) as raw,
-                tls.wrap_socket(raw, server_hostname=host) as connection,
-                connection.makefile("rb") as stream,
-            ):
-                actual = connection.getpeercert(binary_form=True)
-                expected = (self.transport.redis_files if primary else self.transport.replica_files)["tls.crt"]
-                _require(actual == ssl.PEM_cert_to_DER_cert(expected.decode("ascii")))
-                _require(_request(connection, stream, "AUTH", OWNER_PRINCIPAL, password) == b"OK")
-                yield connection, stream, sha256(expected).hexdigest()
+            with socket.create_connection(("127.0.0.1", port), timeout=post_open_read_seconds(5)) as raw:
+                _cap_post_open_socket(raw)
+                with (
+                    tls.wrap_socket(raw, server_hostname=host) as connection,
+                    bound_post_open_socket(connection),
+                    connection.makefile("rb") as stream,
+                ):
+                    actual = connection.getpeercert(binary_form=True)
+                    expected = (self.transport.redis_files if primary else self.transport.replica_files)["tls.crt"]
+                    _require(actual == ssl.PEM_cert_to_DER_cert(expected.decode("ascii")))
+                    _require(_request(connection, stream, "AUTH", OWNER_PRINCIPAL, password) == b"OK")
+                    yield connection, stream, sha256(expected).hexdigest()
         except (OSError, UnicodeError, ValueError, KeyError):
             raise ValueError("Protected fixture Redis native observation unavailable") from None
 

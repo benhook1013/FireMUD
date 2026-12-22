@@ -11,7 +11,9 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from kind_native_backing import require, run, write_private
-from kind_serial_hold import current_read_seconds
+from kind_serial_hold import (
+    bound_post_open_socket, current_read_seconds, post_open_read_deadline, post_open_read_seconds,
+)
 
 
 def _api_client(scope):
@@ -52,18 +54,32 @@ def _api_client(scope):
 
 def _dry_run(client, probe):
     port, context = client
-    connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=5)
+    connection = http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=post_open_read_seconds(5))
     try:
-        connection.request(
-            "POST",
-            "/api/v1/namespaces/dev/configmaps?dryRun=All",
-            body=json.dumps(probe),
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-        )
-        response = connection.getresponse()
-        payload = response.read(65537)
-        require(len(payload) <= 65536 and response.status == 403, "Installed fence did not deny the server dry-run")
-        return json.loads(payload)
+        # Post-OPEN only: connect with the capped timeout, then interrupt the
+        # exact connected socket at the receiver deadline even during trickle.
+        bound_socket = None
+        if post_open_read_deadline() is not None:
+            connection.timeout = post_open_read_seconds(5)
+            connection.connect()
+            bound_socket = connection.sock
+            require(bound_socket is not None, "Installed fence response lost its bounded socket")
+        with bound_post_open_socket(bound_socket):
+            connection.request(
+                "POST",
+                "/api/v1/namespaces/dev/configmaps?dryRun=All",
+                body=json.dumps(probe),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            if bound_socket is not None:
+                bound_socket.settimeout(post_open_read_seconds(5))
+            response = connection.getresponse()
+            if bound_socket is not None:
+                bound_socket.settimeout(post_open_read_seconds(5))
+            payload = response.read(65537)
+            post_open_read_seconds(5)
+            require(len(payload) <= 65536 and response.status == 403, "Installed fence did not deny the server dry-run")
+            return json.loads(payload)
     finally:
         connection.close()
 

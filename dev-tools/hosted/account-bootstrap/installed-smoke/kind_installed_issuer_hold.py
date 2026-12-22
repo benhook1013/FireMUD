@@ -2,16 +2,20 @@
 
 import hashlib
 import json
+import os
 import re
+import socket
+import stat
+import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from kind_installation_hold import KindInstallationHold
+from kind_installation_hold import KindInstallationHold, publish_hold_digest
 from kind_installed_issuer_layout import installed_issuer_layout
 from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
-from kind_serial_hold import post_open_read_seconds
+from kind_serial_hold import bind_post_open_owner_read, post_open_read_seconds
 
 _SCHEMA = "firemud-kind-issuer-coordination-hold/v1"
 _REGISTRY = "run-owned-issuer-bootstrap-script-catalog/v1"
@@ -20,6 +24,103 @@ _SCRIPT = "game-session-issuer-bootstrap-partition-build"
 _ISSUER = "firemud-account-service"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _NATIVE_ID = re.compile(r"[0-9a-f]{40}\Z")
+_COMPLETION_FILE = "qualified-completion-digest"
+_COMPLETION_COMMAND = "ISSUER-COMPLETE"
+_COMPLETION_MAX = 800
+
+
+def issuer_completion_digest(capability_digest, fields):
+    """Bind the exact original owner tuple, not the transient CLOSE challenge."""
+    return _digest(("firemud:installed-issuer-completion/v1:" + capability_digest
+                    + ":" + " ".join(fields)).encode("ascii"))
+
+
+def read_issuer_completion(path):
+    """Read the same private, immutable owner witness without following aliases."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        _require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o400
+                 and info.st_uid == os.getuid() and os.path.samestat(info, path.lstat()))
+        raw = source.read(73)
+    _require(len(raw) == 72 and raw.endswith(b"\n"))
+    digest = raw[:-1].decode("ascii")
+    _require(_DIGEST.fullmatch(digest))
+    return digest
+
+
+class IssuerCompletionHold:
+    """Only the issuer socket accepts an explicit post-CLOSE completion command."""
+
+    def __init__(self, hold, require_current, capability_digest, request, layout_digest, witness_path):
+        self.hold = hold
+        self.require_current = require_current
+        self.capability_digest = capability_digest
+        self.request = request
+        self.layout_digest = layout_digest
+        self.witness_path = witness_path
+        self.last_close = None
+
+    @property
+    def uncertain(self):
+        return self.hold.uncertain
+
+    def confirmed_close(self, challenge):
+        self.last_close = challenge
+
+    def complete(self, line):
+        # The close challenge is never accepted as proof on its own. The owner explicitly
+        # sends this only after its independently qualified operation returns successfully.
+        fields = line.decode("ascii").removesuffix("\n").split(" ")
+        _require(line.endswith(b"\n") and len(fields) == 11 and fields[0] == _COMPLETION_COMMAND)
+        _, challenge, request, operation, epoch, anchor, layout, incarnation, partition, checkpoint, event = fields
+        _require(not self.uncertain and self.last_close is not None
+                 and challenge == self.last_close and re.fullmatch(r"[0-9a-f]{32}", challenge))
+        # Any attempted completion of the exact closed scope consumes its challenge.
+        # A refused or ambiguous retry must qualify a new scope and revalidate the original evidence.
+        self.last_close = None
+        _require(request == self.request and str(UUID(operation)) == operation and UUID(operation).int != 0
+                 and re.fullmatch(r"[1-9][0-9]{0,19}", epoch)
+                 and layout == self.layout_digest
+                 and all(_DIGEST.fullmatch(value) for value in (anchor, layout, incarnation, partition, checkpoint))
+                 and (event == "-" or _DIGEST.fullmatch(event)))
+        self.require_current()
+        digest = issuer_completion_digest(self.capability_digest, fields[2:])
+        try:
+            publish_hold_digest(self.witness_path, digest)
+        except FileExistsError:
+            _require(read_issuer_completion(self.witness_path) == digest)
+        directory = os.open(self.witness_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return digest
+
+    def serve(self, connection, *, idle_seconds, stop_admission=None):
+        connection.settimeout(idle_seconds)
+        try:
+            if connection.recv(1, socket.MSG_PEEK) != b"I":
+                self.last_close = None
+                self.hold.serve(connection, idle_seconds=idle_seconds, stop_admission=stop_admission,
+                                on_close=self.confirmed_close)
+                return
+            peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", peer)
+            _require(uid == os.getuid() and (stop_admission is None or not stop_admission.is_set()))
+            with connection.makefile("rb") as source:
+                line = source.readline(_COMPLETION_MAX + 1)
+                _require(len(line) <= _COMPLETION_MAX)
+                self.complete(line)
+            connection.sendall(b"OK ISSUER-COMPLETE\n")
+        except (OSError, RuntimeError, ValueError):
+            try:
+                connection.sendall(b"UNAVAILABLE\n")
+            except OSError:
+                pass
 
 
 def _require(condition):
@@ -134,8 +235,9 @@ class IssuerDeploymentObservation:
         return _encode(payload)
 
 
-def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layout):
+def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layout, witness_path=None):
     """Bind an immutable transcript and reread the exact owner facts throughout each lease."""
+    read_current = bind_post_open_owner_read(read_current)
     before = read_current()
     contents = before.exact_bytes(run, namespace, capability, layout)
     digest = _digest(contents)
@@ -148,7 +250,15 @@ def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layo
     require_current()
     endpoint.publish_digest(digest)
     require_current()
-    return KindInstallationHold(contents, digest, require_current)
+    hold = KindInstallationHold(contents, digest, require_current)
+    if witness_path is None:
+        return hold
+    capability_digest = _digest(capability)[7:]
+    request = str(UUID(bytes=hashlib.md5(
+        f"firemud:installed-issuer-bootstrap/v1:{capability_digest}".encode("ascii"),
+        usedforsecurity=False).digest(), version=3))
+    return IssuerCompletionHold(hold, require_current, capability_digest, request,
+                                _digest(layout), witness_path)
 
 
 @contextmanager
@@ -175,6 +285,7 @@ def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
             namespace=certificate_scope.namespace,
             capability=capability,
             layout=layout,
+            witness_path=directory / _COMPLETION_FILE,
         )
         with serve_coordination_during_play(endpoint, hold, exchange_seconds=int(post_open_read_seconds(90))):
             yield
