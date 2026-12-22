@@ -42,7 +42,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldDesignPublicationFence
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
@@ -790,8 +790,9 @@ class WorldDesignMutationServiceImplTest {
   }
 
   @ParameterizedTest
-  @ValueSource(longs = {0L, 4L})
-  void replaceScopeAppliesGeneratedSubtreeInOneScopedMutation(long expectedEpoch) {
+  @CsvSource({"0, 0", "4, 7"})
+  void replaceScopeAppliesGeneratedSubtreeInOneScopedMutation(
+      long expectedAggregateEpoch, long expectedScopeEpoch) {
     Zone zone = zone(12L, 99L);
     Room staleRoom = room(40L, zone);
     Room targetRoom = room(41L, zone);
@@ -835,29 +836,39 @@ class WorldDesignMutationServiceImplTest {
                 1L, 7L, 90L, "NPC", 55L))
         .thenReturn(Optional.empty());
     var aggregateEpoch = new WorldDesignAggregateEpoch();
-    aggregateEpoch.setDraftRevisionEpoch(expectedEpoch);
+    aggregateEpoch.setDraftRevisionEpoch(expectedAggregateEpoch);
     when(aggregateEpochRepository.findByTenantIdAndVersionIdAndAggregateTypeAndAggregateId(
             1L, 7L, "WORLD_GENERATION_SUBTREE", 2_000_000_000_012L))
-        .thenReturn(expectedEpoch == 0L ? Optional.empty() : Optional.of(aggregateEpoch));
+        .thenReturn(expectedAggregateEpoch == 0L ? Optional.empty() : Optional.of(aggregateEpoch));
     var scopeEpoch = new WorldDesignScopeEpoch();
-    scopeEpoch.setDraftScopeRevisionEpoch(expectedEpoch);
+    scopeEpoch.setDraftScopeRevisionEpoch(expectedScopeEpoch);
     when(scopeEpochRepository.findByTenantIdAndVersionIdAndScopeTypeAndScopeId(
             1L, 7L, "ZONE_SUBTREE", "12"))
-        .thenReturn(expectedEpoch == 0L ? Optional.empty() : Optional.of(scopeEpoch));
+        .thenReturn(expectedScopeEpoch == 0L ? Optional.empty() : Optional.of(scopeEpoch));
 
-    var result = service.applyMutation(generationSubtreeRequest("REPLACE_SCOPE", expectedEpoch));
+    var result =
+        service.applyMutation(
+            generationSubtreeRequest("REPLACE_SCOPE", expectedAggregateEpoch, expectedScopeEpoch));
 
     assertEquals("APPLIED", result.result());
     assertEquals(2_000_000_000_012L, result.aggregateId());
-    assertEquals(expectedEpoch + 1L, result.draftRevisionEpoch());
-    assertEquals(expectedEpoch + 1L, result.draftScopeRevisionEpoch());
+    assertEquals(expectedAggregateEpoch + 1L, result.draftRevisionEpoch());
+    assertEquals(expectedScopeEpoch + 1L, result.draftScopeRevisionEpoch());
     verify(aggregateEpochRepository)
         .compareAndAdvance(
             eq(1L),
             eq(7L),
             eq("WORLD_GENERATION_SUBTREE"),
             eq(2_000_000_000_012L),
-            eq(expectedEpoch),
+            eq(expectedAggregateEpoch),
+            any(LocalDateTime.class));
+    verify(scopeEpochRepository)
+        .compareAndAdvance(
+            eq(1L),
+            eq(7L),
+            eq("ZONE_SUBTREE"),
+            eq("12"),
+            eq(expectedScopeEpoch),
             any(LocalDateTime.class));
     verify(worldEntitySpawnBindingRepository).deleteAll(any());
     verify(roomExitRepository).deleteAll(any());
@@ -1118,7 +1129,7 @@ class WorldDesignMutationServiceImplTest {
   }
 
   private WorldDesignMutationRequestDto generationSubtreeRequest(
-      String scopeMutationPolicy, long expectedEpoch) {
+      String scopeMutationPolicy, long expectedAggregateEpoch, long expectedScopeEpoch) {
     return new WorldDesignMutationRequestDto(
         1L,
         7L,
@@ -1127,10 +1138,10 @@ class WorldDesignMutationServiceImplTest {
         "UPSERT",
         "WORLD_GENERATION_SUBTREE",
         "",
-        expectedEpoch,
+        expectedAggregateEpoch,
         "ZONE_SUBTREE",
         "12",
-        expectedEpoch,
+        expectedScopeEpoch,
         scopeMutationPolicy,
         null,
         null,

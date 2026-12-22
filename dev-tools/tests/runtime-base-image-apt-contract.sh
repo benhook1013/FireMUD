@@ -92,7 +92,7 @@ has_curl=false
 
 for ((index = 0; index < ${#args[@]}; index += 1)); do
   case "${args[index]}" in
-    update|install)
+    update|upgrade|install)
       command="${args[index]}"
       ;;
     --error-on=any)
@@ -109,7 +109,7 @@ for ((index = 0; index < ${#args[@]}; index += 1)); do
   esac
 done
 
-[[ "$command" == update || "$command" == install ]] || {
+[[ "$command" == update || "$command" == upgrade || "$command" == install ]] || {
   echo "fake apt-get received an unexpected command: $*" >&2
   exit 90
 }
@@ -147,6 +147,11 @@ if [[ "$command" == update ]]; then
   esac
   printf '%s\n' update >> "$APT_CALL_LOG"
   exit "$APT_UPDATE_EXIT"
+fi
+
+if [[ "$command" == upgrade ]]; then
+  printf '%s\n' upgrade >> "$APT_CALL_LOG"
+  exit 0
 fi
 
 [[ "$has_error_on_any" == false && "$has_curl" == true ]] || {
@@ -256,7 +261,7 @@ cmp "$TEMP_DIR/mirrorlist.expected" "$FIREMUD_APT_MIRROR_LIST_FILE"
 printf 'https://security.ubuntu.com/ubuntu/\tpriority:1\nhttps://archive.ubuntu.com/ubuntu/\tpriority:2\n' \
   > "$TEMP_DIR/security-mirrorlist.expected"
 cmp "$TEMP_DIR/security-mirrorlist.expected" "$FIREMUD_APT_SECURITY_MIRROR_LIST_FILE"
-printf 'update\ninstall\n' > "$TEMP_DIR/calls.expected"
+printf 'update\nupgrade\ninstall\n' > "$TEMP_DIR/calls.expected"
 printf 'rm\ngroupadd\nuseradd\n' > "$TEMP_DIR/aux-calls.expected"
 
 python3 - "$TEMP_DIR/sources.input" "$TEMP_DIR/sources.whitespace.input" <<'PY'

@@ -220,6 +220,70 @@ class WritePlayableProofTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build(pods=pods)
 
+    def test_ignores_terminal_application_pods_only_with_ready_replacement(self):
+        for phase in ("Succeeded", "Failed"):
+            for tag in (IMAGE_TAG, "old-tag"):
+                with self.subTest(phase=phase, tag=tag):
+                    pods = make_pods()
+                    stale = make_pods(image_tag=tag, include_digest=False)["items"][0]
+                    stale["metadata"]["name"] += "-terminal"
+                    stale["status"] = {"phase": phase}
+                    if phase == "Failed":
+                        stale["status"]["reason"] = "Evicted"
+                    else:
+                        stale["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
+                        stale["status"]["containerStatuses"] = [{"ready": False}]
+                    pods["items"].append(stale)
+                    self.assertEqual(build(pods=pods), build())
+                    pods["items"].pop(0)
+                    with self.assertRaisesRegex(ValueError, "application pod inventory is incomplete"):
+                        build(pods=pods)
+
+    def test_rejects_nonterminal_or_malformed_application_pods_even_with_ready_replacement(self):
+        for mutation in (
+            "Pending", "Unknown", "missing-phase", "malformed-status", "malformed-conditions",
+            "malformed-containers", "contradictory-ready", "contradictory-container",
+        ):
+            with self.subTest(mutation=mutation):
+                pods = make_pods()
+                stale = make_pods()["items"][0]
+                stale["metadata"]["name"] += "-stale"
+                stale["status"] = {"phase": "Failed"}
+                if mutation in ("Pending", "Unknown"):
+                    stale["status"]["phase"] = mutation
+                elif mutation == "missing-phase":
+                    del stale["status"]["phase"]
+                elif mutation == "malformed-status":
+                    stale["status"] = []
+                elif mutation == "malformed-conditions":
+                    stale["status"]["conditions"] = {}
+                elif mutation == "malformed-containers":
+                    stale["status"]["containerStatuses"] = [None]
+                elif mutation == "contradictory-ready":
+                    stale["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+                else:
+                    stale["status"]["containerStatuses"] = [{"ready": True}]
+                pods["items"].append(stale)
+                with self.assertRaises(ValueError):
+                    build(pods=pods)
+
+    def test_rejects_terminating_or_foreign_terminal_application_pods(self):
+        for mutation in ("terminating", "foreign-namespace", "malformed-spec"):
+            with self.subTest(mutation=mutation):
+                pods = make_pods()
+                stale = make_pods()["items"][0]
+                stale["metadata"]["name"] += "-terminal"
+                stale["status"] = {"phase": "Succeeded"}
+                if mutation == "terminating":
+                    stale["metadata"]["deletionTimestamp"] = "now"
+                elif mutation == "foreign-namespace":
+                    stale["metadata"]["namespace"] = "pr-41"
+                else:
+                    stale["spec"]["containers"] = [None]
+                pods["items"].append(stale)
+                with self.assertRaises(ValueError):
+                    build(pods=pods)
+
     def test_rejects_unbounded_and_noncanonical_json(self):
         for payload in (b'{"x":1,"x":2}', b'{"x":NaN}', b"[] []", b"\xff", b" " * (proof.MAX_INPUT_BYTES + 1)):
             with self.subTest(payload=payload[:30]), self.assertRaises(ValueError):

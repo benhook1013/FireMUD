@@ -109,16 +109,34 @@ class AuthoredWorldVersionStateEvidenceTest {
                 0L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("versionStateEpoch");
+    AuthoredWorldSourceEvidence source = sourceEvidence("Café 🐉");
+    assertThat(
+            AuthoredWorldVersionStateEvidence.create(
+                    request("cafe-coast", 19L, source.evidenceDigest()),
+                    source,
+                    CANONICAL_VERSION_ID,
+                    VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
+                    7L)
+                .sourceEvidence())
+        .isEqualTo(source);
     assertThatThrownBy(() ->
             AuthoredWorldVersionStateEvidence.create(
-                request("other-world", 19L),
-                sourceEvidence("Café 🐉"),
+                request("other-world", 19L, source.evidenceDigest()),
+                source,
                 CANONICAL_VERSION_ID,
                 VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
                 7L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("source receipt");
-    AuthoredWorldSourceEvidence source = sourceEvidence("Café 🐉");
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateEvidence.create(
+                request("cafe-coast", 19L),
+                source,
+                CANONICAL_VERSION_ID,
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
+                7L))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("source receipt");
     AuthoredWorldVersionStateEvidence.Request reusedRegistrationIdentity =
         new AuthoredWorldVersionStateEvidence.Request(
             1,
@@ -160,6 +178,11 @@ class AuthoredWorldVersionStateEvidenceTest {
 
   private static AuthoredWorldVersionStateEvidence.Request request(
       String worldSlug, long versionId) {
+    return request(worldSlug, versionId, SOURCE_DIGEST);
+  }
+
+  private static AuthoredWorldVersionStateEvidence.Request request(
+      String worldSlug, long versionId, String sourceDigest) {
     return new AuthoredWorldVersionStateEvidence.Request(
         1,
         "test",
@@ -167,7 +190,7 @@ class AuthoredWorldVersionStateEvidenceTest {
         TENANT_ID,
         worldSlug,
         SOURCE_OPERATION_ID,
-        SOURCE_DIGEST,
+        sourceDigest,
         versionId);
   }
 
