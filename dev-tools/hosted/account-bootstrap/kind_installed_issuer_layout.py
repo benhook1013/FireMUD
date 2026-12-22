@@ -5,6 +5,14 @@ import json
 
 _ISSUER_ID = "firemud-account-service"
 _LAYOUT_VERSION = 1
+ISSUER_DATABASE_SECRET = "installed-issuer-postgres"
+
+
+def issuer_database_reference():
+    return {
+        "name": "FIREMUD_SMOKE_ISSUER_POSTGRES_PASSWORD",
+        "valueFrom": {"secretKeyRef": {"name": ISSUER_DATABASE_SECRET, "key": "password"}},
+    }
 
 
 def installed_issuer_layout(run_id, namespace, capability):
