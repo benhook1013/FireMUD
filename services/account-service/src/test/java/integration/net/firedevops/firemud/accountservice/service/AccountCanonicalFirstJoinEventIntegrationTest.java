@@ -988,20 +988,23 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
 
   private void assertCanonicalLeaveCutover(DriverManagerDataSource dataSource) {
     String schema = "canonical_leave_cutover";
-    Flyway.configure()
-        .dataSource(dataSource)
-        .schemas(schema)
-        .defaultSchema(schema)
-        .placeholders(Map.of("serviceSchema", schema))
-        .locations("classpath:db/migration")
-        // Seed retained state before V1049 creates and populates the fence provenance.
-        .target(org.flywaydb.core.api.MigrationVersion.fromVersion("1048"))
-        .load()
-        .migrate();
+    var legacyVersion = org.flywaydb.core.api.MigrationVersion.fromVersion("1048");
+    var legacyFlyway =
+        Flyway.configure()
+            .dataSource(dataSource)
+            .schemas(schema)
+            .defaultSchema(schema)
+            .placeholders(Map.of("serviceSchema", schema))
+            .locations("classpath:db/migration")
+            // Seed retained state before V1049 creates and populates the fence provenance.
+            .target(legacyVersion)
+            .load();
+    legacyFlyway.migrate();
+    assertThat(legacyFlyway.info().current().getVersion()).isEqualTo(legacyVersion);
     TestContext context = testContext(dataSource, schema);
     Fixture fixture = new Fixture(context);
     fixture.commitFirstJoin();
-    fixture.commitIndependentSecurityChange();
+    fixture.seedV1048IndependentSecurityChange();
     var retained =
         fixture.rows(
             "accounts",
@@ -1630,6 +1633,19 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
       });
     }
 
+    private void seedV1048IndependentSecurityChange() {
+      inReadCommittedTransaction(() -> {
+        operations.lockAccount(account.getId());
+        commitControlledClosedAccountSecurityChange(
+            sourceEvidence
+                .readCurrentIssuerAccountSources(ACCOUNT_ISSUER, account.getAccountUuid())
+                .account(),
+            false,
+            true);
+        return null;
+      });
+    }
+
     private List<List<Map<String, Object>>> rows(String... tables) {
       return java.util.Arrays.stream(tables)
           .map(table ->
@@ -2214,6 +2230,13 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
     private void commitControlledClosedAccountSecurityChange(
         AccountAuthoritySourceEvidenceRepository.CurrentSourceEvidence currentSource,
         boolean retainWaiting) {
+      commitControlledClosedAccountSecurityChange(currentSource, retainWaiting, false);
+    }
+
+    private void commitControlledClosedAccountSecurityChange(
+        AccountAuthoritySourceEvidenceRepository.CurrentSourceEvidence currentSource,
+        boolean retainWaiting,
+        boolean seedV1048) {
       var current = accounts.findByIdForUpdate(account.getId()).orElseThrow();
       var roleSource =
           Objects.requireNonNull(
@@ -2299,10 +2322,18 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
               change);
       var fences = new DraftAuthorizationFenceRepository(dsl);
       var securityOperations = new AccountSecurityStateOperationRepository(dsl);
-      assertThat(fences.requestSourceChange(change)).isTrue();
+      if (seedV1048) {
+        seedV1048WaitingSourceChange(change, source);
+      } else {
+        assertThat(fences.requestSourceChange(change)).isTrue();
+      }
       assertThat(securityOperations.claim(request, capture).claimed()).isTrue();
       if (retainWaiting) return;
-      assertThat(fences.sourceMutationPermitted(change)).isTrue();
+      if (seedV1048) {
+        assertThat(fences.readSourceChange(change).status()).isEqualTo("WAITING");
+      } else {
+        assertThat(fences.sourceMutationPermitted(change)).isTrue();
+      }
       var advanced =
           sourceEvidence.prepareClosedAccountAdvance(account.getAccountUuid(), currentSource);
       assertThat(
@@ -2329,12 +2360,61 @@ class AccountCanonicalFirstJoinEventIntegrationTest {
                 return new AccountAuthorityOutboxRepository.EventEvidence(
                     sealed.eventId(), sealed.eventDigest(), sealed.canonicalJsonUtf8());
               });
-      fences.markSourceCommitted(change);
+      if (seedV1048) {
+        assertThat(
+                dsl.execute(
+                    "UPDATE account_draft_authorization_source_changes"
+                        + " SET status = 'SOURCE_COMMITTED', committed_at = CURRENT_TIMESTAMP"
+                        + " WHERE change_id = ? AND status = 'WAITING'",
+                    change.changeId()))
+            .isEqualTo(1);
+      } else {
+        fences.markSourceCommitted(change);
+      }
       var committed = securityOperations.complete(request, event, advanced, roleVersion);
       assertThat(committed.receipt().orElseThrow().event()).isEqualTo(event);
       assertThat(committed.capture().sourceChange().canonicalBytes())
           .isEqualTo(change.canonicalBytes());
       assertThat(fences.readSourceChange(change).status()).isEqualTo("SOURCE_COMMITTED");
+    }
+
+    /** Seeds the single synthetic Account change on the cutover fixture's V1048 schema. */
+    private void seedV1048WaitingSourceChange(SourceChange change, SourceEvidence source) {
+      assertThat(change.sources()).containsExactly(source);
+      assertThat(source.kind()).isEqualTo(SourceKind.ACCOUNT);
+      assertThat(source.scopeId()).isEqualTo(account.getAccountUuid().toString());
+      dsl.execute(
+          "INSERT INTO account_draft_authorization_source_locks (source_key) VALUES (?)"
+              + " ON CONFLICT DO NOTHING",
+          source.key());
+      assertThat(
+              dsl.fetchOne(
+                  "SELECT source_key FROM account_draft_authorization_source_locks"
+                      + " WHERE source_key = ? FOR UPDATE",
+                  source.key()))
+          .isNotNull();
+      assertThat(dsl.fetch("SELECT operation_id FROM account_draft_authorization_sources"))
+          .isEmpty();
+      assertThat(
+              dsl.fetch(
+                  "SELECT change_id FROM account_draft_authorization_changed_scopes"
+                      + " WHERE source_key = ?",
+                  source.key()))
+          .isEmpty();
+      assertThat(
+              dsl.execute(
+                  "INSERT INTO account_draft_authorization_source_changes (change_id, binding, status)"
+                      + " VALUES (?, ?, 'WAITING')",
+                  change.changeId(),
+                  change.canonicalBytes()))
+          .isEqualTo(1);
+      assertThat(
+              dsl.execute(
+                  "INSERT INTO account_draft_authorization_changed_scopes (change_id, source_key)"
+                      + " VALUES (?, ?)",
+                  change.changeId(),
+                  source.key()))
+          .isEqualTo(1);
     }
 
     /** Durable scoped owner snapshots, not an authenticated mutation producer or a guard bypass. */

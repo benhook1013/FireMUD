@@ -55,6 +55,17 @@ class GatewayRateLimiterConfigTest {
   }
 
   @Test
+  void ignoresForwardedHeaderWithoutTransportAddress() {
+    KeyResolver resolver = new GatewayRateLimiterConfig().gatewayClientIpKeyResolver();
+    var exchange =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.get("/api/account/auth/verify-email")
+                .header(X_FORWARDED_FOR, "203.0.113.77")
+                .build());
+    assertThat(resolver.resolve(exchange).block()).isEqualTo("unknown-client");
+  }
+
+  @Test
   void readsOnlyTheCanonicalBoundedRequestRateLimiterDefaults() {
     GatewayProperties properties = new GatewayProperties();
     FilterDefinition limiter = new FilterDefinition("RequestRateLimiter");

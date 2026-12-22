@@ -141,6 +141,43 @@ class DraftAuthorizationFenceWorldParticipationTest {
   }
 
   @Test
+  void pendingCharacterCreateDeniesExactSourceReadinessUntilOwnerReportsSettlement()
+      throws Exception {
+    Fixture fixture = new Fixture(false);
+    fixture.begin();
+    SourceEvidence account =
+        new SourceEvidence(
+            SourceKind.ACCOUNT,
+            UUID.randomUUID().toString(),
+            null,
+            "1",
+            null,
+            null,
+            new byte[] {4, 5, 6});
+    SourceChange change = sourceChange(account);
+    fixture.installWaitingChange(change);
+    fixture.pendingCreationKey = account.key();
+
+    assertThat(fixture.repository.requestSourceChange(change)).isFalse();
+    assertThat(fixture.repository.sourceMutationPermitted(change)).isFalse();
+    assertThat(fixture.repository.sourceAbortPermitted(change)).isFalse();
+    assertThat(fixture.creationSources)
+        .containsExactly(account.key(), account.key(), account.key());
+    assertThat(fixture.fetchedSql)
+        .anyMatch(statement ->
+            statement.contains("account_character_create_source_keys")
+                && statement.contains("account_character_create_settlements")
+                && statement.contains("settlement.protection_id = protection.protection_id"));
+    assertThat(fixture.sql).noneMatch(statement -> statement.contains("account_character_create"));
+
+    // The stub now observes an already settled owner result; this test writes no settlement.
+    fixture.pendingCreationKey = null;
+    assertThat(fixture.repository.requestSourceChange(change)).isTrue();
+    assertThat(fixture.repository.sourceMutationPermitted(change)).isTrue();
+    assertThat(fixture.repository.sourceAbortPermitted(change)).isTrue();
+  }
+
+  @Test
   void disclosureSourceLocksRetainCompleteCanonicalKeysThrough2048Utf8Bytes() throws Exception {
     Fixture fixture = new Fixture(false);
     fixture.begin();
@@ -185,6 +222,7 @@ class DraftAuthorizationFenceWorldParticipationTest {
     private final List<String> lockedKeys = new ArrayList<>();
     private final List<String> worldKeys = new ArrayList<>();
     private final List<String> worldSql = new ArrayList<>();
+    private final List<String> creationSources = new ArrayList<>();
     private final List<String> eventOrder = new ArrayList<>();
     private final List<String> sql = new ArrayList<>();
     private final List<String> fetchedSql = new ArrayList<>();
@@ -195,6 +233,7 @@ class DraftAuthorizationFenceWorldParticipationTest {
     private final boolean worldPending;
     private boolean autoCommit;
     private String pendingWorldKey;
+    private String pendingCreationKey;
     private int isolation = Connection.TRANSACTION_READ_COMMITTED;
     private Result<Record> changedRows = emptyRows;
 
@@ -236,6 +275,11 @@ class DraftAuthorizationFenceWorldParticipationTest {
                           && (pendingWorldKey == null || pendingWorldKey.equals(sourceKey))
                       ? matchingRows
                       : emptyRows;
+                }
+                if (statement.contains("account_character_create_protections")) {
+                  String sourceKey = invocation.getArgument(1, String.class);
+                  creationSources.add(sourceKey);
+                  return sourceKey.equals(pendingCreationKey) ? matchingRows : emptyRows;
                 }
                 if (statement.contains("account_draft_authorization_changed_scopes")) {
                   return changedRows;
