@@ -1105,14 +1105,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       reader.readTransferFence(item, readbackDeadline);
                       return null;
                     }));
+        // Lettuce wakes the caller just before it reports the command to listeners.
+        await()
+            .atMost(Duration.ofSeconds(5))
+            .untilAsserted(() -> assertThat(observations).hasValue(2));
       } finally {
         proof.redis.removeListener(setup);
       }
       assertThat(scriptLoads).hasValue(1);
-      // Lettuce wakes the caller just before it reports the command to listeners.
-      await()
-          .atMost(Duration.ofSeconds(5))
-          .untilAsserted(() -> assertThat(observations).hasValue(2));
     }
   }
 
@@ -2492,10 +2492,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         assertThatThrownBy(() -> proof.install(id))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Original NEW capacity execution is indeterminate");
+        // Lettuce wakes the caller just before it reports the command to listeners.
+        await()
+            .atMost(Duration.ofSeconds(5))
+            .untilAsserted(() -> assertThat(missingMarkerReads).hasValue(1));
       } finally {
         proof.redis.removeListener(readback);
       }
-      assertThat(missingMarkerReads.get()).isEqualTo(1);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.transfers.readCurrent(id, 32).controlState()).isEqualTo("FROZEN");
       assertThat(proof.physicalExecutionExists(last.execution())).isFalse();

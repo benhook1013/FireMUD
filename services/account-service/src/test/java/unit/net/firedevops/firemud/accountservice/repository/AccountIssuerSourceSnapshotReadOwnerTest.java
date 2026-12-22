@@ -32,6 +32,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.ReadCurrentIssuerAuthoritySourceRequest;
 import net.firedevops.firemud.account.v1.ReadExactIssuerAuthorityEventRequest;
@@ -256,6 +257,8 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
   @Test
   void cancelledSourceReadsKeepAllFourSlotsUntilLateTransactionsReturn() throws Exception {
     var dataSource = mock(DataSource.class);
+    var borrowConnection = new AtomicReference<Supplier<Connection>>();
+    when(dataSource.getConnection()).thenAnswer(ignored -> borrowConnection.get().get());
     var readOwner =
         new AccountIssuerSourceSnapshotReadOwner(
             sourceRepository,
@@ -264,12 +267,14 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
             NAMESPACE);
     // Both waves use the same owner, which must admit four reads again after cleanup,
     // rather than merely allowing a single subsequent read.
-    assertSaturatedSourceReadsRetainSlots(readOwner, dataSource);
-    assertSaturatedSourceReadsRetainSlots(readOwner, dataSource);
+    assertSaturatedSourceReadsRetainSlots(readOwner, borrowConnection);
+    assertSaturatedSourceReadsRetainSlots(readOwner, borrowConnection);
   }
 
   private void assertSaturatedSourceReadsRetainSlots(
-      AccountIssuerSourceSnapshotReadOwner readOwner, DataSource dataSource) throws Exception {
+      AccountIssuerSourceSnapshotReadOwner readOwner,
+      AtomicReference<Supplier<Connection>> borrowConnection)
+      throws Exception {
     var connections = new ArrayList<Connection>();
     var borrowing = new CountDownLatch(4);
     var closing = new CountDownLatch(4);
@@ -290,17 +295,14 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
           .close();
       connections.add(connection);
     }
-    // Re-stub without invoking the previous wave's blocking connection answer.
-    doAnswer(
-            ignored -> {
-              int index = borrowCount.getAndIncrement();
-              borrowers.add(Thread.currentThread());
-              borrowing.countDown();
-              allowBorrow.acquireUninterruptibly();
-              return connections.get(index);
-            })
-        .when(dataSource)
-        .getConnection();
+    // Replace the callback without invoking the previous wave's blocking answer.
+    borrowConnection.set(() -> {
+      int index = borrowCount.getAndIncrement();
+      borrowers.add(Thread.currentThread());
+      borrowing.countDown();
+      allowBorrow.acquireUninterruptibly();
+      return connections.get(index);
+    });
     var callers = new ArrayList<Context.CancellableContext>();
     var invocations = new ArrayList<FutureTask<Void>>();
     try {

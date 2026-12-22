@@ -78,6 +78,7 @@ for service in "${SERVICES[@]}"; do
     # The Gradle task doesn't read application.yml, so pass the settings the services set there.
     ./gradlew --no-configuration-cache \
       -Dflyway.placeholders.serviceSchema=public \
+      -Dflyway.locations="filesystem:$PWD/$MIGRATION_DIR,filesystem:$PWD/services/common-saga/src/main/resources/db/migration/saga" \
       -Dflyway.postgresql.transactional.lock=false \
       ":$service:flywayMigrate"
 
