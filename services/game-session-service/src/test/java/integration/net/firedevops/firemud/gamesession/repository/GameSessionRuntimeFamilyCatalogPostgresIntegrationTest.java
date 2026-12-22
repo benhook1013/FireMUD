@@ -103,7 +103,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       Map<String, String> before = f.rows(f.tables());
       var evidence = f.owner().capture(request());
       var catalog = evidence.catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(26);
+      assertThat(catalog.catalogEpoch()).isEqualTo(27);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -164,6 +164,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "game_session_account_fence_final_observation",
               "game_instances.script_patch_version",
               "gameplay_command.declared_effects_json",
+              "gameplay_command.original_move_transition_id",
+              "gameplay_command.original_move_final_session_sha256",
               "game_session_canonical_binding_transition.admission_request_id",
               "game_session_canonical_realm_catalog.private_preparation_request_id",
               "game_session_private_catalog_revision_history",
@@ -228,7 +230,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "catalog-installation:1074.1",
               "catalog-installation:1075",
               "catalog-installation:1076",
-              "catalog-installation:1077")
+              "catalog-installation:1077",
+              "catalog-installation:1078")
           .noneMatch(identity ->
               identity.contains(":1057:")
                   || identity.contains(":1058:")
@@ -255,7 +258,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   || identity.contains(":1074.1:")
                   || identity.contains(":1075:")
                   || identity.contains(":1076:")
-                  || identity.contains(":1077:"));
+                  || identity.contains(":1077:")
+                  || identity.contains(":1078:"));
       assertThat(
               f.dsl
                   .fetchSingle(
@@ -374,7 +378,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                 + " game_manifest WITH NO DATA");
         migration(f.source, f.schema, f.history, null).migrate();
         var original = f.owner().capture(request());
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(26);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(27);
         assertThat(original.catalog().schemaFacts())
             .anyMatch(fact ->
                 fact.kind() == FactKind.VIEW && fact.identity().equals("catalog_probe_view"))
@@ -529,7 +533,8 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "1074.1",
               "1075",
               "1076",
-              "1077")) {
+              "1077",
+              "1078")) {
         String columns =
             "installed_rank,version,description,type,script,checksum,installed_by,execution_time,success";
         var original =
@@ -574,7 +579,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
           f.dsl.execute("DELETE FROM " + f.history + " WHERE installed_rank=10000");
         }
       }
-      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(26);
+      assertThat(f.owner().capture(request()).catalog().catalogEpoch()).isEqualTo(27);
     }
   }
 

@@ -579,10 +579,13 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
                       Throwable cause = conflict;
                       while (cause.getCause() != null) cause = cause.getCause();
                       if (!(cause instanceof PSQLException postgresFailure)
-                          || !"23514".equals(postgresFailure.getSQLState())
-                          || postgresFailure.getServerErrorMessage() == null
+                          || !"23514".equals(postgresFailure.getSQLState())) {
+                        throw conflict;
+                      }
+                      var serverError = postgresFailure.getServerErrorMessage();
+                      if (serverError == null
                           || !"DRAFT_WRITE_CONFLICT: existing REGION aggregate/subtree"
-                              .equals(postgresFailure.getServerErrorMessage().getMessage())) {
+                              .equals(serverError.getMessage())) {
                         throw conflict;
                       }
                       return false;
