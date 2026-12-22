@@ -113,30 +113,25 @@ class ScriptPatchPublicationSealServiceTest {
   }
 
   @Test
-  void emptyPatchContentDoesNotInventZeroHandlerReadiness() throws Exception {
+  void rejectsEmptyPatchContentWithoutSealing() {
     when(definitions.findByTenantIdAndScriptVersionOrderByNameAsc(23L, "patch-7"))
         .thenReturn(List.of());
     when(bindings
             .findByTenantIdAndScriptPatchVersionOrderByEventTypeAscEventSchemaVersionAscPriorityAscScriptIdAsc(
                 23L, "patch-7"))
         .thenReturn(List.of());
-    when(digestService.getDraftDesignDigestForScriptPatchSnapshot(
-            "23", 6L, "patch-7", List.of(), List.of()))
-        .thenReturn(
-            new ScriptDesignDigestService.ScriptDraftDesignDigest(
-                "23", "patch-7", 6L, "script-patch:patch-7", "cd".repeat(32), 5));
-    when(seals.seal(eq(23L), eq(6L), eq("patch-7"), eq(1), eq(5), eq("cd".repeat(32)), anyString()))
-        .thenReturn(
-            new ScriptPatchPublicationSeal(
-                23L, 6L, "patch-7", 1, 5, "cd".repeat(32), "{}", OffsetDateTime.now()));
+    var realDigestService = new ScriptDesignDigestServiceImpl(definitions, bindings, objectMapper);
+    var realService =
+        new ScriptPatchPublicationSealService(
+            definitions, bindings, seals, realDigestService, objectMapper);
 
-    service.sealSnapshot(binding(), binding().derivedWorkflowIdentity(), binding().requestDigest());
-
-    ArgumentCaptor<String> snapshot = ArgumentCaptor.forClass(String.class);
-    verify(seals)
-        .seal(
-            eq(23L), eq(6L), eq("patch-7"), eq(1), eq(5), eq("cd".repeat(32)), snapshot.capture());
-    assertThat(objectMapper.readTree(snapshot.getValue()).has("onLoadHandlerIds")).isFalse();
+    org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+            realService.sealSnapshot(
+                binding(), binding().derivedWorkflowIdentity(), binding().requestDigest()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("script patch version not found");
+    verify(seals).lockForUpdate(23L, "patch-7");
+    Mockito.verifyNoMoreInteractions(seals);
   }
 
   private static PublicationDigestRequestBinding binding() {
