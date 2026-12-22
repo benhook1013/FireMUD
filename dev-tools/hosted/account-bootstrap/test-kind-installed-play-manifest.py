@@ -2337,6 +2337,28 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         ])
 
 
+    def test_command_failure_retains_only_the_pinned_players_bounded_diagnostic(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            scope_module = importlib.import_module("kind_smoke_scope")
+            runner = runpy.run_path(str(installed_smoke / "run_installed_smoke.py"))
+        pod = scope_module.RetainedPod("game-session", "uid", "container")
+        scope = Mock()
+        diagnostic = (
+            "Installed fixture command unavailable command=JOIN "
+            "type=IllegalStateException origin=net.firedevops.firemud.gamesession.Owner.ensure:34"
+        )
+        with (
+            patch.object(scope_module.RetainedPod, "read", return_value=pod) as read,
+            patch.object(subprocess, "check_output", return_value=f"private test text\nWARN {diagnostic}\n"),
+            patch("builtins.print") as output,
+        ):
+            runner["report_installed_fixture_command_failure"](scope, pod, lambda value: value)
+
+        self.assertEqual(read.call_count, 2)
+        output.assert_called_once_with(diagnostic, file=sys.stderr)
+
+
 class NativeCurrentReadDeadlineTest(unittest.TestCase):
     def test_scoped_kubectl_read_caps_and_refuses_prelaunch_at_expiry(self):
         import kind_serial_hold

@@ -333,43 +333,79 @@ def diagnose_before_first_open(scope, gs):
     return {"world": f"{source['tenantSlug']}/{source['worldSlug']}", "websocketPodUid": gs.uid}
 
 
+def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
+    from kind_smoke_scope import RetainedPod
+
+    signature = re.compile(
+        r"Installed fixture command unavailable command=[A-Z_]+ type=[A-Za-z0-9_]+"
+        r" origin=(?:net\.firedevops\.firemud\.[A-Za-z0-9_.$<>]+:-?[0-9]+|unavailable)$"
+    )
+    try:
+        if RetainedPod.read(scope, gs.name, cap_timeout=deadline_seconds) != gs:
+            return
+        logs = subprocess.check_output(
+            scope.kubectl("logs", f"pod/{gs.name}", "--since=75s", "--tail=120"),
+            text=True, timeout=deadline_seconds(4), stderr=subprocess.DEVNULL,
+        )
+        if RetainedPod.read(scope, gs.name, cap_timeout=deadline_seconds) != gs:
+            return
+        matches = [match[0] for line in logs.splitlines() if (match := signature.search(line))]
+        for match in matches[-4:]:
+            print(match, file=sys.stderr)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+        print("Installed fixture command diagnostics unavailable.", file=sys.stderr)
+
+
 def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadline_seconds):
     """Collect an exact successful command receipt from one fresh, real player transport."""
     import smoke_common as smoke
     from installed_kind_held_edge_proof import PodIdentity, prove_open_telnet
     from kind_smoke_ingress import TELNET_HOSTNAME
 
-    if transport == "telnet":
-        rounds = prove_open_telnet(
-            kubeconfig=scope.kubeconfig,
-            context=f"kind-{scope.name}",
-            tcp_proxy=PodIdentity(proxy.name, proxy.uid, proxy.container_id),
-            telnet_ca_file=scope.root / "keys/ca.crt",
-            telnet_hostname=TELNET_HOSTNAME,
-            selector=selector,
-            username="demo@example.com",
-            password="swordfish",
-            cap_timeout=deadline_seconds,
-        )
-        receiver = proxy
-    elif transport == "websocket":
-        plan = smoke.canonical_fixture_play_steps(
-            "demo@example.com", "swordfish", selector, "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
-        )[1:]
-        budgets = {"LOGIN": 100, "JOIN": 65, "PLAY": 110}
-        plan = [
-            (line, [*expected, selector] if label == "WORLDS" else expected, label,
-             budgets.get(label, timing[0] if timing else None))
-            for line, expected, label, *timing in plan
-        ]
-        rounds = []
-        fixture_websocket_probe(
-            scope, gs, plan, timeout=20, cap_timeout=deadline_seconds, step_results=rounds,
-        )
-        receiver = gs
-    else:
-        raise ValueError("Installed positive player proof requires Telnet or WebSocket")
     expected_labels = ["LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
+    rounds = []
+    try:
+        if transport == "telnet":
+            prove_open_telnet(
+                kubeconfig=scope.kubeconfig,
+                context=f"kind-{scope.name}",
+                tcp_proxy=PodIdentity(proxy.name, proxy.uid, proxy.container_id),
+                telnet_ca_file=scope.root / "keys/ca.crt",
+                telnet_hostname=TELNET_HOSTNAME,
+                selector=selector,
+                username="demo@example.com",
+                password="swordfish",
+                cap_timeout=deadline_seconds,
+                step_results=rounds,
+            )
+            receiver = proxy
+        elif transport == "websocket":
+            plan = smoke.canonical_fixture_play_steps(
+                "demo@example.com", "swordfish", selector, "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
+            )[1:]
+            budgets = {"LOGIN": 100, "JOIN": 65, "PLAY": 110}
+            plan = [
+                (line, [*expected, selector] if label == "WORLDS" else expected, label,
+                 budgets.get(label, timing[0] if timing else None))
+                for line, expected, label, *timing in plan
+            ]
+            fixture_websocket_probe(
+                scope, gs, plan, timeout=20, cap_timeout=deadline_seconds, step_results=rounds,
+            )
+            receiver = gs
+        else:
+            raise ValueError("Installed positive player proof requires Telnet or WebSocket")
+    except (ValueError, RuntimeError, OSError):
+        completed = [step["label"] for step in rounds]
+        if transport in {"telnet", "websocket"}:
+            print(
+                f"Installed {transport} failed after {', '.join(completed) or 'no commands'}."
+                f" Next expected command: {next(iter(expected_labels[len(completed):]), 'none')}.",
+                file=sys.stderr,
+            )
+        if transport == "websocket":
+            report_installed_fixture_command_failure(scope, gs, deadline_seconds)
+        raise
     if [step["label"] for step in rounds] != expected_labels:
         raise ValueError("Installed player command receipt is incomplete")
     for step in rounds:

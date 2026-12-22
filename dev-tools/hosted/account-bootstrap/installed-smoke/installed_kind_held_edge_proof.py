@@ -402,6 +402,7 @@ def prove_open_telnet(
     password: str,
     timeout_seconds: int = 20,
     cap_timeout=None,
+    step_results=None,
 ) -> list[dict]:
     """Prove the installed fixture's positive flow after its runtime and edge owners open."""
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 120:
@@ -416,7 +417,8 @@ def prove_open_telnet(
         username, password, selector, "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
     )
     plan = plan[1:]  # The positive receipt starts with LOGIN.
-    step_results = []
+    if step_results is None:
+        step_results = []
 
     def execute(sock):
         responses = []

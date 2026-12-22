@@ -1,12 +1,14 @@
 package net.firedevops.firemud.gamesession.websocket;
 
 import io.grpc.Deadline;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
+import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.EmailCanonicalization;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
@@ -224,6 +226,28 @@ public final class AuthenticatedDirectTextCommandReceiver {
         default -> failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
       };
     } catch (RuntimeException unavailable) {
+      if (socket.getAttributes().get(AuthenticatedDirectTextIngress.ATTRIBUTE)
+              instanceof AuthenticatedDirectTextIngress ingress
+          && ingress.loginTransport()
+              == GameplayLoginTransportClass
+                  .GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET) {
+        String origin =
+            Arrays.stream(unavailable.getStackTrace())
+                .filter(frame -> frame.getClassName().startsWith("net.firedevops.firemud."))
+                .findFirst()
+                .map(frame ->
+                    frame.getClassName()
+                        + "."
+                        + frame.getMethodName()
+                        + ":"
+                        + frame.getLineNumber())
+                .orElse("unavailable");
+        LOG.warn(
+            "Installed fixture command unavailable command={} type={} origin={}",
+            command.type(),
+            unavailable.getClass().getSimpleName(),
+            origin);
+      }
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
     }
   }
