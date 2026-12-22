@@ -11,6 +11,8 @@ _CAPACITY_BUDGET = "game_session_capacity_evidence_budget"
 _CAPACITY_CHARGE = "game_session_capacity_evidence_charge"
 _CAPACITY_EXECUTION = "game_session_original_new_capacity_execution"
 _CAPACITY_ORIGIN = "game_session_original_new_capacity_origin"
+_ISSUER_INITIALIZER = _PREFIX + "issuer_admission_initializer"
+_ISSUER_INITIALIZER_RECEIPT = _PREFIX + "issuer_admission_initializer_receipt"
 
 # Direct Game Session inventory, currentness, and final receipt reads.
 _CANONICAL_READS = (
@@ -27,6 +29,22 @@ _CANONICAL_READS = (
     "issuer_binding_local_acknowledgement",
     "issuer_partition_reservation",
     "tenant_gameplay_tag",
+    # Tenant issuer OPEN requalifies the retained bootstrap without mutating it.
+    "issuer_admission_control",
+    "issuer_admission_epoch_counter",
+    "issuer_admission_initializer",
+    "issuer_admission_initializer_receipt",
+    "issuer_admission_operation",
+    "issuer_bootstrap_member_operation",
+    "issuer_bootstrap_partition_proof",
+    "issuer_bootstrap_supersession",
+    "issuer_layout_bootstrap_cohort_row",
+    "issuer_layout_bootstrap_control",
+    "issuer_layout_bootstrap_intent",
+    "issuer_partition_build_blocker",
+    "issuer_partition_build_member_work",
+    "issuer_partition_build_plan",
+    "issuer_partition_mutation_head",
     # Lease-bound runtime source guard and reservation membership constraint reads.
     "human_runtime_completion",
     "initial_admission_attempt",
@@ -55,6 +73,14 @@ _TABLE_SELECT = (
 )
 
 _INSERT = {
+    _ISSUER_INITIALIZER: (
+        "operation_id", "issuer_id", "tenant_id", "playable_state_namespace_id", "tenant_gameplay_tag",
+        "live_barrier_epoch", "initialization_state", "initializer_exact_bytes", "initializer_digest",
+        "open_payload_bytes", "open_payload_digest",
+    ),
+    _ISSUER_INITIALIZER_RECEIPT: (
+        "operation_id", "issuer_id", "exact_open_payload_bytes", "exact_open_payload_digest", "script_outcome",
+    ),
     _TIMELINE: (
         "initialization_operation_id", "transition_id", "account_id", "tenant_id",
         "playable_state_namespace_id", "character_id", "playable_state_scope", "game_instance_id",
@@ -92,6 +118,7 @@ _INSERT = {
 }
 
 _SELECT = {
+    _PREFIX + "issuer_bootstrap_coverage_counter": ("issuer_id", "last_issued_coverage_generation"),
     "game_session_tenant_canonical_claim": (
         "target_namespace", "canonical_tenant_id", "association_kind", "association_operation_id",
         "association_request_id",
@@ -106,6 +133,7 @@ _SELECT = {
 }
 
 _UPDATE = {
+    _ISSUER_INITIALIZER: ("initialization_state",),
     _PREFIX + "binding_inventory_clock": ("inventory_revision",),
     _PREFIX + "binding_transition": (
         "inventory_revision", "status", "original_new_final_session_sha256", "original_new_admission_at_ms",
@@ -137,6 +165,16 @@ _UPDATE = {
     _PREFIX + "account_coverage_control": ("account_id",),
     _PREFIX + "binding_legacy_disposition": ("singleton_id",),
     _PREFIX + "issuer_binding_local_acknowledgement": ("operation_id",),
+    _PREFIX + "issuer_binding_local_operation": ("operation_id",),
+    _PREFIX + "issuer_admission_control": ("issuer_id",),
+    _PREFIX + "issuer_admission_epoch_counter": ("issuer_id",),
+    _PREFIX + "issuer_admission_operation": ("operation_id",),
+    _ISSUER_INITIALIZER_RECEIPT: ("operation_id",),
+    _PREFIX + "issuer_bootstrap_supersession": ("old_operation_id",),
+    _PREFIX + "issuer_installed_anchor": ("issuer_id",),
+    _PREFIX + "issuer_layout_bootstrap_control": ("issuer_id",),
+    _PREFIX + "issuer_layout_bootstrap_intent": ("operation_id",),
+    _PREFIX + "issuer_partition_build_plan": ("bootstrap_operation_id",),
     _PREFIX + "tenant_gameplay_tag": ("tenant_id",),
     "game_instances": ("id",),
 }

@@ -1952,6 +1952,34 @@ class HeldLoginStorageReadbackContractTest(unittest.TestCase):
         read_sql.assert_not_called()
 
 
+class InstalledFinalAdmissionStorageTest(unittest.TestCase):
+    def test_ordinary_issuer_open_does_not_grant_bootstrap_or_cutoff_writes(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+            storage = importlib.import_module("kind_installed_final_admission_storage")
+        with patch.object(storage, "provision_pinned_game_session_storage") as provision:
+            storage.provision_final_admission_storage(Mock())
+
+        grants = provision.call_args.kwargs
+        prefix = "game_session_canonical_"
+        initializer = prefix + "issuer_admission_initializer"
+        receipt = prefix + "issuer_admission_initializer_receipt"
+        control = prefix + "issuer_admission_control"
+        self.assertIn(initializer, grants["table_select"])
+        self.assertIn(receipt, grants["table_select"])
+        self.assertEqual(grants["column_grants"]["UPDATE"][initializer], ("initialization_state",))
+        self.assertEqual(grants["column_grants"]["UPDATE"][receipt], ("operation_id",))
+        self.assertEqual(grants["column_grants"]["UPDATE"][control], ("issuer_id",))
+        issuer_inserts = {
+            table for table in grants["column_grants"]["INSERT"]
+            if table.startswith(prefix + "issuer_")
+        }
+        self.assertEqual(issuer_inserts, {initializer, receipt})
+        cutoff = prefix + "issuer_admission_cutoff_target"
+        self.assertNotIn(cutoff, grants["table_select"])
+        self.assertFalse(any(cutoff in tables for tables in grants["column_grants"].values()))
+
+
 class InstalledFenceCleanupTest(unittest.TestCase):
     def test_fence_cleanup_attempts_both_owned_deletions_and_reports_failure(self):
         from types import SimpleNamespace
