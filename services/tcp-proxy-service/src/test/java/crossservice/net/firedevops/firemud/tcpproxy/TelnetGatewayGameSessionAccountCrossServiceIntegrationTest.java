@@ -393,7 +393,7 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
   }
 
   @Test
-  void telnetItemLoopStillSucceedsAfterWebSocketLogoutRefusalOnSharedRuntime() throws Exception {
+  void telnetItemLoopStillSucceedsAfterWebSocketLogoutOnSharedRuntime() throws Exception {
     ensureTestServicesStarted();
 
     try (GameplayWebSocketDriver webSocketClient = openReadyGatewayWebSocketClient("gateway-1")) {
@@ -451,16 +451,9 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
       webSocketClient.send("LOGOUT");
       assertThat(
               webSocketClient.awaitResponseMatching(
-                  response -> response.contains("ERROR LOGOUT_UNAVAILABLE"),
-                  "retryable logout refusal"))
-          .contains("ERROR LOGOUT_UNAVAILABLE Logout is temporarily unavailable.")
-          .doesNotContain("OK LOGOUT");
-      int beforeInventoryAfterLogoutRefusal = webSocketClient.responseCount();
-      webSocketClient.send("INV HERE");
-      assertThat(
-              webSocketClient.awaitTranscriptContainingAllAfter(
-                  beforeInventoryAfterLogoutRefusal, "Room Inventory:", "Torch", "Backpack"))
-          .contains("Room Inventory:");
+                  response -> response.contains("OK LOGOUT") && response.contains("Logged out."),
+                  "logout response"))
+          .contains("OK LOGOUT");
     }
 
     try (GameplayTelnetDriver telnetClient = openReadyTelnetClient()) {

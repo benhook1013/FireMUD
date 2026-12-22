@@ -41,10 +41,9 @@ class AccountAuditOutboxRepositoryTest {
   void exactCommittedOrMinimizedTerminalReceiptAfterLostCompareAndSetIsANoOp() {
     for (String status : new String[] {"COMMITTED", "MINIMIZED"}) {
       boolean minimized = "MINIMIZED".equals(status);
-      assertThatCode(
-              () ->
-                  repositoryWithReadback(status, RECEIPT_ID, LOG_EVENT_ID, true)
-                      .markDelivered(envelope(), RECEIPT_ID, LOG_EVENT_ID, minimized))
+      assertThatCode(() ->
+              repositoryWithReadback(status, RECEIPT_ID, LOG_EVENT_ID, true)
+                  .markDelivered(envelope(), RECEIPT_ID, LOG_EVENT_ID, minimized))
           .doesNotThrowAnyException();
     }
   }
