@@ -3,6 +3,8 @@ package net.firedevops.firemud.common.grpc;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.Signature;
 import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Objects;
@@ -29,11 +31,13 @@ public final class TlsServerCredentialCheck {
     store.setPrivateKey(privateKey.toUri().toString());
     store.setVerifyKeys(true);
     List<String> extendedKeyUsage;
+    boolean[] keyUsage;
     try {
       KeyStore keyStore =
           Objects.requireNonNull(PropertiesSslBundle.get(properties).getStores().getKeyStore());
       String alias = keyStore.aliases().nextElement();
       X509Certificate leaf = (X509Certificate) keyStore.getCertificate(alias);
+      requireLeafKey((PrivateKey) keyStore.getKey(alias, null), leaf);
       leaf.checkValidity();
       var chain = Objects.requireNonNull(keyStore.getCertificateChain(alias));
       for (int index = 1; index < chain.length; index++) {
@@ -43,14 +47,44 @@ public final class TlsServerCredentialCheck {
         }
       }
       extendedKeyUsage = leaf.getExtendedKeyUsage();
+      keyUsage = leaf.getKeyUsage();
     } catch (GeneralSecurityException | RuntimeException e) {
       throw new SSLException("TLS server certificate and private key are not a usable pair", e);
     }
-    // A certificate without the extension is valid for every purpose.
+    // An absent usage extension is unrestricted; if present it must permit the TLS use.
     if (extendedKeyUsage != null
         && !extendedKeyUsage.contains(SERVER_AUTH)
         && !extendedKeyUsage.contains(ANY_EXTENDED_KEY_USAGE)) {
       throw new SSLException("TLS server certificate is not valid for server authentication");
+    }
+    // TLS 1.3 and the modern TLS 1.2 signing suites require digitalSignature (bit zero).
+    if (keyUsage != null && (keyUsage.length == 0 || !keyUsage[0])) {
+      throw new SSLException("TLS server certificate is not valid for server authentication");
+    }
+  }
+
+  private static void requireLeafKey(PrivateKey privateKey, X509Certificate leaf)
+      throws GeneralSecurityException {
+    // Match the algorithms already accepted by Spring Boot's PEM key verification, but verify
+    // against the presented leaf rather than any certificate in the chain.
+    String algorithm =
+        switch (privateKey.getAlgorithm()) {
+          case "RSA" -> "SHA256withRSA";
+          case "DSA" -> "SHA256withDSA";
+          case "EC" -> "SHA256withECDSA";
+          case "EdDSA" -> "EdDSA";
+          default -> throw new GeneralSecurityException("Unsupported TLS private key algorithm");
+        };
+    var signature = Signature.getInstance(algorithm);
+    byte[] proof =
+        "FireMUD TLS server leaf key check".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    signature.initSign(privateKey);
+    signature.update(proof);
+    byte[] signed = signature.sign();
+    signature.initVerify(leaf.getPublicKey());
+    signature.update(proof);
+    if (!signature.verify(signed)) {
+      throw new GeneralSecurityException("TLS server private key does not match leaf certificate");
     }
   }
 
