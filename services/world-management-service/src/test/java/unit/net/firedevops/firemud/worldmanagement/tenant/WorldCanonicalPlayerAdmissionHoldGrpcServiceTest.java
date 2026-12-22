@@ -3,6 +3,7 @@ package unit.net.firedevops.firemud.worldmanagement.tenant;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -13,6 +14,8 @@ import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
@@ -26,6 +29,7 @@ import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalPlayerAdmissionHol
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalPlayerAdmissionHoldResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -133,6 +137,32 @@ class WorldCanonicalPlayerAdmissionHoldGrpcServiceTest {
               .isEqualTo(acquire.value.getHoldEvidenceJson());
           assertThat(read.value.getHoldEvidenceSha256())
               .isEqualTo(acquire.value.getHoldEvidenceSha256());
+        });
+  }
+
+  @Test
+  void leaseThatExpiresBeforeTheInsertIsAFailedPreconditionNotAnOutage() {
+    var expired = new SQLException("lease expired", "23514");
+    for (RuntimeException failure :
+        List.of(
+            new org.jooq.exception.DataAccessException("insert refused", expired),
+            new DataIntegrityViolationException("insert refused", expired))) {
+      assertAcquireFailure(failure, Status.Code.FAILED_PRECONDITION);
+    }
+    assertAcquireFailure(
+        new org.jooq.exception.DataAccessException(
+            "connection lost", new SQLException("connection lost", "08006")),
+        Status.Code.UNAVAILABLE);
+  }
+
+  private void assertAcquireFailure(RuntimeException failure, Status.Code expected) {
+    doThrow(failure).when(service).acquire(anyString(), anyString(), anyLong(), anyLong());
+    account()
+        .run(() -> {
+          var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
+          adapter.acquireCanonicalPlayerAdmissionHold(request(), acquire);
+          assertThat(acquire.code()).isEqualTo(expected);
+          assertThat(acquire.value).isNull();
         });
   }
 

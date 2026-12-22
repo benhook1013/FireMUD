@@ -13,7 +13,6 @@ import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalPlayerAdmissionHol
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalPlayerAdmissionHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalPlayerAdmissionHoldServiceGrpc;
 import org.jooq.exception.DataAccessException;
-import org.springframework.dao.TransientDataAccessException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Unregistered workload-only acquire/read adapter; no accepting release or runtime activation. */
@@ -189,8 +188,9 @@ public final class WorldCanonicalPlayerAdmissionHoldGrpcService
     Status status;
     if (failure instanceof IllegalArgumentException) status = Status.INVALID_ARGUMENT;
     else if (failure instanceof SecurityException) status = Status.PERMISSION_DENIED;
-    else if (failure instanceof TransientDataAccessException
-        || failure instanceof DataAccessException) status = Status.UNAVAILABLE;
+    else if (failure instanceof DataAccessException
+        || failure instanceof org.springframework.dao.DataAccessException)
+      status = Status.fromCode(WorldPreparationStorageFailureStatus.from(failure));
     else if (failure instanceof IllegalStateException) status = Status.FAILED_PRECONDITION;
     else status = Status.INTERNAL;
     observer.onError(

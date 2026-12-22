@@ -6,7 +6,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository;
-import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository.DeliveryClaim;
+import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository.PendingDelivery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -55,23 +55,23 @@ public final class GameAuthoredWorldSourceDeliveryWorker {
       return 0;
     }
     try {
-      List<DeliveryClaim> claims =
+      List<PendingDelivery> claims =
           repository.readPending(workloadNamespace, afterIntakeRequestId, batchSize);
       if (claims.isEmpty()) {
         afterIntakeRequestId = null;
         return 0;
       }
 
-      for (DeliveryClaim claim : claims) {
-        // Move the cursor before remote work. An ambiguous item remains pending but cannot hold
-        // later claims behind it; a full cycle brings it back for an exact-identity retry.
-        afterIntakeRequestId = claim.request().intakeRequestId();
+      for (PendingDelivery claim : claims) {
+        // Move the cursor before delivery. An invalid or ambiguous item remains pending but cannot
+        // hold later claims behind it; a full cycle brings it back for an exact-identity retry.
+        afterIntakeRequestId = claim.intakeRequestId();
         try {
-          deliveryService.deliver(claim.source().operationId());
+          deliveryService.deliver(claim.sourceOperationId());
         } catch (RuntimeException failure) {
           LOG.warn(
               "Authored-world source delivery remains pending for operation {}",
-              claim.source().operationId(),
+              claim.sourceOperationId(),
               failure);
         }
       }

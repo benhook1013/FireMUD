@@ -42,6 +42,8 @@ import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHo
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldStateResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
   private static final UUID TENANT = uuid("11111111-1111-4111-8111-111111111111");
@@ -399,6 +401,31 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
               .isEqualTo(identity.canonicalBytes());
         });
     verify(owner).acquire(request, lifecycle);
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = Status.Code.class,
+      names = {"UNAVAILABLE", "DEADLINE_EXCEEDED"})
+  void fixtureAcquireReportsARetryableOwnerReadFailure(Status.Code code) throws Exception {
+    var owner = mock(WorldCanonicalInitialAdmissionHoldOwner.class);
+    var sources = mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class);
+    var service = new WorldCanonicalInitialAdmissionHoldGrpcService(owner, NAMESPACE, sources);
+    var sessionPeer = peer("game-session-service", NAMESPACE);
+    var leaf = certificateEvidence((byte) 1);
+    var receipt = fixtureReceipt(leaf, sessionPeer);
+    when(sources.requireConfiguredFixtureReceipt()).thenReturn(receipt);
+    when(sources.requireAuthenticatedEvidence())
+        .thenThrow(
+            RunOwnedCanonicalWorldLaunchEvidenceProvider.sanitizeRetryableOwnerRead(
+                Status.fromCode(code).asRuntimeException()));
+
+    Context.current()
+        .withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, leaf)
+        .run(() ->
+            assertThat(callAcquire(service, acquire(fixtureHoldRequest()), sessionPeer).error)
+                .isEqualTo(code));
+    verifyNoInteractions(owner);
   }
 
   private static SourceReceipt fixtureReceipt(

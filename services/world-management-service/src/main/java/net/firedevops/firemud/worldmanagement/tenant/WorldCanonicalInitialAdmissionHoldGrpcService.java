@@ -19,6 +19,7 @@ import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldSta
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidence;
 import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException;
 import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireCanonicalInitialAdmissionHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldIdentityRequest;
@@ -443,6 +444,10 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     RunOwnedCanonicalWorldLaunchEvidence evidence;
     try {
       evidence = fixtureSources.requireAuthenticatedEvidence();
+    } catch (RetryableFixtureOwnerReadException unavailable) {
+      throw Status.fromCode(unavailable.code())
+          .withDescription("World fixture owner read temporarily unavailable")
+          .asRuntimeException();
     } catch (StatusRuntimeException | IllegalArgumentException unavailable) {
       throw Status.UNAVAILABLE
           .withDescription("Authenticated World fixture allocation is unavailable")

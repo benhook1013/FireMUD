@@ -1,13 +1,13 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.grpc.Context;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -15,6 +15,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.publication.PublicationDigestRequestBinding;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
@@ -62,6 +63,7 @@ import net.firedevops.firemud.worldmanagement.v1.WorldDesignScopeType;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
@@ -96,34 +98,6 @@ class WorldManagementGrpcServiceTest {
 
   private static void runWithPeer(GrpcPeerIdentity peer, Runnable action) {
     Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, peer).run(action);
-  }
-
-  private static PrepareWorldInstanceResponse invokePrepareWorldInstance(
-      WorldManagementGrpcService service, PrepareWorldInstanceRequest request) {
-    AtomicReference<PrepareWorldInstanceResponse> ref = new AtomicReference<>();
-    service.prepareWorldInstance(request, responseObserver(ref));
-    return ref.get();
-  }
-
-  private static ActivatePreparedWorldInstanceResponse invokeActivatePreparedWorldInstance(
-      WorldManagementGrpcService service, ActivatePreparedWorldInstanceRequest request) {
-    AtomicReference<ActivatePreparedWorldInstanceResponse> ref = new AtomicReference<>();
-    service.activatePreparedWorldInstance(request, responseObserver(ref));
-    return ref.get();
-  }
-
-  private static FailPreparedWorldInstanceResponse invokeFailPreparedWorldInstance(
-      WorldManagementGrpcService service, FailPreparedWorldInstanceRequest request) {
-    AtomicReference<FailPreparedWorldInstanceResponse> ref = new AtomicReference<>();
-    service.failPreparedWorldInstance(request, responseObserver(ref));
-    return ref.get();
-  }
-
-  private static TerminateWorldInstanceResponse invokeTerminateWorldInstance(
-      WorldManagementGrpcService service, TerminateWorldInstanceRequest request) {
-    AtomicReference<TerminateWorldInstanceResponse> ref = new AtomicReference<>();
-    service.terminateWorldInstance(request, responseObserver(ref));
-    return ref.get();
   }
 
   private static <T> StreamObserver<T> responseObserver(AtomicReference<T> ref) {
@@ -1147,30 +1121,32 @@ class WorldManagementGrpcServiceTest {
         readGuard);
   }
 
+  private static <T> void assertTransportDenied(Consumer<StreamObserver<T>> call) {
+    @SuppressWarnings("unchecked")
+    StreamObserver<T> observer = Mockito.mock(StreamObserver.class);
+    call.accept(observer);
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    Mockito.verify(observer).onError(failure.capture());
+    assertEquals(Status.Code.PERMISSION_DENIED, Status.fromThrowable(failure.getValue()).getCode());
+    Mockito.verifyNoMoreInteractions(observer);
+  }
+
   private static void assertLifecycleEndpointsDenied(
       WorldManagementGrpcService service, GrpcPeerIdentity caller) {
     Runnable assertDenied =
         () -> {
-          var prepare =
-              invokePrepareWorldInstance(service, PrepareWorldInstanceRequest.getDefaultInstance());
-          var activate =
-              invokeActivatePreparedWorldInstance(
-                  service, ActivatePreparedWorldInstanceRequest.getDefaultInstance());
-          var fail =
-              invokeFailPreparedWorldInstance(
-                  service, FailPreparedWorldInstanceRequest.getDefaultInstance());
-          var terminate =
-              invokeTerminateWorldInstance(
-                  service, TerminateWorldInstanceRequest.getDefaultInstance());
-
-          assertEquals("PERMISSION_DENIED", prepare.getError().getCode());
-          assertFalse(prepare.hasWorldInstance());
-          assertEquals("PERMISSION_DENIED", activate.getError().getCode());
-          assertFalse(activate.hasWorldInstance());
-          assertEquals("PERMISSION_DENIED", fail.getError().getCode());
-          assertFalse(fail.hasWorldInstance());
-          assertEquals("PERMISSION_DENIED", terminate.getError().getCode());
-          assertFalse(terminate.hasWorldInstance());
+          assertTransportDenied(observer ->
+              service.prepareWorldInstance(
+                  PrepareWorldInstanceRequest.getDefaultInstance(), observer));
+          assertTransportDenied(observer ->
+              service.activatePreparedWorldInstance(
+                  ActivatePreparedWorldInstanceRequest.getDefaultInstance(), observer));
+          assertTransportDenied(observer ->
+              service.failPreparedWorldInstance(
+                  FailPreparedWorldInstanceRequest.getDefaultInstance(), observer));
+          assertTransportDenied(observer ->
+              service.terminateWorldInstance(
+                  TerminateWorldInstanceRequest.getDefaultInstance(), observer));
         };
     if (caller == null) {
       assertDenied.run();

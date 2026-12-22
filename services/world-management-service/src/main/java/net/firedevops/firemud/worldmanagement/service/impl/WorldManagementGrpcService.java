@@ -5,7 +5,6 @@ import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.Optional;
-import java.util.Set;
 import net.firedevops.firemud.common.grpc.GrpcAppErrors;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.publication.PublicationDigestRequestBinding;
@@ -77,12 +76,6 @@ import tools.jackson.databind.ObjectMapper;
 public class WorldManagementGrpcService
     extends WorldManagementServiceGrpc.WorldManagementServiceImplBase {
   private static final Logger logger = LoggerFactory.getLogger(WorldManagementGrpcService.class);
-  private static final Set<String> GAME_SESSION_LIFECYCLE_METHODS =
-      Set.of(
-          WorldManagementServiceGrpc.getPrepareWorldInstanceMethod().getFullMethodName(),
-          WorldManagementServiceGrpc.getActivatePreparedWorldInstanceMethod().getFullMethodName(),
-          WorldManagementServiceGrpc.getFailPreparedWorldInstanceMethod().getFullMethodName(),
-          WorldManagementServiceGrpc.getTerminateWorldInstanceMethod().getFullMethodName());
   private static final String GAME_SESSION_SERVICE = "game-session-service";
   private final PingService pingService;
   private final RoomService roomService;
@@ -183,10 +176,9 @@ public class WorldManagementGrpcService
   public void prepareWorldInstance(
       PrepareWorldInstanceRequest request,
       StreamObserver<PrepareWorldInstanceResponse> responseObserver) {
+    if (denyNonGameSessionLifecycleCaller(responseObserver)) return;
     PrepareWorldInstanceResponse.Builder builder = PrepareWorldInstanceResponse.newBuilder();
     try {
-      requireGameSessionLifecycleCaller(
-          WorldManagementServiceGrpc.getPrepareWorldInstanceMethod().getFullMethodName());
       var snapshot =
           worldInstanceActivationService.prepareWorldInstance(
               new PreparedWorldInstanceRequest(
@@ -208,25 +200,21 @@ public class WorldManagementGrpcService
                   request.getRemapSetId().isBlank() ? null : request.getRemapSetId()));
       builder.setWorldInstance(toProto(snapshot));
     } catch (RetryableFixtureOwnerReadException unavailable) {
-      reportFixtureTransportError(
+      reportTransportError(
           responseObserver,
           Status.fromCode(unavailable.code())
               .withDescription("World fixture owner read temporarily unavailable"));
       return;
     } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
-      reportFixtureTransportError(
+      reportTransportError(
           responseObserver,
           Status.UNAVAILABLE.withDescription("World fixture storage temporarily unavailable"));
       return;
     } catch (RegistryUnavailableException unavailable) {
-      reportFixtureTransportError(
+      reportTransportError(
           responseObserver,
           Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable"));
       return;
-    } catch (AdminAuthorizationException ex) {
-      builder.setError(
-          GrpcAppErrors.error(
-              meterRegistry, logger, "PrepareWorldInstance", "PERMISSION_DENIED", ex.getMessage()));
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -243,11 +231,10 @@ public class WorldManagementGrpcService
   public void activatePreparedWorldInstance(
       ActivatePreparedWorldInstanceRequest request,
       StreamObserver<ActivatePreparedWorldInstanceResponse> responseObserver) {
+    if (denyNonGameSessionLifecycleCaller(responseObserver)) return;
     ActivatePreparedWorldInstanceResponse.Builder builder =
         ActivatePreparedWorldInstanceResponse.newBuilder();
     try {
-      requireGameSessionLifecycleCaller(
-          WorldManagementServiceGrpc.getActivatePreparedWorldInstanceMethod().getFullMethodName());
       var snapshot =
           worldInstanceActivationService.activatePreparedWorldInstance(
               RequestIdValidation.requirePositiveLong(request.getTenantId(), "tenantId"),
@@ -256,29 +243,21 @@ public class WorldManagementGrpcService
               request.getExpectedLifecycleEpoch());
       builder.setWorldInstance(toProto(snapshot));
     } catch (RetryableFixtureOwnerReadException unavailable) {
-      reportFixtureTransportError(
+      reportTransportError(
           responseObserver,
           Status.fromCode(unavailable.code())
               .withDescription("World fixture owner read temporarily unavailable"));
       return;
     } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
-      reportFixtureTransportError(
+      reportTransportError(
           responseObserver,
           Status.UNAVAILABLE.withDescription("World fixture storage temporarily unavailable"));
       return;
     } catch (RegistryUnavailableException unavailable) {
-      reportFixtureTransportError(
+      reportTransportError(
           responseObserver,
           Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable"));
       return;
-    } catch (AdminAuthorizationException ex) {
-      builder.setError(
-          GrpcAppErrors.error(
-              meterRegistry,
-              logger,
-              "ActivatePreparedWorldInstance",
-              "PERMISSION_DENIED",
-              ex.getMessage()));
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -295,7 +274,7 @@ public class WorldManagementGrpcService
     responseObserver.onCompleted();
   }
 
-  private void reportFixtureTransportError(StreamObserver<?> observer, Status status) {
+  private void reportTransportError(StreamObserver<?> observer, Status status) {
     GrpcAppErrors.error(meterRegistry, status.getCode().name(), status.getDescription());
     observer.onError(status.asRuntimeException());
   }
@@ -305,11 +284,10 @@ public class WorldManagementGrpcService
   public void failPreparedWorldInstance(
       FailPreparedWorldInstanceRequest request,
       StreamObserver<FailPreparedWorldInstanceResponse> responseObserver) {
+    if (denyNonGameSessionLifecycleCaller(responseObserver)) return;
     FailPreparedWorldInstanceResponse.Builder builder =
         FailPreparedWorldInstanceResponse.newBuilder();
     try {
-      requireGameSessionLifecycleCaller(
-          WorldManagementServiceGrpc.getFailPreparedWorldInstanceMethod().getFullMethodName());
       var snapshot =
           worldInstanceActivationService.failPreparedWorldInstance(
               RequestIdValidation.requirePositiveLong(request.getTenantId(), "tenantId"),
@@ -318,14 +296,6 @@ public class WorldManagementGrpcService
               request.getExpectedLifecycleEpoch(),
               request.getReason());
       builder.setWorldInstance(toProto(snapshot));
-    } catch (AdminAuthorizationException ex) {
-      builder.setError(
-          GrpcAppErrors.error(
-              meterRegistry,
-              logger,
-              "FailPreparedWorldInstance",
-              "PERMISSION_DENIED",
-              ex.getMessage()));
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -430,10 +400,9 @@ public class WorldManagementGrpcService
   public void terminateWorldInstance(
       TerminateWorldInstanceRequest request,
       StreamObserver<TerminateWorldInstanceResponse> responseObserver) {
+    if (denyNonGameSessionLifecycleCaller(responseObserver)) return;
     TerminateWorldInstanceResponse.Builder builder = TerminateWorldInstanceResponse.newBuilder();
     try {
-      requireGameSessionLifecycleCaller(
-          WorldManagementServiceGrpc.getTerminateWorldInstanceMethod().getFullMethodName());
       builder.setWorldInstance(
           toProto(
               worldInstanceActivationService.terminateWorldInstance(
@@ -443,14 +412,6 @@ public class WorldManagementGrpcService
                   request.getExpectedLifecycleEpoch(),
                   request.getTerminationRequestId(),
                   request.getReason())));
-    } catch (AdminAuthorizationException ex) {
-      builder.setError(
-          GrpcAppErrors.error(
-              meterRegistry,
-              logger,
-              "TerminateWorldInstance",
-              "PERMISSION_DENIED",
-              ex.getMessage()));
     } catch (IllegalArgumentException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -546,20 +507,24 @@ public class WorldManagementGrpcService
         PublicationReadGuard.WORLD_MANAGEMENT_DIGEST_METHOD);
   }
 
-  private void requireGameSessionLifecycleCaller(String fullMethodName) {
+  /** Rejects any caller except the same-namespace Game Session workload, before parsing. */
+  private boolean denyNonGameSessionLifecycleCaller(StreamObserver<?> observer) {
     GrpcPeerIdentity peerIdentity = GrpcPeerIdentity.current();
     String trustedNamespace =
         publicationReadGuard == null ? null : publicationReadGuard.trustedNamespace();
-    if (!GAME_SESSION_LIFECYCLE_METHODS.contains(fullMethodName)
-        || !GrpcPeerIdentity.isValidNamespace(trustedNamespace)
-        || peerIdentity == null
-        || !peerIdentity.isService(GAME_SESSION_SERVICE)
-        || !peerIdentity.isInNamespace(trustedNamespace)
-        || SessionContext.hasAuthenticatedCallerContext()) {
-      throw new AdminAuthorizationException(
-          "World lifecycle RPC requires only the authenticated same-namespace Game Session "
-              + "workload peer identity");
+    if (GrpcPeerIdentity.isValidNamespace(trustedNamespace)
+        && peerIdentity != null
+        && peerIdentity.isService(GAME_SESSION_SERVICE)
+        && peerIdentity.isInNamespace(trustedNamespace)
+        && !SessionContext.hasAuthenticatedCallerContext()) {
+      return false;
     }
+    reportTransportError(
+        observer,
+        Status.PERMISSION_DENIED.withDescription(
+            "World lifecycle RPC requires only the authenticated same-namespace Game Session "
+                + "workload peer identity"));
+    return true;
   }
 
   @Override
