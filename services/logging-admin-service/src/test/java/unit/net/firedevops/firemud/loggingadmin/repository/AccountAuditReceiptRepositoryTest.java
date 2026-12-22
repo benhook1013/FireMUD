@@ -30,19 +30,26 @@ class AccountAuditReceiptRepositoryTest {
   private static final String AUDIT_EVENT_ID = "audit-event-1";
   private static final UUID RECEIPT_ID = UUID.fromString("4829d25a-a6d1-4a43-b82b-3e82d538ad16");
   private static final long LOG_EVENT_ID = 91L;
+  private static final UUID TENANT_UUID = UUID.fromString("ceb1270a-5305-4fc5-a0cc-487940388916");
 
   @Test
   void projectionLookupUsesScopeTenantKeyAndExactEventIdentity() {
-    assertProjectionLookup(AccountAuditScope.PLATFORM, null, 0L);
-    assertProjectionLookup(AccountAuditScope.TENANT, 73L, 73L);
+    assertProjectionLookup(AccountAuditScope.PLATFORM, 1, null, null, 0L);
+    assertProjectionLookup(AccountAuditScope.TENANT, 1, 73L, null, 73L);
+    assertProjectionLookup(AccountAuditScope.TENANT, 2, null, TENANT_UUID, null);
   }
 
   private static void assertProjectionLookup(
-      AccountAuditScope scope, Long tenantId, long expectedTenantKey) {
+      AccountAuditScope scope,
+      int tenantIdentityVersion,
+      Long tenantId,
+      UUID tenantUuid,
+      Long expectedTenantKey) {
     DSLContext resultDsl = DSL.using(SQLDialect.POSTGRES);
     List<String> executedSql = new ArrayList<>();
     List<Object[]> projectionInsertBindings = new ArrayList<>();
     List<Object[]> projectionLookupBindings = new ArrayList<>();
+    List<Object[]> receiptLookupBindings = new ArrayList<>();
     MockDataProvider provider =
         context -> {
           String sql = context.sql().trim().toLowerCase(Locale.ROOT);
@@ -63,7 +70,9 @@ class AccountAuditReceiptRepositoryTest {
             return new MockResult[] {new MockResult(1)};
           }
           if (sql.startsWith("select") && sql.contains("account_audit_receipts")) {
-            AccountAuditReceiptsRecord row = receiptRecord(resultDsl, scope, tenantId);
+            receiptLookupBindings.add(context.bindings());
+            AccountAuditReceiptsRecord row =
+                receiptRecord(resultDsl, scope, tenantIdentityVersion, tenantId, tenantUuid);
             Result<AccountAuditReceiptsRecord> result = resultDsl.newResult(ACCOUNT_AUDIT_RECEIPTS);
             result.add(row);
             return new MockResult[] {new MockResult(1, result)};
@@ -73,7 +82,9 @@ class AccountAuditReceiptRepositoryTest {
 
     DSLContext dsl = DSL.using(new MockConnection(provider), SQLDialect.POSTGRES);
     AccountAuditReceiptInsertResult inserted =
-        new AccountAuditReceiptRepository(dsl).insertIfAbsent(request(scope, tenantId), RECEIPT_ID);
+        new AccountAuditReceiptRepository(dsl)
+            .insertIfAbsent(
+                request(scope, tenantIdentityVersion, tenantId, tenantUuid), RECEIPT_ID);
 
     assertThat(executedSql).hasSize(4);
     assertThat(executedSql.get(0)).startsWith("insert").contains("log_events");
@@ -81,27 +92,50 @@ class AccountAuditReceiptRepositoryTest {
     assertThat(executedSql.get(2)).startsWith("insert").contains("account_audit_receipts");
     assertThat(executedSql.get(3)).startsWith("select").contains("account_audit_receipts");
     assertThat(projectionInsertBindings).hasSize(1);
-    assertThat(projectionInsertBindings.get(0)).contains(expectedTenantKey, AUDIT_EVENT_ID);
+    assertThat(projectionInsertBindings.get(0))
+        .startsWith(
+            scope.databaseValue(),
+            tenantIdentityVersion,
+            tenantId,
+            tenantUuid,
+            expectedTenantKey,
+            AUDIT_EVENT_ID);
 
     String lookupSql = executedSql.get(1);
     assertThat(lookupSql)
-        .contains("scope", "tenant_key", "audit_event_id")
-        .doesNotContain("tenant_id");
+        .contains("scope", "tenant_identity_version", "audit_event_id")
+        .doesNotContain("\"tenant_id\"");
+    if (tenantIdentityVersion == 1) {
+      assertThat(lookupSql).contains("tenant_key").doesNotContain("tenant_uuid");
+    } else {
+      assertThat(lookupSql).contains("tenant_uuid").doesNotContain("tenant_key");
+    }
+    Object expectedIdentity = tenantIdentityVersion == 1 ? expectedTenantKey : tenantUuid;
     assertThat(projectionLookupBindings).hasSize(1);
     assertThat(projectionLookupBindings.get(0))
-        .containsExactly(scope.databaseValue(), expectedTenantKey, AUDIT_EVENT_ID);
+        .containsExactly(
+            scope.databaseValue(), tenantIdentityVersion, expectedIdentity, AUDIT_EVENT_ID);
+    assertThat(receiptLookupBindings).hasSize(1);
+    assertThat(receiptLookupBindings.get(0))
+        .containsExactly(
+            scope.databaseValue(), tenantIdentityVersion, expectedIdentity, AUDIT_EVENT_ID);
     assertThat(inserted.inserted()).isTrue();
     assertThat(inserted.receipt().logEventId()).isEqualTo(LOG_EVENT_ID);
     assertThat(inserted.receipt().receiptId()).isEqualTo(RECEIPT_ID);
     assertThat(inserted.receipt().scope()).isEqualTo(scope.databaseValue());
+    assertThat(inserted.receipt().tenantIdentityVersion()).isEqualTo(tenantIdentityVersion);
     assertThat(inserted.receipt().tenantId()).isEqualTo(tenantId);
+    assertThat(inserted.receipt().tenantUuid()).isEqualTo(tenantUuid);
     assertThat(inserted.receipt().auditEventId()).isEqualTo(AUDIT_EVENT_ID);
   }
 
-  private static CreateLogEventRequest request(AccountAuditScope scope, Long tenantId) {
+  private static CreateLogEventRequest request(
+      AccountAuditScope scope, int tenantIdentityVersion, Long tenantId, UUID tenantUuid) {
     return new CreateLogEventRequest(
         scope,
+        tenantIdentityVersion,
         tenantId,
+        tenantUuid,
         AUDIT_EVENT_ID,
         "account-service",
         "ACCOUNT_REGISTERED",
@@ -113,13 +147,19 @@ class AccountAuditReceiptRepositoryTest {
   }
 
   private static AccountAuditReceiptsRecord receiptRecord(
-      DSLContext dsl, AccountAuditScope scope, Long tenantId) {
+      DSLContext dsl,
+      AccountAuditScope scope,
+      int tenantIdentityVersion,
+      Long tenantId,
+      UUID tenantUuid) {
     AccountAuditReceiptsRecord row = dsl.newRecord(ACCOUNT_AUDIT_RECEIPTS);
     row.setId(5L);
     row.setLogEventId(LOG_EVENT_ID);
     row.setReceiptId(RECEIPT_ID);
     row.setScope(scope.databaseValue());
+    row.setTenantIdentityVersion(tenantIdentityVersion);
     row.setTenantId(tenantId);
+    row.setTenantUuid(tenantUuid);
     row.setAuditEventId(AUDIT_EVENT_ID);
     row.setProducerService("account-service");
     row.setEventType("ACCOUNT_REGISTERED");

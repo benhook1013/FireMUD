@@ -1,30 +1,46 @@
 package net.firedevops.firemud.tcpproxy.telnet;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.util.ReferenceCountUtil;
+import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
+import net.firedevops.firemud.common.grpc.TlsServerCredentialCheck;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.tcpproxy.health.GatewayGameplayReadinessProbe;
 import net.firedevops.firemud.tcpproxy.service.TcpProxyEventService;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -33,10 +49,19 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.Status;
 
 class TelnetServerTest {
   private static final int TLS_CONNECT_TIMEOUT_MILLIS = 5_000;
   private static final int TLS_READ_TIMEOUT_MILLIS = 5_000;
+
+  private static final String TELNET_GUIDANCE =
+      "OK CONNECTED\n"
+          + "Type WORLDS to list available worlds.\n"
+          + "Type LOGIN <email> <password> to authenticate.\n"
+          + "Type PLAY <world> after LOGIN to enter a world.\n"
+          + "Type HELP for commands.\n";
 
   private TelnetServer server;
 
@@ -64,6 +89,7 @@ class TelnetServerTest {
             readyProbe(),
             gatewayClient());
     server.start();
+    assertTrue(server.isTlsMaterialHealthy());
     server.stop();
     assertTrue(true); // no exception means success
   }
@@ -90,6 +116,7 @@ class TelnetServerTest {
     }
 
     server.start();
+    assertTrue(server.isTlsMaterialHealthy());
     assertTrue(server.isRunning());
   }
 
@@ -226,6 +253,79 @@ class TelnetServerTest {
         Arguments.of("pointerVersion rejects zero", "42", "7", "world", "realm", "0"));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"/certs/dev-cert.pem", "/certs/rotated-gateway-client.crt"})
+  void unusableServerCredentialsKeepLastContextAndTurnUnhealthy(
+      String certificate, @TempDir Path tempDir) throws Exception {
+    Path mount = Files.createDirectory(tempDir.resolve("telnet-tls"));
+    createProjectedGeneration(mount, "..one", "/certs/dev-cert.pem", "/certs/dev-key.pem");
+    Files.createSymbolicLink(mount.resolve("..data"), Path.of("..one"));
+    Files.createSymbolicLink(mount.resolve("tls.crt"), Path.of("..data/tls.crt"));
+    Files.createSymbolicLink(mount.resolve("tls.key"), Path.of("..data/tls.key"));
+    server =
+        new TelnetServer(
+            0,
+            true,
+            mount.resolve("tls.crt").toString(),
+            mount.resolve("tls.key").toString(),
+            false,
+            0,
+            0,
+            4096,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
+            Mockito.mock(TcpProxyEventService.class),
+            readyProbe(),
+            gatewayClient());
+    server.start();
+    Field contextField = TelnetServer.class.getDeclaredField("sslContext");
+    contextField.setAccessible(true);
+    Object workingContext = contextField.get(server);
+
+    // The key mismatches dev-cert.pem; its own certificate is only valid for client auth.
+    switchProjectedGeneration(mount, "..two", certificate, "/certs/rotated-gateway-client.key");
+
+    assertEquals("FAILED", invokeWatcherReload(server));
+    assertFalse(server.isTlsMaterialHealthy());
+    assertEquals(workingContext, contextField.get(server));
+  }
+
+  @Test
+  void tlsContextUsesValidatedCredentialsDespiteSamePathOverwrite(@TempDir Path tempDir)
+      throws Exception {
+    var credentials =
+        LoopbackMtlsTestPki.serverChainProperties(
+            tempDir, Duration.ofDays(-1), Duration.ofDays(1), Duration.ofDays(3));
+    Path certificatePath = Path.of(credentials.getCertChain());
+    Path keyPath = Path.of(credentials.getPrivateKey());
+    X509Certificate[] expectedChain;
+    try (InputStream input = Files.newInputStream(certificatePath)) {
+      expectedChain =
+          CertificateFactory.getInstance("X.509")
+              .generateCertificates(input)
+              .toArray(X509Certificate[]::new);
+    }
+
+    var context =
+        TlsServerCredentialCheck.withUsableServerCredentials(
+            certificatePath,
+            keyPath,
+            (key, chain) -> {
+              assertArrayEquals(expectedChain, chain);
+              // Truncate the same ordinary files after validation, before Netty consumes them.
+              assertDoesNotThrow(() -> Files.writeString(certificatePath, "invalid certificate"));
+              assertDoesNotThrow(() -> Files.writeString(keyPath, "invalid private key"));
+              return SslContextBuilder.forServer(key, chain).build();
+            });
+    try {
+      assertNotNull(context);
+      assertThrows(
+          SSLException.class,
+          () -> TlsServerCredentialCheck.requireUsable(certificatePath, keyPath));
+    } finally {
+      ReferenceCountUtil.release(context);
+    }
+  }
+
   @Test
   void configuredTlsCertificateAcceptsTlsHandshake(@TempDir Path tempDir) throws Exception {
     Path certificatePath = tempDir.resolve("dev-cert.pem");
@@ -297,6 +397,95 @@ class TelnetServerTest {
     }
   }
 
+  @Test
+  void projectedTlsRotationIsAtomicAndLeavesExistingConnectionsOpen(@TempDir Path tempDir)
+      throws Exception {
+    Path mount = Files.createDirectory(tempDir.resolve("telnet-tls"));
+    createProjectedGeneration(
+        mount, "..2026_09_24_00_00_00", "/certs/dev-cert.pem", "/certs/dev-key.pem");
+    Files.createSymbolicLink(mount.resolve("..data"), Path.of("..2026_09_24_00_00_00"));
+    Files.createSymbolicLink(mount.resolve("tls.crt"), Path.of("..data/tls.crt"));
+    Files.createSymbolicLink(mount.resolve("tls.key"), Path.of("..data/tls.key"));
+
+    var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+    int activeWatchersBefore = activeWatcherCount(TlsCertificateWatcher.health());
+    server =
+        new TelnetServer(
+            0,
+            true,
+            mount.resolve("tls.crt").toString(),
+            mount.resolve("tls.key").toString(),
+            false,
+            0,
+            0,
+            4096,
+            registry,
+            Mockito.mock(TcpProxyEventService.class),
+            readyProbe(),
+            gatewayClient());
+    server.start();
+    assertTrue(server.isTlsMaterialHealthy());
+
+    var rotatedPki =
+        LoopbackMtlsTestPki.createInProcess(
+            "telnet-rotation-ca",
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "telnet-rotation", "spiffe://firemud/ns/dev/sa/tcp-proxy-service", true));
+    var rotatedFiles = rotatedPki.clientProperties(tempDir, rotatedPki.identity("telnet-rotation"));
+    SSLContext clientContext = tlsClientContext(rotatedPki.caCertificate());
+    try (SSLSocket existingConnection = connectTls(server, clientContext)) {
+      X509Certificate initialCertificate = peerCertificate(existingConnection);
+      assertGuidance(existingConnection.getInputStream()); // Drain the unsolicited greeting.
+
+      Field contextField = TelnetServer.class.getDeclaredField("sslContext");
+      contextField.setAccessible(true);
+      Object initialContext = contextField.get(server);
+      assertNotNull(initialContext);
+
+      String rotatedGeneration = "..2026_09_24_00_00_01";
+      Path rotatedDirectory = Files.createDirectory(mount.resolve(rotatedGeneration));
+      Files.copy(Path.of(rotatedFiles.getCertChain()), rotatedDirectory.resolve("tls.crt"));
+      Files.copy(Path.of(rotatedFiles.getPrivateKey()), rotatedDirectory.resolve("tls.key"));
+      activateProjectedGeneration(mount, rotatedGeneration);
+      // Only the filesystem watcher may install this valid generation.
+      awaitObservedContextReplacement(server, contextField, initialContext);
+
+      try (SSLSocket rotatedConnection = connectTls(server, clientContext)) {
+        X509Certificate rotatedCertificate = peerCertificate(rotatedConnection);
+        assertFalse(
+            initialCertificate.getSerialNumber().equals(rotatedCertificate.getSerialNumber()));
+      }
+      assertExistingTlsSession(existingConnection, initialCertificate);
+      assertHelpRoundTrip(existingConnection);
+
+      switchProjectedGeneration(mount, "..2026_09_24_00_00_02", "/certs/dev-cert.pem", null);
+      assertEquals("FAILED", invokeWatcherReload(server));
+      assertFalse(server.isTlsMaterialHealthy());
+      assertEquals(Status.OUT_OF_SERVICE, TlsCertificateWatcher.health().getStatus());
+      assertTrue(registry.counter("tcpproxy.tls.misconfig").count() >= 1.0);
+
+      assertThrows(IOException.class, () -> connectTls(server, clientContext));
+      assertExistingTlsSession(existingConnection, initialCertificate);
+      assertHelpRoundTrip(existingConnection);
+
+      switchProjectedGeneration(
+          mount, "..2026_09_24_00_00_03", "/certs/dev-cert.pem", "/certs/dev-key.pem");
+      assertEquals("SUCCEEDED", invokeWatcherReload(server));
+      assertTrue(server.isTlsMaterialHealthy());
+      assertEquals(Status.UP, TlsCertificateWatcher.health().getStatus());
+      try (SSLSocket recoveredConnection = connectTls(server, clientContext)) {
+        assertEquals(
+            initialCertificate.getSerialNumber(),
+            peerCertificate(recoveredConnection).getSerialNumber());
+      }
+      assertExistingTlsSession(existingConnection, initialCertificate);
+      assertHelpRoundTrip(existingConnection);
+    }
+
+    server.stop();
+    assertEquals(activeWatchersBefore, activeWatcherCount(TlsCertificateWatcher.health()));
+  }
+
   private GatewayGameplayReadinessProbe readyProbe() {
     GatewayGameplayReadinessProbe probe = Mockito.mock(GatewayGameplayReadinessProbe.class);
     Mockito.when(probe.isReady()).thenReturn(true);
@@ -336,5 +525,133 @@ class TelnetServerTest {
         gatewayClient(),
         new RuntimeIdentity(
             "tcp-proxy-service", "tcp-proxy-test", null, Instant.EPOCH, null, null, null));
+  }
+
+  private static void createProjectedGeneration(
+      Path mount, String generation, String certificateResource, String keyResource)
+      throws IOException {
+    Path generationDirectory = Files.createDirectory(mount.resolve(generation));
+    copyResource(certificateResource, generationDirectory.resolve("tls.crt"));
+    if (keyResource == null) {
+      Files.writeString(generationDirectory.resolve("tls.key"), "partial projected private key");
+    } else {
+      copyResource(keyResource, generationDirectory.resolve("tls.key"));
+    }
+  }
+
+  private static void copyResource(String resource, Path target) throws IOException {
+    try (InputStream input = TelnetServerTest.class.getResourceAsStream(resource)) {
+      assertNotNull(input, "Missing TLS test fixture " + resource);
+      Files.copy(input, target);
+    }
+  }
+
+  private static void switchProjectedGeneration(
+      Path mount, String generation, String certificateResource, String keyResource)
+      throws IOException {
+    createProjectedGeneration(mount, generation, certificateResource, keyResource);
+    activateProjectedGeneration(mount, generation);
+  }
+
+  private static void activateProjectedGeneration(Path mount, String generation)
+      throws IOException {
+    Path nextPointer = mount.resolve("..data-next");
+    Files.createSymbolicLink(nextPointer, Path.of(generation));
+    Files.move(
+        nextPointer,
+        mount.resolve("..data"),
+        StandardCopyOption.ATOMIC_MOVE,
+        StandardCopyOption.REPLACE_EXISTING);
+  }
+
+  private static void awaitObservedContextReplacement(
+      TelnetServer server, Field contextField, Object initialContext)
+      throws IllegalAccessException, InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (contextField.get(server) == initialContext) {
+      assertTrue(
+          System.nanoTime() - deadline < 0,
+          "The projected ..data swap did not replace the listener's TLS context");
+      Thread.sleep(25L);
+    }
+  }
+
+  private static String invokeWatcherReload(TelnetServer server) throws Exception {
+    Field watcherField = TelnetServer.class.getDeclaredField("tlsCertificateWatcher");
+    watcherField.setAccessible(true);
+    TlsCertificateWatcher watcher = (TlsCertificateWatcher) watcherField.get(server);
+    assertNotNull(watcher);
+    Method invokeReload =
+        TlsCertificateWatcher.class.getDeclaredMethod("invokeReloadCallback", boolean.class);
+    invokeReload.setAccessible(true);
+    return invokeReload.invoke(watcher, false).toString();
+  }
+
+  private static SSLContext tlsClientContext(X509Certificate rotatedCa) throws Exception {
+    KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+    trustStore.load(null, null);
+    try (InputStream certificate =
+        TelnetServerTest.class.getResourceAsStream("/certs/dev-cert.pem")) {
+      assertNotNull(certificate);
+      trustStore.setCertificateEntry(
+          "initial-telnet-server",
+          CertificateFactory.getInstance("X.509").generateCertificate(certificate));
+    }
+    trustStore.setCertificateEntry("rotated-telnet-server-ca", rotatedCa);
+    TrustManagerFactory trustManagers =
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trustManagers.init(trustStore);
+    SSLContext context = SSLContext.getInstance("TLS");
+    context.init(null, trustManagers.getTrustManagers(), null);
+    return context;
+  }
+
+  private static SSLSocket connectTls(TelnetServer server, SSLContext clientContext)
+      throws IOException {
+    Socket plainSocket = new Socket();
+    plainSocket.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
+    plainSocket.connect(
+        new InetSocketAddress("localhost", server.getPort()), TLS_CONNECT_TIMEOUT_MILLIS);
+    SSLSocket tlsSocket =
+        (SSLSocket)
+            clientContext
+                .getSocketFactory()
+                .createSocket(plainSocket, "localhost", server.getPort(), true);
+    try {
+      tlsSocket.setSoTimeout(TLS_READ_TIMEOUT_MILLIS);
+      tlsSocket.startHandshake();
+      return tlsSocket;
+    } catch (IOException e) {
+      tlsSocket.close();
+      throw e;
+    }
+  }
+
+  private static X509Certificate peerCertificate(SSLSocket socket) throws Exception {
+    return (X509Certificate) socket.getSession().getPeerCertificates()[0];
+  }
+
+  private static void assertExistingTlsSession(SSLSocket socket, X509Certificate initialCertificate)
+      throws Exception {
+    assertTrue(socket.isConnected());
+    assertFalse(socket.isClosed());
+    assertTrue(socket.getSession().isValid());
+    assertEquals(initialCertificate.getSerialNumber(), peerCertificate(socket).getSerialNumber());
+  }
+
+  private static void assertHelpRoundTrip(SSLSocket socket) throws IOException {
+    var output = socket.getOutputStream();
+    output.write("HELP\r\n".getBytes(StandardCharsets.US_ASCII));
+    output.flush();
+    assertGuidance(socket.getInputStream());
+  }
+
+  private static void assertGuidance(InputStream input) throws IOException {
+    byte[] guidance = input.readNBytes(TELNET_GUIDANCE.length());
+    assertEquals(TELNET_GUIDANCE, new String(guidance, StandardCharsets.US_ASCII));
+  }
+
+  private static int activeWatcherCount(Health health) {
+    return ((Number) health.getDetails().get("activeWatchers")).intValue();
   }
 }

@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
@@ -65,6 +66,28 @@ public final class LoopbackMtlsTestPki {
   /** Issues in-memory test leaves with the server's exact DNS authority. */
   public static Pki createInProcessForServerAuthority(
       String caCommonName, String serverAuthority, IdentitySpec... identities) throws Exception {
+    // A host clock correction between fixture issuance and the handshake can move time back.
+    return createInProcess(
+        caCommonName, serverAuthority, Duration.ofMinutes(-1), Duration.ofDays(30), identities);
+  }
+
+  /** Issues test leaves with an explicit validity interval relative to issuance time. */
+  public static Pki createInProcessWithLeafValidity(
+      String caCommonName,
+      Duration leafStartOffset,
+      Duration leafEndOffset,
+      IdentitySpec... identities)
+      throws Exception {
+    return createInProcess(caCommonName, "localhost", leafStartOffset, leafEndOffset, identities);
+  }
+
+  private static Pki createInProcess(
+      String caCommonName,
+      String serverAuthority,
+      Duration leafStartOffset,
+      Duration leafEndOffset,
+      IdentitySpec... identities)
+      throws Exception {
     if (serverAuthority == null || serverAuthority.isBlank()) {
       throw new IllegalArgumentException("test server authority is required");
     }
@@ -73,9 +96,10 @@ public final class LoopbackMtlsTestPki {
     var caKey = keys.generateKeyPair();
     var caName = new X500Name("CN=" + caCommonName);
     var now = Instant.now();
-    // A host clock correction between fixture issuance and the handshake can move time back.
-    var validFrom = Date.from(now.minus(Duration.ofMinutes(1)));
-    var validTo = Date.from(now.plus(Duration.ofDays(30)));
+    var leafValidFrom = now.plus(leafStartOffset);
+    var leafValidTo = now.plus(leafEndOffset);
+    var validFrom = Date.from(leafValidFrom.isBefore(now) ? leafValidFrom : now.minusSeconds(60));
+    var validTo = Date.from(leafValidTo.isAfter(now) ? leafValidTo : now.plus(Duration.ofDays(30)));
     var extensions = new JcaX509ExtensionUtils();
     var converter = new JcaX509CertificateConverter();
     var signer = new JcaContentSignerBuilder("SHA384withRSA");
@@ -103,8 +127,8 @@ public final class LoopbackMtlsTestPki {
           new JcaX509v3CertificateBuilder(
               ca,
               new BigInteger(128, RANDOM).setBit(127),
-              validFrom,
-              validTo,
+              Date.from(leafValidFrom),
+              Date.from(leafValidTo),
               new X500Name("CN=" + spec.alias()),
               key.getPublic());
       leaf.addExtension(Extension.basicConstraints, false, new BasicConstraints(false));
@@ -141,6 +165,144 @@ public final class LoopbackMtlsTestPki {
       }
     }
     return new Pki(ca, issued);
+  }
+
+  public enum ServerLeafKeyUsage {
+    ABSENT,
+    SIGNATURE_ONLY,
+    CERT_SIGN_ONLY,
+    SIGNATURE_AND_ENCIPHERMENT
+  }
+
+  /** Writes a fresh server leaf, intermediate and self-signed root with independent test dates. */
+  public static CommonGrpcClientProperties serverChainProperties(
+      Path directory,
+      Duration intermediateStartOffset,
+      Duration intermediateEndOffset,
+      Duration rootEndOffset)
+      throws Exception {
+    return serverChainProperties(
+        directory,
+        intermediateStartOffset,
+        intermediateEndOffset,
+        rootEndOffset,
+        ServerLeafKeyUsage.SIGNATURE_AND_ENCIPHERMENT,
+        false);
+  }
+
+  /** Varies only leaf usage and the exported private key in a synthetic chain. */
+  public static CommonGrpcClientProperties serverChainProperties(
+      Path directory,
+      Duration intermediateStartOffset,
+      Duration intermediateEndOffset,
+      Duration rootEndOffset,
+      ServerLeafKeyUsage usage,
+      boolean issuerPrivateKey)
+      throws Exception {
+    var keys = KeyPairGenerator.getInstance("RSA");
+    keys.initialize(2048);
+    var rootKey = keys.generateKeyPair();
+    var intermediateKey = keys.generateKeyPair();
+    var leafKey = keys.generateKeyPair();
+    var rootName = new X500Name("CN=fixture-chain-root");
+    var intermediateName = new X500Name("CN=fixture-chain-intermediate");
+    var leafName = new X500Name("CN=fixture-chain-leaf");
+    var now = Instant.now();
+    var root =
+        issueChainCertificate(
+            rootName,
+            rootName,
+            rootKey,
+            rootKey.getPrivate(),
+            now.minus(Duration.ofDays(4)),
+            now.plus(rootEndOffset),
+            true,
+            usage);
+    var intermediate =
+        issueChainCertificate(
+            rootName,
+            intermediateName,
+            intermediateKey,
+            rootKey.getPrivate(),
+            now.plus(intermediateStartOffset),
+            now.plus(intermediateEndOffset),
+            true,
+            usage);
+    var leaf =
+        issueChainCertificate(
+            intermediateName,
+            leafName,
+            leafKey,
+            intermediateKey.getPrivate(),
+            now.minus(Duration.ofDays(1)),
+            now.plus(Duration.ofDays(1)),
+            false,
+            usage);
+    root.verify(rootKey.getPublic());
+    intermediate.verify(rootKey.getPublic());
+    leaf.verify(intermediateKey.getPublic());
+
+    StringBuilder chain = new StringBuilder();
+    for (var certificate : List.of(leaf, intermediate, root)) {
+      chain
+          .append("-----BEGIN CERTIFICATE-----\n")
+          .append(
+              Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(certificate.getEncoded()))
+          .append("\n-----END CERTIFICATE-----\n");
+    }
+    var properties = new CommonGrpcClientProperties();
+    properties.setPlaintext(false);
+    properties.setCertChain(
+        Files.writeString(directory.resolve("chain.crt"), chain, StandardCharsets.US_ASCII)
+            .toString());
+    properties.setPrivateKey(
+        writePem(
+                directory.resolve("chain.key"),
+                "PRIVATE KEY",
+                (issuerPrivateKey ? intermediateKey : leafKey).getPrivate().getEncoded())
+            .toString());
+    return properties;
+  }
+
+  private static X509Certificate issueChainCertificate(
+      X500Name issuer,
+      X500Name subject,
+      KeyPair subjectKey,
+      PrivateKey signerKey,
+      Instant from,
+      Instant to,
+      boolean ca,
+      ServerLeafKeyUsage usage)
+      throws Exception {
+    var builder =
+        new JcaX509v3CertificateBuilder(
+            issuer,
+            new BigInteger(128, RANDOM).setBit(127),
+            Date.from(from),
+            Date.from(to),
+            subject,
+            subjectKey.getPublic());
+    builder.addExtension(Extension.basicConstraints, false, new BasicConstraints(ca));
+    if (ca || usage != ServerLeafKeyUsage.ABSENT) {
+      int bits =
+          ca
+              ? KeyUsage.keyCertSign | KeyUsage.cRLSign
+              : switch (usage) {
+                case SIGNATURE_ONLY -> KeyUsage.digitalSignature;
+                case CERT_SIGN_ONLY -> KeyUsage.keyCertSign;
+                case SIGNATURE_AND_ENCIPHERMENT ->
+                    KeyUsage.digitalSignature | KeyUsage.keyEncipherment;
+                case ABSENT -> throw new IllegalArgumentException("Missing test leaf key usage");
+              };
+      builder.addExtension(Extension.keyUsage, false, new KeyUsage(bits));
+    }
+    if (!ca) {
+      builder.addExtension(
+          Extension.extendedKeyUsage, false, new ExtendedKeyUsage(KeyPurposeId.id_kp_serverAuth));
+    }
+    return new JcaX509CertificateConverter()
+        .getCertificate(
+            builder.build(new JcaContentSignerBuilder("SHA384withRSA").build(signerKey)));
   }
 
   private static Pki create(
