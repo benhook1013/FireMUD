@@ -159,30 +159,29 @@ public final class EntityDigestRetainedBaselineCensusRepository {
     }
     return List.copyOf(
         dsl.fetch(FIND_PAGE, canonicalTenantId, afterBaselineId, limit)
-            .map(
-                row ->
-                    new RetainedBaselineFinding(
-                        row.get("baseline_id", Long.class),
-                        canonicalTenantId,
-                        row.get("tenant_id", String.class),
-                        row.get("game_row_id", Long.class),
-                        row.get("tenant_identity_provenance_kind", String.class),
-                        row.get("version_id", Long.class),
-                        row.get("canonical_version_id", UUID.class),
-                        row.get("version_number", Integer.class),
-                        VersionLifecycleState.valueOf(row.get("version_state", String.class)),
-                        row.get("version_state_epoch", Long.class),
-                        row.get("applied_commit_id", String.class),
-                        row.get("content_digest", String.class),
-                        row.get("digest_schema_version", Integer.class),
-                        row.get("recorded_from_publish_workflow_id", String.class),
-                        row.get("recorded_at", LocalDateTime.class),
-                        row.get("last_verified_publish_workflow_id", String.class),
-                        row.get("last_verified_at", LocalDateTime.class),
-                        row.get("attempt_id", Long.class),
-                        row.get("observation_id", Long.class),
-                        row.get("release_bundle_id", Long.class),
-                        row.get("artifact_id", Long.class))));
+            .map(row ->
+                new RetainedBaselineFinding(
+                    row.get("baseline_id", Long.class),
+                    canonicalTenantId,
+                    row.get("tenant_id", String.class),
+                    row.get("game_row_id", Long.class),
+                    row.get("tenant_identity_provenance_kind", String.class),
+                    row.get("version_id", Long.class),
+                    row.get("canonical_version_id", UUID.class),
+                    row.get("version_number", Integer.class),
+                    VersionLifecycleState.valueOf(row.get("version_state", String.class)),
+                    row.get("version_state_epoch", Long.class),
+                    row.get("applied_commit_id", String.class),
+                    row.get("content_digest", String.class),
+                    row.get("digest_schema_version", Integer.class),
+                    row.get("recorded_from_publish_workflow_id", String.class),
+                    row.get("recorded_at", LocalDateTime.class),
+                    row.get("last_verified_publish_workflow_id", String.class),
+                    row.get("last_verified_at", LocalDateTime.class),
+                    row.get("attempt_id", Long.class),
+                    row.get("observation_id", Long.class),
+                    row.get("release_bundle_id", Long.class),
+                    row.get("artifact_id", Long.class))));
   }
 
   public record RetainedBaselineFinding(

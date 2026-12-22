@@ -92,33 +92,30 @@ class AuthoredWorldVersionStateEvidenceTest {
     assertThatThrownBy(() -> request("cafe-coast", 0L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("versionId");
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateEvidence.evidenceDigest(
-                    request("cafe-coast", 19L),
-                    CANONICAL_VERSION_ID,
-                    VersionLifecycleState.VERSION_LIFECYCLE_STATE_UNSPECIFIED,
-                    7L))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateEvidence.evidenceDigest(
+                request("cafe-coast", 19L),
+                CANONICAL_VERSION_ID,
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_UNSPECIFIED,
+                7L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("lifecycle state");
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateEvidence.create(
-                    request("cafe-coast", 19L),
-                    sourceEvidence("Café 🐉"),
-                    CANONICAL_VERSION_ID,
-                    VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
-                    0L))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateEvidence.create(
+                request("cafe-coast", 19L),
+                sourceEvidence("Café 🐉"),
+                CANONICAL_VERSION_ID,
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
+                0L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("versionStateEpoch");
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateEvidence.create(
-                    request("other-world", 19L),
-                    sourceEvidence("Café 🐉"),
-                    CANONICAL_VERSION_ID,
-                    VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
-                    7L))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateEvidence.create(
+                request("other-world", 19L),
+                sourceEvidence("Café 🐉"),
+                CANONICAL_VERSION_ID,
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
+                7L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("source receipt");
     AuthoredWorldSourceEvidence source = sourceEvidence("Café 🐉");
@@ -132,14 +129,13 @@ class AuthoredWorldVersionStateEvidenceTest {
             SOURCE_OPERATION_ID,
             source.evidenceDigest(),
             19L);
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateEvidence.create(
-                    reusedRegistrationIdentity,
-                    source,
-                    CANONICAL_VERSION_ID,
-                    VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
-                    7L))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateEvidence.create(
+                reusedRegistrationIdentity,
+                source,
+                CANONICAL_VERSION_ID,
+                VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
+                7L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("original source registration request");
   }
@@ -151,10 +147,8 @@ class AuthoredWorldVersionStateEvidenceTest {
     assertThatThrownBy(
             () -> AuthoredWorldVersionStateEvidence.evidenceDigest(request, null, state, 7L))
         .isInstanceOf(NullPointerException.class);
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateEvidence.evidenceDigest(
-                    request, new UUID(0, 0), state, 7L))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateEvidence.evidenceDigest(request, new UUID(0, 0), state, 7L))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(
             AuthoredWorldVersionStateEvidence.evidenceDigest(

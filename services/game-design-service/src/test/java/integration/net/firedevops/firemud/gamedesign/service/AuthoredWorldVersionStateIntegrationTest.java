@@ -264,26 +264,24 @@ class AuthoredWorldVersionStateIntegrationTest {
     assertThatThrownBy(() -> service.read(request(sourceFixture, UUID.randomUUID(), staleDigest)))
         .isInstanceOf(GameAuthoredWorldSourceRepository.InvalidSourceEvidenceException.class)
         .hasMessageContaining("digest");
-    assertThatThrownBy(
-            () ->
-                service.read(
-                    request(
-                        UUID.randomUUID(),
-                        otherFixture.canonicalTenantId(),
-                        otherFixture.source().worldSlug(),
-                        sourceFixture.source().operationId(),
-                        sourceFixture.source().evidenceDigest(),
-                        sourceFixture.version().getId())))
+    assertThatThrownBy(() ->
+            service.read(
+                request(
+                    UUID.randomUUID(),
+                    otherFixture.canonicalTenantId(),
+                    otherFixture.source().worldSlug(),
+                    sourceFixture.source().operationId(),
+                    sourceFixture.source().evidenceDigest(),
+                    sourceFixture.version().getId())))
         .isInstanceOf(GameAuthoredWorldSourceRepository.InvalidSourceEvidenceException.class)
         .hasMessageContaining("exact requested scope");
-    assertThatThrownBy(
-            () ->
-                service.read(
-                    request(
-                        sourceFixture,
-                        UUID.randomUUID(),
-                        sourceFixture.source().evidenceDigest(),
-                        otherFixture.version().getId())))
+    assertThatThrownBy(() ->
+            service.read(
+                request(
+                    sourceFixture,
+                    UUID.randomUUID(),
+                    sourceFixture.source().evidenceDigest(),
+                    otherFixture.version().getId())))
         .isInstanceOf(GameAuthoredWorldSourceRepository.InvalidSourceEvidenceException.class)
         .hasMessageContaining("not owned by the exact Game Design source game");
     assertThat(rowVersions(sourceFixture)).isEqualTo(sourceBefore);
@@ -296,25 +294,24 @@ class AuthoredWorldVersionStateIntegrationTest {
     TransactionTemplate outer = writeTransaction();
     outer.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     AuthoredWorldVersionStateEvidence result =
-        outer.execute(
-            status -> {
-              assertThat(
-                      dsl.select(VERSION_STATE)
-                          .from(VERSION)
-                          .where(VERSION_ID.eq(fixture.version().getId()))
-                          .fetchOne(VERSION_STATE))
-                  .isEqualTo("DRAFT");
-              updateVersionInRequiresNew(fixture, "PUBLISHED", 2L);
-              AuthoredWorldVersionStateEvidence fresh =
-                  service.read(request(fixture, UUID.randomUUID()));
-              assertThat(
-                      dsl.select(VERSION_STATE)
-                          .from(VERSION)
-                          .where(VERSION_ID.eq(fixture.version().getId()))
-                          .fetchOne(VERSION_STATE))
-                  .isEqualTo("DRAFT");
-              return fresh;
-            });
+        outer.execute(status -> {
+          assertThat(
+                  dsl.select(VERSION_STATE)
+                      .from(VERSION)
+                      .where(VERSION_ID.eq(fixture.version().getId()))
+                      .fetchOne(VERSION_STATE))
+              .isEqualTo("DRAFT");
+          updateVersionInRequiresNew(fixture, "PUBLISHED", 2L);
+          AuthoredWorldVersionStateEvidence fresh =
+              service.read(request(fixture, UUID.randomUUID()));
+          assertThat(
+                  dsl.select(VERSION_STATE)
+                      .from(VERSION)
+                      .where(VERSION_ID.eq(fixture.version().getId()))
+                      .fetchOne(VERSION_STATE))
+              .isEqualTo("DRAFT");
+          return fresh;
+        });
 
     assertThat(result).isNotNull();
     assertThat(result.versionState())
@@ -427,15 +424,14 @@ class AuthoredWorldVersionStateIntegrationTest {
     String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     AuthoredWorldSourceEvidence source =
         writeTransaction()
-            .execute(
-                status ->
-                    sourceRepository.register(
-                        NAMESPACE,
-                        UUID.randomUUID(),
-                        persistedGame.getCanonicalTenantId(),
-                        "tenant-" + suffix,
-                        "world-" + suffix,
-                        "Synthetic World 🐉"));
+            .execute(status ->
+                sourceRepository.register(
+                    NAMESPACE,
+                    UUID.randomUUID(),
+                    persistedGame.getCanonicalTenantId(),
+                    "tenant-" + suffix,
+                    "world-" + suffix,
+                    "Synthetic World 🐉"));
     assertThat(source).isNotNull();
 
     Version version = new Version();
@@ -520,13 +516,12 @@ class AuthoredWorldVersionStateIntegrationTest {
   private void updateVersionInRequiresNew(Fixture fixture, String state, long epoch) {
     TransactionTemplate update = writeTransaction();
     update.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-    update.execute(
-        status ->
-            dsl.update(VERSION)
-                .set(VERSION_STATE, state)
-                .set(VERSION_STATE_EPOCH, epoch)
-                .where(VERSION_ID.eq(fixture.version().getId()))
-                .execute());
+    update.execute(status ->
+        dsl.update(VERSION)
+            .set(VERSION_STATE, state)
+            .set(VERSION_STATE_EPOCH, epoch)
+            .where(VERSION_ID.eq(fixture.version().getId()))
+            .execute());
   }
 
   private void await(CountDownLatch latch) {
