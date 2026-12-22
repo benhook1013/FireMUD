@@ -23,6 +23,7 @@ jobs:
       source: ${{ steps.resolve.outputs.source }}
       title: ${{ steps.resolve.outputs.title }}
       artifact_name: ${{ steps.resolve.outputs.artifact_name }}
+      merge_sha: ${{ steps.resolve.outputs.merge_sha }}
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
@@ -135,6 +136,7 @@ jobs:
                 core.setOutput("source", JSON.stringify(run));
                 core.setOutput("title", run.display_title);
                 core.setOutput("artifact_name", artifactName);
+                core.setOutput("merge_sha", title[4]);
                 break;
               }
               if (callback || !["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status) ||
@@ -149,8 +151,10 @@ jobs:
     needs: [source]
     if: ${{ needs.source.outputs.source != '' }}
     concurrency:
-      group: publish-pr-merge-images-${{ needs.source.outputs.title }}
+      # The immutable tag set is named by merge SHA, not the event PR/base title.
+      group: publish-pr-merge-images-${{ needs.source.outputs.merge_sha }}
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     permissions:
       # This trusted default-branch workflow reads one successful run artifact and publishes immutable merge tags.
@@ -309,7 +313,7 @@ jobs:
           title_match = TITLE_PATTERN.fullmatch(source_title)
           if title_match is None:
               fail("source run title does not contain exact PR/base/head/merge/mode metadata")
-          pr_number, base_sha, head_sha, merge_sha = title_match.groups()
+          pr_number, event_base_sha, head_sha, merge_sha = title_match.groups()
           pr_number_int = int(pr_number)
           source_head_sha = required_environment("SOURCE_HEAD_SHA")
           # runtime-images.yml admits only the typed pr-runtime-base-refresh
@@ -401,22 +405,35 @@ jobs:
               "dirty", "conflicting", "unknown"
           }:
               fail("current pull request mergeability state is not a usable non-conflicting value")
-          current_base_ref = gh_json(f"repos/{repository}/git/ref/heads/{base_ref}")
-          if (current_base_ref.get("object") or {}).get("sha") != base_sha:
-              fail("current base branch ref SHA differs from source metadata")
           if pull_request.get("merge_commit_sha") != merge_sha:
               fail("current pull request merge SHA differs from source metadata")
 
           merge_commit = gh_json(f"repos/{repository}/commits/{merge_sha}")
           if merge_commit.get("sha") != merge_sha:
               fail("merge commit API SHA differs from source metadata")
-          merge_parent_shas = [
-              parent.get("sha")
-              for parent in merge_commit.get("parents", [])
-              if isinstance(parent, dict)
-          ]
-          if merge_parent_shas != [base_sha, head_sha]:
-              fail("merge commit parents do not exactly match declared base and head SHAs")
+          parents = merge_commit.get("parents")
+          if (
+              not isinstance(parents, list) or len(parents) != 2
+              or any(not isinstance(parent, dict) for parent in parents)
+              or parents[1].get("sha") != head_sha
+          ):
+              fail("merge commit must have two ordered parents with the exact source head second")
+          base_sha = parents[0].get("sha")
+          if not isinstance(base_sha, str) or not re.fullmatch(SHA_PATTERN, base_sha):
+              fail("merge commit first parent is not a lowercase 40-character commit SHA")
+          current_base_ref = gh_json(f"repos/{repository}/git/ref/heads/{base_ref}")
+          if (current_base_ref.get("object") or {}).get("sha") != base_sha:
+              fail("current base branch ref SHA differs from the verified merge base parent")
+          if event_base_sha != base_sha:
+              if source_event == "repository_dispatch":
+                  fail("typed refresh source base must exactly match the merge base parent")
+              comparison = gh_json(f"repos/{repository}/compare/{event_base_sha}...{base_sha}?per_page=1")
+              if (
+                  comparison.get("status") != "ahead"
+                  or (comparison.get("base_commit") or {}).get("sha") != event_base_sha
+                  or (comparison.get("merge_base_commit") or {}).get("sha") != event_base_sha
+              ):
+                  fail("PR event base is not an ancestor of the verified merge base parent")
 
           artifact_root = Path(os.environ.get("PR_RUNTIME_ARTIFACT_ROOT", "/tmp/pr-runtime-artifacts"))
           if not artifact_root.is_dir():

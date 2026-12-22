@@ -9,13 +9,72 @@ mkdir -p "$FIXTURE_ROOT/dev-tools/validation" "$FIXTURE_ROOT/dev-tools/smoke" "$
 for service_dir in "$ROOT_DIR"/services/*/; do
   mkdir -p "$FIXTURE_ROOT/services/$(basename "$service_dir")"
 done
-cp "$ROOT_DIR/dev-tools/validation/"{run-locked-gradle.sh,gradle-run-supervisor.py,inspect-test-results.sh} "$FIXTURE_ROOT/dev-tools/validation/"
+cp "$ROOT_DIR/dev-tools/validation/"{run-locked-gradle.sh,heavy-job-runner.sh,gradle-run-supervisor.py,inspect-test-results.sh} "$FIXTURE_ROOT/dev-tools/validation/"
 cp "$ROOT_DIR/dev-tools/"{verify-fresh-bootstrap.sh,ensure-local-compose-env.sh} "$FIXTURE_ROOT/dev-tools/"
 cp "$ROOT_DIR/dev-tools/smoke/"{run-owned-compose.sh,held-admission-qualification.sh,pre-v1-signer-fixtures.sh} "$FIXTURE_ROOT/dev-tools/smoke/"
 cp "$ROOT_DIR/.env.sample" "$FIXTURE_ROOT/.env.sample"
 LOCKED_RUNNER="$FIXTURE_ROOT/dev-tools/validation/run-locked-gradle.sh"
 INSPECTOR="$FIXTURE_ROOT/dev-tools/validation/inspect-test-results.sh"
 BOOTSTRAP_PROOF="$FIXTURE_ROOT/dev-tools/verify-fresh-bootstrap.sh"
+
+# The shared queue is outside all FireMUD locks and budgets. This runner is a
+# synthetic argv recorder, not Ben's queue, and never starts Gradle.
+QUEUE_HELPER="$FIXTURE_ROOT/dev-tools/validation/heavy-job-runner.sh"
+export QUEUE_FIXTURE_LOG="$TMP_DIR/queued-args"
+cat >"$TMP_DIR/fake-heavy" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ! ${HEAVY_JOB_RUNNER+x} && "$1" == --require-limit ]]
+shift
+printf '%s\0' "$@" > "$QUEUE_FIXTURE_LOG"
+if [[ "${QUEUE_FIXTURE_REFUSE:-}" == 1 ]]; then
+  exit 75
+fi
+exec "$@"
+EOF
+chmod +x "$TMP_DIR/fake-heavy"
+queue_prefix="$TMP_DIR/fake-heavy --require-limit"
+queue_env=(env -u CI -u FIREMUD_LOCAL_RESOURCE_SESSION_FD
+  HEAVY_JOB_RUNNER="$queue_prefix" QUEUE_FIXTURE_REFUSE=1)
+queue_status=0
+"${queue_env[@]}" bash "$LOCKED_RUNNER" --resource-session bash -c "two words * \$HOME" || queue_status=$?
+[[ "$queue_status" == 75 && ! -d "$FIXTURE_ROOT/.gradle" ]]
+mapfile -d '' -t queued_args < "$QUEUE_FIXTURE_LOG"
+[[ "${#queued_args[@]}" == 6 &&
+   "${queued_args[0]}" == bash && "${queued_args[1]}" == "$LOCKED_RUNNER" &&
+   "${queued_args[2]}" == --resource-session && "${queued_args[3]}" == bash &&
+   "${queued_args[4]}" == -c && "${queued_args[5]}" == "two words * \$HOME" ]]
+rm "$QUEUE_FIXTURE_LOG"
+usage_status=0
+"${queue_env[@]}" bash "$LOCKED_RUNNER" --help >/dev/null 2>&1 || usage_status=$?
+[[ "$usage_status" == 1 && ! -e "$QUEUE_FIXTURE_LOG" ]]
+[[ "$("${queue_env[@]}" bash "$LOCKED_RUNNER" --print-lock-targets :game-session-service:test)" == service:game-session-service ]]
+[[ ! -e "$QUEUE_FIXTURE_LOG" ]]
+
+# Test the shared helper in isolation so CI and session guards cannot invoke
+# even the synthetic runner. The real supervisor still validates inherited FDs.
+helper_skip="source \"\$1\"; firemud_maybe_queue_heavy_job false; echo skipped"
+for ci in true TRUE 1; do
+  [[ "$(env -u FIREMUD_LOCAL_RESOURCE_SESSION_FD CI="$ci" HEAVY_JOB_RUNNER="$queue_prefix" \
+    bash -eu -c "$helper_skip" fixture "$QUEUE_HELPER")" == skipped ]]
+done
+[[ "$(env -u CI FIREMUD_LOCAL_RESOURCE_SESSION_FD='' HEAVY_JOB_RUNNER="$queue_prefix" \
+  bash -eu -c "$helper_skip" fixture "$QUEUE_HELPER")" == skipped ]]
+for runner in '' '   ' "$TMP_DIR/missing-heavy --require-limit"; do
+  [[ "$(env -u CI -u FIREMUD_LOCAL_RESOURCE_SESSION_FD HEAVY_JOB_RUNNER="$runner" \
+    bash -eu -c "$helper_skip" fixture "$QUEUE_HELPER")" == skipped ]]
+done
+[[ ! -e "$QUEUE_FIXTURE_LOG" ]]
+nested="source \"\$1\"; [[ ! \${HEAVY_JOB_RUNNER+x} ]]; firemud_maybe_queue_heavy_job false; printf \"%s\\n\" \"\$2\""
+# Literal newline and tab separators must not silently discard queue flags.
+queue_multiline_prefix="$TMP_DIR/fake-heavy"$'\n\t--require-limit\t '
+[[ "$(env -u CI -u FIREMUD_LOCAL_RESOURCE_SESSION_FD -u QUEUE_FIXTURE_REFUSE HEAVY_JOB_RUNNER="$queue_multiline_prefix" \
+  bash -eu -c "IFS=,; source \"\$1\"; firemud_maybe_queue_heavy_job bash -eu -c \"\$2\" fixture \"\$1\" \"\$3\"" \
+  fixture "$QUEUE_HELPER" "$nested" "two words * \$HOME")" == "two words * \$HOME" ]]
+
+# Direct smoke entrypoints use the same queue helper; all heavy commands are fake.
+python3 "$ROOT_DIR/dev-tools/validation/test_heavy_job_direct_entrypoints.py"
+python3 "$ROOT_DIR/dev-tools/validation/test_heavy_job_installed_smoke.py"
 
 # These original checks prove output guards independently of the local resource guard.
 export CI=true
