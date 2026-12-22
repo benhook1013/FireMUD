@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -94,7 +95,7 @@ class FenceHttpTest(unittest.TestCase):
             root = Path(directory)
             (root / "kubeconfig").write_text(json.dumps(config), encoding="utf-8")
             with (
-                patch.object(hold.time, "monotonic", side_effect=(1, 8, 9, 10)),
+                patch.object(hold.time, "monotonic", side_effect=(1, 8, 9, 9, 10)),
                 patch.object(fence.subprocess, "check_output", return_value=b'{"code":403}') as child,
             ):
                 hold._serve_current(Receiver(), None, 3, 10)
@@ -103,6 +104,68 @@ class FenceHttpTest(unittest.TestCase):
                 child.assert_called_once()
                 self.assertEqual(child.call_args.kwargs["timeout"], 2)
                 self.assertEqual([path.name for path in root.iterdir()], ["kubeconfig"])
+
+    def test_current_fence_rejects_valid_status_after_cleanup_or_decode_deadline(self):
+        for late_phase in (None, "cleanup", "decode"):
+            with self.subTest(late_phase=late_phase):
+                self._assert_current_fence_status(late_phase)
+
+    def _assert_current_fence_status(self, late_phase):
+        import kind_serial_hold as hold
+
+        root = Path("/fixture")
+        config = json.dumps({
+            "clusters": [{"cluster": {"server": "https://127.0.0.1:12345", "certificate-authority-data": "Y2E="}}],
+            "users": [{"user": {"client-certificate-data": "Y2VydA==", "client-key-data": "a2V5"}}],
+        }).encode("utf-8")
+        body = b'{"code":403}'
+        decode = json.loads
+
+        now = 8
+        events = []
+        statuses = []
+
+        @contextmanager
+        def temporary_directory(*, dir):
+            nonlocal now
+            self.assertEqual(dir, root)
+            yield str(root / "credentials")
+            events.append("cleanup")
+            if late_phase == "cleanup":
+                now = 10
+
+        def decode_status(raw):
+            nonlocal now
+            self.assertEqual(raw, body)
+            status = decode(raw)
+            events.append("decode")
+            if late_phase == "decode":
+                now = 10
+            return status
+
+        class Receiver:
+            def serve(self, _, *, idle_seconds):
+                statuses.append(fence.read_fence_status(root, b"test", remaining=hold.current_read_seconds))
+
+        with (
+            patch.object(hold.time, "monotonic", side_effect=lambda: now),
+            patch.object(fence.Path, "read_bytes", return_value=config),
+            patch.object(fence.Path, "write_bytes") as write,
+            patch.object(fence.tempfile, "TemporaryDirectory", side_effect=temporary_directory),
+            patch.object(fence.subprocess, "check_output", return_value=body) as child,
+            patch.object(fence.json, "loads", side_effect=decode_status),
+        ):
+            if late_phase is None:
+                hold._serve_current(Receiver(), None, 3, 10)
+                self.assertEqual(statuses, [{"code": 403}])
+            else:
+                with self.assertRaisesRegex(hold.TerminalHoldUnavailable, "CURRENT read exceeded"):
+                    hold._serve_current(Receiver(), None, 3, 10)
+                self.assertEqual(statuses, [])
+            child.assert_called_once()
+            self.assertEqual(child.call_args.kwargs["timeout"], 2)
+            self.assertEqual(write.call_count, 2)
+            self.assertEqual(events, ["cleanup", "decode"])
 
 
 if __name__ == "__main__":
