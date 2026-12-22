@@ -429,7 +429,9 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
       return Optional.empty();
     }
     return fixturePlacementTopology(
-        association, readFixtureLifecycleEvidence(request, association, true), expectedLifecycleEpoch);
+        association,
+        readFixtureLifecycleEvidence(request, association, true),
+        expectedLifecycleEpoch);
   }
 
   /** Observes the exact fixture placement selectors before the writable owner rechecks them. */
@@ -441,8 +443,8 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
     }
     requireNoActiveTransaction("World fixture placement topology read");
     return Objects.requireNonNull(
-        transaction.execute(status ->
-            readFixturePlacementTopologyInSnapshot(request, expectedLifecycleEpoch)));
+        transaction.execute(
+            status -> readFixturePlacementTopologyInSnapshot(request, expectedLifecycleEpoch)));
   }
 
   Optional<FixturePlacementTopology> readFixturePlacementTopologyInSnapshot(

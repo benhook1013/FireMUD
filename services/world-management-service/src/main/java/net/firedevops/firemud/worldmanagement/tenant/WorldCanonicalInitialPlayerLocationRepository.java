@@ -81,12 +81,17 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
   private static final String FIXTURE_REQUEST_SCHEMA =
       "world-canonical-initial-player-location-request/v3";
   private static final Set<String> FIXTURE_ROOM_FIELDS =
-      Set.of("worldInstanceId", "roomTemplateId", "roomRowId", "runtimeRoomInstanceId",
-          "canonicalRegionId", "operationalRegionId");
+      Set.of(
+          "worldInstanceId",
+          "roomTemplateId",
+          "roomRowId",
+          "runtimeRoomInstanceId",
+          "canonicalRegionId",
+          "operationalRegionId");
   private static final Set<String> FIXTURE_REQUEST_FIELDS =
       java.util.stream.Stream.concat(
-          REQUEST_FIELDS.stream(),
-          java.util.stream.Stream.of("fixtureInitialRoom", "fixturePolicySeal"))
+              REQUEST_FIELDS.stream(),
+              java.util.stream.Stream.of("fixtureInitialRoom", "fixturePolicySeal"))
           .collect(java.util.stream.Collectors.toUnmodifiableSet());
   private static final Set<String> CREATED_ORIGIN_FIELDS =
       Set.of(
@@ -365,15 +370,24 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
                 "Initial-location region consequence requires the retained APPLIED placement");
           }
           if (parsed.fixturePlacement() != null) {
-            var current = lifecycleRepository
-                .readFixturePlacementTopologyInSnapshot(parsed.lifecycleRequest(), parsed.lifecycleEpoch())
-                .orElseThrow(() -> invalidReadback("Current World fixture topology is unavailable"));
+            var current =
+                lifecycleRepository
+                    .readFixturePlacementTopologyInSnapshot(
+                        parsed.lifecycleRequest(), parsed.lifecycleEpoch())
+                    .orElseThrow(
+                        () -> invalidReadback("Current World fixture topology is unavailable"));
             if (!parsed.fixturePlacement().equals(current)) {
-              throw invalidReadback("Current World fixture topology differs from the retained placement");
+              throw invalidReadback(
+                  "Current World fixture topology differs from the retained placement");
             }
             return new RegionResult(
-                placement, current.worldInstanceId(), current.runtimeRoomInstanceId(),
-                current.canonicalRegionId(), current.operationalRegionId(), null, current.lifecycle());
+                placement,
+                current.worldInstanceId(),
+                current.runtimeRoomInstanceId(),
+                current.canonicalRegionId(),
+                current.operationalRegionId(),
+                null,
+                current.lifecycle());
           }
 
           WorldCanonicalInstanceLifecycleEvidence retainedLifecycle =
@@ -615,19 +629,21 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
 
   private Long verifyCurrentPlacementScope(ParsedRequest parsed) {
     if (parsed.fixturePlacement() != null) {
-      var current = lifecycleRepository
-          .readFixturePlacementTopologyInOwnerTransaction(
-              parsed.lifecycleRequest(), parsed.lifecycleEpoch())
-          .orElse(null);
+      var current =
+          lifecycleRepository
+              .readFixturePlacementTopologyInOwnerTransaction(
+                  parsed.lifecycleRequest(), parsed.lifecycleEpoch())
+              .orElse(null);
       if (!parsed.fixturePlacement().equals(current)
           || !hasExactCommittedInitialAdmissionTerminal(parsed, parsed.lifecycleRequest())) {
         return null;
       }
       return current.worldInstanceId();
     }
-    var current = lifecycleRepository
-        .readForActivationInOwnerTransaction(parsed.lifecycleRequest())
-        .orElse(null);
+    var current =
+        lifecycleRepository
+            .readForActivationInOwnerTransaction(parsed.lifecycleRequest())
+            .orElse(null);
     if (current == null
         || !Arrays.equals(
             parsed.activeLifecycleEvidence().canonicalBytes(), current.canonicalBytes())
@@ -957,8 +973,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         || !exactStoredOrigin(location, parsed)
         || !required(location, "canonical_version_id", UUID.class)
             .equals(parsed.canonicalVersionId())
-        || required(location, "active_lifecycle_epoch", Long.class)
-            != parsed.lifecycleEpoch()
+        || required(location, "active_lifecycle_epoch", Long.class) != parsed.lifecycleEpoch()
         || !required(location, "initial_room_template_id", UUID.class)
             .equals(expectedStartLocation.roomTemplateId())
         || required(location, "initial_runtime_room_instance_id", Long.class)
@@ -1041,7 +1056,8 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       FixturePlacementTopology fixturePlacement = null;
       PreseededActorAssignmentFixturePolicySeal fixtureSeal = null;
       if (fixture) {
-        var fixtureLifecycle = WorldRunOwnedFixtureLifecycleEvidence.fromStored(activeEvidenceBytes);
+        var fixtureLifecycle =
+            WorldRunOwnedFixtureLifecycleEvidence.fromStored(activeEvidenceBytes);
         if (!Arrays.equals(activeEvidenceBytes, request.originalLifecycleEvidenceBytes())) {
           throw invalidEvidence("World initial placement changed the original fixture lifecycle");
         }
@@ -1049,15 +1065,19 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         fixtureSeal = parseFixtureSeal(root.get("fixturePolicySeal"), fixtureLifecycle);
       } else {
         activeEvidence = WorldCanonicalInstanceLifecycleEvidence.fromStored(activeEvidenceBytes);
-        var originalEvidence = WorldCanonicalInstanceLifecycleEvidence.fromStored(
-            request.originalLifecycleEvidenceBytes());
-        if (!sameLifecycleExceptReadRequestId(activeEvidenceBytes, originalEvidence.canonicalBytes())) {
+        var originalEvidence =
+            WorldCanonicalInstanceLifecycleEvidence.fromStored(
+                request.originalLifecycleEvidenceBytes());
+        if (!sameLifecycleExceptReadRequestId(
+            activeEvidenceBytes, originalEvidence.canonicalBytes())) {
           throw invalidEvidence(
               "World initial-location request and original lifecycle evidence differ");
         }
       }
       String lifecycleStatus =
-          fixture ? fixturePlacement.lifecycle().lifecycleStatus() : activeEvidence.lifecycleStatus();
+          fixture
+              ? fixturePlacement.lifecycle().lifecycleStatus()
+              : activeEvidence.lifecycleStatus();
       if (!"ACTIVE".equals(lifecycleStatus)) {
         throw invalidEvidence("Initial placement requires exact ACTIVE World lifecycle evidence");
       }
@@ -1085,7 +1105,8 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       long pointerVersion = positiveLong(root, "pointerVersion");
       var lifecycleRequest =
           fixture ? fixturePlacement.lifecycle().request() : activeEvidence.request();
-      var startLocation = fixture ? fixturePlacement.startLocation() : activeEvidence.startLocation();
+      var startLocation =
+          fixture ? fixturePlacement.startLocation() : activeEvidence.startLocation();
       if ((createdOrigin != null
               && !createdOrigin.getTargetNamespace().equals(lifecycleRequest.targetNamespace()))
           || !canonicalTenantId.equals(lifecycleRequest.canonicalTenantId())
@@ -1094,9 +1115,7 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
           || !playableStateScope.equals(lifecycleRequest.playableStateScope())
           || !worldSlug.equals(lifecycleRequest.worldSlug())
           || !canonicalTenantId.equals(startLocation.tenantId())
-          || !lifecycleRequest
-              .canonicalVersionId()
-              .equals(startLocation.versionId())) {
+          || !lifecycleRequest.canonicalVersionId().equals(startLocation.versionId())) {
         throw invalidEvidence(
             "World initial-location request differs from its exact canonical lifecycle scope");
       }
@@ -1157,7 +1176,8 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
 
   private static PreseededActorAssignmentFixturePolicySeal parseFixtureSeal(
       JsonNode seal, WorldRunOwnedFixtureLifecycleEvidence lifecycle) {
-    requireExactFields(seal, Set.of("operationUuid", "evidenceDigest"), "World fixture policy seal");
+    requireExactFields(
+        seal, Set.of("operationUuid", "evidenceDigest"), "World fixture policy seal");
     UUID operation = uuid(seal, "operationUuid");
     String digest = text(seal, "evidenceDigest");
     if (!operation.toString().equals(lifecycle.request().controlPlaneRequestId())
@@ -1421,8 +1441,14 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
         UUID canonicalRegionInstanceId,
         UUID operationalRegionId,
         WorldCanonicalInstanceLifecycleEvidence lifecycleEvidence) {
-      this(placementResult, privateWorldInstanceKey, runtimeRoomInstanceKey,
-          canonicalRegionInstanceId, operationalRegionId, lifecycleEvidence, null);
+      this(
+          placementResult,
+          privateWorldInstanceKey,
+          runtimeRoomInstanceKey,
+          canonicalRegionInstanceId,
+          operationalRegionId,
+          lifecycleEvidence,
+          null);
     }
 
     public RegionResult {
@@ -1436,8 +1462,9 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
           || placementResult.runtimeRoomInstanceId() == null
           || placementResult.runtimeRoomInstanceId() != runtimeRoomInstanceKey
           || canonicalRegionInstanceId.equals(operationalRegionId)
-          || (lifecycleEvidence != null && !operationalRegionId.equals(
-              lifecycleEvidence.operationalRegionAssignments().get(canonicalRegionInstanceId)))
+          || (lifecycleEvidence != null
+              && !operationalRegionId.equals(
+                  lifecycleEvidence.operationalRegionAssignments().get(canonicalRegionInstanceId)))
           || (fixtureLifecycleEvidence != null
               && !"ACTIVE".equals(fixtureLifecycleEvidence.lifecycleStatus()))) {
         throw new IllegalArgumentException(
@@ -1704,22 +1731,26 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       PreseededActorAssignmentFixturePolicySeal fixturePolicySeal) {
     WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest() {
       return fixturePlacement == null
-          ? activeLifecycleEvidence.request() : fixturePlacement.lifecycle().request();
+          ? activeLifecycleEvidence.request()
+          : fixturePlacement.lifecycle().request();
     }
 
     long lifecycleEpoch() {
       return fixturePlacement == null
-          ? activeLifecycleEvidence.lifecycleEpoch() : fixturePlacement.lifecycle().lifecycleEpoch();
+          ? activeLifecycleEvidence.lifecycleEpoch()
+          : fixturePlacement.lifecycle().lifecycleEpoch();
     }
 
     RoomTemplateRef startLocation() {
       return fixturePlacement == null
-          ? activeLifecycleEvidence.startLocation() : fixturePlacement.startLocation();
+          ? activeLifecycleEvidence.startLocation()
+          : fixturePlacement.startLocation();
     }
 
     long runtimeRoomInstanceId() {
       return fixturePlacement == null
-          ? activeLifecycleEvidence.runtimeRoomInstanceId() : fixturePlacement.runtimeRoomInstanceId();
+          ? activeLifecycleEvidence.runtimeRoomInstanceId()
+          : fixturePlacement.runtimeRoomInstanceId();
     }
   }
 }

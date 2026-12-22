@@ -241,14 +241,13 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
       WorldCanonicalInstanceLifecycleEvidence.Request selector) {
     return repository
         .readRunOwnedFixtureStartRoom(selector)
-        .map(
-            room ->
-                ReadRunOwnedFixtureStartRoomResponse.newBuilder()
-                    .setLifecycle(
-                        WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
-                            selector, room.lifecycle()))
-                    .setRoomInstanceKey(room.roomKey())
-                    .build())
+        .map(room ->
+            ReadRunOwnedFixtureStartRoomResponse.newBuilder()
+                .setLifecycle(
+                    WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                        selector, room.lifecycle()))
+                .setRoomInstanceKey(room.roomKey())
+                .build())
         .orElse(null);
   }
 
@@ -256,20 +255,19 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
       WorldCanonicalInstanceLifecycleEvidence.Request selector, long expectedEpoch) {
     return repository
         .readFixturePlacementTopology(selector, expectedEpoch)
-        .map(
-            topology ->
-                ReadRunOwnedFixtureStartRoomResponse.newBuilder()
-                    .setLifecycle(
-                        WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
-                            selector, topology.lifecycle()))
-                    .setRoomInstanceKey("R-" + topology.runtimeRoomInstanceId())
-                    .setRegion(
-                        FixtureStartRegion.newBuilder()
-                            .setPrivateWorldInstanceKey(topology.worldInstanceId())
-                            .setRoomTemplateUuid(topology.roomTemplateId().toString())
-                            .setCanonicalRegionInstanceUuid(topology.canonicalRegionId().toString())
-                            .setOperationalRegionUuid(topology.operationalRegionId().toString()))
-                    .build())
+        .map(topology ->
+            ReadRunOwnedFixtureStartRoomResponse.newBuilder()
+                .setLifecycle(
+                    WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                        selector, topology.lifecycle()))
+                .setRoomInstanceKey("R-" + topology.runtimeRoomInstanceId())
+                .setRegion(
+                    FixtureStartRegion.newBuilder()
+                        .setPrivateWorldInstanceKey(topology.worldInstanceId())
+                        .setRoomTemplateUuid(topology.roomTemplateId().toString())
+                        .setCanonicalRegionInstanceUuid(topology.canonicalRegionId().toString())
+                        .setOperationalRegionUuid(topology.operationalRegionId().toString()))
+                .build())
         .orElse(null);
   }
 

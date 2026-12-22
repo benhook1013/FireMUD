@@ -16,7 +16,8 @@ public final class PreseededActorAssignmentReceiptShape {
       ReadPreseededActorAssignmentReceiptResponse response) {
     return request != null
         && request.hasExpectedTarget()
-        && request.getSchemaVersion() == (request.getExpectedTarget().hasFixturePolicySeal() ? 2 : 1)
+        && request.getSchemaVersion()
+            == (request.getExpectedTarget().hasFixturePolicySeal() ? 2 : 1)
         && response != null
         && response.getSerializedSize() <= MAX_WIRE_BYTES
         && response.getUnknownFields().asMap().isEmpty()

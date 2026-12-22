@@ -151,7 +151,8 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
       throws IOException {
     if (!environment.acceptsProfiles(Profiles.of("installed-play-kind"))
         || PreV1GateWaivers.from(environment).enabled()) {
-      throw new IllegalStateException("Fixture placement requires the protected installed smoke profile");
+      throw new IllegalStateException(
+          "Fixture placement requires the protected installed smoke profile");
     }
     return CanonicalInitialPlayerLocationManualFactory.create(
         namespace, dsl, transactions, associations, endpoints, tls, channels, true);

@@ -245,25 +245,24 @@ class WorldCanonicalInitialPlayerLocationRepositoryPostgresIntegrationTest {
 
     // Submit the exact purpose and valid byte digests directly to the current physical guard.
     // The operation cannot survive or substitute test data for the required World association.
-    assertThatThrownBy(
-            () ->
-                dsl.execute(
-                    """
-                    INSERT INTO world_canonical_initial_player_location_operation (
-                        canonical_tenant_id, playable_state_namespace_id, canonical_game_instance_id,
-                        operation_id, world_instance_id, request_digest, request_bytes,
-                        original_lifecycle_evidence_bytes, outcome, conflict_code, result_bytes, result_digest
-                    ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 'CONFLICT', 'TEST_UNREGISTERED', ?, ?)
-                    """,
-                    lifecycle.request().canonicalTenantId(),
-                    lifecycle.request().playableStateNamespaceId(),
-                    lifecycle.request().canonicalGameInstanceId(),
-                    request.operationId(),
-                    requestDigest,
-                    fixtureRequestBytes,
-                    fixtureLifecycle,
-                    resultBytes,
-                    resultDigest))
+    assertThatThrownBy(() ->
+            dsl.execute(
+                """
+                INSERT INTO world_canonical_initial_player_location_operation (
+                    canonical_tenant_id, playable_state_namespace_id, canonical_game_instance_id,
+                    operation_id, world_instance_id, request_digest, request_bytes,
+                    original_lifecycle_evidence_bytes, outcome, conflict_code, result_bytes, result_digest
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 'CONFLICT', 'TEST_UNREGISTERED', ?, ?)
+                """,
+                lifecycle.request().canonicalTenantId(),
+                lifecycle.request().playableStateNamespaceId(),
+                lifecycle.request().canonicalGameInstanceId(),
+                request.operationId(),
+                requestDigest,
+                fixtureRequestBytes,
+                fixtureLifecycle,
+                resultBytes,
+                resultDigest))
         .hasMessageContaining("Fixture placement requires its exact retained World association");
   }
 

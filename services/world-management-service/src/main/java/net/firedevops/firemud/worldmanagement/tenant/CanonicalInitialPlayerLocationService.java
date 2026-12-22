@@ -27,11 +27,11 @@ import net.firedevops.firemud.worldmanagement.client.EntityPlayerCreatedActorPla
 import net.firedevops.firemud.worldmanagement.client.GameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.client.PreseededActorAssignmentReceiptShape;
 import net.firedevops.firemud.worldmanagement.service.RoomService;
-import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository.FixtureStartRoomView;
-import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository.FixturePlacementTopology;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository.Outcome;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository.RequestSelector;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository.Result;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository.FixturePlacementTopology;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository.FixtureStartRoomView;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.json.JsonMapper;
@@ -125,11 +125,14 @@ public final class CanonicalInitialPlayerLocationService {
 
     FixturePlacementTopology fixture = null;
     if (selection.runOwnedFixture()) {
-      fixture = locationRepository.readFixturePlacementTopology(
-          lifecycleRequest, selection.activeLifecycleEpoch()).orElseThrow(() ->
-              failedPrecondition("Exact ACTIVE fixture starter topology is unavailable"));
+      fixture =
+          locationRepository
+              .readFixturePlacementTopology(lifecycleRequest, selection.activeLifecycleEpoch())
+              .orElseThrow(
+                  () -> failedPrecondition("Exact ACTIVE fixture starter topology is unavailable"));
       if (!fixture.lifecycle().equals(holdState.fixtureLifecycleEvidence())) {
-        throw failedPrecondition("Fixture starter topology changed after the World hold observation");
+        throw failedPrecondition(
+            "Fixture starter topology changed after the World hold observation");
       }
     }
     WorldCanonicalInitialPlayerLocationRepository.Request worldRequest =
@@ -258,7 +261,9 @@ public final class CanonicalInitialPlayerLocationService {
     ReadPreseededActorAssignmentReceiptResponse response = entityReceiptReader.read(request);
     if (!PreseededActorAssignmentReceiptShape.matches(request, response)
         || (selection.runOwnedFixture()
-            && !selection.terminalProofDigest().equals(response.getFixtureGameSessionOwnerProofDigest()))) {
+            && !selection
+                .terminalProofDigest()
+                .equals(response.getFixtureGameSessionOwnerProofDigest()))) {
       throw failedPrecondition("Entity returned no exact committed assignment receipt");
     }
   }
@@ -290,11 +295,15 @@ public final class CanonicalInitialPlayerLocationService {
       var fixture = association.runOwnedFixture();
       if (!fixture.fixtureOperationId().toString().equals(seal.getOperationUuid())
           || !fixture.fixtureProvenanceDigest().equals(seal.getEvidenceDigest())) {
-        throw failedPrecondition("Entity assignment policy seal differs from the exact World fixture");
+        throw failedPrecondition(
+            "Entity assignment policy seal differs from the exact World fixture");
       }
-    } else if (!association.worldPrepareFields().publishedReleaseBundleRef()
+    } else if (!association
+        .worldPrepareFields()
+        .publishedReleaseBundleRef()
         .equals(selection.publishedReleaseBundleRef())) {
-      throw failedPrecondition("Entity assignment release differs from the exact World publication");
+      throw failedPrecondition(
+          "Entity assignment release differs from the exact World publication");
     }
     return association;
   }
@@ -331,12 +340,15 @@ public final class CanonicalInitialPlayerLocationService {
       CanonicalInitialPlayerLocationGrpcCodec.Selection selection,
       WorldCanonicalInstanceAssociation association) {
     var identity = association.identity();
-    var descriptor = association.isRunOwnedFixture()
-        ? WorldCanonicalInstanceAssociationRepository.runOwnedFixtureDescriptor(association.runOwnedFixture())
-        : association.completeLaunchBinding().descriptor();
-    String ownerSourceDigest = association.isRunOwnedFixture()
-        ? association.runOwnedFixture().fixtureProvenanceDigest()
-        : association.completeLaunchBinding().evidence().releaseAttestation().evidenceDigest();
+    var descriptor =
+        association.isRunOwnedFixture()
+            ? WorldCanonicalInstanceAssociationRepository.runOwnedFixtureDescriptor(
+                association.runOwnedFixture())
+            : association.completeLaunchBinding().descriptor();
+    String ownerSourceDigest =
+        association.isRunOwnedFixture()
+            ? association.runOwnedFixture().fixtureProvenanceDigest()
+            : association.completeLaunchBinding().evidence().releaseAttestation().evidenceDigest();
     return new WorldCanonicalInstanceLifecycleEvidence.Request(
         WorldCanonicalInstanceLifecycleEvidence.Request.SCHEMA_VERSION,
         WorldCanonicalInstanceLifecycleEvidence.initialLocationReadRequestId(
@@ -370,8 +382,16 @@ public final class CanonicalInitialPlayerLocationService {
         || !lifecycle.canonicalVersionId().equals(selection.canonicalVersionId())
         || !lifecycle.playableStateNamespaceId().equals(selection.playableStateNamespaceId())
         || (state.lifecycleEvidence() != null
-            && (!state.lifecycleEvidence().startLocation().tenantId().equals(selection.canonicalTenantId())
-                || !state.lifecycleEvidence().startLocation().versionId().equals(selection.canonicalVersionId())))) {
+            && (!state
+                    .lifecycleEvidence()
+                    .startLocation()
+                    .tenantId()
+                    .equals(selection.canonicalTenantId())
+                || !state
+                    .lifecycleEvidence()
+                    .startLocation()
+                    .versionId()
+                    .equals(selection.canonicalVersionId())))) {
       throw failedPrecondition(
           "Initial placement requires the exact retained COMMITTED hold and current ACTIVE lifecycle epoch");
     }
@@ -403,8 +423,7 @@ public final class CanonicalInitialPlayerLocationService {
       GameSessionCanonicalInitialAdmissionOwnerProof terminal) {
     Map<String, Object> request = new LinkedHashMap<>();
     request.put(
-        "schema",
-        "world-canonical-initial-player-location-request/v" + selection.schemaVersion());
+        "schema", "world-canonical-initial-player-location-request/v" + selection.schemaVersion());
     request.put("operationId", selection.placementOperationId().toString());
     request.put("canonicalTenantId", selection.canonicalTenantId().toString());
     request.put("playableStateNamespaceId", selection.playableStateNamespaceId().toString());
@@ -441,15 +460,22 @@ public final class CanonicalInitialPlayerLocationService {
     } else {
       lifecycleBytes = holdState.fixtureLifecycleEvidence().canonicalBytes();
       var seal = fixtureSeal(selection);
-      request.put("fixturePolicySeal", Map.of(
-          "operationUuid", seal.getOperationUuid(), "evidenceDigest", seal.getEvidenceDigest()));
-      request.put("fixtureInitialRoom", Map.of(
-          "worldInstanceId", Long.toString(fixture.worldInstanceId()),
-          "roomTemplateId", fixture.roomTemplateId().toString(),
-          "roomRowId", Long.toString(fixture.roomRowId()),
-          "runtimeRoomInstanceId", Long.toString(fixture.runtimeRoomInstanceId()),
-          "canonicalRegionId", fixture.canonicalRegionId().toString(),
-          "operationalRegionId", fixture.operationalRegionId().toString()));
+      request.put(
+          "fixturePolicySeal",
+          Map.of(
+              "operationUuid",
+              seal.getOperationUuid(),
+              "evidenceDigest",
+              seal.getEvidenceDigest()));
+      request.put(
+          "fixtureInitialRoom",
+          Map.of(
+              "worldInstanceId", Long.toString(fixture.worldInstanceId()),
+              "roomTemplateId", fixture.roomTemplateId().toString(),
+              "roomRowId", Long.toString(fixture.roomRowId()),
+              "runtimeRoomInstanceId", Long.toString(fixture.runtimeRoomInstanceId()),
+              "canonicalRegionId", fixture.canonicalRegionId().toString(),
+              "operationalRegionId", fixture.operationalRegionId().toString()));
     }
     request.put("activeLifecycleEvidence", lifecycleJson(lifecycleBytes));
     byte[] requestBytes = canonicalJsonBytes(request);

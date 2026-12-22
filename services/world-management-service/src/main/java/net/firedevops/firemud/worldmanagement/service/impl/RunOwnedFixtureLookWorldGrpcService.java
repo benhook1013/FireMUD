@@ -114,8 +114,12 @@ public final class RunOwnedFixtureLookWorldGrpcService
               ? lifecycle.readRunOwnedFixtureStartRoomView(
                   request, wire.getExpectedRoomInstanceKey(), wire.getPreferredLocale(), rooms)
               : placements.readInstalledFixtureLookRoom(
-                  request, wire.getActorPlacement(), wire.getExpectedRoomInstanceKey(),
-                  wire.getPreferredLocale(), lifecycle, rooms);
+                  request,
+                  wire.getActorPlacement(),
+                  wire.getExpectedRoomInstanceKey(),
+                  wire.getPreferredLocale(),
+                  lifecycle,
+                  rooms);
       if (view.isEmpty()) {
         observer.onError(Status.NOT_FOUND.asRuntimeException());
         return;
