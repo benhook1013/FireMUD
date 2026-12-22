@@ -49,39 +49,54 @@ class WorldDraftExistingRegionCommitPlanTest {
 
   @Test
   void rejectsNumericNoncanonicalAndDifferentSubtreeSelectors() {
-    for (String bad : List.of("17", "1-1-1-1-1", new UUID(0, 0).toString())) {
-      rejected(mutation().toBuilder().setAggregateId(bad).setScopeId(bad).build());
+    rejected(
+        mutation().toBuilder().setAggregateId("17").setScopeId("17").build(),
+        "Invalid UUID string: 17");
+    for (String bad : List.of("1-1-1-1-1", new UUID(0, 0).toString())) {
+      rejected(
+          mutation().toBuilder().setAggregateId(bad).setScopeId(bad).build(),
+          "Canonical nonzero UUID required; private numeric aliases are unsupported");
     }
-    rejected(mutation().toBuilder().setScopeId(id(99).toString()).build());
+    rejected(
+        mutation().toBuilder().setScopeId(id(99).toString()).build(),
+        "REGION_SUBTREE must select the same canonical REGION UUID");
   }
 
   @Test
   void rejectsWrongFamilyFreshDeclarationAndMissingRegionProperties() {
+    String message =
+        "Only an existing REGION property UPSERT without fresh/replacement declaration is supported";
     rejected(
         mutation().toBuilder()
             .setAggregateType(WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ZONE)
-            .build());
+            .build(),
+        message);
     rejected(
         mutation().toBuilder()
             .setScopeType(WorldDesignScopeType.WORLD_DESIGN_SCOPE_TYPE_ZONE_SUBTREE)
-            .build());
-    rejected(mutation().toBuilder().clearRegion().build());
+            .build(),
+        message);
+    rejected(mutation().toBuilder().clearRegion().build(), message);
     rejected(
         mutation().toBuilder()
             .setFreshGraphDeclaration(WorldFreshGraphDeclaration.getDefaultInstance())
-            .build());
+            .build(),
+        message);
   }
 
   @Test
   void rejectsChangedEnclosingCommitAndRevision() {
-    rejected(mutation().toBuilder().setCommitId(id(99).toString()).build());
-    rejected(mutation().toBuilder().setLogicalRevisionId(id(99).toString()).build());
+    String message = "REGION payload differs from its enclosing commit/revision identity";
+    rejected(mutation().toBuilder().setCommitId(id(99).toString()).build(), message);
+    rejected(mutation().toBuilder().setLogicalRevisionId(id(99).toString()).build(), message);
   }
 
   @Test
   void rejectsIncompleteChangedAndAdditionalEpochVector() {
     var original = units();
-    rejected(binding(json(mutation()), original.subList(0, 1)));
+    String message =
+        "Existing REGION input requires the exact complete aggregate/subtree epoch vector";
+    rejected(binding(json(mutation()), original.subList(0, 1)), message);
     var changed = new ArrayList<>(original);
     changed.set(
         1,
@@ -92,7 +107,7 @@ class WorldDraftExistingRegionCommitPlanTest {
             "REGION_SUBTREE",
             REGION.toString(),
             "8"));
-    rejected(binding(json(mutation()), changed));
+    rejected(binding(json(mutation()), changed), message);
     changed = new ArrayList<>(original);
     changed.add(
         new AffectedUnit(
@@ -102,7 +117,7 @@ class WorldDraftExistingRegionCommitPlanTest {
             "AGGREGATE",
             id(99).toString(),
             "0"));
-    rejected(binding(json(mutation()), changed));
+    rejected(binding(json(mutation()), changed), message);
   }
 
   @Test
@@ -132,7 +147,11 @@ class WorldDraftExistingRegionCommitPlanTest {
 
   @Test
   void rejectsNegativeScopeEpochAndInvalidPropertyLimits() {
-    rejected(mutation().toBuilder().setExpectedDraftScopeRevisionEpoch(-1).build());
+    // DraftCommitBinding rejects negative vector counters before the plan can read them.
+    // Keep a valid enclosing vector and assert the plan's distinct payload-epoch refusal.
+    var negative = mutation().toBuilder().setExpectedDraftScopeRevisionEpoch(-1).build();
+    rejected(
+        binding(json(negative), units()), "REGION epochs must be nonnegative and incrementable");
     for (var bad :
         List.of(
             mutation().getRegion().toBuilder().setName(" ").build(),
@@ -141,7 +160,9 @@ class WorldDraftExistingRegionCommitPlanTest {
             mutation().getRegion().toBuilder().setGeneratorType("x".repeat(51)).build(),
             mutation().getRegion().toBuilder().setSpacingMultiplier(-1).build(),
             mutation().getRegion().toBuilder().setShardId(-1).build())) {
-      rejected(mutation().toBuilder().setRegion(bad).build());
+      rejected(
+          mutation().toBuilder().setRegion(bad).build(),
+          "REGION properties exceed storage constraints");
     }
   }
 
@@ -163,14 +184,16 @@ class WorldDraftExistingRegionCommitPlanTest {
               COMMIT,
               original.baseCommitId(),
               original.revisions(),
-              original.affectedUnits()));
+              original.affectedUnits()),
+          "Existing REGION input differs from its retained authored target/source");
     }
   }
 
   @Test
   void rejectsMalformedJsonAndNonObjectPayloads() {
-    for (String bad : List.of("{", "null", "[]")) {
-      rejected(binding(bad, units()));
+    rejected(binding("{", units()), "Invalid complete REGION payload");
+    for (String bad : List.of("null", "[]")) {
+      rejected(binding(bad, units()), "REGION payload must be a strict JSON object");
     }
   }
 
@@ -210,7 +233,8 @@ class WorldDraftExistingRegionCommitPlanTest {
             COMMIT,
             original.baseCommitId(),
             revisions,
-            original.affectedUnits()));
+            original.affectedUnits()),
+        "Repeated REGION target or revision identity is unsupported");
   }
 
   @Test
@@ -259,7 +283,8 @@ class WorldDraftExistingRegionCommitPlanTest {
               COMMIT,
               original.baseCommitId(),
               revisions,
-              incomplete));
+              incomplete),
+          "Existing REGION input requires the exact complete aggregate/subtree epoch vector");
     }
   }
 
@@ -337,13 +362,34 @@ class WorldDraftExistingRegionCommitPlanTest {
     }
   }
 
-  private static void rejected(WorldDesignMutationRevision mutation) {
-    rejected(binding(json(mutation), units()));
+  private static void rejected(WorldDesignMutationRevision mutation, String message) {
+    String aggregateType =
+        mutation.getAggregateType().name().substring("WORLD_DESIGN_AGGREGATE_TYPE_".length());
+    String scopeType =
+        mutation.getScopeType().name().substring("WORLD_DESIGN_SCOPE_TYPE_".length());
+    var vector =
+        List.of(
+            new AffectedUnit(
+                Owner.WORLD_MANAGEMENT,
+                aggregateType,
+                mutation.getAggregateId(),
+                "AGGREGATE",
+                mutation.getAggregateId(),
+                Long.toString(mutation.getExpectedDraftRevisionEpoch())),
+            new AffectedUnit(
+                Owner.WORLD_MANAGEMENT,
+                aggregateType,
+                mutation.getAggregateId(),
+                scopeType,
+                mutation.getScopeId(),
+                Long.toString(mutation.getExpectedDraftScopeRevisionEpoch())));
+    rejected(binding(json(mutation), vector), message);
   }
 
-  private static void rejected(DraftCommitBinding binding) {
+  private static void rejected(DraftCommitBinding binding, String message) {
     assertThatIllegalArgumentException()
-        .isThrownBy(() -> WorldDraftExistingRegionCommitPlan.create(binding, owner()));
+        .isThrownBy(() -> WorldDraftExistingRegionCommitPlan.create(binding, owner()))
+        .withMessage(message);
   }
 
   private static UUID id(int value) {
