@@ -648,7 +648,10 @@ def hold_installed_world(
             schema,
         ]
         bindings = [f"--set={key}={value}" for key, value in fields.items()]
+        bindings.append(f"--set=fixture_owner_schema={schema}")
         opening = "BEGIN READ ONLY;" if read_only else "BEGIN;"
+        # Deferred owner triggers execute at COMMIT, outside the called routine's search_path.
+        opening += '\nSET LOCAL search_path TO pg_catalog, :"fixture_owner_schema", pg_temp;'
         if deadline is None:
             payload = f"{password}\n{opening}\n{statement}\nCOMMIT;\n".encode()
             return run(args + bindings, payload).decode().strip()
