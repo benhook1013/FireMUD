@@ -7,6 +7,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.PickupOutcome;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.PickupReservation;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.PickupTerminalReceipt;
 import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
@@ -38,6 +41,10 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
   private static final UUID CAPTURE_ID = UUID.fromString("99999999-9999-4999-8999-999999999999");
   private static final long REGION_EPOCH = 7;
   private static final long EXECUTOR_FENCE = 11;
+  private static final UUID PICKUP_EFFECT_ID =
+      UUID.fromString("10000000-0000-7000-8000-000000000001");
+  private static final String PICKUP_DIGEST = "sha256:" + "b".repeat(64);
+  private static final String ENTITY_TERMINAL_DIGEST = "sha256:" + "c".repeat(64);
 
   @Container
   static final PostgreSQLContainer<?> POSTGRES =
@@ -195,6 +202,152 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
   }
 
   @Test
+  void moveAndPickupWaitForTheOtherExactTerminalAcrossOwnerRecreation() {
+    migrateCurrentSchema();
+    var move = plan("movement-before-pickup", 101, 4, 102);
+    var root = repository.reserve(move).orElseThrow();
+    var pickup = pickup(102, PICKUP_DIGEST);
+    var subsequentMove = plan("movement-after-pickup", 102, 5, 103);
+
+    var resumed = new CanonicalMovementRootRepository(dsl);
+    assertThat(resumed.reservePickup(pickup)).isEmpty();
+    assertThat(
+            resumed.complete(
+                move,
+                new CanonicalMovementRootRepository.WorldReceipt(
+                    root.effectId(), root.requestDigest(), 102, 5)))
+        .isTrue();
+    var pending = resumed.reservePickup(pickup).orElseThrow();
+    assertThat(pending.reservation()).isEqualTo(pickup);
+    assertThat(pending.terminal()).isNull();
+
+    var restarted = new CanonicalMovementRootRepository(dsl);
+    assertThat(restarted.reservePickup(pickup)).contains(pending);
+    assertThat(restarted.reserve(subsequentMove)).isEmpty();
+    assertThatThrownBy(() -> restarted.reservePickup(pickup(101, PICKUP_DIGEST)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> restarted.reservePickup(pickup(102, "sha256:" + "d".repeat(64))))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(
+            restarted.completePickup(
+                pickup,
+                new PickupTerminalReceipt(
+                    pickup(101, PICKUP_DIGEST), PickupOutcome.APPLIED, ENTITY_TERMINAL_DIGEST)))
+        .isFalse();
+    assertThat(restarted.reserve(subsequentMove)).isEmpty();
+
+    var terminal = new PickupTerminalReceipt(pickup, PickupOutcome.APPLIED, ENTITY_TERMINAL_DIGEST);
+    assertThat(restarted.completePickup(pickup, terminal)).isTrue();
+    assertThat(resumed.completePickup(pickup, terminal)).isTrue();
+    assertThat(resumed.reservePickup(pickup).orElseThrow().terminal()).isEqualTo(terminal);
+    assertThat(
+            resumed.completePickup(
+                pickup,
+                new PickupTerminalReceipt(
+                    pickup, PickupOutcome.NOT_APPLIED, ENTITY_TERMINAL_DIGEST)))
+        .isFalse();
+    assertThat(resumed.reserve(subsequentMove)).isPresent();
+  }
+
+  @Test
+  void currentFenceCanReconcileTheOriginalPickupAfterTakeover() {
+    migrateCurrentSchema();
+    var pickup = pickup(102, PICKUP_DIGEST);
+    assertThat(repository.readRetainedPickupUnderFence(pickup, EXECUTOR_FENCE)).isEmpty();
+    var pending = repository.reservePickup(pickup).orElseThrow();
+    long nextFence = EXECUTOR_FENCE + 1;
+    dsl.execute(
+        """
+        UPDATE game_session_region_runtime_status
+        SET executor_fence = ?, lease_token_correlation = ?
+        WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?
+        """,
+        nextFence,
+        "b".repeat(64),
+        TENANT_ID,
+        GAME_INSTANCE_ID,
+        REGION_ID);
+
+    var successor = new CanonicalMovementRootRepository(dsl);
+    var terminal = new PickupTerminalReceipt(pickup, PickupOutcome.APPLIED, ENTITY_TERMINAL_DIGEST);
+    assertThat(repository.completePickup(pickup, terminal)).isFalse();
+    assertThat(successor.readRetainedPickupUnderFence(pickup, EXECUTOR_FENCE)).isEmpty();
+    assertThat(successor.readRetainedPickupUnderFence(pickup, nextFence + 1)).isEmpty();
+    assertThat(successor.readRetainedPickupUnderFence(pickup, nextFence)).contains(pending);
+    var wrongRoom = pickup(101, PICKUP_DIGEST);
+    assertThatThrownBy(() -> successor.readRetainedPickupUnderFence(wrongRoom, nextFence))
+        .isInstanceOf(IllegalStateException.class);
+    var changedEpoch = pickup(PICKUP_EFFECT_ID, 102, PICKUP_DIGEST, REGION_EPOCH + 1);
+    assertThat(successor.readRetainedPickupUnderFence(changedEpoch, nextFence)).isEmpty();
+    assertThat(successor.completePickupUnderFence(pickup, terminal, nextFence + 1)).isFalse();
+    assertThat(
+            successor.completePickupUnderFence(
+                pickup,
+                new PickupTerminalReceipt(wrongRoom, PickupOutcome.APPLIED, ENTITY_TERMINAL_DIGEST),
+                nextFence))
+        .isFalse();
+    var subsequentMove =
+        new CanonicalMovementPlan(
+            TENANT_ID,
+            GAME_INSTANCE_ID,
+            NAMESPACE_ID,
+            "SHARED",
+            CHARACTER_ID,
+            REGION_ID,
+            REGION_EPOCH,
+            nextFence,
+            "move-after-takeover",
+            102,
+            5,
+            103);
+    assertThat(successor.reserve(subsequentMove)).isEmpty();
+
+    assertThat(successor.completePickupUnderFence(pickup, terminal, nextFence)).isTrue();
+    assertThat(successor.completePickupUnderFence(pickup, terminal, nextFence)).isTrue();
+    var settled = successor.readRetainedPickupUnderFence(pickup, nextFence).orElseThrow();
+    assertThat(settled.reservation()).isEqualTo(pickup);
+    assertThat(settled.terminal()).isEqualTo(terminal);
+    assertThat(successor.reserve(subsequentMove)).isPresent();
+  }
+
+  @Test
+  void retainedEffectIdCannotBeReusedForTheOtherSpatialOperation() {
+    migrateCurrentSchema();
+    var firstMove = plan("move-with-claimed-effect", 101, 4, 102);
+    var retainedMove = repository.reserve(firstMove).orElseThrow();
+    assertThat(
+            repository.complete(
+                firstMove,
+                new CanonicalMovementRootRepository.WorldReceipt(
+                    retainedMove.effectId(), retainedMove.requestDigest(), 102, 5)))
+        .isTrue();
+    assertThatThrownBy(
+            () ->
+                repository.reservePickup(
+                    pickup(retainedMove.effectId(), 102, PICKUP_DIGEST, REGION_EPOCH)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("PICKUP root is already retained for MOVE");
+
+    var pickup = pickup(102, PICKUP_DIGEST);
+    assertThat(repository.reservePickup(pickup)).isPresent();
+    assertThat(
+            repository.completePickup(
+                pickup,
+                new PickupTerminalReceipt(pickup, PickupOutcome.APPLIED, ENTITY_TERMINAL_DIGEST)))
+        .isTrue();
+    // Substitute the allocator only in this test schema to exercise an actual scalar collision.
+    dsl.execute(
+        "ALTER TABLE game_session_movement_root ALTER COLUMN effect_id SET DEFAULT {0}",
+        DSL.inline(PICKUP_EFFECT_ID));
+    var secondMove = plan("move-with-colliding-effect", 102, 5, 103);
+    assertThatThrownBy(() -> repository.reserve(secondMove))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("MOVE root is already retained for PICKUP");
+    assertThat(repository.readRetained(secondMove)).isEmpty();
+    assertThat(rootCount()).isEqualTo(1L);
+  }
+
+  @Test
   void migrationRetainsPreexistingRegionAndCatalogEvidenceThenAllowsFirstMoveRoot() {
     CanonicalGameplayIssuerTestFixtures.migrateSchema(
         dataSource, schema, MIGRATION_LOCATION, "1074.1");
@@ -263,6 +416,27 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
         fromRoomId,
         fromLocationVersion,
         toRoomId);
+  }
+
+  private static PickupReservation pickup(long roomId, String requestDigest) {
+    return pickup(PICKUP_EFFECT_ID, roomId, requestDigest, REGION_EPOCH);
+  }
+
+  private static PickupReservation pickup(
+      UUID effectId, long roomId, String requestDigest, long regionEpoch) {
+    return new PickupReservation(
+        TENANT_ID,
+        GAME_INSTANCE_ID,
+        effectId,
+        requestDigest,
+        NAMESPACE_ID,
+        "SHARED",
+        CHARACTER_ID,
+        41,
+        roomId,
+        REGION_ID,
+        regionEpoch,
+        EXECUTOR_FENCE);
   }
 
   private long rootCount() {
