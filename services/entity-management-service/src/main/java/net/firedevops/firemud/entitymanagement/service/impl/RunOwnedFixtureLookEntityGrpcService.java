@@ -195,9 +195,11 @@ public final class RunOwnedFixtureLookEntityGrpcService
           || (installed
               ? !Arrays.equals(capability, readFixtureFile(capabilityPath))
                   || !Arrays.equals(receipt, readFixtureFile(receiptPath))
-              : !verified.fixturePolicySeal().equals(
-                  readFixture(readFixtureFile(capabilityPath), readFixtureFile(receiptPath))
-                      .fixturePolicySeal()))) {
+              : !verified
+                  .fixturePolicySeal()
+                  .equals(
+                      readFixture(readFixtureFile(capabilityPath), readFixtureFile(receiptPath))
+                          .fixturePolicySeal()))) {
         observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
         return;
       }
@@ -226,14 +228,14 @@ public final class RunOwnedFixtureLookEntityGrpcService
         || !composeProject.equals(capability.composeProjectName())) {
       throw new IllegalStateException("Fixture capability does not belong to this run");
     }
-    return RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
-        receiptBytes, capability);
+    return RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(receiptBytes, capability);
   }
 
   private byte[] readFixtureFile(Path path) throws IOException {
     if (installedGameLogicLeaf != null) {
       return RunOwnedFixtureImmutableFileReader.readBoundedImmutableFile(
-          path, MAX_FIXTURE_FILE_BYTES,
+          path,
+          MAX_FIXTURE_FILE_BYTES,
           () -> new IllegalStateException("Installed fixture source is unavailable"));
     }
     try (var input = Files.newInputStream(path)) {

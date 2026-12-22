@@ -240,12 +240,15 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
       var fixture = result.fixtureLifecycleEvidence();
       if (fixture == null
           || fixture.lifecycleEpoch() != selection.activeLifecycleEpoch()
-          || !fixture.fixtureProvenanceDigest()
+          || !fixture
+              .fixtureProvenanceDigest()
               .equals(selection.expectedTarget().getFixturePolicySeal().getEvidenceDigest())
           || !regionTargetMatches(selection, fixture.request())) {
-        throw new IllegalStateException("Current World fixture region differs from its exact target");
+        throw new IllegalStateException(
+            "Current World fixture region differs from its exact target");
       }
-      return response.setSchemaVersion(2)
+      return response
+          .setSchemaVersion(2)
           .setFixtureLifecycleEvidence(ByteString.copyFrom(fixture.canonicalBytes()))
           .build();
     }
@@ -293,9 +296,11 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
   private static boolean regionTargetMatches(
       Selection selection, WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
     return lifecycleRequest.canonicalTenantId().equals(selection.canonicalTenantId())
-        && lifecycleRequest.readRequestId().equals(
-            WorldCanonicalInstanceLifecycleEvidence.initialLocationReadRequestId(
-                selection.placementOperationId()))
+        && lifecycleRequest
+            .readRequestId()
+            .equals(
+                WorldCanonicalInstanceLifecycleEvidence.initialLocationReadRequestId(
+                    selection.placementOperationId()))
         && lifecycleRequest.canonicalGameInstanceId().equals(selection.canonicalGameInstanceId())
         && lifecycleRequest.playableStateNamespaceId().equals(selection.playableStateNamespaceId())
         && lifecycleRequest.playableStateScope().equals(selection.playableStateScope())

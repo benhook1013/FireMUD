@@ -26,8 +26,14 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       GrpcChannelFactory channelFactory)
       throws SSLException, IOException {
     return create(
-        trustedNamespace, dsl, transactionManager, associationRepository, endpoints,
-        tlsProperties, channelFactory, false);
+        trustedNamespace,
+        dsl,
+        transactionManager,
+        associationRepository,
+        endpoints,
+        tlsProperties,
+        channelFactory,
+        false);
   }
 
   public static Components create(

@@ -223,7 +223,8 @@ public final class CanonicalInitialPlayerLocationGrpcService
   private CanonicalInitialPlayerLocationGrpcCodec.Selection requireSource(
       CanonicalInitialPlayerLocationGrpcCodec.Selection selection) {
     if (fixtureOnly != selection.runOwnedFixture()) {
-      throw new IllegalArgumentException("Placement source differs from the registered World receiver");
+      throw new IllegalArgumentException(
+          "Placement source differs from the registered World receiver");
     }
     return selection;
   }
