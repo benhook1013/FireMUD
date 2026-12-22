@@ -104,6 +104,9 @@ public class AuthenticatedGameplayRuntimeConfiguration {
     }
 
     @Bean
+    @SuppressFBWarnings(
+        value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+        justification = "The installed fixture pins its actor capability to this read-only mount.")
     InstalledFixtureActorPlacement installedFixtureActorPlacement(
         CanonicalPreseededActorAssignmentClient entity,
         CanonicalInitialPlayerLocationClient world,

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.List;
@@ -15,6 +16,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Creates and verifies the original initial Account barrier in the isolated installed runtime. */
+@SuppressFBWarnings(
+    value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+    justification = "The installed fixture pins its initial Account owner to this private mount.")
 public final class InstalledFixtureInitialAccountBarrier {
   private static final Logger LOG =
       LoggerFactory.getLogger(InstalledFixtureInitialAccountBarrier.class);
@@ -28,6 +32,10 @@ public final class InstalledFixtureInitialAccountBarrier {
   private final Clock clock;
   private final String runId;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification =
+          "The installation owns the Redis client's lifecycle and shares it with this owner.")
   public InstalledFixtureInitialAccountBarrier(
       DSLContext dsl, PinnedRedisClient redis, String namespace, String runId) {
     if (!"dev".equals(namespace) || !runId.matches("firemud-play-[0-9a-f]{8}")) {

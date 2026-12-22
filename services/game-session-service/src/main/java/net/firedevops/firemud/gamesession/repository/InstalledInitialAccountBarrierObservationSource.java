@@ -185,6 +185,7 @@ final class InstalledInitialAccountBarrierObservationSource implements Protected
         var selector = Selector.open()) {
       var self = Files.getOwner(Path.of("/proc/self"));
       var parent = socket.getParent();
+      if (parent == null) throw unavailable();
       var directory = Files.readAttributes(parent, PosixFileAttributes.class, NOFOLLOW_LINKS);
       var entry = Files.readAttributes(socket, PosixFileAttributes.class, NOFOLLOW_LINKS);
       int mode = (int) Files.getAttribute(socket, "unix:mode", NOFOLLOW_LINKS);

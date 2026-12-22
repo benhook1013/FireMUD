@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -44,6 +45,10 @@ public final class InstalledFixtureOriginalNewCandidate {
       RedisScriptCatalog.fromContributions(
           List.of(new CanonicalGameplayAccountMemberRepairRedisScriptContribution()));
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification =
+          "The installation owns the SQL and Redis clients and shares them with this owner.")
   public InstalledFixtureOriginalNewCandidate(
       DSLContext sql,
       RunOwnedIssuerBootstrap issuers,

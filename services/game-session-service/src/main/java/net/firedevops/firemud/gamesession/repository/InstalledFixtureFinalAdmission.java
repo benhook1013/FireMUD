@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.BindableService;
 import io.grpc.ServerInterceptors;
 import io.lettuce.core.RedisURI;
@@ -41,6 +42,9 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Completes the original attempt using the isolated installation's actual admission owners. */
+@SuppressFBWarnings(
+    value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+    justification = "The installed fixture pins its region and readiness owners to this mount.")
 public final class InstalledFixtureFinalAdmission {
   private static final JsonMapper READINESS_JSON =
       JsonMapper.builder()
@@ -73,6 +77,11 @@ public final class InstalledFixtureFinalAdmission {
   private final CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader;
   private final RedisScriptCatalog scripts;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification =
+          "The installed fixture shares its managed SQL and Redis clients with the admission"
+              + " owner.")
   public InstalledFixtureFinalAdmission(
       DSLContext sql,
       PinnedRedisClient redis,
@@ -247,6 +256,9 @@ public final class InstalledFixtureFinalAdmission {
       this.placement = Objects.requireNonNull(placement);
     }
 
+    @SuppressFBWarnings(
+        value = "EI_EXPOSE_REP",
+        justification = "The built protobuf placement request is immutable.")
     public CanonicalInitialPlayerLocationRequest placement() {
       return placement;
     }

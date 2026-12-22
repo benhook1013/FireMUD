@@ -482,7 +482,9 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
     coverageOwner.completeInitialBootstrap(fixture.intent().operationId(), fixture.requestId());
     String retainedAnchor = anchorStorageImage(fixture.dsl());
     byte[] missingKey = key(fixture, fixture.activePartition());
-    assertThat(administratorCommands.del(new byte[][] {missingKey})).isEqualTo(1L);
+    byte[][] missingKeys = new byte[1][];
+    missingKeys[0] = missingKey;
+    assertThat(administratorCommands.del(missingKeys)).isEqualTo(1L);
 
     assertThatThrownBy(() ->
             coverageOwner.installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
