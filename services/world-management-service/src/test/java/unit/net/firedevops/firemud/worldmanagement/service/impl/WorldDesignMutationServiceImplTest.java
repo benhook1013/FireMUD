@@ -700,6 +700,65 @@ class WorldDesignMutationServiceImplTest {
   }
 
   @Test
+  void lateScopeConflictAfterAggregateAdvanceDoesNotSaveLedger() {
+    Zone zone = zone(12L, 99L);
+    when(zoneRepository.findByTenantIdAndVersionIdAndId(1L, 7L, 12L)).thenReturn(Optional.of(zone));
+    when(ledgerRepository
+            .findByTenantIdAndVersionIdAndCommitIdAndRevisionIdAndOperationTypeAndAggregateTypeAndRequestedAggregateId(
+                1L,
+                7L,
+                "commit-generation",
+                "revision-generation",
+                "UPSERT",
+                "GENERATION_RULE",
+                ""))
+        .thenReturn(Optional.empty());
+    GenerationRule existing = generationRule(70L, "ZONE_SUBTREE", "12", "density");
+    when(generationRuleRepository.findByTenantIdAndVersionIdAndScopeTypeAndScopeIdOrderByIdAsc(
+            1L, 7L, "ZONE_SUBTREE", "12"))
+        .thenReturn(List.of(existing));
+    when(generationRuleRepository.findByTenantIdAndVersionIdAndScopeTypeAndScopeIdAndName(
+            1L, 7L, "ZONE_SUBTREE", "12", "population"))
+        .thenReturn(Optional.empty());
+    when(generationRuleRepository.save(any(GenerationRule.class)))
+        .thenAnswer(invocation -> {
+          GenerationRule rule = invocation.getArgument(0);
+          rule.setId(71L);
+          return rule;
+        });
+    when(aggregateEpochRepository.findByTenantIdAndVersionIdAndAggregateTypeAndAggregateId(
+            1L, 7L, "GENERATION_RULE", 71L))
+        .thenReturn(Optional.empty());
+    when(scopeEpochRepository.compareAndAdvance(
+            eq(1L), eq(7L), eq("ZONE_SUBTREE"), eq("12"), eq(0L), any(LocalDateTime.class)))
+        .thenReturn(false);
+
+    var failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                service.applyMutation(
+                    generationRuleRequestWithScope("ZONE_SUBTREE", "12", "REPLACE_SCOPE")));
+
+    assertEquals(
+        "DRAFT_WRITE_CONFLICT: expected Draft scope epoch 0 changed before the mutation could commit",
+        failure.getMessage());
+    // Mocks prove call order and refusal, not rollback of the earlier writes.
+    var order = inOrder(generationRuleRepository, aggregateEpochRepository, scopeEpochRepository);
+    order.verify(generationRuleRepository).deleteAll(any());
+    order.verify(generationRuleRepository).save(any(GenerationRule.class));
+    order
+        .verify(aggregateEpochRepository)
+        .compareAndAdvance(
+            eq(1L), eq(7L), eq("GENERATION_RULE"), eq(71L), eq(0L), any(LocalDateTime.class));
+    order
+        .verify(scopeEpochRepository)
+        .compareAndAdvance(
+            eq(1L), eq(7L), eq("ZONE_SUBTREE"), eq("12"), eq(0L), any(LocalDateTime.class));
+    verify(ledgerRepository, never()).save(any(WorldDesignRevisionLedger.class));
+  }
+
+  @Test
   void scopedGenerationRuleNormalizesDeclaredScopeIdAcrossLookupAndEpochWrites() {
     Zone zone = zone(12L, 99L);
     when(zoneRepository.findByTenantIdAndVersionIdAndId(1L, 7L, 12L)).thenReturn(Optional.of(zone));
