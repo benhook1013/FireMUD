@@ -39,9 +39,9 @@ class ReportAccountUuidMigrationPostgresIntegrationTest {
   private static final List<String> EXPECTED_VERSIONS =
       List.of(
           "1", "2", "3", "4", "1000", "1001", "1002", "1003", "1004", "1005", "1006", "1007",
-          "1008");
+          "1008", "1009");
   private static final List<String> EXPECTED_PRE_REPORT_VERSIONS =
-      EXPECTED_VERSIONS.subList(0, EXPECTED_VERSIONS.size() - 1);
+      EXPECTED_VERSIONS.subList(0, EXPECTED_VERSIONS.indexOf("1008"));
 
   @Container
   static final PostgreSQLContainer<?> POSTGRES =
