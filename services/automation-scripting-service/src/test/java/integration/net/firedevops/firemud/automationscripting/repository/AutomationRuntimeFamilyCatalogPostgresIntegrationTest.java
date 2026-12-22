@@ -395,7 +395,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(() ->
               f.dsl.execute(
                   "INSERT INTO automation_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-                      + " SELECT 5,catalog_bytes,catalog_digest FROM automation_runtime_family_catalog_epoch WHERE catalog_epoch=4"))
+                      + " SELECT 6,catalog_bytes,catalog_digest FROM automation_runtime_family_catalog_epoch WHERE catalog_epoch=5"))
           .hasMessageContaining("exact classified installed schema");
       assertThatThrownBy(() ->
               f.dsl.execute(
