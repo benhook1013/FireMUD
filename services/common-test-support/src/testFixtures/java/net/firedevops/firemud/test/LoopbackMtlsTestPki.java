@@ -59,14 +59,27 @@ public final class LoopbackMtlsTestPki {
   /** Issues a fresh CA and role-specific leaves entirely in memory. */
   public static Pki createInProcess(String caCommonName, IdentitySpec... identities)
       throws Exception {
+    // A host clock correction between fixture issuance and the handshake can move time back.
+    return createInProcessWithLeafValidity(
+        caCommonName, Duration.ofMinutes(-1), Duration.ofDays(30), identities);
+  }
+
+  /** Issues test leaves with an explicit validity interval relative to issuance time. */
+  public static Pki createInProcessWithLeafValidity(
+      String caCommonName,
+      Duration leafStartOffset,
+      Duration leafEndOffset,
+      IdentitySpec... identities)
+      throws Exception {
     var keys = KeyPairGenerator.getInstance("RSA");
     keys.initialize(2048);
     var caKey = keys.generateKeyPair();
     var caName = new X500Name("CN=" + caCommonName);
     var now = Instant.now();
-    // A host clock correction between fixture issuance and the handshake can move time back.
-    var validFrom = Date.from(now.minus(Duration.ofMinutes(1)));
-    var validTo = Date.from(now.plus(Duration.ofDays(30)));
+    var leafValidFrom = now.plus(leafStartOffset);
+    var leafValidTo = now.plus(leafEndOffset);
+    var validFrom = Date.from(leafValidFrom.isBefore(now) ? leafValidFrom : now.minusSeconds(60));
+    var validTo = Date.from(leafValidTo.isAfter(now) ? leafValidTo : now.plus(Duration.ofDays(30)));
     var extensions = new JcaX509ExtensionUtils();
     var converter = new JcaX509CertificateConverter();
     var signer = new JcaContentSignerBuilder("SHA384withRSA");
@@ -94,8 +107,8 @@ public final class LoopbackMtlsTestPki {
           new JcaX509v3CertificateBuilder(
               ca,
               new BigInteger(128, RANDOM).setBit(127),
-              validFrom,
-              validTo,
+              Date.from(leafValidFrom),
+              Date.from(leafValidTo),
               new X500Name("CN=" + spec.alias()),
               key.getPublic());
       leaf.addExtension(Extension.basicConstraints, false, new BasicConstraints(false));

@@ -1346,9 +1346,9 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
             patch.object(MODULE.threading, "Thread", return_value=writer) as make_writer,
             patch.object(MODULE, "run_smoke", side_effect=finish_early),
             patch.object(MODULE.os, "_exit", side_effect=SystemExit(124)) as exit_process,
+            self.assertRaisesRegex(SystemExit, "124"),
         ):
-            with self.assertRaisesRegex(SystemExit, "124"):
-                MODULE._run_with_cli_watchdog(config, 5)
+            MODULE._run_with_cli_watchdog(config, 5)
         make_writer.assert_called_once_with(
             target=MODULE._write_cli_watchdog_message,
             args=(b"Hosted first-party WSS smoke timed out during gameplay upgrade/session.\n",),
@@ -1362,9 +1362,9 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
         with (
             patch.object(MODULE.threading, "Thread", side_effect=RuntimeError),
             patch.object(MODULE.os, "_exit", side_effect=SystemExit(124)) as exit_process,
+            self.assertRaisesRegex(SystemExit, "124"),
         ):
-            with self.assertRaisesRegex(SystemExit, "124"):
-                MODULE._exit_cli_watchdog("initial setup/readiness")
+            MODULE._exit_cli_watchdog("initial setup/readiness")
         exit_process.assert_called_once_with(124)
 
     def test_timeout_is_bounded_before_any_transport(self):
