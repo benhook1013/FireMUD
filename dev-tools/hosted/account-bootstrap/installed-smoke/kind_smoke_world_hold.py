@@ -161,6 +161,7 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
+    issuer_backing=None,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -913,6 +914,20 @@ def hold_installed_world(
                 execute_owner_sql=lambda *args: pg(*args, read_only=False),
             )
 
+        def check_installed_clients(terminal):
+            if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") != "true":
+                return after_terminal(terminal) if after_terminal is not None else None
+
+            from kind_installed_issuer_hold import serve_installed_issuer_hold
+
+            # The ordinary Coordination owner was independently sealed before this callback.
+            if native_coordination is None or issuer_backing is None:
+                raise RuntimeError("The issuer requires the held Coordination owner")
+            with serve_installed_issuer_hold(
+                issuer_backing, native_coordination, repo, root, custody.require_current,
+            ):
+                return after_terminal(terminal) if after_terminal is not None else None
+
         def record_termination(result):
             termination = {
                 "operation": result[0],
@@ -923,7 +938,9 @@ def hold_installed_world(
             (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
             return termination
 
-        return _complete_with_held_client_check(serve, record_first_open, after_terminal, record_termination)
+        return _complete_with_held_client_check(
+            serve, record_first_open, check_installed_clients, record_termination
+        )
     finally:
         if not (home / "expected-digest").exists():
             _delete_uncommitted_fence(run, kube, fence, fence_identities, encoded)

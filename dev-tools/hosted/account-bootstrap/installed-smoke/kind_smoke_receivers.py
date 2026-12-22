@@ -297,6 +297,31 @@ def apply_receivers():
                 env[f"FIREMUD_SERVICES_{owner.upper().replace('-', '_')}_SERVICE"] = owner + "-service:6565"
         literals = [{"name": k, "value": v} for k, v in env.items()]
         env_rows = [*RECEIVER_IDENTITY_ENV, *literals, references]
+        if not is_account and os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
+            secret_name = "installed-issuer-postgres"
+            secret = obj(
+                "v1",
+                "Secret",
+                secret_name,
+                immutable=True,
+                stringData={"password": (home / "game-session/issuer-runtime.password").read_text().strip()},
+            )
+            run(kube + ["create", "-f", "-"], encoded(secret))
+            env_rows.extend([
+                {"name": "FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED", "value": "true"},
+                {
+                    "name": "FIREMUD_SMOKE_ISSUER_LAYOUT_PATH",
+                    "value": str(Path(SOCKET_PATH).with_name("issuer-layout.json")),
+                },
+                {
+                    "name": "FIREMUD_SMOKE_ISSUER_LAYOUT_SHA256",
+                    "value": hashlib.sha256((home / "coordination-hold/issuer-layout.json").read_bytes()).hexdigest(),
+                },
+                {
+                    "name": "FIREMUD_SMOKE_ISSUER_POSTGRES_PASSWORD",
+                    "valueFrom": {"secretKeyRef": {"name": secret_name, "key": "password"}},
+                },
+            ])
         literal_environments[workload] = literals
         volumes = [
             {

@@ -169,6 +169,7 @@ class CoordinationOwnerReadback:
     read_current: Callable[[UUID], CoordinationReadback]
     owned_backing: Callable[[str], tuple[str, tuple[int, int]]]
     owner_images: OwnerImageIdentity | None = None
+    issuer_ops_digest: str | None = None
 
     def __call__(self) -> CoordinationProtection:
         self.read_verified_current()

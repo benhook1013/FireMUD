@@ -1,0 +1,180 @@
+"""Publish only the issuer source qualified by the current isolated installation owner."""
+
+import hashlib
+import json
+import re
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from kind_installation_hold import KindInstallationHold
+from kind_installed_issuer_layout import installed_issuer_layout
+from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
+from kind_serial_hold import post_open_read_seconds
+
+_SCHEMA = "firemud-kind-issuer-coordination-hold/v1"
+_REGISTRY = "run-owned-issuer-bootstrap-script-catalog/v1"
+_SCRIPT_ID = "game-session.issuer-bootstrap-partition-build.v1"
+_SCRIPT = "game-session-issuer-bootstrap-partition-build"
+_ISSUER = "firemud-account-service"
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_NATIVE_ID = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError("The installed issuer source differs from the held Coordination deployment")
+
+
+def _digest(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def issuer_registry(resources: Path) -> str:
+    """Bind the owned descriptor to the exact resource used by the typed issuer writer."""
+    descriptor = (resources / "redis/scripts" / f"{_SCRIPT}.json").read_bytes()
+    data = json.loads(descriptor)
+    script_path = f"redis/lua/{_SCRIPT}.lua"
+    script = (resources / script_path).read_bytes()
+    script_sha = _digest(script)
+    _require(data["scriptId"] == _SCRIPT_ID and data["resourcePath"] == script_path
+             and data["owner"] == "game-session-service" and data["role"] == "COORDINATION"
+             and data["principal"] == "gamesession_coord_app" and data["sha256"] == script_sha[7:])
+    return _digest(_encode({"version": _REGISTRY, "descriptor": _digest(descriptor), "script": script_sha}))
+
+
+@dataclass(frozen=True)
+class IssuerStorageMember:
+    pod_uid: str
+    container_identity: str
+    redis_run_id: str
+    volume_uid: str
+    claim_uid: str
+    data_device: int
+    data_inode: int
+    aof_device: int
+    aof_inode: int
+
+    def __post_init__(self):
+        for identity in (self.pod_uid, self.volume_uid, self.claim_uid):
+            _require(str(UUID(identity)) == identity and UUID(identity).int != 0)
+        _require(self.container_identity.startswith("containerd://")
+                 and len(self.container_identity) > len("containerd://")
+                 and _NATIVE_ID.fullmatch(self.redis_run_id)
+                 and all(type(number) is int and number > 0 for number in (
+                     self.data_device, self.data_inode, self.aof_device, self.aof_inode,
+                 )))
+
+
+@dataclass(frozen=True)
+class IssuerDeploymentObservation:
+    deployment: str
+    generation: int
+    node_uid: str
+    redis_image: str
+    members: tuple[IssuerStorageMember, IssuerStorageMember]
+    ops_acl_digest: str
+    observed_config_digest: str
+    durable_probe_digest: str
+    registry_digest: str
+
+    def __post_init__(self):
+        _require(bool(self.deployment) and type(self.generation) is int and self.generation > 0
+                 and str(UUID(self.node_uid)) == self.node_uid and UUID(self.node_uid).int != 0
+                 and bool(re.fullmatch(r"redis:[0-9.]+@sha256:[0-9a-f]{64}", self.redis_image))
+                 and len(self.members) == 2 and len({entry.redis_run_id for entry in self.members}) == 2
+                 and len({entry.volume_uid for entry in self.members}) == 2
+                 and len({entry.pod_uid for entry in self.members}) == 2
+                 and all(_DIGEST.fullmatch(value) for value in (
+                     self.ops_acl_digest, self.observed_config_digest, self.durable_probe_digest, self.registry_digest,
+                 )))
+
+    def exact_bytes(self, run, namespace, capability, layout):
+        _require(layout == installed_issuer_layout(run, namespace, capability))
+        target = {
+            "deploymentIdentity": self.deployment,
+            "deploymentGeneration": str(self.generation),
+            "canonicalNodeSet": sorted(m.pod_uid for m in self.members),
+            "redisBuildIdentity": self.redis_image,
+            "luaScriptRegistryVersion": _REGISTRY,
+            "luaScriptRegistryDigest": self.registry_digest,
+            "startupState": "READY",
+            "bootGeneration": _digest(_encode([m.redis_run_id for m in self.members])),
+            "startupGeneration": _digest(_encode([
+                self.node_uid, [[m.pod_uid, m.container_identity] for m in self.members]
+            ])),
+            "storageGeneration": _digest(_encode([
+                [m.volume_uid, m.claim_uid, m.data_device, m.data_inode] for m in self.members
+            ])),
+            "aofGeneration": _digest(_encode([
+                [m.volume_uid, m.aof_device, m.aof_inode] for m in self.members
+            ])),
+        }
+        payload = {
+            "schema": _SCHEMA,
+            "runId": run,
+            "namespace": namespace,
+            "issuerId": _ISSUER,
+            "capabilitySha256": _digest(capability)[7:],
+            "authorizedLayoutSha256": _digest(layout)[7:],
+            "attestorBinding": "firemud-kind-run-owner:" + run,
+            "targetDeploymentEvidence": target,
+            "coordOpsRoAclDigest": self.ops_acl_digest,
+            "coordRedisConfigObservedDigest": self.observed_config_digest,
+        }
+        payload["acceptedAttestationDigest"] = _digest(_encode({
+            "issuerScope": payload,
+            "durableProbeSha256": self.durable_probe_digest,
+        }))
+        return _encode(payload)
+
+
+def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layout):
+    """Bind an immutable transcript and reread the exact owner facts throughout each lease."""
+    before = read_current()
+    contents = before.exact_bytes(run, namespace, capability, layout)
+    digest = _digest(contents)
+
+    def require_current():
+        endpoint.require_current()
+        _require(read_current() == before)
+        endpoint.require_current()
+
+    require_current()
+    endpoint.publish_digest(digest)
+    require_current()
+    return KindInstallationHold(contents, digest, require_current)
+
+
+@contextmanager
+def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
+    from kind_live_coordination_owner import read_installed_issuer_deployment
+
+    certificate_scope = owner.protection.scope
+    capability = (root / "capability.json").read_bytes()
+    layout = (root / "coordination-hold/issuer-layout.json").read_bytes()
+    registry = issuer_registry(repo / "services/game-session-service/src/main/resources")
+    directory = root / "coordination-hold/issuer"
+    directory.mkdir(mode=0o700)
+    def read_current():
+        require_custody()
+        observation = read_installed_issuer_deployment(scope, owner, registry)
+        require_custody()
+        return observation
+
+    with private_coordination_socket(directory / "coordination.sock") as endpoint:
+        hold = seal_issuer_hold(
+            endpoint,
+            read_current=read_current,
+            run=certificate_scope.run_id,
+            namespace=certificate_scope.namespace,
+            capability=capability,
+            layout=layout,
+        )
+        with serve_coordination_during_play(endpoint, hold, exchange_seconds=int(post_open_read_seconds(90))):
+            yield

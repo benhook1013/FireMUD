@@ -339,6 +339,17 @@ def prove_held_clients(scope, gateway, proxy, gs):
     from kind_serial_hold import post_open_read_seconds
     from kind_smoke_ingress import TELNET_HOSTNAME
 
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
+        from kind_installed_issuer_storage import read_committed_issuer
+
+        issuer = wait_for(
+            lambda: read_committed_issuer(scope, post_open_read_seconds(12)),
+            post_open_read_seconds(80),
+            "the exact run-owned issuer OPEN",
+        )
+        write_json(scope.root / "installed-issuer-open-receipt.json", issuer)
+        print("Installed run-owned issuer OPEN and physical partition readback verified.", file=sys.stderr)
+
     # This read phase uses its existing independent bounded transport.
     post_open_read_seconds(10)
     keys = scope.root / "keys"
@@ -514,6 +525,10 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     migrate_observer_owners(repo, root)
     provision_restricted_first_open_role(backing)
     enable_held_login_storage(backing)
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
+        from kind_installed_issuer_storage import provision_issuer_storage
+
+        provision_issuer_storage(backing)
     stage_script(repo, root, "kind_smoke_owner_inputs.py", receipt="owner-inputs-receipt.json")
     (root / "catalog-request").write_text(__import__("uuid").uuid4().hex + "\n")
     images = {}
@@ -655,6 +670,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 coordination_endpoint=coordination,
                 coordinate=bind_coordination,
                 held_login_storage=True,
+                issuer_backing=backing,
                 after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
             )
     finally:
