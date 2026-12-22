@@ -46,6 +46,7 @@ import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.server.reactive.SslInfo;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
@@ -284,6 +285,8 @@ class AccountCheckoutReceivingRateLimiterTest {
     var request =
         spy(
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
+                // Only a TLS connection qualifies as a direct Account login.
+                .sslInfo(mock(SslInfo.class))
                 .remoteAddress(new InetSocketAddress("192.0.2.123", 443))
                 .build());
     HttpServerRequest nativeRequest =

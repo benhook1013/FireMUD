@@ -536,19 +536,16 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                     hosting.creation().subscriptionId()))
             .isNull();
         assertThat(hosting.firstInvoiceConfirmations()).isOne();
-        var retryAt =
-            source
-                .dsl
-                .fetchSingle(
-                    "SELECT operation.retry_at FROM subscription_lifecycle_operations operation"
+        // An unpaid readback stops before lifecycle work, so redelivery has no backoff to await.
+        assertThat(
+                source.dsl.fetchOne(
+                    "SELECT 1 FROM subscription_lifecycle_operations operation"
                         + " JOIN subscription_first_invoice_confirmations confirmation"
                         + " ON operation.request_id = confirmation.lifecycle_request_id"
                         + " WHERE confirmation.request_id = ?",
-                    confirmation)
-                .get(0, OffsetDateTime.class)
-                .toInstant();
+                    confirmation))
+            .isNull();
         hosting.firstInvoiceStatus("succeeded");
-        hosting.clock().advanceToAtLeast(retryAt);
         var completion = receiving.rawWebhook(success.payload(), success.signature());
         assertThat(completion.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(completion.body()))

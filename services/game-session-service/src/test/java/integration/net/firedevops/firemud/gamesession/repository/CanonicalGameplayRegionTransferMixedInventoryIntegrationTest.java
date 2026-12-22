@@ -926,7 +926,7 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         observeOverflow.set(false);
       }
       var postgresFailure = refusal.get();
-      assertThat(postgresFailure).isNotNull();
+      assertThat((Throwable) postgresFailure).isNotNull();
       assertThat(postgresFailure.getSQLState()).isEqualTo("23514");
       var serverError = postgresFailure.getServerErrorMessage();
       assertThat(serverError).isNotNull();

@@ -217,10 +217,10 @@ class AccountHostingSubscriptionDispatchPostgresIntegrationTest {
                         dispatch.validUntil().plusSeconds(60)));
     assertThat(first).isNotNull();
 
+    // A refused duplicate is a null result, which the non-null helper cannot return.
     var duplicate =
-        in(
-            f.transaction(),
-            () ->
+        f.transaction()
+            .execute(status ->
                 checkout
                     .payments()
                     .claimCommand(
