@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.sql.SQLException;
 import java.util.Objects;
 import java.util.Optional;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
@@ -14,6 +15,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunch
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GetCanonicalGameInstanceLaunchAssociationRequest;
 import net.firedevops.firemud.gamesession.v1.GetCanonicalGameInstanceLaunchAssociationResponse;
+import net.firedevops.firemud.gamesession.v1.VerifyPendingWorldLaunchReadResponse;
 import org.jooq.exception.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.TransientDataAccessException;
@@ -139,11 +141,8 @@ public final class CanonicalGameInstanceLaunchAssociationReadGrpcService
       response = CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toResponse(result);
     } catch (DataAccessException
         | TransientDataAccessException
-        | DataAccessResourceFailureException unavailable) {
-      observer.onError(
-          Status.UNAVAILABLE
-              .withDescription("Game Session launch owner storage unavailable")
-              .asRuntimeException());
+        | DataAccessResourceFailureException storageFailure) {
+      observer.onError(ownerStorageFailure(storageFailure).asRuntimeException());
       return;
     } catch (RuntimeException incompleteOrConflicting) {
       observer.onError(
@@ -155,6 +154,77 @@ public final class CanonicalGameInstanceLaunchAssociationReadGrpcService
 
     observer.onNext(response);
     observer.onCompleted();
+  }
+
+  /** Verifies one original current STARTING attempt without returning its data to Game Design. */
+  @Override
+  public void verifyPendingWorldLaunchRead(
+      GetCanonicalGameInstanceLaunchAssociationRequest request,
+      StreamObserver<VerifyPendingWorldLaunchReadResponse> observer) {
+    GrpcPeerIdentity peer = GrpcPeerIdentity.current();
+    if (peer == null
+        || !("spiffe://firemud/ns/" + workloadNamespace + "/sa/game-design-service")
+            .equals(peer.uri())
+        || SessionContext.hasAuthenticatedCallerContext()) {
+      observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+      return;
+    }
+    final CanonicalGameInstanceLaunchAssociationReadEvidence.Request selector;
+    try {
+      selector = CanonicalGameInstanceLaunchAssociationReadGrpcCodec.fromRequest(request);
+      if (!workloadNamespace.equals(selector.targetNamespace())
+          || selector.originalOperation() == null) {
+        throw new IllegalArgumentException("Exact pending original operation required");
+      }
+    } catch (IllegalArgumentException invalid) {
+      observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      return;
+    }
+    try {
+      var original = repository.readOriginalStartSessionAssociation(selector).orElseThrow();
+      requireExactOriginalSelection(selector, original);
+      if (!"STARTING".equals(original.association().currentGameInstanceStatus().name())) {
+        throw new IllegalStateException("Original launch must be STARTING");
+      }
+    } catch (DataAccessException
+        | TransientDataAccessException
+        | DataAccessResourceFailureException storageFailure) {
+      observer.onError(ownerStorageFailure(storageFailure).asRuntimeException());
+      return;
+    } catch (RuntimeException conflicting) {
+      observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
+      return;
+    }
+    observer.onNext(
+        VerifyPendingWorldLaunchReadResponse.newBuilder()
+            .setReadRequestId(selector.readRequestId().toString())
+            .build());
+    observer.onCompleted();
+  }
+
+  private static Status classifyStorageFailure(RuntimeException failure) {
+    // An explicit driver state takes precedence over a broader persistence wrapper.
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
+      if (cause instanceof SQLException sqlFailure) {
+        String state = sqlFailure.getSQLState();
+        if (state != null && !state.isBlank() && !"00000".equals(state)) {
+          return switch (state) {
+            case "08001", "08003", "08006", "57P01", "57P02", "57P03" -> Status.UNAVAILABLE;
+            default -> Status.INTERNAL;
+          };
+        }
+      }
+    }
+    return failure instanceof TransientDataAccessException ? Status.UNAVAILABLE : Status.INTERNAL;
+  }
+
+  private static Status ownerStorageFailure(RuntimeException failure) {
+    Status status = classifyStorageFailure(failure);
+    return status.withDescription(
+        status == Status.UNAVAILABLE
+            ? "Game Session launch owner storage unavailable"
+            : "Game Session launch owner storage read failed");
   }
 
   private boolean hasExactWorldWorkloadPeer() {

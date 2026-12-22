@@ -14,7 +14,6 @@ import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionS
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
-import net.firedevops.firemud.gamesession.repository.PreV1CanonicalPlayAdmissionOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCredentialPresentation;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
@@ -107,13 +106,7 @@ public final class AuthenticatedDirectTextSessions {
     private volatile InitialGameplayLoginCredentialPresentation credentials;
     private volatile InitialGameplayLoginOwner.Outcome outcome;
     DirectTextWorldSelectionService.SelectionSnapshot menu;
-    volatile DirectTextAuthenticatedLobbyScope selectedScope;
-    volatile PreV1CanonicalPlayAdmissionOwner.Admitted admitted;
-    private final AtomicBoolean playStarted = new AtomicBoolean();
-
-    boolean beginPlay() {
-      return playStarted.compareAndSet(false, true);
-    }
+    DirectTextAuthenticatedLobbyScope selectedScope;
 
     private Connection(
         WebSocketSession socket, AuthenticatedDirectTextIngress ingress, Connection predecessor) {
@@ -136,8 +129,6 @@ public final class AuthenticatedDirectTextSessions {
         }
         menu = null;
         selectedScope = null;
-        admitted = null;
-        playStarted.set(false);
         credentials =
             InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
                 ingress, email, ownedSecret);
@@ -172,18 +163,17 @@ public final class AuthenticatedDirectTextSessions {
         requireLive();
         InitialGameplayLoginOwner.Outcome owned = outcome;
         if (owned == null) throw new LoginRequiredException();
-        return owned.withOwnedPrivateResult(
-            result -> {
-              if (borrowed.putIfAbsent(Thread.currentThread(), result) != null) throw unavailable();
-              try {
-                requireLive();
-                T answer = action.apply(owned.coordinates(), result);
-                requireLive();
-                return answer;
-              } finally {
-                borrowed.remove(Thread.currentThread(), result);
-              }
-            });
+        return owned.withOwnedPrivateResult(result -> {
+          if (borrowed.putIfAbsent(Thread.currentThread(), result) != null) throw unavailable();
+          try {
+            requireLive();
+            T answer = action.apply(owned.coordinates(), result);
+            requireLive();
+            return answer;
+          } finally {
+            borrowed.remove(Thread.currentThread(), result);
+          }
+        });
       } finally {
         lifetime.readLock().unlock();
       }
@@ -243,8 +233,6 @@ public final class AuthenticatedDirectTextSessions {
           outcome = null;
           menu = null;
           selectedScope = null;
-          admitted = null;
-          playStarted.set(false);
         } finally {
           lifetime.writeLock().unlock();
         }

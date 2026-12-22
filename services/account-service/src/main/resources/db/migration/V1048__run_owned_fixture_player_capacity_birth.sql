@@ -89,7 +89,7 @@ BEGIN
             USING ERRCODE = '23514';
     END IF;
     IF TG_OP = 'INSERT' THEN
-        IF NEW.held_units <> 0 OR NEW.used_units <> 0 OR NOT EXISTS (
+        IF NEW.insert_batch_witness OR NEW.held_units <> 0 OR NEW.used_units <> 0 OR NOT EXISTS (
             SELECT 1 FROM account_tenant_capacity_usage usage
             WHERE usage.tenant_uuid = NEW.tenant_uuid AND usage.owner_service = NEW.owner_service
                 AND usage.held_units = 0 AND usage.used_units = 0 AND usage.usage_revision = 1
@@ -100,6 +100,8 @@ BEGIN
     ELSIF NEW.tenant_uuid IS DISTINCT FROM OLD.tenant_uuid
         OR NEW.owner_service IS DISTINCT FROM OLD.owner_service
         OR NEW.used_units < OLD.used_units
+        OR (NEW.insert_batch_witness IS DISTINCT FROM OLD.insert_batch_witness
+            AND (NEW.held_units < OLD.held_units OR NEW.used_units IS DISTINCT FROM OLD.used_units))
         OR (NEW.held_units > OLD.held_units AND NEW.used_units <> OLD.used_units)
         OR (NEW.used_units > OLD.used_units
             AND OLD.held_units::NUMERIC - NEW.held_units <> NEW.used_units::NUMERIC - OLD.used_units) THEN

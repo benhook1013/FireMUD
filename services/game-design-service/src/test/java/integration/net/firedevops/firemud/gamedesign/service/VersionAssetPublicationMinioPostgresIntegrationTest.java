@@ -135,11 +135,10 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
             "CREATE TRIGGER trg_fail_candidate_update AFTER UPDATE ON version_asset_artifact "
                 + "FOR EACH ROW EXECUTE FUNCTION fail_candidate_update()");
     try {
-      assertThatThrownBy(
-              () ->
-                  fixture
-                      .candidateService()
-                      .recordExportCandidate(version.getTenantId(), 1, prepared.candidate()))
+      assertThatThrownBy(() ->
+              fixture
+                  .candidateService()
+                  .recordExportCandidate(version.getTenantId(), 1, prepared.candidate()))
           .isInstanceOf(DataAccessException.class)
           .hasMessageContaining("test candidate persistence failure");
       Fixture readback = fixtureFromSchema(fixture.schema(), fixture.dataSource());
@@ -175,23 +174,21 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       Future<FrozenAssetExportCandidate> first =
-          executor.submit(
-              () -> {
-                ready.countDown();
-                awaitCandidateStart(start);
-                return firstOwner
-                    .candidateService()
-                    .recordExportCandidate(version.getTenantId(), 1, prepared.candidate());
-              });
+          executor.submit(() -> {
+            ready.countDown();
+            awaitCandidateStart(start);
+            return firstOwner
+                .candidateService()
+                .recordExportCandidate(version.getTenantId(), 1, prepared.candidate());
+          });
       Future<FrozenAssetExportCandidate> second =
-          executor.submit(
-              () -> {
-                ready.countDown();
-                awaitCandidateStart(start);
-                return secondOwner
-                    .candidateService()
-                    .recordExportCandidate(version.getTenantId(), 1, prepared.candidate());
-              });
+          executor.submit(() -> {
+            ready.countDown();
+            awaitCandidateStart(start);
+            return secondOwner
+                .candidateService()
+                .recordExportCandidate(version.getTenantId(), 1, prepared.candidate());
+          });
       // Coordinate competing callers; this does not independently measure database lock waiting.
       assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
       start.countDown();
@@ -218,15 +215,14 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
 
     fixture
         .transactionTemplate()
-        .executeWithoutResult(
-            status -> {
-              assertThat(
-                      fixture
-                          .candidateService()
-                          .recordExportCandidate(version.getTenantId(), 1, prepared.candidate()))
-                  .isEqualTo(prepared.candidate());
-              status.setRollbackOnly();
-            });
+        .executeWithoutResult(status -> {
+          assertThat(
+                  fixture
+                      .candidateService()
+                      .recordExportCandidate(version.getTenantId(), 1, prepared.candidate()))
+              .isEqualTo(prepared.candidate());
+          status.setRollbackOnly();
+        });
     Fixture afterRollback = fixtureFromSchema(fixture.schema(), fixture.dataSource());
     assertThat(afterRollback.candidateService().readExportCandidate(version.getTenantId(), 1))
         .isEqualTo(prepared.candidate());
@@ -246,11 +242,10 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
             version.getTenantId(),
             version.getId());
     Map<String, Object> before = candidateArtifactRow(fixture, version);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .candidateService()
-                    .recordExportCandidate(version.getTenantId(), 1, prepared.candidate()))
+    assertThatThrownBy(() ->
+            fixture
+                .candidateService()
+                .recordExportCandidate(version.getTenantId(), 1, prepared.candidate()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("ASSET_EXPORT_CANDIDATE_CONFLICT")
         .hasCauseInstanceOf(ArithmeticException.class);
@@ -281,15 +276,14 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
     stageArtifact(fixture, game, version, WORKFLOW_ID + "-candidate-transaction");
     List<PublishedArtifactDigest> digests =
         snapshot.items().stream()
-            .map(
-                source ->
-                    new PublishedArtifactDigest(
-                        source.usageKey(),
-                        "BINARY",
-                        "artifacts/sha256/" + source.contentDigest().substring("sha256:".length()),
-                        source.contentDigest(),
-                        source.contentType(),
-                        1))
+            .map(source ->
+                new PublishedArtifactDigest(
+                    source.usageKey(),
+                    "BINARY",
+                    "artifacts/sha256/" + source.contentDigest().substring("sha256:".length()),
+                    source.contentDigest(),
+                    source.contentType(),
+                    1))
             .toList();
     assertThat(digests).hasSize(1);
     FrozenAssetExportCandidate candidate =
@@ -346,12 +340,11 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
             .withEnv("MINIO_ROOT_USER", accessKey)
             .withEnv("MINIO_ROOT_PASSWORD", secretKey)
             .withExposedPorts(MINIO_PORT)
-            .withCreateContainerCmdModifier(
-                command ->
-                    Objects.requireNonNull(command.getHostConfig())
-                        .withPortBindings(
-                            new PortBinding(
-                                Ports.Binding.bindIp("127.0.0.1"), ExposedPort.tcp(MINIO_PORT))))
+            .withCreateContainerCmdModifier(command ->
+                Objects.requireNonNull(command.getHostConfig())
+                    .withPortBindings(
+                        new PortBinding(
+                            Ports.Binding.bindIp("127.0.0.1"), ExposedPort.tcp(MINIO_PORT))))
             .waitingFor(Wait.forHttp("/minio/health/live").forPort(MINIO_PORT));
     minio.start();
     String endpoint = "http://" + minio.getHost() + ":" + minio.getMappedPort(MINIO_PORT);
@@ -498,10 +491,9 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
             null,
             new AtomicBoolean(false),
             new AtomicBoolean(false));
-    assertThatThrownBy(
-            () ->
-                newExporter(conflictReadback, conflictObservingClient, bucket, endpoint)
-                    .exportAssets(game.getTenantId(), 2))
+    assertThatThrownBy(() ->
+            newExporter(conflictReadback, conflictObservingClient, bucket, endpoint)
+                .exportAssets(game.getTenantId(), 2))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageStartingWith("IMMUTABLE_OBJECT_CONFLICT");
     assertStoredObject(conflictKey, conflictingBytes, "application/octet-stream");
@@ -700,20 +692,19 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
   private void commitAssetSource(Fixture fixture, Version version, GameAsset asset) {
     fixture
         .transactionTemplate()
-        .executeWithoutResult(
-            status ->
-                IsolatedAssetSourceOwnerSetup.upsert(
-                    fixture.dsl(),
-                    new TargetProof(
-                        version.getCanonicalTenantId(),
-                        version.getCanonicalVersionId(),
-                        version.getId(),
-                        version.getTenantId(),
-                        version.getIdentitySourceGameRowId(),
-                        version.getIdentitySourceGameTenantKey(),
-                        version.getIdentitySourceProvenanceKind()),
-                    asset.getId(),
-                    asset.getFileName()));
+        .executeWithoutResult(status ->
+            IsolatedAssetSourceOwnerSetup.upsert(
+                fixture.dsl(),
+                new TargetProof(
+                    version.getCanonicalTenantId(),
+                    version.getCanonicalVersionId(),
+                    version.getId(),
+                    version.getTenantId(),
+                    version.getIdentitySourceGameRowId(),
+                    version.getIdentitySourceGameTenantKey(),
+                    version.getIdentitySourceProvenanceKind()),
+                asset.getId(),
+                asset.getFileName()));
   }
 
   private void stageArtifact(Fixture fixture, Game game, Version version, String workflowId) {
@@ -730,10 +721,9 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
             new ObjectMapper());
     fixture
         .transactionTemplate()
-        .execute(
-            status ->
-                stageService.stageExport(
-                    game.getTenantId(), version.getId(), version.getVersionNumber(), workflowId));
+        .execute(status ->
+            stageService.stageExport(
+                game.getTenantId(), version.getId(), version.getVersionNumber(), workflowId));
   }
 
   private AssetExportServiceImpl newExporter(

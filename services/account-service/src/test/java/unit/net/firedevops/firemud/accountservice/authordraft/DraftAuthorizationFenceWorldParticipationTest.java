@@ -35,35 +35,31 @@ class DraftAuthorizationFenceWorldParticipationTest {
   void worldParticipationAdmissionRequiresWritableReadCommittedOwnerTransaction() throws Exception {
     Fixture fixture = new Fixture(false);
 
-    assertThatThrownBy(
-            () ->
-                fixture.repository.requireWorldParticipationDisclosureAdmission(
-                    List.of(fixture.source)))
+    assertThatThrownBy(() ->
+            fixture.repository.requireWorldParticipationDisclosureAdmission(
+                List.of(fixture.source)))
         .isInstanceOf(IllegalStateException.class);
 
     TransactionSynchronizationManager.setActualTransactionActive(true);
     TransactionSynchronizationManager.setCurrentTransactionReadOnly(true);
-    assertThatThrownBy(
-            () ->
-                fixture.repository.requireWorldParticipationDisclosureAdmission(
-                    List.of(fixture.source)))
+    assertThatThrownBy(() ->
+            fixture.repository.requireWorldParticipationDisclosureAdmission(
+                List.of(fixture.source)))
         .isInstanceOf(IllegalStateException.class);
 
     TransactionSynchronizationManager.setCurrentTransactionReadOnly(false);
     fixture.begin();
     fixture.autoCommit = true;
-    assertThatThrownBy(
-            () ->
-                fixture.repository.requireWorldParticipationDisclosureAdmission(
-                    List.of(fixture.source)))
+    assertThatThrownBy(() ->
+            fixture.repository.requireWorldParticipationDisclosureAdmission(
+                List.of(fixture.source)))
         .isInstanceOf(IllegalStateException.class);
 
     fixture.autoCommit = false;
     fixture.isolation = Connection.TRANSACTION_REPEATABLE_READ;
-    assertThatThrownBy(
-            () ->
-                fixture.repository.requireWorldParticipationDisclosureAdmission(
-                    List.of(fixture.source)))
+    assertThatThrownBy(() ->
+            fixture.repository.requireWorldParticipationDisclosureAdmission(
+                List.of(fixture.source)))
         .isInstanceOf(IllegalStateException.class);
 
     assertThat(fixture.lockedKeys).isEmpty();
@@ -78,10 +74,8 @@ class DraftAuthorizationFenceWorldParticipationTest {
     SourceEvidence second = source("z-second");
     fixture.pendingWorldKey = second.key();
 
-    assertThatThrownBy(
-            () ->
-                fixture.repository.requireWorldParticipationDisclosureAdmission(
-                    List.of(second, first)))
+    assertThatThrownBy(() ->
+            fixture.repository.requireWorldParticipationDisclosureAdmission(List.of(second, first)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("World participation remains pending");
 
@@ -117,11 +111,10 @@ class DraftAuthorizationFenceWorldParticipationTest {
         .anyMatch(statement -> statement.contains("account_selected_publication_sources"))
         .anyMatch(statement -> statement.contains("account_game_logic_intake_sources"));
     assertThat(fixture.fetchedSql)
-        .noneMatch(
-            statement ->
-                statement.contains("account_draft_authorization_fences")
-                    || statement.contains(
-                        "SELECT operation_id FROM account_draft_authorization_sources"));
+        .noneMatch(statement ->
+            statement.contains("account_draft_authorization_fences")
+                || statement.contains(
+                    "SELECT operation_id FROM account_draft_authorization_sources"));
     assertThat(fixture.sql).noneMatch(statement -> statement.contains("UPDATE "));
   }
 
@@ -145,6 +138,43 @@ class DraftAuthorizationFenceWorldParticipationTest {
     assertThat(settled.repository.sourceMutationPermitted(settledChange)).isTrue();
     assertThat(settled.repository.sourceAbortPermitted(settledChange)).isTrue();
     assertThat(settled.worldKeys).containsExactly(settled.source.key(), settled.source.key());
+  }
+
+  @Test
+  void pendingCharacterCreateDeniesExactSourceReadinessUntilOwnerReportsSettlement()
+      throws Exception {
+    Fixture fixture = new Fixture(false);
+    fixture.begin();
+    SourceEvidence account =
+        new SourceEvidence(
+            SourceKind.ACCOUNT,
+            UUID.randomUUID().toString(),
+            null,
+            "1",
+            null,
+            null,
+            new byte[] {4, 5, 6});
+    SourceChange change = sourceChange(account);
+    fixture.installWaitingChange(change);
+    fixture.pendingCreationKey = account.key();
+
+    assertThat(fixture.repository.requestSourceChange(change)).isFalse();
+    assertThat(fixture.repository.sourceMutationPermitted(change)).isFalse();
+    assertThat(fixture.repository.sourceAbortPermitted(change)).isFalse();
+    assertThat(fixture.creationSources)
+        .containsExactly(account.key(), account.key(), account.key());
+    assertThat(fixture.fetchedSql)
+        .anyMatch(statement ->
+            statement.contains("account_character_create_source_keys")
+                && statement.contains("account_character_create_settlements")
+                && statement.contains("settlement.protection_id = protection.protection_id"));
+    assertThat(fixture.sql).noneMatch(statement -> statement.contains("account_character_create"));
+
+    // The stub now observes an already settled owner result; this test writes no settlement.
+    fixture.pendingCreationKey = null;
+    assertThat(fixture.repository.requestSourceChange(change)).isTrue();
+    assertThat(fixture.repository.sourceMutationPermitted(change)).isTrue();
+    assertThat(fixture.repository.sourceAbortPermitted(change)).isTrue();
   }
 
   @Test
@@ -192,6 +222,7 @@ class DraftAuthorizationFenceWorldParticipationTest {
     private final List<String> lockedKeys = new ArrayList<>();
     private final List<String> worldKeys = new ArrayList<>();
     private final List<String> worldSql = new ArrayList<>();
+    private final List<String> creationSources = new ArrayList<>();
     private final List<String> eventOrder = new ArrayList<>();
     private final List<String> sql = new ArrayList<>();
     private final List<String> fetchedSql = new ArrayList<>();
@@ -202,6 +233,7 @@ class DraftAuthorizationFenceWorldParticipationTest {
     private final boolean worldPending;
     private boolean autoCommit;
     private String pendingWorldKey;
+    private String pendingCreationKey;
     private int isolation = Connection.TRANSACTION_READ_COMMITTED;
     private Result<Record> changedRows = emptyRows;
 
@@ -243,6 +275,11 @@ class DraftAuthorizationFenceWorldParticipationTest {
                           && (pendingWorldKey == null || pendingWorldKey.equals(sourceKey))
                       ? matchingRows
                       : emptyRows;
+                }
+                if (statement.contains("account_character_create_protections")) {
+                  String sourceKey = invocation.getArgument(1, String.class);
+                  creationSources.add(sourceKey);
+                  return sourceKey.equals(pendingCreationKey) ? matchingRows : emptyRows;
                 }
                 if (statement.contains("account_draft_authorization_changed_scopes")) {
                   return changedRows;

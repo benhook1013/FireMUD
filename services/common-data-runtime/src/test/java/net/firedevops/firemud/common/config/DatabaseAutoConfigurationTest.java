@@ -45,20 +45,19 @@ class DatabaseAutoConfigurationTest {
   void bootRedisAutoConfigurationPreservesTypedObjectAndStringTemplates() {
     contextRunner
         .withBean(RedisConnectionFactory.class, () -> mock(RedisConnectionFactory.class))
-        .run(
-            context -> {
-              Object typed =
-                  context
-                      .getBeanProvider(
-                          ResolvableType.forClassWithGenerics(
-                              RedisTemplate.class, String.class, Object.class))
-                      .getIfUnique();
-              assertNotNull(typed, "Session consumers require RedisTemplate<String, Object>");
-              assertSame(context.getBean("redisTemplate"), typed);
-              assertSame(
-                  context.getBean(RedisConnectionFactory.class),
-                  context.getBean(StringRedisTemplate.class).getConnectionFactory());
-            });
+        .run(context -> {
+          Object typed =
+              context
+                  .getBeanProvider(
+                      ResolvableType.forClassWithGenerics(
+                          RedisTemplate.class, String.class, Object.class))
+                  .getIfUnique();
+          assertNotNull(typed, "Session consumers require RedisTemplate<String, Object>");
+          assertSame(context.getBean("redisTemplate"), typed);
+          assertSame(
+              context.getBean(RedisConnectionFactory.class),
+              context.getBean(StringRedisTemplate.class).getConnectionFactory());
+        });
   }
 
   @Test
@@ -69,25 +68,24 @@ class DatabaseAutoConfigurationTest {
             "firemud.redis.port=6380",
             "firemud.redis.database=3",
             "spring.data.redis.host=unrelated-boot-default.internal")
-        .run(
-            context -> {
-              var factory = context.getBean(LettuceConnectionFactory.class);
-              assertSame(factory, context.getBean(ReactiveRedisConnectionFactory.class));
-              assertSame(
-                  factory,
-                  context
-                      .getBean("reactiveRedisTemplate", ReactiveRedisTemplate.class)
-                      .getConnectionFactory());
-              assertSame(
-                  factory,
-                  context
-                      .getBean("reactiveStringRedisTemplate", ReactiveStringRedisTemplate.class)
-                      .getConnectionFactory());
-              assertEquals(
-                  "firemud-redis.internal", factory.getStandaloneConfiguration().getHostName());
-              assertEquals(6380, factory.getStandaloneConfiguration().getPort());
-              assertEquals(3, factory.getStandaloneConfiguration().getDatabase());
-            });
+        .run(context -> {
+          var factory = context.getBean(LettuceConnectionFactory.class);
+          assertSame(factory, context.getBean(ReactiveRedisConnectionFactory.class));
+          assertSame(
+              factory,
+              context
+                  .getBean("reactiveRedisTemplate", ReactiveRedisTemplate.class)
+                  .getConnectionFactory());
+          assertSame(
+              factory,
+              context
+                  .getBean("reactiveStringRedisTemplate", ReactiveStringRedisTemplate.class)
+                  .getConnectionFactory());
+          assertEquals(
+              "firemud-redis.internal", factory.getStandaloneConfiguration().getHostName());
+          assertEquals(6380, factory.getStandaloneConfiguration().getPort());
+          assertEquals(3, factory.getStandaloneConfiguration().getDatabase());
+        });
   }
 
   @Test
@@ -95,18 +93,17 @@ class DatabaseAutoConfigurationTest {
     contextRunner
         .withBean(RedisConnectionFactory.class, () -> mock(RedisConnectionFactory.class))
         .withUserConfiguration(ExplicitRedisTemplate.class)
-        .run(
-            context -> {
-              var template = context.getBean("redisTemplate", RedisTemplate.class);
-              assertSame(
-                  template,
-                  context
-                      .getBeanProvider(
-                          ResolvableType.forClassWithGenerics(
-                              RedisTemplate.class, String.class, Object.class))
-                      .getObject());
-              assertEquals(StringRedisSerializer.class, template.getKeySerializer().getClass());
-            });
+        .run(context -> {
+          var template = context.getBean("redisTemplate", RedisTemplate.class);
+          assertSame(
+              template,
+              context
+                  .getBeanProvider(
+                      ResolvableType.forClassWithGenerics(
+                          RedisTemplate.class, String.class, Object.class))
+                  .getObject());
+          assertEquals(StringRedisSerializer.class, template.getKeySerializer().getClass());
+        });
   }
 
   @Configuration(proxyBeanMethods = false)

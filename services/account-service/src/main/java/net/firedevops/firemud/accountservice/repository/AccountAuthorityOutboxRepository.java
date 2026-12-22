@@ -58,7 +58,7 @@ public class AccountAuthorityOutboxRepository {
       String eventDigest,
       byte[] payload) {
     validateStreamKey(outboxStreamKey);
-    requireBoundedNonBlank(requestId, "request ID", MAX_REQUEST_ID_LENGTH);
+    requireBoundedRequestId(requestId);
     EventEvidence evidence = new EventEvidence(eventId, eventDigest, payload);
     return append(outboxStreamKey, requestId, ignoredSequence -> evidence);
   }
@@ -79,7 +79,7 @@ public class AccountAuthorityOutboxRepository {
   public Event append(
       String outboxStreamKey, String requestId, LongFunction<EventEvidence> evidenceFactory) {
     validateStreamKey(outboxStreamKey);
-    requireBoundedNonBlank(requestId, "request ID", MAX_REQUEST_ID_LENGTH);
+    requireBoundedRequestId(requestId);
     if (evidenceFactory == null) {
       throw new IllegalArgumentException("Account authority outbox evidence factory is required");
     }
@@ -138,9 +138,8 @@ public class AccountAuthorityOutboxRepository {
 
     int inserted =
         dsl.execute(
-            "INSERT INTO account_authority_outbox_events "
-                + "(outbox_stream_key, outbox_sequence, request_id, event_id, event_digest, payload) "
-                + "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO account_authority_outbox_events (outbox_stream_key, outbox_sequence,"
+                + " request_id, event_id, event_digest, payload) VALUES (?, ?, ?, ?, ?, ?)",
             outboxStreamKey,
             nextSequence,
             requestId,
@@ -199,7 +198,7 @@ public class AccountAuthorityOutboxRepository {
   @Transactional(propagation = Propagation.MANDATORY)
   public Optional<Event> findEvent(String outboxStreamKey, String requestId) {
     validateStreamKey(outboxStreamKey);
-    requireBoundedNonBlank(requestId, "request ID", MAX_REQUEST_ID_LENGTH);
+    requireBoundedRequestId(requestId);
     Record row =
         dsl.fetchOne(
             "SELECT outbox_sequence, request_id, event_id, event_digest, payload "
@@ -274,10 +273,9 @@ public class AccountAuthorityOutboxRepository {
     }
     Event event =
         findEvent(outboxStreamKey, sequence)
-            .orElseThrow(
-                () ->
-                    new IllegalStateException(
-                        "Account authority outbox checkpoint has no matching event evidence"));
+            .orElseThrow(() ->
+                new IllegalStateException(
+                    "Account authority outbox checkpoint has no matching event evidence"));
     return Optional.of(
         new Checkpoint(
             outboxStreamKey, event.outboxSequence(), event.eventId(), event.eventDigest()));
@@ -355,6 +353,14 @@ public class AccountAuthorityOutboxRepository {
     }
   }
 
+  private static void requireBoundedRequestId(String requestId) {
+    requireNonBlank(requestId, "request ID");
+    if (requestId.codePointCount(0, requestId.length()) > MAX_REQUEST_ID_LENGTH) {
+      throw new IllegalArgumentException(
+          "Account authority outbox request ID exceeds its maximum length");
+    }
+  }
+
   private static byte[] copyPayload(byte[] payload) {
     if (payload == null || payload.length == 0) {
       throw new IllegalArgumentException("Account authority outbox payload is required");
@@ -386,7 +392,7 @@ public class AccountAuthorityOutboxRepository {
       byte[] payload) {
     public Event {
       validateStreamKey(outboxStreamKey);
-      requireBoundedNonBlank(requestId, "request ID", MAX_REQUEST_ID_LENGTH);
+      requireBoundedRequestId(requestId);
       requireBoundedNonBlank(eventId, "event ID", MAX_EVENT_ID_LENGTH);
       requireBoundedNonBlank(eventDigest, "event digest", MAX_EVENT_DIGEST_LENGTH);
       if (outboxSequence <= 0) {

@@ -81,7 +81,7 @@ spec:
             failureThreshold: 30
             periodSeconds: 10
         - name: fluent-bit
-          image: fluent/fluent-bit:5.2.0@sha256:a48190bf67679495a332fd61025421a46e7e4d168380185a8e16da2e9acc3126
+          image: fluent/fluent-bit:5.2.2@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa
           imagePullPolicy: Always
           args: ["-c", "/fluent-bit/etc/fluent-bit.conf"]
           env:

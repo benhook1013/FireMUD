@@ -184,6 +184,15 @@ final class AccountGameplayAdmissionOriginalAckReceiptRepository {
         "Original Account admission acknowledgement receipt unavailable");
   }
 
+  // PostgreSQL 19 pads the lower word to eight hexadecimal digits. Older versions emit it
+  // without padding. Both formats carry the same exact LSN and neither can represent a zero fence.
+  static boolean validWalUpperFence(String value) {
+    return value != null
+        && value.matches("(0|[1-9A-F][0-9A-F]{0,7})/(0|[1-9A-F][0-9A-F]{0,7}|[0-9A-F]{8})")
+        && !value.equals("0/0")
+        && !value.equals("0/00000000");
+  }
+
   /** Non-wire SQL-issued pending capability. Only captureHistorical can stamp its frozen fence. */
   static final class PendingHistoricalReceipt {
     private final AccountGameplayAdmissionOriginalAckReceipt receipt;
@@ -193,8 +202,7 @@ final class AccountGameplayAdmissionOriginalAckReceiptRepository {
         AccountGameplayAdmissionOriginalAckReceipt receipt, String walUpperFence) {
       this.receipt = Objects.requireNonNull(receipt);
       this.walUpperFence = Objects.requireNonNull(walUpperFence);
-      if (!walUpperFence.matches("(0|[1-9A-F][0-9A-F]{0,7})/(0|[1-9A-F][0-9A-F]{0,7})")
-          || "0/0".equals(walUpperFence)) throw unavailable();
+      if (!validWalUpperFence(walUpperFence)) throw unavailable();
     }
 
     AccountGameplayAdmissionOriginalAckReceipt receipt() {

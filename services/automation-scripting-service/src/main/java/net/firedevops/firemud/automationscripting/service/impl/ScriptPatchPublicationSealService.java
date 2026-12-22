@@ -122,31 +122,29 @@ public class ScriptPatchPublicationSealService {
       PublicationDigestRequestBinding publication) {
     List<Map<String, Object>> scriptEntries =
         scriptSnapshot.stream()
-            .map(
-                definition ->
-                    canonicalMap(
-                        Map.of(
-                            "scriptName", definition.getName(),
-                            "scriptPatchVersion", definition.getScriptVersion(),
-                            "definition", definition.getDefinition())))
+            .map(definition ->
+                canonicalMap(
+                    Map.of(
+                        "scriptName", definition.getName(),
+                        "scriptPatchVersion", definition.getScriptVersion(),
+                        "definition", definition.getDefinition())))
             .toList();
     List<Map<String, Object>> bindingEntries =
         bindingSnapshot.stream()
-            .map(
-                binding ->
-                    canonicalMap(
-                        Map.ofEntries(
-                            Map.entry("scriptPatchVersion", binding.getScriptPatchVersion()),
-                            Map.entry("eventType", binding.getEventType()),
-                            Map.entry("eventSchemaVersion", binding.getEventSchemaVersion()),
-                            Map.entry("scriptId", binding.getScriptId()),
-                            Map.entry("bindingId", binding.getBindingId()),
-                            Map.entry("targetScopeType", binding.getTargetScopeType()),
-                            Map.entry("targetScopeId", binding.getTargetScopeId()),
-                            Map.entry("priority", binding.getPriority()),
-                            Map.entry("priorityTag", binding.getPriorityTag()),
-                            Map.entry("requiresExclusiveEvent", binding.isRequiresExclusiveEvent()),
-                            Map.entry("enabled", binding.isEnabled()))))
+            .map(binding ->
+                canonicalMap(
+                    Map.ofEntries(
+                        Map.entry("scriptPatchVersion", binding.getScriptPatchVersion()),
+                        Map.entry("eventType", binding.getEventType()),
+                        Map.entry("eventSchemaVersion", binding.getEventSchemaVersion()),
+                        Map.entry("scriptId", binding.getScriptId()),
+                        Map.entry("bindingId", binding.getBindingId()),
+                        Map.entry("targetScopeType", binding.getTargetScopeType()),
+                        Map.entry("targetScopeId", binding.getTargetScopeId()),
+                        Map.entry("priority", binding.getPriority()),
+                        Map.entry("priorityTag", binding.getPriorityTag()),
+                        Map.entry("requiresExclusiveEvent", binding.isRequiresExclusiveEvent()),
+                        Map.entry("enabled", binding.isEnabled()))))
             .toList();
     Map<String, Object> envelope =
         canonicalMap(

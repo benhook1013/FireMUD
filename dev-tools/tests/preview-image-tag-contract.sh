@@ -119,6 +119,7 @@ assert_base_image_reuse_contract "$trusted_workflow"
 assert_branch_publication_contract() {
   local runtime_workflow="$1" docker_workflow="$2"
   python3 - "$runtime_workflow" "$docker_workflow" <<'PY'
+import re
 import sys
 from pathlib import Path
 
@@ -169,13 +170,28 @@ if "needs.image-meta.outputs.candidate_tag" not in build_text:
 if "needs.build-base-image.outputs.digest" not in build_text:
     raise SystemExit("runtime service build must bind to the exact base digest")
 
+pinned_digests = "${{ needs.pin-protected-runtime-digests.outputs.runtime_digests }}"
 smoke = runtime["jobs"]["smoke-full"]
-if smoke.get("with", {}).get("image_tag") != "${{ needs.image-meta.outputs.candidate_tag }}":
-    raise SystemExit("full-stack smoke must consume the staged candidate tag")
+smoke_inputs = smoke.get("with", {})
+if (
+    set(smoke.get("needs", [])) != {"image-meta", "pin-protected-runtime-digests"}
+    or smoke.get("uses") != "./.github/workflows/smoke-full.yml"
+    or smoke_inputs.get("action") != "full"
+    or smoke_inputs.get("runtime_digests") != pinned_digests
+):
+    raise SystemExit("full-stack smoke must consume the complete pinned runtime digest set")
 
 publish = runtime["jobs"]["publish-runtime-images"]
-if publish.get("needs") != ["image-meta", "build-runtime-images", "smoke-full"]:
-    raise SystemExit("canonical runtime publication must depend on the exact smoke job")
+if set(publish.get("needs", [])) != {
+    "image-meta", "select-protected-runtime-digests", "pin-protected-runtime-digests", "smoke-full",
+}:
+    raise SystemExit("canonical runtime publication must depend on the pinned digests and exact smoke job")
+publish_env = publish.get("env", {})
+for step in publish.get("steps", []):
+    if "docker buildx imagetools create" in step.get("run", ""):
+        effective_digests = step.get("env", {}).get("RUNTIME_DIGESTS", publish_env.get("RUNTIME_DIGESTS"))
+        if effective_digests != pinned_digests:
+            raise SystemExit("canonical promotion must consume the same pinned runtime digest set as smoke")
 publish_text = "\n".join(
     step.get("run", "")
     for step in publish.get("steps", [])
@@ -183,11 +199,12 @@ publish_text = "\n".join(
 )
 for required in (
     "assert_current_branch_head",
-    "docker buildx imagetools create --tag",
+    'docker buildx imagetools create --prefer-index=false --tag "$target" "$source"',
     "Refusing to overwrite fixed runtime tag",
 ):
     if required not in publish_text:
         raise SystemExit(f"canonical promotion is missing: {required}")
+# The job uses always(), so listing smoke-full in needs does not require success.
 if "needs.smoke-full.result == 'success'" not in str(publish.get("if", "")):
     raise SystemExit("canonical promotion must require successful full-stack smoke")
 
@@ -209,13 +226,13 @@ grep -Fq 'const validFileEntries = changedFiles.every((file) =>' "$ROOT_DIR/.git
   echo "PR runtime smoke detection must validate every changed-file entry" >&2
   exit 1
 }
-grep -Fq '|| !validFileEntries' "$ROOT_DIR/.github/workflows/runtime-images.yml" || {
+grep -Fq 'if (!validFileEntries) {' "$ROOT_DIR/.github/workflows/runtime-images.yml" || {
   echo "malformed changed-file entries must require both PR smoke scopes" >&2
   exit 1
 }
 
-grep -Fq '.github/workflows/runtime-images.yml' "$base_image_waiter" || {
-  echo "base-image waiter must derive services from runtime-images.yml" >&2
+grep -Fq '/protected-runtime-image-registry.sh' "$base_image_waiter" || {
+  echo "base-image waiter must use the complete protected publication inventory" >&2
   exit 1
 }
 if grep -Fq 'publish-pr-runtime-images.yml' "$base_image_waiter"; then
@@ -240,9 +257,8 @@ grep -Fq 'image-meta is missing exact CI/branch guard' "$fixture_dir/negative-ru
   exit 1
 }
 
-# A protected callback filter would strand feature-base refreshes. Removing a
-# writer guard instead would widen privileged publication; reject both changes.
-for mutation in filtered-callback failed-callback unprotected-writer; do
+# Keep callback coverage wide while retaining the protected writer and proof guards.
+for mutation in filtered-callback failed-callback unprotected-writer tag-only-smoke unrelated-promotion-digests step-promotion-digests smoke-not-required; do
   negative_runtime_workflow="$fixture_dir/$mutation-runtime-images.yml"
   python3 - "$ROOT_DIR/.github/workflows/runtime-images.yml" "$negative_runtime_workflow" "$mutation" <<'PY'
 import sys
@@ -256,9 +272,24 @@ if mutation == "filtered-callback":
     trigger["branches"] = ["main", "develop"]
 elif mutation == "failed-callback":
     trigger["types"] = ["requested", "completed"]
-else:
+elif mutation == "unprotected-writer":
     job = workflow["jobs"]["publish-runtime-images"]
     job["if"] = job["if"].replace("needs.image-meta.outputs.head_branch == 'main'", "true")
+elif mutation == "tag-only-smoke":
+    del workflow["jobs"]["smoke-full"]["with"]["runtime_digests"]
+elif mutation == "smoke-not-required":
+    job = workflow["jobs"]["publish-runtime-images"]
+    mutated = job["if"].replace(" && needs.smoke-full.result == 'success'", "")
+    assert mutated != job["if"], "the smoke-success mutation must change the promotion condition"
+    job["if"] = mutated
+elif mutation == "unrelated-promotion-digests":
+    workflow["jobs"]["publish-runtime-images"]["env"]["RUNTIME_DIGESTS"] = (
+        "${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}"
+    )
+else:
+    step = next(step for step in workflow["jobs"]["publish-runtime-images"]["steps"]
+                if "docker buildx imagetools create" in step.get("run", ""))
+    step.setdefault("env", {})["RUNTIME_DIGESTS"] = "${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}"
 target.write_text(yaml.safe_dump(workflow, sort_keys=False))
 PY
   if assert_branch_publication_contract \
@@ -267,10 +298,18 @@ PY
     echo "runtime publication contract accepted $mutation" >&2
     exit 1
   fi
-  expected='runtime workflow_run must accept completed-only callbacks from every feature base'
-  if [[ "$mutation" == unprotected-writer ]]; then
-    expected='registry writer publish-runtime-images is missing protected publication guard'
-  fi
+  case "$mutation" in
+    filtered-callback|failed-callback)
+      expected='runtime workflow_run must accept completed-only callbacks from every feature base' ;;
+    unprotected-writer)
+      expected='registry writer publish-runtime-images is missing protected publication guard' ;;
+    tag-only-smoke)
+      expected='full-stack smoke must consume the complete pinned runtime digest set' ;;
+    unrelated-promotion-digests|step-promotion-digests)
+      expected='canonical promotion must consume the same pinned runtime digest set as smoke' ;;
+    smoke-not-required)
+      expected='canonical promotion must require successful full-stack smoke' ;;
+  esac
   grep -Fq "$expected" "$fixture_dir/$mutation-output" || {
     echo "runtime publication contract rejected $mutation for an unexpected reason" >&2
     exit 1
@@ -390,51 +429,41 @@ exit 1
 EOF
 chmod 700 "$fixture_dir/docker"
 
-mkdir -p "$fixture_dir/noncanonical-workflow/.github/workflows"
-cat > "$fixture_dir/noncanonical-workflow/.github/workflows/runtime-images.yml" <<'EOF'
-jobs:
-  build-runtime-images:
-    strategy:
-      matrix:
-        service: account-service
-EOF
-if (
-  cd "$fixture_dir/noncanonical-workflow"
-  PATH="$fixture_dir:$PATH" \
-    HOSTED_BASE_IMAGE_WAIT_TIMEOUT_SECONDS=0 \
-    HOSTED_BASE_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    bash "$base_image_waiter" "$base_sha"
-) >"$fixture_dir/noncanonical-workflow-output" 2>"$fixture_dir/noncanonical-workflow-error"; then
-  echo "base-image waiter must reject a non-list service matrix" >&2
-  exit 1
-fi
-grep -Fq 'must be a non-empty list of strings' "$fixture_dir/noncanonical-workflow-error" || {
-  echo "base-image waiter did not explain the non-list service matrix" >&2
-  exit 1
-}
-
-mkdir -p "$fixture_dir/malformed-workflow/.github/workflows"
-cat > "$fixture_dir/malformed-workflow/.github/workflows/runtime-images.yml" <<'EOF'
-jobs:
-  build-runtime-images:
-    strategy:
-      matrix:
-        service: [account-service
-EOF
-if (
-  cd "$fixture_dir/malformed-workflow"
-  PATH="$fixture_dir:$PATH" \
-    HOSTED_BASE_IMAGE_WAIT_TIMEOUT_SECONDS=0 \
-    HOSTED_BASE_IMAGE_WAIT_SLEEP_SECONDS=0 \
-    bash "$base_image_waiter" "$base_sha"
-) >"$fixture_dir/malformed-workflow-output" 2>"$fixture_dir/malformed-workflow-error"; then
-  echo "base-image waiter must reject malformed runtime-images.yml" >&2
-  exit 1
-fi
-grep -Fq 'unable to parse runtime-image workflow' "$fixture_dir/malformed-workflow-error" || {
-  echo "base-image waiter did not report malformed runtime-images.yml" >&2
-  exit 1
-}
+inventory_fixture="$fixture_dir/inventory/dev-tools/hosted"
+mkdir -p "$inventory_fixture/preview" "$inventory_fixture/shared"
+cp "$base_image_waiter" "$inventory_fixture/preview/wait-for-base-images.sh"
+for mutation in missing empty invalid duplicate; do
+  inventory="$inventory_fixture/shared/protected-runtime-image-registry.sh"
+  case "$mutation" in
+    missing)
+      expected='required runtime-image service inventory is missing' ;;
+    empty)
+      printf '%s\n' 'services=()' >"$inventory"
+      expected='required runtime-image service inventory is empty' ;;
+    invalid)
+      printf '%s\n' 'services=(account-service INVALID)' >"$inventory"
+      expected='invalid runtime-image service' ;;
+    duplicate)
+      printf '%s\n' 'services=(account-service account-service)' >"$inventory"
+      expected='duplicate runtime-image service' ;;
+  esac
+  inventory_error="$fixture_dir/inventory-$mutation-error"
+  inventory_calls="$fixture_dir/inventory-$mutation-calls"
+  if (
+    PATH="$fixture_dir:$PATH" \
+      FAKE_DOCKER_CALLS="$inventory_calls" \
+      HOSTED_BASE_IMAGE_WAIT_TIMEOUT_SECONDS=1 \
+      HOSTED_BASE_IMAGE_WAIT_SLEEP_SECONDS=1 \
+      bash "$inventory_fixture/preview/wait-for-base-images.sh" "$base_sha"
+  ) >"$fixture_dir/inventory-$mutation-output" 2>"$inventory_error"; then
+    echo "base-image waiter accepted a $mutation service inventory" >&2
+    exit 1
+  fi
+  if [[ -e "$inventory_calls" ]] || ! grep -Fq "$expected" "$inventory_error"; then
+    echo "base-image waiter did not reject a $mutation service inventory before probing" >&2
+    exit 1
+  fi
+done
 
 sleep_zero_calls="$fixture_dir/base-image-sleep-zero-calls"
 if (
@@ -477,7 +506,7 @@ PATH="$fixture_dir:$PATH" \
   HOSTED_BASE_IMAGE_WAIT_SLEEP_SECONDS=1 \
   bash "$base_image_waiter" "$base_sha" >"$fixture_dir/base-image-success-output"
 [[ "$(wc -l < "$success_calls")" -eq "${#expected_base_services[@]}" ]] || {
-  echo "base-image waiter did not check every runtime-images.yml service" >&2
+  echo "base-image waiter did not check every protected runtime service" >&2
   exit 1
 }
 for service in "${expected_base_services[@]}"; do
@@ -504,7 +533,7 @@ grep -Fq 'Timed out waiting for base runtime images' "$fixture_dir/base-image-ti
   exit 1
 }
 [[ "$(wc -l < "$timeout_calls")" -eq "${#expected_base_services[@]}" ]] || {
-  echo "base-image timeout path did not check every runtime-images.yml service" >&2
+  echo "base-image timeout path did not check every protected runtime service" >&2
   exit 1
 }
 
@@ -608,6 +637,9 @@ run_resolver 'dev-tools/backups/pg-dump-s3-selection.shlib' "$runtime_image_tag"
 run_resolver 'dev-tools/backups/smoke-backup-verifier-image.sh' "$runtime_image_tag"
 run_resolver 'dev-tools/hosted/shared/check-kubectl-version-skew.sh' "$base_image_tag"
 run_resolver 'services/game-logic-service/src/main/Foo.kt' "$runtime_image_tag"
+# Markdown under services/ is docs-only for the native build too.
+run_resolver 'services/account-service/README.md' "$base_image_tag"
+run_resolver 'services/account-service/src/main/resources/runtime.md' "$runtime_image_tag"
 run_resolver 'gradlew' "$runtime_image_tag"
 run_resolver 'gradlew.bat' "$runtime_image_tag"
 run_resolver 'dev-tools/validation/run-locked-gradle.sh' "$runtime_image_tag"

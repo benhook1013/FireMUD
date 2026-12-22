@@ -170,36 +170,32 @@ class GameAuthoredWorldSourceDeliveryServiceTest {
     AtomicBoolean readbackWasOutsideTransaction = new AtomicBoolean();
     AtomicBoolean worldCallsWereOutsideTransaction = new AtomicBoolean(true);
     when(repository.read(SOURCE_OPERATION_ID))
-        .thenAnswer(
-            invocation -> {
-              if (reads.incrementAndGet() == 1) {
-                return Optional.of(pending);
-              }
-              readbackWasOutsideTransaction.set(
-                  !TransactionSynchronizationManager.isActualTransactionActive());
-              return Optional.of(acknowledged);
-            });
+        .thenAnswer(invocation -> {
+          if (reads.incrementAndGet() == 1) {
+            return Optional.of(pending);
+          }
+          readbackWasOutsideTransaction.set(
+              !TransactionSynchronizationManager.isActualTransactionActive());
+          return Optional.of(acknowledged);
+        });
     when(worldClient.intake(pending.request()))
-        .thenAnswer(
-            invocation -> {
-              worldCallsWereOutsideTransaction.compareAndSet(
-                  true, !TransactionSynchronizationManager.isActualTransactionActive());
-              return worldReceipt;
-            });
+        .thenAnswer(invocation -> {
+          worldCallsWereOutsideTransaction.compareAndSet(
+              true, !TransactionSynchronizationManager.isActualTransactionActive());
+          return worldReceipt;
+        });
     when(worldClient.read(any(ReadRequest.class)))
-        .thenAnswer(
-            invocation -> {
-              worldCallsWereOutsideTransaction.compareAndSet(
-                  true, !TransactionSynchronizationManager.isActualTransactionActive());
-              return worldReceipt;
-            });
+        .thenAnswer(invocation -> {
+          worldCallsWereOutsideTransaction.compareAndSet(
+              true, !TransactionSynchronizationManager.isActualTransactionActive());
+          return worldReceipt;
+        });
     when(repository.acknowledge(pending, worldReceipt))
-        .thenAnswer(
-            invocation -> {
-              acknowledgementWasTransactional.set(
-                  TransactionSynchronizationManager.isActualTransactionActive());
-              return acknowledged;
-            });
+        .thenAnswer(invocation -> {
+          acknowledgementWasTransactional.set(
+              TransactionSynchronizationManager.isActualTransactionActive());
+          return acknowledged;
+        });
 
     DeliveryClaim result = service.deliver(SOURCE_OPERATION_ID);
 

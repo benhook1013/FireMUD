@@ -1,8 +1,10 @@
-# Pre-v1 gate waivers (ADR 0185): Compose stand-ins for the authenticated Telnet LOGIN.
-# Listed in the player access tracker's "Pre-v1 gate waivers" section; owed before v1.
+# Compose-only stand-ins for authenticated Telnet LOGIN, not production qualification.
+# The player-access tracker records the outstanding qualification; ADR 0185 covers data only.
 # Requires FIREMUD_PRE_V1_SIGNER_FIXTURES (from dev-tools/smoke/pre-v1-signer-fixtures.py).
 
-# Coordination is plaintext with fixed ACL passwords here: a pre-v1 waiver; TLS is owed.
+# Coordination uses a local smoke stand-in here; production TLS qualification is still owed.
+
+x-pre-v1-signer-reader-gid: &pre-v1-signer-reader-gid "27001"
 
 networks:
   default:
@@ -20,6 +22,7 @@ volumes:
 services:
   # WAITAOF waits for the next fsync; everysec adds up to 1s per LOGIN write and overruns the
   # Game Session 3s Account LOGIN budget, so local Coordination fsyncs every write.
+  # Match the protected LOGIN clients, not all Coordination applications.
   redis-coord:
     command:
       - redis-server
@@ -28,22 +31,50 @@ services:
       - always
       - --user
       - account_coord_app
+      - reset
       - "on"
       - ">pre-v1-account-coordination"
-      - "~*"
-      - "&*"
-      - "+@all"
+      - resetchannels
+      - "~session:auth:token:*"
+      - "~session:auth:generation:issuer:*"
+      - "~session:auth:generation:account:*"
+      - "~session:auth:generation:tenant:*"
+      - "~session:auth:generation:membership:*"
+      - "+hello"
+      - "+ping"
+      - "+client|setinfo"
+      - "+acl|whoami"
+      - "+script|load"
+      - "+evalsha"
+      - "+get"
+      - "+set"
+      - "+pexpiretime"
+      - "+pttl"
+      - "+type"
+      - "+waitaof"
       - --user
       - gamesession_coord_app
+      - reset
       - "on"
       - ">pre-v1-game-session-coordination"
-      - "~*"
-      - "&*"
-      - "+@all"
+      - resetchannels
+      - "~session:game:initial-context:v1:*"
+      - "+hello"
+      - "+ping"
+      - "+client|setinfo"
+      - "+acl|whoami"
+      - "+script|load"
+      - "+evalsha"
+      - "+get"
+      - "+set"
+      - "+pexpiretime"
+      - "+pttl"
+      - "+type"
+      - "+waitaof"
 
   # Account LOGIN requires one replica AOF acknowledgement (WAITAOF), so Compose runs a replica.
   redis-coord-replica:
-    image: redis:8.10.3@sha256:1f88291b4c57bdf249f02eb085a8669889b2d2954e91d4de5118a5da6b78dd53
+    image: redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed
     command: ["redis-server", "--replicaof", "redis-coord", "6379", "--appendonly", "yes",
               "--appendfsync", "always", "--save", ""]
     depends_on:
@@ -67,13 +98,26 @@ services:
       - --inventory=/fixtures/account-jwt-api/validator-inventory.json
     volumes:
       - ../dev-tools/smoke/pre-v1-kube-api-standin.py:/pre-v1/pre-v1-kube-api-standin.py:ro
-      - ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}:/fixtures:ro
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/kube
+        target: /fixtures/kube
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/account-jwt-api/validator-inventory.json
+        target: /fixtures/account-jwt-api/validator-inventory.json
+        read_only: true
+        bind:
+          create_host_path: false
       - pre-v1-jwks-projection:/projection
     networks:
       default:
         aliases: [pre-v1-kube-api]
 
   pre-v1-jwt-materializer:
+    environment:
+      FIREMUD_PRE_V1_SIGNER_READER_GID: *pre-v1-signer-reader-gid
     image: python:3.12-slim@sha256:31a416db24bd8ade7dac5fd5999ba6c234d7fa79d4add8781e95f41b187f4c9a
     entrypoint: ["/bin/sh", "-c"]
     command:
@@ -86,8 +130,16 @@ services:
     volumes:
       - ../dev-tools/smoke/pre-v1-jwt-materializer-standin.py:/pre-v1/pre-v1-jwt-materializer-standin.py:ro
       - ../protos:/protos:ro
-      - ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}:/fixtures:ro
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/materializer
+        target: /fixtures/materializer
+        read_only: true
+        bind:
+          create_host_path: false
       - pre-v1-jwt-secret:/secret
+    # The promotion health marker belongs to this container start, not its writable layer.
+    tmpfs:
+      - /tmp
     depends_on:
       account-service:
         condition: service_healthy
@@ -101,8 +153,6 @@ services:
       start_period: 30s
 
   account-service:
-    # The first protected admission issues a credential and reserves capacity within a 15 s lease.
-    cpus: "1.0"
     # The pre-v1 signer, readiness and gameplay-login owners exceed the 512m default; a CI run
     # lost Account without an error on its first post-promotion LOGIN.
     mem_limit: 1g
@@ -112,6 +162,9 @@ services:
     user: "0:0"
     entrypoint: ["/bin/bash", "/pre-v1/pre-v1-account-entrypoint.sh"]
     environment:
+      FIREMUD_PRE_V1_SIGNER_READER_GID: *pre-v1-signer-reader-gid
+      # Explicit synthetic LOGIN fixture; the shared mTLS profile grants no waiver.
+      FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED: "true"
       FIREMUD_ACCOUNT_PUBLIC_JWKS_API_BINDING_PATH: /etc/firemud/account-jwt-api/binding.json
       FIREMUD_ACCOUNT_PUBLIC_JWKS_READ_ENABLED: "true"
       FIREMUD_ACCOUNT_JWT_SIGNER_MATERIALIZATION_ENABLED: "true"
@@ -131,7 +184,36 @@ services:
       LOGGING_LEVEL_NET_FIREDEVOPS_FIREMUD_ACCOUNTSERVICE_CONFIG: DEBUG
     volumes:
       - ../dev-tools/smoke/pre-v1-account-entrypoint.sh:/pre-v1/pre-v1-account-entrypoint.sh:ro
-      - ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}:/pre-v1-fixtures:ro
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/account-jwt-api
+        target: /pre-v1-fixtures/account-jwt-api
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/materializer-binding
+        target: /pre-v1-fixtures/materializer-binding
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/readiness-binding
+        target: /pre-v1-fixtures/readiness-binding
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/api-token
+        target: /pre-v1-fixtures/api-token
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/keyrings
+        target: /pre-v1-fixtures/keyrings
+        read_only: true
+        bind:
+          create_host_path: false
       - pre-v1-jwt-secret:/var/run/secrets/firemud/jwt:ro
       - pre-v1-jwks-projection:/var/run/secrets/firemud/jwks:ro
 
@@ -143,8 +225,6 @@ services:
       - ${FIREMUD_PRE_V1_SIGNER_FIXTURES:?run the pre-v1 signer fixtures first}/world-runtime-installation:/etc/firemud/world-runtime-installation:ro
 
   game-session-service:
-    # Candidate installation and final readback share the same admission lease.
-    cpus: "1.0"
     # Authenticated LOGIN needs a promoted Account signer; start only once it is live.
     depends_on:
       pre-v1-jwt-materializer:
@@ -152,9 +232,10 @@ services:
     ports:
       - "127.0.0.1:18444:8444"
     environment:
-      FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256: ${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}
+      # Explicit synthetic LOGIN fixture; the shared mTLS profile grants no waiver.
+      FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED: "true"
+      FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256: "${FIREMUD_SMOKE_FIXTURE_WEBSOCKET_CERTIFICATE_SHA256:-}"
       FIREMUD_GAME_SESSION_AUTHENTICATED_GAMEPLAY_ENABLED: "true"
-      FIREMUD_GAME_SESSION_CANONICAL_PLAY_PRE_V1_ENABLED: ${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}
       FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_ENABLED: "true"
       FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_URI: redis://gamesession_coord_app:pre-v1-game-session-coordination@redis-coord:6379/0
       FIREMUD_GAME_SESSION_INITIAL_GAMEPLAY_LOGIN_PROTECTED_SOURCES_COORDINATION_COMMAND_TIMEOUT_MILLIS: "2000"

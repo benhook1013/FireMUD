@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">FireMUD command prompt in a torchlit dungeon entrance</title>
+  <rect width="96" height="96" rx="12" fill="#06060a"/>
+  <g fill="#ffedc4" stroke="#06060a" stroke-width="2" stroke-linejoin="round">
+    <!-- Stone arch and recessed doorway -->
+    <path d="M9 72V44a39 39 0 0 1 78 0v28H68V44a20 20 0 0 0-40 0v28Z"/>
+    <path fill="none" d="M23 72V44a25 25 0 0 1 50 0v28M9 44h19m40 0h19M9 58h14l5 3m40 0 5-3h14M11 31l18 6M21 15l13 15M39 5l5 20M57 5l-5 20M75 15 62 30M85 31l-18 6"/>
+    <!-- Steps -->
+    <path d="M9 72h78l5 18H4Z"/>
+    <path d="M28 72 10 90h76L68 72ZM22 78h52M16 84h64M35 78l-5 12m31-12 5 12"/>
+  </g>
+  <path fill="none" stroke="#2cff48" stroke-width="6" d="m34 42 10 10-10 10m13 1h14"/>
+  <g transform="translate(-2 0)" stroke="#06060a" stroke-width="2.5" stroke-linejoin="round">
+    <path fill="#ff9400" d="M75 40h16v4q0 3-4 4l-2 12h-4l-2-12q-4-1-4-4Z"/>
+    <path fill="#ff6500" d="M77 40c-10-8 0-15-1-22l4 5c4-5 4-9 2-13 12 6 5 13 9 16l2-5q5 13-4 19Z"/>
+  </g>
+  <path transform="translate(-2 0)" fill="#fff58b" d="M80 39q-5-5 0-11l1 4 4-9q0 5 3 8 2 5-2 8Z"/>
+</svg>

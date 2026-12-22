@@ -16,73 +16,64 @@ class GatewayRouteTestSupportTest {
 
   @Test
   void assertNoConfiguredPathRejectsWildcardAndPathVariableMatches() {
-    assertThatThrownBy(
-            () ->
-                assertNoConfiguredPath(
-                    gatewayProperties(route(List.of("/api/design/**"), null)),
-                    "/api/design/assets"))
+    assertThatThrownBy(() ->
+            assertNoConfiguredPath(
+                gatewayProperties(route(List.of("/api/design/**"), null)), "/api/design/assets"))
         .isInstanceOf(AssertionError.class);
 
-    assertThatThrownBy(
-            () ->
-                assertNoConfiguredPath(
-                    gatewayProperties(route(List.of("/api/design/{resource}"), null)),
-                    "/api/design/assets"))
+    assertThatThrownBy(() ->
+            assertNoConfiguredPath(
+                gatewayProperties(route(List.of("/api/design/{resource}"), null)),
+                "/api/design/assets"))
         .isInstanceOf(AssertionError.class);
   }
 
   @Test
   void assertNoConfiguredPathPreservesExactWildcardPatternAssertion() {
-    assertThatThrownBy(
-            () ->
-                assertNoConfiguredPath(
-                    gatewayProperties(route(List.of("/api/social/**"), null)), "/api/social/**"))
+    assertThatThrownBy(() ->
+            assertNoConfiguredPath(
+                gatewayProperties(route(List.of("/api/social/**"), null)), "/api/social/**"))
         .isInstanceOf(AssertionError.class);
   }
 
   @Test
   void assertNoRouteWithPathAndMethodRejectsMatchingWildcardAndPathVariableRoutes() {
-    assertThatThrownBy(
-            () ->
-                assertNoRouteWithPathAndMethod(
-                    gatewayProperties(route(List.of("/api/design/**"), "POST")),
-                    "/api/design/assets",
-                    "POST"))
+    assertThatThrownBy(() ->
+            assertNoRouteWithPathAndMethod(
+                gatewayProperties(route(List.of("/api/design/**"), "POST")),
+                "/api/design/assets",
+                "POST"))
         .isInstanceOf(AssertionError.class);
 
-    assertThatThrownBy(
-            () ->
-                assertNoRouteWithPathAndMethod(
-                    gatewayProperties(route(List.of("/api/design/{resource}"), "POST")),
-                    "/api/design/assets",
-                    "POST"))
+    assertThatThrownBy(() ->
+            assertNoRouteWithPathAndMethod(
+                gatewayProperties(route(List.of("/api/design/{resource}"), "POST")),
+                "/api/design/assets",
+                "POST"))
         .isInstanceOf(AssertionError.class);
   }
 
   @Test
   void assertNoRouteWithPathAndMethodTreatsMissingMethodAsMatchingAndOtherMethodAsNonmatching() {
-    assertThatThrownBy(
-            () ->
-                assertNoRouteWithPathAndMethod(
-                    gatewayProperties(route(List.of("/api/design/**"), null)),
-                    "/api/design/assets",
-                    "POST"))
+    assertThatThrownBy(() ->
+            assertNoRouteWithPathAndMethod(
+                gatewayProperties(route(List.of("/api/design/**"), null)),
+                "/api/design/assets",
+                "POST"))
         .isInstanceOf(AssertionError.class);
 
-    assertThatCode(
-            () ->
-                assertNoRouteWithPathAndMethod(
-                    gatewayProperties(route(List.of("/api/design/**"), "GET")),
-                    "/api/design/assets",
-                    "POST"))
+    assertThatCode(() ->
+            assertNoRouteWithPathAndMethod(
+                gatewayProperties(route(List.of("/api/design/**"), "GET")),
+                "/api/design/assets",
+                "POST"))
         .doesNotThrowAnyException();
 
-    assertThatCode(
-            () ->
-                assertNoRouteWithPathAndMethod(
-                    gatewayProperties(route(List.of("/api/other/**"), "POST")),
-                    "/api/design/assets",
-                    "POST"))
+    assertThatCode(() ->
+            assertNoRouteWithPathAndMethod(
+                gatewayProperties(route(List.of("/api/other/**"), "POST")),
+                "/api/design/assets",
+                "POST"))
         .doesNotThrowAnyException();
   }
 
@@ -90,10 +81,8 @@ class GatewayRouteTestSupportTest {
   void assertNoRouteWithPathAndMethodChecksEveryConfiguredPathPattern() {
     RouteDefinition route = route(List.of("/api/unrelated/**", "/api/design/{resource}"), "POST");
 
-    assertThatThrownBy(
-            () ->
-                assertNoRouteWithPathAndMethod(
-                    gatewayProperties(route), "/api/design/assets", "POST"))
+    assertThatThrownBy(() ->
+            assertNoRouteWithPathAndMethod(gatewayProperties(route), "/api/design/assets", "POST"))
         .isInstanceOf(AssertionError.class);
   }
 

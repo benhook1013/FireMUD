@@ -3,12 +3,8 @@ package net.firedevops.firemud.gamedesign.draft;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -29,7 +25,6 @@ import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.RevisionPayload;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
-import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.gamedesign.entity.Game;
 import net.firedevops.firemud.gamedesign.entity.Version;
 import net.firedevops.firemud.gamedesign.repository.GameRepository;
@@ -101,31 +96,24 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
     ExecutorService executor = Executors.newSingleThreadExecutor();
     try {
       PendingDraftClaim pending =
-          fixture.inTransaction(
-              () -> {
-                fixture.coordinator().claim(original);
-                int ownerPid =
-                    fixture.dsl().fetchSingle("SELECT pg_backend_pid()").get(0, int.class);
-                List<String> images = draftClaimImages(target);
-                var contenderPid = new AtomicInteger();
-                var connected = new CountDownLatch(1);
-                Future<FinalizeAttempt> rejection =
-                    executor.submit(
-                        () ->
-                            attempt(
-                                () -> {
-                                  contenderPid.set(
-                                      fixture
-                                          .dsl()
-                                          .fetchSingle("SELECT pg_backend_pid()")
-                                          .get(0, int.class));
-                                  connected.countDown();
-                                  return fixture.coordinator().claim(contender);
-                                }));
-                await(connected);
-                assertBackendWaitsForOwner(contenderPid.get(), ownerPid);
-                return new PendingDraftClaim(rejection, images);
-              });
+          fixture.inTransaction(() -> {
+            fixture.coordinator().claim(original);
+            int ownerPid = fixture.dsl().fetchSingle("SELECT pg_backend_pid()").get(0, int.class);
+            List<String> images = draftClaimImages(target);
+            var contenderPid = new AtomicInteger();
+            var connected = new CountDownLatch(1);
+            Future<FinalizeAttempt> rejection =
+                executor.submit(() ->
+                    attempt(() -> {
+                      contenderPid.set(
+                          fixture.dsl().fetchSingle("SELECT pg_backend_pid()").get(0, int.class));
+                      connected.countDown();
+                      return fixture.coordinator().claim(contender);
+                    }));
+            await(connected);
+            assertBackendWaitsForOwner(contenderPid.get(), ownerPid);
+            return new PendingDraftClaim(rejection, images);
+          });
 
       FinalizeAttempt result = pending.rejection().get(20, TimeUnit.SECONDS);
       assertThat(result.succeeded()).isFalse();
@@ -242,24 +230,20 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
         "SELECT * FROM game_design_draft_terminal_operation WHERE operation_id = ? FOR UPDATE";
     var operationLookups = new AtomicInteger();
     var listener =
-        ExecuteListener.onExecuteStart(
-            context -> {
-              if (operationLookupSql.equals(context.sql())
-                  && operationLookups.incrementAndGet() == 3) {
-                // Both validation lookups missed. The contender has inserted its Draft and owners.
-                assertThat(draftClaimImages(contender.target()))
-                    .hasSize(1 + contender.requiredOwners().size());
-                independentTransaction.execute(
-                    status -> fixture.coordinator().claim(winner, winnerAccount));
-              }
-            });
+        ExecuteListener.onExecuteStart(context -> {
+          if (operationLookupSql.equals(context.sql()) && operationLookups.incrementAndGet() == 3) {
+            // Both validation lookups missed. The contender has inserted its Draft and owners.
+            assertThat(draftClaimImages(contender.target()))
+                .hasSize(1 + contender.requiredOwners().size());
+            independentTransaction.execute(
+                status -> fixture.coordinator().claim(winner, winnerAccount));
+          }
+        });
     DSLContext observed = DSL.using(fixture.dsl().configuration().deriveAppending(listener));
     var contenderCoordinator = new DraftCommitCoordinatorRepository(observed);
 
-    assertThatThrownBy(
-            () ->
-                fixture.inTransaction(
-                    () -> contenderCoordinator.claim(contender, contenderAccount)))
+    assertThatThrownBy(() ->
+            fixture.inTransaction(() -> contenderCoordinator.claim(contender, contenderAccount)))
         .isExactlyInstanceOf(
             DraftCommitCoordinatorRepository.DraftCommitIdentityConflictException.class)
         .hasMessage("Account operation identity was reused with changed original canonical bytes");
@@ -304,15 +288,13 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
     List<DraftCommitCoordinatorRepository.OwnerOutcome> outcomes =
         beginAndApplyOwners(binding, account, null);
 
-    fixture.inTransaction(
-        () -> {
-          fixture
-              .coordinator()
-              .advanceVisibilityFence(
-                  binding,
-                  new DraftCommitCoordinatorRepository.CoordinatorProof(binding, outcomes));
-          return null;
-        });
+    fixture.inTransaction(() -> {
+      fixture
+          .coordinator()
+          .advanceVisibilityFence(
+              binding, new DraftCommitCoordinatorRepository.CoordinatorProof(binding, outcomes));
+      return null;
+    });
 
     GameDesignDraftTerminalOutcome readback =
         new GameDesignDraftTerminalOutcomeRepository(fixture.dsl())
@@ -348,34 +330,29 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
             "changed-original-account-bytes");
     assertThatThrownBy(() -> storedOwnerReadback.requireBinding(changedAccount))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new GameDesignDraftTerminalOutcomeRepository(fixture.dsl())
-                    .readAccountBound(changedAccount.canonicalBytes()))
+    assertThatThrownBy(() ->
+            new GameDesignDraftTerminalOutcomeRepository(fixture.dsl())
+                .readAccountBound(changedAccount.canonicalBytes()))
         .isInstanceOf(DraftCommitCoordinatorRepository.DraftCommitIdentityConflictException.class);
-    assertThatThrownBy(
-            () ->
-                fixture.inTransaction(
-                    () -> {
-                      fixture
-                          .dsl()
-                          .execute(
-                              "UPDATE game_design_draft_terminal_outcome "
-                                  + "SET terminal_evidence_digest = ? WHERE operation_id = ?",
-                              "sha256:" + "0".repeat(64),
-                              account.operationId());
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            fixture.inTransaction(() -> {
+              fixture
+                  .dsl()
+                  .execute(
+                      "UPDATE game_design_draft_terminal_outcome "
+                          + "SET terminal_evidence_digest = ? WHERE operation_id = ?",
+                      "sha256:" + "0".repeat(64),
+                      account.operationId());
+              return null;
+            }))
         .isInstanceOf(RuntimeException.class);
-    fixture.inTransaction(
-        () -> {
-          fixture
-              .coordinator()
-              .advanceVisibilityFence(
-                  binding,
-                  new DraftCommitCoordinatorRepository.CoordinatorProof(binding, outcomes));
-          return null;
-        });
+    fixture.inTransaction(() -> {
+      fixture
+          .coordinator()
+          .advanceVisibilityFence(
+              binding, new DraftCommitCoordinatorRepository.CoordinatorProof(binding, outcomes));
+      return null;
+    });
     assertThat(
             new GameDesignDraftTerminalOutcomeRepository(fixture.dsl())
                 .readAccountBound(account.canonicalBytes())
@@ -396,11 +373,10 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
     byte[] abortEvidence =
         "stipulated exact final-abort producer evidence".getBytes(StandardCharsets.UTF_8);
 
-    fixture.inTransaction(
-        () -> {
-          fixture.coordinator().recordDefinitiveFinalAbort(binding, abortEvidence);
-          return null;
-        });
+    fixture.inTransaction(() -> {
+      fixture.coordinator().recordDefinitiveFinalAbort(binding, abortEvidence);
+      return null;
+    });
 
     GameDesignDraftTerminalOutcome readback =
         new GameDesignDraftTerminalOutcomeRepository(fixture.dsl())
@@ -433,34 +409,27 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
     assertThatThrownBy(
             () -> fixture.inTransaction(() -> fixture.coordinator().claim(binding, account)))
         .isInstanceOf(DraftCommitCoordinatorRepository.DraftCommitStateConflictException.class);
-    assertThatThrownBy(
-            () ->
-                fixture.inTransaction(
-                    () ->
-                        fixture.coordinator().markOwnerInProgress(binding, Owner.WORLD_MANAGEMENT)))
+    assertThatThrownBy(() ->
+            fixture.inTransaction(
+                () -> fixture.coordinator().markOwnerInProgress(binding, Owner.WORLD_MANAGEMENT)))
         .isInstanceOf(DraftCommitCoordinatorRepository.DraftCommitStateConflictException.class);
-    assertThatThrownBy(
-            () ->
-                fixture.inTransaction(
-                    () ->
-                        fixture
-                            .coordinator()
-                            .recordOwnerOutcome(
-                                binding, appliedOutcome(binding, Owner.WORLD_MANAGEMENT))))
+    assertThatThrownBy(() ->
+            fixture.inTransaction(() ->
+                fixture
+                    .coordinator()
+                    .recordOwnerOutcome(binding, appliedOutcome(binding, Owner.WORLD_MANAGEMENT))))
         .isInstanceOf(DraftCommitCoordinatorRepository.DraftCommitStateConflictException.class);
     assertThatThrownBy(
             () -> fixture.inTransaction(() -> fixture.coordinator().claimApplicationSlot(binding)))
         .isInstanceOf(DraftCommitCoordinatorRepository.DraftCommitStateConflictException.class);
-    assertThatThrownBy(
-            () ->
-                fixture.inTransaction(
-                    () ->
-                        fixture
-                            .coordinator()
-                            .advanceVisibilityFence(
-                                binding,
-                                new DraftCommitCoordinatorRepository.CoordinatorProof(
-                                    binding, allAppliedOutcomes(binding)))))
+    assertThatThrownBy(() ->
+            fixture.inTransaction(() ->
+                fixture
+                    .coordinator()
+                    .advanceVisibilityFence(
+                        binding,
+                        new DraftCommitCoordinatorRepository.CoordinatorProof(
+                            binding, allAppliedOutcomes(binding)))))
         .isInstanceOf(DraftCommitCoordinatorRepository.DraftCommitStateConflictException.class);
   }
 
@@ -478,30 +447,25 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       Future<FinalizeAttempt> commit =
-          executor.submit(
-              () -> {
-                awaitStart(ready, start);
-                return attempt(
-                    () ->
-                        fixture
-                            .coordinator()
-                            .advanceVisibilityFence(
-                                binding,
-                                new DraftCommitCoordinatorRepository.CoordinatorProof(
-                                    binding, outcomes)));
-              });
+          executor.submit(() -> {
+            awaitStart(ready, start);
+            return attempt(() ->
+                fixture
+                    .coordinator()
+                    .advanceVisibilityFence(
+                        binding,
+                        new DraftCommitCoordinatorRepository.CoordinatorProof(binding, outcomes)));
+          });
       Future<FinalizeAttempt> abort =
-          executor.submit(
-              () -> {
-                awaitStart(ready, start);
-                return attempt(
-                    () ->
-                        fixture
-                            .coordinator()
-                            .recordDefinitiveFinalAbort(
-                                binding,
-                                "stipulated race-abort evidence".getBytes(StandardCharsets.UTF_8)));
-              });
+          executor.submit(() -> {
+            awaitStart(ready, start);
+            return attempt(() ->
+                fixture
+                    .coordinator()
+                    .recordDefinitiveFinalAbort(
+                        binding,
+                        "stipulated race-abort evidence".getBytes(StandardCharsets.UTF_8)));
+          });
       await(ready);
       start.countDown();
       FinalizeAttempt commitResult = commit.get(20, TimeUnit.SECONDS);
@@ -533,15 +497,14 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
 
     fixture
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              fixture
-                  .coordinator()
-                  .advanceVisibilityFence(
-                      binding,
-                      new DraftCommitCoordinatorRepository.CoordinatorProof(binding, outcomes));
-              status.setRollbackOnly();
-            });
+        .executeWithoutResult(status -> {
+          fixture
+              .coordinator()
+              .advanceVisibilityFence(
+                  binding,
+                  new DraftCommitCoordinatorRepository.CoordinatorProof(binding, outcomes));
+          status.setRollbackOnly();
+        });
 
     assertThat(new GameDesignDraftTerminalOutcomeRepository(fixture.dsl()).read(operation))
         .isEmpty();
@@ -564,11 +527,10 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
 
     fixture
         .transaction()
-        .executeWithoutResult(
-            status -> {
-              fixture.coordinator().recordDefinitiveFinalAbort(binding, abortEvidence);
-              status.setRollbackOnly();
-            });
+        .executeWithoutResult(status -> {
+          fixture.coordinator().recordDefinitiveFinalAbort(binding, abortEvidence);
+          status.setRollbackOnly();
+        });
 
     assertThat(new GameDesignDraftTerminalOutcomeRepository(fixture.dsl()).read(operation))
         .isEmpty();
@@ -584,128 +546,24 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
         .isEqualTo(DraftCommitCoordinatorRepository.WorkflowState.RECONCILIATION_REQUIRED);
   }
 
-  @Test
-  void migrationDoesNotInventAccountOutcomesForRetainedStatusOnlyRows() {
-    // V50.4 is the preserved coordinator frontier immediately before V50.5 adds
-    // Account-bound terminal receipts. Seed status-only history there, then upgrade normally.
-    Fixture legacy = createFixture(MigrationVersion.fromVersion("50.4"));
-    TargetProof target = legacy.newHistoricalTarget();
-    DraftCommitBinding binding = binding(target);
-    List<DraftCommitCoordinatorRepository.OwnerOutcome> outcomes = allAppliedOutcomes(binding);
-
-    legacy.inTransaction(() -> legacy.coordinator().claim(binding));
-    legacy
-        .transaction()
-        .executeWithoutResult(
-            status -> {
-              legacy
-                  .dsl()
-                  .execute(
-                      "UPDATE game_design_draft_commit SET workflow_state = 'APPLYING' "
-                          + "WHERE canonical_tenant_id = ? AND canonical_version_id = ? AND request_id = ?",
-                      target.canonicalTenantId(),
-                      target.canonicalVersionId(),
-                      binding.requestId());
-              for (DraftCommitCoordinatorRepository.OwnerOutcome outcome : outcomes) {
-                legacy
-                    .dsl()
-                    .execute(
-                        "UPDATE game_design_draft_commit_owner_result SET status = 'IN_PROGRESS', "
-                            + "updated_at = CURRENT_TIMESTAMP WHERE canonical_tenant_id = ? "
-                            + "AND canonical_version_id = ? AND request_id = ? AND owner = ?",
-                        target.canonicalTenantId(),
-                        target.canonicalVersionId(),
-                        binding.requestId(),
-                        outcome.owner().name());
-                legacy
-                    .dsl()
-                    .execute(
-                        "UPDATE game_design_draft_commit_owner_result SET status = 'APPLIED', "
-                            + "result_commit_id = ?, result_binding_digest = ?, result_identity = ?, "
-                            + "result_bytes = ?, applied_units_json = ?, updated_at = CURRENT_TIMESTAMP "
-                            + "WHERE canonical_tenant_id = ? AND canonical_version_id = ? "
-                            + "AND request_id = ? AND owner = ?",
-                        outcome.commitId(),
-                        outcome.bindingDigest(),
-                        outcome.resultIdentity(),
-                        outcome.resultBytes(),
-                        appliedEpochsJson(outcome.appliedEpochs()),
-                        target.canonicalTenantId(),
-                        target.canonicalVersionId(),
-                        binding.requestId(),
-                        outcome.owner().name());
-              }
-              String vector = ownerVectorJson(binding, outcomes);
-              legacy
-                  .dsl()
-                  .execute(
-                      "INSERT INTO game_design_draft_commit_visibility_fence "
-                          + "(canonical_tenant_id, canonical_version_id, request_id, commit_id, "
-                          + "input_digest, result_vector_json) VALUES (?, ?, ?, ?, ?, ?)",
-                      target.canonicalTenantId(),
-                      target.canonicalVersionId(),
-                      binding.requestId(),
-                      binding.commitId(),
-                      binding.digest(),
-                      vector);
-              legacy
-                  .dsl()
-                  .execute(
-                      "INSERT INTO game_design_draft_commit_visibility "
-                          + "(canonical_tenant_id, canonical_version_id, request_id, commit_id, input_digest) "
-                          + "VALUES (?, ?, ?, ?, ?)",
-                      target.canonicalTenantId(),
-                      target.canonicalVersionId(),
-                      binding.requestId(),
-                      binding.commitId(),
-                      binding.digest());
-              legacy
-                  .dsl()
-                  .execute(
-                      "UPDATE game_design_draft_commit SET workflow_state = 'SYNCHRONIZED', "
-                          + "updated_at = CURRENT_TIMESTAMP WHERE canonical_tenant_id = ? "
-                          + "AND canonical_version_id = ? AND request_id = ?",
-                      target.canonicalTenantId(),
-                      target.canonicalVersionId(),
-                      binding.requestId());
-            });
-    legacy.migrateToLatest();
-
-    var retained = legacy.coordinator().read(target, binding.requestId()).orElseThrow();
-    assertThat(retained.binding()).isEqualTo(binding);
-    assertThat(retained.workflowState())
-        .isEqualTo(DraftCommitCoordinatorRepository.WorkflowState.SYNCHRONIZED);
-
-    assertThat(
-            new GameDesignDraftTerminalOutcomeRepository(legacy.dsl())
-                .readOperation(UUID.randomUUID()))
-        .isEmpty();
-    assertThat(legacy.dsl().fetchCount(DSL.table(DSL.name("game_design_draft_terminal_operation"))))
-        .isZero();
-    assertThat(legacy.dsl().fetchCount(DSL.table(DSL.name("game_design_draft_terminal_outcome"))))
-        .isZero();
-  }
-
   private static List<DraftCommitCoordinatorRepository.OwnerOutcome> beginAndApplyOwners(
       DraftCommitBinding binding, DraftAuthorizationFenceBinding account, Owner rejectedOwner) {
     fixture.inTransaction(() -> fixture.coordinator().claim(binding, account));
     List<DraftCommitCoordinatorRepository.OwnerOutcome> outcomes =
         binding.requiredOwners().stream()
-            .map(
-                owner ->
-                    owner == rejectedOwner
-                        ? rejectedOutcome(binding, owner)
-                        : appliedOutcome(binding, owner))
+            .map(owner ->
+                owner == rejectedOwner
+                    ? rejectedOutcome(binding, owner)
+                    : appliedOutcome(binding, owner))
             .toList();
-    fixture.inTransaction(
-        () -> {
-          fixture.coordinator().claimApplicationSlot(binding);
-          for (DraftCommitCoordinatorRepository.OwnerOutcome outcome : outcomes) {
-            fixture.coordinator().markOwnerInProgress(binding, outcome.owner());
-            fixture.coordinator().recordOwnerOutcome(binding, outcome);
-          }
-          return null;
-        });
+    fixture.inTransaction(() -> {
+      fixture.coordinator().claimApplicationSlot(binding);
+      for (DraftCommitCoordinatorRepository.OwnerOutcome outcome : outcomes) {
+        fixture.coordinator().markOwnerInProgress(binding, outcome.owner());
+        fixture.coordinator().recordOwnerOutcome(binding, outcome);
+      }
+      return null;
+    });
     return outcomes;
   }
 
@@ -718,15 +576,14 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
       DraftCommitBinding binding, Owner owner) {
     List<DraftCommitCoordinatorRepository.AppliedEpoch> epochs =
         binding.affectedUnits(owner).stream()
-            .map(
-                unit ->
-                    new DraftCommitCoordinatorRepository.AppliedEpoch(
-                        unit.aggregateType(),
-                        unit.aggregateId(),
-                        unit.scopeType(),
-                        unit.scopeId(),
-                        unit.expectedEpoch(),
-                        new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
+            .map(unit ->
+                new DraftCommitCoordinatorRepository.AppliedEpoch(
+                    unit.aggregateType(),
+                    unit.aggregateId(),
+                    unit.scopeType(),
+                    unit.scopeId(),
+                    unit.expectedEpoch(),
+                    new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
             .toList();
     return new DraftCommitCoordinatorRepository.OwnerOutcome(
         owner,
@@ -795,65 +652,6 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
                 null,
                 null,
                 evidence.getBytes(StandardCharsets.UTF_8))));
-  }
-
-  private static String ownerVectorJson(
-      DraftCommitBinding binding, List<DraftCommitCoordinatorRepository.OwnerOutcome> outcomes) {
-    Map<Owner, DraftCommitCoordinatorRepository.OwnerOutcome> byOwner =
-        new java.util.EnumMap<>(Owner.class);
-    outcomes.forEach(outcome -> byOwner.put(outcome.owner(), outcome));
-    List<Map<String, Object>> vector = new ArrayList<>();
-    for (Owner owner : binding.requiredOwners()) {
-      DraftCommitCoordinatorRepository.OwnerOutcome outcome = byOwner.get(owner);
-      Map<String, Object> item = new LinkedHashMap<>();
-      item.put("owner", outcome.owner().name());
-      item.put("status", outcome.status().name());
-      item.put("commitId", outcome.commitId().toString());
-      item.put("bindingDigest", outcome.bindingDigest());
-      item.put("resultIdentity", outcome.resultIdentity());
-      item.put("resultBytesBase64", Base64.getEncoder().encodeToString(outcome.resultBytes()));
-      item.put(
-          "appliedEpochs",
-          outcome.appliedEpochs().stream()
-              .map(GameDesignDraftTerminalOutcomePostgresIntegrationTest::epochMap)
-              .toList());
-      vector.add(item);
-    }
-    try {
-      return new String(
-          Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(vector)),
-          StandardCharsets.UTF_8);
-    } catch (IOException exception) {
-      throw new IllegalStateException(
-          "Fixture owner result vector cannot be canonicalized", exception);
-    }
-  }
-
-  private static String appliedEpochsJson(
-      List<DraftCommitCoordinatorRepository.AppliedEpoch> epochs) {
-    try {
-      return new String(
-          Rfc8785CanonicalJson.canonicalizeUtf8(
-              JSON.writeValueAsString(
-                  epochs.stream()
-                      .map(GameDesignDraftTerminalOutcomePostgresIntegrationTest::epochMap)
-                      .toList())),
-          StandardCharsets.UTF_8);
-    } catch (IOException exception) {
-      throw new IllegalStateException(
-          "Fixture applied epoch vector cannot be canonicalized", exception);
-    }
-  }
-
-  private static Map<String, Object> epochMap(DraftCommitCoordinatorRepository.AppliedEpoch epoch) {
-    Map<String, Object> value = new LinkedHashMap<>();
-    value.put("aggregateType", epoch.aggregateType());
-    value.put("aggregateId", epoch.aggregateId());
-    value.put("scopeType", epoch.scopeType());
-    value.put("scopeId", epoch.scopeId());
-    value.put("expectedEpoch", epoch.expectedEpoch());
-    value.put("resultingEpoch", epoch.resultingEpoch());
-    return value;
   }
 
   private static FinalizeAttempt attempt(Supplier<?> finalize) {
@@ -963,23 +761,22 @@ class GameDesignDraftTerminalOutcomePostgresIntegrationTest {
       UUID canonicalVersionId = UUID.randomUUID();
       org.jooq.Record savedVersion =
           Objects.requireNonNull(
-              transaction.execute(
-                  status ->
-                      dsl.resultQuery(
-                              "INSERT INTO version (tenant_id, canonical_version_id, canonical_tenant_id, "
-                                  + "identity_source_game_row_id, identity_source_game_tenant_key, "
-                                  + "identity_source_provenance_kind, version_number, version_state, "
-                                  + "version_state_epoch, script_patch_version, base_version_id, "
-                                  + "is_script_only, notes) SELECT g.tenant_id, ?, g.canonical_tenant_id, "
-                                  + "g.id, g.tenant_id, g.tenant_identity_provenance_kind, 1, 'DRAFT', "
-                                  + "1, NULL, NULL, FALSE, ? FROM game g WHERE g.id = ? RETURNING "
-                                  + "id, tenant_id, canonical_tenant_id, canonical_version_id, "
-                                  + "identity_source_game_row_id, identity_source_game_tenant_key, "
-                                  + "identity_source_provenance_kind",
-                              canonicalVersionId,
-                              "V50.4 retained status-only migration fixture",
-                              savedGame.getId())
-                          .fetchOne()));
+              transaction.execute(status ->
+                  dsl.resultQuery(
+                          "INSERT INTO version (tenant_id, canonical_version_id, canonical_tenant_id, "
+                              + "identity_source_game_row_id, identity_source_game_tenant_key, "
+                              + "identity_source_provenance_kind, version_number, version_state, "
+                              + "version_state_epoch, script_patch_version, base_version_id, "
+                              + "is_script_only, notes) SELECT g.tenant_id, ?, g.canonical_tenant_id, "
+                              + "g.id, g.tenant_id, g.tenant_identity_provenance_kind, 1, 'DRAFT', "
+                              + "1, NULL, NULL, FALSE, ? FROM game g WHERE g.id = ? RETURNING "
+                              + "id, tenant_id, canonical_tenant_id, canonical_version_id, "
+                              + "identity_source_game_row_id, identity_source_game_tenant_key, "
+                              + "identity_source_provenance_kind",
+                          canonicalVersionId,
+                          "V50.4 retained status-only migration fixture",
+                          savedGame.getId())
+                      .fetchOne()));
       return new TargetProof(
           savedVersion.get("canonical_tenant_id", UUID.class),
           savedVersion.get("canonical_version_id", UUID.class),

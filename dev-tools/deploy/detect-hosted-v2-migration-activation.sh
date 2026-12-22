@@ -80,6 +80,7 @@ fi
 game_session_v2="services/game-session-service/src/main/resources/db/migration/V2__scope_gameplay_command_identity.sql"
 automation_v2="services/automation-scripting-service/src/main/resources/db/migration/V2__script_patch_readiness_single_active.sql"
 account_v25="services/account-service/src/main/resources/db/migration/V25__scope_profile_identity.sql"
+account_migrations="services/account-service/src/main/resources/db/migration"
 migration_changed=false
 while IFS= read -r changed_path; do
   [[ -z "$changed_path" ]] && continue
@@ -99,6 +100,10 @@ while IFS= read -r changed_path; do
           exit 1
         fi
         migration_changed=true
+        ;;
+      "$account_migrations"/V1040.*__*.sql)
+        echo "refusing hosted deployment: Account capacity origin must pass the pre-v1 reset safety gate before activation: $changed_path" >&2
+        exit 1
         ;;
       *)
         echo "refusing hosted deployment: unsupported Flyway migration path in exact range: $changed_path" >&2

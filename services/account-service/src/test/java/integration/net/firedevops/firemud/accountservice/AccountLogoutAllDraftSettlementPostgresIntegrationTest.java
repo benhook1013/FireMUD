@@ -129,22 +129,20 @@ class AccountLogoutAllDraftSettlementPostgresIntegrationTest {
     assertThat(new String(event.payload(), StandardCharsets.UTF_8)).doesNotContain(tokenHash);
     assertThat(count(fixture, "account_logout_all_operation_receipts")).isEqualTo(1L);
     assertThat(count(fixture, "account_authority_outbox_events")).isEqualTo(1L);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "UPDATE account_logout_all_operation_receipts "
-                            + "SET request_digest = request_digest WHERE request_id = ?",
-                        requestId))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "UPDATE account_logout_all_operation_receipts "
+                        + "SET request_digest = request_digest WHERE request_id = ?",
+                    requestId))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .setupDsl()
-                    .execute(
-                        "DELETE FROM account_logout_all_operation_receipts WHERE request_id = ?",
-                        requestId))
+    assertThatThrownBy(() ->
+            fixture
+                .setupDsl()
+                .execute(
+                    "DELETE FROM account_logout_all_operation_receipts WHERE request_id = ?",
+                    requestId))
         .isInstanceOf(DataAccessException.class);
     assertThat(logoutReceipt(fixture, requestId)).isEqualTo(receipt);
   }
@@ -187,10 +185,9 @@ class AccountLogoutAllDraftSettlementPostgresIntegrationTest {
     assertThat(
             transaction(fixture.transaction(), () -> draftFences(fixture).read(binding).ordering()))
         .isEqualTo(Ordering.REVOKE_ORDER);
-    assertThatThrownBy(
-            () ->
-                transaction(
-                    fixture.transaction(), () -> draftFences(fixture).claimCommitOrder(binding)))
+    assertThatThrownBy(() ->
+            transaction(
+                fixture.transaction(), () -> draftFences(fixture).claimCommitOrder(binding)))
         .isInstanceOf(IllegalStateException.class);
 
     syntheticOwnerReadback(
@@ -229,10 +226,9 @@ class AccountLogoutAllDraftSettlementPostgresIntegrationTest {
                 fixture.transaction(),
                 () -> draftFences(fixture).readSourceChange(sourceChange).status()))
         .isEqualTo("SOURCE_COMMITTED");
-    assertThatThrownBy(
-            () ->
-                transaction(
-                    fixture.transaction(), () -> draftFences(fixture).claimCommitOrder(binding)))
+    assertThatThrownBy(() ->
+            transaction(
+                fixture.transaction(), () -> draftFences(fixture).claimCommitOrder(binding)))
         .isInstanceOf(IllegalStateException.class);
     assertThat(snapshot(fixture, seed).generation()).isEqualTo(2L);
     assertThat(count(fixture, "account_authority_outbox_events")).isEqualTo(1L);
@@ -336,58 +332,53 @@ class AccountLogoutAllDraftSettlementPostgresIntegrationTest {
     assertPendingIntentEquals(pendingIntent(fixture, requestId).orElseThrow(), original);
     assertThat(snapshot(fixture, seed)).isEqualTo(before);
 
-    assertThatThrownBy(
-            () ->
-                commit(
-                    fixture,
-                    seed,
-                    requestId,
-                    digest("changed-pending-caller-digest:" + requestId),
-                    tokenHash,
-                    seed.initialState()))
+    assertThatThrownBy(() ->
+            commit(
+                fixture,
+                seed,
+                requestId,
+                digest("changed-pending-caller-digest:" + requestId),
+                tokenHash,
+                seed.initialState()))
         .isInstanceOf(AccountLogoutAllAuthorityEventProducer.OperationConflictException.class);
-    assertThatThrownBy(
-            () ->
-                commit(
-                    fixture,
-                    seed,
-                    requestId,
-                    logoutAllDigest(seed.accountUuid(), "player-bootstrap", tokenHash),
-                    "player-bootstrap",
-                    tokenHash,
-                    seed.initialState()))
+    assertThatThrownBy(() ->
+            commit(
+                fixture,
+                seed,
+                requestId,
+                logoutAllDigest(seed.accountUuid(), "player-bootstrap", tokenHash),
+                "player-bootstrap",
+                tokenHash,
+                seed.initialState()))
         .isInstanceOf(AccountLogoutAllAuthorityEventProducer.OperationConflictException.class);
-    assertThatThrownBy(
-            () ->
-                commit(
-                    fixture,
-                    seed,
+    assertThatThrownBy(() ->
+            commit(
+                fixture,
+                seed,
+                requestId,
+                requestDigest,
+                digest("changed-pending-token:" + requestId),
+                seed.initialState()))
+        .isInstanceOf(AccountLogoutAllAuthorityEventProducer.OperationConflictException.class);
+    assertThatThrownBy(() ->
+            producer(fixture)
+                .commit(
                     requestId,
+                    1,
                     requestDigest,
-                    digest("changed-pending-token:" + requestId),
-                    seed.initialState()))
-        .isInstanceOf(AccountLogoutAllAuthorityEventProducer.OperationConflictException.class);
-    assertThatThrownBy(
-            () ->
-                producer(fixture)
-                    .commit(
-                        requestId,
-                        1,
-                        requestDigest,
-                        TOKEN_PROFILE,
-                        tokenHash,
-                        account(fixture, otherAccount),
-                        authority(fixture, otherAccount)))
-        .isInstanceOf(AccountLogoutAllAuthorityEventProducer.OperationConflictException.class);
-    assertThatThrownBy(
-            () ->
-                commit(
-                    fixture,
-                    seed,
-                    UUID.randomUUID(),
-                    logoutAllDigest(seed.accountUuid(), TOKEN_PROFILE, tokenHash),
+                    TOKEN_PROFILE,
                     tokenHash,
-                    seed.initialState()))
+                    account(fixture, otherAccount),
+                    authority(fixture, otherAccount)))
+        .isInstanceOf(AccountLogoutAllAuthorityEventProducer.OperationConflictException.class);
+    assertThatThrownBy(() ->
+            commit(
+                fixture,
+                seed,
+                UUID.randomUUID(),
+                logoutAllDigest(seed.accountUuid(), TOKEN_PROFILE, tokenHash),
+                tokenHash,
+                seed.initialState()))
         .isInstanceOf(AccountLogoutAllAuthorityEventProducer.OperationConflictException.class);
 
     assertPendingIntentEquals(pendingIntent(fixture, requestId).orElseThrow(), original);

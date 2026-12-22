@@ -114,7 +114,50 @@ export function emailLinkFailureMessage(
 }
 
 // Capture and scrub before React mounts or any route can issue a request.
-export const emailLinkLanding =
-  typeof window === 'undefined'
-    ? null
-    : captureEmailLinkLanding(window.location, window.history);
+let page = {
+  pathname: typeof window === 'undefined' ? '/' : window.location.pathname,
+  route:
+    typeof window === 'undefined'
+      ? null
+      : captureEmailLinkLanding(window.location, window.history),
+  revision: 0,
+};
+
+const subscribers = new Set<() => void>();
+
+function captureCurrentEmailLinkPage(): void {
+  page = {
+    pathname: window.location.pathname,
+    route: captureEmailLinkLanding(window.location, window.history),
+    revision: page.revision + 1,
+  };
+  subscribers.forEach((update) => update());
+}
+
+function handleEmailLinkHashChange(): void {
+  const { pathname, hash, search } = window.location;
+  // A hashchange paired with popstate can see the address already scrubbed.
+  if (pathname === page.pathname && !hash && !search) return;
+  captureCurrentEmailLinkPage();
+}
+
+export function readEmailLinkPage() {
+  return page;
+}
+
+export function subscribeToEmailLinkPage(update: () => void) {
+  if (subscribers.size === 0) {
+    // Traversal is a new entry even when it has the same scrubbed address.
+    window.addEventListener('popstate', captureCurrentEmailLinkPage);
+    window.addEventListener('hashchange', handleEmailLinkHashChange);
+  }
+  subscribers.add(update);
+  handleEmailLinkHashChange();
+  return () => {
+    subscribers.delete(update);
+    if (subscribers.size === 0) {
+      window.removeEventListener('popstate', captureCurrentEmailLinkPage);
+      window.removeEventListener('hashchange', handleEmailLinkHashChange);
+    }
+  };
+}

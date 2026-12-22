@@ -13,10 +13,15 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.TrustManagerFactory;
@@ -144,12 +149,16 @@ final class KubernetesApi implements Materializer.KubernetesOperations {
 
   private byte[] send(
       String method, String path, byte[] requestBody, String contentType, int maxResponseBytes) {
-    requireSnapshot();
-    String token = readBearerToken();
+    long deadline = System.nanoTime() + REQUEST_TIMEOUT.toNanos();
+    BoundedBodySubscriber body = new BoundedBodySubscriber(maxResponseBytes);
+    CompletableFuture<HttpResponse<byte[]>> pending = null;
+    boolean handedOff = false;
     try {
+      requireSnapshot();
+      String token = readBearerToken();
       HttpRequest.Builder request =
           HttpRequest.newBuilder(endpoint(path))
-              .timeout(REQUEST_TIMEOUT)
+              .timeout(Duration.ofNanos(remainingNanos(deadline, System::nanoTime)))
               .header("Accept", "application/json")
               .header("Authorization", "Bearer " + token);
       if (requestBody == null) {
@@ -158,14 +167,15 @@ final class KubernetesApi implements Materializer.KubernetesOperations {
         request.header("Content-Type", contentType);
         request.method(method, HttpRequest.BodyPublishers.ofByteArray(requestBody));
       }
-      HttpResponse<byte[]> response =
-          client.send(request.build(), info -> new BoundedBodySubscriber(maxResponseBytes));
+      pending = client.sendAsync(request.build(), info -> body);
+      HttpResponse<byte[]> response = awaitCompleteResponse(pending, deadline, System::nanoTime);
       requireSnapshot();
+      remainingNanos(deadline, System::nanoTime);
       int status = response.statusCode();
       if (status < 200 || status >= 300) {
-        java.util.Arrays.fill(response.body(), (byte) 0);
         throw denied();
       }
+      handedOff = true;
       return response.body();
     } catch (InterruptedException ex) {
       Thread.currentThread().interrupt();
@@ -174,11 +184,34 @@ final class KubernetesApi implements Materializer.KubernetesOperations {
       requireSnapshot();
       throw denied();
     } finally {
-      token = null;
+      if (!handedOff) {
+        body.abort();
+        if (pending != null) {
+          pending.cancel(true);
+        }
+      }
       if (requestBody != null) {
         java.util.Arrays.fill(requestBody, (byte) 0);
       }
     }
+  }
+
+  // The HttpClient request timeout alone need not cover body delivery. Wait for the complete
+  // response using the same elapsed budget as request setup, headers and snapshot revalidation.
+  static <T> T awaitCompleteResponse(
+      CompletableFuture<T> pending, long deadline, LongSupplier clock)
+      throws InterruptedException, ExecutionException, TimeoutException {
+    T response = pending.get(remainingNanos(deadline, clock), TimeUnit.NANOSECONDS);
+    remainingNanos(deadline, clock);
+    return response;
+  }
+
+  private static long remainingNanos(long deadline, LongSupplier clock) throws TimeoutException {
+    long remaining = deadline - clock.getAsLong();
+    if (remaining <= 0) {
+      throw new TimeoutException();
+    }
+    return remaining;
   }
 
   private URI endpoint(String path) {
@@ -280,7 +313,7 @@ final class KubernetesApi implements Materializer.KubernetesOperations {
     }
   }
 
-  private static final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
+  static final class BoundedBodySubscriber implements HttpResponse.BodySubscriber<byte[]> {
     private final int maximumBytes;
     private byte[] bytes;
     private int length;
@@ -299,54 +332,77 @@ final class KubernetesApi implements Materializer.KubernetesOperations {
 
     @Override
     public void onSubscribe(Flow.Subscription subscription) {
-      this.subscription = subscription;
-      subscription.request(1);
+      synchronized (this) {
+        if (!result.isDone()) {
+          this.subscription = subscription;
+        }
+      }
+      if (result.isDone()) {
+        subscription.cancel();
+      } else {
+        subscription.request(1);
+      }
     }
 
     @Override
     public void onNext(List<ByteBuffer> buffers) {
       try {
-        if (bytes == null || result.isDone()) {
-          subscription.cancel();
-          return;
-        }
-        for (ByteBuffer buffer : buffers) {
-          int count = buffer.remaining();
-          if (count > maximumBytes - length) {
-            subscription.cancel();
-            java.util.Arrays.fill(bytes, (byte) 0);
-            bytes = null;
-            result.completeExceptionally(denied());
+        synchronized (this) {
+          if (result.isDone()) {
             return;
           }
-          buffer.get(bytes, length, count);
-          length += count;
+          for (ByteBuffer buffer : buffers) {
+            int count = buffer.remaining();
+            if (count > maximumBytes - length) {
+              throw denied();
+            }
+            buffer.get(bytes, length, count);
+            length += count;
+          }
         }
         subscription.request(1);
       } catch (RuntimeException ex) {
-        subscription.cancel();
-        result.completeExceptionally(denied());
+        abort();
       }
     }
 
     @Override
-    public void onError(Throwable failure) {
-      if (bytes != null) {
-        java.util.Arrays.fill(bytes, (byte) 0);
-        bytes = null;
-      }
+    public synchronized void onError(Throwable failure) {
+      clearBuffer();
       result.completeExceptionally(denied());
     }
 
     @Override
-    public void onComplete() {
-      if (bytes == null || result.isDone()) {
+    public synchronized void onComplete() {
+      if (result.isDone()) {
         return;
       }
-      byte[] response = java.util.Arrays.copyOf(bytes, length);
-      java.util.Arrays.fill(bytes, (byte) 0);
-      bytes = null;
+      byte[] response = Arrays.copyOf(bytes, length);
+      clearBuffer();
       result.complete(response);
+    }
+
+    void abort() {
+      Flow.Subscription toCancel;
+      synchronized (this) {
+        clearBuffer();
+        if (result.isDone() && !result.isCompletedExceptionally()) {
+          Arrays.fill(result.join(), (byte) 0);
+        } else {
+          result.completeExceptionally(denied());
+        }
+        toCancel = subscription;
+      }
+      if (toCancel != null) {
+        toCancel.cancel();
+      }
+    }
+
+    private void clearBuffer() {
+      if (bytes != null) {
+        Arrays.fill(bytes, (byte) 0);
+        bytes = null;
+      }
     }
   }
 }

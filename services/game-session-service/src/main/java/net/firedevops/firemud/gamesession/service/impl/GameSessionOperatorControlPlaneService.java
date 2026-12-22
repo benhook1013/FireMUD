@@ -397,6 +397,8 @@ final class GameSessionOperatorControlPlaneService {
       case "SCRIPT_PIN_EXPECTATION_FAILED" ->
           "expected current script pin does not match authoritative current tuple";
       case "SCRIPT_PIN_EPOCH_EXHAUSTED" -> "script pin epoch exhausted";
+      case "SCRIPT_PIN_FIXTURE_STARTING" ->
+          "script pin cannot change while the run-owned fixture is starting";
       case SCRIPT_PATCH_ROLLBACK_TARGET_CURRENT ->
           "rollback target is already the current script patch";
       case SCRIPT_PATCH_AUTHORITY_UNAVAILABLE -> "script patch authority is unavailable";

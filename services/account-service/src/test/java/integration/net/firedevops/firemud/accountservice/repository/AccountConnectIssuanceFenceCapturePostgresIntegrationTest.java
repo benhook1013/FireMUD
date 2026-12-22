@@ -41,17 +41,16 @@ class AccountConnectIssuanceFenceCapturePostgresIntegrationTest {
 
   @Test
   void firstCaptureAndExactRetryPreserveTheOriginalReceipt() {
-    DSLContext db = database("1051.1");
+    DSLContext db = database("1050.1");
     UUID operation = UUID.randomUUID();
     UUID account = createAccount(db).getAccountUuid();
     Lookup identity = insertPending(db, operation, account);
     IssuanceFence baseline = new IssuanceFence(account, 1, 1);
 
     assertThat(read(db, operation, identity)).isEmpty();
-    assertThatThrownBy(
-            () ->
-                new AccountConnectIssuanceFenceCaptureRepository(db)
-                    .capture(operation, identity, baseline))
+    assertThatThrownBy(() ->
+            new AccountConnectIssuanceFenceCaptureRepository(db)
+                .capture(operation, identity, baseline))
         .hasMessageContaining("existing Account transaction");
     assertThatThrownBy(() -> capture(db, operation, identity, new IssuanceFence(account, 1, 2)))
         .hasMessageContaining("differs or lacks provenance");
@@ -71,7 +70,7 @@ class AccountConnectIssuanceFenceCapturePostgresIntegrationTest {
 
   @Test
   void concurrentExactCaptureWaitsForThePendingReceiptAndReadsTheWinner() throws Exception {
-    DSLContext db = database("1051.1");
+    DSLContext db = database("1050.1");
     UUID operation = UUID.randomUUID();
     UUID account = createAccount(db).getAccountUuid();
     Lookup identity = insertPending(db, operation, account);
@@ -80,38 +79,37 @@ class AccountConnectIssuanceFenceCapturePostgresIntegrationTest {
 
     try (var executor = Executors.newSingleThreadExecutor()) {
       CompletableFuture<AccountConnectIssuanceFenceEvidence> retry =
-          db.transactionResult(
-              configuration -> {
-                DSLContext tx = DSL.using(configuration);
-                int blocker = tx.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-                new AccountConnectIssuanceFenceCaptureRepository(tx)
-                    .capture(operation, identity, fence);
-                CompletableFuture<AccountConnectIssuanceFenceEvidence> pending =
-                    CompletableFuture.supplyAsync(
-                        () -> capture(db, operation, identity, fence), executor);
-                boolean blocked = false;
-                for (int i = 0; i < 100 && !blocked; i++) {
-                  blocked =
-                      Boolean.TRUE.equals(
-                          db.fetchSingle(
-                                  "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                                      + "WHERE wait_event_type='Lock' AND application_name=? "
-                                      + "AND query LIKE 'SELECT status, issuance_fence_capture_schema%' "
-                                      + "AND ? = ANY(pg_blocking_pids(pid)))",
-                                  schema, blocker)
-                              .get(0, Boolean.class));
-                  if (!blocked) Thread.sleep(20);
-                }
-                assertThat(blocked).as("exact retry waits for the receipt lock").isTrue();
-                return pending;
-              });
+          db.transactionResult(configuration -> {
+            DSLContext tx = DSL.using(configuration);
+            int blocker = tx.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+            new AccountConnectIssuanceFenceCaptureRepository(tx)
+                .capture(operation, identity, fence);
+            CompletableFuture<AccountConnectIssuanceFenceEvidence> pending =
+                CompletableFuture.supplyAsync(
+                    () -> capture(db, operation, identity, fence), executor);
+            boolean blocked = false;
+            for (int i = 0; i < 100 && !blocked; i++) {
+              blocked =
+                  Boolean.TRUE.equals(
+                      db.fetchSingle(
+                              "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                                  + "WHERE wait_event_type='Lock' AND application_name=? "
+                                  + "AND query LIKE 'SELECT status, issuance_fence_capture_schema%' "
+                                  + "AND ? = ANY(pg_blocking_pids(pid)))",
+                              schema, blocker)
+                          .get(0, Boolean.class));
+              if (!blocked) Thread.sleep(20);
+            }
+            assertThat(blocked).as("exact retry waits for the receipt lock").isTrue();
+            return pending;
+          });
       assertThat(read(db, operation, identity)).contains(retry.get(10, TimeUnit.SECONDS));
     }
   }
 
   @Test
   void changedCurrentFenceCannotReplaceTheOriginalAndOnlyExactHistoryReadsBack() {
-    DSLContext db = database("1051.1");
+    DSLContext db = database("1050.1");
     Account account = createAccount(db);
     UUID operation = UUID.randomUUID();
     Lookup identity = insertPending(db, operation, account.getAccountUuid());
@@ -151,19 +149,18 @@ class AccountConnectIssuanceFenceCapturePostgresIntegrationTest {
     assertThat(read(db, operation, identity)).contains(captured);
     assertThatThrownBy(() -> capture(db, operation, identity, current))
         .hasMessageContaining("requires a pending operation");
-    assertThatThrownBy(
-            () ->
-                db.execute(
-                    "UPDATE connect_token_issuance_operation SET issuance_fence_capture_digest=? "
-                        + "WHERE operation_id=?",
-                    new byte[32],
-                    operation))
+    assertThatThrownBy(() ->
+            db.execute(
+                "UPDATE connect_token_issuance_operation SET issuance_fence_capture_digest=? "
+                    + "WHERE operation_id=?",
+                new byte[32],
+                operation))
         .hasMessageContaining("capture is immutable");
   }
 
   @Test
   void missingAuthorityCannotPopulateCapture() {
-    DSLContext db = database("1051.1");
+    DSLContext db = database("1050.1");
     UUID operation = UUID.randomUUID();
     UUID retainedAccount =
         db.fetchSingle(
@@ -180,33 +177,34 @@ class AccountConnectIssuanceFenceCapturePostgresIntegrationTest {
 
   @Test
   void migrationPreservesUncapturedPendingAndTerminalRowsAndExistingReplayEvidence() {
-    DSLContext db = database("1051");
+    DSLContext db = database("1050");
+    assertThat(fenceCaptureMigrationCount(db)).isZero();
     UUID account = createAccount(db).getAccountUuid();
     UUID pending = UUID.randomUUID();
     UUID committed = UUID.randomUUID();
     Lookup pendingIdentity = insertPending(db, pending, account);
     Lookup committedIdentity = insertPending(db, committed, account);
-    db.transaction(
-        configuration -> {
-          DSLContext tx = DSL.using(configuration);
-          tx.execute(
-              "INSERT INTO connect_token_response_envelope VALUES (?, 'fixture-key',1,?,?)",
-              committed,
-              new byte[] {1},
-              new byte[] {2});
-          tx.execute(
-              "UPDATE connect_token_issuance_operation SET status='COMMITTED',token_jti=?,"
-                  + "token_hash=?,replay_admission_fence=77,issuance_evidence=? WHERE operation_id=?",
-              UUID.randomUUID(),
-              "sha256:" + "a".repeat(64),
-              new byte[] {3},
-              committed);
-        });
+    db.transaction(configuration -> {
+      DSLContext tx = DSL.using(configuration);
+      tx.execute(
+          "INSERT INTO connect_token_response_envelope VALUES (?, 'fixture-key',1,?,?)",
+          committed,
+          new byte[] {1},
+          new byte[] {2});
+      tx.execute(
+          "UPDATE connect_token_issuance_operation SET status='COMMITTED',token_jti=?,"
+              + "token_hash=?,replay_admission_fence=77,issuance_evidence=? WHERE operation_id=?",
+          UUID.randomUUID(),
+          "sha256:" + "a".repeat(64),
+          new byte[] {3},
+          committed);
+    });
     var receiptRows = previousReceiptRows(db);
     var envelopes = envelopeRows(db);
 
     String schema = db.fetchSingle("SELECT current_schema()").get(0, String.class);
-    migration(schema).target("1051.1").load().migrate();
+    migration(schema).target("1050.1").load().migrate();
+    assertThat(fenceCaptureMigrationCount(db)).isEqualTo(1);
     assertThat(previousReceiptRows(db)).isEqualTo(receiptRows);
     assertThat(envelopeRows(db)).isEqualTo(envelopes);
     assertThat(read(db, pending, pendingIdentity)).isEmpty();
@@ -215,16 +213,15 @@ class AccountConnectIssuanceFenceCapturePostgresIntegrationTest {
     assertThatThrownBy(() -> capture(db, committed, committedIdentity, baseline))
         .hasMessageContaining("requires a pending operation");
 
-    assertThatThrownBy(
-            () ->
-                db.execute(
-                    "UPDATE connect_token_issuance_operation SET "
-                        + "issuance_fence_capture_schema='account-connect-issuance-fence/v1',"
-                        + "issuance_fence_capture_account_uuid=account_uuid,issuance_fence_capture_value=1,"
-                        + "issuance_fence_capture_source_version=1,issuance_fence_capture_digest=? "
-                        + "WHERE operation_id=?",
-                    new byte[32],
-                    committed))
+    assertThatThrownBy(() ->
+            db.execute(
+                "UPDATE connect_token_issuance_operation SET "
+                    + "issuance_fence_capture_schema='account-connect-issuance-fence/v1',"
+                    + "issuance_fence_capture_account_uuid=account_uuid,issuance_fence_capture_value=1,"
+                    + "issuance_fence_capture_source_version=1,issuance_fence_capture_digest=? "
+                    + "WHERE operation_id=?",
+                new byte[32],
+                committed))
         .hasMessageContaining("requires an existing pending operation");
     assertThat(capture(db, pending, pendingIdentity, baseline).fence()).isEqualTo(baseline);
     assertThat(read(db, committed, committedIdentity)).isEmpty();
@@ -276,18 +273,16 @@ class AccountConnectIssuanceFenceCapturePostgresIntegrationTest {
 
   private static AccountConnectIssuanceFenceEvidence capture(
       DSLContext db, UUID operation, Lookup identity, IssuanceFence fence) {
-    return db.transactionResult(
-        configuration ->
-            new AccountConnectIssuanceFenceCaptureRepository(DSL.using(configuration))
-                .capture(operation, identity, fence));
+    return db.transactionResult(configuration ->
+        new AccountConnectIssuanceFenceCaptureRepository(DSL.using(configuration))
+            .capture(operation, identity, fence));
   }
 
   private static Optional<AccountConnectIssuanceFenceEvidence> read(
       DSLContext db, UUID operation, Lookup identity) {
-    return db.transactionResult(
-        configuration ->
-            new AccountConnectIssuanceFenceCaptureRepository(DSL.using(configuration))
-                .read(operation, identity));
+    return db.transactionResult(configuration ->
+        new AccountConnectIssuanceFenceCaptureRepository(DSL.using(configuration))
+            .read(operation, identity));
   }
 
   private static String receipt(DSLContext db, UUID operation) {
@@ -296,6 +291,12 @@ class AccountConnectIssuanceFenceCapturePostgresIntegrationTest {
                 + "WHERE operation_id=?",
             operation)
         .get(0, String.class);
+  }
+
+  private static int fenceCaptureMigrationCount(DSLContext db) {
+    return db.fetchSingle(
+            "SELECT count(*) FROM flyway_schema_history WHERE version = '1050.1' AND success")
+        .get(0, Integer.class);
   }
 
   private static List<Map<String, Object>> previousReceiptRows(DSLContext db) {

@@ -45,11 +45,34 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
     return evaluate(result, evaluatedAt, retainedPastDueSince, false);
   }
 
+  Decision evaluateUnpaidCancellation(
+      ObservedSubscription observed, Instant evaluatedAt, Instant invoiceExpiry) {
+    boolean expired = isNaturalUnpaidExpiry(observed, invoiceExpiry);
+    if (!expired && !observed.providerStatusIsCanceled()) {
+      return unavailable(Reason.PROVIDER_UNRESOLVED);
+    }
+    return evaluate(observed, evaluatedAt, null, expired);
+  }
+
+  public Decision evaluateIncompleteExpiredFirstInvoiceCancellation(
+      ObservedSubscription observed, Instant evaluatedAt, Instant invoiceExpiry) {
+    if (!isNaturalUnpaidExpiry(observed, invoiceExpiry)) {
+      return unavailable(Reason.PROVIDER_UNRESOLVED);
+    }
+    return evaluate(observed, evaluatedAt, null, true);
+  }
+
+  static boolean isNaturalUnpaidExpiry(ObservedSubscription observed, Instant invoiceExpiry) {
+    return invoiceExpiry != null
+        && "incomplete_expired".equals(observed.providerStatus())
+        && !observed.readStartedAt().isBefore(invoiceExpiry);
+  }
+
   private Decision evaluate(
       StripeHostingSubscriptionObserver.Result result,
       Instant evaluatedAt,
       Instant retainedPastDueSince,
-      boolean allowIncompleteExpiredFirstInvoiceCancellation) {
+      boolean naturalUnpaidExpiry) {
     Objects.requireNonNull(result, "Actual SDK read result is required");
     Objects.requireNonNull(evaluatedAt, "Account evaluation time is required");
     if (!(result instanceof ObservedSubscription observed)) {
@@ -68,14 +91,10 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
     if (!evaluatedAt.isBefore(observationDeadline)) {
       return unavailable(Reason.OBSERVATION_EXPIRED);
     }
-    if (observed.providerStatusIsCanceled()
-        || (allowIncompleteExpiredFirstInvoiceCancellation
-            && observed.providerStatusIsIncompleteExpired())) {
-      return terminalCancellation(observed, evaluatedAt, observationDeadline);
+    if (observed.providerStatusIsCanceled() || naturalUnpaidExpiry) {
+      return terminalCancellation(observed, observationDeadline);
     }
-    // Stripe's incomplete_expired is a terminal outcome only for the dedicated unpaid
-    // first-invoice cancellation owner. It must not enter generic lifecycle mapping, including
-    // through a coincident effective cancel_at value.
+    // Natural expiry is only authoritative on the exact unpaid checkout path.
     if (observed.providerStatusIsIncompleteExpired()) {
       return unavailable(Reason.UNMAPPED_PROVIDER_STATUS);
     }
@@ -123,28 +142,14 @@ public final class AccountHostingSubscriptionLifecyclePolicy {
     };
   }
 
-  /**
-   * Maps only exact Stripe incomplete_expired evidence for the dedicated unpaid first-invoice
-   * cancellation path. Generic lifecycle evaluation deliberately leaves that raw status unmapped.
-   */
-  public Decision evaluateIncompleteExpiredFirstInvoiceCancellation(
-      ObservedSubscription observed, Instant evaluatedAt) {
-    Objects.requireNonNull(observed, "Actual SDK read result is required");
-    Objects.requireNonNull(evaluatedAt, "Account evaluation time is required");
-    if (!observed.providerStatusIsIncompleteExpired()) {
-      return unavailable(Reason.UNMAPPED_PROVIDER_STATUS);
-    }
-    return evaluate(observed, evaluatedAt, null, true);
-  }
-
   private Decision terminalCancellation(
-      ObservedSubscription observed, Instant evaluatedAt, Instant observationDeadline) {
+      ObservedSubscription observed, Instant observationDeadline) {
     // canceled_at is the cancellation-request time for period-end cancellation, NOT paid-through.
     Instant endedAt =
         observed
             .endedAt()
             .orElse(observed.observedAt().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
-    if (endedAt.isAfter(evaluatedAt)) {
+    if (endedAt.isAfter(observed.observedAt())) {
       return unavailable(Reason.CONTRADICTORY_PROVIDER_FACTS);
     }
     return new Decision(

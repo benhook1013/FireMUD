@@ -78,14 +78,13 @@ class VersionAssetArtifactRepositoryIntegrationTest {
     assertThat(storedVersion).isNotNull();
     String workflow = "stable-staged-proof-" + UUID.randomUUID();
     var committed =
-        owner.execute(
-            status -> {
-              var staged =
-                  artifactService.stageExport(
-                      storedGame.getTenantId(), storedVersion.getId(), 1, workflow);
-              status.setRollbackOnly();
-              return staged;
-            });
+        owner.execute(status -> {
+          var staged =
+              artifactService.stageExport(
+                  storedGame.getTenantId(), storedVersion.getId(), 1, workflow);
+          status.setRollbackOnly();
+          return staged;
+        });
     assertThat(committed).isNotNull();
     assertThat(committed.artifactState()).isEqualTo("STAGED");
     assertThat(committed.stateEpoch()).isEqualTo(1L);

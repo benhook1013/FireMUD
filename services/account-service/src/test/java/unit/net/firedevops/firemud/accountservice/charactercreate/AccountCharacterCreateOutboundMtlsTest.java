@@ -86,7 +86,9 @@ class AccountCharacterCreateOutboundMtlsTest {
   private static Identity worldIdentity;
   private static Identity entityIdentity;
   private static Identity wrongServerService;
-  private static Identity wrongServerNamespace;
+  private static Identity wrongGameSessionNamespace;
+  private static Identity wrongWorldNamespace;
+  private static Identity wrongEntityNamespace;
   private static Payloads payloads;
 
   @BeforeAll
@@ -106,7 +108,10 @@ class AccountCharacterCreateOutboundMtlsTest {
     worldIdentity = issue("world", NAMESPACE, "world-management-service", true);
     entityIdentity = issue("entity", NAMESPACE, "entity-management-service", true);
     wrongServerService = issue("social-server", NAMESPACE, "social-groups-service", true);
-    wrongServerNamespace = issue("other-server", "other-test", "game-session-service", true);
+    wrongGameSessionNamespace =
+        issue("other-game-session", "other-test", "game-session-service", true);
+    wrongWorldNamespace = issue("other-world", "other-test", "world-management-service", true);
+    wrongEntityNamespace = issue("other-entity", "other-test", "entity-management-service", true);
     payloads = Payloads.create();
   }
 
@@ -197,8 +202,12 @@ class AccountCharacterCreateOutboundMtlsTest {
 
   @Test
   void everyClientRejectsWrongServiceAndNamespaceServerCertificates() throws Exception {
-    for (Identity identity : List.of(wrongServerService, wrongServerNamespace)) {
-      try (var owners = new NativeOwners(identity, identity, identity);
+    for (boolean namespaceMismatch : List.of(false, true)) {
+      try (var owners =
+              namespaceMismatch
+                  ? new NativeOwners(
+                      wrongGameSessionNamespace, wrongWorldNamespace, wrongEntityNamespace)
+                  : new NativeOwners(wrongServerService, wrongServerService, wrongServerService);
           var clients = clients(owners, accountIdentity, new GrpcChannelFactory())) {
         denied(
             Status.Code.UNAUTHENTICATED,
@@ -233,10 +242,9 @@ class AccountCharacterCreateOutboundMtlsTest {
           .hasMessageContaining("Exact original CHARACTER_CREATE");
       owners.terminalRead.set(
           payloads.terminal.toBuilder().setCompletedAt(NOW.plusNanos(1).toString()).build());
-      assertThatThrownBy(
-              () ->
-                  clients.entity.commitAndReadOriginal(
-                      payloads.account, payloads.target, payloads.world))
+      assertThatThrownBy(() ->
+              clients.entity.commitAndReadOriginal(
+                  payloads.account, payloads.target, payloads.world))
           .hasMessageContaining("Exact original CHARACTER_CREATE");
       owners.terminalRead.set(
           payloads.terminal.toBuilder()
@@ -247,10 +255,9 @@ class AccountCharacterCreateOutboundMtlsTest {
                       .build()
                       .toByteString())
               .build());
-      assertThatThrownBy(
-              () ->
-                  clients.entity.readOriginalTerminal(
-                      payloads.account, payloads.target, payloads.world))
+      assertThatThrownBy(() ->
+              clients.entity.readOriginalTerminal(
+                  payloads.account, payloads.target, payloads.world))
           .hasMessageContaining("Exact original CHARACTER_CREATE");
     }
   }
