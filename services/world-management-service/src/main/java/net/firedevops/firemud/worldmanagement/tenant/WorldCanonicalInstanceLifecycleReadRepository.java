@@ -278,9 +278,17 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
   WorldRunOwnedFixtureLifecycleEvidence readFixtureLifecycleEvidence(
       WorldCanonicalInstanceLifecycleEvidence.Request request,
       WorldCanonicalInstanceAssociation association) {
+    return readFixtureLifecycleEvidence(request, association, false);
+  }
+
+  private WorldRunOwnedFixtureLifecycleEvidence readFixtureLifecycleEvidence(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      WorldCanonicalInstanceAssociation association,
+      boolean lockLifecycleRow) {
     Record row =
         dsl.fetchOne(
-            "SELECT status,lifecycle_epoch,row_version FROM world_instance WHERE id=?",
+            "SELECT status,lifecycle_epoch,row_version FROM world_instance WHERE id=?"
+                + (lockLifecycleRow ? " FOR UPDATE" : ""),
             association.worldInstanceId());
     if (row == null) return null;
     var fixture = association.runOwnedFixture();
@@ -294,12 +302,21 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
   }
 
   private long requireRunOwnedFixtureStartRoom(WorldCanonicalInstanceAssociation association) {
+    return required(
+        requireRunOwnedFixtureStartRoomMapping(association),
+        "runtime_room_instance_id",
+        Long.class);
+  }
+
+  private Record requireRunOwnedFixtureStartRoomMapping(
+      WorldCanonicalInstanceAssociation association) {
     var keys = association.runOwnedFixture().worldPrivateKeys();
     UUID templateId = RunOwnedWorldFixedPresetResources.starterRoomTemplateId();
     Record room =
         dsl.fetchOne(
             "SELECT m.runtime_room_instance_id,m.runtime_row_id,m.template_private_row_key,"
-                + "r.id AS room_row_id,r.room_instance_row_id,r.template_room_id "
+                + "r.id AS room_row_id,r.room_instance_row_id,r.template_room_id,"
+                + "ri.canonical_region_instance_id,ri.operational_region_id "
                 + "FROM world_canonical_instance_topology_identity m "
                 + "JOIN room_instance r ON r.id=m.runtime_row_id "
                 + "JOIN region_instance ri ON ri.id=r.region_instance_id "
@@ -346,8 +363,64 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
         || !templateRowId.equals(room.get("template_room_id", Long.class))) {
       throw invalid("Run-owned fixture starter ROOM mapping differs from its actual runtime room");
     }
-    return roomId;
+    return room;
   }
+
+  /**
+   * Reads the exact ACTIVE fixture starter topology under the placement owner's existing
+   * association and lifecycle lock order.
+   */
+  public Optional<FixturePlacementTopology> readFixturePlacementTopologyInOwnerTransaction(
+      WorldCanonicalInstanceLifecycleEvidence.Request request, long expectedLifecycleEpoch) {
+    Objects.requireNonNull(request, "request");
+    if (expectedLifecycleEpoch <= 0) {
+      throw new IllegalArgumentException("Expected fixture lifecycle epoch must be positive");
+    }
+    requireWritableOwnerTransaction();
+    var association =
+        associationRepository
+            .readOwnerAssociationInActivationTransaction(request.canonicalGameInstanceId())
+            .orElse(null);
+    if (association == null
+        || !association.isRunOwnedFixture()
+        || !matchesFixtureRequest(request, association)) {
+      return Optional.empty();
+    }
+    var lifecycle = readFixtureLifecycleEvidence(request, association, true);
+    if (lifecycle == null
+        || !"ACTIVE".equals(lifecycle.lifecycleStatus())
+        || expectedLifecycleEpoch != lifecycle.lifecycleEpoch()) {
+      return Optional.empty();
+    }
+    var room = requireRunOwnedFixtureStartRoomMapping(association);
+    UUID canonicalRegionId = room.get("canonical_region_instance_id", UUID.class);
+    UUID operationalRegionId = room.get("operational_region_id", UUID.class);
+    if (canonicalRegionId == null
+        || canonicalRegionId.equals(new UUID(0, 0))
+        || operationalRegionId == null
+        || operationalRegionId.equals(new UUID(0, 0))
+        || operationalRegionId.equals(canonicalRegionId)) {
+      throw invalid("Run-owned fixture starter region lacks its exact operational assignment");
+    }
+    return Optional.of(
+        new FixturePlacementTopology(
+            lifecycle,
+            association.worldInstanceId(),
+            RunOwnedWorldFixedPresetResources.starterRoomTemplateId(),
+            required(room, "room_row_id", Long.class),
+            required(room, "runtime_room_instance_id", Long.class),
+            canonicalRegionId,
+            operationalRegionId));
+  }
+
+  public record FixturePlacementTopology(
+      WorldRunOwnedFixtureLifecycleEvidence lifecycle,
+      long worldInstanceId,
+      UUID roomTemplateId,
+      long roomRowId,
+      long runtimeRoomInstanceId,
+      UUID canonicalRegionId,
+      UUID operationalRegionId) {}
 
   boolean matchesFixtureRequest(
       WorldCanonicalInstanceLifecycleEvidence.Request request,
