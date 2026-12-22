@@ -158,26 +158,24 @@ class WorldDraftReviewedBaseStagingTest {
   void rejectsDifferentBaseBindingAndFenceCommit() {
     var incoming = incoming(BASE.toString());
     assertThatIllegalArgumentException()
-        .isThrownBy(
-            () ->
-                new WorldDraftReviewedBaseCompanion(
-                    incoming,
-                    new DraftBaseReference(DraftBaseReference.Kind.AUTHORED_COMMIT, id(99)),
-                    DIGEST,
-                    evidence(base(), "firemud", vector(base()))));
+        .isThrownBy(() ->
+            new WorldDraftReviewedBaseCompanion(
+                incoming,
+                new DraftBaseReference(DraftBaseReference.Kind.AUTHORED_COMMIT, id(99)),
+                DIGEST,
+                evidence(base(), "firemud", vector(base()))));
     assertThatIllegalArgumentException()
-        .isThrownBy(
-            () ->
-                new DraftSynchronizedVisibilityEvidence(
-                    new Request(1, "firemud", id(80), base().target()),
-                    base(),
-                    "SYNCHRONIZED",
-                    new Fence(
-                        base().requestId(),
-                        id(99),
-                        base().digest(),
-                        vector(base()),
-                        OffsetDateTime.now())));
+        .isThrownBy(() ->
+            new DraftSynchronizedVisibilityEvidence(
+                new Request(1, "firemud", id(80), base().target()),
+                base(),
+                "SYNCHRONIZED",
+                new Fence(
+                    base().requestId(),
+                    id(99),
+                    base().digest(),
+                    vector(base()),
+                    OffsetDateTime.now())));
   }
 
   @Test
@@ -185,20 +183,18 @@ class WorldDraftReviewedBaseStagingTest {
     var incoming = incoming(BASE.toString());
     for (String namespace : List.of("other", "INVALID")) {
       assertThatIllegalArgumentException()
-          .isThrownBy(
-              () ->
-                  staging.readAndStage(
-                      namespace,
-                      operation(incoming),
-                      companion(incoming, evidence(base(), "firemud", vector(base())))));
+          .isThrownBy(() ->
+              staging.readAndStage(
+                  namespace,
+                  operation(incoming),
+                  companion(incoming, evidence(base(), "firemud", vector(base())))));
     }
     assertThatIllegalArgumentException()
-        .isThrownBy(
-            () ->
-                staging.readAndStage(
-                    "firemud",
-                    operation(incoming),
-                    companion(incoming, evidence(base(), "other", vector(base())))));
+        .isThrownBy(() ->
+            staging.readAndStage(
+                "firemud",
+                operation(incoming),
+                companion(incoming, evidence(base(), "other", vector(base())))));
     verifyNoInteractions(repository);
   }
 
@@ -206,13 +202,12 @@ class WorldDraftReviewedBaseStagingTest {
   void rejectsMissingInvalidAndNoncanonicalRetainedReviewDigest() {
     for (String bad : List.of("", "sha256:" + "A".repeat(64), base().digest() + " ")) {
       assertThatIllegalArgumentException()
-          .isThrownBy(
-              () ->
-                  new WorldDraftReviewedBaseCompanion(
-                      incoming(BASE.toString()),
-                      DraftBaseReference.parse(BASE.toString()),
-                      bad,
-                      evidence(base(), "firemud", vector(base()))));
+          .isThrownBy(() ->
+              new WorldDraftReviewedBaseCompanion(
+                  incoming(BASE.toString()),
+                  DraftBaseReference.parse(BASE.toString()),
+                  bad,
+                  evidence(base(), "firemud", vector(base()))));
     }
   }
 
@@ -296,13 +291,12 @@ class WorldDraftReviewedBaseStagingTest {
         new WorldDraftGraphApplicationRepository(
             dsl, mock(WorldDesignPublicationFenceRepository.class), new ObjectMapper());
     var incoming = incoming(BASE.toString());
-    assertThatThrownBy(
-            () ->
-                new WorldDraftReviewedBaseStaging(actual)
-                    .readAndStage(
-                        "firemud",
-                        operation(incoming),
-                        companion(incoming, evidence(base(), "firemud", vector(base())))))
+    assertThatThrownBy(() ->
+            new WorldDraftReviewedBaseStaging(actual)
+                .readAndStage(
+                    "firemud",
+                    operation(incoming),
+                    companion(incoming, evidence(base(), "firemud", vector(base())))))
         .isInstanceOf(ConflictException.class)
         .hasMessageContaining("no canonical World APPLIED");
   }
@@ -317,13 +311,12 @@ class WorldDraftReviewedBaseStagingTest {
     var incoming = incoming(BASE.toString());
     TransactionSynchronizationManager.setActualTransactionActive(true);
     try {
-      assertThatThrownBy(
-              () ->
-                  new WorldDraftReviewedBaseStaging(actual)
-                      .readAndStage(
-                          "firemud",
-                          operation(incoming),
-                          companion(incoming, evidence(base(), "firemud", vector(base())))))
+      assertThatThrownBy(() ->
+              new WorldDraftReviewedBaseStaging(actual)
+                  .readAndStage(
+                      "firemud",
+                      operation(incoming),
+                      companion(incoming, evidence(base(), "firemud", vector(base())))))
           .isInstanceOf(ConflictException.class)
           .hasMessageContaining("committed read");
     } finally {
@@ -464,41 +457,39 @@ class WorldDraftReviewedBaseStagingTest {
   private static String vector(DraftCommitBinding binding) {
     var vector =
         binding.requiredOwners().stream()
-            .map(
-                owner ->
-                    Map.of(
-                        "owner",
-                        owner.name(),
-                        "status",
-                        "APPLIED",
-                        "commitId",
-                        binding.commitId().toString(),
-                        "bindingDigest",
-                        binding.digest(),
-                        "resultIdentity",
-                        "fixture-" + owner,
-                        "resultBytesBase64",
-                        Base64.getEncoder().encodeToString(new byte[] {1, 2}),
-                        "appliedEpochs",
-                        binding.affectedUnits(owner).stream()
-                            .map(
-                                unit ->
-                                    Map.of(
-                                        "aggregateType",
-                                        unit.aggregateType(),
-                                        "aggregateId",
-                                        unit.aggregateId(),
-                                        "scopeType",
-                                        unit.scopeType(),
-                                        "scopeId",
-                                        unit.scopeId(),
-                                        "expectedEpoch",
-                                        unit.expectedEpoch(),
-                                        "resultingEpoch",
-                                        new BigInteger(unit.expectedEpoch())
-                                            .add(BigInteger.ONE)
-                                            .toString()))
-                            .toList()))
+            .map(owner ->
+                Map.of(
+                    "owner",
+                    owner.name(),
+                    "status",
+                    "APPLIED",
+                    "commitId",
+                    binding.commitId().toString(),
+                    "bindingDigest",
+                    binding.digest(),
+                    "resultIdentity",
+                    "fixture-" + owner,
+                    "resultBytesBase64",
+                    Base64.getEncoder().encodeToString(new byte[] {1, 2}),
+                    "appliedEpochs",
+                    binding.affectedUnits(owner).stream()
+                        .map(unit ->
+                            Map.of(
+                                "aggregateType",
+                                unit.aggregateType(),
+                                "aggregateId",
+                                unit.aggregateId(),
+                                "scopeType",
+                                unit.scopeType(),
+                                "scopeId",
+                                unit.scopeId(),
+                                "expectedEpoch",
+                                unit.expectedEpoch(),
+                                "resultingEpoch",
+                                new BigInteger(unit.expectedEpoch())
+                                    .add(BigInteger.ONE)
+                                    .toString()))
+                        .toList()))
             .toList();
     try {
       return new String(

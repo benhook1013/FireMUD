@@ -173,6 +173,12 @@ class WritePlayableProofTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Namespace is terminating"):
             build(namespace=namespace)
 
+    def test_rejects_terminating_identity(self):
+        identity = make_identity()
+        identity["metadata"]["deletionTimestamp"] = "2026-11-13T00:00:00Z"
+        with self.assertRaisesRegex(ValueError, "HostedEnvironmentIdentity is terminating"):
+            build(identity=identity)
+
     def test_rejects_identity_without_controller_namespace(self):
         identity = make_identity()
         del identity["metadata"]["namespace"]

@@ -348,6 +348,7 @@ class GameDesignSourcePostgresIntegrationTest {
           recovered.advanceSourceVisibilityFence(
               binding,
               new CoordinatorProof(binding, List.of(appliedOwner.outcome().orElseThrow())));
+          reopenedSources.captureSynchronized(binding);
           recovered.releaseApplicationSlot(binding);
         });
     var fence = recovered.readVisibilityFence(target).orElseThrow();

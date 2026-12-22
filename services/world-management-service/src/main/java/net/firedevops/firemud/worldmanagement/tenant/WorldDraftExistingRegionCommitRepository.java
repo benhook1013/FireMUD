@@ -218,13 +218,12 @@ final class WorldDraftExistingRegionCommitRepository {
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new ConflictException("Existing REGION requires writable owner transaction");
     }
-    dsl.connection(
-        connection -> {
-          if (connection.getAutoCommit()
-              || connection.isReadOnly()
-              || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
-            throw new ConflictException("Existing REGION requires actual READ_COMMITTED");
-          }
-        });
+    dsl.connection(connection -> {
+      if (connection.getAutoCommit()
+          || connection.isReadOnly()
+          || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+        throw new ConflictException("Existing REGION requires actual READ_COMMITTED");
+      }
+    });
   }
 }

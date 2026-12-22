@@ -655,7 +655,7 @@ class GameSessionWebSocketHandlerIntegrationTest {
     }
 
     try (GameplayWebSocketDriver client = openAdmittedGameplayDriver("42")) {
-      client.awaitContains("Room: Login Hall");
+      client.lookUntilReady("Room: Login Hall");
       assertThat(client.responses()).noneMatch(payload -> payload.contains(staleReplay));
     }
   }

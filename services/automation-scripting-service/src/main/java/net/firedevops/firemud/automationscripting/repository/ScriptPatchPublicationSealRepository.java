@@ -173,7 +173,8 @@ public class ScriptPatchPublicationSealRepository {
     }
     if (scriptPatchVersion == null
         || scriptPatchVersion.isBlank()
-        || scriptPatchVersion.length() > MAX_SCRIPT_PATCH_VERSION_LENGTH) {
+        || scriptPatchVersion.codePointCount(0, scriptPatchVersion.length())
+            > MAX_SCRIPT_PATCH_VERSION_LENGTH) {
       throw new IllegalArgumentException("scriptPatchVersion is invalid");
     }
   }
