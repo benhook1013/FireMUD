@@ -14,6 +14,7 @@ GRADLE_LOCK_SECONDS = 30
 GRADLE_RUN_SECONDS = 230
 GRADLE_CANCEL_SECONDS = 30
 GRADLE_TOTAL_SECONDS = 300
+TUNNEL_START_SECONDS = 15
 
 
 _FIRST_OPEN_OWNER_TARGETS = {
@@ -79,9 +80,17 @@ def migrate_owners(repo, root, targets, receipt_name):
     session_fd = os.environ.get("FIREMUD_LOCAL_RESOURCE_SESSION_FD")
     session_fds = (int(session_fd),) if session_fd is not None else ()
     results = {}
+    # Keep tunnel startup inside the installed Kind fifteen-second start budget,
+    # including process creation and every poll.
+    tunnel_deadline = time.monotonic() + TUNNEL_START_SECONDS
     with tempfile.TemporaryFile() as output, subprocess.Popen(tunnel_command, stdout=output, stderr=output) as tunnel:
         try:
-            port = bound_port(tunnel, output.fileno())
+            port = bound_port(tunnel, output.fileno(), tunnel_deadline)
+            remaining = tunnel_deadline - time.monotonic()
+            require(remaining > 0, "Fresh owner database TCP tunnel did not bind")
+            postgres_pod(kube, backing, timeout=remaining)
+            require(tunnel.poll() is None, "Fresh owner database TCP tunnel exited before binding")
+            require(time.monotonic() < tunnel_deadline, "Fresh owner database TCP tunnel did not bind")
             for service, (schema, version) in targets.items():
                 postgres_pod(kube, backing)
                 if service == "game-session-service" and "gameSessionMigration" in backing:
@@ -150,13 +159,20 @@ def migrate_owners(repo, root, targets, receipt_name):
     )
 
 
-def bound_port(tunnel, output):
-    for _ in range(60):
+def bound_port(tunnel, output, deadline):
+    while time.monotonic() < deadline:
+        require(tunnel.poll() is None, "Fresh owner database TCP tunnel exited before binding")
         for line in os.pread(output, 8192, 0).decode().splitlines():
             if line.startswith("Forwarding from 127.0.0.1:"):
-                return int(line.split(":", 2)[-1].split()[0])
-        require(tunnel.poll() is None, "Fresh owner database TCP tunnel exited before binding")
-        time.sleep(0.1)
+                port = int(line.split(":", 2)[-1].split()[0])
+                # Retained output from an exited tunnel or a late read is not admission.
+                require(tunnel.poll() is None, "Fresh owner database TCP tunnel exited before binding")
+                require(time.monotonic() < deadline, "Fresh owner database TCP tunnel did not bind")
+                return port
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.1, remaining))
     raise RuntimeError("Fresh owner database TCP tunnel did not bind")
 
 

@@ -141,7 +141,7 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
     environment.setActiveProfiles("installed-play-kind");
     var uri =
         AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
-            "rediss://account_coord_app:test-only-password@redis-coord:6379/0", 500);
+            "rediss://account_coord_app:test-only-password@redis-coord:6380/0", 500);
     var options =
         InstalledPlayCoordinationTls.options(
             uri,
