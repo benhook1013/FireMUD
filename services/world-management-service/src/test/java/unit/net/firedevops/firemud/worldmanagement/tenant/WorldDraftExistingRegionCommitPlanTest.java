@@ -168,16 +168,28 @@ class WorldDraftExistingRegionCommitPlanTest {
   }
 
   @Test
-  void rejectsMalformedDuplicateUnknownAndTrailingJson() {
+  void rejectsMalformedJsonAndNonObjectPayloads() {
+    for (String bad : List.of("{", "null", "[]")) {
+      rejected(binding(bad, units()));
+    }
+  }
+
+  @Test
+  void rejectsDuplicateUnknownAndTrailingJsonOnAnOtherwiseValidMutation() {
+    String valid = json(mutation());
+    var control = WorldDraftExistingRegionCommitPlan.create(binding(valid, units()), owner());
+    assertThat(control.revisions().getFirst().mutation()).isEqualTo(mutation());
+    assertThat(valid).contains("\"commitId\"");
+    String objectPrefix = valid.substring(0, valid.lastIndexOf('}'));
     for (String bad :
         List.of(
-            "{",
-            "null",
-            "[]",
-            "{} {}",
-            "{\"unknown\":true}",
-            "{\"commitId\":\"one\",\"commitId\":\"two\"}")) {
-      rejected(binding(bad, units()));
+            objectPrefix + ",\"unknown\":true}",
+            objectPrefix + ",\"commitId\":\"" + COMMIT + "\"}",
+            valid + "\n{}")) {
+      var candidate = binding(bad, units());
+      assertThatIllegalArgumentException()
+          .isThrownBy(() -> WorldDraftExistingRegionCommitPlan.create(candidate, owner()))
+          .withMessage("Invalid complete REGION payload");
     }
   }
 
