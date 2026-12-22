@@ -363,12 +363,10 @@ class TelnetServerTest {
       // Only the filesystem watcher may install this valid generation.
       awaitObservedContextReplacement(server, contextField, initialContext);
 
-      java.math.BigInteger rotatedSerial;
       try (SSLSocket rotatedConnection = connectTls(server, clientContext)) {
         X509Certificate rotatedCertificate = peerCertificate(rotatedConnection);
         assertFalse(
             initialCertificate.getSerialNumber().equals(rotatedCertificate.getSerialNumber()));
-        rotatedSerial = rotatedCertificate.getSerialNumber();
       }
       assertExistingTlsSession(existingConnection, initialCertificate);
       assertHelpRoundTrip(existingConnection);

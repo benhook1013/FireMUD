@@ -587,8 +587,9 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void privateSealUpgradeRetainsAllPriorRowsEpochsAndSnapshots() throws Exception {
-    try (Fixture f = fixture("1007")) {
+    try (Fixture f = fixture("1006")) {
       f.populatePredecessor();
+      migration(f.source, f.schema, f.history, "1007").migrate();
       var original = f.owner().read(request());
       Map<String, String> rows = f.rows();
       rows.remove("automation_runtime_family_catalog_epoch");

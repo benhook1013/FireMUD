@@ -1321,7 +1321,8 @@ for boundary in project classpath; do
     classpath) sed -i 's/configuration '\''classpath'\''/configuration '\''runtimeClasspath'\''/' "$CASE_DIR/buildsrc-cause.log" ;;
   esac
   write_buildsrc_wrapper
-  run_case game-design-service 0
+  # This classifier-only fixture does not produce strict service JUnit proof.
+  run_case common-web-support 0
   assert_call_count 2
   assert_rate_limit_delay
   assert_output_contains "Recognized Maven Central HTTP 429 throttling"
@@ -1412,7 +1413,7 @@ LOG
 }
 
 for scope in buildsrc buf checkstyle; do
-  module=game-design-service
+  module=common-web-support
   checkstyle_scenarios=()
   if [[ "$scope" == checkstyle ]]; then
     module=recovery-controller-service

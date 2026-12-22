@@ -40,7 +40,7 @@ class AutomationFactionStandingRetentionPostgresIntegrationTest {
       String snapshotsBefore = f.catalogRows("automation_runtime_family_catalog_snapshot");
       List<String> historyBefore = f.historyRows(false);
 
-      migration(f.source(), f.schema(), f.history(), null).migrate();
+      migration(f.source(), f.schema(), f.history(), "1007").migrate();
 
       assertThat(standingRows(sql)).containsExactlyElementsOf(standingBefore);
       assertThat(f.catalogRows("automation_runtime_family_catalog_epoch WHERE catalog_epoch<=3"))
