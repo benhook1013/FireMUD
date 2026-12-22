@@ -766,37 +766,7 @@ public final class CanonicalGameplayAdmissionAbortCompositionFixture implements 
 
   /** Uses the same typed billing authority as the controlled capacity entitlement builder. */
   CanonicalGameplayAdmissionDecision originalPreparedDecisionWithControlledCapacityLease() {
-    var carrier =
-        new LinkedHashMap<>(controlledLeaseEvidence(identity, generation, target).carrier());
-    String tenant = identity.tenantId().toString();
-    carrier.put(
-        "authorityTuple",
-        Map.of(
-            "issuerAuthGeneration",
-            identity.issuerAuthGeneration().toString(),
-            "accountAuthorityGeneration",
-            "1",
-            "tenantAuthorityGeneration",
-            Map.of(tenant, "2"),
-            "membershipAuthorityGeneration",
-            Map.of(tenant, "1"),
-            "privateRealmGrantVersions",
-            List.of(),
-            "tenantBillingCutoff",
-            Map.of(
-                tenant,
-                Map.of(
-                    "tenantAuthorityGeneration", "2",
-                    "tenantBillingSequence", "1",
-                    "outboxStreamKey", "account:auth-authority:v1:tenant/" + tenant,
-                    "outboxSequence", "1"))));
-    return new CanonicalGameplayAdmissionDecision(
-        transitionId,
-        AccountGameplayAdmissionLeaseEvidence.fromCarrier(carrier),
-        identity,
-        generation,
-        null,
-        target);
+    return originalPreparedDecisionWithControlledAccountLease(true);
   }
 
   /** Current controlled issuer source used by the actual bootstrap and local ACK owners. */

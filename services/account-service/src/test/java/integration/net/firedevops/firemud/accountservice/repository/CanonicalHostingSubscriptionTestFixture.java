@@ -1176,6 +1176,7 @@ public final class CanonicalHostingSubscriptionTestFixture {
     private final List<String> readPaths =
         Collections.synchronizedList(new java.util.ArrayList<>());
     private final AtomicReference<Runnable> duringRead = new AtomicReference<>();
+    private volatile Runnable invoiceReadGate;
     private final AtomicInteger confirmations = new AtomicInteger();
     private String confirmationIdempotencyKey;
     private volatile String confirmationStatus = "succeeded";
@@ -1304,6 +1305,8 @@ public final class CanonicalHostingSubscriptionTestFixture {
                 + "\"}}";
       } else if (path.equals("/v1/invoices/" + invoiceId)) {
         assertThat(method).isEqualTo(RequestMethod.GET);
+        Runnable gate = invoiceReadGate;
+        if (gate != null) gate.run();
         String invoiceStatus = status;
         boolean paid = "succeeded".equals(invoiceStatus);
         json =
@@ -1712,6 +1715,10 @@ public final class CanonicalHostingSubscriptionTestFixture {
 
     public void loseNextFirstInvoiceConfirmationResponse() {
       awaitFirstInvoice().loseNextConfirmationResponse();
+    }
+
+    public void duringFirstInvoiceRead(Runnable gate) {
+      awaitFirstInvoice().transport.invoiceReadGate = gate;
     }
 
     public String lastFirstInvoiceConfirmationIdempotencyKey() {

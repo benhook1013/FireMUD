@@ -1134,6 +1134,34 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void retainedCapacityDispatchCannotAcquireHistoricalOriginDuringCustodyUpgrade() {
+    try (Fixture f = fixture("1065")) {
+      var origin = f.populateCapacityDispatchPredecessor(true);
+      migration(f.source, f.schema, f.history, "1065.0.13").migrate();
+      String execution = "game_session_original_new_capacity_execution";
+      var before = f.rows(List.of(execution));
+      assertThat(f.count(execution)).isOne();
+      assertThat(f.count("game_session_capacity_evidence_charge")).isOne();
+
+      migration(f.source, f.schema, f.history, "1065.1").migrate();
+
+      assertThat(f.rows(List.of(execution))).isEqualTo(before);
+      assertThat(f.count("game_session_original_new_capacity_origin")).isZero();
+      assertThatThrownBy(() -> f.tryBackfillCapacityOrigin(origin))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23514");
+                assertThat(failure)
+                    .hasMessageContaining(
+                        "Historical execution cannot acquire fabricated pre-Account origin");
+              });
+      assertThat(f.count("game_session_original_new_capacity_origin")).isZero();
+      assertThat(f.rows(List.of(execution))).isEqualTo(before);
+    }
+  }
+
+  @Test
   void compactOriginCustodyInstallPreservesPriorCatalogAndSealsEmptyOwnerFamilies() {
     try (Fixture f = fixture("1065.0.13")) {
       f.populatePredecessor();
@@ -1263,6 +1291,78 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   && fact.identity().equals("catalog-installation:1066"));
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       migration(f.source, f.schema, f.history, "1066").validate();
+    }
+  }
+
+  @Test
+  void transferredOriginUpgradeDoesNotInventIssuingFenceForCountedHistoricalObservation() {
+    try (Fixture f = fixture("1066")) {
+      var origin = f.populateCapacityDispatchPredecessor(false);
+      f.seedHistoricalOriginObservation(origin);
+      String origins = "game_session_original_new_capacity_origin";
+      UUID attempt = origin.request().admissionAttemptId();
+      String image = "SELECT to_jsonb(o)::text FROM " + origins + " o WHERE admission_attempt_id=?";
+      String before = f.dsl.fetchSingle(image, attempt).get(0, String.class);
+      assertThat(f.count(origins)).isOne();
+
+      migration(f.source, f.schema, f.history, "1066.1").migrate();
+
+      var retained =
+          f.dsl.fetchSingle(
+              "SELECT (to_jsonb(o)-'last_observation_custody_fence')::text,"
+                  + " recovery_observations,last_observation_custody_fence"
+                  + " FROM "
+                  + origins
+                  + " o WHERE admission_attempt_id=?",
+              attempt);
+      assertThat(retained.get(0, String.class)).isEqualTo(before);
+      assertThat(retained.get("recovery_observations", Integer.class)).isOne();
+      assertThat(retained.get("last_observation_custody_fence", Long.class)).isNull();
+      // This is the durable SQL issuing-fence guard, not a claim that a live receiver issued a
+      // permit.
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE "
+                      + origins
+                      + " SET last_observation_custody_fence=custody_owner_fence"
+                      + " WHERE admission_attempt_id=?",
+                  attempt))
+          .isInstanceOfSatisfying(
+              org.jooq.exception.DataAccessException.class,
+              failure -> {
+                assertThat(failure.sqlState()).isEqualTo("23514");
+                assertThat(failure)
+                    .hasMessageContaining(
+                        "An origin observation fence must bind its counted permit to current custody");
+              });
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT last_observation_custody_fence FROM "
+                          + origins
+                          + " WHERE admission_attempt_id=?",
+                      attempt)
+                  .get(0, Long.class))
+          .isNull();
+      assertThat(
+              f.dsl.execute(
+                  "UPDATE "
+                      + origins
+                      + " SET recovery_observations=2,"
+                      + " last_observation_deadline=recovery_deadline,"
+                      + " last_observation_custody_fence=custody_owner_fence"
+                      + " WHERE admission_attempt_id=?",
+                  attempt))
+          .isOne();
+      var next =
+          f.dsl.fetchSingle(
+              "SELECT recovery_observations,last_observation_custody_fence,custody_owner_fence"
+                  + " FROM "
+                  + origins
+                  + " WHERE admission_attempt_id=?",
+              attempt);
+      assertThat(next.get(0, Integer.class)).isEqualTo(2);
+      assertThat(next.get(1, Long.class)).isEqualTo(next.get(2, Long.class));
     }
   }
 
@@ -2136,7 +2236,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThat(allocation.snapshot().admissionAllowed()).isFalse();
     }
 
-    CanonicalGameplayCapacityOrigin populateCapacityDispatchPredecessor() {
+    CanonicalGameplayCapacityOrigin populateCapacityDispatchPredecessor(boolean retainExecution) {
       // Controlled source rows for the real PostgreSQL insert guards. No Redis ACK, Account
       // commitment, or owner admission is claimed by this storage fixture.
       var target =
@@ -2364,6 +2464,32 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   Map.entry("evaluatedAt", now.minusSeconds(1).toString()),
                   Map.entry("connectScopeExpiresAt", now.plusSeconds(120).toString())),
               now);
+      var origin =
+          new CanonicalGameplayCapacityOrigin(capacityRequest, candidate, tag, owner, ownerFence);
+      if (!retainExecution) return origin;
+      assertThat(
+              dsl.execute(
+                  "INSERT INTO game_session_capacity_evidence_budget"
+                      + " (tenant_id,maximum_records,maximum_binding_bytes,maximum_retained_records)"
+                      + " VALUES (?,1,1048576,3)",
+                  binding.tenantId()))
+          .isOne();
+      assertThat(
+              dsl.execute(
+                  "INSERT INTO game_session_capacity_evidence_charge"
+                      + " (admission_attempt_id,tenant_id,request_id,admission_id,capacity_rearm_fence,"
+                      + " mutation_digest,candidate_digest,selected_owner_id,selected_owner_fence)"
+                      + " VALUES (?,?,?,?,?,?,?,?,?)",
+                  capacityRequest.admissionAttemptId(),
+                  binding.tenantId(),
+                  requestId,
+                  transitionId,
+                  capacityRequest.capacityRearmFence(),
+                  capacityRequest.mutationDigest(),
+                  candidateDigest,
+                  owner,
+                  ownerFence))
+          .isOne();
       var reservation =
           new TenantCapacityAdmission.Result(
               capacityRequest.identity(),
@@ -2404,8 +2530,51 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
                   ownerFence,
                   tag))
           .isOne();
-      return new CanonicalGameplayCapacityOrigin(
-          capacityRequest, candidate, tag, owner, ownerFence);
+      return origin;
+    }
+
+    void seedHistoricalOriginObservation(CanonicalGameplayCapacityOrigin origin) {
+      // A controlled predecessor storage row: no physical marker or Account result is asserted.
+      var request = origin.request();
+      var binding = origin.candidate().bindingIdentity();
+      assertThat(
+              dsl.execute(
+                  """
+                  INSERT INTO game_session_original_new_capacity_origin
+                      (tenant_id,request_id,admission_id,admission_attempt_id,capacity_rearm_fence,
+                       transition_id,game_instance_id,region_id,mutation_digest,canonical_request,
+                       canonical_candidate,canonical_origin,origin_digest,candidate_digest,tenant_gameplay_tag,
+                       selected_owner_id,selected_owner_fence,custody_owner_id,custody_owner_fence,
+                       recovery_deadline,recovery_max_observations,state)
+                  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP + interval '1 minute',2,'OPEN')
+                  """,
+                  request.identity().tenantId(),
+                  request.identity().requestId(),
+                  request.identity().admissionId(),
+                  request.admissionAttemptId(),
+                  request.capacityRearmFence(),
+                  origin.transitionId(),
+                  binding.gameInstanceId(),
+                  binding.regionId(),
+                  request.mutationDigest(),
+                  CapacityAdmissionDigest.preimage(request),
+                  origin.candidate().canonicalBytes(),
+                  origin.canonicalBytes(),
+                  origin.digest(),
+                  origin.candidateDigest(),
+                  origin.tenantGameplayTag(),
+                  origin.selectedOwnerId(),
+                  origin.selectedOwnerFence(),
+                  origin.selectedOwnerId(),
+                  origin.selectedOwnerFence()))
+          .isOne();
+      assertThat(
+              dsl.execute(
+                  "UPDATE game_session_original_new_capacity_origin"
+                      + " SET recovery_observations=1,last_observation_deadline=recovery_deadline"
+                      + " WHERE admission_attempt_id=?",
+                  request.admissionAttemptId()))
+          .isOne();
     }
 
     void tryBackfillCapacityOrigin(CanonicalGameplayCapacityOrigin origin) {

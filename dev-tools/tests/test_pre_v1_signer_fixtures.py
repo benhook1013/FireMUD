@@ -52,6 +52,35 @@ class SignerPreflightTest(unittest.TestCase):
             finally:
                 os.umask(previous_umask)
 
+    def test_standalone_output_and_private_files_refuse_shared_parent_exposure(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            shared_parent = root / "shared"
+            shared_parent.mkdir(mode=0o755)
+            shared_parent.chmod(0o755)
+            previous_umask = os.umask(0o022)
+            try:
+                out = fixtures.create_output_directory(shared_parent / "standalone", False)
+                self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o700)
+                fixture = out / "inert-fixture"
+                fixtures.write_private_fixture(fixture, "synthetic fixture bytes")
+                self.assertEqual(stat.S_IMODE(fixture.stat().st_mode), 0o600)
+                self.assertEqual(fixture.read_text(), "synthetic fixture bytes")
+
+                compose_out = shared_parent / "compose"
+                with self.assertRaisesRegex(ValueError, "owner-only mode-0700 parent"):
+                    fixtures.create_output_directory(compose_out, True)
+                self.assertFalse(compose_out.exists())
+                self.assertEqual(stat.S_IMODE(shared_parent.stat().st_mode), 0o755)
+
+                private_parent = root / "private"
+                private_parent.mkdir(mode=0o700)
+                compose_out = fixtures.create_output_directory(private_parent / "compose", True)
+                self.assertEqual(stat.S_IMODE(compose_out.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(private_parent.stat().st_mode), 0o700)
+            finally:
+                os.umask(previous_umask)
+
     def test_receiver_topology_accepts_compose_and_explicit_standalone_addresses(self):
         inventory = {"validators": [
             receiver("account-service", "account-pin"),

@@ -150,17 +150,28 @@ class CoordinationTransportTest(unittest.TestCase):
         acl = transport.redis_files["users.acl"].decode().splitlines()
         self.assertEqual("user default reset off", acl[0])
         self.assertEqual(4, len(acl))
-        self.assertIn("~session:auth:generation:membership:*", acl[1])
-        self.assertIn("~session:game:initial-context:v1:*", acl[2])
-        self.assertNotIn("~session:game:", acl[1])
-        self.assertNotIn("~session:auth:", acl[2])
-        for line, password in zip(acl[1:3], (b"fixture@account", b"fixture%session"), strict=True):
-            self.assertIn("#" + sha256(password).hexdigest(), line)
-            self.assertIn("+waitaof", line)
-            self.assertNotIn("+@", line)
-            self.assertNotIn(password.decode(), line)
-            for command in ("+replconf", "+psync"):
-                self.assertNotIn(command, line)
+        expected_commands = [
+            "+hello", "+ping", "+client|setinfo", "+acl|whoami", "+script|load",
+            "+evalsha", "+get", "+set", "+pexpiretime", "+pttl", "+type", "+waitaof",
+        ]
+        expected_profiles = (
+            ("account_coord_app", b"fixture@account", [
+                "~session:auth:token:*", "~session:auth:generation:issuer:*",
+                "~session:auth:generation:account:*", "~session:auth:generation:tenant:*",
+                "~session:auth:generation:membership:*",
+            ]),
+            ("gamesession_coord_app", b"fixture%session", [
+                "~session:game:initial-context:v1:*",
+            ]),
+        )
+        for line, (principal, password, keys) in zip(acl[1:3], expected_profiles, strict=True):
+            with self.subTest(principal=principal):
+                self.assertEqual(
+                    ["user", principal, "reset", "on", "#" + sha256(password).hexdigest(),
+                     "resetchannels", *keys, *expected_commands],
+                    line.split(),
+                )
+                self.assertNotIn(password.decode(), line)
         self.assertEqual(URIS["account_coord_app"], transport.client_env["account-service"][ACCOUNT_PREFIX + "URI"])
         self.assertEqual("1", transport.client_env["account-service"][ACCOUNT_PREFIX + "REQUIRED_REPLICA_AOF_COUNT"])
         game_session = transport.client_env["game-session-service"]
@@ -277,17 +288,29 @@ class CoordinationTransportTest(unittest.TestCase):
             self.render()
 
     def test_rejects_wrong_client_scope_and_plaintext_without_disclosing_credentials(self):
-        actual = URIS["account_coord_app"]
-        for uri in (
-            actual.replace("rediss", "redis", 1), actual.replace("account_coord_app", "default", 1),
-            actual.replace("redis-coord", "redis-cache"), actual + "?verify=false",
-            actual.replace("fixture%40account", "fixture%00account"),
-            actual.replace("fixture%40account", "fixture%25session"),
+        for principal, encoded_password, other_password in (
+            ("account_coord_app", "fixture%40account", "fixture%25session"),
+            ("gamesession_coord_app", "fixture%25session", "fixture%40account"),
         ):
-            with self.subTest(suffix=uri.rsplit("@", 1)[-1]), self.assertRaises(ValueError) as failure:
-                self.render(uris={**URIS, "account_coord_app": uri})
-            self.assertNotIn("fixture%", str(failure.exception))
-            self.assertIsNone(failure.exception.__cause__)
+            actual = URIS[principal]
+            for mutation, uri in (
+                ("plaintext", actual.replace("rediss", "redis", 1)),
+                ("default principal", actual.replace(principal, "default", 1)),
+                ("wrong endpoint", actual.replace("redis-coord", "redis-cache")),
+                ("query override", actual + "?verify=false"),
+                ("control byte", actual.replace(encoded_password, "fixture%00invalid")),
+                ("shared credential", actual.replace(encoded_password, other_password)),
+            ):
+                with self.subTest(principal=principal, mutation=mutation):
+                    with self.assertRaises(ValueError) as failure:
+                        self.render(uris={**URIS, principal: uri})
+                    message = str(failure.exception)
+                    for secret in (
+                        "fixture@account", "fixture%session", "fixture%40account", "fixture%25session",
+                    ):
+                        self.assertNotIn(secret, message)
+                    self.assertNotIn("fixture%", message)
+                    self.assertIsNone(failure.exception.__cause__)
         with self.assertRaisesRegex(ValueError, "bounded"):
             self.render(command_timeout=1500)
 
