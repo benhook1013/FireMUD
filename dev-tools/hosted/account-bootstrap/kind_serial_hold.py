@@ -5,7 +5,7 @@ import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from threading import Event, Timer
 
 from kind_application_owner import is_exact_terminal_evidence
@@ -34,6 +34,20 @@ def current_read_seconds(cap):
     if remaining <= 0:
         raise TerminalHoldUnavailable("native CURRENT read exceeded the fixture hold deadline")
     return min(cap, remaining)
+
+
+def parallel_current_reads(**reads):
+    """Collect independent owner facts under the caller's existing observation deadlines."""
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="fixture-owner-read") as workers:
+        pending = {
+            name: workers.submit(copy_context().run, read)
+            for name, read in reads.items()
+        }
+        try:
+            return {name: future.result() for name, future in pending.items()}
+        finally:
+            for future in pending.values():
+                future.cancel()
 
 
 def _serve_current(hold, connection, idle_seconds, deadline, **admission):

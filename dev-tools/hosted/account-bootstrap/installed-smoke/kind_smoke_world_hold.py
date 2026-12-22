@@ -25,7 +25,7 @@ from kind_first_open_storage import FIRST_OPEN_DATABASE_ROLE, FIRST_OPEN_LIFECYC
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
-from kind_serial_hold import current_read_deadline, current_read_seconds, terminal_read_seconds
+from kind_serial_hold import current_read_deadline, current_read_seconds, parallel_current_reads, terminal_read_seconds
 from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, CATALOG_OUTPUT_CLAIM, ENTITY_WRITER_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
@@ -252,21 +252,18 @@ def hold_installed_world(
 
     def actual_objects(*, current_scope=False):
         # The fixture administrator owns this one cluster. No returned payload is printed.
-        items = {}
-        for resources in (
-            (
-                "pods,deployments,replicasets,services,configmaps,secrets,persistentvolumeclaims,serviceaccounts,roles,rolebindings",
-            ),
-            ("nodes,persistentvolumes,namespaces,clusterroles,clusterrolebindings",),
-        ):
-            if current_scope:
-                # These existing GETs never mutate. Preserve the kube API cap
-                # and reap the local child when the owner has less time left.
-                observed = _read_current_resource_list(kube, resources)
-            else:
-                observed = read(*resources)
-            items.update({oid(x): x for x in observed["items"]})
-        return items
+        workload_resources = "pods,deployments,replicasets,services,configmaps"
+        namespace_resources = "secrets,persistentvolumeclaims,serviceaccounts,roles,rolebindings"
+        cluster_resources = "nodes,persistentvolumes,namespaces,clusterroles,clusterrolebindings"
+        if current_scope:
+            snapshots = parallel_current_reads(
+                workloads=lambda: _read_current_resource_list(kube, (workload_resources,)),
+                namespace=lambda: _read_current_resource_list(kube, (namespace_resources,)),
+                cluster=lambda: _read_current_resource_list(kube, (cluster_resources,)),
+            ).values()
+        else:
+            snapshots = (read(f"{workload_resources},{namespace_resources}"), read(cluster_resources))
+        return {oid(item): item for snapshot in snapshots for item in snapshot["items"]}
 
     @lru_cache(maxsize=32)
     def image_chain(root_digest):

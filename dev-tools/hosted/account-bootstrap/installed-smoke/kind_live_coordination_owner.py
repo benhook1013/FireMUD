@@ -5,6 +5,7 @@ import json
 import ssl
 from base64 import b64decode
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
@@ -14,6 +15,7 @@ from kind_native_backing import require, run, write_private
 from kind_serial_hold import (
     bound_post_open_socket,
     current_read_seconds,
+    parallel_current_reads,
     post_open_read_deadline,
     post_open_read_seconds,
 )
@@ -204,23 +206,29 @@ def build_coordination_owner(
 
     def read_current(challenge):
         held()
-        anchor = scope.get("namespace", "kube-system")
+        get = partial(scope.get, cap_timeout=current_read_seconds)
+        get_list = partial(scope.get_list, cap_timeout=current_read_seconds)
+        observed = parallel_current_reads(
+            anchor=lambda: get("namespace", "kube-system"),
+            namespace=lambda: get("namespace", "dev"),
+            node=lambda: get("node", scope.node),
+            pods=lambda: get_list("pods"),
+            endpoint_slices=lambda: get_list("endpointslices"),
+            primary_service=lambda: get("service", "redis-coord"),
+            secrets=lambda: {pin.secret_name: get("secret", pin.secret_name) for pin in members.values()},
+            claims=lambda: {pin.claim_name: get("pvc", pin.claim_name) for pin in members.values()},
+            volumes=lambda: {pin.claim.volume_name: get("pv", pin.claim.volume_name) for pin in members.values()},
+            fence_policy=lambda: get("validatingadmissionpolicy", fence_name),
+            fence_binding=lambda: get("validatingadmissionpolicybinding", fence_name),
+            fence_denial=lambda: _dry_run(api, probe),
+            native=native.read_current,
+        )
+        anchor = observed.pop("anchor")
         return CoordinationReadback(
             challenge,
             dispatch_epoch,
             UUID(anchor["metadata"]["uid"]),
-            scope.get("namespace", "dev"),
-            scope.get("node", scope.node),
-            scope.get_list("pods"),
-            scope.get_list("endpointslices"),
-            scope.get("service", "redis-coord"),
-            {pin.secret_name: scope.get("secret", pin.secret_name) for pin in members.values()},
-            {pin.claim_name: scope.get("pvc", pin.claim_name) for pin in members.values()},
-            {pin.claim.volume_name: scope.get("pv", pin.claim.volume_name) for pin in members.values()},
-            scope.get("validatingadmissionpolicy", fence_name),
-            scope.get("validatingadmissionpolicybinding", fence_name),
-            _dry_run(api, probe),
-            native.read_current(),
+            **observed,
         )
 
     owner = CoordinationOwnerReadback(

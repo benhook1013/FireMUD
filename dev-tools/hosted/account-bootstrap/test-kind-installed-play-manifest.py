@@ -17,7 +17,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import Mock, patch
 from uuid import UUID
 
@@ -2467,6 +2467,75 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
 
 
 class NativeCurrentReadDeadlineTest(unittest.TestCase):
+    def test_parallel_owner_reads_keep_current_and_post_open_context(self):
+        import kind_serial_hold
+
+        receiver = Mock(done=Mock(return_value=False))
+        post_open_context = (8, receiver)
+        workers_started = Barrier(3)
+        seen = {}
+
+        def read(name):
+            workers_started.wait(timeout=5)
+            seen[name] = (
+                kind_serial_hold._CURRENT_DEADLINE.get(),
+                kind_serial_hold._POST_OPEN_RECEIVER.get(),
+                kind_serial_hold.current_read_deadline(),
+                kind_serial_hold.post_open_read_deadline(),
+                kind_serial_hold.current_read_seconds(9),
+            )
+            return f"{name}-value"
+
+        def serve(_connection, *, idle_seconds):
+            self.assertEqual(idle_seconds, 4)
+            token = kind_serial_hold._POST_OPEN_RECEIVER.set(post_open_context)
+            try:
+                result = kind_serial_hold.parallel_current_reads(
+                    account=lambda: read("account"), world=lambda: read("world"), session=lambda: read("session"),
+                )
+                self.assertEqual(result, {
+                    "account": "account-value", "world": "world-value", "session": "session-value",
+                })
+            finally:
+                kind_serial_hold._POST_OPEN_RECEIVER.reset(token)
+
+        with patch.object(kind_serial_hold.time, "monotonic", return_value=5):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 4, 10)
+
+        self.assertEqual(set(seen), {"account", "world", "session"})
+        for current_context, carried_context, effective_deadline, post_open_deadline, remaining in seen.values():
+            self.assertEqual(current_context, 10)
+            self.assertIs(carried_context, post_open_context)
+            self.assertEqual(effective_deadline, 8)
+            self.assertEqual(post_open_deadline, 8)
+            self.assertEqual(remaining, 3)
+
+    def test_parallel_owner_read_failure_returns_no_partial_mapping(self):
+        import kind_serial_hold
+
+        failure = RuntimeError("owner read failed")
+        finished = Event()
+        observed = []
+
+        def successful_read():
+            finished.set()
+            return "partial-value"
+
+        def failed_read():
+            observed.append(finished.wait(timeout=5))
+            raise failure
+
+        def serve(_connection, *, idle_seconds):
+            self.assertEqual(idle_seconds, 4)
+            with self.assertRaises(RuntimeError) as caught:
+                kind_serial_hold.parallel_current_reads(
+                    account=successful_read, world=failed_read,
+                )
+            self.assertIs(caught.exception, failure)
+
+        kind_serial_hold._serve_current(Mock(serve=serve), None, 4, 10)
+        self.assertEqual(observed, [True])
+
     def test_scoped_kubectl_read_caps_and_refuses_prelaunch_at_expiry(self):
         import kind_serial_hold
 
