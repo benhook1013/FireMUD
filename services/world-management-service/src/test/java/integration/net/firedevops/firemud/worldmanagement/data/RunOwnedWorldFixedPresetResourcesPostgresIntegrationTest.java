@@ -392,7 +392,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                     "SELECT catalog_epoch FROM world_runtime_family_catalog_epoch"
                         + " ORDER BY catalog_epoch")
                 .getValues(0, Long.class))
-        .containsExactlyElementsOf(LongStream.rangeClosed(1, 20).boxed().toList());
+        .containsExactlyElementsOf(LongStream.rangeClosed(1, 21).boxed().toList());
     assertThat(dsl.fetchCount(DSL.table("world_player_movement_receipt"))).isZero();
   }
 
@@ -1190,6 +1190,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                               "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
                               id))
                       .isEqualTo(1L);
+                  // Check the transition constraint independently of the deferred manifest guard.
+                  dsl.execute(
+                      "SET CONSTRAINTS trg_world_run_owned_fixture_activation_result IMMEDIATE");
                 }),
         "23514",
         "Run-owned fixture activation requires its committed World transition");
