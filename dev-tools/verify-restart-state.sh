@@ -41,7 +41,7 @@ initialize_run_owned_compose_proof "$@"
 install_run_owned_compose_proof_traps stop_run_owned_mtls_compose_project
 
 echo "Restart-state proof: preserve local compose volumes, restart the stack, then run WebSocket/Telnet LOGIN -> PLAY -> LOOK baseline proofs."
-echo "Local volumes are preserved during restart; default final proof cleanup disposes the run-owned deployment."
+echo "Local volumes are preserved during restart; default cleanup is armed before the first Compose mutation. A preflight refusal retains the original deployment for owner-guarded cleanup."
 
 require_run_owned_compose_project
 export FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT="$FIREMUD_SMOKE_OWNERSHIP_DIR_RESOLVED/$FIREMUD_SMOKE_PROJECT_KEY.grpc-mtls"

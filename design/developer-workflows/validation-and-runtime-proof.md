@@ -15,7 +15,7 @@ Use this guide when selecting or reporting formatting, checks, documentation val
 - If a required local gate cannot run, report the unrun check and why. Matching exact-head and exact-scope GitHub CI can satisfy that gate. Publish a coherent checkpoint so CI can run when local infrastructure is unavailable, subject to the active Hosted review publication fence in [PR lifecycle](./pr-lifecycle.md#review-orchestration). Use alternative proof only when it materially shortens iteration; do not add a broad mandatory pre-publication proof phase. Local infrastructure unavailability does not authorize starting Docker or provisioning remote resources; follow the user's environment constraints and [remote change authorization](../../AGENTS.md#safety).
 - Do not fabricate, weaken, or bypass required proof. Do not claim completion or merge readiness while required proof is missing. Only work explicitly excluded from the merged scope may be deferred; record its owner, missing evidence, and reconsideration trigger.
 
-Optional local Renovate extraction and the daemon JDK refresh workflow are documented in the [maintenance tools README](../../dev-tools/maintenance/README.md).
+Optional local Renovate extraction and daemon JDK link maintenance are documented in the [maintenance tools README](../../dev-tools/maintenance/README.md).
 
 ## Local Gradle Execution
 
