@@ -132,6 +132,14 @@ class WritePlayableProofTests(unittest.TestCase):
         pods["kind"] = "List"
         self.assertEqual(build(pods=pods), build())
 
+    def test_accepts_explicit_complete_pod_list_metadata(self):
+        for kind in ("PodList", "List"):
+            with self.subTest(kind=kind):
+                pods = make_pods()
+                pods["kind"] = kind
+                pods["metadata"] = {"resourceVersion": "123", "continue": "", "remainingItemCount": 0}
+                self.assertEqual(build(pods=pods), build())
+
     def test_builds_bounded_record_from_ready_public_runtime(self):
         record = build()
 
