@@ -2935,14 +2935,13 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                     transitionId)
                 .get(0, byte[].class);
         assertThat(retainedPlacement).containsExactly(world.request().toByteArray());
-        assertThatThrownBy(
-                () ->
-                    testSchema
-                        .dsl()
-                        .execute(
-                            "UPDATE game_session_canonical_binding_region_bridge_obligation"
-                                + " SET movement_placement_request = NULL WHERE transition_id = ?",
-                            transitionId))
+        assertThatThrownBy(() ->
+                testSchema
+                    .dsl()
+                    .execute(
+                        "UPDATE game_session_canonical_binding_region_bridge_obligation"
+                            + " SET movement_placement_request = NULL WHERE transition_id = ?",
+                        transitionId))
             .isInstanceOf(org.jooq.exception.DataAccessException.class)
             .hasMessageContaining("Movement placement selector is retained");
         assertThat(proof.memberAcknowledgement().schemaVersion()).isEqualTo(2);
@@ -3050,15 +3049,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                   transitionId);
       assertThat(migrated.get(0, String.class)).isEqualTo(original);
       assertThat(migrated.get(1, byte[].class)).isNull();
-      assertThatThrownBy(
-              () ->
-                  schema
-                      .dsl()
-                      .execute(
-                          "UPDATE game_session_canonical_binding_region_bridge_obligation"
-                              + " SET movement_placement_request = ? WHERE transition_id = ?",
-                          world.request().toByteArray(),
-                          transitionId))
+      assertThatThrownBy(() ->
+              schema
+                  .dsl()
+                  .execute(
+                      "UPDATE game_session_canonical_binding_region_bridge_obligation"
+                          + " SET movement_placement_request = ? WHERE transition_id = ?",
+                      world.request().toByteArray(),
+                      transitionId))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("Movement placement selector is retained");
     } finally {

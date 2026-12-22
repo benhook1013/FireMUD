@@ -13,10 +13,12 @@ import io.grpc.Context;
 import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,11 +32,20 @@ import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.AffectedUnit;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.Owner;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
+import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidence;
+import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
+import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
+import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence.Outcome;
+import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence.Participant;
+import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence.ReleaseContent;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationBinding;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionBinding;
+import net.firedevops.firemud.common.publication.GameDesignPublicationOperationBinding;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
+import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import net.firedevops.firemud.gamedesign.v1.VersionLifecycleState;
 import net.firedevops.firemud.gamedesign.v1.WorldDesignMutationRevision;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -1133,6 +1144,119 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
       WorldCanonicalFrozenTopologyRepository captures,
       WorldCanonicalFrozenTopology frozen) {}
 
+  private static Map<String, Object> prepare(
+      DSLContext sql, TransactionTemplate write, String input) throws Exception {
+    String digest =
+        "sha256:"
+            + HexFormat.of()
+                .formatHex(
+                    MessageDigest.getInstance("SHA-256")
+                        .digest(input.getBytes(StandardCharsets.UTF_8)));
+    var parsed = new ObjectMapper().readTree(input);
+    UUID versionIdentity =
+        UUID.fromString(parsed.get("versionIdentity").get("operationId").textValue());
+    UUID instance =
+        UUID.fromString(parsed.get("identity").get("canonicalGameInstanceId").textValue());
+    return Objects.requireNonNull(
+        write.execute(
+            ignored -> {
+              var row =
+                  sql.fetchSingle(
+                      "SELECT * FROM world_prepare_canonical_instance(?,?)", input, digest);
+              long allocatedWorldInstanceId =
+                  Objects.requireNonNull(row.get("world_instance_id", Long.class));
+              // The historical owner caller retains its exact schema-1 association before the
+              // deferred preparation FK is checked at this same physical transaction's commit.
+              String associationSelect =
+                  "SELECT 1::SMALLINT AS schema_version,wi.canonical_game_instance_id,"
+                      + "wi.canonical_target_namespace,wi.canonical_tenant_id,wi.canonical_world_slug,"
+                      + "wi.playable_state_namespace_id,wi.playable_state_scope,wi.public_production,"
+                      + "wi.playtest_lifecycle_id,wi.playtest_state_generation,"
+                      + "wi.control_plane_request_id,wi.id AS world_instance_id,"
+                      + "b.binding_operation_id AS canonical_launch_binding_operation_id,"
+                      + "v.operation_id AS version_identity_operation_id,b.canonical_version_id,"
+                      + "wi.tenant_id AS local_tenant_key,wi.game_instance_id AS private_game_instance_key,"
+                      + "wi.game_template_id,wi.launch_descriptor_id,wi.version_id AS local_version_key,"
+                      + "wi.script_patch_version,wi.runtime_flags_json,wi.generation_config_revision,"
+                      + "wi.release_bundle_id,wi.published_release_bundle_ref,wi.version_state_epoch,"
+                      + "wi.remap_set_id,b.intake_operation_id,b.intake_request_id,b.source_operation_id,"
+                      + "b.source_evidence_digest,s.request_digest AS intake_request_digest,"
+                      + "b.intake_receipt_digest,b.descriptor_request_digest,b.descriptor_result_digest,"
+                      + "b.release_attestation_digest FROM world_instance wi "
+                      + "JOIN world_complete_launch_binding b "
+                      + "ON b.binding_operation_id=wi.canonical_launch_binding_operation_id "
+                      + "JOIN world_authored_version_identity v ON v.operation_id=? "
+                      + "JOIN world_authored_source_intake s ON s.operation_id=b.intake_operation_id "
+                      + "WHERE wi.id=?";
+              var expectedAssociation =
+                  Objects.requireNonNull(
+                      sql.fetchOne(associationSelect, versionIdentity, allocatedWorldInstanceId),
+                      "V34 historical fixture could not resolve its exact association fields");
+              org.jooq.Record retainedAssociation =
+                  sql.fetchOne(
+                      "SELECT * FROM world_canonical_instance_association "
+                          + "WHERE canonical_game_instance_id = ?",
+                      instance);
+              if (retainedAssociation == null) {
+                int inserted =
+                    sql.execute(
+                        "INSERT INTO world_canonical_instance_association ("
+                            + "schema_version,canonical_game_instance_id,canonical_target_namespace,"
+                            + "canonical_tenant_id,canonical_world_slug,playable_state_namespace_id,"
+                            + "playable_state_scope,public_production,playtest_lifecycle_id,"
+                            + "playtest_state_generation,control_plane_request_id,world_instance_id,"
+                            + "canonical_launch_binding_operation_id,version_identity_operation_id,"
+                            + "canonical_version_id,local_tenant_key,private_game_instance_key,"
+                            + "game_template_id,launch_descriptor_id,local_version_key,script_patch_version,"
+                            + "runtime_flags_json,generation_config_revision,release_bundle_id,"
+                            + "published_release_bundle_ref,version_state_epoch,remap_set_id,"
+                            + "intake_operation_id,intake_request_id,source_operation_id,source_evidence_digest,"
+                            + "intake_request_digest,intake_receipt_digest,descriptor_request_digest,"
+                            + "descriptor_result_digest,release_attestation_digest) "
+                            + associationSelect,
+                        versionIdentity,
+                        allocatedWorldInstanceId);
+                if (inserted != 1) {
+                  throw new IllegalStateException(
+                      "V34 historical fixture failed to retain its schema-1 association");
+                }
+                retainedAssociation =
+                    Objects.requireNonNull(
+                        sql.fetchOne(
+                            "SELECT * FROM world_canonical_instance_association "
+                                + "WHERE canonical_game_instance_id = ?",
+                            instance),
+                        "V34 historical fixture association was not retained");
+              }
+              if (!java.util.Arrays.equals(
+                  expectedAssociation.intoArray(), retainedAssociation.intoArray())) {
+                throw new IllegalStateException(
+                    "V34 historical fixture retry differs from its full retained schema-1 association");
+              }
+              return row.intoMap();
+            }));
+  }
+
+  private static void assertSelector(DSLContext sql, WorldPublishedStartLocationEvidence selector) {
+    if (selector == null) {
+      assertThat(sql.fetchCount(DSL.table(DSL.name("world_canonical_preparation_start_location"))))
+          .isZero();
+      assertThat(
+              sql.fetchSingle("SELECT input_json FROM world_canonical_instance_preparation")
+                  .get(0, String.class))
+          .doesNotContain("worldStartLocationEvidence");
+      return;
+    }
+    var row = sql.fetchSingle("SELECT * FROM world_canonical_preparation_start_location");
+    assertThat(row.get("evidence_bytes", byte[].class)).containsExactly(selector.canonicalBytes());
+    assertThat(row.get("runtime_room_instance_id", Long.class)).isPositive();
+    var receipt =
+        net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence.fromStored(
+            selector.selectorReceiptBytes());
+    assertThat(row.get("room_template_id", UUID.class))
+        .isEqualTo(receipt.startLocation().roomTemplateId());
+  }
+
   private static AuthoredDraftPublishSelectionBinding publicationSelection(
       WorldDraftTopologyCommitPlan plan, String publicationRequest, long freezeEpoch) {
     var binding = plan.binding();
@@ -1187,6 +1311,108 @@ class WorldV1PreparationHistoryPostgresIntegrationTest {
                 null,
                 null,
                 new byte[] {1})));
+  }
+
+  private static ReleaseContent isolatedReleaseContent(
+      CompleteLaunchBindingEvidence launchEvidence) {
+    var release = launchEvidence.releaseAttestation();
+    var world = Objects.requireNonNull(release.worldStartLocationEvidence());
+    var participants =
+        release.participantDigests().stream()
+            .map(
+                participant ->
+                    new Participant(
+                        participant.participantKey(),
+                        participant.scopeValue(),
+                        participant.baseVersionIdPresent() ? participant.baseVersionId() : null,
+                        participant.appliedCommitId(),
+                        participant.contentDigest(),
+                        participant.digestSchemaVersion(),
+                        participant.abilitySchemaDigestPresent()
+                            ? participant.abilitySchemaDigest()
+                            : null,
+                        null,
+                        null))
+            .toList();
+    return new ReleaseContent(
+        release.canonicalTenantId(),
+        release.canonicalVersionId(),
+        release.publishedReleaseBundleRef(),
+        1,
+        switch (release.schemaVersion()) {
+          case AuthoredWorldReleaseAttestationEvidence.SELECTOR_SCHEMA_VERSION -> "v2";
+          case AuthoredWorldReleaseAttestationEvidence.CLOSURE_SELECTOR_SCHEMA_VERSION -> "v3";
+          default ->
+              throw new IllegalArgumentException("Release has no paired terminal content profile");
+        },
+        release.publishWorkflowId(),
+        release.manifestHash(),
+        release.manifestSchemaVersion(),
+        release.artifactDigests(),
+        release.requiredManifestAssetKeys(),
+        participants,
+        release.commandDefinitions(),
+        release.generationConfigRevision(),
+        world);
+  }
+
+  private static void retainHistoricalPublicationTerminal(
+      DSLContext sql,
+      TransactionTemplate write,
+      WorldCanonicalInstancePreparation.Input input,
+      AuthoredDraftPublishSelectionBinding selection) {
+    var world =
+        Objects.requireNonNull(
+            input
+                .completeLaunchBinding()
+                .evidence()
+                .releaseAttestation()
+                .worldStartLocationEvidence());
+    var account =
+        isolatedPublicationAccountBinding(
+            world.originalAccountBindingBytes(), selection, world.request().publicationRequestId());
+    var original = new ByteArrayOutputStream();
+    DraftAuthorizationFenceBinding.frame(original, "game-design-publication-operation/v1");
+    DraftAuthorizationFenceBinding.frame(original, account.canonicalBytes());
+    DraftAuthorizationFenceBinding.frame(original, world.canonicalBytes());
+    var historical = GameDesignPublicationOperationBinding.fromStored(original.toByteArray());
+    assertThat(historical.canonicalBytes()).containsExactly(original.toByteArray());
+    assertThatThrownBy(historical::inventory)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("HISTORICAL_PUBLICATION_INVENTORY_UNAVAILABLE");
+    // The old owner requires its V1017 terminal and PUBLISHED phase before V1018 preparation.
+    // Account/Game Design terminal authority is stipulated; real World source guards stay active.
+    var terminal =
+        new GameDesignPublicationTerminalEvidence(
+            historical.canonicalBytes(),
+            Outcome.PUBLISHED,
+            isolatedReleaseContent(input.completeLaunchBinding().evidence()),
+            input.completeLaunchBinding().evidence().releaseAttestation().versionStateEpoch());
+    var request = WorldPublicationTerminal.Request.fromStored(terminal.canonicalBytes());
+    write.executeWithoutResult(
+        ignored -> {
+          insertPublicationTerminal(sql, request);
+          var attempt =
+              sql.fetchSingle(
+                  "SELECT local_tenant_key,version_id FROM world_design_publication_fence_attempt "
+                      + "WHERE publication_fence=? AND target_namespace=? "
+                      + "AND canonical_tenant_id=? AND canonical_version_id=?",
+                  world.request().publicationFence(),
+                  world.request().targetNamespace(),
+                  world.request().canonicalTenantId(),
+                  world.request().canonicalVersionId());
+          assertThat(
+                  sql.execute(
+                      "UPDATE world_design_publication_fence_owner SET owner_freeze_phase='PUBLISHED' "
+                          + "WHERE target_namespace=? AND canonical_tenant_id=? AND local_tenant_key=? "
+                          + "AND version_id=? AND owner_freeze_phase='FROZEN' AND current_publication_fence=?",
+                      world.request().targetNamespace(),
+                      world.request().canonicalTenantId(),
+                      attempt.get("local_tenant_key", Long.class),
+                      attempt.get("version_id", Long.class),
+                      world.request().publicationFence()))
+              .isEqualTo(1);
+        });
   }
 
   private static byte[] sha256(byte[] bytes) {

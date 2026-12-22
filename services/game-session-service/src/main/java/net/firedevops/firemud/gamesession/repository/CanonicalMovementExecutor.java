@@ -85,9 +85,8 @@ final class CanonicalMovementExecutor {
               var route =
                   world
                       .readRoute(placement, identity.regionId(), direction)
-                      .orElseThrow(
-                          () ->
-                              new IllegalStateException("Exact World movement route unavailable"));
+                      .orElseThrow(() ->
+                          new IllegalStateException("Exact World movement route unavailable"));
               long destination = planDestination.applyAsLong(route);
               if (route.getToRoomInstanceId() != destination) {
                 throw new IllegalStateException(
@@ -165,12 +164,11 @@ final class CanonicalMovementExecutor {
     var receipt =
         world
             .readReceipt(move)
-            .orElseGet(
-                () -> {
-                  roots.requirePendingDispatch(move);
-                  requireCurrentExecutor.run();
-                  return world.commit(move);
-                });
+            .orElseGet(() -> {
+              roots.requirePendingDispatch(move);
+              requireCurrentExecutor.run();
+              return world.commit(move);
+            });
     requireCurrentExecutor.run();
     if (!roots.complete(plan, receipt)) {
       throw new IllegalStateException("Exact World movement receipt did not complete its root");

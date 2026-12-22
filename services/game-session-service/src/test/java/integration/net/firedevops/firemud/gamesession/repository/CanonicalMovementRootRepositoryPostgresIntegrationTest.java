@@ -321,10 +321,9 @@ class CanonicalMovementRootRepositoryPostgresIntegrationTest {
                 new CanonicalMovementRootRepository.WorldReceipt(
                     retainedMove.effectId(), retainedMove.requestDigest(), 102, 5)))
         .isTrue();
-    assertThatThrownBy(
-            () ->
-                repository.reservePickup(
-                    pickup(retainedMove.effectId(), 102, PICKUP_DIGEST, REGION_EPOCH)))
+    assertThatThrownBy(() ->
+            repository.reservePickup(
+                pickup(retainedMove.effectId(), 102, PICKUP_DIGEST, REGION_EPOCH)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("PICKUP root is already retained for MOVE");
 

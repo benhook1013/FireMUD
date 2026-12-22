@@ -38,22 +38,21 @@ final class CanonicalMovementRootRepository {
 
   Optional<Root> reserve(CanonicalMovementPlan plan) {
     requireIndependentCommit();
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          if (!lockCurrentRegion(transaction, plan, plan.executorFence())) return Optional.empty();
-          lockActor(transaction, plan);
-          Optional<Root> retained = find(transaction, plan);
-          if (retained.isPresent()) return retained;
-          if (actorHeld(
-              transaction,
-              plan.tenantId(),
-              plan.gameInstanceId(),
-              plan.namespaceId(),
-              plan.characterId())) return Optional.empty();
-          Record inserted =
-              transaction.fetchOne(
-                  """
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      if (!lockCurrentRegion(transaction, plan, plan.executorFence())) return Optional.empty();
+      lockActor(transaction, plan);
+      Optional<Root> retained = find(transaction, plan);
+      if (retained.isPresent()) return retained;
+      if (actorHeld(
+          transaction,
+          plan.tenantId(),
+          plan.gameInstanceId(),
+          plan.namespaceId(),
+          plan.characterId())) return Optional.empty();
+      Record inserted =
+          transaction.fetchOne(
+              """
               INSERT INTO game_session_movement_root
                   (tenant_id, game_instance_id, command_id, plan_ordinal, namespace_id,
                    playable_state_scope, character_id, region_id, region_epoch, executor_fence,
@@ -62,105 +61,103 @@ final class CanonicalMovementRootRepository {
               ON CONFLICT (tenant_id, game_instance_id, command_id, plan_ordinal) DO NOTHING
               RETURNING effect_id
               """,
-                  plan.tenantId(),
-                  plan.gameInstanceId(),
-                  plan.commandId(),
-                  CanonicalMovementPlan.PLAN_ORDINAL,
-                  plan.namespaceId(),
-                  plan.playableStateScope(),
-                  plan.characterId(),
-                  plan.regionId(),
-                  plan.regionEpoch(),
-                  plan.executorFence(),
-                  CanonicalMovementPlan.MANIFEST_VERSION,
-                  CanonicalMovementPlan.SERIALIZER,
-                  plan.bytes(),
-                  plan.digest());
-          if (inserted != null) {
-            UUID effectId = inserted.get(0, UUID.class);
-            lockEffect(transaction, plan.tenantId(), plan.gameInstanceId(), effectId);
-            if (transaction.fetchOne(
-                    """
-                    SELECT 1 FROM game_session_pickup_barrier
-                    WHERE tenant_id = ? AND game_instance_id = ? AND effect_id = ?
-                    """,
-                    plan.tenantId(),
-                    plan.gameInstanceId(),
-                    effectId)
-                != null) {
-              throw new IllegalStateException("MOVE root is already retained for PICKUP");
-            }
-          }
-          return find(transaction, plan);
-        });
+              plan.tenantId(),
+              plan.gameInstanceId(),
+              plan.commandId(),
+              CanonicalMovementPlan.PLAN_ORDINAL,
+              plan.namespaceId(),
+              plan.playableStateScope(),
+              plan.characterId(),
+              plan.regionId(),
+              plan.regionEpoch(),
+              plan.executorFence(),
+              CanonicalMovementPlan.MANIFEST_VERSION,
+              CanonicalMovementPlan.SERIALIZER,
+              plan.bytes(),
+              plan.digest());
+      if (inserted != null) {
+        UUID effectId = inserted.get(0, UUID.class);
+        lockEffect(transaction, plan.tenantId(), plan.gameInstanceId(), effectId);
+        if (transaction.fetchOne(
+                """
+                SELECT 1 FROM game_session_pickup_barrier
+                WHERE tenant_id = ? AND game_instance_id = ? AND effect_id = ?
+                """,
+                plan.tenantId(),
+                plan.gameInstanceId(),
+                effectId)
+            != null) {
+          throw new IllegalStateException("MOVE root is already retained for PICKUP");
+        }
+      }
+      return find(transaction, plan);
+    });
   }
 
   /** Reserves the existing root before reading the actor's current World location. */
   Optional<RetainedPickup> reservePickup(PickupReservation pickup) {
     requireIndependentCommit();
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          if (!lockCurrentRegion(transaction, pickup, pickup.executorFence())) {
-            return Optional.empty();
-          }
-          lockActor(transaction, pickup);
-          Optional<RetainedPickup> retained = findPickup(transaction, pickup);
-          if (retained.isPresent()) return retained;
-          if (actorHeld(
-              transaction,
-              pickup.tenantId(),
-              pickup.gameInstanceId(),
-              pickup.namespaceId(),
-              pickup.characterId())) return Optional.empty();
-          lockEffect(transaction, pickup.tenantId(), pickup.gameInstanceId(), pickup.effectId());
-          if (transaction.fetchOne(
-                  """
-                  SELECT 1 FROM game_session_movement_root
-                  WHERE tenant_id = ? AND game_instance_id = ? AND effect_id = ?
-                  """,
-                  pickup.tenantId(),
-                  pickup.gameInstanceId(),
-                  pickup.effectId())
-              != null) {
-            throw new IllegalStateException("PICKUP root is already retained for MOVE");
-          }
-          transaction.execute(
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      if (!lockCurrentRegion(transaction, pickup, pickup.executorFence())) {
+        return Optional.empty();
+      }
+      lockActor(transaction, pickup);
+      Optional<RetainedPickup> retained = findPickup(transaction, pickup);
+      if (retained.isPresent()) return retained;
+      if (actorHeld(
+          transaction,
+          pickup.tenantId(),
+          pickup.gameInstanceId(),
+          pickup.namespaceId(),
+          pickup.characterId())) return Optional.empty();
+      lockEffect(transaction, pickup.tenantId(), pickup.gameInstanceId(), pickup.effectId());
+      if (transaction.fetchOne(
               """
-              INSERT INTO game_session_pickup_barrier
-                  (tenant_id, game_instance_id, effect_id, request_digest, namespace_id,
-                   playable_state_scope, character_id, actor_entity_id, room_instance_id,
-                   region_id, region_epoch, executor_fence)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT (tenant_id, game_instance_id, effect_id) DO NOTHING
+              SELECT 1 FROM game_session_movement_root
+              WHERE tenant_id = ? AND game_instance_id = ? AND effect_id = ?
               """,
               pickup.tenantId(),
               pickup.gameInstanceId(),
-              pickup.effectId(),
-              pickup.requestDigest(),
-              pickup.namespaceId(),
-              pickup.playableStateScope(),
-              pickup.characterId(),
-              pickup.actorEntityId(),
-              pickup.roomInstanceId(),
-              pickup.regionId(),
-              pickup.regionEpoch(),
-              pickup.executorFence());
-          return findPickup(transaction, pickup);
-        });
+              pickup.effectId())
+          != null) {
+        throw new IllegalStateException("PICKUP root is already retained for MOVE");
+      }
+      transaction.execute(
+          """
+          INSERT INTO game_session_pickup_barrier
+              (tenant_id, game_instance_id, effect_id, request_digest, namespace_id,
+               playable_state_scope, character_id, actor_entity_id, room_instance_id,
+               region_id, region_epoch, executor_fence)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (tenant_id, game_instance_id, effect_id) DO NOTHING
+          """,
+          pickup.tenantId(),
+          pickup.gameInstanceId(),
+          pickup.effectId(),
+          pickup.requestDigest(),
+          pickup.namespaceId(),
+          pickup.playableStateScope(),
+          pickup.characterId(),
+          pickup.actorEntityId(),
+          pickup.roomInstanceId(),
+          pickup.regionId(),
+          pickup.regionEpoch(),
+          pickup.executorFence());
+      return findPickup(transaction, pickup);
+    });
   }
 
   /** Reads the original reservation for reconciliation under a verified current fence. */
   Optional<RetainedPickup> readRetainedPickupUnderFence(
       PickupReservation pickup, long currentFence) {
     requireIndependentCommit();
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          if (!lockCurrentRegion(transaction, pickup, currentFence)) return Optional.empty();
-          lockActor(transaction, pickup);
-          return findPickup(transaction, pickup);
-        });
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      if (!lockCurrentRegion(transaction, pickup, currentFence)) return Optional.empty();
+      lockActor(transaction, pickup);
+      return findPickup(transaction, pickup);
+    });
   }
 
   /** Caller must supply terminal evidence verified against the authenticated Entity owner. */
@@ -175,28 +172,27 @@ final class CanonicalMovementRootRepository {
       PickupReservation pickup, PickupTerminalReceipt receipt, long currentFence) {
     requireIndependentCommit();
     if (!pickup.equals(receipt.reservation())) return false;
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          if (!lockCurrentRegion(transaction, pickup, currentFence)) return false;
-          lockActor(transaction, pickup);
-          var retained = findPickup(transaction, pickup).orElse(null);
-          if (retained == null) return false;
-          if (retained.terminal() != null) return retained.terminal().equals(receipt);
-          return transaction.execute(
-                  """
-                  UPDATE game_session_pickup_barrier
-                  SET settled_at = clock_timestamp(), outcome = ?, entity_receipt_digest = ?
-                  WHERE tenant_id = ? AND game_instance_id = ? AND effect_id = ?
-                    AND settled_at IS NULL
-                  """,
-                  receipt.outcome().name(),
-                  receipt.entityReceiptDigest(),
-                  pickup.tenantId(),
-                  pickup.gameInstanceId(),
-                  pickup.effectId())
-              == 1;
-        });
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      if (!lockCurrentRegion(transaction, pickup, currentFence)) return false;
+      lockActor(transaction, pickup);
+      var retained = findPickup(transaction, pickup).orElse(null);
+      if (retained == null) return false;
+      if (retained.terminal() != null) return retained.terminal().equals(receipt);
+      return transaction.execute(
+              """
+              UPDATE game_session_pickup_barrier
+              SET settled_at = clock_timestamp(), outcome = ?, entity_receipt_digest = ?
+              WHERE tenant_id = ? AND game_instance_id = ? AND effect_id = ?
+                AND settled_at IS NULL
+              """,
+              receipt.outcome().name(),
+              receipt.entityReceiptDigest(),
+              pickup.tenantId(),
+              pickup.gameInstanceId(),
+              pickup.effectId())
+          == 1;
+    });
   }
 
   private static Optional<RetainedPickup> findPickup(
@@ -256,37 +252,35 @@ final class CanonicalMovementRootRepository {
         || !plan.digest().equals(receipt.requestDigest())) {
       return false;
     }
-    return dsl.transactionResult(
-        configuration -> {
-          DSLContext transaction = DSL.using(configuration);
-          if (!lockCurrentRegion(transaction, plan, currentFence)) return false;
-          lockActor(transaction, plan);
-          Optional<Root> retained = find(transaction, plan);
-          Root root = retained.orElse(null);
-          if (root == null || !root.effectId().equals(receipt.effectId())) {
-            return false;
-          }
-          if (root.applied()) return true;
-          return transaction.execute(
-                  """
-                  UPDATE game_session_movement_root
-                  SET applied_at = clock_timestamp()
-                  WHERE effect_id = ? AND applied_at IS NULL
-                  """,
-                  receipt.effectId())
-              == 1;
-        });
+    return dsl.transactionResult(configuration -> {
+      DSLContext transaction = DSL.using(configuration);
+      if (!lockCurrentRegion(transaction, plan, currentFence)) return false;
+      lockActor(transaction, plan);
+      Optional<Root> retained = find(transaction, plan);
+      Root root = retained.orElse(null);
+      if (root == null || !root.effectId().equals(receipt.effectId())) {
+        return false;
+      }
+      if (root.applied()) return true;
+      return transaction.execute(
+              """
+              UPDATE game_session_movement_root
+              SET applied_at = clock_timestamp()
+              WHERE effect_id = ? AND applied_at IS NULL
+              """,
+              receipt.effectId())
+          == 1;
+    });
   }
 
   private static Optional<Root> find(DSLContext transaction, CanonicalMovementPlan plan) {
     return find(transaction, CommandActor.of(plan))
-        .map(
-            retained -> {
-              if (!retained.plan().equals(plan)) {
-                throw conflictingPlan();
-              }
-              return retained.root();
-            });
+        .map(retained -> {
+          if (!retained.plan().equals(plan)) {
+            throw conflictingPlan();
+          }
+          return retained.root();
+        });
   }
 
   private static Optional<RetainedMove> find(DSLContext transaction, CommandActor command) {

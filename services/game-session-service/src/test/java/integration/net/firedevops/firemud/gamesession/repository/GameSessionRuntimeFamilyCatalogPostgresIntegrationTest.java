@@ -1476,18 +1476,16 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
       var current = f.owner().capture(request());
       assertThat(current.catalog().catalogEpoch()).isEqualTo(25);
       assertThat(current.catalog().schemaFacts())
-          .anyMatch(
-              fact ->
-                  fact.kind() == FactKind.COLUMN
-                      && fact.identity()
-                          .equals(
-                              "game_session_canonical_binding_region_bridge_obligation.movement_placement_request"))
-          .anyMatch(
-              fact ->
-                  fact.kind() == FactKind.TRIGGER
-                      && fact.identity()
-                          .equals(
-                              "game_session_canonical_binding_region_bridge_obligation.gs_movement_placement_request_retained"));
+          .anyMatch(fact ->
+              fact.kind() == FactKind.COLUMN
+                  && fact.identity()
+                      .equals(
+                          "game_session_canonical_binding_region_bridge_obligation.movement_placement_request"))
+          .anyMatch(fact ->
+              fact.kind() == FactKind.TRIGGER
+                  && fact.identity()
+                      .equals(
+                          "game_session_canonical_binding_region_bridge_obligation.gs_movement_placement_request_retained"));
       assertThat(f.owner().readExact(current.request())).isEqualTo(current);
       migration(f.source, f.schema, f.history, "1076").validate();
     }
