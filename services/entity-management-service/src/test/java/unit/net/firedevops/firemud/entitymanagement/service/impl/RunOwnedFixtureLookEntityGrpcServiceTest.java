@@ -146,6 +146,48 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
     verifyNoInteractions(dsl, transactions);
   }
 
+  @Test
+  void changedValidFixtureSealAfterGroundReadRefuses(@TempDir Path dir) throws IOException {
+    var qualified = groundFixture(dir, true);
+    Path capability = dir.resolve("capability.json");
+    Path receipt = dir.resolve("receipt.json");
+    var wire =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseCapability(Files.readAllBytes(capability));
+    var original =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
+            Files.readAllBytes(receipt), wire);
+    String changedReceipt =
+        RunOwnedInitialAdmissionFixtureWireTestData.changedVersionObservationSourceReceiptJson();
+    var changed =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
+            changedReceipt.getBytes(java.nio.charset.StandardCharsets.UTF_8), wire);
+    assertThat(changed.creationEvidence()).isEqualTo(original.creationEvidence());
+    assertThat(changed.fixturePolicySeal()).isNotEqualTo(original.fixturePolicySeal());
+
+    String game = qualified.request().getRoom().getGameInstanceId();
+    when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+    when(dsl.fetchValue(
+            any(String.class),
+            org.mockito.ArgumentMatchers.eq(game),
+            org.mockito.ArgumentMatchers.eq(game),
+            org.mockito.ArgumentMatchers.eq(game),
+            org.mockito.ArgumentMatchers.eq(game)))
+        .thenAnswer(ignored -> {
+          Files.writeString(receipt, changedReceipt);
+          return false;
+        });
+    var result = new Result();
+    runAs(
+        "game-logic-service",
+        "dev",
+        () -> qualified.service().readRunOwnedFixtureGround(qualified.request(), result));
+
+    verify(dsl).execute("SET LOCAL statement_timeout = '1000ms'");
+    assertThat(result.failure).isEqualTo(Status.Code.FAILED_PRECONDITION);
+    assertThat(result.response).isNull();
+    assertThat(result.completed).isFalse();
+  }
+
   private GroundFixture groundFixture(Path dir, boolean sameProvenance) throws IOException {
     Path capability =
         Files.writeString(

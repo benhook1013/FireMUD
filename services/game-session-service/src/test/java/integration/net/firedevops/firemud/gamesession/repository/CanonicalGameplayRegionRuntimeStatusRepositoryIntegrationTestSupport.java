@@ -1468,10 +1468,8 @@ abstract class CanonicalGameplayRegionRuntimeStatusRepositoryIntegrationTestSupp
 
     byte[] physicalExecutionKey(OriginalNewCapacityExecution original, String tag) {
       return ascii(
-          "session:game:capacity-execution:{"
-              + tag
-              + "}:"
-              + original.request().admissionAttemptId());
+          CanonicalGameplaySessionRedisKeys.capacityExecution(
+              tag, original.request().admissionAttemptId()));
     }
 
     void rawReplaceOwner(String owner, String correlation) {

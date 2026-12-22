@@ -178,6 +178,49 @@ class AccountServiceImplTest {
   }
 
   @Test
+  void guardedControlUiLookupRechecksAfterAccountAndOtpLocksBeforeCredentialWork() {
+    Account account = new Account();
+    account.setId(9L);
+    setPersistedAuthenticationIdentity(account);
+    account.setEmail("owner@example.test");
+    account.setUsername("owner");
+    account.setLoginAuthModes("EMAIL_OTP");
+    var challenge =
+        org.mockito.Mockito.mock(
+            net.firedevops.firemud.accountservice.entity.AccountEmailLoginChallenge.class);
+    when(accountRepository.findByEmail("owner@example.test")).thenReturn(Optional.of(account));
+    when(accountRepository.findByIdForUpdate(9L)).thenReturn(Optional.of(account));
+    when(accountEmailLoginChallengeRepository.findByAccountId(9L))
+        .thenReturn(Optional.of(challenge));
+    var admission = org.mockito.Mockito.mock(Runnable.class);
+    var refusal = new IllegalStateException("Synthetic admission expired");
+    org.mockito.Mockito.doThrow(refusal).when(admission).run();
+    TransactionSynchronizationManager.setActualTransactionActive(true);
+    try {
+      var failure =
+          assertThrows(
+              IllegalStateException.class,
+              () ->
+                  service.authenticateControlUiPrimaryIdentity(
+                      "  Owner@Example.Test  ", "unused-fixture-secret", admission));
+      assertSame(refusal, failure);
+      var ordered =
+          org.mockito.Mockito.inOrder(
+              accountRepository, accountEmailLoginChallengeRepository, admission);
+      ordered.verify(accountRepository).findByEmail("owner@example.test");
+      ordered.verify(accountRepository).findByIdForUpdate(9L);
+      ordered.verify(accountEmailLoginChallengeRepository).lockAccountChallenge(9L);
+      ordered.verify(accountEmailLoginChallengeRepository).findByAccountId(9L);
+      ordered.verify(admission).run();
+      // Not even the challenge hash or expiry has been inspected before refusal.
+      verifyNoInteractions(challenge);
+      org.mockito.Mockito.verifyNoMoreInteractions(accountEmailLoginChallengeRepository);
+    } finally {
+      TransactionSynchronizationManager.clear();
+    }
+  }
+
+  @Test
   void legacyControlUiLookupStillUsesTheOrdinaryUsernameFallback() {
     TransactionSynchronizationManager.setActualTransactionActive(true);
     try {
