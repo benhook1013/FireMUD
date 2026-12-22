@@ -1844,11 +1844,11 @@ def main() -> int:
     if (
         len(pip_rebase_rules) != 1
         or pip_rebase_rules[0].get("rangeStrategy") != "update-lockfile"
-        or pip_rebase_rules[0].get("rebaseWhen") != "behind-base-branch"
+        or pip_rebase_rules[0].get("rebaseWhen") != "conflicted"
         or renovate.get("pip-compile", {}).get("managerFilePatterns")
         != ["/^config\\/(?:docs\\/requirements|python\\/(?:ci|smoke|yaml)-requirements)\\.txt$/"]
     ):
-        fail("Renovate hashed Python requirements must refresh behind-base branches")
+        fail("Renovate hashed Python requirements must refresh with the weekly update when the branch conflicts")
     custom_managers = renovate.get("customManagers", [])
     if len(custom_managers) != 23:
         fail("Renovate must define workflow authorities, local Velero pins, bounded runtime images, and BSR Java generators")
