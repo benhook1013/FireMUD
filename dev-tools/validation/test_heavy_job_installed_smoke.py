@@ -3,10 +3,10 @@
 import ast
 import importlib.util
 import os
-from pathlib import Path
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "hosted/account-bootstrap/installed-smoke/run_installed_smoke.py"
@@ -103,8 +103,8 @@ class InstalledSmokeQueue(unittest.TestCase):
                 patch.object(smoke, "qualify_installed_smoke") as qualify,
             ):
                 events = []
-                verifier.side_effect = lambda *args, **kwargs: events.append("verify")
-                qualify.side_effect = lambda *args: events.append("qualify")
+                verifier.side_effect = lambda *args, events=events, **kwargs: events.append("verify")
+                qualify.side_effect = lambda *args, events=events: events.append("qualify")
                 smoke.main()
                 verifier.assert_called_once_with(
                     [sys.executable, "/synthetic/repo/dev-tools/validation/gradle-run-supervisor.py",
@@ -156,9 +156,9 @@ class InstalledSmokeQueue(unittest.TestCase):
             checkout.assert_not_called()
             resume.assert_called_once_with(Path("/synthetic/run"))
             verify.assert_called_once_with(Path("/synthetic/run"))
-            with patch.object(sys, "argv", [str(SCRIPT), *ARGS]):
-                with self.assertRaisesRegex(ValueError, "exact CI checkout"):
-                    smoke.main()
+            with (patch.object(sys, "argv", [str(SCRIPT), *ARGS]),
+                  self.assertRaisesRegex(ValueError, "exact CI checkout")):
+                smoke.main()
             queue.assert_not_called()
             qualify.assert_not_called()
 
@@ -178,7 +178,7 @@ class InstalledSmokeQueue(unittest.TestCase):
         )
         code = "import os, re, shutil, subprocess, sys; from pathlib import Path\n"
         code += f"__file__ = {str(SCRIPT)!r}\n" + ast.unparse(helper) + "\nmaybe_queue_heavy_job(Path('/synthetic/repo'))\n"
-        result = subprocess.run([sys.executable, "-c", code, *ARGS], env=env, pass_fds=(fd,),
+        result = subprocess.run([sys.executable, "-c", code, *ARGS], check=False, env=env, pass_fds=(fd,),
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertEqual(result.stdout.split(bytes([0]))[:-1],

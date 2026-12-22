@@ -37,13 +37,13 @@ queue_prefix="$TMP_DIR/fake-heavy --require-limit"
 queue_env=(env -u CI -u FIREMUD_LOCAL_RESOURCE_SESSION_FD
   HEAVY_JOB_RUNNER="$queue_prefix" QUEUE_FIXTURE_REFUSE=1)
 queue_status=0
-"${queue_env[@]}" bash "$LOCKED_RUNNER" --resource-session bash -c 'two words * $HOME' || queue_status=$?
+"${queue_env[@]}" bash "$LOCKED_RUNNER" --resource-session bash -c "two words * \$HOME" || queue_status=$?
 [[ "$queue_status" == 75 && ! -d "$FIXTURE_ROOT/.gradle" ]]
 mapfile -d '' -t queued_args < "$QUEUE_FIXTURE_LOG"
 [[ "${#queued_args[@]}" == 6 &&
    "${queued_args[0]}" == bash && "${queued_args[1]}" == "$LOCKED_RUNNER" &&
    "${queued_args[2]}" == --resource-session && "${queued_args[3]}" == bash &&
-   "${queued_args[4]}" == -c && "${queued_args[5]}" == 'two words * $HOME' ]]
+   "${queued_args[4]}" == -c && "${queued_args[5]}" == "two words * \$HOME" ]]
 rm "$QUEUE_FIXTURE_LOG"
 usage_status=0
 "${queue_env[@]}" bash "$LOCKED_RUNNER" --help >/dev/null 2>&1 || usage_status=$?
@@ -53,7 +53,7 @@ usage_status=0
 
 # Test the shared helper in isolation so CI and session guards cannot invoke
 # even the synthetic runner. The real supervisor still validates inherited FDs.
-helper_skip='source "$1"; firemud_maybe_queue_heavy_job false; echo skipped'
+helper_skip="source \"\$1\"; firemud_maybe_queue_heavy_job false; echo skipped"
 for ci in true TRUE 1; do
   [[ "$(env -u FIREMUD_LOCAL_RESOURCE_SESSION_FD CI="$ci" HEAVY_JOB_RUNNER="$queue_prefix" \
     bash -eu -c "$helper_skip" fixture "$QUEUE_HELPER")" == skipped ]]
@@ -65,12 +65,12 @@ for runner in '' '   ' "$TMP_DIR/missing-heavy --require-limit"; do
     bash -eu -c "$helper_skip" fixture "$QUEUE_HELPER")" == skipped ]]
 done
 [[ ! -e "$QUEUE_FIXTURE_LOG" ]]
-nested='source "$1"; [[ ! ${HEAVY_JOB_RUNNER+x} ]]; firemud_maybe_queue_heavy_job false; printf "%s\n" "$2"'
+nested="source \"\$1\"; [[ ! \${HEAVY_JOB_RUNNER+x} ]]; firemud_maybe_queue_heavy_job false; printf \"%s\\n\" \"\$2\""
 # Literal newline and tab separators must not silently discard queue flags.
 queue_multiline_prefix="$TMP_DIR/fake-heavy"$'\n\t--require-limit\t '
 [[ "$(env -u CI -u FIREMUD_LOCAL_RESOURCE_SESSION_FD -u QUEUE_FIXTURE_REFUSE HEAVY_JOB_RUNNER="$queue_multiline_prefix" \
-  bash -eu -c 'IFS=,; source "$1"; firemud_maybe_queue_heavy_job bash -eu -c "$2" fixture "$1" "$3"' \
-  fixture "$QUEUE_HELPER" "$nested" 'two words * $HOME')" == 'two words * $HOME' ]]
+  bash -eu -c "IFS=,; source \"\$1\"; firemud_maybe_queue_heavy_job bash -eu -c \"\$2\" fixture \"\$1\" \"\$3\"" \
+  fixture "$QUEUE_HELPER" "$nested" "two words * \$HOME")" == "two words * \$HOME" ]]
 
 # Direct smoke entrypoints use the same queue helper; all heavy commands are fake.
 python3 "$ROOT_DIR/dev-tools/validation/test_heavy_job_direct_entrypoints.py"

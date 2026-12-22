@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Offline direct-entrypoint contract. Every first heavy operation is a stub."""
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 DEV_TOOLS = Path(__file__).resolve().parents[1]
 CASES = (
@@ -63,7 +63,7 @@ exit 42
         for log in (self.queue_log, self.work_log):
             log.write_bytes(b"")
         command = ["bash", str(self.dev_tools / relative), *args]
-        result = subprocess.run(command, env={**self.env, **additions}, cwd=self.root,
+        result = subprocess.run(command, check=False, env={**self.env, **additions}, cwd=self.root,
                                 capture_output=True, text=True, timeout=10)
         return result, command, self.queue_log.read_bytes(), self.work_log.read_text()
 
