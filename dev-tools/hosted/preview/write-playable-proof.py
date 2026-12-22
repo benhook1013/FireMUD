@@ -291,6 +291,11 @@ def _validate_pods(
     envelope_kind = pod_list.get("kind")
     if envelope_kind not in ("PodList", "List") or not isinstance(pod_list.get("items"), list):
         fail("pod input must be a Kubernetes Pod List")
+    list_metadata = _mapping(pod_list.get("metadata", {}), "Pod list metadata")
+    continuation = list_metadata.get("continue", "")
+    remaining = list_metadata.get("remainingItemCount", 0)
+    if continuation != "" or type(remaining) is not int or remaining != 0:
+        fail("pod list is not complete")
     if len(pod_list["items"]) > MAX_APP_PODS:
         fail("pod list exceeds the bounded item limit")
 

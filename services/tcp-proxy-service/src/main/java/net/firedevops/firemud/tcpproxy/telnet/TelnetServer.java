@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
+import net.firedevops.firemud.common.grpc.TlsServerCredentialCheck;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.tcpproxy.health.GatewayGameplayReadinessProbe;
 import net.firedevops.firemud.tcpproxy.service.TcpProxyEventService;
@@ -337,6 +338,7 @@ public final class TelnetServer {
             "TCP proxy Telnet TLS certificate and key resolve to different Secret generations");
       }
 
+      TlsServerCredentialCheck.requireUsable(certificateSnapshot, privateKeySnapshot);
       SslContext candidate =
           SslContextBuilder.forServer(certificateSnapshot.toFile(), privateKeySnapshot.toFile())
               .build();

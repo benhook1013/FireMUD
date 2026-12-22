@@ -29,6 +29,7 @@ import java.util.function.BooleanSupplier;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSessionContext;
 import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
+import net.firedevops.firemud.common.grpc.TlsServerCredentialCheck;
 import net.firedevops.firemud.springcloudgateway.filter.TcpProxyTrustPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -174,6 +175,7 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
     snapshot.requireConsistentCertificateKeyGeneration();
     File certificate = requiredFile(snapshot.certificate.readPath.toString(), "certificate chain");
     File privateKey = requiredFile(snapshot.privateKey.readPath.toString(), "private key");
+    TlsServerCredentialCheck.requireUsable(certificate.toPath(), privateKey.toPath());
     SslContextBuilder builder = SslContextBuilder.forServer(certificate, privateKey);
     if (trustPolicy.requiresClientCertificate()) {
       File clientCa = requiredFile(snapshot.clientCa.readPath.toString(), "trusted client CA");

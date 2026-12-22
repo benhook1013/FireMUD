@@ -54,8 +54,8 @@ class ScriptDesignDigestServiceImplTest {
     var alpha = snapshotDefinition("alpha", 1L, "patch-1");
     for (var invalid :
         List.of(
-            snapshotDefinition("alpha", 2L, "patch-1"),
-            snapshotDefinition("alpha", 1L, "other"),
+            snapshotDefinition("foreign-version", 2L, "patch-1"),
+            snapshotDefinition("foreign-patch", 1L, "other"),
             alpha)) {
       assertThrows(
           IllegalArgumentException.class,
