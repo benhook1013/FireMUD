@@ -136,12 +136,12 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(function("world_guard_graph_application()")).isEqualTo(freshGuardBeforeUpgrade);
     assertThat(catalogFacts())
         .startsWith(catalogBeforeUpgrade.substring(0, catalogBeforeUpgrade.length() - 1));
-    assertCatalogSeal(dsl, 19);
+    assertCatalogSeal(dsl, 20);
     String freshSchema =
         "world_existing_region_fresh_" + UUID.randomUUID().toString().replace("-", "");
     var fresh = source(freshSchema);
     migration(fresh, freshSchema, null).migrate();
-    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 19);
+    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 20);
   }
 
   @Test
@@ -153,7 +153,7 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var transaction = new TransactionTemplate(new DataSourceTransactionManager(isolated));
     List<String> inherited = List.of("1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6");
 
-    for (String frontier : List.of("1070.6", "1071", "1072", "1076", "1078")) {
+    for (String frontier : List.of("1070.6", "1071", "1072", "1076", "1077", "1078")) {
       migration(isolated, schema, frontier).migrate();
       assertThat(
               one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))

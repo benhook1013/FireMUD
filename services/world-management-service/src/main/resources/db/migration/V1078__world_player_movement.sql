@@ -198,14 +198,14 @@ VALUES ('world_player_movement_receipt', 'world_player_movement_receipt', 'AUDIT
 DO $migration$
 DECLARE
     original TEXT;
-    anchor TEXT := $anchor$AND script='V1076__world_fixture_activation_execution_manifest.sql' AND success);$anchor$;
+    anchor TEXT := $anchor$AND script='V1077__world_fixture_activation_savepoint_commit.sql' AND success);$anchor$;
 BEGIN
     SELECT pg_get_functiondef('"${serviceSchema}".world_runtime_family_catalog_installed()'::REGPROCEDURE)
         INTO STRICT original;
     IF (length(original)-length(replace(original,anchor,'')))/length(anchor)<>1 THEN
-        RAISE EXCEPTION 'Expected exact V1076 catalog installation guard';
+        RAISE EXCEPTION 'Expected exact V1077 catalog installation guard';
     END IF;
-    EXECUTE replace(original,anchor,$replacement$AND script='V1076__world_fixture_activation_execution_manifest.sql' AND success)
+    EXECUTE replace(original,anchor,$replacement$AND script='V1077__world_fixture_activation_savepoint_commit.sql' AND success)
     AND EXISTS (SELECT 1 FROM "${flyway:table}" WHERE version='1078'
         AND script='V1078__world_player_movement.sql' AND success);$replacement$);
 END;
@@ -214,14 +214,14 @@ $migration$;
 DO $migration$
 DECLARE
     original TEXT;
-    anchor TEXT := $anchor$SELECT 'MIGRATION','catalog-installation:1076','V1076__world_fixture_activation_execution_manifest.sql'$anchor$;
-    history TEXT := $history$AND version IS DISTINCT FROM '1076'$history$;
+    anchor TEXT := $anchor$SELECT 'MIGRATION','catalog-installation:1077','V1077__world_fixture_activation_savepoint_commit.sql'$anchor$;
+    history TEXT := $history$AND version IS DISTINCT FROM '1077'$history$;
 BEGIN
     SELECT pg_get_functiondef('"${serviceSchema}".world_runtime_family_catalog_bytes(bigint)'::REGPROCEDURE)
         INTO STRICT original;
     IF (length(original)-length(replace(original,anchor,'')))/length(anchor)<>1
         OR (length(original)-length(replace(original,history,'')))/length(history)<>1 THEN
-        RAISE EXCEPTION 'Expected exact V1076 catalog migration fact and history exclusion';
+        RAISE EXCEPTION 'Expected exact V1077 catalog migration fact and history exclusion';
     END IF;
     original := replace(original,history,history || $replacement$ AND version IS DISTINCT FROM '1078'$replacement$);
     original := replace(original,anchor,anchor || $replacement$

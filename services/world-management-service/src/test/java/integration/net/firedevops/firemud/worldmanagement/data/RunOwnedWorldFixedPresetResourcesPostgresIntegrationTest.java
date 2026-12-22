@@ -392,7 +392,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                     "SELECT catalog_epoch FROM world_runtime_family_catalog_epoch"
                         + " ORDER BY catalog_epoch")
                 .getValues(0, Long.class))
-        .containsExactlyElementsOf(LongStream.rangeClosed(1, 19).boxed().toList());
+        .containsExactlyElementsOf(LongStream.rangeClosed(1, 20).boxed().toList());
     assertThat(dsl.fetchCount(DSL.table("world_player_movement_receipt"))).isZero();
   }
 
@@ -2838,6 +2838,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1074");
     versions.add("1075");
     versions.add("1076");
+    versions.add("1077");
     versions.add("1078");
     return List.copyOf(versions);
   }
