@@ -15,7 +15,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.publication.PublicationDigestRequestBinding;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
@@ -1121,10 +1121,11 @@ class WorldManagementGrpcServiceTest {
         readGuard);
   }
 
-  private static <T> void assertTransportDenied(Consumer<StreamObserver<T>> call) {
+  private static <Q, T> void assertTransportDenied(
+      BiConsumer<Q, StreamObserver<T>> method, Q request) {
     @SuppressWarnings("unchecked")
     StreamObserver<T> observer = Mockito.mock(StreamObserver.class);
-    call.accept(observer);
+    method.accept(request, observer);
     ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
     Mockito.verify(observer).onError(failure.capture());
     assertEquals(Status.Code.PERMISSION_DENIED, Status.fromThrowable(failure.getValue()).getCode());
@@ -1135,18 +1136,16 @@ class WorldManagementGrpcServiceTest {
       WorldManagementGrpcService service, GrpcPeerIdentity caller) {
     Runnable assertDenied =
         () -> {
-          assertTransportDenied(observer ->
-              service.prepareWorldInstance(
-                  PrepareWorldInstanceRequest.getDefaultInstance(), observer));
-          assertTransportDenied(observer ->
-              service.activatePreparedWorldInstance(
-                  ActivatePreparedWorldInstanceRequest.getDefaultInstance(), observer));
-          assertTransportDenied(observer ->
-              service.failPreparedWorldInstance(
-                  FailPreparedWorldInstanceRequest.getDefaultInstance(), observer));
-          assertTransportDenied(observer ->
-              service.terminateWorldInstance(
-                  TerminateWorldInstanceRequest.getDefaultInstance(), observer));
+          assertTransportDenied(
+              service::prepareWorldInstance, PrepareWorldInstanceRequest.getDefaultInstance());
+          assertTransportDenied(
+              service::activatePreparedWorldInstance,
+              ActivatePreparedWorldInstanceRequest.getDefaultInstance());
+          assertTransportDenied(
+              service::failPreparedWorldInstance,
+              FailPreparedWorldInstanceRequest.getDefaultInstance());
+          assertTransportDenied(
+              service::terminateWorldInstance, TerminateWorldInstanceRequest.getDefaultInstance());
         };
     if (caller == null) {
       assertDenied.run();
