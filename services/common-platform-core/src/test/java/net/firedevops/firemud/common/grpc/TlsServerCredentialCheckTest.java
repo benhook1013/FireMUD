@@ -13,9 +13,11 @@ import java.security.cert.CertificateNotYetValidException;
 import java.time.Duration;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki.ServerLeafKeyUsage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class TlsServerCredentialCheckTest {
@@ -159,6 +161,62 @@ class TlsServerCredentialCheckTest {
     SSLException failure =
         assertThrows(
             SSLException.class, () -> TlsServerCredentialCheck.requireUsable(misordered, key));
+    assertEquals(
+        "TLS server certificate and private key are not a usable pair", failure.getMessage());
+    assertNotNull(failure.getCause());
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = ServerLeafKeyUsage.class,
+      names = {"ABSENT", "SIGNATURE_ONLY"})
+  void acceptsUnrestrictedOrSigningLeafKeyUsage(ServerLeafKeyUsage usage, @TempDir Path directory)
+      throws Exception {
+    var credentials =
+        LoopbackMtlsTestPki.serverChainProperties(
+            directory, Duration.ofDays(-1), Duration.ofDays(1), Duration.ofDays(3), usage, false);
+    assertDoesNotThrow(() ->
+        TlsServerCredentialCheck.requireUsable(
+            Path.of(credentials.getCertChain()), Path.of(credentials.getPrivateKey())));
+  }
+
+  @Test
+  void rejectsCertificateSigningOnlyEvenWithServerAuth(@TempDir Path directory) throws Exception {
+    var credentials =
+        LoopbackMtlsTestPki.serverChainProperties(
+            directory,
+            Duration.ofDays(-1),
+            Duration.ofDays(1),
+            Duration.ofDays(3),
+            ServerLeafKeyUsage.CERT_SIGN_ONLY,
+            false);
+    SSLException failure =
+        assertThrows(
+            SSLException.class,
+            () ->
+                TlsServerCredentialCheck.requireUsable(
+                    Path.of(credentials.getCertChain()), Path.of(credentials.getPrivateKey())));
+    assertEquals(
+        "TLS server certificate is not valid for server authentication", failure.getMessage());
+  }
+
+  @Test
+  void rejectsIssuerPrivateKeyEvenWhenItMatchesAnOrderedChain(@TempDir Path directory)
+      throws Exception {
+    var credentials =
+        LoopbackMtlsTestPki.serverChainProperties(
+            directory,
+            Duration.ofDays(-1),
+            Duration.ofDays(1),
+            Duration.ofDays(3),
+            ServerLeafKeyUsage.SIGNATURE_AND_ENCIPHERMENT,
+            true);
+    SSLException failure =
+        assertThrows(
+            SSLException.class,
+            () ->
+                TlsServerCredentialCheck.requireUsable(
+                    Path.of(credentials.getCertChain()), Path.of(credentials.getPrivateKey())));
     assertEquals(
         "TLS server certificate and private key are not a usable pair", failure.getMessage());
     assertNotNull(failure.getCause());

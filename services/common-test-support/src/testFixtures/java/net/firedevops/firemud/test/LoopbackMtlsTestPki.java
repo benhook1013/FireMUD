@@ -148,12 +148,37 @@ public final class LoopbackMtlsTestPki {
     return new Pki(ca, issued);
   }
 
+  public enum ServerLeafKeyUsage {
+    ABSENT,
+    SIGNATURE_ONLY,
+    CERT_SIGN_ONLY,
+    SIGNATURE_AND_ENCIPHERMENT
+  }
+
   /** Writes a fresh server leaf, intermediate and self-signed root with independent test dates. */
   public static CommonGrpcClientProperties serverChainProperties(
       Path directory,
       Duration intermediateStartOffset,
       Duration intermediateEndOffset,
       Duration rootEndOffset)
+      throws Exception {
+    return serverChainProperties(
+        directory,
+        intermediateStartOffset,
+        intermediateEndOffset,
+        rootEndOffset,
+        ServerLeafKeyUsage.SIGNATURE_AND_ENCIPHERMENT,
+        false);
+  }
+
+  /** Varies only leaf usage and the exported private key in a synthetic chain. */
+  public static CommonGrpcClientProperties serverChainProperties(
+      Path directory,
+      Duration intermediateStartOffset,
+      Duration intermediateEndOffset,
+      Duration rootEndOffset,
+      ServerLeafKeyUsage usage,
+      boolean issuerPrivateKey)
       throws Exception {
     var keys = KeyPairGenerator.getInstance("RSA");
     keys.initialize(2048);
@@ -172,7 +197,8 @@ public final class LoopbackMtlsTestPki {
             rootKey.getPrivate(),
             now.minus(Duration.ofDays(4)),
             now.plus(rootEndOffset),
-            true);
+            true,
+            usage);
     var intermediate =
         issueChainCertificate(
             rootName,
@@ -181,7 +207,8 @@ public final class LoopbackMtlsTestPki {
             rootKey.getPrivate(),
             now.plus(intermediateStartOffset),
             now.plus(intermediateEndOffset),
-            true);
+            true,
+            usage);
     var leaf =
         issueChainCertificate(
             intermediateName,
@@ -190,7 +217,8 @@ public final class LoopbackMtlsTestPki {
             intermediateKey.getPrivate(),
             now.minus(Duration.ofDays(1)),
             now.plus(Duration.ofDays(1)),
-            false);
+            false,
+            usage);
     root.verify(rootKey.getPublic());
     intermediate.verify(rootKey.getPublic());
     leaf.verify(intermediateKey.getPublic());
@@ -209,7 +237,10 @@ public final class LoopbackMtlsTestPki {
         Files.writeString(directory.resolve("chain.crt"), chain, StandardCharsets.US_ASCII)
             .toString());
     properties.setPrivateKey(
-        writePem(directory.resolve("chain.key"), "PRIVATE KEY", leafKey.getPrivate().getEncoded())
+        writePem(
+                directory.resolve("chain.key"),
+                "PRIVATE KEY",
+                (issuerPrivateKey ? intermediateKey : leafKey).getPrivate().getEncoded())
             .toString());
     return properties;
   }
@@ -221,7 +252,8 @@ public final class LoopbackMtlsTestPki {
       PrivateKey signerKey,
       Instant from,
       Instant to,
-      boolean ca)
+      boolean ca,
+      ServerLeafKeyUsage usage)
       throws Exception {
     var builder =
         new JcaX509v3CertificateBuilder(
@@ -232,13 +264,19 @@ public final class LoopbackMtlsTestPki {
             subject,
             subjectKey.getPublic());
     builder.addExtension(Extension.basicConstraints, false, new BasicConstraints(ca));
-    builder.addExtension(
-        Extension.keyUsage,
-        false,
-        new KeyUsage(
-            ca
-                ? KeyUsage.keyCertSign | KeyUsage.cRLSign
-                : KeyUsage.digitalSignature | KeyUsage.keyEncipherment));
+    if (ca || usage != ServerLeafKeyUsage.ABSENT) {
+      int bits =
+          ca
+              ? KeyUsage.keyCertSign | KeyUsage.cRLSign
+              : switch (usage) {
+                case SIGNATURE_ONLY -> KeyUsage.digitalSignature;
+                case CERT_SIGN_ONLY -> KeyUsage.keyCertSign;
+                case SIGNATURE_AND_ENCIPHERMENT ->
+                    KeyUsage.digitalSignature | KeyUsage.keyEncipherment;
+                case ABSENT -> throw new IllegalArgumentException("Missing test leaf key usage");
+              };
+      builder.addExtension(Extension.keyUsage, false, new KeyUsage(bits));
+    }
     if (!ca) {
       builder.addExtension(
           Extension.extendedKeyUsage, false, new ExtendedKeyUsage(KeyPurposeId.id_kp_serverAuth));
