@@ -17,10 +17,13 @@ permissions:
 # not even by a manual or scheduled run on the same ref: pushes land faster than a
 # run finishes, and cancelling left develop without a verdict (12 Dec 2026).
 # GitHub keeps the running run and only the newest pending one.
-# PR events may arrive out of order. Only duplicates of the exact event
-# comparison share a cancelling group; incomplete tuples are isolated.
+# A PR run cancels older runs for the same PR and base branch, so a new push
+# cancels the previous head's run without waiting for a runner. A retarget
+# changes the base branch, so a late old-base event cannot cancel the current
+# comparison. A re-run keeps its original head, so it gets its own group and
+# can never cancel a newer head's run. Incomplete PR identities are isolated.
 concurrency:
-  group: license-${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.number && github.event.pull_request.base.sha && github.event.pull_request.head.sha && format('pr-{0}-base-{1}-head-{2}', github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.head.sha) || format('unbound-pr-run-{0}', github.run_id)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required' }}
+  group: license-${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.event.pull_request.number && github.event.pull_request.base.ref && format('pr-{0}-base-{1}{2}', github.event.pull_request.number, github.event.pull_request.base.ref, github.run_attempt != '1' && format('-rerun-{0}-{1}', github.run_id, github.run_attempt) || '') || format('unbound-pr-run-{0}', github.run_id)) || github.ref }}-${{ github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.base.ref == null && 'metadata' || 'required' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
