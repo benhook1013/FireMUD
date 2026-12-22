@@ -162,8 +162,7 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
   }
 
   @Test
-  void concurrentExactCandidateRecordsCommitOneEpochAndCallerRollbackCannotUndoIt()
-      throws Exception {
+  void concurrentExactCandidateRecordsCommitOneEpoch() throws Exception {
     CandidateFixture prepared = candidateTransactionFixture();
     Fixture fixture = prepared.fixture();
     Version version = prepared.version();
@@ -211,7 +210,17 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
     assertThat(artifact.getLastWorkflowId()).isEqualTo(WORKFLOW_ID + "-candidate-transaction");
     assertThat(committed.candidateService().readExportCandidate(version.getTenantId(), 1))
         .isEqualTo(prepared.candidate());
-    Map<String, Object> original = candidateArtifactRow(committed, version);
+  }
+
+  @Test
+  void freshCandidateWriteCommitsEvenWhenTheCallerRollsBack() {
+    CandidateFixture prepared = candidateTransactionFixture();
+    Fixture fixture = prepared.fixture();
+    Version version = prepared.version();
+    assertThatThrownBy(
+            () -> fixture.candidateService().readExportCandidate(version.getTenantId(), 1))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("ASSET_EXPORT_CANDIDATE_NOT_FOUND");
 
     fixture
         .transactionTemplate()
@@ -226,7 +235,14 @@ class VersionAssetPublicationMinioPostgresIntegrationTest {
     Fixture afterRollback = fixtureFromSchema(fixture.schema(), fixture.dataSource());
     assertThat(afterRollback.candidateService().readExportCandidate(version.getTenantId(), 1))
         .isEqualTo(prepared.candidate());
-    assertThat(candidateArtifactRow(afterRollback, version)).isEqualTo(original);
+    VersionAssetArtifact artifact =
+        afterRollback
+            .artifactRepository()
+            .findByTenantIdAndVersionId(version.getTenantId(), version.getId())
+            .orElseThrow();
+    assertThat(artifact.getArtifactState().name()).isEqualTo("STAGED");
+    assertThat(artifact.getStateEpoch()).isEqualTo(2L);
+    assertThat(artifact.getLastWorkflowId()).isEqualTo(WORKFLOW_ID + "-candidate-transaction");
   }
 
   @Test
