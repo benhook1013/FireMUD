@@ -63,14 +63,14 @@ REVOKE ALL ON FUNCTION world_consume_run_owned_fixture_activation_manifest(BIGIN
 DO $migration$
 DECLARE
     original TEXT;
-    anchor TEXT := $anchor$AND a.result_row_version = NEW.row_version) THEN$anchor$;
+    anchor TEXT := $anchor$AND a.activation_inserted_full_xid = pg_current_xact_id()) THEN$anchor$;
 BEGIN
     SELECT pg_get_functiondef('"${serviceSchema}".world_guard_canonical_activation_transition()'::REGPROCEDURE)
         INTO STRICT original;
     IF (length(original)-length(replace(original,anchor,'')))/length(anchor)<>1 THEN
         RAISE EXCEPTION 'Expected exactly one fixture activation transition receipt guard';
     END IF;
-    EXECUTE replace(original,anchor,$replacement$AND a.result_row_version = NEW.row_version)
+    EXECUTE replace(original,anchor,$replacement$AND a.activation_inserted_full_xid = pg_current_xact_id())
             AND "${serviceSchema}".world_consume_run_owned_fixture_activation_manifest(
                 OLD.id,to_jsonb(OLD),to_jsonb(NEW)) THEN$replacement$);
 END;

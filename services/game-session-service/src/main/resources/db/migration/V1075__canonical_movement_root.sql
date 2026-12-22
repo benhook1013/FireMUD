@@ -59,7 +59,7 @@ BEGIN
     -- Both exact history verification and canonical catalog facts derive from this registry.
     SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installers()')::regprocedure)
         INTO STRICT definition;
-    original := $needle$        ('1075','V1075__canonical_movement_root.sql');$needle$;
+    original := $needle$        ('1074.1','V1074.1__index_gameplay_admission_pointer_event_tenant_lookup.sql');$needle$;
     replacement := left(original,-1)||E',\n'||$entry$        ('1075','V1075__canonical_movement_root.sql');$entry$;
     IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
         RAISE EXCEPTION 'Expected exact predecessor catalog installer registry'; END IF;
