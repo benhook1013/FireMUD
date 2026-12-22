@@ -2236,9 +2236,7 @@ class GameDesignSourcePostgresIntegrationTest {
     var manager = Objects.requireNonNull(first.write().getTransactionManager());
 
     try (var worker = Executors.newSingleThreadExecutor();
-        var observer =
-            DriverManager.getConnection(
-                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())) {
+        var observer = first.openConnection()) {
       var observerSql = DSL.using(observer, SQLDialect.POSTGRES);
       var transaction = manager.getTransaction(first.write());
       try {
