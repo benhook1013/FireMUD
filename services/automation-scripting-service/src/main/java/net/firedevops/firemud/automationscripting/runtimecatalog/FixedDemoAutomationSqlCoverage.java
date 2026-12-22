@@ -176,7 +176,14 @@ public final class FixedDemoAutomationSqlCoverage {
   }
 
   private static IllegalStateException refused(String reason) {
-    return new IllegalStateException("Fixed-demo Automation SQL coverage refused: " + reason);
+    return new CoverageRefusal("Fixed-demo Automation SQL coverage refused: " + reason);
+  }
+
+  // Only fixed, owner-generated reasons and the closed relation roster are diagnostic-safe.
+  static final class CoverageRefusal extends IllegalStateException {
+    private CoverageRefusal(String message) {
+      super(message);
+    }
   }
 
   /** Expected identities recorded by the installer in the exclusive disposable database. */

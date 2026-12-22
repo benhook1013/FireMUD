@@ -25,12 +25,27 @@ class EntityDraftDesignDigestServiceImplTest {
     NpcRepository npcRepository = Mockito.mock(NpcRepository.class);
     CraftingRecipeRepository craftingRecipeRepository =
         Mockito.mock(CraftingRecipeRepository.class);
+    EquipmentSlotDefinitionRepository equipmentSlotDefinitionRepository =
+        Mockito.mock(EquipmentSlotDefinitionRepository.class);
+    BodyLayoutSlotDefinitionRepository bodyLayoutSlotDefinitionRepository =
+        Mockito.mock(BodyLayoutSlotDefinitionRepository.class);
     EntityDraftDesignDigestServiceImpl service =
-        service(itemRepository, npcRepository, craftingRecipeRepository);
+        new EntityDraftDesignDigestServiceImpl(
+            itemRepository,
+            npcRepository,
+            craftingRecipeRepository,
+            equipmentSlotDefinitionRepository,
+            bodyLayoutSlotDefinitionRepository,
+            new ObjectMapper());
 
     assertThrows(IllegalArgumentException.class, () -> service.getDraftDesignDigest("0", "7"));
 
-    Mockito.verifyNoInteractions(itemRepository, npcRepository, craftingRecipeRepository);
+    Mockito.verifyNoInteractions(
+        itemRepository,
+        npcRepository,
+        craftingRecipeRepository,
+        equipmentSlotDefinitionRepository,
+        bodyLayoutSlotDefinitionRepository);
   }
 
   @Test
@@ -39,12 +54,27 @@ class EntityDraftDesignDigestServiceImplTest {
     NpcRepository npcRepository = Mockito.mock(NpcRepository.class);
     CraftingRecipeRepository craftingRecipeRepository =
         Mockito.mock(CraftingRecipeRepository.class);
+    EquipmentSlotDefinitionRepository equipmentSlotDefinitionRepository =
+        Mockito.mock(EquipmentSlotDefinitionRepository.class);
+    BodyLayoutSlotDefinitionRepository bodyLayoutSlotDefinitionRepository =
+        Mockito.mock(BodyLayoutSlotDefinitionRepository.class);
     EntityDraftDesignDigestServiceImpl service =
-        service(itemRepository, npcRepository, craftingRecipeRepository);
+        new EntityDraftDesignDigestServiceImpl(
+            itemRepository,
+            npcRepository,
+            craftingRecipeRepository,
+            equipmentSlotDefinitionRepository,
+            bodyLayoutSlotDefinitionRepository,
+            new ObjectMapper());
 
     assertThrows(IllegalArgumentException.class, () -> service.getDraftDesignDigest("1", "0"));
 
-    Mockito.verifyNoInteractions(itemRepository, npcRepository, craftingRecipeRepository);
+    Mockito.verifyNoInteractions(
+        itemRepository,
+        npcRepository,
+        craftingRecipeRepository,
+        equipmentSlotDefinitionRepository,
+        bodyLayoutSlotDefinitionRepository);
   }
 
   @Test

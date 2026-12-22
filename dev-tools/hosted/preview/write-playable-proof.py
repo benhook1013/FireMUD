@@ -336,6 +336,25 @@ def _validate_pods(
             fail(f"application pod {app_label} has no identifiable application image")
         if not matching:
             continue
+        status = _mapping(pod.get("status"), "Pod status")
+        if status.get("phase") in ("Succeeded", "Failed") and metadata.get("deletionTimestamp") is None:
+            # Terminal Pods cannot serve traffic. Kubernetes may retain their old
+            # identities and images; only nonterminal Ready Pods can prove coverage.
+            conditions = status.get("conditions", [])
+            container_statuses = status.get("containerStatuses", [])
+            if (
+                not isinstance(conditions, list)
+                or not all(isinstance(item, dict) for item in conditions)
+                or not isinstance(container_statuses, list)
+                or not all(isinstance(item, dict) for item in container_statuses)
+            ):
+                fail("terminal application pod status is malformed")
+            if (
+                any(item.get("type") == "Ready" and item.get("status") != "False" for item in conditions)
+                or any(item.get("ready") is not False for item in container_statuses)
+            ):
+                fail("terminal application pod status contradicts termination")
+            continue
         if len(matching) != 1:
             fail("application pod has an ambiguous container identity")
         service, container = matching[0]
@@ -345,7 +364,6 @@ def _validate_pods(
             fail(f"application pod {service} is terminating")
         _parse_declared_image(container.get("image"), service, str(expected["imageTag"]))
 
-        status = _mapping(pod.get("status"), "Pod status")
         if status.get("phase") != "Running":
             fail(f"application pod {service} is not Running")
         conditions = status.get("conditions")

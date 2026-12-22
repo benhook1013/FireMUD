@@ -1,6 +1,9 @@
 # Shared base image for FireMUD services
 FROM eclipse-temurin:25.0.5.1_2-jre@sha256:daac5882d913911e9e6a8636545b89fa774963a97a2f18f57825d288246ff15a
 LABEL org.opencontainers.image.source="https://github.com/benhook1013/FireMUD"
+# Pebble is a service manager bundled with Ubuntu; FireMUD images do not use it, so it is removed.
+# CI passes the build date, so cached layers do not keep old OS packages for longer than a day.
+ARG OS_PACKAGES_DATE=unset
 RUN set -eu; \
     sources="/etc/apt/sources.list.d/ubuntu.sources"; \
     mirror_list="/etc/apt/ubuntu-archive-mirrors.txt"; \
@@ -43,8 +46,9 @@ RUN set -eu; \
         exit 1; \
     fi; \
     apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get -o Acquire::Retries=3 upgrade -y --no-install-recommends \
     && apt-get -o Acquire::Retries=3 install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /var/lib/apt/lists/* /usr/bin/pebble \
     && groupadd --system firemud \
     && useradd --system --gid firemud --create-home firemud
 WORKDIR /app

@@ -57,6 +57,10 @@ public final class InstalledFixedDemoSocialObserver {
     try {
       coverage.observe(request);
     } catch (IllegalStateException refused) {
+      if (refused instanceof FixedDemoSocialSqlCoverage.CoverageRefusal) {
+        org.slf4j.LoggerFactory.getLogger(InstalledFixedDemoSocialObserver.class)
+            .warn("{}", refused.getMessage());
+      }
       throw new CatalogConflictException("Installed Social roster observation refused");
     }
   }

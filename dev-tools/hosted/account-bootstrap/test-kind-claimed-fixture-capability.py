@@ -73,8 +73,12 @@ class KindClaimedFixtureCapabilityTest(unittest.TestCase):
         self.assertEqual(len(observations), 2)
         document = json.loads(exact)
         self.assertEqual(document["claimDigest"], hashlib.sha256(self.arguments["claim_bytes"]).hexdigest())
-        self.assertEqual(document["gameSessionLeafSha256"], observations[0].game_session_leaf_sha256)
-        self.assertEqual(document["worldManagementLeafSha256"], observations[0].world_management_leaf_sha256)
+        expected_game_session = hashlib.sha256(self.game_session.public_bytes(serialization.Encoding.DER)).hexdigest()
+        expected_world = hashlib.sha256(self.world.public_bytes(serialization.Encoding.DER)).hexdigest()
+        self.assertEqual(observations[0].game_session_leaf_sha256, expected_game_session)
+        self.assertEqual(observations[0].world_management_leaf_sha256, expected_world)
+        self.assertEqual(document["gameSessionLeafSha256"], expected_game_session)
+        self.assertEqual(document["worldManagementLeafSha256"], expected_world)
 
     def test_claim_bytes_and_valid_certificates_do_not_waive_independent_currentness(self):
         with self.assertRaisesRegex(ValueError, "Current Kind owner"):

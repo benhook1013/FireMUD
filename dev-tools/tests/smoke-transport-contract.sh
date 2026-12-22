@@ -2528,29 +2528,34 @@ restart_traps_line="$(grep -n '^install_run_owned_compose_proof_traps stop_run_o
 restart_claimed_line="$(grep -n '^FIREMUD_SMOKE_PROOF_CLAIMED=true$' "$restart_script" | cut -d: -f1)"
 restart_validation_line="$(grep -nFx "bash \"\$ENSURE_ENV_SCRIPT\"" "$restart_script" | cut -d: -f1)"
 if [[ -z "$restart_traps_line" || -z "$restart_guard_line" || -z "$restart_claimed_line" || -z "$restart_validation_line" \
-  || "$restart_traps_line" -ge "$restart_guard_line" || "$restart_guard_line" -ge "$restart_claimed_line" \
-  || "$restart_claimed_line" -ge "$restart_validation_line" ]]; then
-  echo "restart-state must install config-only teardown before the ownership guard and mark the proof claimed only after the guard, before validation" >&2
+  || "$restart_traps_line" -ge "$restart_guard_line" || "$restart_guard_line" -ge "$restart_validation_line" \
+  || "$restart_validation_line" -ge "$restart_claimed_line" ]]; then
+  echo "restart-state must install teardown before the ownership guard but arm it only after preflight validation" >&2
   exit 1
 fi
 retained_checks=(
   "bash \"\$ENSURE_CERTS_SCRIPT\" --compose-mtls \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
   "ensure_run_owned_initial_admission_capability \"\$FIREMUD_COMPOSE_GRPC_MTLS_CERT_ROOT\" reuse-only"
+  "bash \"\$BUILD_JARS_SCRIPT\""
 )
 for retained_check in "${retained_checks[@]}"; do
   retained_check_line="$(grep -nFx "$retained_check" "$restart_script" | cut -d: -f1)"
-  if [[ ! "$retained_check_line" =~ ^[0-9]+$ ]] || ((restart_claimed_line >= retained_check_line)); then
-    echo "restart-state must record ownership before retained validation: $retained_check" >&2
+  if [[ ! "$retained_check_line" =~ ^[0-9]+$ ]] \
+    || ((restart_guard_line >= retained_check_line || retained_check_line >= restart_claimed_line)); then
+    echo "restart-state must validate retained compatibility after ownership and before arming cleanup: $retained_check" >&2
     exit 1
   fi
 done
 restart_compose_line="$(grep -n '^[[:space:]]*docker compose' "$restart_script" | head -1 | cut -d: -f1)"
 if [[ -z "$restart_helper_source_line" || -z "$restart_guard_line" || -z "$restart_compose_line" \
   || "$restart_helper_source_line" -ge "$restart_guard_line" \
-  || "$restart_guard_line" -ge "$restart_compose_line" ]]; then
-  echo "restart-state must source and call the run-owned helper before Compose" >&2
+  || "$restart_guard_line" -ge "$restart_compose_line" \
+  || "$restart_claimed_line" -ge "$restart_compose_line" ]]; then
+  echo "restart-state must source and call the run-owned helper and arm cleanup before Compose mutation" >&2
   exit 1
 fi
+
+bash "$ROOT_DIR/dev-tools/tests/restart-state-preflight-contract.sh"
 
 assert_command_rejects \
   "FIREMUD_SMOKE_RUN_ID must match" \
