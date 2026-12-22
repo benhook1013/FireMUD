@@ -607,7 +607,7 @@ source_tree = fixture / "stacked-source"
 (source_tree / "fake-bin").mkdir()
 for name in ("build-local-smoke-images.sh", "build-compose-service-jars.sh"):
     shutil.copyfile(root / "dev-tools" / name, source_tree / "dev-tools" / name)
-for name in ("collect-gradle-compile-failure.py", "compile-failure-facts.init.gradle"):
+for name in ("collect-gradle-compile-failure.py", "compile-failure-facts.init.gradle", "heavy-job-runner.sh"):
     shutil.copyfile(root / "dev-tools/validation" / name, source_tree / "dev-tools/validation" / name)
 services = [
     "account-service", "automation-scripting-service", "entity-management-service",
@@ -696,6 +696,7 @@ env = {
     "STACKED_SOURCE_TREE": str(source_tree), "STACKED_MERGE_SHA": merge_sha,
     "STACKED_FEATURE_BASE_SHA": feature_base_sha,
     "GRADLE_USER_HOME": str(source_tree / "empty-gradle-home"),
+    "HEAVY_JOB_RUNNER": "",
 }
 completed = subprocess.run(["bash", str(source_tree / "dev-tools/build-local-smoke-images.sh"), merge_sha],
                            env=env, text=True, capture_output=True)

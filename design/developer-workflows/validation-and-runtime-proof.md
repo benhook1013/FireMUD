@@ -21,6 +21,8 @@ Optional local Renovate extraction and daemon JDK link maintenance are documente
 
 Run heavy local Gradle proof, documentation validation, and service boot-jar builds through `bash dev-tools/validation/run-locked-gradle.sh <tasks>`; direct `./gradlew` bypasses its cross-worktree serialization and cleanup. It needs Linux with `/proc` and pidfd support and fails explicitly elsewhere. Complete local runtime proofs run inside `--resource-session`, which runtime wrappers enter automatically. Local runs force `--no-daemon`. Under `CI=true`, runs without an inherited resource-session lease are exempt from the local resource guard and run budget. Children with an inherited lease retain local policy and its run budget. Internals are in the [validation tools README](../../dev-tools/validation/README.md).
 
+For a local machine with a shared heavy-job queue, set `HEAVY_JOB_RUNNER` to the optional whitespace-separated executable and argument prefix supplied by its operator. FireMUD enters that queue before its own lock and runtime budgets, clears the variable on the admitted command, and skips re-entry for an inherited resource session. CI and print-only lock queries do not queue; an unset or missing runner preserves the ordinary local path. Exit 75 from the configured queue means the command was not started. The installed Kind Python runner stays under its local launch owner's existing whole-run queue session, rather than acquiring a second slot.
+
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `FIREMUD_LOCK_GRADLE_WAIT` | Unset | Fail immediately on lock contention; set to `1` to wait within one total acquisition budget. |

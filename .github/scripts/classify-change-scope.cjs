@@ -72,6 +72,7 @@ const SHARED_FILES = new Set([
   "gradlew.bat",
   "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
   "dev-tools/validation/run-locked-gradle.sh",
+  "dev-tools/validation/heavy-job-runner.sh",
   "dev-tools/validation/gradle-run-supervisor.py",
 ]);
 
