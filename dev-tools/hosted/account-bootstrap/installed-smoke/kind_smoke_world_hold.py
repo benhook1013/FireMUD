@@ -427,6 +427,14 @@ def hold_installed_world(
                 }:
                     # Retained in the exact authored Pod spec. The token is never read here.
                     continue
+                if (workload, mount["name"], kind) == ("entity-management-service", "temporary", "emptyDir"):
+                    if mount != {"name": "temporary", "mountPath": "/tmp"} or source[kind] != {
+                        "medium": "Memory", "sizeLimit": "32Mi",
+                    }:
+                        raise ValueError("Entity temporary mount differs from its bounded runtime scratch")
+                    continue
+                if kind not in reference_fields:
+                    raise ValueError(f"Unexpected installed mount source: {workload}/{mount['name']}/{kind}")
                 resource_kind, field = reference_fields[kind]
                 resource = (resource_kind, "dev", source[kind][field])
                 assert resource in lineage, f"Mounted input is absent from the owner roster: {workload}/{mount['name']}"
@@ -484,6 +492,8 @@ def hold_installed_world(
         assert mounted_file_digests(node_exec, files) == files
         observed = {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
         if include_actor_placement:
+            assert backing("account-service", source_mount, "authored-world-source") == (source_location, source_pin)
+            assert mounted_file_digests(pod_command("account-service"), [source_file])[source_file] == expected_source
             assignments = backing("game-session-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM)
             assert backing("entity-management-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM) == assignments
             writer = backing("entity-management-service", ENTITY_WRITER_PATH, ENTITY_WRITER_CLAIM)
