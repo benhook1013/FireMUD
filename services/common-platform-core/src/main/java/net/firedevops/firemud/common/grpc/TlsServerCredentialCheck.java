@@ -33,6 +33,7 @@ public final class TlsServerCredentialCheck {
           Objects.requireNonNull(PropertiesSslBundle.get(properties).getStores().getKeyStore());
       X509Certificate leaf =
           (X509Certificate) keyStore.getCertificate(keyStore.aliases().nextElement());
+      leaf.checkValidity();
       extendedKeyUsage = leaf.getExtendedKeyUsage();
     } catch (GeneralSecurityException | RuntimeException e) {
       throw new SSLException("TLS server certificate and private key are not a usable pair", e);
