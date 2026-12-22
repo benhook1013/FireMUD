@@ -20,7 +20,7 @@ sys.path.insert(0, str(repo / "dev-tools/hosted/account-bootstrap"))
 from kind_account_api_projection import AccountApiProjectionStage
 from kind_account_validator_inventory import kind_account_receiver_access, render_staged_account_trust
 from kind_application_manifest import RECEIVER_COMMAND, RECEIVER_IDENTITY_ENV, RECEIVER_MARKER, RECEIVER_MOUNT
-from kind_coordination_tls import receiver_coordination_reference
+from kind_coordination_tls import PRIMARY_HOST, REDIS_PORT, receiver_coordination_reference
 from kind_first_open_storage import (
     FIRST_OPEN_READINESS_COMMAND,
     first_open_storage_environment,
@@ -224,7 +224,8 @@ def apply_receivers():
             FIREMUD_POSTGRES_USER=db,
             FIREMUD_REDIS_HOST="redis-cache",
             FIREMUD_REDIS_CACHE_HOST="redis-cache",
-            FIREMUD_REDIS_COORD_HOST="redis-coord",
+            FIREMUD_REDIS_COORD_HOST=PRIMARY_HOST,
+            FIREMUD_REDIS_COORD_PORT=str(REDIS_PORT),
             GRPC_SERVER_TLS_ENABLED="true",
             GRPC_SERVER_CLIENT_AUTH="REQUIRE",
             FIREMUD_GRPC_PLAINTEXT="false",

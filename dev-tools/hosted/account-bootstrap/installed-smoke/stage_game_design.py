@@ -22,6 +22,7 @@ from native_catalog_support import (
 def stage_game_design(repo, root, head):
     sys.path.insert(0, str(repo / "dev-tools/hosted/account-bootstrap"))
     try:
+        from kind_coordination_tls import PRIMARY_HOST, REDIS_PORT
         from kind_shared_backing import declarations
     finally:
         sys.path.pop(0)
@@ -116,7 +117,8 @@ def stage_game_design(repo, root, head):
         "FIREMUD_POSTGRES_USER": database,
         "FIREMUD_REDIS_HOST": "redis-cache",
         "FIREMUD_REDIS_CACHE_HOST": "redis-cache",
-        "FIREMUD_REDIS_COORD_HOST": "redis-coord",
+        "FIREMUD_REDIS_COORD_HOST": PRIMARY_HOST,
+        "FIREMUD_REDIS_COORD_PORT": str(REDIS_PORT),
         "GRPC_SERVER_TLS_ENABLED": "true",
         "FIREMUD_GRPC_PLAINTEXT": "false",
         "FIREMUD_GRPC_WORKLOAD_NAMESPACE": namespace,
