@@ -510,7 +510,7 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       Request read = request();
       var original = f.owner().read(read);
       long installedEpoch = original.catalog().catalogEpoch();
-      assertThat(installedEpoch).isEqualTo(18);
+      assertThat(installedEpoch).isEqualTo(19);
       long installedRows = f.count("world_runtime_family_catalog_epoch");
       assertThat(installedRows).isEqualTo(installedEpoch);
       long futureEpoch = installedEpoch + 1;
