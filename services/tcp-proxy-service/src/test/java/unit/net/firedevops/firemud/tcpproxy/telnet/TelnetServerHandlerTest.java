@@ -446,28 +446,28 @@ class TelnetServerHandlerTest {
     TelnetServerHandler handler = newHandler(registry, false);
     ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
     Channel channel = mock(Channel.class);
-    DefaultEventExecutor executor = new DefaultEventExecutor();
-    try {
-      when(ctx.channel()).thenReturn(channel);
-      when(ctx.executor()).thenReturn(executor);
-      when(ctx.writeAndFlush(any())).thenReturn(null);
-      when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
+    EventExecutor executor = mock(EventExecutor.class);
+    when(executor.schedule(any(Runnable.class), anyLong(), any(TimeUnit.class)))
+        .thenReturn(mockScheduledFutureTyped());
+    when(ctx.channel()).thenReturn(channel);
+    when(ctx.executor()).thenReturn(executor);
+    when(ctx.writeAndFlush(any())).thenReturn(null);
+    when(channel.remoteAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 0));
 
-      handler.channelActive(ctx);
-      handler.channelRead0(ctx, "HELP");
-      handler.channelRead0(ctx, "HELP\n");
-      handler.channelRead0(ctx, "HELP\r\n");
+    handler.channelActive(ctx);
+    handler.channelRead0(ctx, "HELP");
+    handler.channelRead0(ctx, "HELP\n");
+    handler.channelRead0(ctx, "HELP\r\n");
 
-      verify(ctx, times(4))
-          .writeAndFlush(
-              "OK CONNECTED\n"
-                  + "Type WORLDS to list available worlds.\n"
-                  + "Type LOGIN <email> <password> to authenticate.\n"
-                  + "Type PLAY <world> after LOGIN to enter a world.\n"
-                  + "Type HELP for commands.\n");
-    } finally {
-      executor.shutdownGracefully();
-    }
+    verify(ctx, times(4))
+        .writeAndFlush(
+            "OK CONNECTED\n"
+                + "Type WORLDS to list available worlds.\n"
+                + "Type LOGIN <email> <password> to authenticate.\n"
+                + "Type PLAY <world> after LOGIN to enter a world.\n"
+                + "Type HELP for commands.\n");
+    verify(executor, times(4))
+        .schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS));
   }
 
   @Test
