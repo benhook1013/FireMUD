@@ -3,7 +3,6 @@ package net.firedevops.firemud.gamedesign.repository;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -228,12 +227,13 @@ public class GameAuthoredWorldSourceDeliveryRepository {
   }
 
   /**
-   * Reads one bounded page of exact pending claims for this workload namespace. The stable intake
-   * request identity is the keyset cursor; callers cycle back to the beginning after reaching the
-   * end so a failed older claim cannot starve later claims.
+   * Reads one bounded page of pending claim identities for this workload namespace. The stable
+   * intake request identity is the keyset cursor; callers cycle back to the beginning after
+   * reaching the end so a failed older claim cannot starve later claims. {@link #read} validates
+   * each claim, so one invalid row cannot hide the rest of its page.
    */
   @Transactional(propagation = Propagation.NOT_SUPPORTED, readOnly = true)
-  public List<DeliveryClaim> readPending(
+  public List<PendingDelivery> readPending(
       String targetNamespace, UUID afterIntakeRequestId, int limit) {
     if (!GrpcPeerIdentity.isValidNamespace(targetNamespace)) {
       throw new IllegalArgumentException("Workload namespace must be one canonical DNS label");
@@ -248,35 +248,25 @@ public class GameAuthoredWorldSourceDeliveryRepository {
     }
     requireCommittedOutcomeRead();
 
-    var rows =
-        dsl.selectFrom(DELIVERY)
-            .where(
-                DELIVERY_NAMESPACE
-                    .eq(targetNamespace)
-                    .and(DELIVERY_PROVENANCE_KIND.eq(NEW_GAME_ROW))
-                    .and(DELIVERY_WORLD_OPERATION_ID.isNull())
-                    .and(DELIVERY_WORLD_REQUEST_DIGEST.isNull())
-                    .and(DELIVERY_WORLD_RECEIPT_DIGEST.isNull())
-                    .and(DELIVERY_ACKNOWLEDGED_AT.isNull())
-                    .and(
-                        afterIntakeRequestId == null
-                            ? DSL.noCondition()
-                            : DELIVERY_INTAKE_REQUEST_ID.gt(afterIntakeRequestId)))
-            .orderBy(DELIVERY_INTAKE_REQUEST_ID.asc())
-            .limit(limit)
-            .fetch();
-    List<DeliveryClaim> claims = new ArrayList<>(rows.size());
-    for (Record row : rows) {
-      DeliveryClaim claim = toClaim(row);
-      if (!targetNamespace.equals(claim.request().targetNamespace())
-          || claim.acknowledgedReceipt().isPresent()) {
-        throw new DeliveryConflictException(
-            "Pending authored-world delivery read returned a claim outside its exact selector");
-      }
-      requireExactPersistedSource(claim.source());
-      claims.add(claim);
-    }
-    return List.copyOf(claims);
+    return dsl.select(DELIVERY_INTAKE_REQUEST_ID, DELIVERY_SOURCE_OPERATION_ID)
+        .from(DELIVERY)
+        .where(
+            DELIVERY_NAMESPACE
+                .eq(targetNamespace)
+                .and(DELIVERY_PROVENANCE_KIND.eq(NEW_GAME_ROW))
+                .and(DELIVERY_WORLD_OPERATION_ID.isNull())
+                .and(DELIVERY_WORLD_REQUEST_DIGEST.isNull())
+                .and(DELIVERY_WORLD_RECEIPT_DIGEST.isNull())
+                .and(DELIVERY_ACKNOWLEDGED_AT.isNull())
+                .and(
+                    afterIntakeRequestId == null
+                        ? DSL.noCondition()
+                        : DELIVERY_INTAKE_REQUEST_ID.gt(afterIntakeRequestId)))
+        .orderBy(DELIVERY_INTAKE_REQUEST_ID.asc())
+        .limit(limit)
+        .fetch(row ->
+            new PendingDelivery(
+                row.get(DELIVERY_INTAKE_REQUEST_ID), row.get(DELIVERY_SOURCE_OPERATION_ID)));
   }
 
   /** Records only the first full World receipt, or returns an identical concurrent winner. */
@@ -557,6 +547,9 @@ public class GameAuthoredWorldSourceDeliveryRepository {
           "Authored-world source delivery read requires a committed-outcome owner read");
     }
   }
+
+  /** Identity of one pending claim; it proves nothing about the claim's validity. */
+  public record PendingDelivery(UUID intakeRequestId, UUID sourceOperationId) {}
 
   /** Exact persisted source, immutable World intake identity, and first optional World ACK. */
   public record DeliveryClaim(

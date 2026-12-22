@@ -269,13 +269,12 @@ class GenuineGameDesignWorldSourceCommitPostgresIntegrationTest {
       var firstPage = deliveries.readPending(NAMESPACE, null, 1);
       assertThat(firstPage).hasSize(1);
       var first = firstPage.get(0);
-      var secondPage = deliveries.readPending(NAMESPACE, first.request().intakeRequestId(), 1);
+      var secondPage = deliveries.readPending(NAMESPACE, first.intakeRequestId(), 1);
       assertThat(secondPage).hasSize(1);
       var second = secondPage.get(0);
-      assertThat(List.of(first.source(), second.source()))
-          .containsExactlyInAnyOrder(source, secondSource);
-      assertThat(deliveries.readPending(NAMESPACE, second.request().intakeRequestId(), 1))
-          .isEmpty();
+      assertThat(List.of(first.sourceOperationId(), second.sourceOperationId()))
+          .containsExactlyInAnyOrder(source.operationId(), secondSource.operationId());
+      assertThat(deliveries.readPending(NAMESPACE, second.intakeRequestId(), 1)).isEmpty();
       var intakes = new WorldAuthoredSourceIntakeRepository(world.dsl());
       assertThat(intakes.read(NAMESPACE, claim.request().intakeRequestId())).isEmpty();
       assertThat(claim.acknowledgedReceipt()).isEmpty();
@@ -347,7 +346,8 @@ class GenuineGameDesignWorldSourceCommitPostgresIntegrationTest {
         assertThat(delivery.deliver(source.operationId())).isEqualTo(acknowledged);
         assertThat(deliveries.readPending(NAMESPACE, null, 2))
             .singleElement()
-            .satisfies(remaining -> assertThat(remaining.source()).isEqualTo(secondSource));
+            .satisfies(remaining ->
+                assertThat(remaining.sourceOperationId()).isEqualTo(secondSource.operationId()));
         assertThat(intakeCalls).hasValue(loseRemoteAcknowledgement ? 2 : 1);
 
         var lostAcknowledgement = new AtomicBoolean();
