@@ -20,8 +20,8 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -65,6 +65,18 @@ public final class FixedDemoCatalogObserver {
 
   public static void serve(String workload, Function<Installation, BindableService> bind)
       throws IOException, InterruptedException {
+    serveInstalled(workload, installation -> List.of(bind.apply(installation)));
+  }
+
+  /** The installed Entity observer can also read the committed actor receipts from its database. */
+  public static void serveEntity(Function<Installation, List<BindableService>> bind)
+      throws IOException, InterruptedException {
+    serveInstalled("entity-management-service", bind);
+  }
+
+  private static void serveInstalled(
+      String workload, Function<Installation, List<BindableService>> bind)
+      throws IOException, InterruptedException {
     var installation = installation(workload, System.getenv());
     var ssl =
         GrpcSslContexts.forServer(
@@ -73,16 +85,16 @@ public final class FixedDemoCatalogObserver {
             .trustManager(certificate("FIREMUD_GRPC_CA_CERT_PATH").toFile())
             .clientAuth(ClientAuth.REQUIRE)
             .build();
-    var owner = Objects.requireNonNull(bind.apply(installation));
-    var listener =
+    var server =
         NettyServerBuilder.forPort(6565)
             .sslContext(ssl)
-            .maxInboundMessageSize(MAX_CATALOG_REQUEST_BYTES)
-            .addService(
-                ServerInterceptors.interceptForward(
-                    owner, new WorkloadOnly(), new GrpcPeerIdentityInterceptor()))
-            .build()
-            .start();
+            .maxInboundMessageSize(MAX_CATALOG_REQUEST_BYTES);
+    for (var owner : List.copyOf(bind.apply(installation))) {
+      server.addService(
+          ServerInterceptors.interceptForward(
+              owner, new WorkloadOnly(), new GrpcPeerIdentityInterceptor()));
+    }
+    var listener = server.build().start();
     var shutdown = new Thread(listener::shutdown, "fixed-demo-catalog-shutdown");
     Runtime.getRuntime().addShutdownHook(shutdown);
     try {

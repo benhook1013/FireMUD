@@ -53,7 +53,7 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
             .getBytes(StandardCharsets.US_ASCII);
     var environment = new MockEnvironment().withProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "dev");
     environment.setActiveProfiles("installed-play-kind");
-    String configuredUri = "rediss://gamesession_coord_app:password@redis-coord:6379/0";
+    String configuredUri = "rediss://gamesession_coord_app:password@redis-coord:6380/0";
     var uri =
         InitialGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
             configuredUri, 500);
@@ -96,7 +96,7 @@ class InitialGameplayLoginProtectedSourcesConfigurationTest {
         factory.verify(
             () -> PinnedRedisClient.create(deliveredUri.capture(), deliveredOptions.capture()));
         assertThat(deliveredUri.getValue().getHost()).isEqualTo("redis-coord");
-        assertThat(deliveredUri.getValue().getPort()).isEqualTo(6379);
+        assertThat(deliveredUri.getValue().getPort()).isEqualTo(6380);
         assertThat(deliveredUri.getValue().isVerifyPeer()).isTrue();
         assertThat(deliveredOptions.getValue().createSslContextBuilder().build()).isNotNull();
         factory.verifyNoMoreInteractions();

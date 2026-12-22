@@ -4,12 +4,14 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import time
 from contextlib import ExitStack, redirect_stdout
+from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -84,6 +86,72 @@ def pods_ready(scope, *objects):
             timeout=_POD_BUDGET + 12,
             stdout=subprocess.DEVNULL,
         )
+
+
+def require_installed_game_design_ready(scope):
+    name = "game-design-service"
+    try:
+        pods_ready(scope, f"deployment/{name}")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        def read_items(*args):
+            raw = subprocess.check_output(
+                scope.kubectl("get", *args, "-o", "json"), timeout=8, stderr=subprocess.DEVNULL
+            )
+            return json.loads(raw)["items"]
+
+        try:
+            pods = read_items("pods", "-l", f"firemud.dev/workload={name}")
+            pods = [
+                pod for pod in pods
+                if pod["spec"].get("nodeName") == scope.node and pod["spec"].get("serviceAccountName") == name
+            ]
+            if not pods:
+                print("Game Design startup: no staged Pod observed", file=sys.stderr)
+            for pod in pods[:3]:
+                status = pod.get("status", {})
+                phase = status.get("phase")
+                if phase not in ("Pending", "Running", "Succeeded", "Failed", "Unknown"):
+                    phase = "Unknown"
+                print(f"Game Design startup: Pod phase={phase}", file=sys.stderr)
+                for container in status.get("containerStatuses", []):
+                    if container["name"] != name:
+                        continue
+                    fields = []
+                    for history in ("state", "lastState"):
+                        for state in ("waiting", "running", "terminated"):
+                            if state not in container.get(history, {}):
+                                continue
+                            detail = container[history][state]
+                            fields.append(f"{history}={state}")
+                            reason = detail.get("reason")
+                            if reason in (
+                                "ContainerCreating", "PodInitializing", "CrashLoopBackOff",
+                                "ErrImagePull", "ImagePullBackOff", "ErrImageNeverPull",
+                                "CreateContainerConfigError", "CreateContainerError",
+                                "RunContainerError", "OOMKilled", "Error", "Completed", "ContainerCannotRun",
+                            ):
+                                fields.append(f"reason={reason}")
+                            exit_code = detail.get("exitCode")
+                            if type(exit_code) is int and 0 <= exit_code <= 255:
+                                fields.append(f"exit={exit_code}")
+                    restarts = container.get("restartCount")
+                    if type(restarts) is int and 0 <= restarts <= 2**31 - 1:
+                        fields.append(f"restarts={restarts}")
+                    print("Game Design startup: " + " ".join(fields), file=sys.stderr)
+
+            backing = ("postgres", "redis-cache", "redis-coord")
+            slices = read_items("endpointslices", "-l", f"kubernetes.io/service-name in ({','.join(backing)})")
+            ready = {
+                item["metadata"]["labels"].get("kubernetes.io/service-name")
+                for item in slices
+                if any(endpoint.get("conditions", {}).get("ready") is True for endpoint in item.get("endpoints", []))
+            }
+            for service in backing:
+                if service not in ready:
+                    print(f"Game Design startup: {service} has no ready endpoint", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+            print("Game Design startup diagnostics unavailable", file=sys.stderr)
+        raise
 
 
 def require_installed_world_ready(scope, staged):
@@ -271,6 +339,17 @@ def prove_held_clients(scope, gateway, proxy, gs):
     from kind_serial_hold import post_open_read_seconds
     from kind_smoke_ingress import TELNET_HOSTNAME
 
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
+        from kind_installed_issuer_storage import read_committed_issuer
+
+        issuer = wait_for(
+            lambda: read_committed_issuer(scope, post_open_read_seconds(12)),
+            post_open_read_seconds(80),
+            "the completed exact run-owned issuer OPEN",
+        )
+        write_json(scope.root / "installed-issuer-open-receipt.json", issuer)
+        print("Installed run-owned issuer completion and matching physical partition readback verified.", file=sys.stderr)
+
     # This read phase uses its existing independent bounded transport.
     post_open_read_seconds(10)
     keys = scope.root / "keys"
@@ -348,7 +427,7 @@ def stage_installed_postgres(repo, scope, backing, install_postgres):
     try:
         postgres_source = pinned_postgres_source((repo / "docker/docker-compose.yml").read_text())
         postgres_tag = f"{scope.name}-postgres:pinned"
-        install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
+        return install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
     except Exception as staging_error:
         # Synchronous setup is still before any World workload can start.
         # This is not a recovery path and does not produce authenticated receipts.
@@ -379,19 +458,50 @@ def stage_installed_postgres(repo, scope, backing, install_postgres):
         raise
 
 
-def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
+def install_smoke_storage(scope, backing, head, *, image_tag, image_id):
     from kind_coordination_tls import REDIS_IMAGE
+    from kind_native_backing import install_coordination, install_postgres
+    from kind_smoke_images import install_smoke_image
+    from kind_smoke_ingress import install_cache
+    from kind_smoke_legacy_migration import stage_game_session_migration
+
+    coordination_ref = "docker.io/library/" + REDIS_IMAGE
+    subprocess.run(
+        (*backing.ctr, "images", "pull", "--platform", "linux/amd64", coordination_ref),
+        check=True,
+        timeout=130,
+        stdout=subprocess.DEVNULL,
+    )
+    redis_digest = REDIS_IMAGE.rsplit("@", 1)[1]
+    redis_canonical = f"docker.io/library/redis@{redis_digest}"
+    redis_refs = subprocess.check_output((*backing.ctr, "images", "ls", "-q"), text=True, timeout=12).splitlines()
+    if redis_canonical not in redis_refs:
+        subprocess.run(
+            (*backing.ctr, "images", "tag", coordination_ref, redis_canonical),
+            check=True,
+            timeout=12,
+            stdout=subprocess.DEVNULL,
+        )
+    observer_password = secrets.token_hex(32)
+    redis_installation = install_coordination(backing, migration_observer_password=observer_password)
+    driver = install_smoke_image(scope, f"firemud-game-session-migration-driver:{head}", head)
+    stage_migration = partial(stage_game_session_migration, scope, backing, redis_installation, observer_password, driver)
+    install_postgres(backing, image_tag=image_tag, image_id=image_id, game_session_migration=stage_migration)
+    install_cache(scope, backing, coordination_ref)
+    return redis_installation
+
+
+def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
+    from kind_first_open_storage import provision_first_open_lifecycle_role
     from kind_native_backing import (
         KindBacking,
         enable_held_login_storage,
-        install_coordination,
-        install_postgres,
         install_world_backing,
         provision_restricted_first_open_role,
     )
     from kind_receiver_staging import InitialReceiverStage, receiver_staging_pin
     from kind_smoke_images import install_smoke_image
-    from kind_smoke_ingress import initial_receiver_observation, install_cache, install_held_ingress
+    from kind_smoke_ingress import initial_receiver_observation, install_held_ingress
     from kind_smoke_scope import create_installed_smoke_scope
     from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners
     from stage_catalog_observers import stage_catalog_observers
@@ -410,31 +520,17 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         docker_node_id=scope.container_id,
     )
     install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
-    stage_installed_postgres(repo, scope, backing, install_postgres)
-    coordination_ref = "docker.io/library/" + REDIS_IMAGE
-    subprocess.run(
-        (*backing.ctr, "images", "pull", "--platform", "linux/amd64", coordination_ref),
-        check=True,
-        timeout=130,
-        stdout=subprocess.DEVNULL,
-    )
-    redis_digest = REDIS_IMAGE.rsplit("@", 1)[1]
-    redis_canonical = f"docker.io/library/redis@{redis_digest}"
-    redis_refs = subprocess.check_output((*backing.ctr, "images", "ls", "-q"), text=True, timeout=12).splitlines()
-    if redis_canonical not in redis_refs:
-        subprocess.run(
-            (*backing.ctr, "images", "tag", coordination_ref, redis_canonical),
-            check=True,
-            timeout=12,
-            stdout=subprocess.DEVNULL,
-        )
-    redis_installation = install_coordination(backing)
-    install_cache(scope, backing, coordination_ref)
+    redis_installation = stage_installed_postgres(repo, scope, backing, partial(install_smoke_storage, scope, head=head))
 
     migrate_first_open_owners(repo, root)
     migrate_observer_owners(repo, root)
     provision_restricted_first_open_role(backing)
     enable_held_login_storage(backing)
+    provision_first_open_lifecycle_role(backing)
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
+        from kind_installed_issuer_storage import provision_issuer_storage
+
+        provision_issuer_storage(backing)
     stage_script(repo, root, "kind_smoke_owner_inputs.py", receipt="owner-inputs-receipt.json")
     (root / "catalog-request").write_text(__import__("uuid").uuid4().hex + "\n")
     images = {}
@@ -447,7 +543,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     install_materializer(repo, scope, head, install_smoke_image)
 
     stage_game_design(repo, root, head)
-    pods_ready(scope, "deployment/game-design-service")
+    require_installed_game_design_ready(scope)
     wait_for(
         lambda: (
             subprocess.run(
@@ -495,7 +591,11 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     pods_ready(scope, "deployment/game-session-service")
 
     def matured_plan():
-        plan = capture_signer_plan(scope)
+        try:
+            plan = capture_signer_plan(scope)
+        except subprocess.TimeoutExpired:
+            print("Installed signer plan read timed out; waiting for fresh owner evidence.", file=sys.stderr)
+            return False
         return (
             plan
             and plan["validator_inventory_complete"]
@@ -508,8 +608,10 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
 
 
 def finish_installed_smoke(repo, scope, backing, redis_installation):
+    from kind_coordination_tls import REDIS_PORT
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
+    from kind_serial_hold import post_open_read_seconds
     from kind_smoke_ingress import selected_pod
     from kind_smoke_scope import RetainedPod, port_forward
     from kind_smoke_world_hold import hold_installed_world
@@ -534,8 +636,8 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
         print(f"Unqualified before-first-OPEN diagnostic unavailable: {type(failure).__name__}", file=sys.stderr)
     try:
         with ExitStack() as context:
-            primary = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord"), 6379))
-            replica = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord-replica"), 6379))
+            primary = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord"), REDIS_PORT))
+            replica = context.enter_context(port_forward(scope, RetainedPod.read(scope, "redis-coord-replica"), REDIS_PORT))
             coordination = context.enter_context(
                 private_coordination_socket(root / "coordination-hold/coordination.sock")
             )
@@ -543,14 +645,17 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
             def bind_coordination(custody, digest, fence, identities, volumes):
                 [policy, _] = fence
                 policy_identity, binding_identity = identities
+                migration = read_json(root / "postgres-installation-receipt.json")["gameSessionMigration"]
+                if migration["legacyDisposition"] != "VERIFIED":
+                    raise ValueError("Installed runtime requires the verified Game Session migration")
 
                 custody.require_current()
 
                 def require_exclusion():
                     # The custody hold revalidates World on each exchange before reading
                     # Coordination. Keep the Redis transport pins current independently.
-                    primary.require_current(scope)
-                    replica.require_current(scope)
+                    primary.require_current(scope, cap_timeout=post_open_read_seconds)
+                    replica.require_current(scope, cap_timeout=post_open_read_seconds)
 
                 return build_coordination_owner(
                     backing,
@@ -563,6 +668,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                     primary_forward_port=primary.port,
                     replica_forward_port=replica.port,
                     require_exclusion=require_exclusion,
+                    migration_redis_run_id=migration["redisRunId"],
                 )
 
             hold_installed_world(
@@ -571,6 +677,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 coordination_endpoint=coordination,
                 coordinate=bind_coordination,
                 held_login_storage=True,
+                issuer_backing=backing,
                 after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
             )
     finally:
@@ -709,6 +816,46 @@ def verify_cleanup(root):
     verify_smoke_scope_disposed(owner["scope"], read_cleanup_volume(intent, owner))
 
 
+def maybe_queue_heavy_job(repo):
+    """Take the shared opt-in queue before starting an installed proof."""
+    if "FIREMUD_LOCAL_RESOURCE_SESSION_FD" in os.environ:
+        # An inherited session must be the exact live FireMUD resource owner,
+        # not merely an environment flag that bypasses queue admission.
+        fd_text = os.environ["FIREMUD_LOCAL_RESOURCE_SESSION_FD"]
+        if not re.fullmatch(r"[0-9]+", fd_text):
+            raise ValueError("Installed Smoke requires a valid inherited FireMUD resource session")
+        try:
+            fd = int(fd_text)
+            if fd < 3:
+                raise ValueError("invalid resource session descriptor")
+            subprocess.run(
+                [sys.executable, str(repo / "dev-tools/validation/gradle-run-supervisor.py"), "--verify-resource-session"],
+                check=True,
+                pass_fds=(fd,),
+            )
+        except (OSError, OverflowError, ValueError, subprocess.CalledProcessError) as error:
+            raise ValueError("Installed Smoke requires a valid inherited FireMUD resource session") from error
+        return
+    if os.environ.get("CI", "").lower() in {"true", "1"}:
+        return
+    prefix = os.environ.get("HEAVY_JOB_RUNNER", "").strip(" \t\n")
+    if not prefix:
+        return
+    runner = re.split(r"[ \t\n]+", prefix)
+    executable = shutil.which(runner[0])
+    if executable is None:
+        return
+    env = os.environ.copy()
+    env.pop("HEAVY_JOB_RUNNER", None)
+    # Replace this process so the queue's status (including admission refusal
+    # 75) is the caller's status, and the nested proof cannot queue again.
+    os.execve(
+        executable,
+        [executable, *runner[1:], sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+        env,
+    )
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] in {"--verify-cleanup", "--resume-cleanup"}:
         root = Path(sys.argv[2]).resolve(strict=True)
@@ -735,6 +882,7 @@ def main():
         or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", args.image_tag)
     ):
         raise ValueError("Installed Smoke requires the exact CI checkout and local image tag")
+    maybe_queue_heavy_job(repo)
     sys.path[:0] = [str(repo / "dev-tools/hosted/account-bootstrap"), str(repo / "dev-tools/smoke")]
     qualify_installed_smoke(repo, args.run_directory, args.kind_binary, args.node_image, args.image_tag, actual)
 

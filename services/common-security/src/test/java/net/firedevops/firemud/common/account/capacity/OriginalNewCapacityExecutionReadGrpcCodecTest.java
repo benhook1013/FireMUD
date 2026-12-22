@@ -53,6 +53,22 @@ class OriginalNewCapacityExecutionReadGrpcCodecTest {
             "original-owner",
             7L);
     var wire = OriginalNewCapacityExecutionReadGrpcCodec.toResponse(selector, proof);
+    var reservation = wire.getSelector(0).getReservation(0);
+    UUID otherReservation = UUID.fromString("b4444444-4444-4444-8444-444444444444");
+    var changedCommitment =
+        reservation.getCommitment(0).toBuilder().setReservationId(0, otherReservation.toString());
+    var changedReservation = reservation.toBuilder().setCommitment(0, changedCommitment);
+    var changedSelector =
+        wire.getSelector(0).toBuilder().setReservation(0, changedReservation).build();
+    assertThat(
+            OriginalNewCapacityExecutionReadGrpcCodec.parseRequest(changedSelector)
+                .reservation()
+                .reservationId())
+        .isEqualTo(otherReservation);
+    assertThatThrownBy(() ->
+            OriginalNewCapacityExecutionReadGrpcCodec.fromResponse(
+                selector, wire.toBuilder().setSelector(0, changedSelector).build()))
+        .isInstanceOf(IllegalArgumentException.class);
     var unknown =
         UnknownFieldSet.newBuilder()
             .addField(999, UnknownFieldSet.Field.newBuilder().addVarint(1).build())

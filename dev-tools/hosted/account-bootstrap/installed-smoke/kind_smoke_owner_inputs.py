@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import runpy
 import subprocess
 import sys
@@ -16,6 +17,7 @@ ns = "dev"
 kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", ns, "--request-timeout=10s"]
 sys.path.insert(0, str(repo / "dev-tools/hosted/account-bootstrap"))
 from kind_claimed_fixture_capability import KindClaimReadback, serialize_kind_claimed_fixture_capability
+from kind_installed_issuer_layout import installed_issuer_layout
 
 
 def run(command, body=None):
@@ -178,6 +180,13 @@ capability = serialize_kind_claimed_fixture_capability(
     require_current_owner=current,
 )
 (root / "capability.json").write_bytes(capability)
+issuer_input = {}
+if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
+    issuer_layout = installed_issuer_layout(cluster, ns, capability)
+    layout_path = root / "coordination-hold" / "issuer-layout.json"
+    with os.fdopen(os.open(layout_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400), "wb") as layout:
+        layout.write(issuer_layout)
+    issuer_input["issuerLayoutSha256"] = hashlib.sha256(issuer_layout).hexdigest()
 print(
     json.dumps(
         {
@@ -187,6 +196,7 @@ print(
             "immutableWorkloadTls": list(services),
             "claimDigest": "sha256:" + hashlib.sha256(claim_bytes).hexdigest(),
             "freshCapability": True,
+            **issuer_input,
             "installationPinPublished": False,
         }
     )

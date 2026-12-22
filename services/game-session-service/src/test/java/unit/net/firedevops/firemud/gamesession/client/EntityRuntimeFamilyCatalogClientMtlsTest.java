@@ -95,7 +95,7 @@ class EntityRuntimeFamilyCatalogClientMtlsTest {
       assertThat(actual.catalog().exactBytes()).isEqualTo(expected.catalog().exactBytes());
       assertThat(observed.get()).isEqualTo(request);
       assertThat(peer.get()).isEqualTo(uri("game-session-service", NAMESPACE));
-      assertThat(remaining.get()).isBetween(1L, 5000L);
+      assertThat(remaining.get()).isBetween(1L, 15000L);
     } finally {
       stop(server);
     }
@@ -216,7 +216,7 @@ class EntityRuntimeFamilyCatalogClientMtlsTest {
   }
 
   @Test
-  void nonrespondingOwnerIsBoundedByActualFiveSecondRpcDeadline() throws Exception {
+  void nonrespondingOwnerIsBoundedByActualFifteenSecondRpcDeadline() throws Exception {
     Server server =
         server(
             "entity",

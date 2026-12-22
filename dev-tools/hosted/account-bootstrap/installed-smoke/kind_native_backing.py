@@ -60,7 +60,11 @@ def absolute(path):
 
 
 def run(command, body=None, *, timeout=50):
-    result = subprocess.run(command, input=body, text=True, capture_output=True, timeout=timeout, check=False)
+    from kind_serial_hold import post_open_read_seconds
+
+    result = subprocess.run(command, input=body, text=True, capture_output=True,
+                            timeout=post_open_read_seconds(timeout), check=False)
+    post_open_read_seconds(timeout)
     require(not result.returncode, f"Scoped {command[0]} operation failed ({result.returncode})")
     return result.stdout
 
@@ -110,15 +114,18 @@ class KindBacking:
         sys.path.insert(0, str(tools))
         self.check_scope()
 
-    def get(self, kind, name):
-        return json.loads(run(self.kube + ["get", kind, name, "-o", "json"]))
+    def get(self, kind, name, *, cap_timeout=None):
+        options = {} if cap_timeout is None else {"timeout": cap_timeout(50)}
+        return json.loads(run(self.kube + ["get", kind, name, "-o", "json"], **options))
 
-    def get_list(self, resource):
+    def get_list(self, resource, *, cap_timeout=None):
         groups = {"pods": "/api/v1", "endpointslices": "/apis/discovery.k8s.io/v1"}
-        return json.loads(run(self.kube + ["get", "--raw", f"{groups[resource]}/namespaces/dev/{resource}"]))
+        options = {} if cap_timeout is None else {"timeout": cap_timeout(50)}
+        return json.loads(run(self.kube + ["get", "--raw", f"{groups[resource]}/namespaces/dev/{resource}"], **options))
 
-    def check_scope(self):
-        node = json.loads(run([*DOCKER_ARGV_PREFIX, "inspect", "--type", "container", self.docker_node_id]))
+    def check_scope(self, *, cap_timeout=None):
+        options = {} if cap_timeout is None else {"timeout": cap_timeout(50)}
+        node = json.loads(run([*DOCKER_ARGV_PREFIX, "inspect", "--type", "container", self.docker_node_id], **options))
         require(
             len(node) == 1
             and node[0]["Id"] == self.docker_node_id
@@ -128,10 +135,11 @@ class KindBacking:
             and node[0]["Config"]["Labels"].get("io.x-k8s.kind.role") == "control-plane",
             "Run-owned Kind Docker node changed",
         )
+        read_options = {} if cap_timeout is None else {"cap_timeout": cap_timeout}
         anchor, namespace, native = (
-            self.get("namespace", "kube-system"),
-            self.get("namespace", "dev"),
-            self.get("node", self.node),
+            self.get("namespace", "kube-system", **read_options),
+            self.get("namespace", "dev", **read_options),
+            self.get("node", self.node, **read_options),
         )
         for actual, name, expected in (
             (anchor, "kube-system", self.cluster_uid),
@@ -259,7 +267,12 @@ class KindBacking:
 
 
 def install_world_backing(scope, *, world_hold, coordination_hold, coordination_owner_uid=None):
-    from kind_shared_backing import CATALOG_OUTPUT_CLAIM, COORDINATION_HOLD_CLAIM, declarations
+    from kind_shared_backing import (
+        ACCOUNT_SIGNER_READER_GID,
+        CATALOG_OUTPUT_CLAIM,
+        COORDINATION_HOLD_CLAIM,
+        declarations,
+    )
     from kind_world_socket_backing import CLAIM_NAME, NODE_SOCKET_DIR, world_socket_backing
 
     scope.check_scope()
@@ -270,7 +283,7 @@ def install_world_backing(scope, *, world_hold, coordination_hold, coordination_
     require(type(hold_uid) is int and 0 < hold_uid < 2**31, "Expected a nonroot Coordination hold owner")
     backing = {
         "authored-world-source": (10001, 10001, "0700"),
-        "pre-v1-jwt-secret": (0, 999, "0750"),
+        "pre-v1-jwt-secret": (0, ACCOUNT_SIGNER_READER_GID, "0750"),
         CATALOG_OUTPUT_CLAIM: (hold_uid, 10001, "0700"),
         COORDINATION_HOLD_CLAIM: (hold_uid, hold_uid, "0700"),
     }
@@ -352,7 +365,7 @@ def _postgres_image(scope, tag, image_id):
     return image, original, platform
 
 
-def install_postgres(scope, *, image_tag, image_id):
+def install_postgres(scope, *, image_tag, image_id, game_session_migration=None):
     scope.check_scope()
     image, image_index, manifest_digest = _postgres_image(scope, image_tag, image_id)
     uid_pg, gid_pg = (
@@ -464,22 +477,26 @@ def install_postgres(scope, *, image_tag, image_id):
         },
     )
     pod["metadata"]["labels"] = labels
-    ids = scope.create(
-        (
-            *backing,
-            obj("Secret", "postgres-bootstrap", immutable=True, stringData={"password": password}),
-            obj("Service", "postgres", spec={"selector": labels, "ports": [{"name": "postgres", "port": 5432}]}),
-            pod,
-        ),
-        scope.artifacts / "authored-postgres-stage.yaml",
-    )
-    volume = scope.bound((backing,), ids)["authentic-postgres"]
-    pod_uid = ids["Pod", "postgres"]
+    credentials = obj("Secret", "postgres-bootstrap", immutable=True, stringData={"password": password})
+    service = obj("Service", "postgres", spec={"selector": labels, "ports": [{"name": "postgres", "port": 5432}]})
+    volume_ids = scope.create((*backing, credentials), scope.artifacts / "authored-postgres-backing.yaml")
+    volume = scope.bound((backing,), volume_ids)["authentic-postgres"]
+    migration = {}
+    if game_session_migration is not None:
+        from kind_smoke_legacy_migration import verify_runtime_migration
+
+        migration = game_session_migration(pod, volume, password)
+        # The finite stage uses SCRAM on the shared socket. The ordinary
+        # installed administration checks use the existing runtime secret.
+        postgres = pod["spec"]["containers"][0]
+        postgres["env"].append({"name": "PGPASSWORD", "valueFrom": postgres["env"][0]["valueFrom"]})
+    pod_uid = scope.create((service, pod), scope.artifacts / "authored-postgres-stage.yaml")["Pod", "postgres"]
     scope.ready_pod("postgres", pod_uid, image)
     scope.check_scope()
     sql = "\n".join(
         f"CREATE ROLE {name} LOGIN NOSUPERUSER NOCREATEROLE NOCREATEDB PASSWORD '{token}';\n"
-        f"CREATE DATABASE {name} OWNER {name};"
+        + (f"ALTER DATABASE {name} OWNER TO {name};" if migration and name == "game_session_service"
+           else f"CREATE DATABASE {name} OWNER {name};")
         for name, token in owners.items()
     )
     run(
@@ -489,6 +506,10 @@ def install_postgres(scope, *, image_tag, image_id):
     )
     scope.check_pod("postgres", pod_uid, image)
     scope.check_scope()
+    if migration:
+        require(scope.bound((backing,), volume_ids)["authentic-postgres"] == volume,
+                "Runtime PostgreSQL volume differs from the migration cohort")
+        verify_runtime_migration(scope.kube, migration, volume)
     return scope.receipt(
         "postgres-installation-receipt.json",
         {
@@ -502,6 +523,7 @@ def install_postgres(scope, *, image_tag, image_id):
             "image": image,
             "owners": list(owners),
             "ready": True,
+            **({"gameSessionMigration": migration} if migration else {}),
         },
     )
 
@@ -575,13 +597,14 @@ def _tls_inputs(repo, directory, replica_host):
     write_private(directory / "redis.conf", (repo / "config/redis/redis.conf").read_bytes())
 
 
-def install_coordination(scope):
+def install_coordination(scope, *, migration_observer_password=None):
     from kind_coordination_installation import coordination_backing, coordination_data_resources
     from kind_coordination_live_readback import RedisMemberPin
     from kind_coordination_tls import (
         ENDPOINT,
         OWNER_PRINCIPAL,
         REDIS_IMAGE,
+        REDIS_PORT,
         REPLICA_HOST,
         OwnerProbeInput,
         PinnedInputs,
@@ -598,7 +621,10 @@ def install_coordination(scope):
     pins = RunScope(scope.cluster, UUID(scope.cluster_uid), UUID(scope.namespace_uid), scope.cluster + "-protected")
     principals = ("account_coord_app", "gamesession_coord_app")
     tokens = {name: secrets.token_hex(32) for name in principals}
-    owner = OwnerProbeInput(pins, secrets.token_hex(32), secrets.token_hex(32))
+    owner = OwnerProbeInput(
+        pins, secrets.token_hex(32), secrets.token_hex(32),
+        secrets.token_hex(32) if migration_observer_password is not None else None,
+    )
     with tempfile.TemporaryDirectory(prefix="tls-", dir=output) as private:
         directory = Path(private)
         _tls_inputs(scope.repo, directory, REPLICA_HOST)
@@ -613,6 +639,8 @@ def install_coordination(scope):
             command_timeout_ms=5000,
             acknowledgement_timeout_ms=2000,
             owner_probe=owner,
+            migration_observer_password=migration_observer_password,
+            installed_issuer_bootstrap=migration_observer_password is not None,
         )
         write_private(output / "ca.crt", (directory / "ca.crt").read_bytes())
     require(transport.image == REDIS_IMAGE, "Unexpected Coordination image")
@@ -691,7 +719,7 @@ def install_coordination(scope):
             "-h",
             "redis-coord",
             "-p",
-            "6379",
+            str(REDIS_PORT),
             "--user",
             principal,
             "--raw",
@@ -747,7 +775,7 @@ def install_coordination(scope):
         "clusterIp": service["spec"]["clusterIP"],
         "podUid": pods["redis-coord"],
         "podIp": primary["status"]["podIP"],
-        "ports": {"tcp-6379": 6379},
+        "ports": {f"tcp-{REDIS_PORT}": REDIS_PORT},
     }
     endpoint_slice_uid = None
     for _ in range(20):

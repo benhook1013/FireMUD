@@ -11,7 +11,12 @@ import static org.mockito.Mockito.when;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.lettuce.core.RedisURI;
+import io.netty.buffer.UnpooledByteBufAllocator;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslProvider;
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -20,6 +25,9 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.SSLException;
 import net.firedevops.firemud.accountservice.service.session.LettuceAccountCoordinationPinnedConnectionProvider;
 import net.firedevops.firemud.common.config.InstalledPlayCoordinationTls;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
@@ -45,7 +53,7 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
             .getBytes(StandardCharsets.US_ASCII);
     var environment = new MockEnvironment().withProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "dev");
     environment.setActiveProfiles("installed-play-kind");
-    String configuredUri = "rediss://account_coord_app:password@redis-coord:6379/0";
+    String configuredUri = "rediss://account_coord_app:password@redis-coord:6380/0";
     var uri =
         AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
             configuredUri, 500);
@@ -54,6 +62,13 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
     var options = InstalledPlayCoordinationTls.options(uri, environment, encoded, pin);
     assertThat(options.orElseThrow().createSslContextBuilder().build()).isNotNull();
     assertThat(uri.isVerifyPeer()).isTrue();
+    var previousPort =
+        AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+            configuredUri.replace(":6380/", ":6379/"), 500);
+    assertThatThrownBy(
+            () -> InstalledPlayCoordinationTls.options(previousPort, environment, encoded, pin))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasNoCause();
 
     var waivers = new StaticListableBeanFactory().getBeanProvider(PreV1GateWaivers.class);
     var pinnedOptions = options.orElseThrow();
@@ -88,7 +103,7 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
         .hasNoCause();
     var plaintext =
         AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
-            "redis://account_coord_app:password@redis-coord:6379/0", 500, true);
+            "redis://account_coord_app:password@redis-coord:6380/0", 500, true);
     assertThatThrownBy(
             () -> InstalledPlayCoordinationTls.options(plaintext, environment, encoded, pin))
         .isInstanceOf(IllegalArgumentException.class)
@@ -102,6 +117,114 @@ class AccountGameplayLoginProtectedSourcesConfigurationTest {
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Installed PLAY Coordination CA trust is invalid")
         .hasNoCause();
+  }
+
+  @Test
+  void installedCoordinationTlsContextTrustsOnlyTheConfiguredCa() throws Exception {
+    String host = "redis-coord";
+    var serverSpec =
+        new LoopbackMtlsTestPki.IdentitySpec(
+            "coordination", "spiffe://firemud/ns/dev/sa/redis-coord", true);
+    var trusted =
+        LoopbackMtlsTestPki.createInProcessForServerAuthority(
+            "Pinned Coordination Test CA", host, serverSpec);
+    var untrusted =
+        LoopbackMtlsTestPki.createInProcessForServerAuthority(
+            "Untrusted Coordination Test CA", host, serverSpec);
+    String derBase64 =
+        Base64.getMimeEncoder(64, new byte[] {'\n'})
+            .encodeToString(trusted.caCertificate().getEncoded());
+    byte[] pem =
+        ("-----BEGIN CERTIFICATE-----\n" + derBase64 + "\n-----END CERTIFICATE-----\n")
+            .getBytes(StandardCharsets.US_ASCII);
+    var environment = new MockEnvironment().withProperty("FIREMUD_GRPC_WORKLOAD_NAMESPACE", "dev");
+    environment.setActiveProfiles("installed-play-kind");
+    var uri =
+        AccountGameplayLoginProtectedSourcesConfiguration.requiredCoordinationUri(
+            "rediss://account_coord_app:test-only-password@redis-coord:6379/0", 500);
+    var options =
+        InstalledPlayCoordinationTls.options(
+            uri,
+            environment,
+            Base64.getEncoder().encodeToString(pem),
+            HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pem)));
+    // Exercise the actual options' trust manager using two in-memory TLS engines, no socket.
+    SslContext clientContext =
+        options.orElseThrow().createSslContextBuilder().sslProvider(SslProvider.JDK).build();
+    finishHandshake(clientContext, trusted, host, uri.getPort());
+    assertThatThrownBy(() -> finishHandshake(clientContext, untrusted, host, uri.getPort()))
+        .isInstanceOf(SSLException.class);
+  }
+
+  private static void finishHandshake(
+      SslContext clientContext, LoopbackMtlsTestPki.Pki serverPki, String host, int port)
+      throws SSLException {
+    var identity = serverPki.identity("coordination");
+    var serverContext =
+        SslContextBuilder.forServer(
+                identity.privateKey(), identity.certificate(), serverPki.caCertificate())
+            .sslProvider(SslProvider.JDK)
+            .build();
+    var client = clientContext.newEngine(UnpooledByteBufAllocator.DEFAULT, host, port);
+    var server = serverContext.newEngine(UnpooledByteBufAllocator.DEFAULT);
+    var params = client.getSSLParameters();
+    params.setEndpointIdentificationAlgorithm("HTTPS");
+    client.setSSLParameters(params);
+    client.beginHandshake();
+    server.beginHandshake();
+    ByteBuffer toServer = ByteBuffer.allocate(64 * 1024);
+    ByteBuffer toClient = ByteBuffer.allocate(64 * 1024);
+    for (int i = 0; i < 256; i++) {
+      if (handshakeFinished(client) && handshakeFinished(server)) {
+        assertThat(client.getSession().getPeerCertificates()).contains(identity.certificate());
+        assertThat(client.isInboundDone()).isFalse();
+        assertThat(client.isOutboundDone()).isFalse();
+        return;
+      }
+      handshakeStep(client, toClient, toServer);
+      handshakeStep(server, toServer, toClient);
+    }
+    throw new AssertionError("In-memory Coordination TLS handshake did not settle");
+  }
+
+  private static boolean handshakeFinished(SSLEngine engine) {
+    return engine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING;
+  }
+
+  private static void handshakeStep(SSLEngine engine, ByteBuffer incoming, ByteBuffer outgoing)
+      throws SSLException {
+    switch (engine.getHandshakeStatus()) {
+      case NEED_TASK -> {
+        for (Runnable task; (task = engine.getDelegatedTask()) != null; ) {
+          task.run();
+        }
+      }
+      case NEED_WRAP -> checkHandshakeResult(engine.wrap(ByteBuffer.allocate(0), outgoing));
+      case NEED_UNWRAP, NEED_UNWRAP_AGAIN -> {
+        if (incoming.position() == 0
+            && engine.getHandshakeStatus() != SSLEngineResult.HandshakeStatus.NEED_UNWRAP_AGAIN) {
+          return;
+        }
+        incoming.flip();
+        try {
+          checkHandshakeResult(engine.unwrap(incoming, ByteBuffer.allocate(64 * 1024)));
+        } finally {
+          incoming.compact();
+        }
+      }
+      default -> {
+        // The peer may still need to finish its handshake.
+      }
+    }
+  }
+
+  private static void checkHandshakeResult(SSLEngineResult result) throws SSLException {
+    if (result.getStatus() == SSLEngineResult.Status.CLOSED) {
+      throw new SSLException("In-memory TLS engine closed during handshake");
+    }
+    if (result.getStatus() == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+      throw new AssertionError("Unexpected TLS handshake buffer overflow");
+    }
   }
 
   @Test

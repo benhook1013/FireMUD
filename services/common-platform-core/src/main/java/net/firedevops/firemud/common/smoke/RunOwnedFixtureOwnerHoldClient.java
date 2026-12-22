@@ -124,6 +124,32 @@ public final class RunOwnedFixtureOwnerHoldClient {
     }
   }
 
+  /** Issuer-only success notification, sent after the original scope confirmed CLOSE. */
+  public void acknowledgeIssuerCompletion(String exactFields) throws IOException {
+    if (exactFields == null || exactFields.length() > 768 || !exactFields.matches("[a-z0-9: -]+")) {
+      throw new IOException("Invalid issuer completion fields");
+    }
+    UserPrincipal owner = checkSocket();
+    requireExpectedDigest(owner);
+    try (var channel = SocketChannel.open(StandardProtocolFamily.UNIX)) {
+      channel.configureBlocking(false);
+      try (var exchange = new Exchange(channel, exchangeTimeout)) {
+        if (!channel.connect(UnixDomainSocketAddress.of(socket))) {
+          while (!channel.finishConnect()) {
+            exchange.await(SelectionKey.OP_CONNECT);
+          }
+        }
+        if (!owner.equals(channel.getOption(ExtendedSocketOptions.SO_PEERCRED).user())) {
+          throw new IOException("Owner socket peer belongs to another user");
+        }
+        exchange.send("ISSUER-COMPLETE " + exactFields + "\n");
+        if (!exchange.readLine(32).equals("OK ISSUER-COMPLETE")) {
+          throw new IOException("Invalid issuer completion acknowledgement");
+        }
+      }
+    }
+  }
+
   private synchronized String requireExpectedDigest(UserPrincipal owner) throws IOException {
     if (digestFile == null) {
       return expectedDigest;
@@ -189,6 +215,7 @@ public final class RunOwnedFixtureOwnerHoldClient {
     private final byte[] exactBytes;
     private final Duration exchangeTimeout;
     private boolean closed;
+    private String confirmedCloseChallenge;
 
     private HeldRecord(SocketChannel channel, byte[] exactBytes, Duration exchangeTimeout) {
       this.channel = channel;
@@ -202,9 +229,15 @@ public final class RunOwnedFixtureOwnerHoldClient {
     }
 
     public synchronized void requireCurrent() throws IOException {
+      requireCurrent(exchangeTimeout);
+    }
+
+    /** Require the same owner acknowledgement within this caller's remaining exchange budget. */
+    public synchronized void requireCurrent(Duration remaining) throws IOException {
       checkOpen();
+      Duration timeout = boundedCurrentTimeout(exchangeTimeout, remaining);
       try {
-        acknowledge(channel, "CURRENT");
+        acknowledge(channel, "CURRENT", timeout);
       } catch (IOException failure) {
         closed = true;
         try {
@@ -223,8 +256,16 @@ public final class RunOwnedFixtureOwnerHoldClient {
       }
       closed = true;
       try (SocketChannel connection = channel) {
-        acknowledge(connection, "CLOSE");
+        confirmedCloseChallenge = acknowledge(connection, "CLOSE", exchangeTimeout);
       }
+    }
+
+    /** The exact CLOSE challenge is available only after its successful acknowledgement. */
+    public synchronized String confirmedCloseChallenge() throws IOException {
+      if (confirmedCloseChallenge == null) {
+        throw new IOException("Local owner hold did not confirm CLOSE");
+      }
+      return confirmedCloseChallenge;
     }
 
     private void checkOpen() throws IOException {
@@ -233,16 +274,26 @@ public final class RunOwnedFixtureOwnerHoldClient {
       }
     }
 
-    private void acknowledge(SocketChannel channel, String command) throws IOException {
-      try (var exchange = new Exchange(channel, exchangeTimeout)) {
+    private String acknowledge(SocketChannel channel, String command, Duration timeout)
+        throws IOException {
+      try (var exchange = new Exchange(channel, timeout)) {
         String exchangeId = UUID.randomUUID().toString().replace("-", "");
         String challenge = command + " " + exchangeId;
         exchange.send(challenge + "\n");
         if (!exchange.readLine(44).equals("OK " + challenge)) {
           throw new IOException("Invalid hold acknowledgement");
         }
+        return exchangeId;
       }
     }
+  }
+
+  static Duration boundedCurrentTimeout(Duration configured, Duration remaining)
+      throws IOException {
+    if (remaining == null || remaining.isZero() || remaining.isNegative()) {
+      throw new IOException("Owner current exchange requires a positive remaining budget");
+    }
+    return remaining.compareTo(configured) < 0 ? remaining : configured;
   }
 
   private static final class Exchange implements AutoCloseable {

@@ -49,8 +49,18 @@ class CanonicalGameplayRegionHandoffDeadlineTest {
                 OperationDeadline.start(clock, clock.millis() + 10_000L)
                     .withLimit(Deadline.after(0, TimeUnit.NANOSECONDS)),
                 unused -> operations.incrementAndGet()))
-        .isInstanceOf(IllegalStateException.class);
+        .isExactlyInstanceOf(
+            CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
     assertThat(operations).hasValue(0);
+
+    int admitted =
+        inventory.withinTransferRead(
+            clock,
+            OperationDeadline.start(clock, clock.millis() + 10_000L)
+                .withLimit(Deadline.after(3, TimeUnit.SECONDS)),
+            unused -> operations.incrementAndGet());
+    assertThat(admitted).isOne();
+    assertThat(operations).hasValue(1);
   }
 
   private static DSLContext sqlWithoutStorage() {

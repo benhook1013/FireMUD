@@ -834,6 +834,33 @@ class CanonicalGameplayOriginalNewFinalAdmissionLuaIntegrationTest {
     assertPhysicalImage(original, missing, 7);
   }
 
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.EnumSource(
+      value = CommandType.class,
+      names = {"SET", "DEL", "SREM"})
+  void admittedLogoutRequiresEachMutationPermissionBeforeWriting(CommandType revoked)
+      throws Exception {
+    ScriptCase original = seed();
+    assertThat(eval(original)).isEqualTo(1);
+    String logoutScript = loadLogoutScript();
+    var logout = logoutCase(original, LOGOUT, System.currentTimeMillis() + 15_000);
+    var before = physicalImage(original);
+    admin.aclSetuser(
+        PRINCIPAL,
+        new AclSetuserArgs()
+            .addCommand(CommandType.SET)
+            .addCommand(CommandType.DEL)
+            .addCommand(CommandType.SREM));
+    try {
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().removeCommand(revoked));
+      assertThat(eval(logoutScript, logout)).isEqualTo(-1);
+      assertPhysicalImage(original, before, 7);
+    } finally {
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().addCommand(revoked));
+    }
+    assertThat(eval(logoutScript, logout)).isEqualTo(1);
+  }
+
   @Test
   void admittedLogoutReadbackNeverDispatchesAndRequiresAnExactPersistentFence() throws Exception {
     ScriptCase original = seed();

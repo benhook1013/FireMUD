@@ -6,6 +6,10 @@ if [[ "$#" -ne 2 || -z "$1" || -z "$2" ]]; then
   exit 2
 fi
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$ROOT_DIR/dev-tools/validation/heavy-job-runner.sh"
+firemud_maybe_queue_heavy_job bash "$ROOT_DIR/dev-tools/minio/build-and-smoke-images.sh" "$@"
+
 server_image="$1"
 client_image="$2"
 workspace="${GITHUB_WORKSPACE:-$(git rev-parse --show-toplevel)}"

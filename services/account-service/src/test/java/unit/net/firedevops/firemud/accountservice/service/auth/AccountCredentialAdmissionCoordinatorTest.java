@@ -28,17 +28,23 @@ import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuse
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Permit;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService.Transport;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 
 class AccountCredentialAdmissionCoordinatorTest {
-  @Test
-  void recordsKnownFailureUsingOnlyOriginalDurableFactsAndSettlerAcknowledgement() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void recordsKnownFailureUsingOnlyOriginalDurableFactsAndSettlerAcknowledgement(
+      boolean claimCommitFails) {
     var repository = mock(AccountCredentialAdmissionReservationRepository.class);
     var abuse = mock(AccountCredentialAbuseService.class);
     var retained = mock(AccountCredentialAdmissionCoordinator.RetainedFailureSettlement.class);
     var transactions = mock(PlatformTransactionManager.class);
-    when(transactions.getTransaction(any())).thenAnswer(unused -> new SimpleTransactionStatus());
+    var claimStatus = new SimpleTransactionStatus();
+    var releaseStatus = new SimpleTransactionStatus();
+    when(transactions.getTransaction(any())).thenReturn(claimStatus, releaseStatus);
     var coordinator =
         new AccountCredentialAdmissionCoordinator(abuse, repository, retained, transactions);
     var policy = AccountCredentialAbuseServiceTest.policy();
@@ -67,15 +73,31 @@ class AccountCredentialAdmissionCoordinatorTest {
       when(retained.settle(exact)).thenReturn(true);
       when(repository.releaseSettled(eq(generation), eq(candidate), any())).thenReturn(true);
 
-      coordinator.recordFailure(admission);
+      if (claimCommitFails) {
+        org.mockito.Mockito.doThrow(new IllegalStateException("synthetic claim commit failure"))
+            .when(transactions)
+            .commit(claimStatus);
+        assertThatThrownBy(() -> coordinator.recordFailure(admission))
+            .isInstanceOf(AccountCredentialAbuseRefusal.class);
+      } else {
+        coordinator.recordFailure(admission);
+      }
 
-      var order = inOrder(repository, retained);
+      var order = inOrder(repository, retained, transactions);
       var settler = org.mockito.ArgumentCaptor.forClass(UUID.class);
       order
           .verify(repository)
           .claimSettlement(eq(generation), eq(candidate), eq(token), settler.capture(), eq(budget));
-      order.verify(retained).settle(exact);
-      order.verify(repository).releaseSettled(generation, candidate, settler.getValue());
+      order.verify(transactions).commit(claimStatus);
+      if (claimCommitFails) {
+        verify(retained, never()).settle(any());
+        verify(repository, never()).releaseSettled(any(), any(), any());
+        verify(transactions, never()).commit(releaseStatus);
+      } else {
+        order.verify(retained).settle(exact);
+        order.verify(repository).releaseSettled(generation, candidate, settler.getValue());
+        order.verify(transactions).commit(releaseStatus);
+      }
       assertThat(settler.getValue()).isNotEqualTo(token);
       verify(abuse, never()).recordFailure(any());
     }

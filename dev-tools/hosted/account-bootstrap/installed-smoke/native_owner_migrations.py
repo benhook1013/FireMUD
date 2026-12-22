@@ -17,8 +17,8 @@ GRADLE_TOTAL_SECONDS = 300
 
 
 _FIRST_OPEN_OWNER_TARGETS = {
-    "game-session-service": ("game_session_service", "1074"),
-    "world-management-service": ("world_management_service", "1070.6"),
+    "game-session-service": ("game_session_service", "1074.1"),
+    "world-management-service": ("world_management_service", "1070.7"),
 }
 
 
@@ -41,6 +41,33 @@ def first_open_migration_bindings(raw: bytes, postgres_pod_uid: str) -> list[dic
     ]
 
 
+def read_owner_migration_version(kube, service, schema, version):
+    query = (
+        f"SELECT version FROM {schema}.flyway_schema_history_{schema} "
+        "WHERE success ORDER BY installed_rank DESC LIMIT 1;"
+    )
+    live_version = run(
+        kube
+        + [
+            "exec",
+            "postgres",
+            "--",
+            "psql",
+            "-XqAt",
+            "-U",
+            "postgres",
+            "-d",
+            schema,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            query,
+        ]
+    ).strip()
+    require(live_version == version, f"{service} owner migration version differs: {live_version}")
+    return live_version
+
+
 def migrate_owners(repo, root, targets, receipt_name):
     _, kube, _ = commands(root)
     backing = read_json(root / "postgres-installation-receipt.json")
@@ -57,6 +84,16 @@ def migrate_owners(repo, root, targets, receipt_name):
             port = bound_port(tunnel, output.fileno())
             for service, (schema, version) in targets.items():
                 postgres_pod(kube, backing)
+                if service == "game-session-service" and "gameSessionMigration" in backing:
+                    from kind_smoke_legacy_migration import verify_runtime_migration
+
+                    # Verified storage is already migrated before the runtime receives its TCP endpoint.
+                    # Running Gradle Flyway again would discard the distinction between the two phases.
+                    verify_runtime_migration(kube, backing["gameSessionMigration"], backing)
+                    live_version = read_owner_migration_version(kube, service, schema, version)
+                    postgres_pod(kube, backing)
+                    results[service] = live_version
+                    continue
                 locations = (repo / "services" / service / "src/main/resources/db/migration", saga)
                 env = dict(
                     os.environ,
@@ -91,29 +128,7 @@ def migrate_owners(repo, root, targets, receipt_name):
                     pass_fds=session_fds,
                 )
                 require(result.returncode == 0, f"{service} owner migration failed ({result.returncode})")
-                query = (
-                    f"SELECT version FROM {schema}.flyway_schema_history_{schema} "
-                    "WHERE success ORDER BY installed_rank DESC LIMIT 1;"
-                )
-                live_version = run(
-                    kube
-                    + [
-                        "exec",
-                        "postgres",
-                        "--",
-                        "psql",
-                        "-XqAt",
-                        "-U",
-                        "postgres",
-                        "-d",
-                        schema,
-                        "-v",
-                        "ON_ERROR_STOP=1",
-                        "-c",
-                        query,
-                    ]
-                ).strip()
-                require(live_version == version, f"{service} owner migration version differs: {live_version}")
+                live_version = read_owner_migration_version(kube, service, schema, version)
                 postgres_pod(kube, backing)
                 results[service] = live_version
         finally:

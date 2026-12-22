@@ -6,9 +6,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
+import net.firedevops.firemud.common.account.capacity.CapacityAdmissionTestFixture;
+import org.jooq.Record;
 import org.junit.jupiter.api.Test;
 
 /** Pure source contracts only. Controlled objects do not prove SQL/Redis custody or a handoff. */
@@ -55,16 +58,18 @@ class CanonicalGameplayCapacityOriginTransferRepositoryTest {
                   OTHER_DIGEST, "successor", 12L, state),
               new CanonicalGameplayCapacityOriginRedisOwner.Readback(DIGEST, OLD_OWNER, 12L, state),
               new CanonicalGameplayCapacityOriginRedisOwner.Readback(
-                  DIGEST, "successor", 13L, state),
-              new CanonicalGameplayCapacityOriginRedisOwner.Readback(
-                  DIGEST,
-                  "successor",
-                  12L,
-                  state == CanonicalGameplayCapacityOrigin.State.OPEN
-                      ? CanonicalGameplayCapacityOrigin.State.CLOSURE_CLAIMED
-                      : CanonicalGameplayCapacityOrigin.State.OPEN))) {
+                  DIGEST, "successor", 13L, state))) {
         assertThatThrownBy(
                 () -> CanonicalGameplayCapacityOriginTransferRepository.exactReadback(item, wrong))
+            .isInstanceOf(IllegalStateException.class);
+      }
+      for (var differentState : CanonicalGameplayCapacityOrigin.State.values()) {
+        if (differentState == state) continue;
+        assertThatThrownBy(() ->
+                CanonicalGameplayCapacityOriginTransferRepository.exactReadback(
+                    item,
+                    new CanonicalGameplayCapacityOriginRedisOwner.Readback(
+                        DIGEST, "successor", 12L, differentState)))
             .isInstanceOf(IllegalStateException.class);
       }
       assertThatThrownBy(
@@ -201,6 +206,29 @@ class CanonicalGameplayCapacityOriginTransferRepositoryTest {
     }
     assertThatThrownBy(() -> CapacityAdmissionDigest.decodeCommittable(null, "a".repeat(64)))
         .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void requestDecoderRefusesAnOtherwiseCanonicalFrameWithTrailingByte() {
+    var request = CapacityAdmissionTestFixture.playerRequest();
+    byte[] canonical = CapacityAdmissionDigest.preimage(request);
+    var decoded = CapacityAdmissionDigest.decodeCommittable(canonical, request.mutationDigest());
+    assertThat(decoded.mutationDigest()).isEqualTo(request.mutationDigest());
+    assertThat(CapacityAdmissionDigest.preimage(decoded)).containsExactly(canonical);
+    byte[] trailing = Arrays.copyOf(canonical, canonical.length + 1);
+    assertThatThrownBy(
+            () -> CapacityAdmissionDigest.decodeCommittable(trailing, request.mutationDigest()))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void malformedRetainedRequestIsTranslatedToHeldCustody() {
+    Record row = mock(Record.class);
+    when(row.get("canonical_request", byte[].class)).thenReturn(new byte[0]);
+    when(row.get("mutation_digest", String.class)).thenReturn("a".repeat(64));
+    assertThatThrownBy(() -> CanonicalGameplayCapacityOriginTransferRepository.decodeOrigin(row))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact capacity origin transfer custody is held");
   }
 
   private static CanonicalGameplayCapacityOriginTransferRepository.Item item(

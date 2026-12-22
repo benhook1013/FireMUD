@@ -88,6 +88,36 @@ class LiveRedisState:
     primary_cert_sha256: str
     replica_cert_sha256: str
     ca_sha256: str
+    primary_configuration: tuple[tuple[str, str], ...] = ()
+    replica_configuration: tuple[tuple[str, str], ...] = ()
+
+
+def expected_installed_configuration():
+    """The full non-secret settings selected by the fixed installed Redis profile."""
+    return tuple(sorted({
+        "aclfile": str(REDIS_ROOT / "users.acl"),
+        "appenddirname": "appendonlydir",
+        "appendfilename": "appendonly.aof",
+        "appendfsync": "always",
+        "appendonly": "yes",
+        "auto-aof-rewrite-min-size": "67108864",
+        "auto-aof-rewrite-percentage": "100",
+        "cluster-enabled": "no",
+        "dir": "/data",
+        "maxmemory": "0",
+        "maxmemory-policy": "noeviction",
+        "port": "0",
+        "protected-mode": "yes",
+        "replica-read-only": "yes",
+        "save": "",
+        "tls-auth-clients": "no",
+        "tls-ca-cert-file": str(REDIS_ROOT / "ca.crt"),
+        "tls-cert-file": str(REDIS_ROOT / "tls.crt"),
+        "tls-key-file": str(REDIS_ROOT / "tls.key"),
+        "tls-port": str(REDIS_PORT),
+        "tls-protocols": "TLSv1.2 TLSv1.3",
+        "tls-replication": "yes",
+    }.items()))
 
 
 @dataclass(frozen=True)
@@ -139,8 +169,13 @@ class CoordinationOwnerReadback:
     read_current: Callable[[UUID], CoordinationReadback]
     owned_backing: Callable[[str], tuple[str, tuple[int, int]]]
     owner_images: OwnerImageIdentity | None = None
+    issuer_ops_digest: str | None = None
 
     def __call__(self) -> CoordinationProtection:
+        self.read_verified_current()
+        return self.protection
+
+    def read_verified_current(self) -> CoordinationReadback:
         self.require_exclusion()
         scope = self.protection.scope
         _require(
@@ -209,7 +244,7 @@ class CoordinationOwnerReadback:
                      self.fence_policy_identity, self.fence_binding_identity, readback.fence_denial)
         self._verify_native(readback.native, replica_ip)
         self.require_exclusion()
-        return self.protection
+        return readback
 
     def _verify_member(self, readback, pod, member):
         name = pod["metadata"]["name"]
@@ -295,3 +330,9 @@ class CoordinationOwnerReadback:
                  and (native.ca_sha256, native.primary_cert_sha256, native.replica_cert_sha256) == (
                      self.transport.ca_sha256, self.transport.server_cert_sha256, self.transport.replica_cert_sha256,
                  ), "live Redis replication, AOF or TLS differs from the retained proof")
+        if self.transport.installed_issuer_bootstrap:
+            expected = expected_installed_configuration()
+            _require(
+                native.primary_configuration == expected and native.replica_configuration == expected,
+                "live installed Coordination settings differ from the protected profile",
+            )

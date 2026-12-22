@@ -114,14 +114,14 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
         function("world_consume_region_execution_manifest(text,text,jsonb,jsonb)");
     freshGuardBeforeUpgrade = function("world_guard_graph_application()");
     migration(source, SCHEMA, "1071").migrate();
-    assertCatalogSeal(dsl, 13);
+    assertCatalogSeal(dsl, 14);
     retainedV1Input = stage(retained, retained.region(), "Retained v1", 1, 1);
     retainedV1 = storeV1(retainedV1Input);
     retainedV1History = history(retainedV1Input);
     migration(source, SCHEMA, "1072").migrate();
-    assertCatalogSeal(dsl, 14);
+    assertCatalogSeal(dsl, 15);
     migration(source, SCHEMA, "1074").migrate();
-    assertCatalogSeal(dsl, 16);
+    assertCatalogSeal(dsl, 17);
     migration(source, SCHEMA, "1076").migrate();
     repository = new WorldDraftExistingRegionCommitRepository(dsl, fence, JSON);
   }
@@ -134,12 +134,12 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(function("world_guard_graph_application()")).isEqualTo(freshGuardBeforeUpgrade);
     assertThat(catalogFacts())
         .startsWith(catalogBeforeUpgrade.substring(0, catalogBeforeUpgrade.length() - 1));
-    assertCatalogSeal(dsl, 18);
+    assertCatalogSeal(dsl, 19);
     String freshSchema =
         "world_existing_region_fresh_" + UUID.randomUUID().toString().replace("-", "");
     var fresh = source(freshSchema);
     migration(fresh, freshSchema, "1076").migrate();
-    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 18);
+    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 19);
   }
 
   @Test
@@ -149,9 +149,10 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var isolated = source(schema);
     var context = DSL.using(new TransactionAwareDataSourceProxy(isolated), SQLDialect.POSTGRES);
     var transaction = new TransactionTemplate(new DataSourceTransactionManager(isolated));
-    List<String> inherited = List.of("1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6");
+    List<String> inherited =
+        List.of("1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6", "1070.7");
 
-    for (String frontier : List.of("1070.6", "1071", "1072")) {
+    for (String frontier : List.of("1070.7", "1071", "1072", "1073", "1074", "1077")) {
       migration(isolated, schema, frontier).migrate();
       assertThat(
               one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))

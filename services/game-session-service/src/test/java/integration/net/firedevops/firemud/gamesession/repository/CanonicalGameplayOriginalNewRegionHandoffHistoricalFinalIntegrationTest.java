@@ -7,8 +7,6 @@ import static org.mockito.Mockito.spy;
 
 import java.math.BigInteger;
 import java.time.Clock;
-import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.test.TestContainerImages;
@@ -223,10 +221,14 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
       UUID requestId = UUID.randomUUID();
       long observationDeadline = CLOCK.millis() + 5_000L;
       long expiredAt = observationDeadline + 1L;
-      var barrier =
-          new CanonicalGameplayAccountAdmissionBarrierRepository(
-              fixture.dsl(), Clock.fixed(Instant.ofEpochMilli(expiredAt), ZoneOffset.UTC));
       var observed = new AtomicBoolean();
+      var barrierClock = org.mockito.Mockito.mock(Clock.class);
+      doAnswer(call -> observed.get() ? expiredAt : observationDeadline - 1L)
+          .when(barrierClock)
+          .millis();
+      assertThat(barrierClock.millis()).isLessThan(observationDeadline);
+      var barrier =
+          new CanonicalGameplayAccountAdmissionBarrierRepository(fixture.dsl(), barrierClock);
       var intent =
           barrier.beginFenceIntentWithFinalObservation(
               accountId,
@@ -239,6 +241,7 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
       assertThat(observed)
           .as("exact physical FINAL was observed before expiry was checked")
           .isTrue();
+      assertThat(barrierClock.millis()).isEqualTo(expiredAt);
       assertThat(intent.state().name()).isEqualTo("ACQUISITION_INTENT");
       assertThat(barrier.readFinalObservation(intent.operationId())).isEmpty();
       var transition =
@@ -354,6 +357,23 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
               .withDigest();
       assertThat(
               recreated.readHistoricalFinalReceipt(wrongAttempt, controlledCapacity.reservation()))
+          .isEmpty();
+      var retainedReservation = controlledCapacity.reservation();
+      var matchingUnretainedReservation =
+          new net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Result(
+              wrongAttempt.identity(),
+              wrongAttempt.admissionAttemptId(),
+              wrongAttempt.capacityRearmFence(),
+              wrongAttempt.mutationDigest(),
+              retainedReservation.reservationId(),
+              retainedReservation.reservationFence(),
+              retainedReservation.expiresAt(),
+              retainedReservation.state(),
+              wrongAttempt.evidence().snapshotIdentity(),
+              wrongAttempt.evidence().evaluationIdentity());
+      wrongAttempt.requireCommittable();
+      matchingUnretainedReservation.requireBinding(wrongAttempt);
+      assertThat(recreated.readHistoricalFinalReceipt(wrongAttempt, matchingUnretainedReservation))
           .isEmpty();
       for (String mutation :
           java.util.List.of(

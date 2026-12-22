@@ -1,14 +1,52 @@
-"""Read the SQL write boundary of the first-OPEN-only Game Session workload."""
+"""Install and verify Game Session storage boundaries for the disposable first OPEN."""
 
+import json
+import secrets
 from base64 import b64encode
 
 from kind_receiver_deployments import _STAGED_READINESS_PREFIX, _has_authored_readiness_probe
 
 FIRST_OPEN_DATABASE_ROLE = "game_session_first_open"
+FIRST_OPEN_LIFECYCLE_ROLE = "game_session_fixture_lifecycle"
+FIRST_OPEN_LIFECYCLE_PASSWORD = "game-session/first-open-lifecycle.password"
 _FIXTURE_SCHEMA = "game_session_first_open_fixture"
 _LOCK_ROUTINE = f"{_FIXTURE_SCHEMA}.lock_run_owned_first_open_admission_representations()"
 _CREDENTIAL = "game-session-first-open-database"
 _PASSWORD_ENV = "FIREMUD_POSTGRES_PASSWORD"
+
+# The finite migration deliberately keeps the actual schema owner NOLOGIN.
+# The installer authenticates separately from the deployed Game Session runtime.
+_LIFECYCLE_READ_COLUMNS = {
+    "game_session_run_owned_fixture_runtime_completion": (
+        "canonical_game_instance_id", "canonical_tenant_id", "realm_id", "playable_state_namespace_id",
+        "canonical_version_id", "game_session_tenant_id", "game_instance_id", "active_lifecycle_epoch",
+        "fixture_provenance_digest", "target_namespace", "initial_admission_request_id", "request_digest",
+        "hold_id", "hold_fence", "hold_binding_digest", "completed_running_row_version",
+        "control_plane_request_id", "origin_kind", "playable_state_scope",
+    ),
+    "game_session_canonical_initial_admission_attempt": (
+        "target_namespace", "initial_admission_request_id", "pointer_id", "pointer_version", "audit_event_id",
+        "status", "commit_proof_digest",
+    ),
+    "gameplay_admission_pointer": (
+        "id", "pointer_version", "target_namespace", "realm_id", "canonical_game_instance_id",
+        "initial_admission_request_id", "initial_admission_request_digest", "initial_admission_active_epoch",
+        "initial_admission_hold_id", "initial_admission_hold_fence", "initial_admission_hold_binding_digest",
+        "admission_state",
+    ),
+    "gameplay_admission_pointer_event": (
+        "id", "pointer_version", "target_namespace", "realm_id", "canonical_game_instance_id", "admission_state",
+    ),
+    "game_instances": ("id", "tenant_id", "row_version", "status"),
+}
+_DRAIN_SIGNATURE = "varchar,uuid,uuid,uuid,bigint,bigint,bigint,varchar"
+_CLEANUP_SIGNATURE = "varchar,uuid,bytea"
+_LIFECYCLE_ROUTINES = (
+    f"gs_begin_run_owned_fixture_draining({_DRAIN_SIGNATURE})",
+    f"gs_read_run_owned_fixture_draining({_DRAIN_SIGNATURE})",
+    f"gs_ack_run_owned_first_open_cleanup({_CLEANUP_SIGNATURE})",
+    f"gs_read_run_owned_first_open_cleanup_ack({_CLEANUP_SIGNATURE})",
+)
 _FIRST_OPEN_ENVIRONMENT = {
     "FIREMUD_POSTGRES_DATABASE": "game_session_service",
     "FIREMUD_POSTGRES_USER": FIRST_OPEN_DATABASE_ROLE,
@@ -248,6 +286,85 @@ def require_first_open_game_session_storage(read_sql, *, held_login=False):
     )
     if result != "t":
         raise ValueError("Installed Game Session can write outside the first-OPEN SQL boundary")
+
+
+def provision_first_open_lifecycle_role(scope):
+    """Authorize only named receipt reads and termination routines in the run-owned database."""
+    from kind_first_open_lifecycle import _GAME_SESSION_FIRST_OPEN_QUERY, _GAME_SESSION_LAUNCH
+    from kind_native_backing import require, run, write_private
+
+    scope.check_scope()
+    receipt = json.loads((scope.artifacts / "postgres-installation-receipt.json").read_bytes())
+    require(
+        receipt["nodeUid"] == scope.node_uid and receipt["namespaceUid"] == scope.namespace_uid
+        and receipt["gameSessionMigration"]["legacyDisposition"] == "VERIFIED",
+        "First OPEN lifecycle needs the installed migration and PostgreSQL scope",
+    )
+    scope.check_pod("postgres", receipt["podUid"], receipt["image"])
+    database = "game_session_service"
+    role = FIRST_OPEN_LIFECYCLE_ROLE
+    password = secrets.token_hex(32)
+    base = scope.kube + ["exec", "-i", "postgres", "--"]
+    options = ["-XqAt", "-v", "ON_ERROR_STOP=1", "-d", database]
+    admin = base + ["psql", "-U", "postgres", *options]
+    routines = ", ".join(f"{database}.{routine}" for routine in _LIFECYCLE_ROUTINES)
+    read_grants = "\n".join(
+        f"GRANT SELECT ({', '.join(columns)}) ON {database}.{relation} TO {role};"
+        for relation, columns in _LIFECYCLE_READ_COLUMNS.items()
+    )
+    run(admin, f"""\\set password {password}
+BEGIN;
+CREATE ROLE {role} LOGIN NOINHERIT PASSWORD :'password';
+GRANT CONNECT ON DATABASE {database} TO {role};
+GRANT USAGE ON SCHEMA {database} TO {role};
+{read_grants}
+GRANT EXECUTE ON FUNCTION {routines} TO {role};
+COMMIT;
+""")
+    authenticated = base + [
+        "sh", "-ceu", 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"',
+        "psql", "-h", "127.0.0.1", "-U", role, *options,
+    ]
+    allowed_routines = ", ".join(f"'{database}.{routine}'::regprocedure" for routine in _LIFECYCLE_ROUTINES)
+    boundary = f"""
+SELECT current_user = '{role}' AND session_user = current_user
+    AND NOT (rolsuper OR rolinherit OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+    AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = pg_roles.oid)
+    AND NOT has_schema_privilege('{database}', 'CREATE')
+    AND NOT EXISTS (
+        SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = '{database}' AND c.relkind IN ('r','p','v','f','m')
+          AND (has_table_privilege(c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+            OR has_any_column_privilege(c.oid, 'INSERT,UPDATE'))
+    )
+    AND (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = '{database}' AND p.prosecdef AND has_function_privilege(p.oid, 'EXECUTE')
+          AND p.oid IN ({allowed_routines})) = {len(_LIFECYCLE_ROUTINES)}
+    AND NOT EXISTS (
+        SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = '{database}' AND p.prosecdef AND has_function_privilege(p.oid, 'EXECUTE')
+          AND p.oid NOT IN ({allowed_routines})
+    )
+FROM pg_roles WHERE rolname = current_user;
+"""
+    result = run(authenticated, f"""{password}
+BEGIN READ ONLY;
+{boundary}
+\\set operation 00000000-0000-0000-0000-000000000000
+\\set tenant 00000000-0000-0000-0000-000000000000
+\\set realm 00000000-0000-0000-0000-000000000000
+\\set instance 00000000-0000-0000-0000-000000000000
+\\set playable_namespace 00000000-0000-0000-0000-000000000000
+\\set scope SHARED
+\\set epoch 1
+{_GAME_SESSION_FIRST_OPEN_QUERY}
+{_GAME_SESSION_LAUNCH}
+COMMIT;
+""").strip()
+    require(result == "t", "Game Session lifecycle role has unexpected capabilities or receipt state")
+    scope.check_pod("postgres", receipt["podUid"], receipt["image"])
+    scope.check_scope()
+    write_private(scope.artifacts / FIRST_OPEN_LIFECYCLE_PASSWORD, password + "\n")
 
 
 def first_open_storage_environment():

@@ -557,9 +557,16 @@ class AccountControlUiIssuanceWorkflowTest {
   }
 
   @ParameterizedTest
-  @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+  @CsvSource({
+    "false, false, false",
+    "false, true, false",
+    "true, false, false",
+    "true, true, false",
+    "false, false, true",
+    "false, true, true"
+  })
   void candidateBindingPreservesTypedDenialWithoutMaskingSignerFailure(
-      boolean expireAfterSealing, boolean failAfterCallback) throws Exception {
+      boolean expireAfterSealing, boolean failAfterCallback, boolean sealRefuses) throws Exception {
     Fixture fixture = new Fixture(NOW.plusSeconds(60));
     fixture.allowControlledAttempt();
     var now = new AtomicReference<>(NOW);
@@ -589,7 +596,8 @@ class AccountControlUiIssuanceWorkflowTest {
             any(),
             anyLong()))
         .thenReturn(prepared);
-    when(fixture.operations.findRequest(fixture.requestId)).thenReturn(null, null, prepared);
+    when(fixture.operations.findRequest(fixture.requestId))
+        .thenReturn(null, null, null, null, prepared);
     var signer = mock(AccountControlUiSignerOwner.Capture.class);
     when(fixture.signers.requireOriginal(prepared.signerReceipt)).thenReturn(signer);
     when(fixture.signers.captureCurrent()).thenReturn(signer);
@@ -598,10 +606,13 @@ class AccountControlUiIssuanceWorkflowTest {
         .thenReturn("account-request-digest");
     when(fixture.cryptography.seal(any(byte[].class), any(byte[].class), any(Instant.class)))
         .thenAnswer(call -> {
+          if (sealRefuses) {
+            throw mock(AccountResponseEnvelopeCryptography.ResponseSealExpiredException.class);
+          }
           if (expireAfterSealing) now.set(fixture.recoveryExpiry);
           return new byte[] {8};
         });
-    if (expireAfterSealing && !failAfterCallback) {
+    if ((expireAfterSealing || sealRefuses) && !failAfterCallback) {
       var failed = fixture.storedAccount("FAILED", fixture.recoveryExpiry, null);
       when(fixture.operations.beginRecoveryFailure(prepared)).thenReturn(failed);
     }
@@ -643,8 +654,28 @@ class AccountControlUiIssuanceWorkflowTest {
             .hasNoCause();
       }
     }
+    var freshOrder =
+        org.mockito.Mockito.inOrder(fixture.primary, fixture.operations, fixture.signers);
+    freshOrder
+        .verify(fixture.primary)
+        .authenticateControlUiPrimaryIdentity(
+            eq("creator@example.test"), eq("test-only-secret"), any(Runnable.class));
+    freshOrder
+        .verify(fixture.operations)
+        .prepare(
+            fixture.requestId,
+            ISSUER,
+            fixture.context,
+            "test-only-mac-key",
+            "account-request-digest",
+            authenticated,
+            source,
+            signer,
+            NOW,
+            300_000L);
+    freshOrder.verify(fixture.signers).sign(any(), any(), any());
     verify(fixture.operations, never()).bindCandidate(any(), anyString(), any(), any(), any());
-    if (expireAfterSealing && !failAfterCallback) {
+    if ((expireAfterSealing || sealRefuses) && !failAfterCallback) {
       verify(fixture.operations).beginRecoveryFailure(prepared);
     } else {
       verify(fixture.operations, never()).beginRecoveryFailure(any());
@@ -907,6 +938,37 @@ class AccountControlUiIssuanceWorkflowTest {
               AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
     }
 
+    verify(fixture.operations).beginRecoveryFailure(terminal);
+    verify(fixture.operations, never()).envelope(any());
+    verifyNoInteractions(fixture.registry, fixture.primary);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"FAILED", "REVOKING", "REVOKED"})
+  void terminalRecoveryStatusAfterCurrentSourceAndSignerIsPermanentlyDenied(String status) {
+    Fixture fixture = new Fixture(NOW.plusSeconds(30));
+    var original = fixture.existing();
+    var terminal =
+        fixture.stored(
+            status, original.recoveryExpiry, "FAILED".equals(status) ? null : original.tokenHash);
+    when(fixture.operations.findRequest(original.requestId))
+        .thenReturn(original, original, terminal);
+    when(fixture.operations.beginRecoveryFailure(terminal)).thenReturn(terminal);
+    fixture.recoveryInputs();
+
+    try (var ignored = fixture.withPeer(ISSUER)) {
+      assertThatThrownBy(() ->
+              fixture
+                  .service()
+                  .issue(
+                      fixture.request(fixture.tenant, fixture.context, "test-only-secret"),
+                      fixture.environment))
+          .isExactlyInstanceOf(
+              AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+    }
+
+    verify(fixture.authority).capture(fixture.account, fixture.tenant, fixture.environment);
+    verify(fixture.signers).requireOriginal(original.signerReceipt);
     verify(fixture.operations).beginRecoveryFailure(terminal);
     verify(fixture.operations, never()).envelope(any());
     verifyNoInteractions(fixture.registry, fixture.primary);
