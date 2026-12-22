@@ -2,11 +2,17 @@ package net.firedevops.firemud.gamesession.repository;
 
 import java.math.BigInteger;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
-import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
+import net.firedevops.firemud.gamesession.command.text.TextCommand;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
+import net.firedevops.firemud.gamesession.entity.GameplayCommand;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.CommandActor;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
 
 /** Receives a durable MOVE under the confirmed player binding and current tick authority. */
@@ -16,6 +22,8 @@ final class CanonicalMovementReceivingOwner {
   private final CanonicalMovementExecutor executor;
   private final GameLogicClient planner;
   private final CanonicalWorldMovementClient world;
+  private final ConcurrentHashMap<DispatchIdentity, Installation> activeDispatches =
+      new ConcurrentHashMap<>();
 
   CanonicalMovementReceivingOwner(
       String workloadNamespace,
@@ -33,19 +41,55 @@ final class CanonicalMovementReceivingOwner {
     this.world = Objects.requireNonNull(world, "world");
   }
 
-  WorldReceipt execute(
-      UUID originalTransitionId,
-      String confirmedSessionSha256,
-      AdmittedMove command,
-      Installation installation) {
-    Objects.requireNonNull(command, "command");
-    Objects.requireNonNull(installation, "installation");
+  /** Executes only the persisted command and locator supplied by the canonical tick owner. */
+  WorldReceipt executeDurable(
+      GameplayCommand command, TextCommand parsed, long tickFence, Installation installation) {
+    if (!"PLAYER".equals(command.getSourceType())
+        || parsed.type() != TextCommandType.MOVE
+        || parsed.args().size() != 1
+        || !parsed.rawLine().equals(command.getCommandText())) {
+      throw new IllegalStateException("Expected the exact durable player MOVE");
+    }
+    var direction =
+        parsed
+            .directionalPayload()
+            .filter(payload -> parsed.args().getFirst().equals(payload.direction()))
+            .orElseThrow(() -> new IllegalStateException("Durable MOVE direction is unavailable"))
+            .direction();
+    var transitionId = command.getOriginalMoveTransitionId();
     var binding =
         admissions.readMovementBinding(
-            originalTransitionId, workloadNamespace, confirmedSessionSha256);
-    if (!command.identity().equals(binding.identity())
-        || !installation.status.executorFence().equals(BigInteger.valueOf(command.tickFence()))) {
-      throw new IllegalStateException("Durable MOVE differs from the confirmed binding or tick");
+            transitionId, workloadNamespace, command.getOriginalMoveFinalSessionSha256());
+    var identity = binding.identity();
+    if (!identity.accountId().equals(command.getAccountUuid())
+        || !Long.valueOf(identity.runtimeGameInstanceId()).equals(command.getGameInstanceId())
+        || !identity.playableStateScope().equals(command.getPlayableStateScope())
+        || !identity.regionId().toString().equals(command.getRegionId())
+        || !Long.valueOf(identity.regionEpoch().longValueExact())
+            .equals(command.getRegionEpoch())) {
+      throw new IllegalStateException("Durable MOVE route differs from the confirmed admission");
+    }
+    return execute(
+        transitionId,
+        binding,
+        new AdmittedMove(command.getCommandId(), direction, tickFence),
+        installation);
+  }
+
+  Optional<Installation> activeInstallation(CanonicalMovementPlan plan) {
+    return Optional.ofNullable(
+        activeDispatches.get(
+            new DispatchIdentity(
+                CommandActor.of(plan), plan.regionId(), plan.regionEpoch(), plan.executorFence())));
+  }
+
+  private WorldReceipt execute(
+      UUID originalTransitionId,
+      MovementBinding binding,
+      AdmittedMove command,
+      Installation installation) {
+    if (!installation.status.executorFence().equals(BigInteger.valueOf(command.tickFence()))) {
+      throw new IllegalStateException("Durable MOVE differs from the confirmed tick");
     }
     // Another actor can use the same region installation. Its original placement is retained
     // separately. If these are the same transition, both owners must agree on the exact selector.
@@ -54,24 +98,41 @@ final class CanonicalMovementReceivingOwner {
       throw new IllegalStateException(
           "Durable MOVE placement differs from the region installation");
     }
-    return executor.executeAdmitted(
-        binding,
-        installation,
-        command.commandId(),
-        command.direction(),
-        workloadNamespace,
-        planner,
-        world);
+    var identity = binding.identity();
+    var dispatch =
+        new DispatchIdentity(
+            new CommandActor(
+                identity.tenantId(),
+                identity.gameInstanceId(),
+                command.commandId(),
+                identity.playableStateNamespaceId(),
+                identity.playableStateScope(),
+                identity.characterId()),
+            identity.regionId(),
+            identity.regionEpoch().longValueExact(),
+            command.tickFence());
+    if (activeDispatches.putIfAbsent(dispatch, installation) != null) {
+      throw new IllegalStateException("Durable MOVE is already executing under this fence");
+    }
+    try {
+      return executor.executeAdmitted(
+          binding,
+          installation,
+          command.commandId(),
+          command.direction(),
+          workloadNamespace,
+          planner,
+          world);
+    } finally {
+      activeDispatches.remove(dispatch, installation);
+    }
   }
 
-  /** Exact normalized command and binding carried by the authorized tick caller. */
-  record AdmittedMove(
-      CanonicalGameplayBindingIdentity identity,
-      String commandId,
-      String direction,
-      long tickFence) {
+  private record DispatchIdentity(
+      CommandActor actor, UUID regionId, long regionEpoch, long fence) {}
+
+  private record AdmittedMove(String commandId, String direction, long tickFence) {
     AdmittedMove {
-      Objects.requireNonNull(identity, "identity");
       if (commandId == null || !commandId.matches("[A-Za-z0-9_-]{1,64}")) {
         throw new IllegalArgumentException("Invalid durable MOVE command ID");
       }

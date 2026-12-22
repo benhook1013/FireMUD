@@ -123,6 +123,10 @@ public final class DefaultDurableGameplayCommandExecutionService
   @Override
   public Optional<DurableGameplayCommandExecutionResult> execute(
       TickEffect effect, GameplayCommand command) {
+    if (command.getOriginalMoveTransitionId() != null) {
+      // The legacy tick owns an opaque queue token rather than the canonical region grant.
+      throw new IllegalStateException("Durable MOVE requires the canonical region tick owner");
+    }
     boolean authoredSnapshot = hasAuthoredActionSnapshot(command);
     TextCommand parsed = null;
     if (!authoredSnapshot) {

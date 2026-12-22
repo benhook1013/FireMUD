@@ -37,6 +37,7 @@ import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIssuer
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
+import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -1518,7 +1519,63 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
           .isEqualTo(retainedReceipt);
       assertThat(sqlImage()).isEqualTo(retainedRows);
       assertThat(physicalImage()).isEqualTo(retainedPhysical);
+      assertDurableMoveRetainsOriginalAdmission(
+          source.candidate(),
+          transitionId,
+          actual.finalSessionSha256(),
+          actual.admissionAtMillis());
     }
+  }
+
+  private void assertDurableMoveRetainsOriginalAdmission(
+      CanonicalGameplayOriginalNewCandidate candidate,
+      UUID transitionId,
+      String sessionSha256,
+      long admittedAtMillis) {
+    var commands = new GameplayCommandRepository(fixture.dsl());
+    var identity = candidate.bindingIdentity();
+    var target = candidate.targetEvidence();
+    var command = new GameplayCommand();
+    command.setCommandId("move-" + UUID.randomUUID());
+    command.setCommandName("MOVE");
+    command.setCommandText("move north");
+    command.setSanitizedCommandText("move north");
+    command.setTenantId(target.gameSessionTenantId());
+    command.setGameInstanceId(identity.runtimeGameInstanceId());
+    command.setSessionId(0L);
+    command.setAccountUuid(identity.accountId());
+    command.setRegionId(identity.regionId().toString());
+    command.setRegionEpoch(identity.regionEpoch().longValueExact());
+    command.setPlayableStateScope(identity.playableStateScope());
+    command.setWorldSlug(target.worldSlug());
+    command.setRealmSlug(target.realmSlug());
+    command.setPointerVersion(target.pointerVersion());
+    command.setExecutionOutcome("ACCEPTED");
+    command.setGameplayResult("PENDING");
+    command.setAcceptedAt(Instant.ofEpochMilli(admittedAtMillis));
+    command.setOriginalMoveTransitionId(transitionId);
+    command.setOriginalMoveFinalSessionSha256(sessionSha256);
+    var stored = commands.save(command);
+    assertThat(stored.getOriginalMoveTransitionId()).isEqualTo(transitionId);
+    assertThat(stored.getOriginalMoveFinalSessionSha256()).isEqualTo(sessionSha256);
+
+    stored.setOriginalMoveFinalSessionSha256("0".repeat(64));
+    assertThatThrownBy(() -> commands.save(stored))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessageContaining("Original MOVE admission and its command identity are immutable");
+    assertThat(
+            commands
+                .findByTenantIdAndGameInstanceIdAndCommandId(
+                    stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId())
+                .orElseThrow()
+                .getOriginalMoveFinalSessionSha256())
+        .isEqualTo(sessionSha256);
+
+    command.setCommandId("move-" + UUID.randomUUID());
+    command.setAccountUuid(UUID.randomUUID());
+    assertThatThrownBy(() -> commands.save(command))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessageContaining("requires the exact active original NEW final receipt");
   }
 
   @Test
