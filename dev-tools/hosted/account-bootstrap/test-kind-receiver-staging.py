@@ -13,6 +13,7 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 from kind_receiver_staging import (
     InitialReceiverStage,
+    _receiver_lifecycle_evidence,
     exact_staged_receiver,
     receiver_pod_cohort,
     receiver_staging_pin,
@@ -142,6 +143,30 @@ class InitialReceiverStageTest(unittest.TestCase):
                          **({"deletionTimestamp": "seen"} if deleting else {})},
             "status": {"phase": "Running"},
         }
+
+    def test_lifecycle_evidence_summarizes_ready_and_terminating_receivers(self):
+        new = self.pod("new")
+        old = self.pod("old", deleting=True)
+        new["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+        old["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
+        self.replica_set["metadata"]["annotations"] = {"deployment.kubernetes.io/revision": "12"}
+        self.assertEqual(
+            _receiver_lifecycle_evidence(self.replica_set, [new, old]),
+            "candidates=2 replicaSets=1 revision=12 ownership=exact-deployment-and-replicaset "
+            "states=[Running/Ready=False/deleting=true:1,Running/Ready=True/deleting=false:1]",
+        )
+        self.assertIsNone(self.stage.observe(self.deployment, [self.replica_set], [new, old]))
+        self.assertEqual(self.stage.observe(self.deployment, [self.replica_set], [new]), (self.deployment, new))
+
+    def test_lifecycle_evidence_omits_unrecognized_metadata(self):
+        pod = self.pod("synthetic-identity")
+        pod["status"] = {"phase": "fixture-metadata", "conditions": [{"type": "Ready", "status": "fixture-status"}]}
+        self.replica_set["metadata"]["annotations"] = {"deployment.kubernetes.io/revision": "fixture-revision"}
+        self.assertEqual(
+            _receiver_lifecycle_evidence(self.replica_set, [pod]),
+            "candidates=1 replicaSets=1 revision=unknown ownership=exact-deployment-and-replicaset "
+            "states=[unknown/Ready=unknown/deleting=false:1]",
+        )
 
     def test_drains_verified_terminating_pod_only_before_receiver_pin(self):
         old, new = self.pod("old", deleting=True), self.pod("new")
