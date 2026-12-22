@@ -200,7 +200,7 @@ class CoordinationNativeProbe:
         with self._connected(PRIMARY_HOST) as (connection, stream, _):
             _require(_read_info(connection, stream)["run_id"] == retained.primary_run_id)
             for arguments in (
-                ("TYPE", key), ("PTTL", key), ("HGETALL", key), ("HSET", key, "schema", "probe"),
+                ("TYPE", key), ("PTTL", key), ("HLEN", key), ("HGETALL", key), ("HSET", key, "schema", "probe"),
                 ("EVALSHA", "0" * 40, "1", key),
             ):
                 _require(_request(connection, stream, "ACL", "DRYRUN", principal, *arguments) == b"OK")

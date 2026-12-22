@@ -341,7 +341,7 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
                 # The new tenant, account and state IDs are selected by real
                 # owners after Redis startup. The service only receives barrier
                 # hash operations for that key family in this disposable Redis.
-                acl[-1] += f" (~{_INITIAL_ACCOUNT_BARRIER_GLOB} +evalsha +type +pttl +hgetall +hset)"
+                acl[-1] += f" (~{_INITIAL_ACCOUNT_BARRIER_GLOB} +evalsha +type +pttl +hlen +hgetall +hset)"
             if installed_original_new_provisional:
                 string_keys = " ".join(_ORIGINAL_NEW_STRING_KEYS)
                 tenant_set_keys = " ".join(_ORIGINAL_NEW_TENANT_SET_KEYS)

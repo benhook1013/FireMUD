@@ -79,7 +79,7 @@ public final class InstalledFixtureInitialAccountBarrier {
             target.playableStateNamespaceId());
     if (current instanceof CanonicalGameplayAccountInitialOpenProof.Refused refusal
         && refusal.reason()
-            == CanonicalGameplayAccountInitialOpenProof.Reason.ORIGINAL_ATTEMPT_MISMATCH) {
+            == CanonicalGameplayAccountInitialOpenProof.Reason.INITIAL_TARGET_ABSENT) {
       current =
           owner.initializeOnce(
               original, login, target.canonicalTenantId(), target.playableStateNamespaceId());

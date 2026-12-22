@@ -9,6 +9,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
@@ -113,6 +114,11 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
             accountEvidenceDigest);
         requireSameCurrentSource(snapshot, source);
         return snapshot;
+      }
+      if (installedFixtureBirth
+          && hasRetainedTarget(
+              transaction, accountEvidence.accountId(), tenantId, playableStateNamespaceId)) {
+        throw conflict("Installed fixture cannot replace a retained INITIAL target");
       }
       UUID initializerId = randomNonNilUuid();
       while (initializerId.equals(original.requestId())
@@ -227,7 +233,7 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
    * lookup is read-only and checks the target's captured positive NO_ACTIVE control tuple; it does
    * not use original LOGIN liveness as storage authority or create a replacement target.
    */
-  InitializerSnapshot readInstalledOpenForTarget(
+  Optional<InitializerSnapshot> readInstalledOpenForTarget(
       UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
     requireNonNil(accountId, "accountId");
     requireNonNil(tenantId, "tenantId");
@@ -262,11 +268,15 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
               accountId,
               tenantId,
               playableStateNamespaceId);
+      if (rows.isEmpty()) {
+        if (hasRetainedTarget(transaction, accountId, tenantId, playableStateNamespaceId)) {
+          throw conflict("A retained INITIAL target has no verified OPEN receipt");
+        }
+        return Optional.empty();
+      }
       if (rows.size() != 1) {
         throw conflict(
-            rows.isEmpty()
-                ? "No retained installed INITIAL OPEN target matches the exact account scope"
-                : "Multiple retained installed INITIAL OPEN targets match the exact account scope");
+            "Multiple retained installed INITIAL OPEN targets match the exact account scope");
       }
       InitializerSnapshot snapshot = toSnapshot(rows.get(0));
       if (snapshot.state() != State.OPEN_INSTALLED
@@ -277,8 +287,20 @@ final class CanonicalGameplayAccountInitialBarrierInitializerRepository {
       }
       AccountControlSource current = readCurrentNoActiveControl(transaction, accountId);
       requireSameCurrentSource(snapshot, current);
-      return snapshot;
+      return Optional.of(snapshot);
     });
+  }
+
+  private static boolean hasRetainedTarget(
+      DSLContext transaction, UUID accountId, UUID tenantId, UUID playableStateNamespaceId) {
+    return Boolean.TRUE.equals(
+        transaction.fetchValue(
+            "SELECT EXISTS (SELECT 1 FROM "
+                + TARGET
+                + " WHERE account_id = ? AND tenant_id = ? AND playable_state_namespace_id = ?)",
+            accountId,
+            tenantId,
+            playableStateNamespaceId));
   }
 
   /**

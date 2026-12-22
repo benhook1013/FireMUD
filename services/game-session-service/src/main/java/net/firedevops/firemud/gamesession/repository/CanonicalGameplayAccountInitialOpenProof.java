@@ -75,6 +75,7 @@ sealed interface CanonicalGameplayAccountInitialOpenProof
 
   enum Reason {
     ORIGINAL_ATTEMPT_MISMATCH,
+    INITIAL_TARGET_ABSENT,
     SOURCE_CONTROL_UNAVAILABLE,
     TARGET_NEVER_DISPATCHED,
     REMOTE_OUTCOME_UNCERTAIN,

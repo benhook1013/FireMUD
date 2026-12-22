@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -691,7 +692,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(assignment.tenantGameplayTag()).thenReturn(tag);
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId))
-        .thenReturn(snapshot);
+        .thenReturn(Optional.of(snapshot));
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.existingAssignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
@@ -759,7 +760,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     UUID namespaceId = UUID.randomUUID();
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.readInstalledOpenForTarget(missingAccount, tenantId, namespaceId))
-        .thenThrow(new IllegalStateException("no installed target"));
+        .thenReturn(Optional.empty());
     when(repository.readInstalledOpenForTarget(ambiguousAccount, tenantId, namespaceId))
         .thenThrow(new IllegalStateException("multiple installed targets"));
     when(repository.readInstalledOpenForTarget(staleAccount, tenantId, namespaceId))
@@ -776,10 +777,13 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var ambiguous = owner.verifyCurrentOpenForTarget(ambiguousAccount, tenantId, namespaceId);
     var stale = owner.verifyCurrentOpenForTarget(staleAccount, tenantId, namespaceId);
 
+    assertThat(missing)
+        .isEqualTo(
+            new CanonicalGameplayAccountInitialOpenProof.Refused(
+                CanonicalGameplayAccountInitialOpenProof.Reason.INITIAL_TARGET_ABSENT));
     var refused =
         new CanonicalGameplayAccountInitialOpenProof.Refused(
             CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
-    assertThat(missing).isEqualTo(refused);
     assertThat(ambiguous).isEqualTo(refused);
     assertThat(stale).isEqualTo(refused);
     verify(repository).readInstalledOpenForTarget(missingAccount, tenantId, namespaceId);
@@ -802,7 +806,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             namespaceId,
             CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED);
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
-    when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId)).thenReturn(never);
+    when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId))
+        .thenReturn(Optional.of(never));
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
     RedisClient redis = mock(RedisClient.class);
