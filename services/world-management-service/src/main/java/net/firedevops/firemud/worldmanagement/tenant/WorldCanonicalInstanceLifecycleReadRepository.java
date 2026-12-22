@@ -201,6 +201,15 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
       String expectedRoomKey,
       String preferredLocale,
       RoomService rooms) {
+    return readRunOwnedFixtureStartRoomView(request, expectedRoomKey, preferredLocale, rooms, null);
+  }
+
+  Optional<FixtureStartRoomView> readRunOwnedFixtureStartRoomView(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      String expectedRoomKey,
+      String preferredLocale,
+      RoomService rooms,
+      CanonicalInitialPlayerLocationGrpcCodec.Selection actor) {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(expectedRoomKey, "expectedRoomKey");
     Objects.requireNonNull(rooms, "rooms");
@@ -216,14 +225,7 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
           if (!("R-" + roomId).equals(expectedRoomKey)) {
             return null;
           }
-          if (!Boolean.FALSE.equals(
-              dsl.fetchValue(
-                  "SELECT EXISTS (SELECT 1 FROM character_location"
-                      + " WHERE canonical_game_instance_id = ? AND runtime_room_instance_id = ?)",
-                  request.canonicalGameInstanceId(),
-                  roomId))) {
-            throw invalid("Run-owned starter LOOK does not support populated World occupancy");
-          }
+          requireFixtureLookOccupancy(fixture, roomId, actor);
           var keys = fixture.association().runOwnedFixture().worldPrivateKeys();
           RoomSnapshotDto snapshot =
               rooms.getRoomSnapshot(
@@ -236,6 +238,46 @@ public final class WorldCanonicalInstanceLifecycleReadRepository {
           }
           return new FixtureStartRoomView(fixture.lifecycle(), snapshot);
         }));
+  }
+
+  private void requireFixtureLookOccupancy(
+      RunOwnedFixtureSnapshot fixture,
+      long roomId,
+      CanonicalInitialPlayerLocationGrpcCodec.Selection actor) {
+    var request = fixture.lifecycle().request();
+    if (actor == null) {
+      if (!Boolean.FALSE.equals(
+          dsl.fetchValue(
+              "SELECT EXISTS (SELECT 1 FROM character_location"
+                  + " WHERE canonical_game_instance_id = ? AND runtime_room_instance_id = ?)",
+              request.canonicalGameInstanceId(),
+              roomId))) {
+        throw invalid("Run-owned starter LOOK does not support populated World occupancy");
+      }
+      return;
+    }
+    if (fixture.lifecycle().lifecycleEpoch() != actor.activeLifecycleEpoch()
+        || !Boolean.TRUE.equals(
+            dsl.fetchValue(
+                "SELECT count(*) = 1 AND count(*) FILTER (WHERE canonical_tenant_id = ?"
+                    + " AND playable_state_namespace_id = ? AND world_instance_id = ?"
+                    + " AND canonical_account_id = ? AND character_id = ?"
+                    + " AND initial_location_operation_id = ? AND active_lifecycle_epoch = ?"
+                    + " AND initial_runtime_room_instance_id = ?) = 1"
+                    + " FROM character_location"
+                    + " WHERE canonical_game_instance_id = ? AND runtime_room_instance_id = ?",
+                request.canonicalTenantId(),
+                request.playableStateNamespaceId(),
+                fixture.association().worldInstanceId(),
+                actor.canonicalAccountId(),
+                actor.characterId(),
+                actor.placementOperationId(),
+                actor.activeLifecycleEpoch(),
+                roomId,
+                request.canonicalGameInstanceId(),
+                roomId))) {
+      throw invalid("Installed starter LOOK requires the one verified fixture occupant");
+    }
   }
 
   public record FixtureStartRoomView(

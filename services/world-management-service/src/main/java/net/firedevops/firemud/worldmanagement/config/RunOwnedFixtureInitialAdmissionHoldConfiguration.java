@@ -178,6 +178,23 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   }
 
   @Bean
+  @ConditionalOnProperty(name = "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK", havingValue = "true")
+  RunOwnedFixtureLookWorldGrpcService installedFixtureLookWorldGrpcService(
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle,
+      RoomService rooms,
+      CanonicalInitialPlayerLocationManualFactory.Components components,
+      Environment environment,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
+      @Value("${FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256:}") String gameLogicLeaf) {
+    if (PreV1GateWaivers.from(environment).enabled()
+        || !environment.acceptsProfiles(Profiles.of("installed-play-kind"))) {
+      throw new IllegalStateException("World LOOK requires the protected installed smoke profile");
+    }
+    return RunOwnedFixtureLookWorldGrpcService.installed(
+        lifecycle, rooms, namespace, components.locationOwner(), gameLogicLeaf);
+  }
+
+  @Bean
   WorldCanonicalInitialAdmissionHoldRepository runOwnedFixtureHoldRepository(
       DSLContext dsl,
       PlatformTransactionManager transactionManager,

@@ -1,8 +1,10 @@
 """Boot native World against the authored-source receipt and private socket backing."""
 
+import hashlib
 import json
 import os
 import secrets
+import ssl
 import sys
 
 from kind_smoke_scope import DOCKER_ARGV_PREFIX
@@ -145,6 +147,12 @@ def stage_world(repo, root, head):
     }
     if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
         extra["FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"] = "true"
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true":
+        if extra.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") != "true":
+            raise ValueError("Installed LOOK requires installed actor placement")
+        leaf = ssl.PEM_cert_to_DER_cert((root / "keys/game-logic-service.crt").read_text())
+        extra["FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256"] = hashlib.sha256(leaf).hexdigest()
+        extra["FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK"] = "true"
     env.extend({"name": key, "value": value} for key, value in extra.items())
     source_container.update(name=name, image=runtime_ref_value, env=env)
     source_container["securityContext"].update(

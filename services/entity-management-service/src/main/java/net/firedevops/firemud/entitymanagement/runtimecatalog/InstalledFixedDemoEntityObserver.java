@@ -20,6 +20,7 @@ import net.firedevops.firemud.entitymanagement.repository.EntityRuntimeFamilyCat
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentReceiptService;
 import net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentService;
 import net.firedevops.firemud.entitymanagement.service.RunOwnedPreseededActorAssignmentAuthorityAdapter;
+import net.firedevops.firemud.entitymanagement.service.impl.RunOwnedFixtureLookEntityGrpcService;
 import org.jooq.SQLDialect;
 import org.jooq.conf.Settings;
 import org.jooq.impl.DSL;
@@ -93,7 +94,22 @@ public final class InstalledFixedDemoEntityObserver {
             ? factory.bindRunOwnedPreseededActorReads(
                 installation.namespace(), characters, receipts)
             : fixtureActorWriter(installation, factory, receipts, activeTrustRootFingerprint);
-    return List.of(catalogs, actorService);
+    if (!"true".equals(System.getenv("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK"))) {
+      return List.of(catalogs, actorService);
+    }
+    if (!"false".equals(System.getenv("FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED"))) {
+      throw new IllegalStateException("Installed Entity LOOK requires waivers disabled");
+    }
+    var look =
+        RunOwnedFixtureLookEntityGrpcService.installed(
+            sql,
+            transactions,
+            installation.namespace(),
+            requiredEnvironment("FIREMUD_SMOKE_RUN_ID"),
+            requiredEnvironment("FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH"),
+            requiredEnvironment("FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH"),
+            requiredEnvironment("FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256"));
+    return List.of(catalogs, actorService, look);
   }
 
   private static BindableService fixtureActorWriter(

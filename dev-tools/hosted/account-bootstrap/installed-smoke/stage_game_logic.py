@@ -1,7 +1,9 @@
 """Install the native Game Logic process and observe its backing readiness."""
 
+import hashlib
 import json
 import secrets
+import ssl
 
 from native_catalog_support import commands, postgres_pod, require, runtime_ref
 from native_owner_migrations import GAME_LOGIC_MIGRATION, GAME_LOGIC_MIGRATION_RECEIPT, GAME_LOGIC_SCHEMA
@@ -34,6 +36,7 @@ def stage_game_logic(backing, head):
         return {"apiVersion": "v1", "kind": kind, "metadata": {"name": name, "namespace": "dev"}, **fields}
 
     environment = {
+        "SPRING_PROFILES_ACTIVE": "installed-play-kind,dev",
         "SERVICE_SCHEMA": GAME_LOGIC_SCHEMA,
         "SPRING_FLYWAY_TABLE": "flyway_schema_history_" + GAME_LOGIC_SCHEMA,
         "FIREMUD_POSTGRES_HOST": "postgres",
@@ -41,12 +44,19 @@ def stage_game_logic(backing, head):
         "FIREMUD_POSTGRES_USERNAME": GAME_LOGIC_SCHEMA,
         "FIREMUD_REDIS_HOST": "redis-cache",
         "GRPC_SERVER_TLS_ENABLED": "true",
+        "GRPC_SERVER_CLIENT_AUTH": "REQUIRE",
         "FIREMUD_GRPC_PLAINTEXT": "false",
         "FIREMUD_GRPC_WORKLOAD_NAMESPACE": "dev",
         "FIREMUD_GRPC_CERT_CHAIN_PATH": "/app/certs/client.crt",
         "FIREMUD_GRPC_PRIVATE_KEY_PATH": "/app/certs/client.key",
         "FIREMUD_GRPC_CA_CERT_PATH": "/app/certs/ca.crt",
+        "FIREMUD_SERVICES_WORLD_MANAGEMENT_SERVICE": "world-management-service:6565",
+        "FIREMUD_SERVICES_ENTITY_MANAGEMENT_SERVICE": "entity-management-service:6565",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED": "true",
         "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK": "true",
+        "FIREMUD_SMOKE_GAME_SESSION_LEAF_SHA256": hashlib.sha256(
+            ssl.PEM_cert_to_DER_cert((root / "keys/game-session-service.crt").read_text())
+        ).hexdigest(),
         "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED": "false",
         # The ordinary dependency probe calls legacy numeric room APIs. The fixed
         # Entity observer serves its bounded owner readers, so readiness here

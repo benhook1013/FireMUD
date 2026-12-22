@@ -26,10 +26,13 @@ import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentRe
 import net.firedevops.firemud.worldmanagement.client.EntityPlayerCreatedActorPlacementReceiptClient.VerifiedReceipt;
 import net.firedevops.firemud.worldmanagement.client.GameSessionCanonicalInitialAdmissionOwnerClient;
 import net.firedevops.firemud.worldmanagement.client.PreseededActorAssignmentReceiptShape;
+import net.firedevops.firemud.worldmanagement.service.RoomService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository.FixtureStartRoomView;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository.FixturePlacementTopology;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository.Outcome;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository.RequestSelector;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository.Result;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -185,6 +188,33 @@ public final class CanonicalInitialPlayerLocationService {
     }
     if (selection.playerCreatedOrigin() == null) requireExactEntityReceipt(selection);
     return locationRepository.readInitialPlayerLocationRegion(selector, fixtureSeal(selection));
+  }
+
+  /** Reads the starter room for the one current actor in an installed fixture. */
+  public Optional<FixtureStartRoomView> readInstalledFixtureLookRoom(
+      WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
+      CanonicalInitialPlayerLocationRequest actorPlacement,
+      String expectedRoomKey,
+      String preferredLocale,
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle,
+      RoomService rooms) {
+    var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(actorPlacement);
+    if (!selection.runOwnedFixture()
+        || !selection.canonicalTenantId().equals(lifecycleRequest.canonicalTenantId())
+        || !selection.canonicalGameInstanceId().equals(lifecycleRequest.canonicalGameInstanceId())
+        || !selection.worldSlug().equals(lifecycleRequest.worldSlug())
+        || !selection.canonicalVersionId().equals(lifecycleRequest.canonicalVersionId())
+        || !selection.playableStateNamespaceId().equals(lifecycleRequest.playableStateNamespaceId())
+        || !selection.playableStateScope().equals(lifecycleRequest.playableStateScope())) {
+      throw new IllegalArgumentException("Fixture LOOK requires the matching actor placement");
+    }
+    var placement = readRegion(selection);
+    if (placement.isEmpty()
+        || !expectedRoomKey.equals("R-" + placement.orElseThrow().runtimeRoomInstanceKey())) {
+      return Optional.empty();
+    }
+    return lifecycle.readRunOwnedFixtureStartRoomView(
+        lifecycleRequest, expectedRoomKey, preferredLocale, rooms, selection);
   }
 
   private void requireExactEntityReceipt(

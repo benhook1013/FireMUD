@@ -389,6 +389,24 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
   }
 
   @Test
+  void installedFixtureLookRequiresThePinnedGameLogicLeaf() {
+    var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    var rooms = mock(RoomService.class);
+    var placements = mock(CanonicalInitialPlayerLocationService.class);
+    var look =
+        RunOwnedFixtureLookWorldGrpcService.installed(repository, rooms, "dev", placements, "a".repeat(64));
+    var result = new Collector<ReadRunOwnedFixtureLookRoomResponse>();
+
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-logic-service", "dev"))
+        .run(() -> look.readRunOwnedFixtureLookRoom(
+            ReadRunOwnedFixtureLookRoomRequest.getDefaultInstance(), result));
+
+    assertThat(result.error).isEqualTo(Status.Code.PERMISSION_DENIED);
+    verifyNoInteractions(repository, rooms, placements);
+  }
+
+  @Test
   void fixtureRoomReadsDistinguishInconsistentEvidenceFromUnavailableAndMissing() {
     var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     var rooms = mock(RoomService.class);
