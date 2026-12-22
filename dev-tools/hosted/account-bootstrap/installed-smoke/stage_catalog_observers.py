@@ -34,12 +34,16 @@ def provision_entity_actor_writer(psql, directory):
     assignment = f"{db}.entity_preseeded_actor_assignment_operations"
     namespace = f"{db}.entity_playable_state_namespace_scopes"
     tenant = f"{db}.entity_tenant_identities"
+    characters = f"{db}.characters"
+    # PostgreSQL needs a column UPDATE privilege for SELECT FOR UPDATE. The Entity
+    # trigger prevents actor_entry_policy from changing on any existing character.
     psql(db, f"""BEGIN;
         CREATE ROLE {role} LOGIN PASSWORD '{password}' NOSUPERUSER NOCREATEROLE
             NOCREATEDB NOINHERIT NOREPLICATION NOBYPASSRLS;
         GRANT CONNECT ON DATABASE {db} TO {role};
         GRANT USAGE ON SCHEMA {db} TO {role};
-        GRANT SELECT, INSERT ON {assignment}, {namespace}, {tenant}, {db}.characters TO {role};
+        GRANT SELECT, INSERT ON {assignment}, {namespace}, {tenant}, {characters} TO {role};
+        GRANT UPDATE (actor_entry_policy) ON {characters} TO {role};
         GRANT UPDATE (status,character_uuid,completed_at) ON {assignment} TO {role};
         GRANT UPDATE (playable_state_namespace_id) ON {namespace} TO {role};
         GRANT UPDATE (entity_tenant_row_id) ON {tenant} TO {role};
@@ -52,10 +56,21 @@ def provision_entity_actor_writer(psql, directory):
         AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = pg_roles.oid)
         AND NOT has_schema_privilege(rolname,'{db}','CREATE')
         AND NOT has_table_privilege(rolname,'{assignment}','DELETE,TRUNCATE,TRIGGER')
+        AND NOT has_table_privilege(rolname,'{characters}','UPDATE,DELETE,TRUNCATE,TRIGGER')
+        AND has_column_privilege(rolname,'{characters}','actor_entry_policy','UPDATE')
+        AND NOT EXISTS (
+            SELECT FROM pg_attribute
+            WHERE attrelid = '{characters}'::regclass AND attnum > 0 AND NOT attisdropped
+              AND attname <> 'actor_entry_policy'
+              AND has_column_privilege(rolname,attrelid,attnum,'UPDATE'))
         AND NOT has_table_privilege(rolname,'{db}.entity_preseeded_actor_runtime_projections','UPDATE,DELETE,TRUNCATE')
         AND NOT has_column_privilege(rolname,'{assignment}','fixture_source_bytes','UPDATE')
         FROM pg_roles WHERE rolname='{role}';
         """) == "t", "Installed Entity writer exceeds the fixture SQL boundary")
+    require(psql(db, f"""BEGIN;
+        SET LOCAL ROLE {role};
+        SELECT count(*) FROM (SELECT character_uuid FROM {characters} WHERE false FOR UPDATE) AS slot;
+        ROLLBACK;""") == "0", "Installed Entity writer cannot lock the character assignment slot")
     with os.fdopen(os.open(directory / "writer.password",
                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o400), "w") as secret:
         secret.write(password)
