@@ -184,6 +184,13 @@ public final class InstalledIssuerCoordinationPublisher implements CoordinationP
     return new IllegalStateException("Held installed issuer Coordination evidence is unavailable");
   }
 
+  /** No definitive completion response was received from the exact fixture owner. */
+  public static final class CompletionAcknowledgementUnavailable extends IllegalStateException {
+    public CompletionAcknowledgementUnavailable() {
+      super("Installed issuer completion acknowledgement is unavailable");
+    }
+  }
+
   static void requireCurrentWithin(HeldRecord hold, Deadline deadline) {
     long remaining = deadline.timeRemaining(TimeUnit.NANOSECONDS);
     if (remaining <= 0) throw unavailable();
@@ -234,23 +241,26 @@ public final class InstalledIssuerCoordinationPublisher implements CoordinationP
           || !scope.issuerId().equals(anchor.issuerId())) {
         throw unavailable();
       }
+      final boolean acknowledged;
       try {
-        owner.acknowledgeIssuerCompletion(
-            String.join(
-                " ",
-                hold.confirmedCloseChallenge(),
-                anchor.bootstrapRequestId().toString(),
-                anchor.bootstrapOperationId().toString(),
-                liveEpoch,
-                anchor.exactAnchorDigest(),
-                anchor.layoutDescriptorDigest(),
-                anchor.incarnationDigest(),
-                anchor.partitionProofRootDigest(),
-                anchor.sourceCheckpointDigest(),
-                Objects.toString(anchor.sourceEventDigest(), "-")));
+        acknowledged =
+            owner.acknowledgeIssuerCompletion(
+                String.join(
+                    " ",
+                    hold.confirmedCloseChallenge(),
+                    anchor.bootstrapRequestId().toString(),
+                    anchor.bootstrapOperationId().toString(),
+                    liveEpoch,
+                    anchor.exactAnchorDigest(),
+                    anchor.layoutDescriptorDigest(),
+                    anchor.incarnationDigest(),
+                    anchor.partitionProofRootDigest(),
+                    anchor.sourceCheckpointDigest(),
+                    Objects.toString(anchor.sourceEventDigest(), "-")));
       } catch (IOException invalid) {
-        throw unavailable();
+        throw new CompletionAcknowledgementUnavailable();
       }
+      if (!acknowledged) throw unavailable();
     }
 
     @Override

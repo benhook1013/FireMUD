@@ -67,6 +67,7 @@ class IssuerCompletionHold:
         self.layout_digest = layout_digest
         self.witness_path = witness_path
         self.last_close = None
+        self.completed_close = None
 
     @property
     def uncertain(self):
@@ -81,8 +82,15 @@ class IssuerCompletionHold:
         fields = line.decode("ascii").removesuffix("\n").split(" ")
         _require(line.endswith(b"\n") and len(fields) == 11 and fields[0] == _COMPLETION_COMMAND)
         _, challenge, request, operation, epoch, anchor, layout, incarnation, partition, checkpoint, event = fields
-        _require(not self.uncertain and self.last_close is not None
-                 and challenge == self.last_close and re.fullmatch(r"[0-9a-f]{32}", challenge))
+        _require(not self.uncertain and re.fullmatch(r"[0-9a-f]{32}", challenge))
+        if challenge == self.completed_close:
+            # This only replays the acknowledgement of the immutable witness. The current
+            # issuer partition can legitimately differ from its original bootstrap baseline.
+            digest = issuer_completion_digest(self.capability_digest, fields[2:])
+            _require(read_issuer_completion(self.witness_path) == digest)
+            self.require_current()
+            return digest
+        _require(self.last_close is not None and challenge == self.last_close)
         # Any attempted completion of the exact closed scope consumes its challenge.
         # A refused or ambiguous retry must qualify a new scope and revalidate the original evidence.
         self.last_close = None
@@ -102,6 +110,7 @@ class IssuerCompletionHold:
             os.fsync(directory)
         finally:
             os.close(directory)
+        self.completed_close = challenge
         return digest
 
     def serve(self, connection, *, idle_seconds, stop_admission=None):

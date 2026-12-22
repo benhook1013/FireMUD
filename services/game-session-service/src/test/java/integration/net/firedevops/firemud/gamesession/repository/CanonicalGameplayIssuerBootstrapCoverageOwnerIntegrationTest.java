@@ -475,6 +475,41 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
   }
 
   @Test
+  void initialOpenRefusesPartitionLossAfterDurableAnchorWithoutCreatingLiveControl() {
+    Fixture fixture = fixture(PARTITION_COUNT, PARTITION_CAPACITY, 1);
+    var current = currentState(fixture, stableIncarnation("missing-before-open"));
+    var coverageOwner = owner(fixture, () -> current);
+    coverageOwner.completeInitialBootstrap(fixture.intent().operationId(), fixture.requestId());
+    String retainedAnchor = anchorStorageImage(fixture.dsl());
+    byte[] missingKey = key(fixture, fixture.activePartition());
+    assertThat(administratorCommands.del(new byte[][] {missingKey})).isEqualTo(1L);
+
+    assertThatThrownBy(() ->
+            coverageOwner.installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("partition projection is unavailable");
+
+    assertThat(administratorCommands.type(missingKey)).isEqualTo("none");
+    assertThat(anchorStorageImage(fixture.dsl())).isEqualTo(retainedAnchor);
+    assertThat(
+            fixture.dsl().fetchCount(DSL.table("game_session_canonical_issuer_admission_control")))
+        .isZero();
+    assertThat(
+            fixture
+                .dsl()
+                .fetchCount(DSL.table("game_session_canonical_issuer_admission_operation")))
+        .isZero();
+    assertThat(
+            fetchRequired(
+                    fixture.dsl(),
+                    "SELECT last_live_barrier_epoch FROM game_session_canonical_issuer_admission_epoch_counter"
+                        + " WHERE issuer_id = ?",
+                    ISSUER)
+                .get("last_live_barrier_epoch", BigDecimal.class))
+        .isEqualByComparingTo(BigDecimal.ZERO);
+  }
+
+  @Test
   void installedAnchorReadAndRetryUseFrozenPlanAfterOrdinaryNewAdvancesInventoryClock() {
     Fixture fixture = fixture(PARTITION_COUNT, PARTITION_CAPACITY, 1);
     var current = currentState(fixture, stableIncarnation("ordinary-new-after-anchor"));

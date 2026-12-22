@@ -105,18 +105,8 @@ public final class RunOwnedIssuerBootstrap {
       var installed =
           CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
               dsl, writer, scripts, layout, current);
-      var original = installed.anchor();
-      // Even an ambiguous acknowledgment retry must independently revalidate the original
-      // frozen physical coverage; the retained anchor alone is historical installation evidence.
-      var partitionOwner =
-          new CanonicalGameplayIssuerBootstrapPartitionRedisOwner(writer, scripts, current);
-      var verified =
-          new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, current)
-              .verifyInstalledPhysicalCoverage(
-                  original.bootstrapOperationId(), original.bootstrapRequestId());
-      if (!original.exactAnchorDigest().equals(verified.exactAnchorDigest())) throw unavailable();
       return new QualifiedOpen(
-          verified, installed.control().liveBarrierEpoch().toString(), coordination);
+          installed.anchor(), installed.control().liveBarrierEpoch().toString(), coordination);
     }
   }
 
