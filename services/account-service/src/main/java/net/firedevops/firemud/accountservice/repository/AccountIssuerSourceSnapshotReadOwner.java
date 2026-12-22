@@ -113,6 +113,7 @@ public final class AccountIssuerSourceSnapshotReadOwner {
                 }
                 requireActive(work, deadline);
                 boundReadTransaction(deadline);
+                requireActive(work, deadline);
                 T value = read.get();
                 requireActive(work, deadline);
                 return value;

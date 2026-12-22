@@ -207,6 +207,53 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
   }
 
   @Test
+  void cancellationDuringBudgetSetupPreventsTheSourceRead() throws Exception {
+    var setupStarted = new CountDownLatch(1);
+    var allowSetup = new Semaphore(0);
+    var setupThread = new AtomicReference<Thread>();
+    var setupDsl =
+        mock(
+            DSLContext.class,
+            invocation -> {
+              if (invocation.getMethod().getName().equals("fetchSingle")) {
+                setupThread.set(Thread.currentThread());
+                setupStarted.countDown();
+                allowSetup.acquireUninterruptibly();
+              }
+              return null;
+            });
+    var readOwner =
+        new AccountIssuerSourceSnapshotReadOwner(
+            sourceRepository, setupDsl, transactionManager, NAMESPACE);
+    try (var caller = peer().withCancellation()) {
+      var invocation =
+          new FutureTask<Void>(() -> {
+            assertStatus(
+                Status.Code.CANCELLED,
+                () -> caller.call(() -> readOwner.read(request(UUID.randomUUID()))));
+            return null;
+          });
+      Thread.ofPlatform().daemon(true).start(invocation);
+      try {
+        assertThat(setupStarted.await(2, TimeUnit.SECONDS)).isTrue();
+        caller.cancel(null);
+        invocation.get(2, TimeUnit.SECONDS);
+        verifyNoInteractions(sourceRepository);
+      } finally {
+        caller.cancel(null);
+        allowSetup.release();
+        var worker = setupThread.get();
+        if (worker != null) {
+          worker.join(TimeUnit.SECONDS.toMillis(4));
+          assertThat(worker.isAlive()).isFalse();
+        }
+      }
+      verify(transactionManager).rollback(transactionStatus);
+      verifyNoInteractions(sourceRepository);
+    }
+  }
+
+  @Test
   void cancelledSourceReadsKeepAllFourSlotsUntilLateTransactionsReturn() throws Exception {
     // A second wave verifies that all four permits become available again,
     // rather than merely allowing a single subsequent read.
