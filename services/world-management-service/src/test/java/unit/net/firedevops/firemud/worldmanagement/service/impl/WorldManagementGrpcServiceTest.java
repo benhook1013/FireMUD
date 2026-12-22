@@ -805,6 +805,7 @@ class WorldManagementGrpcServiceTest {
 
   @Test
   void fixtureInstallationDependencyFailuresUseTransportUnavailable() {
+    SessionContext.clear();
     var activation = Mockito.mock(WorldInstanceActivationService.class);
     var meterRegistry = new SimpleMeterRegistry();
     var service =
@@ -818,45 +819,52 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(GameplaySessionAttestationService.class),
             meterRegistry,
             new ObjectMapper(),
-            (PublicationReadGuard) null);
+            publicationReadGuard());
     Mockito.when(activation.prepareWorldInstance(Mockito.any()))
         .thenThrow(new RegistryUnavailableException("unavailable fixture owner"));
     Mockito.when(activation.activatePreparedWorldInstance(1L, 55L, 1L))
         .thenThrow(new WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException());
 
     var prepare = unavailableObserver(PrepareWorldInstanceResponse.class);
-    service.prepareWorldInstance(
-        PrepareWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setGameTemplateId("7")
-            .setControlPlaneRequestId("cp-1")
-            .setLaunchDescriptorId("ld-1")
-            .setVersionId("11")
-            .setRuntimeFlagsJson("{}")
-            .setGenerationConfigRevision("genrev-11")
-            .setReleaseBundleId("77")
-            .setPublishedReleaseBundleRef("prb:1:11:77")
-            .setVersionStateEpoch(4L)
-            .build(),
-        prepare);
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.prepareWorldInstance(
+                PrepareWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setGameTemplateId("7")
+                    .setControlPlaneRequestId("cp-1")
+                    .setLaunchDescriptorId("ld-1")
+                    .setVersionId("11")
+                    .setRuntimeFlagsJson("{}")
+                    .setGenerationConfigRevision("genrev-11")
+                    .setReleaseBundleId("77")
+                    .setPublishedReleaseBundleRef("prb:1:11:77")
+                    .setVersionStateEpoch(4L)
+                    .build(),
+                prepare));
     assertOnlyTransportUnavailable(prepare);
     assertFixtureTransportCounts(meterRegistry, 1, 0);
 
     var activate = unavailableObserver(ActivatePreparedWorldInstanceResponse.class);
-    service.activatePreparedWorldInstance(
-        ActivatePreparedWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setExpectedLifecycleEpoch(1L)
-            .build(),
-        activate);
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.activatePreparedWorldInstance(
+                ActivatePreparedWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setExpectedLifecycleEpoch(1L)
+                    .build(),
+                activate));
     assertOnlyTransportUnavailable(activate);
     assertFixtureTransportCounts(meterRegistry, 2, 0);
   }
 
   @Test
   void fixtureOwnerReadDependencyFailuresPreserveTransportStatus() {
+    SessionContext.clear();
     var activation = Mockito.mock(WorldInstanceActivationService.class);
     var meterRegistry = new SimpleMeterRegistry();
     var service =
@@ -870,7 +878,7 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(GameplaySessionAttestationService.class),
             meterRegistry,
             new ObjectMapper(),
-            (PublicationReadGuard) null);
+            publicationReadGuard());
     var unavailable = Mockito.mock(RetryableFixtureOwnerReadException.class);
     var deadline = Mockito.mock(RetryableFixtureOwnerReadException.class);
     Mockito.when(unavailable.code()).thenReturn(io.grpc.Status.Code.UNAVAILABLE);
@@ -879,32 +887,38 @@ class WorldManagementGrpcServiceTest {
     Mockito.when(activation.activatePreparedWorldInstance(1L, 55L, 1L)).thenThrow(deadline);
 
     var prepare = unavailableObserver(PrepareWorldInstanceResponse.class);
-    service.prepareWorldInstance(
-        PrepareWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setGameTemplateId("7")
-            .setControlPlaneRequestId("cp-1")
-            .setLaunchDescriptorId("ld-1")
-            .setVersionId("11")
-            .setRuntimeFlagsJson("{}")
-            .setGenerationConfigRevision("genrev-11")
-            .setReleaseBundleId("77")
-            .setPublishedReleaseBundleRef("prb:1:11:77")
-            .setVersionStateEpoch(4L)
-            .build(),
-        prepare);
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.prepareWorldInstance(
+                PrepareWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setGameTemplateId("7")
+                    .setControlPlaneRequestId("cp-1")
+                    .setLaunchDescriptorId("ld-1")
+                    .setVersionId("11")
+                    .setRuntimeFlagsJson("{}")
+                    .setGenerationConfigRevision("genrev-11")
+                    .setReleaseBundleId("77")
+                    .setPublishedReleaseBundleRef("prb:1:11:77")
+                    .setVersionStateEpoch(4L)
+                    .build(),
+                prepare));
     assertOnlyTransportUnavailable(prepare);
     assertFixtureTransportCounts(meterRegistry, 1, 0);
 
     var activate = unavailableObserver(ActivatePreparedWorldInstanceResponse.class);
-    service.activatePreparedWorldInstance(
-        ActivatePreparedWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setExpectedLifecycleEpoch(1L)
-            .build(),
-        activate);
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.activatePreparedWorldInstance(
+                ActivatePreparedWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setExpectedLifecycleEpoch(1L)
+                    .build(),
+                activate));
     var error = org.mockito.ArgumentCaptor.forClass(Throwable.class);
     Mockito.verify(activate).onError(error.capture());
     var status = io.grpc.Status.fromThrowable(error.getValue());

@@ -246,6 +246,42 @@ class TelnetServerTest {
         Arguments.of("pointerVersion rejects zero", "42", "7", "world", "realm", "0"));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"/certs/dev-cert.pem", "/certs/rotated-gateway-client.crt"})
+  void unusableServerCredentialsKeepLastContextAndTurnUnhealthy(
+      String certificate, @TempDir Path tempDir) throws Exception {
+    Path mount = Files.createDirectory(tempDir.resolve("telnet-tls"));
+    createProjectedGeneration(mount, "..one", "/certs/dev-cert.pem", "/certs/dev-key.pem");
+    Files.createSymbolicLink(mount.resolve("..data"), Path.of("..one"));
+    Files.createSymbolicLink(mount.resolve("tls.crt"), Path.of("..data/tls.crt"));
+    Files.createSymbolicLink(mount.resolve("tls.key"), Path.of("..data/tls.key"));
+    server =
+        new TelnetServer(
+            0,
+            true,
+            mount.resolve("tls.crt").toString(),
+            mount.resolve("tls.key").toString(),
+            false,
+            0,
+            0,
+            4096,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),
+            Mockito.mock(TcpProxyEventService.class),
+            readyProbe(),
+            gatewayClient());
+    server.start();
+    Field contextField = TelnetServer.class.getDeclaredField("sslContext");
+    contextField.setAccessible(true);
+    Object workingContext = contextField.get(server);
+
+    // The key mismatches dev-cert.pem; its own certificate is only valid for client auth.
+    switchProjectedGeneration(mount, "..two", certificate, "/certs/rotated-gateway-client.key");
+
+    assertEquals("FAILED", invokeWatcherReload(server));
+    assertFalse(server.isTlsMaterialHealthy());
+    assertEquals(workingContext, contextField.get(server));
+  }
+
   @Test
   void configuredTlsCertificateAcceptsTlsHandshake(@TempDir Path tempDir) throws Exception {
     Path certificatePath = tempDir.resolve("dev-cert.pem");

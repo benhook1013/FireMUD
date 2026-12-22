@@ -89,9 +89,9 @@ public final class WorldPlayerMovementRepository {
                 """
                 + LOCATION_SCOPE
                 + """
-                   AND l.character_id = ?
-                   AND (CAST(? AS UUID) IS NULL OR l.initial_location_operation_id = ?)
-                   """,
+                AND l.character_id = ?
+                AND (CAST(? AS UUID) IS NULL OR l.initial_location_operation_id = ?)
+                """,
             scope.tenantId(),
             scope.gameInstanceId(),
             scope.namespaceId(),
@@ -152,10 +152,10 @@ public final class WorldPlayerMovementRepository {
                 """
                 + LOCATION_SCOPE
                 + """
-                   AND l.character_id = ?
-                   AND UPPER(link.direction COLLATE "C") = ?
-                  LIMIT 2
-                  """,
+                 AND l.character_id = ?
+                 AND UPPER(link.direction COLLATE "C") = ?
+                LIMIT 2
+                """,
             scope.tenantId(),
             scope.gameInstanceId(),
             scope.namespaceId(),
@@ -174,10 +174,10 @@ public final class WorldPlayerMovementRepository {
                 + ACTIVE_LOCATION_TABLES
                 + LOCATION_SCOPE
                 + """
-                   AND l.runtime_room_instance_id = ?
-                   AND (CAST(? AS UUID) IS NULL OR l.character_id > CAST(? AS UUID))
-                  ORDER BY l.character_id LIMIT ?
-                  """,
+                 AND l.runtime_room_instance_id = ?
+                 AND (CAST(? AS UUID) IS NULL OR l.character_id > CAST(? AS UUID))
+                ORDER BY l.character_id LIMIT ?
+                """,
             scope.tenantId(),
             scope.gameInstanceId(),
             scope.namespaceId(),
@@ -192,26 +192,25 @@ public final class WorldPlayerMovementRepository {
   Receipt commit(Move move) {
     var scope = move.actor().scope();
     return Objects.requireNonNull(
-        transaction.execute(
-            status -> {
-              var row =
-                  dsl.fetchSingle(
-                      "SELECT * FROM world_commit_player_movement(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                      scope.tenantId(),
-                      scope.gameInstanceId(),
-                      scope.namespaceId(),
-                      scope.playableStateScope(),
-                      move.actor().characterId(),
-                      move.effectId(),
-                      move.requestDigest(),
-                      move.operationalRegionId(),
-                      move.regionEpoch(),
-                      move.executorFence(),
-                      move.from().roomInstanceId(),
-                      move.destinationRoomInstanceId(),
-                      move.from().version());
-              return receipt(row);
-            }));
+        transaction.execute(status -> {
+          var row =
+              dsl.fetchSingle(
+                  "SELECT * FROM world_commit_player_movement(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                  scope.tenantId(),
+                  scope.gameInstanceId(),
+                  scope.namespaceId(),
+                  scope.playableStateScope(),
+                  move.actor().characterId(),
+                  move.effectId(),
+                  move.requestDigest(),
+                  move.operationalRegionId(),
+                  move.regionEpoch(),
+                  move.executorFence(),
+                  move.from().roomInstanceId(),
+                  move.destinationRoomInstanceId(),
+                  move.from().version());
+          return receipt(row);
+        }));
   }
 
   /** Reads the original terminal movement receipt without re-entering the write transaction. */

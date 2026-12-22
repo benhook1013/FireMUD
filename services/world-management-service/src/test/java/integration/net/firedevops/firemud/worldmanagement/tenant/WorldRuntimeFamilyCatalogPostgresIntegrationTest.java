@@ -95,10 +95,9 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .anyMatch(fact ->
               fact.kind() == FactKind.MIGRATION
                   && fact.identity().equals("catalog-installation:1072"))
-          .anyMatch(
-              fact ->
-                  fact.kind() == FactKind.MIGRATION
-                      && fact.identity().equals("catalog-installation:1078"));
+          .anyMatch(fact ->
+              fact.kind() == FactKind.MIGRATION
+                  && fact.identity().equals("catalog-installation:1078"));
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -115,11 +114,10 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
           .isEqualTo(
               catalog.schemaFacts().stream().filter(fact -> fact.kind() == FactKind.TABLE).count());
       assertThat(catalog.families())
-          .anySatisfy(
-              family -> {
-                assertThat(family.familyId()).isEqualTo("world_player_movement_receipt");
-                assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.AUDIT_ONLY);
-              })
+          .anySatisfy(family -> {
+            assertThat(family.familyId()).isEqualTo("world_player_movement_receipt");
+            assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.AUDIT_ONLY);
+          })
           .anySatisfy(family -> {
             assertThat(family.familyId()).isEqualTo("region_instance.weather");
             assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.UNSUPPORTED_WEATHER);
@@ -412,7 +410,8 @@ class WorldRuntimeFamilyCatalogPostgresIntegrationTest {
       for (String version :
           List.of(
               "1046", "1047", "1048", "1049", "1050", "1070", "1070.1", "1070.2", "1070.3",
-              "1070.4", "1070.5", "1070.6", "1071", "1072", "1073", "1074", "1075", "1076", "1078")) {
+              "1070.4", "1070.5", "1070.6", "1071", "1072", "1073", "1074", "1075", "1076",
+              "1078")) {
         for (String column : List.of("success", "script")) {
           Request read = request();
           var evidence = new Evidence(read, UUID.randomUUID(), catalog);

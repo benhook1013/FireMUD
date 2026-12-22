@@ -80,11 +80,10 @@ final class CanonicalPlayerMovementGrpcService
       route =
           locations
               .readCurrentPlacedLocation(selection)
-              .flatMap(
-                  placed ->
-                      movement
-                          .readMovementRoute(actor, request.getDirection())
-                          .filter(candidate -> placed.equals(candidate.source())))
+              .flatMap(placed ->
+                  movement
+                      .readMovementRoute(actor, request.getDirection())
+                      .filter(candidate -> placed.equals(candidate.source())))
               .orElse(null);
     } catch (RuntimeException unavailable) {
       observer.onError(

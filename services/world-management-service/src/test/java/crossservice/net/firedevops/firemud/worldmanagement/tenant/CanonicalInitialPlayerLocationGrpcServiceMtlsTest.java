@@ -274,10 +274,9 @@ class CanonicalInitialPlayerLocationGrpcServiceMtlsTest {
                     .isEqualTo(Status.Code.NOT_FOUND));
         assertThatThrownBy(() -> stub.readInitialPlayerLocationRegion(request))
             .isInstanceOf(StatusRuntimeException.class)
-            .satisfies(
-                failure ->
-                    assertThat(Status.fromThrowable(failure).getCode())
-                        .isEqualTo(Status.Code.NOT_FOUND));
+            .satisfies(failure ->
+                assertThat(Status.fromThrowable(failure).getCode())
+                    .isEqualTo(Status.Code.NOT_FOUND));
         assertThatThrownBy(() -> stub.readCurrentPlacedPlayerLocation(request))
             .isInstanceOfSatisfying(
                 StatusRuntimeException.class,

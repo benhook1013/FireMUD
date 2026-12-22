@@ -12,8 +12,8 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.AdminAuthorizationException;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationException;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
+import net.firedevops.firemud.common.security.GrpcWorkloadOnlyGuard;
 import net.firedevops.firemud.common.security.PublicationReadGuard;
-import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionRequest;
 import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionResponse;
 import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomRequest;
@@ -409,17 +409,11 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
   @Timed(value = "gamelogicGrpc.planCanonicalMove")
   public void planCanonicalMove(
       PlanCanonicalMoveRequest request, StreamObserver<PlanCanonicalMoveResponse> observer) {
-    var peer = GrpcPeerIdentity.current();
-    if (peer == null) {
-      observer.onError(Status.UNAUTHENTICATED.asRuntimeException());
-      return;
-    }
-    if (!peer.isService(GAME_SESSION)
-        || !peer.isInNamespace(workloadNamespace)
-        || !SessionContext.isInternalService()
-        || !GAME_SESSION.equals(SessionContext.getServiceName())
-        || SessionContext.hasAuthenticatedCallerContext()) {
-      observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+    var refusal =
+        GrpcWorkloadOnlyGuard.internalRefusal(
+            GrpcPeerIdentity.current(), GAME_SESSION, workloadNamespace);
+    if (refusal.isPresent()) {
+      observer.onError(refusal.orElseThrow().asRuntimeException());
       return;
     }
     final PlanCanonicalMoveResponse plan;

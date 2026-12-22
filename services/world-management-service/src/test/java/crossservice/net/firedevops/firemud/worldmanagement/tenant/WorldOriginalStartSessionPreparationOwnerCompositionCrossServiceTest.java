@@ -3635,12 +3635,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .isEqualTo("R-" + from.roomInstanceId());
     assertThat(initialRead.getOperationalRegionUuid()).isEqualTo(regionId.toString());
     assertThat(initialRead.getLocationVersion()).isEqualTo(from.version());
-    assertThatThrownBy(
-            () ->
-                locationClient.readCurrentPlacedPlayerLocation(
-                    placement.toBuilder()
-                        .setPlacementOperationUuid(UUID.randomUUID().toString())
-                        .build()))
+    assertThatThrownBy(() ->
+            locationClient.readCurrentPlacedPlayerLocation(
+                placement.toBuilder()
+                    .setPlacementOperationUuid(UUID.randomUUID().toString())
+                    .build()))
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
             failure -> assertThat(failure.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND));
@@ -3717,10 +3716,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         };
     assertThat(movement.listOccupants(scope, from.roomInstanceId(), null, 10))
         .contains(characterId);
-    assertThatThrownBy(
-            () ->
-                CanonicalGameplayRegionOwnerCompositionFixture.executeMovement(
-                    gs.dsl(), command, () -> route, worldOwner))
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionOwnerCompositionFixture.executeMovement(
+                gs.dsl(), command, () -> route, worldOwner))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Controlled lost World reply");
     var move = submitted.get();

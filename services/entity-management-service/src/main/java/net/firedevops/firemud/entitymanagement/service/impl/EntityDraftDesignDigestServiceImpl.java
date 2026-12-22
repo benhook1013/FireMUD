@@ -69,93 +69,83 @@ public class EntityDraftDesignDigestServiceImpl implements EntityDraftDesignDige
                       itemRepository
                           .findByTenantIdAndVersionIdOrderByIdAsc(tenantKey, versionKey)
                           .stream()
-                          .map(
-                              item ->
-                                  Map.<String, Object>ofEntries(
-                                      Map.entry("id", item.getId()),
-                                      Map.entry("name", item.getName()),
-                                      Map.entry("description", value(item.getDescription())),
-                                      Map.entry(
-                                          "equipmentSlot",
-                                          normalizeOptionalKey(item.getEquipmentSlot())),
-                                      Map.entry(
-                                          "equipmentSlotGroupKey",
-                                          normalizeOptionalKey(item.getEquipmentSlotGroupKey())),
-                                      Map.entry("container", item.isContainer()),
-                                      Map.entry("stackable", item.isStackable()),
-                                      Map.entry(
-                                          "stackCompatibilityMode",
-                                          item.getStackCompatibilityMode().name()),
-                                      Map.entry(
-                                          "stackVariantKey", value(item.getStackVariantKey())),
-                                      Map.entry(
-                                          "effectPayloadJson",
-                                          canonicalizeOptionalJson(item.getEffectPayloadJson()))))
+                          .map(item ->
+                              Map.<String, Object>ofEntries(
+                                  Map.entry("id", item.getId()),
+                                  Map.entry("name", item.getName()),
+                                  Map.entry("description", value(item.getDescription())),
+                                  Map.entry(
+                                      "equipmentSlot",
+                                      normalizeOptionalKey(item.getEquipmentSlot())),
+                                  Map.entry(
+                                      "equipmentSlotGroupKey",
+                                      normalizeOptionalKey(item.getEquipmentSlotGroupKey())),
+                                  Map.entry("container", item.isContainer()),
+                                  Map.entry("stackable", item.isStackable()),
+                                  Map.entry(
+                                      "stackCompatibilityMode",
+                                      item.getStackCompatibilityMode().name()),
+                                  Map.entry("stackVariantKey", value(item.getStackVariantKey())),
+                                  Map.entry(
+                                      "effectPayloadJson",
+                                      canonicalizeOptionalJson(item.getEffectPayloadJson()))))
                           .toList(),
                       "npcs",
                       npcRepository
                           .findByTenantIdAndVersionIdOrderByIdAsc(tenantKey, versionKey)
                           .stream()
-                          .map(
-                              npc ->
-                                  Map.<String, Object>of(
-                                      "id", npc.getId(),
-                                      "name", npc.getName(),
-                                      "behavior", value(npc.getBehavior()),
-                                      "respawnDelaySeconds", npc.getRespawnDelaySeconds()))
+                          .map(npc ->
+                              Map.<String, Object>of(
+                                  "id", npc.getId(),
+                                  "name", npc.getName(),
+                                  "behavior", value(npc.getBehavior()),
+                                  "respawnDelaySeconds", npc.getRespawnDelaySeconds()))
                           .toList(),
                       "craftingRecipes",
                       craftingRecipeRepository
                           .findByTenantIdAndVersionIdOrderByIdAsc(tenantKey, versionKey)
                           .stream()
-                          .map(
-                              recipe ->
-                                  Map.<String, Object>of(
-                                      "id",
-                                      recipe.getId(),
-                                      "name",
-                                      recipe.getName(),
-                                      "resultItemId",
-                                      recipe.getResultItem().getId(),
-                                      "resultQuantity",
-                                      recipe.getResultQuantity(),
-                                      "ingredients",
-                                      recipe.getIngredients().stream()
-                                          .sorted(
-                                              Comparator.comparing(
-                                                      (CraftingIngredient ingredient) ->
-                                                          ingredient.getItem().getId())
-                                                  .thenComparingInt(
-                                                      CraftingIngredient::getQuantity))
-                                          .map(
-                                              ingredient ->
-                                                  Map.<String, Object>of(
-                                                      "itemId", ingredient.getItem().getId(),
-                                                      "quantity", ingredient.getQuantity()))
-                                          .toList()))
+                          .map(recipe ->
+                              Map.<String, Object>of(
+                                  "id",
+                                  recipe.getId(),
+                                  "name",
+                                  recipe.getName(),
+                                  "resultItemId",
+                                  recipe.getResultItem().getId(),
+                                  "resultQuantity",
+                                  recipe.getResultQuantity(),
+                                  "ingredients",
+                                  recipe.getIngredients().stream()
+                                      .sorted(
+                                          Comparator.comparing((CraftingIngredient ingredient) ->
+                                                  ingredient.getItem().getId())
+                                              .thenComparingInt(CraftingIngredient::getQuantity))
+                                      .map(ingredient ->
+                                          Map.<String, Object>of(
+                                              "itemId", ingredient.getItem().getId(),
+                                              "quantity", ingredient.getQuantity()))
+                                      .toList()))
                           .toList(),
                       "equipmentSlotDefinitions",
                       equipmentSlotDefinitionRepository
                           .findByTenantIdAndVersionIdOrderBySlotKeyAsc(tenantKey, versionKey)
                           .stream()
                           .sorted(
-                              Comparator.comparing(
-                                      (EquipmentSlotDefinition definition) ->
-                                          canonicalRequiredKey(
-                                              definition.getSlotKey(), "equipment slot key"))
+                              Comparator.comparing((EquipmentSlotDefinition definition) ->
+                                      canonicalRequiredKey(
+                                          definition.getSlotKey(), "equipment slot key"))
                                   .thenComparing(definition -> value(definition.getDisplayName()))
-                                  .thenComparing(
-                                      definition ->
-                                          normalizeOptionalKey(definition.getSlotGroupKey())))
-                          .map(
-                              definition ->
-                                  Map.<String, Object>of(
-                                      "slotKey",
-                                          canonicalRequiredKey(
-                                              definition.getSlotKey(), "equipment slot key"),
-                                      "displayName", value(definition.getDisplayName()),
-                                      "slotGroupKey",
-                                          normalizeOptionalKey(definition.getSlotGroupKey())))
+                                  .thenComparing(definition ->
+                                      normalizeOptionalKey(definition.getSlotGroupKey())))
+                          .map(definition ->
+                              Map.<String, Object>of(
+                                  "slotKey",
+                                      canonicalRequiredKey(
+                                          definition.getSlotKey(), "equipment slot key"),
+                                  "displayName", value(definition.getDisplayName()),
+                                  "slotGroupKey",
+                                      normalizeOptionalKey(definition.getSlotGroupKey())))
                           .toList(),
                       "bodyLayoutSlotDefinitions",
                       bodyLayoutSlotDefinitionRepository
@@ -163,23 +153,20 @@ public class EntityDraftDesignDigestServiceImpl implements EntityDraftDesignDige
                               tenantKey, versionKey)
                           .stream()
                           .sorted(
-                              Comparator.comparing(
-                                      (BodyLayoutSlotDefinition definition) ->
-                                          canonicalRequiredKey(
-                                              definition.getBodyLayoutKey(), "body layout key"))
-                                  .thenComparing(
-                                      definition ->
-                                          canonicalRequiredKey(
-                                              definition.getSlotKey(), "body layout slot key")))
-                          .map(
-                              definition ->
-                                  Map.<String, Object>of(
-                                      "bodyLayoutKey",
-                                          canonicalRequiredKey(
-                                              definition.getBodyLayoutKey(), "body layout key"),
-                                      "slotKey",
-                                          canonicalRequiredKey(
-                                              definition.getSlotKey(), "body layout slot key")))
+                              Comparator.comparing((BodyLayoutSlotDefinition definition) ->
+                                      canonicalRequiredKey(
+                                          definition.getBodyLayoutKey(), "body layout key"))
+                                  .thenComparing(definition ->
+                                      canonicalRequiredKey(
+                                          definition.getSlotKey(), "body layout slot key")))
+                          .map(definition ->
+                              Map.<String, Object>of(
+                                  "bodyLayoutKey",
+                                      canonicalRequiredKey(
+                                          definition.getBodyLayoutKey(), "body layout key"),
+                                  "slotKey",
+                                      canonicalRequiredKey(
+                                          definition.getSlotKey(), "body layout slot key")))
                           .toList()));
       return new EntityDraftDesignDigest(
           tenantId,

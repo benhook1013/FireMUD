@@ -335,27 +335,25 @@ class ContainerInstanceLocationIntegrationTest {
     ExecutorService executor = Executors.newFixedThreadPool(3);
     try {
       Future<?> lockHolder =
-          executor.submit(
-              () ->
-                  new TransactionTemplate(transactionManager)
-                      .executeWithoutResult(
-                          status -> {
-                            jdbcTemplate.queryForObject(
-                                "SELECT id FROM "
-                                    + sourceTable
-                                    + " WHERE tenant_id = ? AND game_instance_id = ?"
-                                    + " AND room_instance_id = ? AND item_id = ?"
-                                    + " AND character_id IS NULL AND equipment_slot IS NULL"
-                                    + (stackable ? " AND container_instance_id IS NULL" : "")
-                                    + " FOR UPDATE",
-                                Long.class,
-                                tenantId,
-                                GAME_INSTANCE_ID,
-                                ROOM_INSTANCE_ID,
-                                savedItem.getId());
-                            sourceLocked.countDown();
-                            awaitLatch(releaseSourceLock, "release source row lock");
-                          }));
+          executor.submit(() ->
+              new TransactionTemplate(transactionManager)
+                  .executeWithoutResult(status -> {
+                    jdbcTemplate.queryForObject(
+                        "SELECT id FROM "
+                            + sourceTable
+                            + " WHERE tenant_id = ? AND game_instance_id = ?"
+                            + " AND room_instance_id = ? AND item_id = ?"
+                            + " AND character_id IS NULL AND equipment_slot IS NULL"
+                            + (stackable ? " AND container_instance_id IS NULL" : "")
+                            + " FOR UPDATE",
+                        Long.class,
+                        tenantId,
+                        GAME_INSTANCE_ID,
+                        ROOM_INSTANCE_ID,
+                        savedItem.getId());
+                    sourceLocked.countDown();
+                    awaitLatch(releaseSourceLock, "release source row lock");
+                  }));
       assertThat(sourceLocked.await(10, TimeUnit.SECONDS)).isTrue();
 
       Future<Boolean> alicePickup =
@@ -405,27 +403,26 @@ class ContainerInstanceLocationIntegrationTest {
       Character character, Item item, AtomicInteger backend, CountDownLatch started) {
     try {
       new TransactionTemplate(transactionManager)
-          .executeWithoutResult(
-              status -> {
-                backend.set(
-                    Objects.requireNonNull(
-                        jdbcTemplate.queryForObject("SELECT pg_backend_pid()", Integer.class),
-                        "PostgreSQL must report the pickup connection backend PID"));
-                started.countDown();
-                inventoryService.pickupItemFromRoom(
-                    tenantId,
-                    character.getId(),
-                    GAME_INSTANCE_ID,
-                    PLAYABLE_STATE_SCOPE,
-                    ROOM_INSTANCE_ID,
-                    item.getId(),
-                    null,
-                    null,
-                    null,
-                    1,
-                    UUID.randomUUID().toString(),
-                    null);
-              });
+          .executeWithoutResult(status -> {
+            backend.set(
+                Objects.requireNonNull(
+                    jdbcTemplate.queryForObject("SELECT pg_backend_pid()", Integer.class),
+                    "PostgreSQL must report the pickup connection backend PID"));
+            started.countDown();
+            inventoryService.pickupItemFromRoom(
+                tenantId,
+                character.getId(),
+                GAME_INSTANCE_ID,
+                PLAYABLE_STATE_SCOPE,
+                ROOM_INSTANCE_ID,
+                item.getId(),
+                null,
+                null,
+                null,
+                1,
+                UUID.randomUUID().toString(),
+                null);
+          });
       return true;
     } catch (IllegalArgumentException expectedLostClaim) {
       return false;

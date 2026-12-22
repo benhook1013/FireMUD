@@ -152,6 +152,34 @@ class TcpProxyTlsListenerTest {
       await(listener::isTlsMaterialHealthy);
       assertThat(requestStatus(port, clientContext(true), "/actuator/health/liveness"))
           .isEqualTo(HttpStatus.NO_CONTENT.value());
+
+      replaceAtomically(fixture("tcp-proxy-client-key.pem"), privateKey);
+      await(() -> !listener.isTlsMaterialHealthy());
+      assertThat(requestStatus(port, clientContext(true), "/actuator/health/liveness"))
+          .as("a private key that does not match the certificate must not be installed")
+          .isEqualTo(HttpStatus.NO_CONTENT.value());
+
+      replaceAtomically(fixture("dev-key.pem"), privateKey);
+      await(listener::isTlsMaterialHealthy);
+
+      Path clientOnly = Files.createDirectory(directory.resolve("client-only"));
+      properties.setCertificateChainPath(
+          Files.copy(fixture("tcp-proxy-client.pem"), clientOnly.resolve("tls.crt")).toString());
+      properties.setPrivateKeyPath(
+          Files.copy(fixture("tcp-proxy-client-key.pem"), clientOnly.resolve("tls.key"))
+              .toString());
+      replaceAtomically(fixture("dev-ca.pem"), clientCa);
+      await(() -> !listener.isTlsMaterialHealthy());
+      assertThat(requestStatus(port, clientContext(true), "/actuator/health/liveness"))
+          .as("a client-only certificate must not be installed as the server identity")
+          .isEqualTo(HttpStatus.NO_CONTENT.value());
+
+      properties.setCertificateChainPath(certificate.toString());
+      properties.setPrivateKeyPath(privateKey.toString());
+      replaceAtomically(fixture("dev-ca.pem"), clientCa);
+      await(listener::isTlsMaterialHealthy);
+      assertThat(requestStatus(port, clientContext(true), "/actuator/health/liveness"))
+          .isEqualTo(HttpStatus.NO_CONTENT.value());
     } finally {
       listener.stop();
     }
@@ -674,6 +702,11 @@ class TcpProxyTlsListenerTest {
         .trustManager(fixture("dev-ca.pem").toFile())
         .keyManager(fixture(certificateName).toFile(), fixture(privateKeyName).toFile())
         .build();
+  }
+
+  private static void replaceAtomically(Path source, Path target) throws Exception {
+    Path staged = Files.copy(source, target.resolveSibling(target.getFileName() + ".next"));
+    Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
   }
 
   private static void await(BooleanSupplier condition) throws InterruptedException {

@@ -20,6 +20,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -198,6 +200,12 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
 
   @Test
   void sealRequiresPhysicalTransactionAndExactRetainedBase() {
+    assertThatThrownBy(() ->
+            inTransaction(tx ->
+                new ScriptPatchPublicationSealRepository(tx)
+                    .lockForUpdate(23L, Character.toString(0x1F600).repeat(21))))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("scriptPatchVersion");
     assertThatThrownBy(
             () -> new ScriptPatchPublicationSealRepository(dsl).lockForUpdate(23L, "patch-7"))
         .isInstanceOf(IllegalStateException.class)
@@ -210,13 +218,30 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
         .isEqualTo(0L);
   }
 
-  @Test
-  void actualOwnerCapturesExactStoredRowsAndRequestAndResealsIdentically() {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void actualOwnerCapturesExactStoredRowsAndRequestAndResealsIdentically(boolean supplementary) {
+    String patchVersion = supplementary ? Character.toString(0x1F600).repeat(20) : "patch-7";
+    if (supplementary) {
+      dsl.execute(
+          "INSERT INTO script_patch_base_bindings(tenant_id,script_patch_version,base_version_id)"
+              + " VALUES ('23',?,7)",
+          patchVersion);
+    }
     dsl.execute(
-        "INSERT INTO scripts(tenant_id,name,version,base_version_id,definition) VALUES(23,'alpha','patch-7',7,'{}')");
+        "INSERT INTO scripts(tenant_id,name,version,base_version_id,definition)"
+            + " VALUES(23,'alpha',?,7,'{}')",
+        patchVersion);
+    dsl.execute(
+        "INSERT INTO"
+            + " script_event_bindings(tenant_id,script_patch_version,base_version_id,event_type,"
+            + "event_schema_version,script_id,binding_id,target_scope_type,target_scope_id,priority,"
+            + "priority_tag,requires_exclusive_event,enabled)"
+            + " VALUES(23,?,7,'onEnter','1','alpha','binding-7','ROOM','room-7',5,'normal',TRUE,FALSE)",
+        patchVersion);
     var binding =
         net.firedevops.firemud.common.publication.PublicationDigestRequestBinding.patch(
-            "23", "7", "patch-7", "request-7");
+            "23", "7", patchVersion, "request-7");
     java.util.function.Function<
             DSLContext, net.firedevops.firemud.automationscripting.model.ScriptPatchPublicationSeal>
         capture =
@@ -240,7 +265,28 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
     var first = inTransaction(capture);
     assertThat(inTransaction(capture)).isEqualTo(first);
     assertThat(first.contentDigestSchemaVersion()).isEqualTo(5);
+    assertThat(first.scriptPatchVersion()).isEqualTo(patchVersion);
     assertThat(first.snapshotJson()).contains(binding.requestDigest()).contains("alpha");
+    var snapshotMapper = new tools.jackson.databind.ObjectMapper();
+    var eventBindings = snapshotMapper.readTree(first.snapshotJson()).get("eventBindings");
+    var expectedBinding =
+        snapshotMapper.readTree(
+            snapshotMapper.writeValueAsString(
+                java.util.Map.ofEntries(
+                    java.util.Map.entry("scriptPatchVersion", patchVersion),
+                    java.util.Map.entry("eventType", "onEnter"),
+                    java.util.Map.entry("eventSchemaVersion", "1"),
+                    java.util.Map.entry("scriptId", "alpha"),
+                    java.util.Map.entry("bindingId", "binding-7"),
+                    java.util.Map.entry("targetScopeType", "ROOM"),
+                    java.util.Map.entry("targetScopeId", "room-7"),
+                    java.util.Map.entry("priority", 5),
+                    java.util.Map.entry("priorityTag", "normal"),
+                    java.util.Map.entry("requiresExclusiveEvent", true),
+                    java.util.Map.entry("enabled", false))));
+    assertThat(eventBindings.isArray()).isTrue();
+    assertThat(eventBindings.size()).isEqualTo(1);
+    assertThat((Object) eventBindings.get(0)).isEqualTo(expectedBinding);
     assertThat(first.snapshotJson()).doesNotContain("onLoadHandlerIds");
   }
 
