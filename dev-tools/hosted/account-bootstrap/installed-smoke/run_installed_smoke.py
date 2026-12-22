@@ -350,7 +350,7 @@ def stage_installed_postgres(repo, scope, backing, install_postgres):
     try:
         postgres_source = pinned_postgres_source((repo / "docker/docker-compose.yml").read_text())
         postgres_tag = f"{scope.name}-postgres:pinned"
-        install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
+        return install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
     except Exception as staging_error:
         # Synchronous setup is still before any World workload can start.
         # This is not a recovery path and does not produce authenticated receipts.
@@ -381,38 +381,13 @@ def stage_installed_postgres(repo, scope, backing, install_postgres):
         raise
 
 
-def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
+def install_smoke_storage(scope, backing, head, *, image_tag, image_id):
     from kind_coordination_tls import REDIS_IMAGE
-    from kind_native_backing import (
-        KindBacking,
-        enable_held_login_storage,
-        install_coordination,
-        install_postgres,
-        install_world_backing,
-        provision_restricted_first_open_role,
-    )
-    from kind_receiver_staging import InitialReceiverStage, receiver_staging_pin
+    from kind_native_backing import install_coordination, install_postgres
     from kind_smoke_images import install_smoke_image
-    from kind_smoke_ingress import initial_receiver_observation, install_cache, install_held_ingress
+    from kind_smoke_ingress import install_cache
     from kind_smoke_legacy_migration import stage_game_session_migration
-    from kind_smoke_scope import create_installed_smoke_scope
-    from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners
-    from stage_catalog_observers import stage_catalog_observers
-    from stage_game_design import stage_game_design
-    from stage_world import stage_world
 
-    scope = create_installed_smoke_scope(root, kind, node_image)
-    anchor = subprocess.check_output(scope.kubectl("get", "namespace", "kube-system", "-o", "json"), timeout=12)
-    backing = KindBacking(
-        repo,
-        root,
-        cluster=scope.name,
-        cluster_uid=json.loads(anchor)["metadata"]["uid"],
-        namespace_uid=scope.namespace_uid,
-        node_uid=scope.node_uid,
-        docker_node_id=scope.container_id,
-    )
-    install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
     coordination_ref = "docker.io/library/" + REDIS_IMAGE
     subprocess.run(
         (*backing.ctr, "images", "pull", "--platform", "linux/amd64", coordination_ref),
@@ -434,8 +409,40 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     redis_installation = install_coordination(backing, migration_observer_password=observer_password)
     driver = install_smoke_image(scope, f"firemud-game-session-migration-driver:{head}", head)
     stage_migration = partial(stage_game_session_migration, scope, backing, redis_installation, observer_password, driver)
-    stage_installed_postgres(repo, scope, backing, partial(install_postgres, game_session_migration=stage_migration))
+    install_postgres(backing, image_tag=image_tag, image_id=image_id, game_session_migration=stage_migration)
     install_cache(scope, backing, coordination_ref)
+    return redis_installation
+
+
+def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
+    from kind_native_backing import (
+        KindBacking,
+        enable_held_login_storage,
+        install_world_backing,
+        provision_restricted_first_open_role,
+    )
+    from kind_receiver_staging import InitialReceiverStage, receiver_staging_pin
+    from kind_smoke_images import install_smoke_image
+    from kind_smoke_ingress import initial_receiver_observation, install_held_ingress
+    from kind_smoke_scope import create_installed_smoke_scope
+    from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners
+    from stage_catalog_observers import stage_catalog_observers
+    from stage_game_design import stage_game_design
+    from stage_world import stage_world
+
+    scope = create_installed_smoke_scope(root, kind, node_image)
+    anchor = subprocess.check_output(scope.kubectl("get", "namespace", "kube-system", "-o", "json"), timeout=12)
+    backing = KindBacking(
+        repo,
+        root,
+        cluster=scope.name,
+        cluster_uid=json.loads(anchor)["metadata"]["uid"],
+        namespace_uid=scope.namespace_uid,
+        node_uid=scope.node_uid,
+        docker_node_id=scope.container_id,
+    )
+    install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
+    redis_installation = stage_installed_postgres(repo, scope, backing, partial(install_smoke_storage, scope, head=head))
 
     migrate_first_open_owners(repo, root)
     migrate_observer_owners(repo, root)
