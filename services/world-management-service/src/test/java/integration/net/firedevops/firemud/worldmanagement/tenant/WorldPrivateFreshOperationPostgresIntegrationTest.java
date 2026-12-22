@@ -403,7 +403,7 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       assertThat(
               f.dsl
                   .fetchSingle(
-                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=14")
+                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=15")
                   .get(0, Boolean.class))
           .isTrue();
       assertThat(f.count("world_private_fresh_operation")).isZero();
