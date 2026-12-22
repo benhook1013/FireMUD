@@ -254,6 +254,46 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
   }
 
   @Test
+  void expiredRedisInitBudgetRetainsOnlyTheUninstalledOrigin() throws Exception {
+    try (Session session = session()) {
+      session.enableOriginReceiving();
+      // This is the already-supported origin-only manual composition, not precharge. A
+      // skewed owner clock passes request binding but produces an already-expired Redis cutoff.
+      var clockBehindRedis = Clock.offset(CLOCK, Duration.ofSeconds(-10));
+      long callerDeadline = CLOCK.millis() + 30_000L;
+      String accountCapacity = session.capacityImage();
+      assertThatThrownBy(() ->
+              session.gs.prepareReceivingOriginOnly(
+                  session.capacityRequest, clockBehindRedis, callerDeadline))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Exact physical capacity origin custody unavailable");
+      var origin =
+          session
+              .gs
+              .dsl()
+              .fetchSingle(
+                  "SELECT state,physical_marker_installed FROM game_session_original_new_capacity_origin"
+                      + " WHERE admission_attempt_id=?",
+                  session.capacityRequest.admissionAttemptId());
+      assertThat(origin.get("state", String.class)).isEqualTo("OPEN");
+      assertThat(origin.get("physical_marker_installed", Boolean.class)).isFalse();
+      assertThat(session.gs.originMarkerTtl(session.capacityRequest)).isEqualTo(-2L);
+      assertThat(
+              session
+                  .gs
+                  .dsl()
+                  .fetchCount(
+                      org.jooq.impl.DSL.table("game_session_original_new_capacity_execution")))
+          .isZero();
+      assertThat(
+              session.dsl.fetchCount(
+                  org.jooq.impl.DSL.table("account_tenant_capacity_reservations")))
+          .isZero();
+      assertThat(session.capacityImage()).isEqualTo(accountCapacity);
+    }
+  }
+
+  @Test
   void missingInstalledOriginMarkerRefusesRetryAndTransferWithoutRecreation() throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
@@ -695,13 +735,18 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
     }
   }
 
-  @Test
-  void originOnlyCompletedHandoffRecoversWithTheSameLivePrivateGrant() throws Exception {
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void originOnlyHandoffRecoversWithTheSameLivePrivateGrant(boolean failCapture) throws Exception {
     try (Session session = session()) {
       session.enableOriginReceiving();
       session.gs.prepareReceivingOriginOnly(session.capacityRequest);
       var before = session.gs.originBudgetImage();
-      session.gs.handoffReceivingOriginAfterLostConfirmation();
+      if (failCapture) {
+        session.gs.handoffReceivingOriginAfterFailedCapture();
+      } else {
+        session.gs.handoffReceivingOriginAfterLostConfirmation();
+      }
       var after = session.gs.originBudgetImage();
       assertThat((Long) after.get("custody_owner_fence"))
           .isGreaterThan((Long) before.get("custody_owner_fence"));
@@ -1029,6 +1074,21 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               reservation.identity().tenantId());
       assertThat(unresolvedUsage.get("held_units", Long.class)).isOne();
       assertThat(unresolvedUsage.get("used_units", Long.class)).isZero();
+
+      var firstEvidence =
+          session.dsl.fetchSingle(
+              "SELECT recovery_attempt_number, outcome, canonical_readback, readback_digest"
+                  + " FROM account_tenant_capacity_recovery_evidence"
+                  + " WHERE tenant_uuid = ? AND request_id = ? AND admission_id = ?"
+                  + " AND admission_attempt_id = ?",
+              reservation.identity().tenantId(),
+              reservation.identity().requestId(),
+              reservation.identity().admissionId(),
+              reservation.admissionAttemptId());
+      assertThat(firstEvidence.get("recovery_attempt_number", Integer.class)).isOne();
+      assertThat(firstEvidence.get("outcome", String.class)).isEqualTo("SOURCE_UNAVAILABLE");
+      assertThat(firstEvidence.get("canonical_readback", byte[].class)).isNull();
+      assertThat(firstEvidence.get("readback_digest", String.class)).isNull();
 
       UUID fenceOperationId =
           session.gs.acquireAccountFenceAndCaptureFinal(
