@@ -50,6 +50,8 @@ public final class InstalledFixedDemoEntityObserver {
     var repository =
         new EntityRuntimeFamilyCatalogRepository(
             sql, transactions, installation.schema(), installation.namespace());
+    // Complete the read-only owner setup before advertising the gRPC listener.
+    observe(coverage, new Request(installation.catalogRequestId(), installation.namespace()));
     var catalogs =
         new EntityRuntimeFamilyCatalogReadGrpcService(
             request -> {
