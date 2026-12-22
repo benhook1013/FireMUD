@@ -939,8 +939,8 @@ class InstalledPlayManifestTest(unittest.TestCase):
             }).encode()
             observers[name] = FixedDemoObserverInput(
                 raw, {
-                    **dict.fromkeys(("ca.crt", "client.crt", "client.key"), "unit-test-data"),
-                    "password": "p" * 32,
+                    **{filename: f"{name}:{filename}:unit-test-data" for filename in ("ca.crt", "client.crt", "client.key")},
+                    "password": ("a" if name == "automation-scripting-service" else "s") * 32,
                 },
             )
         automation = observers["automation-scripting-service"]
@@ -982,7 +982,15 @@ class InstalledPlayManifestTest(unittest.TestCase):
                 {"name": "FIREMUD_SMOKE_FIXED_DEMO_OBSERVER_BINDING_SHA256",
                  "value": "sha256:" + sha256(source.binding).hexdigest()}, container["env"],
             )
-            self.assertTrue(staged_inputs["Secret", f"{name}-fixed-demo"]["immutable"])
+            secret = staged_inputs["Secret", f"{name}-fixed-demo"]
+            self.assertTrue(secret["immutable"])
+            self.assertEqual(secret["stringData"], dict(source.private_files))
+            private_volume, = [vol for vol in spec["volumes"] if vol["name"] == "private-inputs"]
+            self.assertEqual(private_volume["secret"]["secretName"], f"{name}-fixed-demo")
+            self.assertCountEqual(
+                [mount["subPath"] for mount in container["volumeMounts"] if mount["name"] == "private-inputs"],
+                source.private_files,
+            )
             self.assertNotIn(("Secret", self.arguments["inputs"]["environment"][name]), staged_inputs)
         with self.assertRaisesRegex(ValueError, "requires both observers"):
             build_installed_play_manifest(
