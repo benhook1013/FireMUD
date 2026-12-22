@@ -48,6 +48,7 @@ from kind_first_open_lifecycle import (
 from kind_first_open_storage import (
     _ROLE_READBACK,
     FIRST_OPEN_ROLE_BOOTSTRAP,
+    POSITIVE_JOIN_ROLE_GRANTS,
     first_open_storage_environment,
     require_first_open_game_session_storage,
     stage_first_open_game_session_storage,
@@ -1923,6 +1924,32 @@ class HeldLoginStorageReadbackContractTest(unittest.TestCase):
         read_sql.return_value = "f"
         with self.assertRaisesRegex(ValueError, "outside the first-OPEN SQL boundary"):
             require_first_open_game_session_storage(read_sql, held_login=True)
+
+    def test_positive_join_grants_only_the_original_insert_and_transition_columns(self):
+        table = "game_session_direct_text_authenticated_lobby_join"
+        target = f"ON game_session_service.{table} TO game_session_first_open;"
+        self.assertEqual(
+            POSITIVE_JOIN_ROLE_GRANTS.splitlines(),
+            [
+                f"GRANT INSERT (scope_record_id, join_request_id, request_bytes, state) {target}",
+                f"GRANT UPDATE (state, reply_bytes) {target}",
+            ],
+        )
+        read_sql = Mock(return_value="t")
+        require_first_open_game_session_storage(read_sql, held_login=True, positive_join=True)
+        _, query, _ = read_sql.call_args.args
+        self.assertIn(f"c.relname = '{table}'", query)
+        self.assertIn(f"c.relname <> '{table}'", query)
+        self.assertIn("ARRAY['join_request_id', 'request_bytes', 'scope_record_id', 'state']", query)
+        self.assertIn("ARRAY['reply_bytes', 'state']", query)
+        self.assertIn("'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER'", query)
+        read_sql.return_value = "f"
+        with self.assertRaisesRegex(ValueError, "outside the first-OPEN SQL boundary"):
+            require_first_open_game_session_storage(read_sql, held_login=True, positive_join=True)
+        read_sql.reset_mock()
+        with self.assertRaisesRegex(ValueError, "requires the installed LOGIN storage boundary"):
+            require_first_open_game_session_storage(read_sql, positive_join=True)
+        read_sql.assert_not_called()
 
 
 class InstalledFenceCleanupTest(unittest.TestCase):

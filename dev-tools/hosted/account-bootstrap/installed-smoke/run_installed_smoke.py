@@ -690,8 +690,13 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     from stage_world import stage_world
 
     include_game_logic = os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true"
+    final_admission = os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true"
     if include_game_logic and os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") != "true":
         raise ValueError("Installed LOOK requires the real actor placement owner")
+    if final_admission and (
+        not include_game_logic or os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL") != "true"
+    ):
+        raise ValueError("Installed final admission requires provisional storage and LOOK")
     if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED") == "true":
         from kind_installed_issuer_layout import installed_account_capacity_policy
 
@@ -716,7 +721,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     if include_game_logic:
         migrate_game_logic_owner(repo, root)
     provision_restricted_first_open_role(backing)
-    enable_held_login_storage(backing)
+    enable_held_login_storage(backing, positive_join=final_admission)
     provision_first_open_lifecycle_role(backing)
     if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
         from kind_installed_issuer_storage import provision_issuer_storage
@@ -730,9 +735,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         from kind_installed_original_new_storage import provision_original_new_storage
 
         provision_original_new_storage(backing)
-    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true":
-        if not include_game_logic or os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL") != "true":
-            raise ValueError("Installed final admission requires provisional storage and LOOK")
+    if final_admission:
         from kind_installed_final_admission_storage import provision_final_admission_storage
 
         provision_final_admission_storage(backing)

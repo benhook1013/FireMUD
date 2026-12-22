@@ -917,8 +917,10 @@ def provision_restricted_first_open_role(scope):
     )
 
 
-def enable_held_login_storage(scope):
+def enable_held_login_storage(scope, *, positive_join=False):
     """Add the protected LOGIN journal and lobby writes to this disposable Smoke role."""
+    from kind_first_open_storage import POSITIVE_JOIN_ROLE_GRANTS, POSITIVE_JOIN_ROLE_READBACK
+
     scope.check_scope()
     receipt = json.loads((scope.artifacts / "game-session/first-open-runtime-role.json").read_bytes())
     postgres = json.loads((scope.artifacts / "postgres-installation-receipt.json").read_bytes())
@@ -943,14 +945,20 @@ def enable_held_login_storage(scope):
         "-d",
         "game_session_service",
     ]
+    join_grants = POSITIVE_JOIN_ROLE_GRANTS if positive_join else ""
+    join_readback = POSITIVE_JOIN_ROLE_READBACK if positive_join else """
+        NOT has_any_column_privilege('game_session_first_open',
+            'game_session_service.game_session_direct_text_authenticated_lobby_join', 'INSERT,UPDATE')
+    """
     proof = run(
         psql,
-        """
+        f"""
         BEGIN;
         GRANT INSERT, UPDATE ON game_session_service.game_session_initial_gameplay_login_journal,
             game_session_service.game_session_direct_text_authenticated_lobby_current TO game_session_first_open;
         GRANT INSERT ON game_session_service.game_session_direct_text_authenticated_lobby_scope
             TO game_session_first_open;
+        {join_grants}
         SELECT has_table_privilege('game_session_first_open',
                    'game_session_service.game_session_initial_gameplay_login_journal', 'INSERT')
             AND has_table_privilege('game_session_first_open',
@@ -961,8 +969,7 @@ def enable_held_login_storage(scope):
                    'game_session_service.gameplay_command', 'INSERT,UPDATE')
             AND NOT has_any_column_privilege('game_session_first_open',
                    'game_session_service.tick_batch', 'INSERT,UPDATE')
-            AND NOT has_any_column_privilege('game_session_first_open',
-                   'game_session_service.game_session_direct_text_authenticated_lobby_join', 'INSERT,UPDATE');
+            AND {join_readback};
         COMMIT;
     """,
     ).strip()
@@ -973,5 +980,6 @@ def enable_held_login_storage(scope):
             "postgresPodUid": postgres["podUid"],
             "role": receipt["role"],
             "journalAndLobbyWritesQualified": True,
+            "positiveJoinWritesQualified": positive_join,
         },
     )
