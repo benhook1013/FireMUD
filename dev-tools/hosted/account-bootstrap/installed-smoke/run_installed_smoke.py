@@ -508,6 +508,7 @@ def install_smoke_storage(scope, backing, head, *, image_tag, image_id):
 
 
 def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
+    from kind_first_open_storage import provision_first_open_lifecycle_role
     from kind_native_backing import (
         KindBacking,
         enable_held_login_storage,
@@ -541,6 +542,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     migrate_observer_owners(repo, root)
     provision_restricted_first_open_role(backing)
     enable_held_login_storage(backing)
+    provision_first_open_lifecycle_role(backing)
     if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
         from kind_installed_issuer_storage import provision_issuer_storage
 

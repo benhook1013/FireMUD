@@ -21,6 +21,7 @@ from kind_application_custody import FixtureInstallationCustody
 from kind_catalog_output_readback import CatalogOutputReadback, _validate
 from kind_endpoint_readback import _complete_items
 from kind_first_open_lifecycle import first_open_owner_families
+from kind_first_open_storage import FIRST_OPEN_DATABASE_ROLE, FIRST_OPEN_LIFECYCLE_PASSWORD, FIRST_OPEN_LIFECYCLE_ROLE
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
@@ -631,12 +632,17 @@ def hold_installed_world(
                 raise ValueError("terminal deadline applies only to native read-only SQL")
             terminal_read_seconds(deadline, 15)
         schema = owner.replace("-", "_")
-        role = "game_session_first_open" if restricted else schema
-        password = (
-            (root / "game-session/first-open-runtime.password").read_text().strip()
-            if restricted
-            else (json.loads((root / "database-credentials.json").read_bytes())["owners"][schema])
-        )
+        if restricted:
+            if schema != "game_session_service" or not read_only:
+                raise ValueError("The restricted Game Session runtime connection is read-only")
+            role = FIRST_OPEN_DATABASE_ROLE
+            password = (root / "game-session/first-open-runtime.password").read_text().strip()
+        elif schema == "game_session_service":
+            role = FIRST_OPEN_LIFECYCLE_ROLE
+            password = (root / FIRST_OPEN_LIFECYCLE_PASSWORD).read_text().strip()
+        else:
+            role = schema
+            password = json.loads((root / "database-credentials.json").read_bytes())["owners"][schema]
         args = kube + [
             "exec",
             "-i",

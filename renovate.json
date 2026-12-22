@@ -12,6 +12,10 @@
   "labels": [
     "dependencies"
   ],
+  "schedule": [
+    "* 0-5 * * 1"
+  ],
+  "rebaseWhen": "conflicted",
   "enabledManagers": [
     "custom.regex",
     "docker-compose",
@@ -367,18 +371,23 @@
     "enabled": false
   },
   "vulnerabilityAlerts": {
-    "enabled": true
+    "enabled": true,
+    "schedule": [],
+    "groupName": null,
+    "prConcurrentLimit": 0,
+    "prHourlyLimit": 0,
+    "rebaseWhen": "behind-base-branch"
   },
   "prHourlyLimit": 2,
-  "prConcurrentLimit": 10,
+  "prConcurrentLimit": 2,
   "packageRules": [
     {
-      "description": "Keep hashed Python requirement locks current with their base branch",
+      "description": "Keep hashed Python requirement locks in the weekly update and refresh them when the branch conflicts",
       "matchManagers": [
         "pip-compile"
       ],
       "rangeStrategy": "update-lockfile",
-      "rebaseWhen": "behind-base-branch"
+      "rebaseWhen": "conflicted"
     },
     {
       "description": "Keep the selected Python authority on the validated Python 3.15 patch line",
@@ -671,6 +680,25 @@
       ],
       "groupName": "grpc Java dependencies",
       "automerge": false
+    },
+    {
+      "description": "One weekly PR for every routine update, majors included, so each week costs one full CI run. If one update turns the group red, give that package its own groupName in a rule after this one (later rules win) so the rest can merge. Updates that must wait are held with allowedVersions and tracked by a FireMUD job, not an open PR.",
+      "matchPackageNames": [
+        "*"
+      ],
+      "groupName": "weekly dependency updates",
+      "groupSlug": "weekly",
+      "automerge": false
+    },
+    {
+      "description": "Hold TypeScript below 7 until typescript-eslint supports it. FireMUD job job_8bbce09e48816417d4f8c487430a08f0 tracks when to lift this; remove this rule then.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchPackageNames": [
+        "typescript"
+      ],
+      "allowedVersions": "<7.0.0"
     }
   ],
   "lockFileMaintenance": {
