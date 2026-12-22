@@ -1,5 +1,7 @@
 """Inert Compose image pin tests for installed Smoke."""
 
+import hashlib
+import json
 import sys
 import unittest
 from importlib import import_module
@@ -7,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 pinned_postgres_source = import_module("run_installed_smoke").pinned_postgres_source
+first_open_migration_bindings = import_module("native_owner_migrations").first_open_migration_bindings
 
 
 class InstalledSmokePostgresPinTest(unittest.TestCase):
@@ -26,6 +29,44 @@ class InstalledSmokePostgresPinTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "exactly one PostgreSQL 18 or 19 SHA-256 image pin"),
             ):
                 pinned_postgres_source(compose)
+
+
+class FirstOpenOwnerMigrationBindingTest(unittest.TestCase):
+    def test_exact_installed_frontier_binds_both_owners_to_the_receipt_bytes(self):
+        receipt = {
+            "ownerMigrations": {
+                "game-session-service": "1074.1",
+                "world-management-service": "1070.6",
+            },
+            "postgresPodUid": "fixture-pod",
+            "fresh": True,
+        }
+        raw = json.dumps(receipt).encode("utf-8")
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        self.assertEqual(
+            [
+                {"name": "world-management-service", "version": "1070.6", "digest": digest},
+                {"name": "game-session-service", "version": "1074.1", "digest": digest},
+            ],
+            first_open_migration_bindings(raw, "fixture-pod"),
+        )
+
+    def test_refuses_wrong_frontier_or_unqualified_receipt(self):
+        versions = {"game-session-service": "1074.1", "world-management-service": "1070.6"}
+        receipt = {"ownerMigrations": versions, "postgresPodUid": "fixture-pod", "fresh": True}
+        for invalid in (
+            {**receipt, "ownerMigrations": {**versions, "game-session-service": "1074"}},
+            {**receipt, "ownerMigrations": {**versions, "game-session-service": "1075"}},
+            {**receipt, "ownerMigrations": {**versions, "world-management-service": "1070.5"}},
+            {**receipt, "ownerMigrations": {"game-session-service": "1074.1"}},
+            {**receipt, "ownerMigrations": {**versions, "unexpected-service": "1"}},
+            {**receipt, "postgresPodUid": "different-pod"},
+            {**receipt, "fresh": False},
+        ):
+            with self.subTest(receipt=invalid), self.assertRaisesRegex(ValueError, "First-OPEN owner migrations"):
+                first_open_migration_bindings(json.dumps(invalid).encode("utf-8"), "fixture-pod")
+        with self.assertRaisesRegex(ValueError, "First-OPEN owner migrations"):
+            first_open_migration_bindings(json.dumps(receipt).encode("utf-8"), "")
 
 
 if __name__ == "__main__":

@@ -83,8 +83,11 @@ def create(kube, objects, manifest):
     run(kube + ["create", "-f", "-"], stream)
 
 
-def postgres_pod(kube, receipt):
-    pod = get(kube, "pod", "postgres")
+def postgres_pod(kube, receipt, *, timeout=None):
+    pod = (
+        get(kube, "pod", "postgres")
+        if timeout is None else json.loads(run(kube + ["get", "pod", "postgres", "-o", "json"], timeout=timeout))
+    )
     require(
         pod["metadata"]["uid"] == receipt["podUid"] and not pod["metadata"].get("deletionTimestamp"),
         "Native catalog Postgres does not match its installation receipt",
