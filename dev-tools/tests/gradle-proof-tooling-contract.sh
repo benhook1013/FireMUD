@@ -73,8 +73,8 @@ queue_multiline_prefix="$TMP_DIR/fake-heavy"$'\n\t--require-limit\t '
   fixture "$QUEUE_HELPER" "$nested" 'two words * $HOME')" == 'two words * $HOME' ]]
 
 # Direct smoke entrypoints use the same queue helper; all heavy commands are fake.
-python3 "$ROOT_DIR/dev-tools/validation/test-heavy-job-direct-entrypoints.py"
-python3 "$ROOT_DIR/dev-tools/validation/test-heavy-job-installed-smoke.py"
+python3 "$ROOT_DIR/dev-tools/validation/test_heavy_job_direct_entrypoints.py"
+python3 "$ROOT_DIR/dev-tools/validation/test_heavy_job_installed_smoke.py"
 
 # These original checks prove output guards independently of the local resource guard.
 export CI=true
