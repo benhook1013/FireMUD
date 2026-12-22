@@ -2359,6 +2359,51 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         output.assert_called_once_with(diagnostic, file=sys.stderr)
 
 
+    def test_malformed_diagnostic_pod_does_not_mask_the_original_command_failure(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        smoke = installed_smoke.parents[2] / "smoke"
+        with patch.object(sys, "path", [str(installed_smoke), str(smoke), *sys.path]):
+            scope_module = importlib.import_module("kind_smoke_scope")
+            runner = runpy.run_path(str(installed_smoke / "run_installed_smoke.py"))
+            pod = scope_module.RetainedPod("game-session", "uid", "container")
+            scope = Mock(node="fixture-node")
+            scope.kubectl.return_value = ["fixture-kubectl"]
+            current = {
+                "metadata": {"name": pod.name, "namespace": "dev", "uid": pod.uid},
+                "spec": {"nodeName": scope.node},
+                "status": {
+                    "phase": "Running",
+                    "containerStatuses": [{"containerID": pod.container_id, "state": {"running": {}}}],
+                },
+            }
+            diagnostic = (
+                "Installed fixture command unavailable command=JOIN "
+                "type=IllegalStateException origin=net.firedevops.firemud.gamesession.Owner.ensure:34"
+            )
+            prove = runner["prove_installed_positive_player"]
+            for malformed_status in (
+                {"phase": "Pending"},
+                {"phase": "Running", "containerStatuses": None},
+                {"phase": "Running", "containerStatuses": [{"containerID": pod.container_id, "state": None}]},
+            ):
+                malformed = json.dumps({**current, "status": malformed_status})
+                for after_logs in (False, True):
+                    responses = [json.dumps(current), diagnostic, malformed] if after_logs else [malformed]
+                    original = RuntimeError("original fixture command failure")
+                    with self.subTest(status=malformed_status, after_logs=after_logs):
+                        with (
+                            patch.dict(prove.__globals__, {"fixture_websocket_probe": Mock(side_effect=original)}),
+                            patch.object(subprocess, "check_output", side_effect=responses) as read,
+                            patch("builtins.print") as output,
+                            self.assertRaises(RuntimeError) as caught,
+                        ):
+                            prove(scope, pod, pod, "world/realm", "websocket", lambda value: value)
+                        self.assertIs(caught.exception, original)
+                        self.assertEqual(read.call_count, len(responses))
+                        output.assert_any_call("Installed fixture command diagnostics unavailable.", file=sys.stderr)
+                        self.assertNotIn(diagnostic, [call.args[0] for call in output.call_args_list])
+
+
 class NativeCurrentReadDeadlineTest(unittest.TestCase):
     def test_scoped_kubectl_read_caps_and_refuses_prelaunch_at_expiry(self):
         import kind_serial_hold

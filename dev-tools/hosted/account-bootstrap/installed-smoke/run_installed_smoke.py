@@ -340,14 +340,20 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         r"Installed fixture command unavailable command=[A-Z_]+ type=[A-Za-z0-9_]+"
         r" origin=(?:net\.firedevops\.firemud\.[A-Za-z0-9_.$<>]+:-?[0-9]+|unavailable)$"
     )
+    def read_diagnostic_pod():
+        try:
+            return RetainedPod.read(scope, gs.name, cap_timeout=deadline_seconds)
+        except (KeyError, TypeError, AttributeError) as invalid:
+            raise ValueError("Malformed installed diagnostic Pod readback") from invalid
+
     try:
-        if RetainedPod.read(scope, gs.name, cap_timeout=deadline_seconds) != gs:
+        if read_diagnostic_pod() != gs:
             return
         logs = subprocess.check_output(
             scope.kubectl("logs", f"pod/{gs.name}", "--since=75s", "--tail=120"),
             text=True, timeout=deadline_seconds(4), stderr=subprocess.DEVNULL,
         )
-        if RetainedPod.read(scope, gs.name, cap_timeout=deadline_seconds) != gs:
+        if read_diagnostic_pod() != gs:
             return
         matches = [match[0] for line in logs.splitlines() if (match := signature.search(line))]
         for match in matches[-4:]:
