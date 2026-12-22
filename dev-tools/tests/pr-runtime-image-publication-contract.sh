@@ -22,8 +22,8 @@ require_contains 'source workflow API path is not the trusted runtime-images wor
 require_contains 'source workflow API event differs from the event'
 require_contains 'typed refresh source run is not on the repository default branch'
 require_contains 'current pull request merge SHA differs from source metadata'
-require_contains 'current base branch ref SHA differs from source metadata'
-require_contains 'merge commit parents do not exactly match declared base and head SHAs'
+require_contains 'current base branch ref SHA differs from the verified merge base parent'
+require_contains 'merge commit must have two ordered parents with the exact source head second'
 require_contains 'runtime service manifest is not the exact allowed service list'
 require_contains 'runtime provenance JSON schema contains missing or extra keys'
 require_contains 'registry remains untouched'
@@ -432,7 +432,26 @@ case "${2:-}" in
     fi
     cat "$FIXTURE_DIR/base-ref.json"
     ;;
-  repos/benhook1013/FireMUD/commits/cccccccccccccccccccccccccccccccccccccccc) cat "$FIXTURE_DIR/merge-commit.json" ;;
+  repos/benhook1013/FireMUD/commits/*)
+    jq -e --arg sha "${2##*/}" 'select(.sha == $sha)' "$FIXTURE_DIR/merge-commit.json"
+    ;;
+  repos/benhook1013/FireMUD/compare/*)
+    if [[ -n "${SYNTHETIC_GIT_DIR:-}" ]]; then
+      pair="${2##*/}"
+      pair="${pair%%\?*}"
+      base="${pair%%...*}"
+      head="${pair##*...}"
+      common="$(git -C "$SYNTHETIC_GIT_DIR" merge-base "$base" "$head")"
+      status=diverged
+      if [[ "$common" == "$base" ]]; then
+        status=ahead
+      fi
+      jq -n --arg base "$base" --arg common "$common" --arg status "$status" \
+        '{status:$status,base_commit:{sha:$base},merge_base_commit:{sha:$common}}'
+    else
+      cat "$FIXTURE_DIR/compare.json"
+    fi
+    ;;
   *) echo "unexpected endpoint: ${2:-}" >&2; exit 2 ;;
 esac
 EOF
@@ -559,6 +578,93 @@ try:
             overrides["GITHUB_REF"] = "refs/heads/feature/untrusted"
         rejected = admit(mutated_request, mutated_merge, mutated_branch, overrides)
         assert rejected.returncode != 0, f"runtime metadata admitted {mutation}"
+
+    graph = fixture / "merge-graph"
+    subprocess.run(["git", "init", "-q", str(graph)], check=True)
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    }
+
+    def git(*args, content=""):
+        return subprocess.check_output(
+            ["git", "-C", str(graph), *args], input=content, env=git_env, text=True
+        ).strip()
+
+    tree = git("mktree")
+
+    def commit(message, *parents):
+        args = [argument for parent in parents for argument in ("-p", parent)]
+        return git("commit-tree", tree, *args, content=message)
+
+    earlier = commit("earlier base")
+    event_base = commit("event base", earlier)
+    advanced = commit("advanced base", event_base)
+    tip = commit("current tip", advanced)
+    sibling = commit("other branch", event_base)
+    pr_head = commit("PR head", earlier)
+    other_head = commit("different head", earlier)
+    graph_request = {
+        **request,
+        "base": {**request["base"], "sha": event_base},
+        "head": {**request["head"], "sha": pr_head},
+        "mergeable": True,
+    }
+    graph_branch = {**branch, "object": {"sha": tip}}
+    for label, parents, accepted in (
+        ("event base", (event_base, pr_head), True),
+        ("advanced base", (advanced, pr_head), True),
+        ("older retarget merge", (earlier, pr_head), False),
+        ("base on another branch", (sibling, pr_head), False),
+        ("different head", (advanced, other_head), False),
+        ("reversed parents", (pr_head, advanced), False),
+    ):
+        merge_sha = commit(label, *parents)
+        result = admit(
+            {**graph_request, "merge_commit_sha": merge_sha},
+            {"sha": merge_sha, "parents": [{"sha": sha} for sha in parents]},
+            graph_branch,
+            {
+                "EVENT_BASE_SHA": event_base,
+                "EVENT_HEAD_SHA": pr_head,
+                "GITHUB_SHA": merge_sha,
+                "SYNTHETIC_GIT_DIR": str(graph),
+            },
+            event_name="pull_request",
+        )
+        assert (result.returncode == 0) == accepted, (label, result.stderr)
+        outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+        if accepted:
+            assert f"base_sha={parents[0]}" in outputs, (label, outputs)
+            assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
+        else:
+            assert not outputs, (label, outputs)
+
+    stale_merge = commit("previous retarget merge", earlier, pr_head)
+    new_merge = commit("recomputed retarget merge", advanced, pr_head)
+    ready = {**graph_request, "merge_commit_sha": new_merge}
+    merge_sequence = fixture / "merge-sequence"
+    merge_sequence.mkdir()
+    (merge_sequence / "1.json").write_text(json.dumps({**ready, "mergeable": None, "merge_commit_sha": None}))
+    (merge_sequence / "last.json").write_text(json.dumps(ready))
+    resolved = admit(
+        ready,
+        {"sha": new_merge, "parents": [{"sha": advanced}, {"sha": pr_head}]},
+        graph_branch,
+        {
+            "EVENT_BASE_SHA": event_base,
+            "EVENT_HEAD_SHA": pr_head,
+            "GITHUB_SHA": stale_merge,
+            "PULL_REQUEST_SEQUENCE_DIR": str(merge_sequence),
+            "SYNTHETIC_GIT_DIR": str(graph),
+        },
+        event_name="pull_request",
+    )
+    assert resolved.returncode == 0, resolved.stderr
+    assert f"checkout_ref={new_merge}\n" in Path(env["GITHUB_OUTPUT"]).read_text()
 finally:
     for path, original in zip(paths, originals):
         path.write_text(original)
@@ -753,6 +859,55 @@ PY
 }
 
 run_validation
+current_title="$source_title"
+cp "$fixture_dir/source-run.json" "$fixture_dir/source-run.original.json"
+event_base_sha='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+source_title="Build Runtime Images pr-${pr_number} base-${event_base_sha} head-${head_sha} merge-${merge_sha} mode-required"
+jq --arg title "$source_title" '.display_title = $title' \
+  "$fixture_dir/source-run.original.json" > "$fixture_dir/source-run.json"
+jq -n --arg base "$event_base_sha" \
+  '{status:"ahead",base_commit:{sha:$base},merge_base_commit:{sha:$base}}' > "$fixture_dir/compare.json"
+run_validation
+grep -Fxq "BASE_SHA=${base_sha}" "$fixture_dir/github-env"
+
+cp "$fixture_dir/compare.json" "$fixture_dir/compare.ahead.json"
+for comparison_status in behind diverged; do
+  jq --arg status "$comparison_status" '.status = $status' \
+    "$fixture_dir/compare.ahead.json" > "$fixture_dir/compare.json"
+  if run_validation > /dev/null 2> "$fixture_dir/base-error"; then
+    echo "publisher accepted an actual merge base with comparison status $comparison_status" >&2
+    exit 1
+  fi
+  grep -Fq 'PR event base is not an ancestor of the verified merge base parent' "$fixture_dir/base-error"
+  test ! -s "$fixture_dir/github-env"
+done
+mv "$fixture_dir/compare.ahead.json" "$fixture_dir/compare.json"
+
+provenance_file="$artifact_dir/pr-runtime-provenance.json"
+cp "$provenance_file" "$fixture_dir/provenance.original.json"
+jq --arg base "$event_base_sha" '.baseSha = $base' \
+  "$fixture_dir/provenance.original.json" > "$provenance_file"
+if run_validation > /dev/null 2> "$fixture_dir/base-error"; then
+  echo "publisher accepted stale artifact base provenance" >&2
+  exit 1
+fi
+grep -Fq 'runtime provenance does not exactly match the trusted source run and PR' "$fixture_dir/base-error"
+test ! -s "$fixture_dir/github-env"
+mv "$fixture_dir/provenance.original.json" "$provenance_file"
+
+jq --arg title "$source_title" --arg sha "$base_sha" \
+  '.display_title = $title | .event = "repository_dispatch" | .head_branch = "develop" | .head_sha = $sha' \
+  "$fixture_dir/source-run.original.json" > "$fixture_dir/source-run.json"
+if run_validation repository_dispatch develop "$base_sha" > /dev/null 2> "$fixture_dir/base-error"; then
+  echo "publisher accepted a typed refresh with stale base metadata" >&2
+  exit 1
+fi
+grep -Fq 'typed refresh source base must exactly match the merge base parent' "$fixture_dir/base-error"
+test ! -s "$fixture_dir/github-env"
+
+source_title="$current_title"
+mv "$fixture_dir/source-run.original.json" "$fixture_dir/source-run.json"
+
 for valid_ref in \
   "main" \
   "feature+metadata" \
