@@ -6,7 +6,11 @@ import io.grpc.Deadline;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import net.firedevops.firemud.account.v1.ReadCurrentIssuerAuthoritySourceRequest;
 import net.firedevops.firemud.account.v1.ReadExactIssuerAuthorityEventRequest;
@@ -28,6 +32,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Authenticated owner for bounded current and retained Account issuer source reads. */
 public final class AccountIssuerSourceSnapshotReadOwner {
   private static final int MAX_READ_SECONDS = 5;
+  private static final Semaphore SOURCE_READ_SLOTS = new Semaphore(4);
   private final AccountAuthoritySourceEvidenceRepository sourceRepository;
   private final DSLContext dsl;
   private final TransactionTemplate transaction;
@@ -89,27 +94,88 @@ public final class AccountIssuerSourceSnapshotReadOwner {
     Deadline localLimit = Deadline.after(MAX_READ_SECONDS, TimeUnit.SECONDS);
     Deadline callerLimit = call.getDeadline();
     Deadline deadline = callerLimit == null ? localLimit : callerLimit.minimum(localLimit);
-    try {
-      requireActive(call, deadline);
-      T result =
-          transaction.execute(ignored -> {
-            if (!TransactionSynchronizationManager.isActualTransactionActive()
-                || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
-              throw failedPrecondition("Owned writable Account source transaction required");
-            }
-            requireActive(call, deadline);
-            boundReadTransaction(deadline);
-            return read.get();
-          });
-      requireActive(call, deadline);
-      return Objects.requireNonNull(
-          result, "Account issuer source transaction returned no evidence");
+    requireActive(call, deadline);
+    try (var work = call.withCancellation()) {
+      var result = new CompletableFuture<T>();
+      Context.CancellationListener onCancel =
+          ignored -> result.completeExceptionally(Status.CANCELLED.asRuntimeException());
+      work.addListener(onCancel, Runnable::run);
+      try {
+        startOwnerRead(
+            work,
+            result,
+            () -> {
+              requireActive(work, deadline);
+              return transaction.execute(ignored -> {
+                if (!TransactionSynchronizationManager.isActualTransactionActive()
+                    || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+                  throw failedPrecondition("Owned writable Account source transaction required");
+                }
+                requireActive(work, deadline);
+                boundReadTransaction(deadline);
+                T value = read.get();
+                requireActive(work, deadline);
+                return value;
+              });
+            });
+        T value = result.get(deadline.timeRemaining(TimeUnit.NANOSECONDS), TimeUnit.NANOSECONDS);
+        requireActive(work, deadline);
+        return Objects.requireNonNull(
+            value, "Account issuer source transaction returned no evidence");
+      } catch (TimeoutException timeout) {
+        throw Status.DEADLINE_EXCEEDED.asRuntimeException();
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        requireActive(call, deadline);
+        throw unavailable();
+      } catch (ExecutionException failed) {
+        requireActive(call, deadline);
+        if (failed.getCause() instanceof StatusRuntimeException failure) throw failure;
+        if (failed.getCause() instanceof Error error) throw error;
+        throw unavailable();
+      } finally {
+        work.removeListener(onCancel);
+      }
     } catch (StatusRuntimeException failure) {
       requireActive(call, deadline);
       throw failure;
     } catch (RuntimeException failure) {
       requireActive(call, deadline);
       throw unavailable();
+    }
+  }
+
+  private static <T> void startOwnerRead(
+      Context work, CompletableFuture<T> result, Supplier<T> transaction) {
+    if (!SOURCE_READ_SLOTS.tryAcquire()) throw unavailable();
+    try {
+      Thread.ofPlatform()
+          .daemon(true)
+          .inheritInheritableThreadLocals(false)
+          .name("account-issuer-source-read")
+          .start(() -> {
+            T value;
+            try {
+              try {
+                Context previous = work.attach();
+                try {
+                  value = transaction.get();
+                } finally {
+                  work.detach(previous);
+                }
+              } finally {
+                // Spring owns the loan until execute finishes, including late rollback/close.
+                SOURCE_READ_SLOTS.release();
+              }
+            } catch (RuntimeException | Error failure) {
+              result.completeExceptionally(failure);
+              return;
+            }
+            result.complete(value);
+          });
+    } catch (RuntimeException | Error failure) {
+      SOURCE_READ_SLOTS.release();
+      throw failure;
     }
   }
 

@@ -201,6 +201,16 @@ public final class CanonicalPreseededActorAssignmentGrpcService
               .withDescription("Runtime reference owner is unavailable")
               .asRuntimeException());
       return;
+    } catch (org.jooq.exception.DataAccessException storageFailure) {
+      Status status = runtimeReferenceNativeStorageStatus(storageFailure);
+      responseObserver.onError(
+          status
+              .withDescription(
+                  status == Status.UNAVAILABLE
+                      ? "Runtime reference owner is unavailable"
+                      : "Runtime reference read failed")
+              .asRuntimeException());
+      return;
     } catch (RuntimeException unexpected) {
       responseObserver.onError(
           Status.INTERNAL.withDescription("Runtime reference read failed").asRuntimeException());
@@ -232,6 +242,25 @@ public final class CanonicalPreseededActorAssignmentGrpcService
       return;
     }
     responseObserver.onCompleted();
+  }
+
+  private static Status runtimeReferenceNativeStorageStatus(RuntimeException failure) {
+    // The standalone DSL has no Spring exception translator. Trust an explicit driver state,
+    // not the broad jOOQ wrapper; protocol, permission and unknown failures are not retryable.
+    Throwable cause = failure;
+    for (int depth = 0; cause != null && depth < 16; depth++, cause = cause.getCause()) {
+      if (cause instanceof java.sql.SQLException sqlFailure) {
+        String state = sqlFailure.getSQLState();
+        if (state != null && !state.isBlank() && !"00000".equals(state)) {
+          return switch (state) {
+            case "08001", "08003", "08006", "57P01", "57P02", "57P03", "40001", "40P01", "55P03" ->
+                Status.UNAVAILABLE;
+            default -> Status.INTERNAL;
+          };
+        }
+      }
+    }
+    return Status.INTERNAL;
   }
 
   private static StatusRuntimeException toAssignmentFailureStatus(RuntimeException failure) {

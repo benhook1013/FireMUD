@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -17,9 +18,21 @@ import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.sql.DataSource;
 import net.firedevops.firemud.account.v1.ReadCurrentIssuerAuthoritySourceRequest;
 import net.firedevops.firemud.account.v1.ReadExactIssuerAuthorityEventRequest;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository.AuthorityScope;
@@ -36,6 +49,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
@@ -127,6 +141,175 @@ class AccountIssuerSourceSnapshotReadOwnerTest {
         Status.Code.FAILED_PRECONDITION,
         () -> peer().call(() -> owner.read(request(UUID.randomUUID()))));
     verifyNoInteractions(sourceRepository, transactionManager);
+  }
+
+  @Test
+  void callerDeadlineReleasesHandlerWhileConnectionAcquisitionIsBlocked() throws Exception {
+    var dataSource = mock(DataSource.class);
+    var connection = mock(Connection.class);
+    var borrowing = new CountDownLatch(1);
+    var allowBorrow = new Semaphore(0);
+    var closed = new CountDownLatch(1);
+    var borrowerPeer = new AtomicReference<String>();
+    var borrowerThread = new AtomicReference<Thread>();
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(dataSource.getConnection())
+        .thenAnswer(ignored -> {
+          borrowerPeer.set(GrpcPeerIdentity.current().uri());
+          borrowerThread.set(Thread.currentThread());
+          borrowing.countDown();
+          allowBorrow.acquireUninterruptibly();
+          return connection;
+        });
+    doAnswer(
+            ignored -> {
+              closed.countDown();
+              return null;
+            })
+        .when(connection)
+        .close();
+    var readOwner =
+        new AccountIssuerSourceSnapshotReadOwner(
+            sourceRepository,
+            mock(DSLContext.class),
+            new DataSourceTransactionManager(dataSource),
+            NAMESPACE);
+    // No actual scheduler or database: the handler's timed wait must work even
+    // when no asynchronous deadline-cancellation callback is delivered.
+    var scheduler = mock(ScheduledExecutorService.class);
+    doReturn(mock(ScheduledFuture.class))
+        .when(scheduler)
+        .schedule(any(Runnable.class), anyLong(), any());
+    try (var caller = peer().withDeadlineAfter(2, TimeUnit.SECONDS, scheduler)) {
+      var invocation =
+          new FutureTask<>(() -> {
+            assertStatus(
+                Status.Code.DEADLINE_EXCEEDED,
+                () -> caller.call(() -> readOwner.read(request(UUID.randomUUID()))));
+            return null;
+          });
+      Thread.ofPlatform().daemon(true).start(invocation);
+      try {
+        assertThat(borrowing.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(borrowerPeer.get()).isEqualTo(CALLER);
+        invocation.get(4, TimeUnit.SECONDS);
+        assertThat(closed.getCount()).isEqualTo(1);
+        verifyNoInteractions(sourceRepository);
+      } finally {
+        allowBorrow.release();
+        assertThat(closed.await(4, TimeUnit.SECONDS)).isTrue();
+        borrowerThread.get().join(TimeUnit.SECONDS.toMillis(4));
+        assertThat(borrowerThread.get().isAlive()).isFalse();
+      }
+      verify(connection).rollback();
+      verifyNoInteractions(sourceRepository);
+    }
+  }
+
+  @Test
+  void cancelledSourceReadsKeepAllFourSlotsUntilLateTransactionsReturn() throws Exception {
+    // A second wave verifies that all four permits become available again,
+    // rather than merely allowing a single subsequent read.
+    assertSaturatedSourceReadsRetainSlots();
+    assertSaturatedSourceReadsRetainSlots();
+  }
+
+  private void assertSaturatedSourceReadsRetainSlots() throws Exception {
+    var dataSource = mock(DataSource.class);
+    var connections = new ArrayList<Connection>();
+    var borrowing = new CountDownLatch(4);
+    var closing = new CountDownLatch(4);
+    var allowBorrow = new Semaphore(0);
+    var allowClose = new Semaphore(0);
+    var borrowers = new ConcurrentLinkedQueue<Thread>();
+    var borrowCount = new AtomicInteger();
+    for (int i = 0; i < 4; i++) {
+      var connection = mock(Connection.class);
+      when(connection.getAutoCommit()).thenReturn(true);
+      doAnswer(
+              ignored -> {
+                closing.countDown();
+                allowClose.acquireUninterruptibly();
+                return null;
+              })
+          .when(connection)
+          .close();
+      connections.add(connection);
+    }
+    when(dataSource.getConnection())
+        .thenAnswer(ignored -> {
+          int index = borrowCount.getAndIncrement();
+          borrowers.add(Thread.currentThread());
+          borrowing.countDown();
+          allowBorrow.acquireUninterruptibly();
+          return connections.get(index);
+        });
+    var readOwner =
+        new AccountIssuerSourceSnapshotReadOwner(
+            sourceRepository,
+            mock(DSLContext.class),
+            new DataSourceTransactionManager(dataSource),
+            NAMESPACE);
+    var callers = new ArrayList<Context.CancellableContext>();
+    var invocations = new ArrayList<FutureTask<Void>>();
+    try {
+      for (int i = 0; i < 4; i++) {
+        var caller = peer().withCancellation();
+        callers.add(caller);
+        var invocation =
+            new FutureTask<Void>(() -> {
+              assertStatus(
+                  Status.Code.CANCELLED,
+                  () -> caller.call(() -> readOwner.read(request(UUID.randomUUID()))));
+              return null;
+            });
+        invocations.add(invocation);
+        Thread.ofPlatform().daemon(true).start(invocation);
+      }
+      assertThat(borrowing.await(2, TimeUnit.SECONDS)).isTrue();
+      callers.forEach(caller -> caller.cancel(null));
+      for (var invocation : invocations) {
+        invocation.get(2, TimeUnit.SECONDS);
+      }
+      // All handlers have departed, but all four connection borrows are still held.
+      assertSourceReadRefusedPromptly(readOwner);
+      assertThat(borrowCount.get()).isEqualTo(4);
+
+      allowBorrow.release(4);
+      assertThat(closing.await(2, TimeUnit.SECONDS)).isTrue();
+      for (var connection : connections) {
+        verify(connection).rollback();
+      }
+      // Even after rollback, Spring has not returned while connection close is held.
+      assertSourceReadRefusedPromptly(readOwner);
+      assertThat(borrowCount.get()).isEqualTo(4);
+      verifyNoInteractions(sourceRepository);
+    } finally {
+      callers.forEach(Context.CancellableContext::close);
+      allowBorrow.release(4);
+      allowClose.release(4);
+      for (var borrower : borrowers) {
+        borrower.join(TimeUnit.SECONDS.toMillis(4));
+        assertThat(borrower.isAlive()).isFalse();
+      }
+      for (var invocation : invocations) {
+        invocation.get(4, TimeUnit.SECONDS);
+      }
+    }
+    verifyNoInteractions(sourceRepository);
+  }
+
+  private static void assertSourceReadRefusedPromptly(
+      AccountIssuerSourceSnapshotReadOwner readOwner) throws Exception {
+    var invocation =
+        new FutureTask<Void>(() -> {
+          assertStatus(
+              Status.Code.UNAVAILABLE,
+              () -> peer().call(() -> readOwner.read(request(UUID.randomUUID()))));
+          return null;
+        });
+    Thread.ofPlatform().daemon(true).start(invocation);
+    invocation.get(1, TimeUnit.SECONDS);
   }
 
   @Test

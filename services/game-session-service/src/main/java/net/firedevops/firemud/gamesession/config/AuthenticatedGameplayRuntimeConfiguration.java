@@ -4,6 +4,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
+import java.util.Properties;
 import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySourceClient;
 import net.firedevops.firemud.common.config.InstalledPlayCoordinationTls;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -117,15 +118,7 @@ public class AuthenticatedGameplayRuntimeConfiguration {
         @Value("${FIREMUD_SMOKE_ISSUER_LAYOUT_SHA256:}") String layoutDigest,
         @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId,
         @Value("${FIREMUD_SMOKE_COMPOSE_PROJECT_NAME:}") String project) {
-      if (!databasePassword.matches("[a-f0-9]{64}")) {
-        throw new IllegalArgumentException("Installed issuer database credentials are unavailable");
-      }
-      var source =
-          new DriverManagerDataSource(
-              "jdbc:postgresql://postgres:5432/game_session_service?currentSchema=game_session_service",
-              "game_session_fixture_issuer_owner",
-              databasePassword);
-      var sql = DSL.using(source, SQLDialect.POSTGRES);
+      var sql = DSL.using(installedIssuerDataSource(databasePassword), SQLDialect.POSTGRES);
       return new RunOwnedIssuerBootstrap(
           sql,
           account,
@@ -137,6 +130,27 @@ public class AuthenticatedGameplayRuntimeConfiguration {
           namespace,
           runId,
           project);
+    }
+
+    static DriverManagerDataSource installedIssuerDataSource(String databasePassword) {
+      if (!databasePassword.matches("[a-f0-9]{64}")) {
+        throw new IllegalArgumentException("Installed issuer database credentials are unavailable");
+      }
+      var source =
+          new DriverManagerDataSource(
+              "jdbc:postgresql://postgres:5432/game_session_service?currentSchema=game_session_service",
+              "game_session_fixture_issuer_owner",
+              databasePassword);
+      // This dedicated source does not inherit ordinary application datasource budgets.
+      // Keep each SQL statement shorter than the socket read timeout so a failed attempt
+      // can release its Coordination hold and retry with the original fixture identity.
+      var properties = new Properties();
+      properties.setProperty("connectTimeout", "5");
+      properties.setProperty("loginTimeout", "10");
+      properties.setProperty("socketTimeout", "30");
+      properties.setProperty("options", "-c statement_timeout=20s");
+      source.setConnectionProperties(properties);
+      return source;
     }
   }
 
