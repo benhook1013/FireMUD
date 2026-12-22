@@ -3,10 +3,12 @@
 import json
 import subprocess
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import installed_kind_held_edge_proof as held
+import installed_kind_ingress_spec as ingress
 
 
 class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
@@ -106,3 +108,103 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
             child.terminate.assert_called_once_with()
             child.wait.assert_called_once()
             child.stdout.close.assert_called_once_with()
+
+
+    def test_positive_telnet_waits_for_pinned_proxy_readiness_before_connecting(self):
+        events = []
+        proxy = held.PodIdentity("proxy", "fixture-proxy", "container-proxy")
+        kind = Mock(timeout=20, read_seconds=lambda seconds: seconds)
+
+        @contextmanager
+        def forward(pod, port):
+            self.assertEqual(pod, proxy)
+            events.append(("forward", port))
+            yield 31999
+
+        def readiness(_kind, port, timeout):
+            self.assertEqual(port, 31999)
+            self.assertGreater(timeout, 0)
+            events.append(("readiness", port))
+            if events.count(("readiness", port)) == 1:
+                return 503, b'{"status":"OUT_OF_SERVICE"}'
+            return 200, b'{"status":"UP"}'
+
+        kind.proxy_forward.side_effect = forward
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(held, "_Kind", return_value=kind),
+            patch.object(held, "_proxy_readiness", side_effect=readiness),
+            patch.object(held.time, "sleep"),
+            patch.object(held.smoke, "run_transport_session", side_effect=lambda *_: events.append(("client", None))),
+        ):
+            held.prove_open_telnet(
+                kubeconfig=Path("fixture-kubeconfig"), context="kind-fixture", tcp_proxy=proxy,
+                telnet_ca_file=Path("fixture-ca"), telnet_hostname="fixture", selector="tenant/world",
+                username="fixture", password="demo",
+            )
+
+        self.assertEqual(events, [
+            ("forward", 8080), ("readiness", 31999), ("readiness", 31999),
+            ("forward", held.TELNET_PORT), ("client", None),
+        ])
+
+    def test_positive_telnet_uses_a_bounded_readiness_window(self):
+        proxy = held.PodIdentity("proxy", "fixture-proxy", "container-proxy")
+        kind = Mock(timeout=20, read_seconds=lambda seconds: seconds)
+
+        @contextmanager
+        def forward(pod, port):
+            self.assertEqual((pod, port), (proxy, 8080))
+            yield 31999
+
+        kind.proxy_forward.side_effect = forward
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(held, "_Kind", return_value=kind),
+            patch.object(held, "_proxy_readiness", return_value=(503, b'{"status":"OUT_OF_SERVICE"}')),
+            patch.object(held.time, "monotonic", side_effect=[0, 1, 20, 20]),
+            patch.object(held.smoke, "run_transport_session") as client,
+            self.assertRaisesRegex(held.QualificationFailure, "never reported UP"),
+        ):
+            held.prove_open_telnet(
+                kubeconfig=Path("fixture-kubeconfig"), context="kind-fixture", tcp_proxy=proxy,
+                telnet_ca_file=Path("fixture-ca"), telnet_hostname="fixture", selector="tenant/world",
+                username="fixture", password="demo",
+            )
+        client.assert_not_called()
+
+
+    def test_only_the_opt_in_private_listener_is_discoverable_during_held_pod_readiness(self):
+        common = {
+            "node": "fixture-node",
+            "gateway_image": "gateway@sha256:" + "a" * 64,
+            "tcp_proxy_image": "tcp-proxy@sha256:" + "b" * 64,
+            "gateway_service_account": ingress.GATEWAY,
+            "tcp_proxy_service_account": ingress.TCP_PROXY,
+            "gateway_jwt": ingress.SecretKey("gateway-jwt", "value"),
+            "tcp_proxy_jwt": ingress.SecretKey("proxy-jwt", "value"),
+            "cache_host": "redis-cache",
+            "cache_port": 6379,
+        }
+        for name in (
+            "gateway_grpc", "tcp_proxy_grpc", "gateway_ws_server",
+            "tcp_proxy_ws_client", "gateway_gameplay_client", "tcp_proxy_telnet_server",
+        ):
+            common[name] = ingress.TlsSecret(name.replace("_", "-"))
+
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                services = {
+                    resource["metadata"]["name"]: resource["spec"]
+                    for resource in ingress.render_ingress(**common, installed_tcp_readiness=enabled)
+                    if resource["kind"] == "Service"
+                }
+                self.assertEqual(
+                    services[ingress.GATEWAY_MTLS].get("publishNotReadyAddresses", False), enabled,
+                )
+                self.assertEqual(
+                    services[ingress.GATEWAY_MTLS]["ports"],
+                    [{"name": "gateway-ws-mtls", "port": 443, "targetPort": "gateway-ws-mtls"}],
+                )
+                self.assertNotIn("publishNotReadyAddresses", services[ingress.GATEWAY])
+                self.assertNotIn("publishNotReadyAddresses", services[ingress.TCP_PROXY])

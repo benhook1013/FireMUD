@@ -262,13 +262,14 @@ def _readiness(kind: _Kind, pod: PodIdentity, container: str, component: str) ->
     return code
 
 
-def _proxy_readiness(kind: _Kind, port: int) -> tuple[int, bytes]:
+def _proxy_readiness(kind: _Kind, port: int, timeout: float | None = None) -> tuple[int, bytes]:
+    timeout = kind.timeout if timeout is None else timeout
     if kind.cap_timeout is None:
-        status, _, body = _http_request(LOOPBACK, port, "GET", "/actuator/health/readiness", kind.timeout)
+        status, _, body = _http_request(LOOPBACK, port, "GET", "/actuator/health/readiness", timeout)
         return status, body
     # A socket inactivity timeout is not a total HTTP budget. Bound both the
     # loopback-only request and the parent wait, with no curl config or proxy.
-    timeout = kind.read_seconds(kind.timeout)
+    timeout = kind.read_seconds(timeout)
     try:
         result = subprocess.run(
             [
@@ -286,6 +287,29 @@ def _proxy_readiness(kind: _Kind, port: int) -> tuple[int, bytes]:
     if result.returncode or not separator or not re.fullmatch(rb"[0-9]{3}", code) or len(body) > MAX_HTTP_RESPONSE_BYTES:
         raise QualificationFailure("TCP Proxy readiness returned a malformed or unsuccessful response")
     return int(code), body
+
+
+def _await_proxy_readiness(kind: _Kind, pod: PodIdentity) -> None:
+    """Let the pinned proxy observe the protected readiness publisher before LOGIN."""
+    deadline = time.monotonic() + kind.read_seconds(kind.timeout)
+    with kind.proxy_forward(pod, 8080) as port:
+        while (remaining := deadline - time.monotonic()) > 0:
+            status, body = _proxy_readiness(kind, port, remaining)
+            if status == 200:
+                try:
+                    readiness = json.loads(body)
+                except (ValueError, UnicodeError) as exc:
+                    raise QualificationFailure("TCP Proxy positive readiness was malformed") from exc
+                if not isinstance(readiness, dict) or readiness.get("status") != "UP":
+                    raise QualificationFailure("TCP Proxy positive readiness was not UP")
+                if time.monotonic() >= deadline:
+                    break
+                kind.read_seconds(1)
+                return
+            validate_out_of_service_response(status, body, PROXY_CONTAINER, "trafficAdmissionReadiness")
+            if (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(kind.read_seconds(min(0.25, remaining)))
+    raise QualificationFailure("Pinned TCP Proxy never reported UP before fresh Telnet LOGIN")
 
 
 def _telnet_denial(
@@ -414,6 +438,7 @@ def prove_open_telnet(
 
         smoke.run_command_plan(plan, step)
 
+    _await_proxy_readiness(kind, tcp_proxy)
     with kind.proxy_forward(tcp_proxy, TELNET_PORT) as port:
         smoke.run_transport_session(
             lambda: smoke.open_telnet_socket(

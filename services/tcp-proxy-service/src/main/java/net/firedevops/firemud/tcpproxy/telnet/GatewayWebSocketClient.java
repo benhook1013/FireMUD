@@ -313,10 +313,7 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       return CompletableFuture.completedFuture(false);
     }
     HttpRequest request =
-        HttpRequest.newBuilder(readinessUri)
-            .GET()
-            .timeout(protectedReadiness ? PROTECTED_READINESS_TIMEOUT : READINESS_TIMEOUT)
-            .build();
+        HttpRequest.newBuilder(readinessUri).GET().timeout(readinessTimeout()).build();
     CompletableFuture<HttpResponse<Void>> responseFuture;
     try {
       responseFuture =
@@ -353,6 +350,10 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       }
     });
     return readiness;
+  }
+
+  public Duration readinessTimeout() {
+    return protectedReadiness ? PROTECTED_READINESS_TIMEOUT : READINESS_TIMEOUT;
   }
 
   public URI readinessUri() {

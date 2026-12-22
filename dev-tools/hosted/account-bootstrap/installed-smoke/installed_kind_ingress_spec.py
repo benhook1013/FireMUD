@@ -261,10 +261,15 @@ def render_ingress(
             "telnet-server": tcp_proxy_telnet_server,
         },
     )
+    gateway_mtls = _service(GATEWAY_MTLS, GATEWAY, {"gateway-ws-mtls": 443})
+    if installed_tcp_readiness:
+        # The authenticated private listener supplies its own readiness decision.
+        # Gateway's separate first-party readiness remains held in this fixture.
+        gateway_mtls["spec"]["publishNotReadyAddresses"] = True
     return [
         gateway,
         tcp_proxy,
         _service(GATEWAY, GATEWAY, {"http": 80, "grpc": 6565}),
-        _service(GATEWAY_MTLS, GATEWAY, {"gateway-ws-mtls": 443}),
+        gateway_mtls,
         _service(TCP_PROXY, TCP_PROXY, {"telnet": TELNET_PORT}),
     ]

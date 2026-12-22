@@ -5,8 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.after;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -31,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
 class GatewayGameplayReadinessProbeTest {
+  private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(2);
 
   @Test
   void rejectsOverflowingPollIntervalBeforePolling() {
@@ -38,7 +42,9 @@ class GatewayGameplayReadinessProbeTest {
 
     assertThrows(
         ArithmeticException.class,
-        () -> new GatewayGameplayReadinessProbe(client, Duration.ofSeconds(Long.MAX_VALUE)));
+        () ->
+            new GatewayGameplayReadinessProbe(
+                client, Duration.ofSeconds(Long.MAX_VALUE), REQUEST_TIMEOUT));
 
     verifyNoInteractions(client);
   }
@@ -49,7 +55,7 @@ class GatewayGameplayReadinessProbeTest {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> new GatewayGameplayReadinessProbe(client, Duration.ZERO));
+        () -> new GatewayGameplayReadinessProbe(client, Duration.ZERO, REQUEST_TIMEOUT));
 
     verifyNoInteractions(client);
   }
@@ -60,7 +66,7 @@ class GatewayGameplayReadinessProbeTest {
 
     assertThrows(
         IllegalArgumentException.class,
-        () -> new GatewayGameplayReadinessProbe(client, Duration.ofMillis(-1)));
+        () -> new GatewayGameplayReadinessProbe(client, Duration.ofMillis(-1), REQUEST_TIMEOUT));
 
     verifyNoInteractions(client);
   }
@@ -70,7 +76,7 @@ class GatewayGameplayReadinessProbeTest {
     GatewayWebSocketClient client = mock(GatewayWebSocketClient.class);
     when(client.isReadyAsync()).thenReturn(CompletableFuture.completedFuture(false));
     try (GatewayGameplayReadinessProbe probe =
-        new GatewayGameplayReadinessProbe(client, Duration.ofHours(1))) {
+        new GatewayGameplayReadinessProbe(client, Duration.ofHours(1), REQUEST_TIMEOUT)) {
       verifyNoInteractions(client);
 
       probe.start();
@@ -78,6 +84,25 @@ class GatewayGameplayReadinessProbeTest {
 
       probe.start();
       verify(client, after(50).times(1)).isReadyAsync();
+    }
+  }
+
+  @Test
+  void productionProbeBoundsThePollUsingTheProtectedClientTimeout() {
+    GatewayWebSocketClient client = mock(GatewayWebSocketClient.class);
+    Duration protectedTimeout = Duration.ofSeconds(10);
+    CompletableFuture<Boolean> request = spy(new CompletableFuture<>());
+    CompletableFuture<Boolean> dependent = spy(new CompletableFuture<>());
+    doReturn(dependent).when(request).whenComplete(any());
+    when(client.isReadyAsync()).thenReturn(request);
+    when(client.readinessTimeout()).thenReturn(protectedTimeout);
+
+    try (GatewayGameplayReadinessProbe probe = new GatewayGameplayReadinessProbe(client)) {
+      probe.start();
+
+      verify(dependent, timeout(1000)).orTimeout(protectedTimeout.toNanos(), TimeUnit.NANOSECONDS);
+    } finally {
+      dependent.cancel(false);
     }
   }
 
@@ -384,9 +409,7 @@ class GatewayGameplayReadinessProbeTest {
 
   private static GatewayGameplayReadinessProbe startedProbe(
       GatewayWebSocketClient client, Duration pollInterval) {
-    GatewayGameplayReadinessProbe probe = new GatewayGameplayReadinessProbe(client, pollInterval);
-    probe.start();
-    return probe;
+    return startedProbe(client, pollInterval, REQUEST_TIMEOUT);
   }
 
   private static GatewayGameplayReadinessProbe startedProbe(
