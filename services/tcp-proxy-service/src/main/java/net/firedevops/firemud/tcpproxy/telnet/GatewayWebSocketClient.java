@@ -57,7 +57,8 @@ public final class GatewayWebSocketClient implements AutoCloseable {
   private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(1);
   private static final Duration WEBSOCKET_HANDSHAKE_TIMEOUT = Duration.ofSeconds(5);
   private static final Duration READINESS_TIMEOUT = Duration.ofSeconds(2);
-  private static final Duration PROTECTED_READINESS_TIMEOUT = Duration.ofSeconds(10);
+  // Leave time for the Gateway's bounded authenticated readiness exchange to return.
+  private static final Duration PROTECTED_READINESS_TIMEOUT = Duration.ofSeconds(24);
   private static final Duration RETIREMENT_EXECUTOR_SHUTDOWN_TIMEOUT = Duration.ofSeconds(1);
   // Publication precedes retirement, so one fresh-state retry covers a raced rotation.
   private static final int GENERATION_ACQUIRE_ATTEMPTS = 2;

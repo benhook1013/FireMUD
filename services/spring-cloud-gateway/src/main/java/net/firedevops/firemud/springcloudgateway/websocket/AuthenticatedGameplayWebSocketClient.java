@@ -21,7 +21,8 @@ import reactor.netty.http.client.HttpClient;
 /** Dedicated Gateway-to-Game Session mTLS transport using the existing workload TLS material. */
 public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable {
   public static final String TCP_READINESS_PATH = "/internal/gameplay/tcp/readiness";
-  private static final Duration TCP_READINESS_TIMEOUT = Duration.ofSeconds(8);
+  // The installed test owner holds the complete readiness exchange for up to 20 seconds.
+  private static final Duration TCP_READINESS_TIMEOUT = Duration.ofSeconds(22);
 
   private final CommonGrpcClientProperties tls;
   private final String expectedPeer;

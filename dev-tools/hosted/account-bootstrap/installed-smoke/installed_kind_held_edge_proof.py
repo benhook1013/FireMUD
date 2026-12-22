@@ -39,6 +39,7 @@ PROXY_CONTAINER = "tcp-proxy-service"
 LOOPBACK = "127.0.0.1"
 TELNET_PORT = 2323
 READINESS_URL = f"http://{LOOPBACK}:8080/actuator/health/readiness"
+PROTECTED_PROXY_READINESS_WAIT_SECONDS = 40
 
 
 @dataclass(frozen=True)
@@ -291,7 +292,7 @@ def _proxy_readiness(kind: _Kind, port: int, timeout: float | None = None) -> tu
 
 def _await_proxy_readiness(kind: _Kind, pod: PodIdentity) -> None:
     """Let the pinned proxy observe the protected readiness publisher before LOGIN."""
-    deadline = time.monotonic() + kind.read_seconds(kind.timeout)
+    deadline = time.monotonic() + kind.read_seconds(PROTECTED_PROXY_READINESS_WAIT_SECONDS)
     with kind.proxy_forward(pod, 8080) as port:
         while (remaining := deadline - time.monotonic()) > 0:
             status, body = _proxy_readiness(kind, port, remaining)

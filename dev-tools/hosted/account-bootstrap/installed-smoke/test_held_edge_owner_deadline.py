@@ -134,6 +134,7 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
             patch.object(Path, "is_file", return_value=True),
             patch.object(held, "_Kind", return_value=kind),
             patch.object(held, "_proxy_readiness", side_effect=readiness),
+            patch.object(held.time, "monotonic", side_effect=[0, 1, 21, 22, 23]),
             patch.object(held.time, "sleep"),
             patch.object(held.smoke, "run_transport_session", side_effect=lambda *_: events.append(("client", None))),
         ):
@@ -162,7 +163,7 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
             patch.object(Path, "is_file", return_value=True),
             patch.object(held, "_Kind", return_value=kind),
             patch.object(held, "_proxy_readiness", return_value=(503, b'{"status":"OUT_OF_SERVICE"}')),
-            patch.object(held.time, "monotonic", side_effect=[0, 1, 20, 20]),
+            patch.object(held.time, "monotonic", side_effect=[0, 1, 40, 40]),
             patch.object(held.smoke, "run_transport_session") as client,
             self.assertRaisesRegex(held.QualificationFailure, "never reported UP"),
         ):

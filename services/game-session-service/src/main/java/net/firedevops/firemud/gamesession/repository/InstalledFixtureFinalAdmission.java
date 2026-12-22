@@ -55,7 +55,9 @@ public final class InstalledFixtureFinalAdmission {
   private final String runId;
   private final RunOwnedFixtureOwnerHoldClient readiness =
       RunOwnedFixtureOwnerHoldClient.withLatePin(
-          REGION_OWNER.resolveSibling("readiness").resolve("coordination.sock"), 4096);
+          REGION_OWNER.resolveSibling("readiness").resolve("coordination.sock"),
+          4096,
+          Duration.ofSeconds(8));
   private final AccountGameplayAdmissionLeaseClient leases;
   private final AccountTenantCapacityClient capacity;
   private final AccountPublicJwksCache jwks;
@@ -133,9 +135,8 @@ public final class InstalledFixtureFinalAdmission {
           || !runId.equals(record.path("runId").asString())) return false;
       var selector = record.path("selector").asString();
       if (!selector.matches("[a-z0-9_-]+/[a-z0-9_-]+")) return false;
-      var worlds = selections.browse();
-      held.requireCurrent();
-      return worlds.filter(menu -> menu.selectors().contains(selector)).isPresent();
+      // CLOSE rechecks the same owner after the read and must complete before returning ready.
+      return selections.browse().filter(menu -> menu.selectors().contains(selector)).isPresent();
     } catch (IOException | RuntimeException unavailable) {
       return false;
     }

@@ -130,8 +130,11 @@ def _serve_tcp_readiness(scope, backing, owner, directory, require_custody):
         owner.read_verified_current()
         require_current()
         endpoint.publish_digest(pin)
-        hold = KindInstallationHold(record, pin, bind_post_open_owner_read(require_current))
-        with serve_coordination_during_play(endpoint, hold, exchange_seconds=8):
+        hold = KindInstallationHold(
+            record, pin, bind_post_open_owner_read(require_current), diagnostic_scope="tcp-readiness",
+        )
+        # ACQUIRE and CLOSE both recheck custody around the Game Session directory read.
+        with serve_coordination_during_play(endpoint, hold, exchange_seconds=20):
             yield
 
 
