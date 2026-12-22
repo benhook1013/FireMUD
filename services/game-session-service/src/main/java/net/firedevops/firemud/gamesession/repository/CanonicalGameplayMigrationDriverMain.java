@@ -190,11 +190,12 @@ public final class CanonicalGameplayMigrationDriverMain {
           + " JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE "
           + USER_SCHEMA_FILTER
           + " ORDER BY n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid)";
+  // The full trigger definition includes WHEN and resolves both OLD and NEW references.
   private static final String TRIGGER_INVENTORY_SQL =
       "SELECT jsonb_build_object('schema', n.nspname, 'relation', c.relname, 'name', t.tgname,"
           + " 'definition', pg_catalog.pg_get_triggerdef(t.oid, true), 'enabled', t.tgenabled::text,"
           + " 'internal', t.tgisinternal, 'constraint', t.tgconstraint::regclass::text,"
-          + " 'arguments', encode(t.tgargs, 'hex'), 'when', pg_catalog.pg_get_expr(t.tgqual, t.tgrelid, true),"
+          + " 'arguments', encode(t.tgargs, 'hex'),"
           + " 'function', t.tgfoid::regprocedure::text)::text FROM pg_catalog.pg_trigger t"
           + " JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid"
           + " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE "
@@ -219,10 +220,8 @@ public final class CanonicalGameplayMigrationDriverMain {
           + " ORDER BY e.extname";
 
   /*
-   * This source cut is intentionally the complete packaged Game Session migration directory
-   * (V1-V15, V20-V34, V34.1, V34.2, and
-   * V34.3__canonical_initial_admission_intent_request_id_width.sql) plus the three common-saga
-   * migrations (V1000-V1002). Flyway computes checksums from those packaged SQL resources and
+   * This source cut pins the complete packaged Game Session and Common Saga migration inventory.
+   * Flyway computes checksums from those packaged SQL resources and
    * validates the applied schema history against them; no filesystem, callback, or additional
    * migration location is accepted.
    */
@@ -663,7 +662,7 @@ public final class CanonicalGameplayMigrationDriverMain {
     return script.substring(separator + 1);
   }
 
-  private static PhysicalSchemaSnapshot readPhysicalSchemaSnapshot(DataSource dataSource) {
+  static PhysicalSchemaSnapshot readPhysicalSchemaSnapshot(DataSource dataSource) {
     try (Connection connection = dataSource.getConnection()) {
       connection.setReadOnly(true);
       connection.setAutoCommit(false);
@@ -1177,7 +1176,7 @@ public final class CanonicalGameplayMigrationDriverMain {
 
   record MigrationSourceIdentity(String version, String script, String type, Integer checksum) {}
 
-  private record PhysicalSchemaSnapshot(
+  record PhysicalSchemaSnapshot(
       List<String> schemas,
       List<String> relations,
       List<String> columns,
@@ -1191,7 +1190,7 @@ public final class CanonicalGameplayMigrationDriverMain {
       List<String> triggers,
       List<String> policies,
       List<String> extensions) {
-    private PhysicalSchemaSnapshot {
+    PhysicalSchemaSnapshot {
       schemas = List.copyOf(schemas);
       relations = List.copyOf(relations);
       columns = List.copyOf(columns);

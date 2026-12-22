@@ -63,6 +63,18 @@ class CanonicalGameplayLegacyMigrationRepositoryIntegrationTest {
       CanonicalGameplayMigrationDriverMain.requireCompletePackagedMigrationSources(applied);
       assertThat(applied).isEqualTo(sources);
       assertThat(flyway.info().pending()).isEmpty();
+      var catalog =
+          CanonicalGameplayMigrationDriverMain.readPhysicalSchemaSnapshot(dataSource(schema));
+      assertThat(catalog.triggers())
+          .anySatisfy(row ->
+              assertThat(row)
+                  .contains("game_instances_run_owned_fixture_running_completion")
+                  .containsIgnoringCase("WHEN")
+                  .containsIgnoringCase("OLD.status")
+                  .containsIgnoringCase("NEW.status"));
+      assertThat(
+              CanonicalGameplayMigrationDriverMain.readPhysicalSchemaSnapshot(dataSource(schema)))
+          .isEqualTo(catalog);
       dslForSchema(dataSource(schema), schema);
     } finally {
       dropSchema(schema);
