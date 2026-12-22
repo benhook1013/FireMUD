@@ -46,9 +46,11 @@ import net.firedevops.firemud.worldmanagement.v1.WorldInboundSourceFamilyCount;
 import net.firedevops.firemud.worldmanagement.v1.ZoneDesignMutation;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -565,7 +567,16 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
                     try {
                       store(staged);
                       return true;
-                    } catch (RuntimeException conflict) {
+                    } catch (DataAccessException conflict) {
+                      Throwable cause = conflict;
+                      while (cause.getCause() != null) cause = cause.getCause();
+                      if (!(cause instanceof PSQLException postgresFailure)
+                          || !"23514".equals(postgresFailure.getSQLState())
+                          || postgresFailure.getServerErrorMessage() == null
+                          || !"DRAFT_WRITE_CONFLICT: existing REGION aggregate/subtree"
+                              .equals(postgresFailure.getServerErrorMessage().getMessage())) {
+                        throw conflict;
+                      }
                       return false;
                     }
                   }))
