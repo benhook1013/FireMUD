@@ -5,11 +5,16 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
+import io.netty.channel.Channel;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Arrays;
@@ -22,14 +27,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import net.firedevops.firemud.springcloudgateway.controller.AccountCheckoutGatewayController;
+import net.firedevops.firemud.springcloudgateway.filter.HeaderTrustFilter;
+import net.firedevops.firemud.springcloudgateway.filter.TcpProxyTrustPolicy;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.cloud.gateway.config.GatewayProperties;
 import org.springframework.cloud.gateway.filter.FilterDefinition;
 import org.springframework.cloud.gateway.filter.ratelimit.RateLimiter;
+import org.springframework.core.annotation.AnnotationAwareOrderComparator;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -37,20 +46,25 @@ import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.server.reactive.SslInfo;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.test.web.reactive.server.WebTestClient;
 import org.springframework.web.server.WebFilter;
+import org.springframework.web.server.handler.DefaultWebFilterChain;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.netty.Connection;
+import reactor.netty.http.server.HttpServerRequest;
 import reactor.test.StepVerifier;
 import reactor.test.publisher.TestPublisher;
 import reactor.test.scheduler.VirtualTimeScheduler;
 
 class AccountCheckoutReceivingRateLimiterTest {
-  @Test
-  void neverCompletingRedisDecisionTimesOutAndCancelsWithoutForwarding() {
+  @ParameterizedTest
+  @ValueSource(ints = {2_000, 500})
+  void neverCompletingRedisDecisionTimesOutAndCancelsWithoutForwarding(int timeoutMillis) {
     var redis = mock(ReactiveStringRedisTemplate.class);
     var script = tokenBucketScript();
     var cancelled = new AtomicBoolean();
@@ -61,15 +75,17 @@ class AccountCheckoutReceivingRateLimiterTest {
             MockServerHttpRequest.post("https://localhost/api/account/auth/login")
                 .remoteAddress(new java.net.InetSocketAddress("192.0.2.123", 443)));
     var forwarded = new AtomicBoolean();
+    var receiving = new AccountCheckoutReceivingProperties();
+    receiving.setRateLimitDecisionTimeoutMs(timeoutMillis);
     StepVerifier.withVirtualTime(() ->
-            configuredFilter(redis, script)
+            configuredFilter(redis, script, receiving)
                 .filter(
                     exchange,
                     ignored -> {
                       forwarded.set(true);
                       return Mono.empty();
                     }))
-        .thenAwait(Duration.ofMillis(1_999))
+        .thenAwait(Duration.ofMillis(timeoutMillis - 1L))
         .then(() -> {
           assertThat(cancelled).isFalse();
           assertThat(exchange.getResponse().getStatusCode()).isNull();
@@ -262,6 +278,59 @@ class AccountCheckoutReceivingRateLimiterTest {
   }
 
   @Test
+  void configuredFiltersUseTheNativePeerForTheRedisKey() {
+    var redis = mock(ReactiveStringRedisTemplate.class);
+    var script = tokenBucketScript();
+    when(redis.execute(eq(script), anyList(), anyList())).thenReturn(Flux.just(List.of(1L, 38L)));
+    var request =
+        spy(
+            MockServerHttpRequest.post("https://localhost/api/account/auth/login")
+                // Only a TLS connection qualifies as a direct Account login.
+                .sslInfo(mock(SslInfo.class))
+                .remoteAddress(new InetSocketAddress("192.0.2.123", 443))
+                .build());
+    HttpServerRequest nativeRequest =
+        mock(HttpServerRequest.class, withSettings().extraInterfaces(Connection.class));
+    Channel channel = mock(Channel.class);
+    when(((Connection) nativeRequest).channel()).thenReturn(channel);
+    when(channel.remoteAddress()).thenReturn(new InetSocketAddress("192.0.2.10", 443));
+    doReturn(nativeRequest).when(request).getNativeRequest();
+
+    var headerProperties = new GatewayHeaderTrustProperties();
+    var trust =
+        new HeaderTrustFilter(
+            headerProperties,
+            new TcpProxyTrustPolicy(
+                new GatewayTcpProxyListenerProperties(),
+                headerProperties,
+                8080,
+                java.time.Clock.systemUTC(),
+                java.util.Set.of("test")),
+            true);
+    List<WebFilter> filters =
+        new java.util.ArrayList<>(List.of(configuredFilter(redis, script), trust));
+    AnnotationAwareOrderComparator.sort(filters);
+    var forwarded = new AtomicBoolean();
+    new DefaultWebFilterChain(
+            exchange -> {
+              forwarded.set(true);
+              return Mono.empty();
+            },
+            filters)
+        .filter(MockServerWebExchange.from(request))
+        .block(Duration.ofSeconds(5));
+
+    assertThat(forwarded).isTrue();
+    verify(redis)
+        .execute(
+            script,
+            List.of(
+                "request_rate_limiter.{account-checkout-receiving.192.0.2.10}.tokens",
+                "request_rate_limiter.{account-checkout-receiving.192.0.2.10}.timestamp"),
+            List.of("20", "40", "", "2"));
+  }
+
+  @Test
   void configuredFilterLeavesOrdinaryPathsOutsideTheIsolatedLimiter() {
     var redis = mock(ReactiveStringRedisTemplate.class);
     var exchange =
@@ -338,6 +407,13 @@ class AccountCheckoutReceivingRateLimiterTest {
 
   private static WebFilter configuredFilter(
       ReactiveStringRedisTemplate redis, RedisScript<List<Long>> script) {
+    return configuredFilter(redis, script, new AccountCheckoutReceivingProperties());
+  }
+
+  private static WebFilter configuredFilter(
+      ReactiveStringRedisTemplate redis,
+      RedisScript<List<Long>> script,
+      AccountCheckoutReceivingProperties receiving) {
     var gateway = new GatewayProperties();
     var rateLimit = new FilterDefinition();
     rateLimit.setName("RequestRateLimiter");
@@ -347,14 +423,13 @@ class AccountCheckoutReceivingRateLimiterTest {
             "redis-rate-limiter.burstCapacity", "40",
             "redis-rate-limiter.requestedTokens", "2"));
     gateway.setDefaultFilters(List.of(rateLimit));
-    return new AccountCheckoutReceivingConfiguration(
-            new MockEnvironment(), new AccountCheckoutReceivingProperties())
+    return new AccountCheckoutReceivingConfiguration(new MockEnvironment(), receiving)
         .accountCheckoutReceivingRateLimitWebFilter(
             gateway,
             redis,
             new GatewayRateLimiterConfig().gatewayClientIpKeyResolver(),
             script,
-            new AccountCheckoutReceivingProperties());
+            receiving);
   }
 
   @SuppressWarnings({"unchecked", "rawtypes"})

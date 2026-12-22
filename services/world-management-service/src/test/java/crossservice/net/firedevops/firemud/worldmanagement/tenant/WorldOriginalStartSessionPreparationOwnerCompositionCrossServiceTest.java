@@ -359,6 +359,59 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   }
 
   @Test
+  void mismatchedOriginalAttemptRefusesWithoutChangingWorldAccountOrGameSessionOwnerRows()
+      throws Exception {
+    compose(Refusal.MISMATCHED_ATTEMPT);
+  }
+
+  @Test
+  void exhaustedTransientLifecycleCasLeavesPendingAndCannotBeRestarted() throws Exception {
+    compose(
+        Refusal.NONE,
+        9_007_199_254_740_993L,
+        temporary,
+        ActivationFailure.TRANSIENT_ROLLBACK_ALWAYS);
+  }
+
+  @Test
+  void exhaustedTransientLifecycleCasWithFailedFinalReadbackRetainsOnePendingProtection()
+      throws Exception {
+    compose(
+        Refusal.NONE,
+        9_007_199_254_740_993L,
+        temporary,
+        ActivationFailure.TRANSIENT_ROLLBACK_ALWAYS_FINAL_READBACK_FAILURE);
+  }
+
+  @Test
+  void exactPreparationRetryRetainsOriginalOwnerSnapshotAfterInstallationAdvances()
+      throws Exception {
+    compose(
+        Refusal.NONE,
+        9_007_199_254_740_993L,
+        temporary,
+        ActivationFailure.NONE,
+        false,
+        false,
+        false,
+        false,
+        true);
+  }
+
+  @Test
+  void actualStartingCanonicalAdmissionCompletesAndCommitsAcrossWorldGameSessionAndAccountOwners()
+      throws Exception {
+    compose(
+        Refusal.NONE,
+        9_007_199_254_740_993L,
+        temporary,
+        ActivationFailure.NONE,
+        false,
+        true,
+        false);
+  }
+
+  @Test
   void
       actualStartingCanonicalAdmissionAbortSettlesAndPreventsCommitAcrossWorldGameSessionAndAccountOwners()
           throws Exception {

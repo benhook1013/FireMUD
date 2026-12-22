@@ -8,7 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.mock.env.MockEnvironment;
 
 class InstalledPlayCoordinationTlsPolicyTest {
-  private static final RedisURI URI = RedisURI.create("rediss://redis-coord:6379");
+  private static final RedisURI URI = RedisURI.create("rediss://redis-coord:6380");
 
   @Test
   void missingInstalledPairNeverFallsBackToOrdinaryTrust() {

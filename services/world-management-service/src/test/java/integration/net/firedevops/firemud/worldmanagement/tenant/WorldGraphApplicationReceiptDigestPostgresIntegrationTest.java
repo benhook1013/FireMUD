@@ -104,7 +104,7 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
       fresh.migrate();
       fresh.validate();
       assertThat(fresh.info().pending()).isEmpty();
-      assertThat(fresh.info().current().getVersion().getVersion()).isEqualTo("1070.6");
+      assertThat(fresh.info().current().getVersion().getVersion()).isEqualTo("1070.7");
 
       FunctionMetadata graph = functionMetadata(freshDsl, freshSchema, GRAPH_GUARD);
       FunctionMetadata receipt = functionMetadata(freshDsl, freshSchema, RECEIPT_GUARD);
@@ -157,18 +157,22 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
     assertThat(receipt.configuration()).contains("search_path=pg_catalog");
     assertThat(graph.publicExecuteGrant()).isFalse();
     assertThat(receipt.publicExecuteGrant()).isFalse();
+    // PostgreSQL tgtype: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16.
     assertThat(graphTriggers)
-        .anyMatch(value -> isEnabledGuard(value, "trg_world_graph_application_guard", graph.oid()));
+        .anyMatch(
+            value -> isEnabledGuard(value, "trg_world_graph_application_guard", graph.oid(), 31));
     assertThat(receiptTriggers)
         .anyMatch(value ->
-            isEnabledGuard(value, "trg_world_start_location_receipt_guard", receipt.oid()));
+            isEnabledGuard(value, "trg_world_start_location_receipt_guard", receipt.oid(), 7));
   }
 
-  private static boolean isEnabledGuard(String metadata, String expectedName, long functionOid) {
+  private static boolean isEnabledGuard(
+      String metadata, String expectedName, long functionOid, int expectedType) {
     String[] fields = metadata.split(":", 6);
     return fields.length == 6
         && fields[0].equals(expectedName)
         && fields[2].equals(Long.toString(functionOid))
+        && fields[3].equals(Integer.toString(expectedType))
         && fields[4].equals("O");
   }
 

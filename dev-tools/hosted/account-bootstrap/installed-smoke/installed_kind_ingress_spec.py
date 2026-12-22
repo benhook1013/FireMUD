@@ -12,6 +12,8 @@ The direct fixture WebSocket uses a separate Game Session listener on 8444.
 import re
 from dataclasses import dataclass
 
+from kind_coordination_tls import PRIMARY_HOST, REDIS_PORT
+
 GATEWAY = "spring-cloud-gateway"
 GATEWAY_MTLS = "spring-cloud-gateway-mtls"
 TCP_PROXY = "tcp-proxy-service"
@@ -193,6 +195,8 @@ def render_ingress(
         "SPRING_PROFILES_ACTIVE": "prod",
         "FIREMUD_GRPC_WORKLOAD_NAMESPACE": "dev",
         "GRPC_SERVER_TLS_ENABLED": "true",
+        "FIREMUD_REDIS_COORD_HOST": PRIMARY_HOST,
+        "FIREMUD_REDIS_COORD_PORT": str(REDIS_PORT),
     }
     gateway = _deployment(
         GATEWAY,

@@ -10,15 +10,22 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
 
+from kind_coordination_ops_policy import ALLOW_COMMANDS, KEY_PATTERNS, OPS_PRINCIPAL
+from kind_installed_issuer_layout import installed_issuer_partition_key
+
 REDIS_IMAGE = "redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed"
 REDIS_ROOT = Path("/etc/firemud/coordination-redis")
 PRIMARY_HOST = "redis-coord"
 REPLICA_HOST = "redis-coord-replica"
-REDIS_PORT = 6379
+# The finite migration driver and the runtime fixture must use the same
+# protected Redis process, including its TLS port and server incarnation.
+REDIS_PORT = 6380
 ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
 OWNER_PRINCIPAL = "coord_fixture_owner"
+MIGRATION_OBSERVER = "coord_migration_observer"
 _OWNER_READ_COMMANDS = "+hello +ping +client|setinfo +client|id +info"
+_MIGRATION_READ_COMMANDS = "+hello +ping +info +config|get +client|setinfo +client|list +select +quit +scan +acl|users +dbsize"
 BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201c9d9f0"
 
 ACCOUNT_PREFIX = "FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_COORDINATION_"
@@ -77,6 +84,7 @@ class OwnerProbeInput:
     scope: RunScope
     primary_password: str = field(repr=False)
     replica_password: str = field(repr=False)
+    ops_password: str | None = field(default=None, repr=False)
 
     @property
     def key(self):
@@ -95,6 +103,7 @@ class CoordinationTransport:
     replica_files: dict[str, bytes] = field(repr=False)
     client_env: dict[str, dict[str, str]] = field(repr=False)
     owner_probe_key: str | None = None
+    installed_issuer_bootstrap: bool = False
 
 
 
@@ -222,7 +231,9 @@ def _encode_installed_ca(pem: bytes) -> str:
 
 def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client_uris: dict[str, str],
            command_timeout_ms: int, acknowledgement_timeout_ms: int,
-           owner_probe: OwnerProbeInput | None = None) -> CoordinationTransport:
+           owner_probe: OwnerProbeInput | None = None,
+           migration_observer_password: str | None = None,
+           installed_issuer_bootstrap: bool = False) -> CoordinationTransport:
     """Return private install inputs. The caller retains deployment and evidence custody."""
     files = _inputs(scope, pins)
     if (
@@ -257,6 +268,16 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
                 owner_probe.replica_password.encode()}) != 5
     ):
         raise ValueError("Coordination owner observer requires independent scoped credentials")
+    if installed_issuer_bootstrap and (
+        owner_probe is None
+        or type(owner_probe.ops_password) is not str
+        or not _SHA256.fullmatch(owner_probe.ops_password)
+        or owner_probe.ops_password.encode("ascii") in {
+            *credentials.values(), replica.password.encode("ascii"),
+            owner_probe.primary_password.encode("ascii"), owner_probe.replica_password.encode("ascii"),
+        }
+    ):
+        raise ValueError("Installed issuer bootstrap requires a separate fixture ops profile")
     encoded_ca = _encode_installed_ca(files["ca.crt"])
     _verify_tls(files)
 
@@ -266,6 +287,12 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         credential_hash = sha256(credentials[principal]).hexdigest()
         acl.append(" ".join(("user", principal, "reset", "on", f"#{credential_hash}",
                              "resetchannels", *keys, *_COMMANDS)))
+        if installed_issuer_bootstrap and service == "game-session-service":
+            # A separate selector keeps issuer hash operations off the LOGIN keys.
+            # Only Demo partition zero is declared, with no key wildcard.
+            acl[-1] += (
+                f" (~{installed_issuer_partition_key()} +evalsha +type +pttl +hlen +hgetall +hset)"
+            )
         env[service] = {
             f"{prefix}URI": client_uris[principal],
             f"{prefix}COMMAND_TIMEOUT_MILLIS": str(command_timeout_ms),
@@ -285,13 +312,37 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
     if owner_probe is not None:
         primary_digest = sha256(owner_probe.primary_password.encode("ascii")).hexdigest()
         replica_digest = sha256(owner_probe.replica_password.encode("ascii")).hexdigest()
+        owner_commands = _OWNER_READ_COMMANDS
+        if installed_issuer_bootstrap:
+            owner_commands += " +acl|getuser +acl|dryrun +config|get"
         acl.append(
             f"user {OWNER_PRINCIPAL} reset on #{primary_digest} resetchannels "
-            f"~{owner_probe.key} {_OWNER_READ_COMMANDS} +get +set +waitaof"
+            f"~{owner_probe.key} {owner_commands} +get +set +waitaof"
         )
-        replica_acl.append(f"user {OWNER_PRINCIPAL} reset on #{replica_digest} resetchannels {_OWNER_READ_COMMANDS}")
+        replica_acl.append(f"user {OWNER_PRINCIPAL} reset on #{replica_digest} resetchannels {owner_commands}")
+    if installed_issuer_bootstrap:
+        ops_digest = sha256(owner_probe.ops_password.encode("ascii")).hexdigest()
+        ops_acl = " ".join((
+            "user", OPS_PRINCIPAL, "reset", "on", f"#{ops_digest}", "resetchannels",
+            *KEY_PATTERNS, *("+" + command.lower() for command in ALLOW_COMMANDS),
+        ))
+        acl.append(ops_acl)
+        replica_acl.append(ops_acl)
+    if migration_observer_password is not None:
+        used = {*credentials.values(), replica.password.encode("ascii")}
+        if owner_probe is not None:
+            used.update((owner_probe.primary_password.encode("ascii"), owner_probe.replica_password.encode("ascii")))
+        if installed_issuer_bootstrap:
+            used.add(owner_probe.ops_password.encode("ascii"))
+        if (not isinstance(migration_observer_password, str)
+                or not _SHA256.fullmatch(migration_observer_password)
+                or migration_observer_password.encode("ascii") in used):
+            raise ValueError("Migration requires a separate read-only Coordination credential")
+        observer_digest = sha256(migration_observer_password.encode("ascii")).hexdigest()
+        acl.append(f"user {MIGRATION_OBSERVER} reset on #{observer_digest} resetchannels {_MIGRATION_READ_COMMANDS}")
+    protected_mode = "protected-mode yes\n" if installed_issuer_bootstrap else ""
     common_config = files["redis.conf"].replace(b"appendfsync everysec\n", b"appendfsync always\n") + (
-        f"port 0\ntls-port {REDIS_PORT}\n"
+        f"port 0\ntls-port {REDIS_PORT}\n{protected_mode}"
         f"tls-cert-file {REDIS_ROOT / 'tls.crt'}\ntls-key-file {REDIS_ROOT / 'tls.key'}\n"
         f"tls-ca-cert-file {REDIS_ROOT / 'ca.crt'}\ntls-auth-clients no\ntls-replication yes\n"
         f"tls-protocols \"TLSv1.2 TLSv1.3\"\naclfile {REDIS_ROOT / 'users.acl'}\n"
@@ -312,5 +363,5 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
     return CoordinationTransport(
         REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), pins.sha256_by_name["ca.crt"],
         pins.sha256_by_name["tls.crt"], pins.sha256_by_name["replica.crt"],
-        primary_files, replica_files, env, None if owner_probe is None else owner_probe.key,
+        primary_files, replica_files, env, None if owner_probe is None else owner_probe.key, installed_issuer_bootstrap,
     )

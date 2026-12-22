@@ -56,7 +56,7 @@ public final class InstalledPlayCoordinationTls {
         || uri.isStartTls()
         || uri.getVerifyMode() != SslVerifyMode.FULL
         || !"redis-coord".equals(uri.getHost())
-        || uri.getPort() != 6379
+        || uri.getPort() != 6380
         || uri.getDatabase() != 0
         || caPemBase64.length() > 16_384
         || !SHA256.matcher(expectedSha256).matches()) {

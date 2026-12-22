@@ -1,10 +1,14 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.lettuce.core.RedisClient;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapRepository.TrustedAccountIssuerCheckpoint;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerLayoutBootstrapRepository.TrustedLayoutDescriptor;
 import org.jooq.DSLContext;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -27,6 +31,43 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
     this.partitionRedisOwner = Objects.requireNonNull(partitionRedisOwner, "partitionRedisOwner");
     this.currentStateSource = Objects.requireNonNull(currentStateSource, "currentStateSource");
   }
+
+  /**
+   * Installs the issuer anchor and its initial live OPEN control from the same independently
+   * qualified sources. The bootstrap repository requires durable VERIFIED legacy disposition.
+   * Tenant-local barriers still require their own owner operation.
+   */
+  static InitialOpenInstallation installInitialOpenFromCurrentSources(
+      DSLContext dsl,
+      RedisClient redis,
+      RedisScriptCatalog scripts,
+      TrustedLayoutDescriptor layout,
+      CanonicalGameplayAccountIssuerStateSource source) {
+    requireNoAmbientTransaction();
+    var current = source.readFreshCurrentState();
+    var checkpoint = current.accountCheckpoint();
+    var operation =
+        new CanonicalGameplayIssuerLayoutBootstrapRepository(dsl)
+            .beginInitialBootstrapIntent(
+                source.requestId(),
+                layout,
+                new TrustedAccountIssuerCheckpoint(
+                    checkpoint.issuerId(), checkpoint.issuerAuthGeneration(),
+                    checkpoint.exactCheckpointBytes(), checkpoint.latestIssuerEventBytes()));
+    var partitionOwner =
+        new CanonicalGameplayIssuerBootstrapPartitionRedisOwner(redis, scripts, source);
+    var anchor =
+        new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, source)
+            .completeInitialBootstrap(operation.operationId(), operation.requestId());
+    var control =
+        new CanonicalGameplayIssuerAdmissionControlRepository(dsl)
+            .installInitialOpen(anchor, source);
+    return new InitialOpenInstallation(anchor, control);
+  }
+
+  record InitialOpenInstallation(
+      CanonicalGameplayIssuerInstalledAnchor anchor,
+      CanonicalGameplayIssuerAdmissionControlValue control) {}
 
   /**
    * Completes one initial installation or returns the retained result for its exact original retry.

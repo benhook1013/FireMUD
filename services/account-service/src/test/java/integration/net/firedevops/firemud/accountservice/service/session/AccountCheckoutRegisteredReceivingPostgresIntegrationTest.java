@@ -198,9 +198,14 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
                       account.getAccountUuid())
                   .get(0, Long.class))
           .isZero();
+      var cacheDecisions = new CopyOnWriteArrayList<AccountCredentialAbuseService.Outcome>();
       try (var abuse = new AccountCredentialAbuseCacheFixture(credentialCache);
           var receiving =
-              new RegisteredChain(temporary, upstream, hosting, abuse.pinAndService(source.dsl))) {
+              new RegisteredChain(
+                  temporary,
+                  upstream,
+                  hosting,
+                  observeCacheDecisions(abuse.pinAndService(source.dsl), cacheDecisions))) {
         var login =
             Map.of(
                 "requestId",
@@ -317,15 +322,24 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
             }
             assertThat(System.nanoTime()).isLessThan(failurePhaseDeadline);
             denied.put("requestId", UUID.randomUUID());
+            cacheDecisions.clear();
             var response = receiving.request("POST", "/api/account/auth/login", null, denied);
             rolledOver = abuse.admissionWindow() != window;
             assertThat(System.nanoTime()).isLessThan(failurePhaseDeadline);
             if (rolledOver) {
               assertThat(response.statusCode()).isIn(401, 429, 503);
+              if (response.statusCode() == 503) {
+                assertThat(JSON.readTree(response.body()).path("status").asText())
+                    .isEqualTo("AUTH_ABUSE_CONTROL_UNAVAILABLE");
+              }
               break;
             }
             assertThat(response.statusCode()).isEqualTo(attempt < 3 ? 401 : 429);
-            if (attempt == 3) throttled = response;
+            if (attempt == 3) {
+              assertThat(cacheDecisions)
+                  .containsExactly(AccountCredentialAbuseService.Outcome.RETRY_LATER);
+              throttled = response;
+            }
           }
           if (!rolledOver) break;
           if (phase == 0) {
@@ -510,6 +524,28 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
         assertThat(receiving.rawWebhook(unsignedBytes, success.signature()).statusCode())
             .isEqualTo(400);
         assertThat(source.dsl.fetchOne(inboxSql, eventId)).isNull();
+
+        // The signed intent alone must not replace independent paid invoice readback.
+        hosting.firstInvoiceStatus("requires_action");
+        var reconciling = receiving.rawWebhook(success.payload(), success.signature());
+        assertThat(reconciling.statusCode()).isEqualTo(503);
+        assertThat(source.dsl.fetchOne(inboxSql, eventId)).isNotNull();
+        assertThat(
+                source.dsl.fetchOne(
+                    "SELECT 1 FROM subscription_first_invoice_completions WHERE subscription_id = ?",
+                    hosting.creation().subscriptionId()))
+            .isNull();
+        assertThat(hosting.firstInvoiceConfirmations()).isOne();
+        // An unpaid readback stops before lifecycle work, so redelivery has no backoff to await.
+        assertThat(
+                source.dsl.fetchOne(
+                    "SELECT 1 FROM subscription_lifecycle_operations operation"
+                        + " JOIN subscription_first_invoice_confirmations confirmation"
+                        + " ON operation.request_id = confirmation.lifecycle_request_id"
+                        + " WHERE confirmation.request_id = ?",
+                    confirmation))
+            .isNull();
+        hosting.firstInvoiceStatus("succeeded");
         var completion = receiving.rawWebhook(success.payload(), success.signature());
         assertThat(completion.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(completion.body()))
@@ -583,6 +619,21 @@ class AccountCheckoutRegisteredReceivingPostgresIntegrationTest {
       Thread.sleep(25);
     }
     return abuse.awaitAdmissionWindowHeadroom();
+  }
+
+  private static AccountCredentialAbuseService observeCacheDecisions(
+      AccountCredentialAbuseService service,
+      List<AccountCredentialAbuseService.Outcome> decisions) {
+    var observed = org.mockito.Mockito.spy(service);
+    org.mockito.Mockito.doAnswer(
+            call -> {
+              var result = (AccountCredentialAbuseService.Decision) call.callRealMethod();
+              decisions.add(result.outcome());
+              return result;
+            })
+        .when(observed)
+        .admitPrepared(org.mockito.ArgumentMatchers.any());
+    return observed;
   }
 
   private static Map<String, Object> billingReauthentication(

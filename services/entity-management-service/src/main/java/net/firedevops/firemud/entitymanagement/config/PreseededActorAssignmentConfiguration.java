@@ -1,5 +1,9 @@
 package net.firedevops.firemud.entitymanagement.config;
 
+import io.grpc.BindableService;
+import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
+import io.grpc.stub.ServerCalls;
 import net.firedevops.firemud.common.account.AccountActorStagingEligibilityEvidence;
 import net.firedevops.firemud.common.account.RuntimeAccountIdentityEvidence;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -22,6 +26,7 @@ import net.firedevops.firemud.entitymanagement.service.RunOwnedPreseededActorAss
 import net.firedevops.firemud.entitymanagement.service.RunOwnedPreseededAssignmentAuthority;
 import net.firedevops.firemud.entitymanagement.service.impl.CanonicalPreseededActorAssignmentGrpcService;
 import net.firedevops.firemud.entitymanagement.service.impl.GameSessionPreseededActorAssignmentOwnerEvidenceAdapter;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
 import org.springframework.boot.ssl.SslBundles;
 
 /**
@@ -174,5 +179,34 @@ public class PreseededActorAssignmentConfiguration {
   public PreseededActorAssignmentReceiptService preseededActorAssignmentReceiptService(
       CharacterRepository characterRepository) {
     return new PreseededActorAssignmentReceiptService(characterRepository);
+  }
+
+  /** The fixture read-only receiver never registers an actor mutation method. */
+  public BindableService bindRunOwnedPreseededActorReads(
+      String namespace,
+      CharacterRepository characters,
+      PreseededActorAssignmentReceiptService receiptOwner) {
+    var disabledAssignment =
+        preseededActorAssignmentService(
+            disabledRunOwnedPreseededAssignmentAuthority(),
+            disabledPreseededActorAccountIdentityPort(),
+            disabledPreseededActorStagingEligibilityPort(),
+            unavailablePreseededActorAssignmentOwnerEvidencePort(),
+            characters);
+    var handler =
+        canonicalPreseededActorAssignmentGrpcService(namespace, disabledAssignment, receiptOwner);
+    var reads =
+        ServerServiceDefinition.builder(CanonicalPreseededActorAssignmentServiceGrpc.SERVICE_NAME)
+            .addMethod(
+                CanonicalPreseededActorAssignmentServiceGrpc
+                    .getReadPreseededActorAssignmentReceiptMethod(),
+                ServerCalls.asyncUnaryCall(handler::readPreseededActorAssignmentReceipt))
+            .addMethod(
+                CanonicalPreseededActorAssignmentServiceGrpc
+                    .getReadPreseededActorRuntimeReferenceMethod(),
+                ServerCalls.asyncUnaryCall(handler::readPreseededActorRuntimeReference))
+            .build();
+    var peerGuard = canonicalPreseededActorAssignmentPeerInterceptor(namespace);
+    return () -> ServerInterceptors.intercept(reads, peerGuard);
   }
 }

@@ -54,6 +54,39 @@ class CapacityAdmissionDigestTest {
   }
 
   @Test
+  void rejectsParseableFrameWithNoncanonicalAuditReasonAndOriginalDigest() {
+    Request request = CapacityAdmissionTestFixture.playerRequest();
+    byte[] preimage = CapacityAdmissionDigest.preimage(request);
+    byte[] reason = "capacity-admission".getBytes(StandardCharsets.US_ASCII);
+    assertThat(Arrays.copyOfRange(preimage, preimage.length - reason.length, preimage.length))
+        .containsExactly(reason);
+    byte[] changed = preimage.clone();
+    changed[changed.length - 1] = 'x';
+    assertThatThrownBy(
+            () -> CapacityAdmissionDigest.decodeCommittable(changed, request.mutationDigest()))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void rejectsReorderedCompleteTopLevelFieldsWithOriginalDigest() {
+    Request request = CapacityAdmissionTestFixture.playerRequest();
+    byte[] preimage = CapacityAdmissionDigest.preimage(request);
+    String frame = new String(preimage, StandardCharsets.UTF_8);
+    String header = "17:mutationDigest/v1";
+    String schemaId = "20:actionFamilySchemaId6:string118:capacity-admission";
+    String schemaVersion = "25:actionFamilySchemaVersion6:string11:1";
+    String prefix = header + schemaId + schemaVersion;
+    assertThat(frame).startsWith(prefix);
+    byte[] reordered =
+        (header + schemaVersion + schemaId + frame.substring(prefix.length()))
+            .getBytes(StandardCharsets.UTF_8);
+    assertThat(reordered.length).isEqualTo(preimage.length);
+    assertThatThrownBy(
+            () -> CapacityAdmissionDigest.decodeCommittable(reordered, request.mutationDigest()))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
   void sharedCorpusFixesCompleteEvidenceAndAbsentZeroPositiveBoundaryPreimages() throws Exception {
     var resource = getClass().getResourceAsStream("/capacity/capacity-admission-v1-vectors.json");
     assertThat(resource).isNotNull();
@@ -98,10 +131,21 @@ class CapacityAdmissionDigestTest {
         assertThat(CapacityAdmissionDigest.digest(action))
             .isEqualTo(vector.path("sha256").asText());
         Request exact = action;
-        if (vector.path("commitAllowed").asBoolean()) exact.requireCommittable();
-        else
+        byte[] fixedPreimage = HexFormat.of().parseHex(vector.path("preimageHex").asText());
+        String fixedDigest = vector.path("sha256").asText();
+        if (vector.path("commitAllowed").asBoolean()) {
+          exact.requireCommittable();
+          assertThat(CapacityAdmissionDigest.decodeCommittable(fixedPreimage, fixedDigest))
+              .as(vector.path("name").asText())
+              .isEqualTo(exact);
+        } else {
           assertThatThrownBy(exact::requireCommittable)
               .isInstanceOf(IllegalArgumentException.class);
+          assertThatThrownBy(
+                  () -> CapacityAdmissionDigest.decodeCommittable(fixedPreimage, fixedDigest))
+              .as(vector.path("name").asText())
+              .isInstanceOf(IllegalArgumentException.class);
+        }
       }
     }
     assertThat(CapacityAdmissionTestFixture.worldRequest(null).mutationDigest())
@@ -269,6 +313,10 @@ class CapacityAdmissionDigestTest {
     assertThat(denied.mutationDigest())
         .isNotEqualTo(CapacityAdmissionTestFixture.playerRequest().mutationDigest());
     assertThatThrownBy(denied::requireCommittable).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            CapacityAdmissionDigest.decodeCommittable(
+                CapacityAdmissionDigest.preimage(denied), denied.mutationDigest()))
+        .isInstanceOf(IllegalArgumentException.class);
     var reservation =
         new TenantCapacityAdmission.Result(
             denied.identity(),

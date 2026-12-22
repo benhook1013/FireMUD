@@ -221,8 +221,11 @@ class CanonicalGameplayRosterPeerInterceptorTest {
     assertThat(publicMethods)
         .containsExactly(
             "entity_management.v1.RunOwnedFixtureLookEntityService/ReadRunOwnedFixtureGround",
-            "entity_management.v1.EntityManagementService/Ping")
+            "entity_management.v1.EntityManagementService/Ping",
+            CanonicalPreseededActorAssignmentPeerInterceptor.RECEIPT_READ_METHOD_NAME,
+            CanonicalPreseededActorAssignmentPeerInterceptor.RUNTIME_REFERENCE_READ_METHOD_NAME)
         .doesNotContain(
+            CanonicalPreseededActorAssignmentPeerInterceptor.METHOD_NAME,
             CanonicalGameplayRosterPeerInterceptor.METHOD_NAME,
             CanonicalGameplayRosterPeerInterceptor.SELECTED_ASSIGNMENT_METHOD_NAME,
             CanonicalGameplayRosterPeerInterceptor.PLAYER_CREATED_METHOD_NAME,

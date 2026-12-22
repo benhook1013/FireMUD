@@ -256,6 +256,7 @@ jobs:
               "dev-tools/build-compose-service-jars.sh",
               "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
               "dev-tools/validation/run-locked-gradle.sh",
+              "dev-tools/validation/heavy-job-runner.sh",
               "dev-tools/validation/gradle-run-supervisor.py",
               "dev-tools/build-local-smoke-images.sh",
               "dev-tools/backups/verify-backups.sh",
@@ -370,33 +371,62 @@ jobs:
               echo "PR event base/head SHAs are not lowercase 40-character commit SHAs." >&2
               exit 1
             }
-            exact_merge() {
-              gh api "repos/${GITHUB_REPOSITORY}/commits/$1" | jq -e \
-                --arg base_sha "$BASE_SHA" \
-                --arg head_sha "$HEAD_SHA" \
-                --arg merge_sha "$1" \
-                '.sha == $merge_sha and (.parents | type) == "array" and (.parents | length) == 2 and .parents[0].sha == $base_sha and .parents[1].sha == $head_sha' \
+            git check-ref-format "refs/heads/${BASE_REF}" >/dev/null || {
+              echo "PR event has an invalid base ref." >&2
+              exit 1
+            }
+            encoded_base_ref="$(python3 -c 'import sys; from urllib.parse import quote; print(quote(sys.argv[1], safe="/"))' "$BASE_REF")"
+            is_ancestor_or_equal() {
+              [[ "$1" == "$2" ]] || gh api "repos/${GITHUB_REPOSITORY}/compare/$1...$2?per_page=1" | jq -e \
+                --arg ancestor "$1" \
+                '.status == "ahead" and .base_commit.sha == $ancestor and .merge_base_commit.sha == $ancestor' \
                 >/dev/null
             }
-            if ! exact_merge "$MERGE_SHA"; then
-              # A retarget edit can carry the previous test merge. Build GitHub's
-              # recomputed merge instead when its parents are exactly the event's.
+            exact_merge() {
+              local merge_base base_tip
+              merge_base="$(gh api "repos/${GITHUB_REPOSITORY}/commits/$1" | jq -er \
+                --arg head_sha "$HEAD_SHA" \
+                --arg merge_sha "$1" \
+                'select(.sha == $merge_sha and (.parents | type) == "array" and (.parents | length) == 2
+                  and .parents[1].sha == $head_sha)
+                  | .parents[0].sha | strings | select(test("^[0-9a-f]{40}$"))')" || return 1
+              is_ancestor_or_equal "$EVENT_BASE_SHA" "$merge_base" || return 1
+              base_tip="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${encoded_base_ref}" | jq -er \
+                --arg ref "refs/heads/${BASE_REF}" \
+                'select(.ref == $ref) | .object.sha | strings | select(test("^[0-9a-f]{40}$"))')" || return 1
+              is_ancestor_or_equal "$merge_base" "$base_tip" || return 1
+              printf '%s\n' "$merge_base"
+            }
+            if ! verified_base="$(exact_merge "$MERGE_SHA")"; then
+              # A retarget event can carry the previous test merge. Look for a
+              # ready merge for this comparison, retaining the original bounded
+              # retarget recovery window even while GitHub reports a stale merge.
               MERGE_SHA=""
               for attempt in 1 2 3 4 5 6; do
-                live_merge="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.merge_commit_sha // ""')" || live_merge=""
-                if [[ "$live_merge" =~ ^[0-9a-f]{40}$ ]] && exact_merge "$live_merge"; then
-                  MERGE_SHA="$live_merge"
-                  break
+                live_pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+                live_merge="$(jq -er --arg head "$HEAD_SHA" --arg base "$BASE_REF" \
+                  'select(.state == "open" and .head.sha == $head and .base.ref == $base)
+                    | if .mergeable == null then "" else .merge_commit_sha // "" end' <<<"$live_pr")" || {
+                  echo "PR no longer has the event's open head/base comparison." >&2
+                  exit 1
+                }
+                if [[ -n "$live_merge" ]]; then
+                  if [[ "$live_merge" =~ ^[0-9a-f]{40}$ ]] && verified_base="$(exact_merge "$live_merge")"; then
+                    MERGE_SHA="$live_merge"
+                    break
+                  fi
+                  echo "PR test merge is not yet eligible for the event head and base branch ancestry." >&2
                 fi
                 (( attempt < 6 )) && sleep 10
               done
               [[ -n "$MERGE_SHA" ]] || {
-                echo "No PR test merge has the event's exact base/head parents; refusing a stale PR artifact." >&2
+                echo "GitHub did not report a ready PR test merge for this comparison after a bounded wait." >&2
                 exit 1
               }
-              CHECKOUT_REF="$MERGE_SHA"
-              echo "Event merge was stale; building recomputed test merge ${MERGE_SHA}."
+              echo "Building recomputed test merge ${MERGE_SHA}."
             fi
+            BASE_SHA="$verified_base"
+            CHECKOUT_REF="$MERGE_SHA"
           elif [ "$EVENT_NAME" = "repository_dispatch" ]; then
             [[ "$EVENT_ACTION" == "pr-runtime-base-refresh" ]] || {
               echo "Runtime PR refresh requires the typed pr-runtime-base-refresh dispatch." >&2
@@ -795,6 +825,7 @@ jobs:
                     "dev-tools/build-compose-service-jars.sh",
                     "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
                     "dev-tools/validation/run-locked-gradle.sh",
+                    "dev-tools/validation/heavy-job-runner.sh",
                     "dev-tools/validation/gradle-run-supervisor.py",
                     "dev-tools/build-local-smoke-images.sh",
                     "dev-tools/backups/verify-backups.sh",
@@ -1045,6 +1076,7 @@ jobs:
               "dev-tools/build-compose-service-jars.sh",
               "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
               "dev-tools/validation/run-locked-gradle.sh",
+              "dev-tools/validation/heavy-job-runner.sh",
               "dev-tools/validation/gradle-run-supervisor.py",
               "dev-tools/build-local-smoke-images.sh",
               "dev-tools/backups/verify-backups.sh",
@@ -2030,6 +2062,7 @@ jobs:
         id: runtime-images-build
         env:
           MERGE_SHA: ${{ needs.image-meta.outputs.merge_sha }}
+          FIREMUD_BUILD_MIGRATION_DRIVER: ${{ github.event_name == 'pull_request' && needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         run: |
           set -euo pipefail
           bash ./dev-tools/build-local-smoke-images.sh "$MERGE_SHA"
@@ -2299,6 +2332,8 @@ jobs:
             ${{ runner.temp }}/firemud-installed-smoke/first-open-terminal-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/catalog-provenance-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/held-player-smoke-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/postgres-installation-receipt.json
+            ${{ runner.temp }}/firemud-installed-smoke/game-session/first-open-runtime-role.json
             ${{ runner.temp }}/firemud-installed-smoke/first-open-termination-receipt.json
             ${{ runner.temp }}/firemud-installed-smoke/smoke-cleanup-receipt.json
           if-no-files-found: ignore
