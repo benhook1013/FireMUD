@@ -114,15 +114,18 @@ class KindBacking:
         sys.path.insert(0, str(tools))
         self.check_scope()
 
-    def get(self, kind, name):
-        return json.loads(run(self.kube + ["get", kind, name, "-o", "json"]))
+    def get(self, kind, name, *, cap_timeout=None):
+        options = {} if cap_timeout is None else {"timeout": cap_timeout(50)}
+        return json.loads(run(self.kube + ["get", kind, name, "-o", "json"], **options))
 
-    def get_list(self, resource):
+    def get_list(self, resource, *, cap_timeout=None):
         groups = {"pods": "/api/v1", "endpointslices": "/apis/discovery.k8s.io/v1"}
-        return json.loads(run(self.kube + ["get", "--raw", f"{groups[resource]}/namespaces/dev/{resource}"]))
+        options = {} if cap_timeout is None else {"timeout": cap_timeout(50)}
+        return json.loads(run(self.kube + ["get", "--raw", f"{groups[resource]}/namespaces/dev/{resource}"], **options))
 
-    def check_scope(self):
-        node = json.loads(run([*DOCKER_ARGV_PREFIX, "inspect", "--type", "container", self.docker_node_id]))
+    def check_scope(self, *, cap_timeout=None):
+        options = {} if cap_timeout is None else {"timeout": cap_timeout(50)}
+        node = json.loads(run([*DOCKER_ARGV_PREFIX, "inspect", "--type", "container", self.docker_node_id], **options))
         require(
             len(node) == 1
             and node[0]["Id"] == self.docker_node_id
@@ -132,10 +135,11 @@ class KindBacking:
             and node[0]["Config"]["Labels"].get("io.x-k8s.kind.role") == "control-plane",
             "Run-owned Kind Docker node changed",
         )
+        read_options = {} if cap_timeout is None else {"cap_timeout": cap_timeout}
         anchor, namespace, native = (
-            self.get("namespace", "kube-system"),
-            self.get("namespace", "dev"),
-            self.get("node", self.node),
+            self.get("namespace", "kube-system", **read_options),
+            self.get("namespace", "dev", **read_options),
+            self.get("node", self.node, **read_options),
         )
         for actual, name, expected in (
             (anchor, "kube-system", self.cluster_uid),

@@ -8,6 +8,7 @@ import selectors
 import subprocess
 import time
 import uuid
+from threading import Event
 
 _SCHEMA = "firemud.gs.migration-driver/v1"
 _MAX_FRAME_BYTES = 32 * 1024
@@ -85,11 +86,15 @@ def run_fenced_migration(scope, target, initialization, *, require_fence, observ
     storage_digest = _storage_identity_digest(storage)
     deadline = time.monotonic() + 390
 
-    def remaining():
+    cancelled = Event()
+
+    def remaining(cap=None):
         budget = deadline - time.monotonic()
+        if cancelled.is_set():
+            raise TimeoutError("Installed migration driver observation was cancelled")
         if budget <= 0:
             raise TimeoutError("Installed migration driver exceeded its time limit")
-        return budget
+        return budget if cap is None else min(cap, budget)
 
     command = scope.kubectl("exec", "-i", target, "-c", "driver", "--", _DRIVER)
     accepted = set()
@@ -97,52 +102,12 @@ def run_fenced_migration(scope, target, initialization, *, require_fence, observ
         (scope.root / "migration-driver.stderr").open("xb") as stderr,
         subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr) as child,
     ):
-        try:
-            _send_frame(child.stdin, initialization)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as reads:
-                for frame in _read_challenges(child.stdout, remaining):
-                    sequence = len(accepted) + 1
-                    if sequence > _MAX_OBSERVATIONS or not isinstance(frame, dict):
-                        raise ValueError("Invalid migration driver challenge")
-                    fields = {
-                        **common,
-                        "kind": "reobserve",
-                        "sequence": sequence,
-                        "storageIdentityDigest": storage_digest,
-                    }
-                    if (
-                        set(frame) != {*fields, "nonce", "postgres", "redis"}
-                        or type(frame["sequence"]) is not int
-                        or any(frame[key] != value for key, value in fields.items())
-                    ):
-                        raise ValueError("Migration driver challenge differs from the retained cohort")
-                    nonce = uuid.UUID(frame["nonce"])
-                    if nonce.version != 4 or str(nonce) != frame["nonce"] or nonce in accepted:
-                        raise ValueError("Invalid or repeated migration driver nonce")
-                    fence, postgres, redis = (
-                        reads.submit(read) for read in (require_fence, observe_postgres, observe_redis)
-                    )
-                    fence.result(timeout=min(30, remaining()))
-                    if (
-                        postgres.result(timeout=min(30, remaining())) != frame["postgres"]
-                        or redis.result(timeout=min(30, remaining())) != frame["redis"]
-                    ):
-                        raise ValueError("Migration driver disagrees with observed backing")
-                    _send_frame(
-                        child.stdin,
-                        {
-                            **common,
-                            "kind": "observed",
-                            "sequence": sequence,
-                            "nonce": str(nonce),
-                            "storageIdentity": storage,
-                        },
-                    )
-                    accepted.add(nonce)
-            status = child.wait(timeout=min(15, remaining()))
-            if status or not accepted:
-                raise RuntimeError(f"Migration driver exited {status} after {len(accepted)} observations")
-        finally:
+        stopped = False
+
+        def stop_child():
+            nonlocal stopped
+            if stopped:
+                return
             child.stdin.close()
             if child.poll() is None:
                 child.terminate()
@@ -151,5 +116,62 @@ def run_fenced_migration(scope, target, initialization, *, require_fence, observ
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=10)
-    require_fence()
+            stopped = True
+
+        try:
+            _send_frame(child.stdin, initialization)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as reads:
+                try:
+                    for frame in _read_challenges(child.stdout, remaining):
+                        sequence = len(accepted) + 1
+                        if sequence > _MAX_OBSERVATIONS or not isinstance(frame, dict):
+                            raise ValueError("Invalid migration driver challenge")
+                        fields = {
+                            **common,
+                            "kind": "reobserve",
+                            "sequence": sequence,
+                            "storageIdentityDigest": storage_digest,
+                        }
+                        if (
+                            set(frame) != {*fields, "nonce", "postgres", "redis"}
+                            or type(frame["sequence"]) is not int
+                            or any(frame[key] != value for key, value in fields.items())
+                        ):
+                            raise ValueError("Migration driver challenge differs from the retained cohort")
+                        nonce = uuid.UUID(frame["nonce"])
+                        if nonce.version != 4 or str(nonce) != frame["nonce"] or nonce in accepted:
+                            raise ValueError("Invalid or repeated migration driver nonce")
+                        fence, postgres, redis = (
+                            reads.submit(read, remaining) for read in (require_fence, observe_postgres, observe_redis)
+                        )
+                        fence.result(timeout=min(30, remaining()))
+                        if (
+                            postgres.result(timeout=min(30, remaining())) != frame["postgres"]
+                            or redis.result(timeout=min(30, remaining())) != frame["redis"]
+                        ):
+                            raise ValueError("Migration driver disagrees with observed backing")
+                        remaining()
+                        _send_frame(
+                            child.stdin,
+                            {
+                                **common,
+                                "kind": "observed",
+                                "sequence": sequence,
+                                "nonce": str(nonce),
+                                "storageIdentity": storage,
+                            },
+                        )
+                        accepted.add(nonce)
+                except BaseException:
+                    # Stop the exact driver before the executor joins its active reads.
+                    cancelled.set()
+                    stop_child()
+                    raise
+            status = child.wait(timeout=min(15, remaining()))
+            if status or not accepted:
+                raise RuntimeError(f"Migration driver exited {status} after {len(accepted)} observations")
+        finally:
+            stop_child()
+    require_fence(remaining)
+    remaining()
     return len(accepted)

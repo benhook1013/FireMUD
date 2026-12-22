@@ -54,7 +54,7 @@ def _digest(content):
     return "sha256:" + hashlib.sha256(content).hexdigest()
 
 
-def postgres_read(backing, statement):
+def postgres_read(backing, statement, *, cap_timeout=None):
     return run(
         backing.kube
         + [
@@ -72,12 +72,12 @@ def postgres_read(backing, statement):
             ),
         ],
         statement + "\n",
-        timeout=12,
+        timeout=12 if cap_timeout is None else cap_timeout(12),
     ).strip()
 
 
-def _postgres_observation(backing):
-    values = json.loads(postgres_read(backing, _PG_OBSERVATION))
+def _postgres_observation(backing, *, cap_timeout=None):
+    values = json.loads(postgres_read(backing, _PG_OBSERVATION, cap_timeout=cap_timeout))
     require(values.pop("unexpectedClients") == 0, "A PostgreSQL client outside the migration cohort is connected")
     roles, hba = values.pop("roles"), values.pop("hba")
     require(
@@ -91,7 +91,7 @@ def _postgres_observation(backing):
     return {**values, "rolesDigest": _digest(_json(roles).encode()), "hbaRulesDigest": _digest(_json(hba).encode())}
 
 
-def _redis_read(backing, observer_password, *args):
+def _redis_read(backing, observer_password, *args, cap_timeout=None):
     return run(
         backing.kube
         + [
@@ -117,13 +117,13 @@ def _redis_read(backing, observer_password, *args):
             *args,
         ],
         observer_password + "\n",
-        timeout=12,
+        timeout=12 if cap_timeout is None else cap_timeout(12),
     ).strip()
 
 
-def _redis_observation(backing, installation, observer_password):
+def _redis_observation(backing, installation, observer_password, *, cap_timeout=None):
     def read(*args):
-        return _redis_read(backing, observer_password, *args)
+        return _redis_read(backing, observer_password, *args, cap_timeout=cap_timeout)
 
     require(
         read("CONFIG", "GET", "port").splitlines() == ["port", "0"]
@@ -151,7 +151,7 @@ def _redis_observation(backing, installation, observer_password):
             f"{REDIS_ROOT}/ca.crt",
             f"{REDIS_ROOT}/users.acl",
         ],
-        timeout=12,
+        timeout=12 if cap_timeout is None else cap_timeout(12),
     )
     trust = "sha256:" + installation.transport.ca_sha256
     acl = _digest(installation.transport.redis_files["users.acl"])
@@ -162,8 +162,9 @@ def _redis_observation(backing, installation, observer_password):
     return {"runId": runs[0], "tlsEnabled": True, "tlsPort": REDIS_PORT, "trustCaSha256": trust}
 
 
-def _live_pods(backing):
-    pods = backing.get_list("pods")
+def _live_pods(backing, *, cap_timeout=None):
+    options = {} if cap_timeout is None else {"cap_timeout": cap_timeout}
+    pods = backing.get_list("pods", **options)
     require(not pods["metadata"].get("continue"), "Incomplete migration Pod inventory")
     pins = {}
     for pod in pods["items"]:
@@ -189,10 +190,12 @@ def _live_pods(backing):
     return pins
 
 
-def _require_storage_current(backing, redis, postgres_volume):
+def _require_storage_current(backing, redis, postgres_volume, *, cap_timeout=None):
+    options = {} if cap_timeout is None else {"cap_timeout": cap_timeout}
     volumes = {"authentic-postgres": postgres_volume, **redis.receipt["backing"]}
     refs = [resource for claim, value in volumes.items() for resource in (f"pvc/{claim}", f"pv/{value['volumeName']}")]
-    rows = json.loads(run(backing.kube + ["get", *refs, "-o", "json"], timeout=12))["items"]
+    rows = json.loads(run(backing.kube + ["get", *refs, "-o", "json"],
+                          timeout=12 if cap_timeout is None else cap_timeout(12)))["items"]
     pins = {(row["kind"], row["metadata"]["name"]): row for row in rows}
     require(len(pins) == 2 * len(volumes), "Incomplete migration volume and claim readback")
     for claim, expected in volumes.items():
@@ -209,13 +212,13 @@ def _require_storage_current(backing, redis, postgres_volume):
             and pv["status"]["phase"] == pvc["status"]["phase"] == "Bound",
             "Migration persistent backing changed under fence",
         )
-    service = backing.get("service", PRIMARY_HOST)
+    service = backing.get("service", PRIMARY_HOST, **options)
     require(
         service["metadata"]["uid"] == redis.endpoint["serviceUid"]
         and service["spec"]["clusterIP"] == redis.endpoint["clusterIp"],
         "Migration Redis Service identity changed under fence",
     )
-    slices = backing.get_list("endpointslices")
+    slices = backing.get_list("endpointslices", **options)
     candidates = [
         row
         for row in slices["items"]
@@ -297,15 +300,16 @@ def migrate_game_session(scope, backing, redis, observer_password, postgres_volu
     )
     probe = _json(denial_probe(fence[0])).encode()
 
-    def require_fence():
-        backing.check_scope()
-        require(_live_pods(backing) == pods, "Migration workload identity changed under fence")
-        _require_storage_current(backing, redis, postgres_volume)
+    def require_fence(cap_timeout=None):
+        options = {} if cap_timeout is None else {"cap_timeout": cap_timeout}
+        backing.check_scope(**options)
+        require(_live_pods(backing, **options) == pods, "Migration workload identity changed under fence")
+        _require_storage_current(backing, redis, postgres_volume, **options)
         verify_fence(
             fence,
-            tuple(backing.get(resource, name) for resource in resources),
+            tuple(backing.get(resource, name, **options) for resource in resources),
             *identities,
-            read_fence_status(scope.root, probe),
+            read_fence_status(scope.root, probe, remaining=cap_timeout),
         )
 
     for attempt in range(20):
@@ -335,8 +339,8 @@ def migrate_game_session(scope, backing, redis, observer_password, postgres_volu
         "pod/postgres",
         initialization,
         require_fence=require_fence,
-        observe_postgres=lambda: _postgres_observation(backing),
-        observe_redis=lambda: _redis_observation(backing, redis, observer_password),
+        observe_postgres=lambda cap_timeout: _postgres_observation(backing, cap_timeout=cap_timeout),
+        observe_redis=lambda cap_timeout: _redis_observation(backing, redis, observer_password, cap_timeout=cap_timeout),
     )
     receipt = postgres_read(backing, _DATABASE_DISPOSITION)
     expected = f"{pg['systemIdentifier']}|{pg['databaseOid']}|VERIFIED|{_EXPECTED_SQL_MIGRATIONS}"

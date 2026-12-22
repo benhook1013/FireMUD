@@ -366,10 +366,12 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
                   }
                 });
             try {
-              awaitBlockedReader(context.dsl(), readPid.get(2, TimeUnit.SECONDS), locker);
+              int exactReaderPid = readPid.get(2, TimeUnit.SECONDS);
+              String readerStarted = awaitBlockedReader(context.dsl(), exactReaderPid, locker);
               var observer = result.get(4, TimeUnit.SECONDS);
               assertThat(observer.error.getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED);
               assertThat(observer.observedValue).isFalse();
+              awaitReleasedReader(context.dsl(), exactReaderPid, readerStarted, locker);
             } catch (InterruptedException interrupted) {
               Thread.currentThread().interrupt();
               throw new AssertionError("Issuer-read deadline test was interrupted", interrupted);
@@ -415,23 +417,60 @@ class AccountIssuerSourceSnapshotReadPostgresIntegrationTest {
     return new TestContext(dsl, transaction, sources, owner);
   }
 
-  private static void awaitBlockedReader(DSLContext dsl, int readerPid, int writerPid)
+  private static String awaitBlockedReader(DSLContext dsl, int readerPid, int writerPid)
       throws InterruptedException {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
     while (System.nanoTime() < deadline) {
+      // The observer may itself hold a transaction; do not reuse a cached statistics snapshot.
+      dsl.fetchOne("SELECT pg_stat_clear_snapshot()");
       var blockedReader =
           dsl.fetchOne(
-              "SELECT pid FROM pg_stat_activity "
+              "SELECT backend_start::text FROM pg_stat_activity "
                   + "WHERE pid = ? AND pid <> pg_backend_pid() "
                   + "AND datname = current_database() AND wait_event_type = 'Lock' "
                   + "AND ? = ANY(pg_blocking_pids(pid)) LIMIT 1",
               readerPid,
               writerPid);
-      if (blockedReader != null) return;
+      if (blockedReader != null) {
+        return Objects.requireNonNull(blockedReader.get(0, String.class));
+      }
       Thread.sleep(25L);
     }
     throw new AssertionError(
         "The owned issuer source reader did not wait for the exact concurrent writer");
+  }
+
+  private static void awaitReleasedReader(
+      DSLContext dsl, int readerPid, String readerStarted, int blockerPid)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+    while (System.nanoTime() < deadline) {
+      dsl.fetchOne("SELECT pg_stat_clear_snapshot()");
+      var cleanup =
+          dsl.fetchSingle(
+              "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity "
+                  + "WHERE pid = ? AND backend_start::text = ? AND datname = current_database() "
+                  + "AND (xact_start IS NOT NULL OR state IS DISTINCT FROM 'idle')), "
+                  + "NOT EXISTS (SELECT 1 FROM pg_locks WHERE pid = ? AND NOT granted), "
+                  + "? = pg_backend_pid() AND EXISTS (SELECT 1 FROM pg_locks "
+                  + "WHERE pid = pg_backend_pid() AND locktype = 'relation' "
+                  + "AND relation = 'account_authority_generations'::regclass "
+                  + "AND mode = 'AccessExclusiveLock' AND granted)",
+              readerPid,
+              readerStarted,
+              readerPid,
+              blockerPid);
+      assertThat(cleanup.get(2, Boolean.class))
+          .as("The exact blocker must still hold the issuer generation table lock")
+          .isTrue();
+      if (Boolean.TRUE.equals(cleanup.get(0, Boolean.class))
+          && Boolean.TRUE.equals(cleanup.get(1, Boolean.class))) {
+        return;
+      }
+      Thread.sleep(25L);
+    }
+    throw new AssertionError(
+        "The owned issuer reader transaction or pending lock persisted while blocked");
   }
 
   private static void await(CountDownLatch latch, String failureMessage) {
