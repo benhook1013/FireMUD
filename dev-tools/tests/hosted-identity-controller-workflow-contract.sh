@@ -96,6 +96,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -372,6 +373,73 @@ assert '--resume-cleanup "$cleanup_root"' in stop_smoke_step["run"]
 assert '-f "$cleanup_root/smoke-cleanup-intent.json" && ! -e "$cleanup_root/smoke-cleanup-receipt.json"' in stop_smoke_step["run"]
 assert '--verify-cleanup "$RUNNER_TEMP/firemud-installed-smoke"' in stop_smoke_step["run"]
 assert 'if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then' in stop_smoke_step["run"]
+
+
+def run_mocked_smoke_shell(script, event, runner, resume_rc=0):
+    # Run the exact extracted step with no real tools or checkout. Even unexpected
+    # branch execution can only reach these stubs, never Docker or kubectl.
+    stubs = r"""
+python3() {
+  [[ "$1" == dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py ]] || return 97
+  shift
+  printf 'kind %s\n' "$1"
+  if [[ "$1" == --resume-cleanup ]]; then return "$MOCK_RESUME_RC"; fi
+}
+bash() {
+  [[ "$*" == './dev-tools/verify-smoke-images.sh --keep-running' ]] || return 97
+  printf 'compose\n'
+}
+source() { return 97; }
+docker() { return 97; }
+"""
+    return subprocess.run(
+        ["/bin/bash", "--noprofile", "--norc", "-e", "-u", "-o", "pipefail", "-c", stubs + "\n" + script],
+        cwd=runner,
+        env={
+            "PATH": "/nonexistent",
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_WORKSPACE": str(runner),
+            "RUNNER_TEMP": str(runner),
+            "KIND_NODE_IMAGE": "mock-node",
+            "SMOKE_IMAGE_TAG": "mock-tag",
+            "MERGE_SHA": "0" * 40,
+            "MOCK_RESUME_RC": str(resume_rc),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+with tempfile.TemporaryDirectory() as fixture_dir:
+    runner = Path(fixture_dir)
+    for event, expected in (("pull_request", "kind --repo"), ("repository_dispatch", "compose")):
+        observed = run_mocked_smoke_shell(installed_smoke_run, event, runner)
+        assert observed.returncode == 0, observed.stderr
+        assert observed.stdout.splitlines() == [expected], observed.stdout
+
+    # A complete or absent intent must still verify; a successful resume must
+    # reach the verifier, and a failed resume must not be treated as cleanup.
+    cleanup_root = runner / "firemud-installed-smoke"
+    cleanup_root.mkdir()
+    observed = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner)
+    assert observed.returncode == 0, observed.stderr
+    assert observed.stdout.splitlines() == ["kind --verify-cleanup"], observed.stdout
+
+    (cleanup_root / "smoke-cleanup-intent.json").touch()
+    observed = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner)
+    assert observed.returncode == 0, observed.stderr
+    assert observed.stdout.splitlines() == ["kind --resume-cleanup", "kind --verify-cleanup"], observed.stdout
+
+    observed = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner, resume_rc=43)
+    assert observed.returncode == 43, observed.stderr
+    assert observed.stdout.splitlines() == ["kind --resume-cleanup"], observed.stdout
+
+    (cleanup_root / "smoke-cleanup-receipt.json").touch()
+    observed = run_mocked_smoke_shell(stop_smoke_step["run"], "pull_request", runner)
+    assert observed.returncode == 0, observed.stderr
+    assert observed.stdout.splitlines() == ["kind --verify-cleanup"], observed.stdout
+
 assert dump_logs_step["if"] == (
     "${{ always() && steps.runtime-smoke.outcome == 'failure' && github.event_name != 'pull_request' && "
     "needs.image-meta.outputs.runtime_smoke_required == 'true' "
