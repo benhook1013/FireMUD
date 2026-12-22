@@ -743,13 +743,14 @@ assert not evaluate("'room!=hall' == 'room != hall'", "edited", None)
 
 def effective_group(group, action, base_ref, workflow_name="Required Gate", *,
                     pr_number=42, push_branch=None, run_id="123", base_sha="a" * 40, head_sha="b" * 40,
-                    base_branch="develop"):
+                    base_branch="develop", run_attempt="1"):
     values = {
         "github.event.changes.base.ref": repr(base_ref),
         "github.event.pull_request.number": repr("") if push_branch else repr(pr_number),
         "github.event.pull_request.base.sha": repr("" if push_branch else base_sha),
         "github.event.pull_request.head.sha": repr("" if push_branch else head_sha),
         "github.event.pull_request.base.ref": repr("" if push_branch else base_branch),
+        "github.run_attempt": repr(run_attempt),
         "github.event.action": repr(action),
         "github.event_name": repr("push" if push_branch else "pull_request"),
         "github.workflow": repr(workflow_name),
@@ -1115,6 +1116,11 @@ for workflow, (workflow_name, *_rest) in gates.items():
         duplicate = effective_group(group, "reopened", None, workflow_name, run_id="424")
         assert current.casefold() != late_old_base.casefold(), workflow
         assert len({key.casefold() for key in (current, newer_head, moved_base, duplicate)}) == 1, workflow
+        # A re-run keeps its original (older) head, so it must never join and
+        # cancel the current head's group; separate re-runs stay separate too.
+        reruns = [effective_group(group, "synchronize", None, workflow_name, run_id=run_id, run_attempt="2")
+                  for run_id in ("427", "428")]
+        assert len({key.casefold() for key in (current, *reruns)}) == 3, workflow
         for incomplete in ({"base_branch": None}, {"base_branch": ""}, {"pr_number": 0}):
             first, second = (effective_group(group, "synchronize", None, workflow_name, run_id=run_id, **incomplete)
                              for run_id in ("425", "426"))
