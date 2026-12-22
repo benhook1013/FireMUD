@@ -20,7 +20,9 @@ import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.springcloudgateway.filter.TcpProxyTrustPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.http.HttpStatus;
@@ -39,12 +41,21 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
   private final GatewayTcpProxyListenerProperties properties;
   private final TcpProxyTrustPolicy trustPolicy;
   private final HttpHandler httpHandler;
+  private final boolean installedReadiness;
   private volatile DisposableServer server;
   private volatile boolean running;
   private volatile ChannelGroup acceptedChannels;
   private volatile ScheduledExecutorService expiryExecutor;
   private volatile ScheduledFuture<?> expiryTask;
 
+  public TcpProxyTlsListener(
+      GatewayTcpProxyListenerProperties properties,
+      TcpProxyTrustPolicy trustPolicy,
+      HttpHandler httpHandler) {
+    this(properties, trustPolicy, httpHandler, false);
+  }
+
+  @Autowired
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
@@ -52,10 +63,13 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
   public TcpProxyTlsListener(
       GatewayTcpProxyListenerProperties properties,
       TcpProxyTrustPolicy trustPolicy,
-      @Lazy @Qualifier("httpHandler") HttpHandler httpHandler) {
+      @Lazy @Qualifier("httpHandler") HttpHandler httpHandler,
+      @Value("${firemud.gateway.gameplay.bridge.installed-tcp-readiness-enabled:false}")
+          boolean installedReadiness) {
     this.properties = Objects.requireNonNull(properties);
     this.trustPolicy = Objects.requireNonNull(trustPolicy);
     this.httpHandler = Objects.requireNonNull(httpHandler);
+    this.installedReadiness = installedReadiness;
   }
 
   @Override
@@ -75,7 +89,8 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
           new DefaultChannelGroup("tcp-proxy-internal-tls", GlobalEventExecutor.INSTANCE, true);
       acceptedChannels = channels;
       ReactorHttpHandlerAdapter adapter =
-          new ReactorHttpHandlerAdapter(new InternalOnlyHttpHandler(httpHandler));
+          new ReactorHttpHandlerAdapter(
+              new InternalOnlyHttpHandler(httpHandler, installedReadiness));
       DisposableServer boundServer =
           HttpServer.create()
               .host(bindAddress)
@@ -116,7 +131,8 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
     }
     if (untilExpiry.isZero() || untilExpiry.isNegative()) {
       LOG.warn(
-          "TCP Proxy internal TLS listener trust profile was already expired at listener startup; terminating listener and bridges profile={}",
+          "TCP Proxy internal TLS listener trust profile was already expired at listener startup;"
+              + " terminating listener and bridges profile={}",
           trustPolicy.profileName());
     }
     long delayMillis = Math.max(1L, untilExpiry.toMillis());
@@ -130,7 +146,8 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
         expiryExecutor.schedule(
             () -> {
               LOG.warn(
-                  "TCP Proxy internal TLS listener trust profile expired; terminating listener and bridges profile={}",
+                  "TCP Proxy internal TLS listener trust profile expired; terminating listener and"
+                      + " bridges profile={}",
                   trustPolicy.profileName());
               stop();
             },
@@ -239,9 +256,15 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
 
   static final class InternalOnlyHttpHandler implements HttpHandler {
     private final HttpHandler delegate;
+    private final boolean installedReadiness;
 
     InternalOnlyHttpHandler(HttpHandler delegate) {
+      this(delegate, false);
+    }
+
+    InternalOnlyHttpHandler(HttpHandler delegate, boolean installedReadiness) {
       this.delegate = Objects.requireNonNull(delegate);
+      this.installedReadiness = installedReadiness;
     }
 
     @Override
@@ -257,6 +280,7 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
           && !containsDotSegment(canonicalPath)
           && (canonicalPath.equals("/ws/game")
               || canonicalPath.startsWith("/ws/game/")
+              || (installedReadiness && canonicalPath.equals("/internal/gameplay/tcp/readiness"))
               || canonicalPath.equals("/actuator/health/readiness")
               || canonicalPath.equals("/actuator/health/liveness"))) {
         return delegate.handle(request, response);

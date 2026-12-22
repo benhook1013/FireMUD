@@ -1,16 +1,19 @@
 package net.firedevops.firemud.gamesession.repository;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import io.lettuce.core.RedisClient;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySourceClient;
 import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotEvidence;
@@ -31,6 +34,8 @@ import tools.jackson.databind.json.JsonMapper;
 /** Explicit issuer installation for the authenticated fixture while its owner holds are live. */
 public final class RunOwnedIssuerBootstrap {
   private static final int MAX_SOURCE_BYTES = 16 * 1024;
+  // A fixture observation brackets the Account read with two native owner rechecks.
+  private static final Duration FIXTURE_OBSERVATION_BUDGET = Duration.ofSeconds(25);
   private static final String ISSUER = AccountIssuerSourceSnapshotEvidence.ISSUER_ID;
   private static final String LAYOUT_SCHEMA = "firemud.installed-issuer-layout/v1";
   private static final Set<String> LAYOUT_FIELDS =
@@ -91,7 +96,9 @@ public final class RunOwnedIssuerBootstrap {
       if (writer == null) throw unavailable();
       var request =
           new ReadRequest(scope.requestId(), scope.namespace(), scope.issuerId(), Optional.empty());
-      var current = new CanonicalGameplayAccountIssuerStateSource(account, request, coordination);
+      var current =
+          new CanonicalGameplayAccountIssuerStateSource(
+              account, request, coordination, FIXTURE_OBSERVATION_BUDGET);
       var scripts =
           RedisScriptCatalog.fromContributions(
               List.of(new CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution()));
@@ -110,6 +117,26 @@ public final class RunOwnedIssuerBootstrap {
       if (!original.exactAnchorDigest().equals(verified.exactAnchorDigest())) throw unavailable();
       return new QualifiedOpen(
           verified, installed.control().liveBarrierEpoch().toString(), coordination);
+    }
+  }
+
+  <T> T withCurrentIssuer(
+      BiFunction<RedisClient, CanonicalGameplayAccountIssuerStateSource, T> operation) {
+    var publisher = sources.coordinationProvider().get();
+    if (publisher == null) throw unavailable();
+    var layout = sources.layout();
+    String layoutDigest = CanonicalGameplayIssuerMemberV2Codec.sha256(layout.exactBytes());
+    var coordination = publisher.holdCoordination(scope, layoutDigest);
+    if (coordination == null) throw unavailable();
+    try (coordination) {
+      var writer = coordination.writer();
+      if (writer == null) throw unavailable();
+      var request =
+          new ReadRequest(scope.requestId(), scope.namespace(), scope.issuerId(), Optional.empty());
+      var current =
+          new CanonicalGameplayAccountIssuerStateSource(
+              account, request, coordination, FIXTURE_OBSERVATION_BUDGET);
+      return operation.apply(writer, current);
     }
   }
 

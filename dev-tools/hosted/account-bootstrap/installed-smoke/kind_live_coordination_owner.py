@@ -270,5 +270,23 @@ def build_coordination_owner(
             ),
         )
         held()
-        owner = replace(owner, issuer_ops_digest=digest)
+        def require_initial_account_access(tenant_tag, account_id, state_namespace):
+            held()
+            native.verify_installed_initial_account_access(retained, tenant_tag, account_id, state_namespace)
+            held()
+
+        def read_installed_region_custody(region_ids, actor_runtime_id):
+            held()
+            types = native.read_installed_region_work_types(retained, region_ids, actor_runtime_id)
+            recovery = native.verify_installed_recovery_exclusion(retained, types[0][0])
+            held()
+            return types, recovery
+
+        owner = replace(
+            owner, issuer_ops_digest=digest,
+            require_initial_account_access=require_initial_account_access
+            if installation.transport.installed_initial_account_barrier else None,
+            read_installed_region_custody=read_installed_region_custody
+            if installation.transport.installed_original_new_final else None,
+        )
     return owner

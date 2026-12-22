@@ -100,6 +100,20 @@ class KindInstallationHoldTest(unittest.TestCase):
         held.serve(connection)
         connection.sendall.assert_called_once_with(b"UNAVAILABLE\n")
 
+    def test_diagnostic_identifies_the_failed_phase_without_exposing_owner_data(self):
+        def unavailable():
+            raise RuntimeError("private fixture data")
+
+        hold = KindInstallationHold(ARTIFACT, PIN, unavailable, diagnostic_scope="initial-login")
+        with self.assertLogs("kind_installation_hold", level="WARNING") as output:
+            client, worker = self.start_exchange(hold, queue_acquire=True)
+            with client, client.makefile("rb") as response:
+                self.assertEqual(response.readline(), b"UNAVAILABLE\n")
+            worker.join(3)
+        self.assertIn("scope=initial-login phase=verify-acquire error=RuntimeError issued=False", output.output[0])
+        self.assertNotIn("private fixture data", output.output[0])
+        self.assertFalse(hold.uncertain)
+
     def test_cleanup_preserves_an_unrelated_replacement_entry(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory).resolve() / "hold"

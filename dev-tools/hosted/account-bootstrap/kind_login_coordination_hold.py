@@ -142,7 +142,7 @@ def private_coordination_socket(path: Path) -> Iterator[PrivateCoordinationSocke
 @contextmanager
 def serve_coordination_during_play(endpoint, hold, *, exchange_seconds=20):
     """Keep the sealed Coordination receiver available while the run owner drives PLAY."""
-    if type(exchange_seconds) is not int or not 1 <= exchange_seconds <= 120:
+    if type(exchange_seconds) is not int or not 1 <= exchange_seconds <= 240:
         raise ValueError("Coordination exchange requires a bounded lifetime")
     stop = Event()
     errors = []

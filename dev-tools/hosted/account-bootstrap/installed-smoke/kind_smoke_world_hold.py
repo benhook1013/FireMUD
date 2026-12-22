@@ -26,11 +26,11 @@ from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_serial_hold import current_read_deadline, current_read_seconds, terminal_read_seconds
-from kind_shared_backing import CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, CATALOG_OUTPUT_CLAIM, ENTITY_WRITER_CLAIM
 from kind_smoke_catalog_provenance import write_catalog_provenance
 from kind_smoke_catalog_publication import METADATA_FORMAT, PROBE, Publication, parse_probe, wait_for_publication
 from kind_smoke_fence_http import read_fence_status
-from kind_smoke_scope import DOCKER_ARGV_PREFIX
+from kind_smoke_scope import ACTOR_OWNER_PATH, DOCKER_ARGV_PREFIX, ENTITY_WRITER_PATH
 from kind_world_socket_backing import (
     NODE_SOCKET_DIR,
     SOCKET_NAME,
@@ -38,7 +38,8 @@ from kind_world_socket_backing import (
     OwnerSocketWitness,
     verify_world_socket_backing,
 )
-from native_owner_migrations import first_open_migration_bindings
+from native_owner_migrations import GAME_LOGIC_MIGRATION_RECEIPT, first_open_migration_bindings
+from stage_game_logic import GAME_LOGIC, GAME_LOGIC_STAGE_RECEIPT
 
 _HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
 
@@ -64,11 +65,11 @@ def _read_owned_content(command):
     return subprocess.check_output(command, timeout=current_read_seconds(15))
 
 
-def application_endpoint_witness(resource, services, pods, node):
+def application_endpoint_witness(resource, services, pods, node, *, workloads=_HELD_GRPC_SERVICES):
     """Pin the ready application endpoints used by first OPEN behind the fence."""
     slices = _complete_items(resource, "discovery.k8s.io/v1", "EndpointSliceList")
     witness = {}
-    for name in _HELD_GRPC_SERVICES:
+    for name in workloads:
         service = services[name]
         pod = pods[name]
         service_uid = service["metadata"]["uid"]
@@ -162,7 +163,7 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
-    issuer_backing=None,
+    issuer_backing=None, include_actor_placement=False, include_game_logic=False,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -196,6 +197,10 @@ def hold_installed_world(
         "spring-cloud-gateway",
         "tcp-proxy-service",
     }
+    held_grpc_services = _HELD_GRPC_SERVICES
+    if include_game_logic:
+        nonowners.add(GAME_LOGIC)
+        held_grpc_services = (*held_grpc_services, GAME_LOGIC)
     stage_paths = sorted(
         (*root.glob("authored-*.yaml"), *((root / "coordination").glob("authored-stage-*.yaml"))),
         key=lambda p: (p.stat().st_mtime_ns, str(p)),
@@ -403,9 +408,10 @@ def hold_installed_world(
             ]
             return pod
 
-        owner_pods = {
-            name: pod_for(name) for name in ("account-service", "game-session-service", "account-jwt-materializer")
-        }
+        materialized_workloads = ["account-service", "game-session-service", "account-jwt-materializer"]
+        if include_actor_placement:
+            materialized_workloads.append("entity-management-service")
+        owner_pods = {name: pod_for(name) for name in materialized_workloads}
         reference_fields = {
             "secret": ("Secret", "secretName"),
             "configMap": ("ConfigMap", "name"),
@@ -426,6 +432,14 @@ def hold_installed_world(
                 }:
                     # Retained in the exact authored Pod spec. The token is never read here.
                     continue
+                if (workload, mount["name"], kind) == ("entity-management-service", "temporary", "emptyDir"):
+                    if mount != {"name": "temporary", "mountPath": "/tmp"} or source[kind] != {
+                        "medium": "Memory", "sizeLimit": "32Mi",
+                    }:
+                        raise ValueError("Entity temporary mount differs from its bounded runtime scratch")
+                    continue
+                if kind not in reference_fields:
+                    raise ValueError(f"Unexpected installed mount source: {workload}/{mount['name']}/{kind}")
                 resource_kind, field = reference_fields[kind]
                 resource = (resource_kind, "dev", source[kind][field])
                 assert resource in lineage, f"Mounted input is absent from the owner roster: {workload}/{mount['name']}"
@@ -481,14 +495,34 @@ def hold_installed_world(
             f"{signer_location}/current.key": signer_digest,
         }
         assert mounted_file_digests(node_exec, files) == files
-        return {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
+        observed = {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
+        if include_actor_placement:
+            account_source_key = pod_mounts["account-service", source_mount]
+            assert account_source_key == ("ConfigMap", "dev", "account-authored-world-source")
+            account_source = items[account_source_key]
+            assert account_source["immutable"] is True and set(account_source["data"]) == {"source-receipt.json"}
+            assert digest(account_source["data"]["source-receipt.json"].encode()) == "sha256:" + expected_source
+            assert mounted_file_digests(pod_command("account-service"), [source_file])[source_file] == expected_source
+            assignments = backing("game-session-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM)
+            assert backing("entity-management-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM) == assignments
+            writer = backing("entity-management-service", ENTITY_WRITER_PATH, ENTITY_WRITER_CLAIM)
+            actor_claims = {ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM}
+            actor_mounts = {(workload, path, resource[2]) for (workload, path), resource in pod_mounts.items()
+                            if resource[0] == "PersistentVolumeClaim" and resource[2] in actor_claims}
+            assert actor_mounts == {
+                ("game-session-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM),
+                ("entity-management-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM),
+                ("entity-management-service", ENTITY_WRITER_PATH, ENTITY_WRITER_CLAIM),
+            }
+            observed.update(actorAssignmentBacking=assignments, entityWriterBacking=writer)
+        return observed
 
     def observe_application_endpoints(items, lineage):
         by_uid = {obj["metadata"]["uid"]: obj for key, obj in items.items() if key[:2] == ("Pod", "dev")}
-        service_objects = {name: items[("Service", "dev", name)] for name in _HELD_GRPC_SERVICES}
-        selected_pods = {name: by_uid[lineage[("active", name)][0]] for name in _HELD_GRPC_SERVICES}
+        service_objects = {name: items[("Service", "dev", name)] for name in held_grpc_services}
+        selected_pods = {name: by_uid[lineage[("active", name)][0]] for name in held_grpc_services}
         slices = _read_current_kube_json(kube, "--raw", "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices")
-        return application_endpoint_witness(slices, service_objects, selected_pods, node)
+        return application_endpoint_witness(slices, service_objects, selected_pods, node, workloads=held_grpc_services)
 
     def catalog_backing(items, call=run):
         [pod] = [
@@ -674,6 +708,18 @@ def hold_installed_world(
     operation = UUID(json.loads((root / "capability.json").read_bytes())["operationId"])
     live = actual_objects()
     lineage = installed_identity(live)
+    if include_game_logic:
+        game_logic_stage = json.loads((root / GAME_LOGIC_STAGE_RECEIPT).read_bytes())
+        migration = live[("ConfigMap", "dev", GAME_LOGIC + "-migration")]
+        assert (
+            lineage["active", GAME_LOGIC][:2] == (game_logic_stage["podUid"], game_logic_stage["containerId"])
+            and live["Pod", "dev", "postgres"]["metadata"]["uid"] == game_logic_stage["postgresPodUid"]
+            and migration["metadata"]["uid"] == game_logic_stage["migrationConfigMapUid"]
+            and migration["immutable"] is True
+            and migration["data"] == {
+                GAME_LOGIC_MIGRATION_RECEIPT: (root / GAME_LOGIC_MIGRATION_RECEIPT).read_text(),
+            }
+        ), "Game Logic startup evidence differs from the held roster"
     mounted_inputs = observe_materialized_inputs(live, lineage)
     ready_catalog, retained_catalog_backing = initial_catalog_readiness(live)
     live = actual_objects()
@@ -748,7 +794,9 @@ def hold_installed_world(
                             "digest": source["catalogDigest"],
                         }
                     ],
-                    families=first_open_owner_families(service, identifier),
+                    families=first_open_owner_families(
+                        service, identifier, include_actor_placement=include_actor_placement,
+                    ),
                 )
             else:
                 payload.update(ownership="NO_INSTANCE_STATE", ownerId="", catalogSources=[], families=[])
@@ -808,7 +856,10 @@ def hold_installed_world(
         declared_bytes = encoded(declarations)
         (root / "qualified-first-open-declarations.json").write_bytes(declared_bytes)
         stages = tuple(authored.values())
-        manifest = InstalledPlayManifest(stages[:-1], stages[-1], {}, request, first_open_only=True)
+        manifest = InstalledPlayManifest(
+            stages[:-1], stages[-1], {}, request, first_open_only=True,
+            include_actor_placement=include_actor_placement,
+        )
         pins = {k: world_socket[k] for k in ("nodeUid", "pvUid", "claimUid")}
         pins.update(
             namespaceUid=owner_input["namespaceUid"], worldUid=lineage[("active", "world-management-service")][0]
@@ -919,6 +970,7 @@ def hold_installed_world(
                 coordination_endpoint=coordination_endpoint,
                 read_coordination_owner=read_coordination_owner if coordinate is not None else None,
                 coordination_exchange_seconds=90,
+                post_open_seconds=480 if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true" else None,
                 termination_request_id=uuid4(),
                 execute_owner_sql=lambda *args: pg(*args, read_only=False),
             )
@@ -932,10 +984,31 @@ def hold_installed_world(
             # The ordinary Coordination owner was independently sealed before this callback.
             if native_coordination is None or issuer_backing is None:
                 raise RuntimeError("The issuer requires the held Coordination owner")
+
+            def serve_initial_account(scope, actor_grant):
+                from kind_initial_account_barrier_attestor import serve_installed_initial_account_observations
+
+                return serve_installed_initial_account_observations(
+                    scope, actor_grant, issuer_backing, native_coordination, repo, custody.require_current,
+                )
+
+            def serve_final_region(scope, actor_grant):
+                from kind_installed_region_hold import serve_installed_region_hold
+
+                return serve_installed_region_hold(
+                    scope, actor_grant, issuer_backing, native_coordination, repo, custody.require_current,
+                )
+
             with serve_installed_issuer_hold(
                 issuer_backing, native_coordination, repo, root, custody.require_current,
             ):
-                return after_terminal(terminal) if after_terminal is not None else None
+                if after_terminal is not None:
+                    if os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true":
+                        if os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true":
+                            return after_terminal(terminal, serve_initial_account, serve_final_region)
+                        return after_terminal(terminal, serve_initial_account)
+                    return after_terminal(terminal)
+                return None
 
         def record_termination(result):
             termination = {

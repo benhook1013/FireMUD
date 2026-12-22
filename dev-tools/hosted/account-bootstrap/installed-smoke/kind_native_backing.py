@@ -269,8 +269,10 @@ class KindBacking:
 def install_world_backing(scope, *, world_hold, coordination_hold, coordination_owner_uid=None):
     from kind_shared_backing import (
         ACCOUNT_SIGNER_READER_GID,
+        ACTOR_CAPABILITY_CLAIM,
         CATALOG_OUTPUT_CLAIM,
         COORDINATION_HOLD_CLAIM,
+        ENTITY_WRITER_CLAIM,
         declarations,
     )
     from kind_world_socket_backing import CLAIM_NAME, NODE_SOCKET_DIR, world_socket_backing
@@ -287,10 +289,13 @@ def install_world_backing(scope, *, world_hold, coordination_hold, coordination_
         CATALOG_OUTPUT_CLAIM: (hold_uid, 10001, "0700"),
         COORDINATION_HOLD_CLAIM: (hold_uid, hold_uid, "0700"),
     }
+    actor_assignment = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true"
+    actor_binds = {ACTOR_CAPABILITY_CLAIM: "actor-owner", ENTITY_WRITER_CLAIM: "actor-writer"} if actor_assignment else {}
     pairs = tuple(
         pair
-        for pair in declarations("dev", scope.node, catalog_output=True, coordination_hold=True)
-        if pair[1]["metadata"]["name"] in backing
+        for pair in declarations("dev", scope.node, catalog_output=True, coordination_hold=True,
+                                 actor_assignment=actor_assignment)
+        if pair[1]["metadata"]["name"] in backing or pair[1]["metadata"]["name"] in actor_binds
     )
     for pv, claim in pairs:
         name = claim["metadata"]["name"]
@@ -298,6 +303,8 @@ def install_world_backing(scope, *, world_hold, coordination_hold, coordination_
         if name == COORDINATION_HOLD_CLAIM:
             scope.observe_bind(coordination_hold, path, hold_uid, readonly=True)
             run(scope.dock + ["test", "!", "-e", path + "/expected-digest"])
+        elif name in actor_binds:
+            scope.observe_bind(scope.artifacts / actor_binds[name], path, owner_uid, readonly=True)
         else:
             scope.new_directory(path, *backing[name])
     pairs = (world_socket_backing("dev", scope.node, enabled=True), *pairs)
@@ -365,7 +372,7 @@ def _postgres_image(scope, tag, image_id):
     return image, original, platform
 
 
-def install_postgres(scope, *, image_tag, image_id, game_session_migration=None):
+def install_postgres(scope, *, image_tag, image_id, game_session_migration=None, include_game_logic=False):
     scope.check_scope()
     image, image_index, manifest_digest = _postgres_image(scope, image_tag, image_id)
     uid_pg, gid_pg = (
@@ -404,6 +411,8 @@ def install_postgres(scope, *, image_tag, image_id, game_session_migration=None)
             "world_management_service",
         )
     }
+    if include_game_logic:
+        owners["game_logic_service"] = secrets.token_hex(24)
     write_private(
         scope.artifacts / "database-credentials.json", json.dumps({"postgres": password, "owners": owners}) + "\n"
     )
@@ -499,6 +508,8 @@ def install_postgres(scope, *, image_tag, image_id, game_session_migration=None)
            else f"CREATE DATABASE {name} OWNER {name};")
         for name, token in owners.items()
     )
+    if include_game_logic:
+        sql += "\nREVOKE CONNECT, TEMPORARY ON DATABASE game_logic_service FROM PUBLIC;"
     run(
         scope.kube
         + ["exec", "-i", "postgres", "--", "psql", "-XqAt", "-U", "postgres", "-d", "firemud", "-v", "ON_ERROR_STOP=1"],
@@ -616,6 +627,20 @@ def install_coordination(scope, *, migration_observer_password=None):
     from kind_installed_play_manifest import PreboundClaim
 
     scope.check_scope()
+    initial_account_barrier = os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true"
+    actor_assignment = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true"
+    issuer_bootstrap = os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true"
+    original_new_provisional = os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL") == "true"
+    original_new_final = os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true"
+    if original_new_final:
+        require(original_new_provisional, "Installed final admission requires original NEW provisional ownership")
+    if initial_account_barrier:
+        require(actor_assignment and issuer_bootstrap, "Installed INITIAL Account requires the real actor and issuer owners")
+    if original_new_provisional:
+        require(
+            initial_account_barrier and actor_assignment and issuer_bootstrap and migration_observer_password is not None,
+            "Installed Original NEW provisional requires INITIAL Account, issuer and actor owners",
+        )
     output = scope.artifacts / "coordination"
     output.mkdir(mode=0o700)
     pins = RunScope(scope.cluster, UUID(scope.cluster_uid), UUID(scope.namespace_uid), scope.cluster + "-protected")
@@ -641,6 +666,10 @@ def install_coordination(scope, *, migration_observer_password=None):
             owner_probe=owner,
             migration_observer_password=migration_observer_password,
             installed_issuer_bootstrap=migration_observer_password is not None,
+            installed_initial_account_barrier=initial_account_barrier,
+            installed_actor_assignment=actor_assignment,
+            installed_original_new_provisional=original_new_provisional,
+            installed_original_new_final=original_new_final,
         )
         write_private(output / "ca.crt", (directory / "ca.crt").read_bytes())
     require(transport.image == REDIS_IMAGE, "Unexpected Coordination image")

@@ -7,6 +7,7 @@ import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -14,10 +15,13 @@ import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionS
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCredentialPresentation;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyCustody;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.WebSocketSession;
@@ -93,6 +97,9 @@ public final class AuthenticatedDirectTextSessions {
     return ingress;
   }
 
+  record JoinedFixture(
+      DirectTextAuthenticatedLobbyScope scope, CanonicalInitialPlayerLocationRequest placement) {}
+
   public final class Connection implements DirectTextAuthenticatedLobbyCustody {
     private final WebSocketSession socket;
     private final AuthenticatedDirectTextIngress ingress;
@@ -103,10 +110,14 @@ public final class AuthenticatedDirectTextSessions {
     private final CountDownLatch drained = new CountDownLatch(1);
     private volatile Thread closingThread;
     private final Map<Thread, CanonicalGameplayLoginResult> borrowed = new ConcurrentHashMap<>();
+    private final AtomicReference<InstalledFixtureOriginalNewCandidate.Attempt> fixtureAttempt =
+        new AtomicReference<>();
     private volatile InitialGameplayLoginCredentialPresentation credentials;
     private volatile InitialGameplayLoginOwner.Outcome outcome;
     DirectTextWorldSelectionService.SelectionSnapshot menu;
     DirectTextAuthenticatedLobbyScope selectedScope;
+    JoinedFixture joinedFixture;
+    volatile InstalledFixtureFinalAdmission.Admitted admittedFixture;
 
     private Connection(
         WebSocketSession socket, AuthenticatedDirectTextIngress ingress, Connection predecessor) {
@@ -129,6 +140,9 @@ public final class AuthenticatedDirectTextSessions {
         }
         menu = null;
         selectedScope = null;
+        joinedFixture = null;
+        admittedFixture = null;
+        fixtureAttempt.set(null);
         credentials =
             InitialGameplayLoginCredentialPresentation.fromAuthenticatedIngress(
                 ingress, email, ownedSecret);
@@ -200,6 +214,12 @@ public final class AuthenticatedDirectTextSessions {
           && current.get(ingress.transport().transportSessionId()) == this;
     }
 
+    InstalledFixtureOriginalNewCandidate.Attempt fixtureAttempt() {
+      requireLive();
+      return fixtureAttempt.updateAndGet(existing ->
+          existing == null ? InstalledFixtureOriginalNewCandidate.Attempt.create() : existing);
+    }
+
     private void requireLive() {
       if (!isCurrent()) throw unavailable();
     }
@@ -233,6 +253,9 @@ public final class AuthenticatedDirectTextSessions {
           outcome = null;
           menu = null;
           selectedScope = null;
+          joinedFixture = null;
+          admittedFixture = null;
+          fixtureAttempt.set(null);
         } finally {
           lifetime.writeLock().unlock();
         }

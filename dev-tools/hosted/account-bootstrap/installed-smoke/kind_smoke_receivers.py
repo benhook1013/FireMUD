@@ -26,7 +26,13 @@ from kind_first_open_storage import (
     first_open_storage_environment,
     stage_first_open_game_session_storage,
 )
-from kind_installed_issuer_layout import ISSUER_DATABASE_SECRET, issuer_database_reference
+from kind_installed_issuer_layout import (
+    ADMISSION_DATABASE_CREDENTIALS,
+    ISSUER_DATABASE_SECRET,
+    admission_database_reference,
+    installed_account_capacity_policy,
+    issuer_database_reference,
+)
 from kind_installed_play_manifest import (
     _stage_account,
     installed_fixture_websocket_environment,
@@ -35,11 +41,17 @@ from kind_installed_play_manifest import (
 )
 from kind_login_coordination_hold import HOLD_ENABLED, HOLD_SOCKET, SOCKET_PATH, mount_coordination_owner
 from kind_receiver_deployments import _mount_catalog_output, catalog_capture_environment, stage_protected_pod_uid
-from kind_receiver_lineage import ReceiverPin, verify_receiver_lineages
+from kind_receiver_lineage import (
+    ACCOUNT_DATABASE_SECRET,
+    ReceiverPin,
+    account_database_reference,
+    verify_receiver_lineages,
+)
 from kind_receiver_staging import exact_staged_receiver, receiver_pod_cohort, wait_for_staged_receivers
-from kind_shared_backing import ACCOUNT_SIGNER_READER_GID, CATALOG_OUTPUT_CLAIM
+from kind_shared_backing import ACCOUNT_SIGNER_READER_GID, ACTOR_CAPABILITY_CLAIM, CATALOG_OUTPUT_CLAIM
 from kind_shared_backing import declarations as shared_backing_declarations
 from kind_smoke_catalog_provenance import PRIOR_ABSENCE_PROBE
+from kind_smoke_scope import ACTOR_OWNER_PATH
 
 os.umask(0o077)
 fixture = runpy.run_path(str(repo / "dev-tools/smoke/pre-v1-signer-fixtures.py"))
@@ -60,6 +72,14 @@ stage = AccountApiProjectionStage(
 roots = home / "keys"
 jwks_uri = "https://account-service:443/.well-known/jwks.json"
 issuer_bootstrap_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true"
+actor_assignment_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true"
+entitlement_proof_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF") == "true"
+initial_account_barrier_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true"
+original_new_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL") == "true"
+final_admission_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true"
+capacity_birth_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED") == "true"
+AUTHORED_SOURCE = "/app/run-owned-authored-world-source"
+ACCOUNT_AUTHORED_SOURCE = "account-authored-world-source"
 
 
 def run(command, raw=None, *, timeout=25):
@@ -102,6 +122,19 @@ def encoded(value):
 
 
 def apply_receivers():
+    if final_admission_enabled and not (
+        original_new_enabled and capacity_birth_enabled
+        and os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true"
+    ):
+        raise ValueError("Installed final admission requires provisional owners, Account capacity and LOOK")
+    if original_new_enabled and not (
+        issuer_bootstrap_enabled and actor_assignment_enabled and entitlement_proof_enabled
+        and initial_account_barrier_enabled
+    ):
+        raise ValueError("Installed provisional admission needs the prior actor and Account owners")
+    if capacity_birth_enabled and (not actor_assignment_enabled or not re.fullmatch(r"firemud-play-[0-9a-f]{8}", name)):
+        raise ValueError("Account capacity birth requires the exact installed actor fixture")
+    capacity_policy = installed_account_capacity_policy(os.environ) if capacity_birth_enabled else {}
     images = {
         service: json.loads(
             (
@@ -171,6 +204,13 @@ def apply_receivers():
         obj("v1", "ServiceAccount", "account-service", automountServiceAccountToken=False),
         obj("v1", "ConfigMap", "jwt-jwks", data={"jwks.json": '{"keys":[]}'}),
     ]
+    if actor_assignment_enabled:
+        source = (home / "authored-source-owner-receipt.json").read_bytes()
+        if not 0 < len(source) <= 16 * 1024:
+            raise ValueError("Expected the bounded Game Design fixture receipt for Account")
+        objects.append(obj("v1", "ConfigMap", ACCOUNT_AUTHORED_SOURCE, immutable=True, data={
+            "source-receipt.json": source.decode("utf-8"),
+        }))
     passwords = json.loads((home / "database-credentials.json").read_bytes())["owners"]
     protected = json.loads((home / "coordination/private-client-inputs.json").read_bytes())["app"]
     request = UUID((home / "catalog-request").read_text().strip())
@@ -247,6 +287,18 @@ def apply_receivers():
             )
         else:
             env["FIREMUD_SERVICES_ACCOUNT_SERVICE"] = "account-service:6565"
+            if actor_assignment_enabled:
+                env["FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"] = "true"
+                if entitlement_proof_enabled:
+                    env["FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF"] = "true"
+                    if initial_account_barrier_enabled:
+                        env["FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER"] = "true"
+                        if original_new_enabled:
+                            env["FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL"] = "true"
+                            if final_admission_enabled:
+                                env["FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL"] = "true"
+                                env["FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK"] = "true"
+                                env["FIREMUD_SERVICES_GAME_LOGIC_SERVICE"] = "game-logic-service:6565"
         references = receiver_coordination_reference(workload)
         cred = references["valueFrom"]["secretKeyRef"]
         objects.append(
@@ -261,7 +313,11 @@ def apply_receivers():
         env.update({key: value for key, value in protected[workload].items() if key != references["name"]})
         env["FIREMUD_REDIS_CACHE_HOST"] = "redis-cache"
         if is_account:
-            env["FIREMUD_POSTGRES_PASSWORD"] = passwords[db]
+            account_database = account_database_reference()
+            objects.append(obj(
+                "v1", "Secret", ACCOUNT_DATABASE_SECRET, immutable=True,
+                stringData={"password": passwords[db]},
+            ))
             env.update(
                 FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_ENABLED="true",
                 FIREMUD_PRE_V1_SIGNER_READER_GID=str(ACCOUNT_SIGNER_READER_GID),
@@ -272,6 +328,16 @@ def apply_receivers():
                 FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REQUEST_DIGEST_KEYRING_PATH="/var/run/secrets/firemud/request-digest",
                 FIREMUD_ACCOUNT_RESPONSE_ENVELOPE_KEYRING_PATH="/var/run/secrets/firemud/response-envelope",
             )
+            if actor_assignment_enabled:
+                env.update(
+                    FIREMUD_ACCOUNT_ACTOR_STAGING_ELIGIBILITY_ENABLED="true",
+                    FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH=AUTHORED_SOURCE + "/source-receipt.json",
+                    FIREMUD_SERVICES_GAME_DESIGN_SERVICE="game-design-service:6565",
+                    FIREMUD_SERVICES_GAME_SESSION_SERVICE="game-session-service:6565",
+                )
+            if capacity_birth_enabled:
+                env["FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED"] = "true"
+                env.update(capacity_policy)
         else:
             env.update(first_open_storage_environment())
             env.update(
@@ -287,7 +353,7 @@ def apply_receivers():
             env.update(
                 FIREMUD_CANONICAL_GAME_INSTANCE_LAUNCH_ASSOCIATION_OWNER_READ_ENABLED="true",
                 FIREMUD_CANONICAL_GAMEPLAY_ROSTER_OWNER_READ_ENABLED="true",
-                FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH="/app/run-owned-authored-world-source/source-receipt.json",
+                FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH=AUTHORED_SOURCE + "/source-receipt.json",
             )
             for owner in (
                 "world-management",
@@ -315,8 +381,20 @@ def apply_receivers():
                 ).hexdigest(),
             )
             issuer_references.append(issuer_database_reference())
+            for selector, variable, role in ADMISSION_DATABASE_CREDENTIALS:
+                if env.get(selector) != "true":
+                    continue
+                reference = admission_database_reference(variable, role)
+                secret_name = reference["valueFrom"]["secretKeyRef"]["name"]
+                password = (home / f"game-session/{role}-runtime.password").read_text().strip()
+                secret = obj("v1", "Secret", secret_name, immutable=True, stringData={"password": password})
+                run(kube + ["create", "-f", "-"], encoded(secret))
+                issuer_references.append(reference)
         literals = [{"name": k, "value": v} for k, v in env.items()]
-        env_rows = [*RECEIVER_IDENTITY_ENV, *literals, references, *issuer_references]
+        env_rows = [
+            *RECEIVER_IDENTITY_ENV, *literals, references,
+            *([account_database] if is_account else []), *issuer_references,
+        ]
         literal_environments[workload] = literals
         volumes = [
             {
@@ -338,6 +416,21 @@ def apply_receivers():
                 "subPath": "initial-admission-capability.json",
             },
         ]
+        if not is_account or actor_assignment_enabled:
+            source_volume = (
+                {"configMap": {"name": ACCOUNT_AUTHORED_SOURCE, "defaultMode": 0o444}} if is_account
+                else {"persistentVolumeClaim": {"claimName": "authored-world-source", "readOnly": True}}
+            )
+            volumes.append({"name": "source", **source_volume})
+            mounts.append({"name": "source", "mountPath": AUTHORED_SOURCE, "readOnly": True})
+        if not is_account and actor_assignment_enabled:
+            volumes.append({
+                "name": ACTOR_CAPABILITY_CLAIM,
+                "persistentVolumeClaim": {"claimName": ACTOR_CAPABILITY_CLAIM, "readOnly": True},
+            })
+            mounts.append({
+                "name": ACTOR_CAPABILITY_CLAIM, "mountPath": ACTOR_OWNER_PATH, "readOnly": True,
+            })
         container = {
             "name": workload,
             "image": images[workload],
@@ -396,10 +489,6 @@ def apply_receivers():
             mounts.append({"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True})
             stage_protected_pod_uid(spec)
             _mount_catalog_output(spec, container)
-            volumes.append(
-                {"name": "source", "persistentVolumeClaim": {"claimName": "authored-world-source", "readOnly": True}}
-            )
-            mounts.append({"name": "source", "mountPath": "/app/run-owned-authored-world-source", "readOnly": True})
             volumes.append({"name": "jwks", "configMap": {"name": "jwt-jwks", "defaultMode": 0o444}})
             mounts.append({"name": "jwks", "mountPath": "/var/run/secrets/firemud/jwks", "readOnly": True})
         deployment = obj(
@@ -510,6 +599,10 @@ def qualify_lineages(staged):
             coordination_credential=True,
             first_open_credential=(workload == "game-session-service"),
             issuer_credential=(workload == "game-session-service" and issuer_bootstrap_enabled),
+            initial_account_credential=(workload == "game-session-service" and initial_account_barrier_enabled),
+            original_new_credential=(workload == "game-session-service" and original_new_enabled),
+            final_admission_credential=(workload == "game-session-service" and final_admission_enabled),
+            account_database_credential=(workload == "account-service"),
         )
     expected_deployments = frozenset(pin.deployment_uid for pin in pins.values())
 

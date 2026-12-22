@@ -214,6 +214,19 @@ class TcpProxyTlsListenerTest {
     TcpProxyTlsListener.InternalOnlyHttpHandler handler =
         new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate);
 
+    var readinessRequest = MockServerHttpRequest.get("/internal/gameplay/tcp/readiness").build();
+    var defaultReadiness = new MockServerHttpResponse();
+    handler.handle(readinessRequest, defaultReadiness).block();
+    assertThat(defaultReadiness.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+    assertThat(delegated).isFalse();
+
+    var installedReadiness = new MockServerHttpResponse();
+    new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate, true)
+        .handle(readinessRequest, installedReadiness)
+        .block();
+    assertThat(installedReadiness.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+    assertThat(delegated).isTrue();
+
     MockServerHttpResponse gameplayResponse = new MockServerHttpResponse();
     handler.handle(MockServerHttpRequest.get("/ws/game/demo").build(), gameplayResponse).block();
     assertThat(delegated).isTrue();

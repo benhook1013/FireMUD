@@ -1,4 +1,4 @@
-"""Qualify held Gateway and TCP Proxy in a caller-owned, disposable Kind run.
+"""Qualify installed Gateway and TCP Proxy edges in a caller-owned, disposable Kind run.
 
 The invoking smoke gate supplies independently recorded Pod and container IDs,
 the disposable Kind kubeconfig/context, and the Telnet server CA and hostname.
@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import smoke_common as smoke
 from held_admission_qualification import (
     GATEWAY_CONTAINER_PROBE_SCRIPT,
     MAX_HTTP_RESPONSE_BYTES,
@@ -363,3 +364,64 @@ def prove_held_edges(
     kind.check_pod(gateway, GATEWAY_CONTAINER)
     kind.read_seconds(timeout_seconds)
     return HeldEdgeObservation(gateway, tcp_proxy, gateway_status, proxy_status, trust, handshake, denial)
+
+
+def prove_open_telnet(
+    *,
+    kubeconfig: Path,
+    context: str,
+    tcp_proxy: PodIdentity,
+    telnet_ca_file: Path,
+    telnet_hostname: str,
+    selector: str,
+    username: str,
+    password: str,
+    timeout_seconds: int = 20,
+    cap_timeout=None,
+) -> list[dict]:
+    """Prove the installed fixture's positive flow after its runtime and edge owners open."""
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 120:
+        raise QualificationFailure("Expected a Telnet probe timeout between one and 120 seconds")
+    if not telnet_hostname.strip() or not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", selector):
+        raise QualificationFailure("Expected the Telnet TLS hostname and exact tenant/world selector")
+    if not telnet_ca_file.is_file():
+        raise QualificationFailure("Expected the pinned Telnet TLS CA file")
+
+    kind = _Kind(kubeconfig, context, timeout_seconds, cap_timeout=cap_timeout)
+    plan = smoke.canonical_fixture_play_steps(
+        username, password, selector, "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
+    )
+    plan = plan[1:]  # The positive receipt starts with LOGIN.
+    step_results = []
+
+    def execute(sock):
+        responses = []
+
+        def step(line, expected, label, timeout):
+            checks = [*expected, selector] if label == "WORLDS" else expected
+            budget = {"LOGIN": 100, "JOIN": 65}.get(label, timeout or timeout_seconds)
+            response = smoke.send_telnet_command_and_expect(
+                sock, responses, line, checks, label, kind.read_seconds(budget),
+                drain_timeout=1.0 if label == "PLAY" else 0.25,
+                step_results=step_results, retry_upstream_failure=False,
+            )
+            kind.read_seconds(timeout_seconds)
+            status = ["OK", label]
+            if not any(row.split(maxsplit=2)[:2] == status for row in response.splitlines()):
+                raise QualificationFailure(f"Telnet did not return the {label} success status")
+            if label == "WORLDS" and not smoke.fixture_worlds_response_contains_selector(response, selector):
+                raise QualificationFailure("Telnet WORLDS did not list the exact installed fixture")
+
+        smoke.run_command_plan(plan, step)
+
+    with kind.proxy_forward(tcp_proxy, TELNET_PORT) as port:
+        smoke.run_transport_session(
+            lambda: smoke.open_telnet_socket(
+                LOOPBACK, port, kind.read_seconds(timeout_seconds),
+                tls_enabled=True, tls_server_hostname=telnet_hostname, tls_ca_file=telnet_ca_file,
+            ),
+            execute,
+            "Installed TLS Telnet",
+        )
+    kind.read_seconds(timeout_seconds)
+    return step_results

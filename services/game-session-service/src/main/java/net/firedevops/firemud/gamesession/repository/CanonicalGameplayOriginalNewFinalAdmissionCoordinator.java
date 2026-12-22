@@ -11,6 +11,7 @@ import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionL
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
+import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
@@ -464,7 +465,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   finalReadback.admissionAtMillis(),
                   finalReadback.continuityExpiresAtMillis(),
                   finalReadback.canonicalSessionDurationMillis(),
-                  finalReadback.finalSessionSha256());
+                  finalReadback.finalSessionSha256(),
+                  finalReadback.finalAdmissionReadSelector());
             }
           }
         }
@@ -622,7 +624,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         receipt.admissionAtMillis(),
         receipt.continuityExpiresAtMillis(),
         receipt.sessionDurationMillis(),
-        receipt.finalSessionSha256());
+        receipt.finalSessionSha256(),
+        null);
   }
 
   private Currentness currentness(
@@ -1047,18 +1050,21 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     private final long continuityExpiresAtMillis;
     private final long canonicalSessionDurationMillis;
     private final String finalSessionSha256;
+    private final Selector finalReadSelector;
 
     private FinalAdmissionResult(
         UUID transitionId,
         long admissionAtMillis,
         long continuityExpiresAtMillis,
         long canonicalSessionDurationMillis,
-        String finalSessionSha256) {
+        String finalSessionSha256,
+        Selector finalReadSelector) {
       this.transitionId = Objects.requireNonNull(transitionId, "transitionId");
       this.admissionAtMillis = admissionAtMillis;
       this.continuityExpiresAtMillis = continuityExpiresAtMillis;
       this.canonicalSessionDurationMillis = canonicalSessionDurationMillis;
       this.finalSessionSha256 = Objects.requireNonNull(finalSessionSha256, "finalSessionSha256");
+      this.finalReadSelector = finalReadSelector;
     }
 
     UUID transitionId() {
@@ -1079,6 +1085,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
 
     String finalSessionSha256() {
       return finalSessionSha256;
+    }
+
+    Selector finalReadSelector() {
+      // Transferred confirmation proves the original receipt without the local session readback.
+      if (finalReadSelector == null) throw unavailable();
+      return finalReadSelector;
     }
 
     @Override

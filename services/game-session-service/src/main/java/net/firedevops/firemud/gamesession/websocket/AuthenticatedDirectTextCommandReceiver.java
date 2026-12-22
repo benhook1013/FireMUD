@@ -1,9 +1,15 @@
 package net.firedevops.firemud.gamesession.websocket;
 
+import io.grpc.Deadline;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.common.EmailCanonicalization;
+import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
+import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.ExpiredWorldSelectionException;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService.StaleWorldSelectionException;
@@ -12,29 +18,87 @@ import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandInterpretationResult;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
+import net.firedevops.firemud.gamesession.service.InstalledFixtureActorPlacement;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.WebSocketSession;
 
 /** Public receiving path. An unavailable protected owner never falls back to numeric authority. */
 @Component
 public final class AuthenticatedDirectTextCommandReceiver {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(AuthenticatedDirectTextCommandReceiver.class);
   private final AuthenticatedDirectTextSessions sessions;
   private final ObjectProvider<InitialGameplayLoginOwner> logins;
   private final ObjectProvider<DirectTextWorldSelectionService> selections;
   private final ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies;
+  private final ObjectProvider<InstalledFixtureActorPlacement> fixturePlacements;
+  private final ObjectProvider<AccountPlayerAdmissionEntitlementClient> fixtureEntitlements;
+  private final ObjectProvider<InstalledFixtureInitialAccountBarrier> fixtureInitialAccount;
+  private final ObjectProvider<InstalledFixtureOriginalNewCandidate> fixtureOriginalNew;
+  private final ObjectProvider<InstalledFixtureFinalAdmission> fixtureFinalAdmission;
+  private final ObjectProvider<InstalledFixtureLookClient> fixtureLook;
 
   public AuthenticatedDirectTextCommandReceiver(
       AuthenticatedDirectTextSessions sessions,
       ObjectProvider<InitialGameplayLoginOwner> logins,
       ObjectProvider<DirectTextWorldSelectionService> selections,
       ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies) {
+    this(sessions, logins, selections, lobbies, null, null, null, null);
+  }
+
+  public AuthenticatedDirectTextCommandReceiver(
+      AuthenticatedDirectTextSessions sessions,
+      ObjectProvider<InitialGameplayLoginOwner> logins,
+      ObjectProvider<DirectTextWorldSelectionService> selections,
+      ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies,
+      ObjectProvider<InstalledFixtureActorPlacement> fixturePlacements,
+      ObjectProvider<AccountPlayerAdmissionEntitlementClient> fixtureEntitlements,
+      ObjectProvider<InstalledFixtureInitialAccountBarrier> fixtureInitialAccount,
+      ObjectProvider<InstalledFixtureOriginalNewCandidate> fixtureOriginalNew) {
+    this(
+        sessions,
+        logins,
+        selections,
+        lobbies,
+        fixturePlacements,
+        fixtureEntitlements,
+        fixtureInitialAccount,
+        fixtureOriginalNew,
+        null,
+        null);
+  }
+
+  @Autowired
+  public AuthenticatedDirectTextCommandReceiver(
+      AuthenticatedDirectTextSessions sessions,
+      ObjectProvider<InitialGameplayLoginOwner> logins,
+      ObjectProvider<DirectTextWorldSelectionService> selections,
+      ObjectProvider<DirectTextAuthenticatedLobbyOwner> lobbies,
+      ObjectProvider<InstalledFixtureActorPlacement> fixturePlacements,
+      ObjectProvider<AccountPlayerAdmissionEntitlementClient> fixtureEntitlements,
+      ObjectProvider<InstalledFixtureInitialAccountBarrier> fixtureInitialAccount,
+      ObjectProvider<InstalledFixtureOriginalNewCandidate> fixtureOriginalNew,
+      ObjectProvider<InstalledFixtureFinalAdmission> fixtureFinalAdmission,
+      ObjectProvider<InstalledFixtureLookClient> fixtureLook) {
     this.sessions = sessions;
     this.logins = logins;
     this.selections = selections;
     this.lobbies = lobbies;
+    this.fixturePlacements = fixturePlacements;
+    this.fixtureEntitlements = fixtureEntitlements;
+    this.fixtureInitialAccount = fixtureInitialAccount;
+    this.fixtureOriginalNew = fixtureOriginalNew;
+    this.fixtureFinalAdmission = fixtureFinalAdmission;
+    this.fixtureLook = fixtureLook;
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
@@ -74,6 +138,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
           yield connection.withLogin((original, result) -> {
             if (connection.menu == null)
               return failure("INVALID_ARGUMENT", "Run WORLDS before REALMS <world>");
+            connection.joinedFixture = null;
+            connection.admittedFixture = null;
             connection.selectedScope =
                 required(lobbies)
                     .realms(original, result, connection, connection.menu, request.worldSelector());
@@ -98,17 +164,40 @@ public final class AuthenticatedDirectTextCommandReceiver {
             if (!selected.equals(connection.selectedScope.publicTarget()))
               return failure(
                   "INVALID_ARGUMENT", "Use REALMS <world> before JOIN of a different world");
+            connection.joinedFixture = null;
+            connection.admittedFixture = null;
             var observation = required(lobbies).join(original, result, connection);
             if (observation.status()
                     != DirectTextAuthenticatedLobbyOwner.Status.COMPLETED_CURRENT_NON_ADMITTING
                 || observation.currentReply().isEmpty()) throw new IllegalStateException();
+            if (fixturePlacements != null) {
+              var placement = fixturePlacements.getIfAvailable();
+              if (placement != null) {
+                var scope = connection.selectedScope;
+                connection.joinedFixture =
+                    new AuthenticatedDirectTextSessions.JoinedFixture(
+                        scope, placement.placeAfterJoin(result, selected));
+              }
+            }
             return success("Joined public production realm");
           });
         }
         // LOGIN and JOIN are not admission. Until the canonical binding owner is qualified, the
         // retired numeric entitlement route must never be selected by this protected receiver.
-        case PLAY -> failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
-        case LOGOUT -> success("Logged out");
+        case PLAY -> {
+          if (fixtureEntitlements != null) {
+            var entitlements = fixtureEntitlements.getIfAvailable();
+            if (entitlements != null)
+              yield verifyInstalledFixtureEntitlement(connection, command, entitlements);
+          }
+          yield failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
+        }
+        case LOOK -> lookInstalledFixture(connection, command);
+        case LOGOUT -> {
+          connection.joinedFixture = null;
+          connection.admittedFixture = null;
+          yield success("Logged out");
+        }
         default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
       };
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {
@@ -137,6 +226,159 @@ public final class AuthenticatedDirectTextCommandReceiver {
     } catch (RuntimeException unavailable) {
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
     }
+  }
+
+  private TextCommandInterpretationResult verifyInstalledFixtureEntitlement(
+      AuthenticatedDirectTextSessions.Connection connection,
+      TextCommand command,
+      AccountPlayerAdmissionEntitlementClient entitlements) {
+    var request = command.playRequestPayload().orElse(null);
+    if (command.args().size() != 1
+        || request == null
+        || request.worldSelector() == null
+        || request.worldSelector().isBlank()) {
+      return failure("INVALID_ARGUMENT", "Usage: PLAY <world>");
+    }
+    return connection.withLogin((original, login) -> {
+      var joined = connection.joinedFixture;
+      if (joined == null
+          || joined.scope() != connection.selectedScope
+          || connection.menu == null
+          || required(selections)
+              .resolve(connection.menu, request.worldSelector())
+              .filter(joined.scope().publicTarget()::equals)
+              .isEmpty()) {
+        return failure("INVALID_ARGUMENT", "Run JOIN <world> before PLAY <world>");
+      }
+      return connection.withCurrent(
+          original,
+          login,
+          transport -> {
+            var placements = required(fixturePlacements);
+            placements.readCurrentPlacement(joined.placement());
+            var provisional =
+                fixtureOriginalNew == null ? null : fixtureOriginalNew.getIfAvailable();
+            var finish =
+                fixtureFinalAdmission == null ? null : fixtureFinalAdmission.getIfAvailable();
+            BooleanSupplier current =
+                () ->
+                    connection.isCurrent()
+                        && connection.joinedFixture == joined
+                        && connection.selectedScope == joined.scope();
+            var admitted = connection.admittedFixture;
+            if (admitted != null && finish != null) {
+              if (!admitted.placement().equals(joined.placement())) {
+                throw new IllegalStateException(
+                    "The current JOIN differs from the installed admission");
+              }
+              finish.requireAdmitted(admitted, current);
+              return success("Now playing " + joined.scope().publicTarget().realmDisplayName());
+            }
+            var attempt = provisional == null ? null : connection.fixtureAttempt();
+            var evidence =
+                entitlements.read(
+                    joined.scope(),
+                    original,
+                    transport,
+                    attempt == null ? UUID.randomUUID() : attempt.requestId(),
+                    login,
+                    current);
+            var facts = evidence.fields();
+            if (!evidence.isRunOwnedFixtureSource()
+                || !evidence.membershipSource().gameplayAdmissionAllowed()
+                || !Boolean.TRUE.equals(facts.get("gameplayAvailable"))
+                || !Boolean.TRUE.equals(facts.get("allowNewGameplayBindings"))) {
+              return failure(
+                  "ENTITLEMENT_UNAVAILABLE", "Current Account gameplay entitlement unavailable");
+            }
+            LOG.info(
+                "Installed fixture Account entitlement verified snapshot={}",
+                facts.get("snapshotIdentity"));
+            if (fixtureInitialAccount != null) {
+              var initial = fixtureInitialAccount.getIfAvailable();
+              if (initial != null) {
+                if (!initial.verifyOrInitialize(
+                    original, login, joined.scope().publicTarget(), joined.placement())) {
+                  return failure("ADMISSION_UNAVAILABLE", "Initial Account barrier unavailable");
+                }
+                if (provisional != null) {
+                  if (!current.getAsBoolean()) throw new IllegalStateException();
+                  var prepared =
+                      provisional.install(
+                          attempt,
+                          login,
+                          joined.scope().publicTarget(),
+                          joined.placement(),
+                          placements.readCurrentPlacement(joined.placement()));
+                  if (finish != null) {
+                    var completed =
+                        finish.complete(
+                            attempt,
+                            prepared,
+                            login,
+                            joined.placement(),
+                            current,
+                            () ->
+                                entitlements.read(
+                                    joined.scope(),
+                                    original,
+                                    transport,
+                                    attempt.requestId(),
+                                    login,
+                                    current));
+                    if (!current.getAsBoolean()) throw new IllegalStateException();
+                    connection.admittedFixture = completed;
+                    return success(
+                        "Now playing " + joined.scope().publicTarget().realmDisplayName());
+                  }
+                  return failure(
+                      "ADMISSION_UNAVAILABLE",
+                      "Canonical admission pending after verified provisional candidate");
+                }
+                return failure(
+                    "ADMISSION_UNAVAILABLE",
+                    "Canonical admission pending after verified initial Account barrier");
+              }
+            }
+            return failure(
+                "ADMISSION_UNAVAILABLE",
+                "Canonical admission pending after verified Account entitlement");
+          });
+    });
+  }
+
+  private TextCommandInterpretationResult lookInstalledFixture(
+      AuthenticatedDirectTextSessions.Connection connection, TextCommand command) {
+    var look = fixtureLook == null ? null : fixtureLook.getIfAvailable();
+    var admission = fixtureFinalAdmission == null ? null : fixtureFinalAdmission.getIfAvailable();
+    if (look == null || admission == null) {
+      return failure("FEATURE_UNAVAILABLE", "Command unavailable");
+    }
+    if (!command.args().isEmpty()) return failure("INVALID_ARGUMENT", "Usage: LOOK");
+    return connection.withLogin((original, login) -> {
+      var joined = connection.joinedFixture;
+      var admitted = connection.admittedFixture;
+      if (joined == null || admitted == null || !joined.placement().equals(admitted.placement())) {
+        return failure("ADMISSION_UNAVAILABLE", "Complete PLAY before LOOK");
+      }
+      BooleanSupplier current =
+          () ->
+              connection.isCurrent()
+                  && connection.joinedFixture == joined
+                  && connection.selectedScope == joined.scope()
+                  && connection.admittedFixture == admitted;
+      admission.requireAdmitted(admitted, current);
+      var currentPlacement = required(fixturePlacements).readCurrentPlacement(admitted.placement());
+      var output =
+          look.look(
+              currentPlacement.lifecycleAssignment().request(),
+              admitted.placement(),
+              "R-" + currentPlacement.observation().getObservedRuntimeRoomKey(),
+              "",
+              Deadline.after(5, TimeUnit.SECONDS));
+      admission.requireAdmitted(admitted, current);
+      return new TextCommandInterpretationResult(CommandEnqueueResult.success(), List.of(output));
+    });
   }
 
   private static <T> T required(ObjectProvider<T> provider) {

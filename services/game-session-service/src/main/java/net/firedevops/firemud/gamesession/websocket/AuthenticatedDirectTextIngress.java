@@ -83,6 +83,18 @@ public final class AuthenticatedDirectTextIngress {
         GameplayLoginTransportClass.GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET);
   }
 
+  static boolean isAuthenticatedGatewayRequest(
+      ServletServerHttpRequest request, int dedicatedPort, String namespace) {
+    if (!GrpcPeerIdentity.isValidNamespace(namespace)) return false;
+    try {
+      return GrpcPeerIdentity.fromCertificate(requireClientCertificate(request, dedicatedPort))
+          .filter(peer -> peer.isService("spring-cloud-gateway") && peer.isInNamespace(namespace))
+          .isPresent();
+    } catch (IllegalArgumentException invalid) {
+      return false;
+    }
+  }
+
   private static X509Certificate requireClientCertificate(
       ServerHttpRequest request, int dedicatedPort) {
     if (!(request instanceof ServletServerHttpRequest servlet)

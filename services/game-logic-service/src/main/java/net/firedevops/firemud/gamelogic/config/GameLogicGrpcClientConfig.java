@@ -85,7 +85,8 @@ public class GameLogicGrpcClientConfig {
   @Bean
   @ConditionalOnExpression(
       "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:false}"
-          + " and ${firemud.pre-v1.gate-waivers.enabled:false}")
+          + " and (${firemud.pre-v1.gate-waivers.enabled:false}"
+          + " or ${FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK:false})")
   RunOwnedFixtureLookWorldServiceGrpc.RunOwnedFixtureLookWorldServiceBlockingStub
       fixtureLookWorldStub(@Value("${firemud.grpc.workload-namespace:}") String namespace) {
     String peer = "spiffe://firemud/ns/" + namespace + "/sa/world-management-service";
@@ -97,7 +98,8 @@ public class GameLogicGrpcClientConfig {
   @Bean
   @ConditionalOnExpression(
       "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:false}"
-          + " and ${firemud.pre-v1.gate-waivers.enabled:false}")
+          + " and (${firemud.pre-v1.gate-waivers.enabled:false}"
+          + " or ${FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK:false})")
   RunOwnedFixtureLookEntityServiceGrpc.RunOwnedFixtureLookEntityServiceBlockingStub
       fixtureLookEntityStub(@Value("${firemud.grpc.workload-namespace:}") String namespace) {
     String peer = "spiffe://firemud/ns/" + namespace + "/sa/entity-management-service";

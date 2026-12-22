@@ -56,7 +56,7 @@ def _read_reply(stream, connection=None):
             return data[:-2]
         if kind == b"*":
             count = int(value)
-            _require(depth < 2 and 0 <= count <= 64)
+            _require(depth < 3 and 0 <= count <= 64)
             return tuple(frame(depth + 1) for _ in range(count))
         # Neither credentials nor remote error messages belong in diagnostic output.
         raise ValueError("Protected fixture Redis native observation unavailable")
@@ -187,6 +187,99 @@ class CoordinationNativeProbe:
                 verified.append(verify_held_ops_acl(_HeldOpsReadback(connection, stream, run_id, credential)))
         _require(verified[0] == verified[1])
         return verified[0]
+
+    def verify_installed_initial_account_access(self, retained, tenant_tag, account_id, state_namespace):
+        """Observe the precise barrier key's role permissions on the held primary without mutating Redis."""
+        _require(self.transport.installed_initial_account_barrier)
+        account, namespace = UUID(account_id), UUID(state_namespace)
+        _require(account.int and namespace.int and str(account) == account_id and str(namespace) == state_namespace)
+        _require(tenant_tag.startswith("g1-") and len(tenant_tag) == 35
+                 and all(character in "0123456789abcdef" for character in tenant_tag[3:]))
+        key = f"session:game:account-admission:{{{tenant_tag}}}:{account}:{namespace}"
+        principal = "gamesession_coord_app"
+        with self._connected(PRIMARY_HOST) as (connection, stream, _):
+            _require(_read_info(connection, stream)["run_id"] == retained.primary_run_id)
+            for arguments in (
+                ("TYPE", key), ("PTTL", key), ("HGETALL", key), ("HSET", key, "schema", "probe"),
+                ("EVALSHA", "0" * 40, "1", key),
+            ):
+                _require(_request(connection, stream, "ACL", "DRYRUN", principal, *arguments) == b"OK")
+            for denied, arguments in (
+                (principal, ("DEL", key)),
+                (principal, ("HSET", key + ":other-purpose", "schema", "probe")),
+                ("account_coord_app", ("HGETALL", key)),
+            ):
+                answer = _request(connection, stream, "ACL", "DRYRUN", denied, *arguments)
+                _require(type(answer) is bytes and answer.startswith(f"User {denied} has no permissions to ".encode()))
+            _require(_read_info(connection, stream)["run_id"] == retained.primary_run_id)
+
+    def verify_installed_recovery_exclusion(self, retained, region_key):
+        """Check the exact authored member ACLs deny reset and restore for every enabled user."""
+        _require(self.transport.installed_issuer_bootstrap and isinstance(region_key, str))
+        forbidden = (
+            ("FLUSHALL",), ("FLUSHDB",), ("SWAPDB", "0", "1"),
+            ("REPLICAOF", "NO", "ONE"), ("CONFIG", "SET", "appendonly", "no"),
+            ("CONFIG", "RESETSTAT"), ("ACL", "LOAD"), ("ACL", "SETUSER", "fixture-acl-check", "off"),
+            ("ACL", "DELUSER", "fixture-acl-check"), ("RESTORE", region_key, "0", "fixture-acl-check"),
+        )
+        observations = []
+        for host, expected_run_id, files in (
+            (PRIMARY_HOST, retained.primary_run_id, self.transport.redis_files),
+            (REPLICA_HOST, retained.replica_run_id, self.transport.replica_files),
+        ):
+            authored = tuple(line.split() for line in files["users.acl"].decode("ascii").splitlines())
+            _require(all(len(rule) >= 4 and rule[0] == "user" and rule[2] == "reset" for rule in authored))
+            identities = {rule[1]: rule[3] for rule in authored}
+            _require(len(identities) == len(authored) and identities.get("default") == "off")
+            _require(all(mode == ("off" if name == "default" else "on") for name, mode in identities.items()))
+            with self._connected(host) as (connection, stream, _):
+                before = _read_info(connection, stream)
+                _require(
+                    before["run_id"] == expected_run_id
+                    and before["master_replid"] == retained.replication_id
+                )
+                users = _request(connection, stream, "ACL", "USERS")
+                _require(type(users) is tuple and sorted(users) == sorted(name.encode("ascii") for name in identities))
+                for name, expected in sorted(identities.items()):
+                    record = _request(connection, stream, "ACL", "GETUSER", name)
+                    _require(type(record) is tuple and len(record) == 12)
+                    flags = dict(zip(record[::2], record[1::2])).get(b"flags", ())
+                    _require(expected.encode("ascii") in flags)
+                    if expected == "off":
+                        continue
+                    for arguments in forbidden:
+                        denied = _request(connection, stream, "ACL", "DRYRUN", name, *arguments)
+                        _require(type(denied) is bytes and denied.startswith(f"User {name} has no permissions to ".encode("ascii")))
+                after = _read_info(connection, stream)
+                _require(all(after[field] == before[field] for field in ("run_id", "master_replid", "role")))
+            observations.append((host, expected_run_id, tuple(sorted(identities.items()))))
+        return tuple(observations)
+
+    def read_installed_region_work_types(self, retained, region_ids, runtime_entity_id):
+        """Read the concrete first-region keys on the retained primary, without reading their values."""
+        _require(self.transport.installed_issuer_bootstrap and self.owner.ops_password is not None and len(region_ids) == 3)
+        _require(all(type(value) is UUID and value.int for value in region_ids))
+        _require(type(runtime_entity_id) is int and 0 < runtime_entity_id <= 2**63 - 1)
+        tag = "r1-" + "-".join(value.hex for value in region_ids)
+        region_prefix = f"tick:{{{tag}}}"
+        keys = (
+            f"{region_prefix}:meta",
+            f"tick-executor-lease:{{{tag}}}",
+            f"{region_prefix}:session-binding:{runtime_entity_id}",
+        )
+        with self._connected(PRIMARY_HOST) as (connection, stream, _):
+            before = _read_info(connection, stream)
+            _require(before["run_id"] == retained.primary_run_id
+                     and before["master_replid"] == retained.replication_id
+                     and before["role"] == "master")
+            _require(_request(connection, stream, "AUTH", OPS_PRINCIPAL, self.owner.ops_password) == b"OK")
+            types = tuple(_request(connection, stream, "TYPE", key) for key in keys)
+            _require(all(value in (b"none", b"list", b"hash", b"string", b"set", b"zset", b"stream")
+                         for value in types))
+            _require(_request(connection, stream, "AUTH", OWNER_PRINCIPAL, self.owner.primary_password) == b"OK")
+            after = _read_info(connection, stream)
+            _require(all(after[field] == before[field] for field in ("run_id", "master_replid", "role")))
+        return tuple((key, value.decode("ascii")) for key, value in zip(keys, types, strict=True))
 
     def capture_retained_aof(self, dispatch_epoch: UUID, migration_redis_run_id: str) -> RetainedAofReceipt:
         _require(type(dispatch_epoch) is UUID and dispatch_epoch.int != 0)

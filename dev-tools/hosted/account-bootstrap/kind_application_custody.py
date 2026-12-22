@@ -173,7 +173,9 @@ class FixtureInstallationCustody:
             require_protection_current()
             digest = f"sha256:{hashlib.sha256(artifact).hexdigest()}"
             endpoint.publish_digest(digest)
-            hold = KindInstallationHold(artifact, digest, require_protection_current)
+            hold = KindInstallationHold(
+                artifact, digest, require_protection_current, diagnostic_scope="initial-login",
+            )
             self._coordination_hold = hold
             return _GuardedHold(hold, self._scope_lock)
 

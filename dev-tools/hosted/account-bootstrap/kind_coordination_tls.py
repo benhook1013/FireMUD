@@ -24,6 +24,30 @@ ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
 OWNER_PRINCIPAL = "coord_fixture_owner"
 MIGRATION_OBSERVER = "coord_migration_observer"
+_INITIAL_ACCOUNT_BARRIER_PREFIX = "session:game:account-admission:"
+_HEX = "[0-9a-f]"
+_UUID_GLOB = "-".join(_HEX * group for group in (8, 4, 4, 4, 12))
+_TENANT_TAG_GLOB = f"{{g1-{_HEX * 32}}}"
+_INITIAL_ACCOUNT_BARRIER_GLOB = f"{_INITIAL_ACCOUNT_BARRIER_PREFIX}{_TENANT_TAG_GLOB}:{_UUID_GLOB}:{_UUID_GLOB}"
+_ORIGINAL_NEW_STRING_KEYS = (
+    f"~session:game:{_TENANT_TAG_GLOB}:{_UUID_GLOB}:{_UUID_GLOB}",
+    f"~session:game:index:character:{_TENANT_TAG_GLOB}:{_UUID_GLOB}:{_UUID_GLOB}",
+)
+_ORIGINAL_NEW_TENANT_SET_KEYS = (
+    f"~session:game:index:account-tenant:{_TENANT_TAG_GLOB}:{_UUID_GLOB}",
+    f"~session:game:index:tenant:{_TENANT_TAG_GLOB}",
+)
+_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY = f"~session:game:index:account:{_UUID_GLOB}"
+_REGION_TAG_GLOB = "{r1-" + "-".join((_HEX * 32,) * 3) + "}"
+_REGION_LEASE_KEY = f"~tick-executor-lease:{_REGION_TAG_GLOB}"
+_REGION_META_KEY = f"~tick:{_REGION_TAG_GLOB}:meta"
+_REGION_BINDING_KEYS = tuple(
+    f"~tick:{_REGION_TAG_GLOB}:session-binding:[1-9]" + "[0-9]" * digits
+    for digits in range(19)
+)
+_ISSUER_ADMISSION_KEY = f"~session:game:issuer-admission:{_TENANT_TAG_GLOB}:firemud-account-service:{_UUID_GLOB}:{_UUID_GLOB}"
+_CAPACITY_EXECUTION_KEY = f"~session:game:capacity-execution:{_TENANT_TAG_GLOB}:{_UUID_GLOB}"
+_CAPACITY_ORIGIN_KEY = f"~session:game:capacity-origin:{_TENANT_TAG_GLOB}:{_UUID_GLOB}"
 _OWNER_READ_COMMANDS = "+hello +ping +client|setinfo +client|id +info"
 _MIGRATION_READ_COMMANDS = "+hello +ping +info +config|get +client|setinfo +client|list +select +quit +scan +acl|users +dbsize"
 BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201c9d9f0"
@@ -104,6 +128,9 @@ class CoordinationTransport:
     client_env: dict[str, dict[str, str]] = field(repr=False)
     owner_probe_key: str | None = None
     installed_issuer_bootstrap: bool = False
+    installed_initial_account_barrier: bool = False
+    installed_original_new_provisional: bool = False
+    installed_original_new_final: bool = False
 
 
 
@@ -233,7 +260,11 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
            command_timeout_ms: int, acknowledgement_timeout_ms: int,
            owner_probe: OwnerProbeInput | None = None,
            migration_observer_password: str | None = None,
-           installed_issuer_bootstrap: bool = False) -> CoordinationTransport:
+           installed_issuer_bootstrap: bool = False,
+           installed_initial_account_barrier: bool = False,
+           installed_actor_assignment: bool = False,
+           installed_original_new_provisional: bool = False,
+           installed_original_new_final: bool = False) -> CoordinationTransport:
     """Return private install inputs. The caller retains deployment and evidence custody."""
     files = _inputs(scope, pins)
     if (
@@ -278,6 +309,19 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         }
     ):
         raise ValueError("Installed issuer bootstrap requires a separate fixture ops profile")
+    if installed_initial_account_barrier and (
+        scope.namespace != "dev" or not installed_issuer_bootstrap
+        or not re.fullmatch(r"firemud-play-[0-9a-f]{8}", scope.run_id)
+    ):
+        raise ValueError("INITIAL Account bootstrapping requires the installed protected fixture ops profile")
+    if installed_original_new_provisional and (
+        not installed_initial_account_barrier or not installed_actor_assignment
+    ):
+        raise ValueError("Installed Original NEW provisional requires INITIAL Account, issuer and actor owners")
+    if type(installed_original_new_final) is not bool or (
+        installed_original_new_final and installed_original_new_provisional is not True
+    ):
+        raise ValueError("Installed final admission requires the installed Original NEW provisional owner")
     encoded_ca = _encode_installed_ca(files["ca.crt"])
     _verify_tls(files)
 
@@ -293,6 +337,38 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
             acl[-1] += (
                 f" (~{installed_issuer_partition_key()} +evalsha +type +pttl +hlen +hgetall +hset)"
             )
+            if installed_initial_account_barrier:
+                # The new tenant, account and state IDs are selected by real
+                # owners after Redis startup. The service only receives barrier
+                # hash operations for that key family in this disposable Redis.
+                acl[-1] += f" (~{_INITIAL_ACCOUNT_BARRIER_GLOB} +evalsha +type +pttl +hgetall +hset)"
+            if installed_original_new_provisional:
+                string_keys = " ".join(_ORIGINAL_NEW_STRING_KEYS)
+                tenant_set_keys = " ".join(_ORIGINAL_NEW_TENANT_SET_KEYS)
+                # EVALSHA must cover all four candidate keys in one selector.
+                # Script subcommands and physical reads stay scoped to their key types.
+                acl[-1] += (
+                    f" ({string_keys} {tenant_set_keys} +evalsha)"
+                    f" ({string_keys} +type +pttl +get +set)"
+                    f" ({tenant_set_keys} +type +pttl +sismember +sadd)"
+                    f" ({_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +evalsha +type +pttl +sismember +sadd)"
+                )
+            if installed_original_new_final:
+                # Outer EVALSHA must authorize all keys in one selector. Scope each
+                # Lua read or write to the corresponding key family.
+                region_bindings = " ".join(_REGION_BINDING_KEYS)
+                account_barrier = f"~{_INITIAL_ACCOUNT_BARRIER_GLOB}"
+                acl[-1] += (
+                    f" ({_REGION_LEASE_KEY} {_REGION_META_KEY} {region_bindings} +evalsha +time)"
+                    f" ({_REGION_LEASE_KEY} +type +pttl +get +set +pexpire)"
+                    f" ({_REGION_META_KEY} +type +pttl +hget +hset)"
+                    f" ({region_bindings} +type +pttl +hlen +hget +hset)"
+                    f" ({string_keys} {tenant_set_keys} {account_barrier} {_ISSUER_ADMISSION_KEY}"
+                    f" {_CAPACITY_EXECUTION_KEY} {_CAPACITY_ORIGIN_KEY} +evalsha)"
+                    f" ({account_barrier} +hlen +hget)"
+                    f" ({_ISSUER_ADMISSION_KEY} +type +pttl +hlen +hget +hgetall +hset)"
+                    f" ({_CAPACITY_EXECUTION_KEY} {_CAPACITY_ORIGIN_KEY} +type +pttl +hlen +hget +hgetall +hset)"
+                )
         env[service] = {
             f"{prefix}URI": client_uris[principal],
             f"{prefix}COMMAND_TIMEOUT_MILLIS": str(command_timeout_ms),
@@ -315,6 +391,8 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         owner_commands = _OWNER_READ_COMMANDS
         if installed_issuer_bootstrap:
             owner_commands += " +acl|getuser +acl|dryrun +config|get"
+        if installed_original_new_final:
+            owner_commands += " +acl|users"
         acl.append(
             f"user {OWNER_PRINCIPAL} reset on #{primary_digest} resetchannels "
             f"~{owner_probe.key} {owner_commands} +get +set +waitaof"
@@ -364,4 +442,5 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), pins.sha256_by_name["ca.crt"],
         pins.sha256_by_name["tls.crt"], pins.sha256_by_name["replica.crt"],
         primary_files, replica_files, env, None if owner_probe is None else owner_probe.key, installed_issuer_bootstrap,
+        installed_initial_account_barrier, installed_original_new_provisional, installed_original_new_final,
     )
