@@ -2004,6 +2004,61 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
         path.write_text(json.dumps(value))
         path.chmod(0o600)
 
+    def test_game_design_rollout_failure_retains_only_bounded_startup_evidence(self):
+        wait = self.runner["require_installed_game_design_ready"]
+        original = subprocess.CalledProcessError(1, ["kubectl", "rollout", "status"])
+        pod = {
+            "spec": {"nodeName": self.scope.node, "serviceAccountName": "game-design-service"},
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "game-design-service",
+                    "state": {"waiting": {
+                        "reason": "CrashLoopBackOff", "message": "SecretValue",
+                    }},
+                    "lastState": {"terminated": {"reason": "Error", "exitCode": 1}},
+                    "restartCount": 2,
+                }],
+            },
+        }
+        slices = [{
+            "metadata": {"labels": {"kubernetes.io/service-name": service}},
+            "endpoints": [{"conditions": {"ready": True}}],
+        } for service in ("postgres", "redis-cache")]
+
+        with (
+            patch.dict(wait.__globals__, {"pods_ready": Mock(side_effect=original)}),
+            patch.object(subprocess, "check_output", side_effect=[
+                json.dumps({"items": [pod]}), json.dumps({"items": slices}),
+            ]) as read,
+            patch("builtins.print") as report,
+            self.assertRaises(subprocess.CalledProcessError) as failure,
+        ):
+            wait(self.scope)
+        self.assertIs(failure.exception, original)
+        self.assertEqual(read.call_args_list[0].args[0], self.scope.kubectl(
+            "get", "pods", "-l", "firemud.dev/workload=game-design-service", "-o", "json",
+        ))
+        messages = [call.args[0] for call in report.call_args_list]
+        self.assertEqual(messages, [
+            "Game Design startup: Pod phase=Running",
+            "Game Design startup: state=waiting reason=CrashLoopBackOff lastState=terminated reason=Error exit=1 restarts=2",
+            "Game Design startup: redis-coord has no ready endpoint",
+        ])
+
+    def test_game_design_diagnostics_failure_preserves_rollout_timeout(self):
+        wait = self.runner["require_installed_game_design_ready"]
+        original = subprocess.TimeoutExpired(["kubectl", "rollout", "status"], 182)
+        with (
+            patch.dict(wait.__globals__, {"pods_ready": Mock(side_effect=original)}),
+            patch.object(subprocess, "check_output", side_effect=subprocess.TimeoutExpired(["kubectl"], 8)),
+            patch("builtins.print") as report,
+            self.assertRaises(subprocess.TimeoutExpired) as failure,
+        ):
+            wait(self.scope)
+        self.assertIs(failure.exception, original)
+        report.assert_called_once_with("Game Design startup diagnostics unavailable", file=sys.stderr)
+
     def test_before_open_diagnostic_is_separate_from_authenticated_owner_lifecycle(self):
         finish = self.runner["finish_installed_smoke"]
         smoke = Path(__file__).resolve().parents[2] / "smoke"

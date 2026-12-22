@@ -88,6 +88,72 @@ def pods_ready(scope, *objects):
         )
 
 
+def require_installed_game_design_ready(scope):
+    name = "game-design-service"
+    try:
+        pods_ready(scope, f"deployment/{name}")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        def read_items(*args):
+            raw = subprocess.check_output(
+                scope.kubectl("get", *args, "-o", "json"), timeout=8, stderr=subprocess.DEVNULL
+            )
+            return json.loads(raw)["items"]
+
+        try:
+            pods = read_items("pods", "-l", f"firemud.dev/workload={name}")
+            pods = [
+                pod for pod in pods
+                if pod["spec"].get("nodeName") == scope.node and pod["spec"].get("serviceAccountName") == name
+            ]
+            if not pods:
+                print("Game Design startup: no staged Pod observed", file=sys.stderr)
+            for pod in pods[:3]:
+                status = pod.get("status", {})
+                phase = status.get("phase")
+                if phase not in ("Pending", "Running", "Succeeded", "Failed", "Unknown"):
+                    phase = "Unknown"
+                print(f"Game Design startup: Pod phase={phase}", file=sys.stderr)
+                for container in status.get("containerStatuses", []):
+                    if container["name"] != name:
+                        continue
+                    fields = []
+                    for history in ("state", "lastState"):
+                        for state in ("waiting", "running", "terminated"):
+                            if state not in container.get(history, {}):
+                                continue
+                            detail = container[history][state]
+                            fields.append(f"{history}={state}")
+                            reason = detail.get("reason")
+                            if reason in (
+                                "ContainerCreating", "PodInitializing", "CrashLoopBackOff",
+                                "ErrImagePull", "ImagePullBackOff", "ErrImageNeverPull",
+                                "CreateContainerConfigError", "CreateContainerError",
+                                "RunContainerError", "OOMKilled", "Error", "Completed", "ContainerCannotRun",
+                            ):
+                                fields.append(f"reason={reason}")
+                            exit_code = detail.get("exitCode")
+                            if type(exit_code) is int and 0 <= exit_code <= 255:
+                                fields.append(f"exit={exit_code}")
+                    restarts = container.get("restartCount")
+                    if type(restarts) is int and 0 <= restarts <= 2**31 - 1:
+                        fields.append(f"restarts={restarts}")
+                    print("Game Design startup: " + " ".join(fields), file=sys.stderr)
+
+            backing = ("postgres", "redis-cache", "redis-coord")
+            slices = read_items("endpointslices", "-l", f"kubernetes.io/service-name in ({','.join(backing)})")
+            ready = {
+                item["metadata"]["labels"].get("kubernetes.io/service-name")
+                for item in slices
+                if any(endpoint.get("conditions", {}).get("ready") is True for endpoint in item.get("endpoints", []))
+            }
+            for service in backing:
+                if service not in ready:
+                    print(f"Game Design startup: {service} has no ready endpoint", file=sys.stderr)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+            print("Game Design startup diagnostics unavailable", file=sys.stderr)
+        raise
+
+
 def require_installed_world_ready(scope, staged):
     name = staged["metadata"]["name"]
     uid = staged["metadata"]["uid"]
@@ -460,7 +526,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     install_materializer(repo, scope, head, install_smoke_image)
 
     stage_game_design(repo, root, head)
-    pods_ready(scope, "deployment/game-design-service")
+    require_installed_game_design_ready(scope)
     wait_for(
         lambda: (
             subprocess.run(
