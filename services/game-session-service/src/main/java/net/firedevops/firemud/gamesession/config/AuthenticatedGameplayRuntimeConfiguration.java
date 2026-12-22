@@ -15,6 +15,8 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
 import net.firedevops.firemud.gamesession.client.AccountClient;
+import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
+import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
 import net.firedevops.firemud.gamesession.client.CanonicalPreseededActorAssignmentClient;
@@ -23,6 +25,8 @@ import net.firedevops.firemud.gamesession.command.text.GameplayWorldCatalog;
 import net.firedevops.firemud.gamesession.repository.DirectTextAuthenticatedLobbyRepository;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
 import net.firedevops.firemud.gamesession.repository.InstalledIssuerCoordinationPublisher;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureInitialAccountBarrier;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
 import net.firedevops.firemud.gamesession.repository.PinnedRedisClient;
 import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocationRegionResolver;
@@ -102,6 +106,19 @@ public class AuthenticatedGameplayRuntimeConfiguration {
           new CanonicalInitialPlayerLocationRegionResolver(
               world, new CanonicalRegionBootstrapAssignmentResolver(lifecycle)));
     }
+
+    @Bean(initMethod = "init", destroyMethod = "close")
+    @ConditionalOnProperty(
+        name = "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+        havingValue = "true")
+    AccountPlayerAdmissionEntitlementClient installedPlayerAdmissionEntitlement(
+        ServiceEndpointsProperties endpoints,
+        CommonGrpcClientProperties tls,
+        GrpcChannelFactory channels,
+        @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+      return new AccountPlayerAdmissionEntitlementClient(
+          endpoints, tls, channels, namespace, Clock.systemUTC());
+    }
   }
 
   @Configuration(proxyBeanMethods = false)
@@ -156,6 +173,59 @@ public class AuthenticatedGameplayRuntimeConfiguration {
         @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer) {
       return new InstalledIssuerCoordinationPublisher(
           Path.of("/run/firemud-kind-coordination/issuer/coordination.sock"), writer);
+    }
+
+    @Bean
+    @ConditionalOnProperty(
+        name = {
+          "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT",
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+          "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER"
+        },
+        havingValue = "true")
+    InstalledFixtureInitialAccountBarrier installedFixtureInitialAccountBarrier(
+        DSLContext dsl,
+        @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer,
+        @Value("${firemud.grpc.workload-namespace:}") String namespace,
+        @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId) {
+      return new InstalledFixtureInitialAccountBarrier(dsl, writer, namespace, runId);
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @Profile("installed-play-kind & !prod & !production")
+    @ConditionalOnProperty(
+        name = {
+          "firemud.game-session.authenticated-gameplay.enabled",
+          "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+          "FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED",
+          "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT",
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+          "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER",
+          "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL"
+        },
+        havingValue = "true")
+    @ConditionalOnProperty(
+        name = PreV1GateWaivers.PROPERTY,
+        havingValue = "false",
+        matchIfMissing = true)
+    static class InstalledOriginalNewConfiguration {
+      @Bean(initMethod = "init", destroyMethod = "close")
+      AccountGameplayAdmissionLeaseClient installedFixtureAdmissionLeaseClient(
+          ServiceEndpointsProperties endpoints,
+          CommonGrpcClientProperties tls,
+          GrpcChannelFactory channels,
+          @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+        return new AccountGameplayAdmissionLeaseClient(endpoints, tls, channels, namespace);
+      }
+
+      @Bean
+      InstalledFixtureOriginalNewCandidate installedFixtureOriginalNewCandidate(
+          DSLContext dsl,
+          RunOwnedIssuerBootstrap issuers,
+          AccountGameplayAdmissionLeaseClient leases,
+          @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer) {
+        return new InstalledFixtureOriginalNewCandidate(dsl, issuers, leases, writer);
+      }
     }
 
     @Bean

@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -21,15 +22,30 @@ final class CanonicalGameplayAccountIssuerStateSource implements BudgetedCurrent
   private final AccountIssuerAuthoritySourceClient account;
   private final ReadRequest request;
   private final ProtectedIssuerRedisSource protectedRedis;
+  private final Duration standaloneObservationBudget;
 
   CanonicalGameplayAccountIssuerStateSource(
       AccountIssuerAuthoritySourceClient account,
       ReadRequest request,
       ProtectedIssuerRedisSource protectedRedis) {
+    this(account, request, protectedRedis, Duration.ofSeconds(5));
+  }
+
+  CanonicalGameplayAccountIssuerStateSource(
+      AccountIssuerAuthoritySourceClient account,
+      ReadRequest request,
+      ProtectedIssuerRedisSource protectedRedis,
+      Duration standaloneObservationBudget) {
     this.account = Objects.requireNonNull(account, "Account issuer client required");
     this.request = Objects.requireNonNull(request, "Issuer read request required");
     this.protectedRedis =
         Objects.requireNonNull(protectedRedis, "Qualified issuer Redis source required");
+    this.standaloneObservationBudget = Objects.requireNonNull(standaloneObservationBudget);
+    if (standaloneObservationBudget.isZero()
+        || standaloneObservationBudget.isNegative()
+        || standaloneObservationBudget.compareTo(Duration.ofSeconds(30)) > 0) {
+      throw new IllegalArgumentException("A bounded issuer observation budget is required");
+    }
   }
 
   UUID requestId() {
@@ -44,7 +60,7 @@ final class CanonicalGameplayAccountIssuerStateSource implements BudgetedCurrent
       throw new IllegalStateException("Current issuer state requires independent source reads");
     }
     Context context = Context.current();
-    Deadline standalone = Deadline.after(5, TimeUnit.SECONDS);
+    Deadline standalone = Deadline.after(standaloneObservationBudget.toNanos(), TimeUnit.NANOSECONDS);
     Deadline caller = context.getDeadline();
     Deadline deadline =
         budget != null
@@ -55,7 +71,9 @@ final class CanonicalGameplayAccountIssuerStateSource implements BudgetedCurrent
     Incarnation before = protectedRedis.readCurrent(request.issuerId(), deadline);
     if (before == null) throw new IllegalStateException("Issuer Redis incarnation is unavailable");
     requireActive(budget, context, deadline);
-    var evidence = account.read(request, deadline);
+    Deadline accountDeadline = budget == null
+        ? deadline.minimum(Deadline.after(5, TimeUnit.SECONDS)) : deadline;
+    var evidence = account.read(request, accountDeadline);
     requireActive(budget, context, deadline);
     if (!before.equals(protectedRedis.readCurrent(request.issuerId(), deadline))) {
       throw new IllegalStateException("Issuer Redis incarnation changed during Account read");

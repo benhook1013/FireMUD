@@ -1,15 +1,18 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.lettuce.core.RedisClient;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.authority.AccountIssuerAuthoritySourceClient;
 import net.firedevops.firemud.common.account.authority.AccountIssuerSourceSnapshotEvidence;
@@ -76,6 +79,18 @@ public final class RunOwnedIssuerBootstrap {
 
   /** Ensures the owner has installed initial issuer OPEN for the exact fixture request. */
   public CanonicalGameplayIssuerInstalledAnchor ensureOpen() {
+    return withCurrentIssuer((writer, current) -> {
+      var scripts =
+          RedisScriptCatalog.fromContributions(
+              List.of(new CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution()));
+      return CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
+              dsl, writer, scripts, sources.layout(), current)
+          .anchor();
+    });
+  }
+
+  <T> T withCurrentIssuer(
+      BiFunction<RedisClient, CanonicalGameplayAccountIssuerStateSource, T> operation) {
     var publisher = sources.coordinationProvider().get();
     if (publisher == null) throw unavailable();
     var layout = sources.layout();
@@ -87,13 +102,12 @@ public final class RunOwnedIssuerBootstrap {
       if (writer == null) throw unavailable();
       var request =
           new ReadRequest(scope.requestId(), scope.namespace(), scope.issuerId(), Optional.empty());
-      var current = new CanonicalGameplayAccountIssuerStateSource(account, request, coordination);
-      var scripts =
-          RedisScriptCatalog.fromContributions(
-              List.of(new CanonicalGameplayIssuerBootstrapPartitionRedisScriptContribution()));
-      return CanonicalGameplayIssuerBootstrapCoverageOwner.installInitialOpenFromCurrentSources(
-              dsl, writer, scripts, layout, current)
-          .anchor();
+      // The installed owner independently rereads both its native Redis backings and the held
+      // application. Allow both observations and the unchanged bounded Account RPC to finish.
+      var current =
+          new CanonicalGameplayAccountIssuerStateSource(
+              account, request, coordination, Duration.ofSeconds(25));
+      return operation.apply(writer, current);
     }
   }
 

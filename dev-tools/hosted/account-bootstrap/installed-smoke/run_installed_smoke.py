@@ -333,22 +333,31 @@ def diagnose_before_first_open(scope, gs):
     return {"world": f"{source['tenantSlug']}/{source['worldSlug']}", "websocketPodUid": gs.uid}
 
 
-def prove_held_clients(scope, gateway, proxy, gs):
+def prove_held_clients(scope, gateway, proxy, gs, serve_initial_account=None):
     import smoke_common as smoke
     from installed_kind_held_edge_proof import PodIdentity, prove_held_edges
     from kind_serial_hold import post_open_read_seconds
     from kind_smoke_ingress import TELNET_HOSTNAME
 
-    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
+    issuer_required = os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true"
+    initial_required = os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true"
+
+    def prove_issuer_open():
+        from kind_installed_issuer_hold import ISSUER_EXCHANGE_SECONDS
         from kind_installed_issuer_storage import read_committed_issuer
 
         issuer = wait_for(
             lambda: read_committed_issuer(scope, post_open_read_seconds(12)),
-            post_open_read_seconds(80),
+            post_open_read_seconds(ISSUER_EXCHANGE_SECONDS),
             "the exact run-owned issuer OPEN",
         )
         write_json(scope.root / "installed-issuer-open-receipt.json", issuer)
         print("Installed run-owned issuer OPEN and physical partition readback verified.", file=sys.stderr)
+
+    if initial_required:
+        if not issuer_required:
+            raise ValueError("INITIAL Account observation needs an open installed issuer")
+        prove_issuer_open()
 
     # This read phase uses its existing independent bounded transport.
     post_open_read_seconds(10)
@@ -386,26 +395,51 @@ def prove_held_clients(scope, gateway, proxy, gs):
             (f"REALMS {selector}", ["OK REALMS"], "REALMS"),
             (f"JOIN {selector}", ["OK JOIN"], "JOIN", 65),
         ])
-    plan.append((f"PLAY {selector}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"))
-    rounds = []
-    fixture_websocket_probe(
-        scope,
-        gs,
-        plan,
-        timeout=20,
-        cap_timeout=post_open_read_seconds,
-        step_results=rounds,
-        discovery_selector=selector,
-        discovery_response_contains_selector=smoke.fixture_worlds_response_contains_selector,
+    entitlement_proof_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF") == "true"
+    if entitlement_proof_enabled and actor_grant is None:
+        raise ValueError("Installed entitlement proof requires the current actor scope")
+    if initial_required and not entitlement_proof_enabled:
+        raise ValueError("Installed INITIAL proof requires verified Account entitlement")
+    play_message = (
+        "Canonical admission pending after verified Account entitlement"
+        if entitlement_proof_enabled else "Canonical gameplay admission unavailable"
     )
-    post_open_read_seconds(20)
-    if rounds[-1]["response"] != "ERROR ADMISSION_UNAVAILABLE Canonical gameplay admission unavailable":
-        raise ValueError("Protected PLAY did not return its exact held admission refusal")
+    if initial_required:
+        play_message = "Canonical admission pending after verified initial Account barrier"
+    play_response = f"ERROR ADMISSION_UNAVAILABLE {play_message}"
+    plan.append((f"PLAY {selector}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY", 65 if initial_required else 20))
+    rounds = []
+    with ExitStack() as context:
+        initial_observer = None
+        if initial_required:
+            if actor_grant is None or serve_initial_account is None:
+                raise ValueError("INITIAL Account observation requires the current actor and issuer hold")
+            initial_observer = context.enter_context(serve_initial_account(scope, actor_grant))
+        fixture_websocket_probe(
+            scope,
+            gs,
+            plan,
+            timeout=20,
+            cap_timeout=post_open_read_seconds,
+            step_results=rounds,
+            discovery_selector=selector,
+            discovery_response_contains_selector=smoke.fixture_worlds_response_contains_selector,
+        )
+        post_open_read_seconds(20)
+        if rounds[-1]["response"] != play_response:
+            raise ValueError("Protected PLAY did not return its exact held admission refusal")
+        if initial_observer is not None:
+            write_json(scope.root / "installed-initial-account-barrier-receipt.json",
+                       initial_observer.read_installation_receipt(post_open_read_seconds(8)))
     if actor_grant:
         from kind_installed_actor_assignment import read_installed_fixture_actor
 
         write_json(scope.root / "installed-actor-placement-receipt.json",
                    read_installed_fixture_actor(scope, actor_grant, post_open_read_seconds))
+    if entitlement_proof_enabled:
+        write_json(scope.root / "installed-account-entitlement-receipt.json", {
+            "world": selector, "gameSessionPodUid": gs.uid, "response": play_response,
+        })
     print(
         "Installed held WebSocket proof: " + ", ".join(f"{entry['label']} {entry['latencyMs']}ms" for entry in rounds),
         file=sys.stderr,
@@ -421,6 +455,9 @@ def prove_held_clients(scope, gateway, proxy, gs):
             "heldEdgeVerified": held_edges is not None,
         },
     )
+    if issuer_required and not initial_required:
+        # Discovery, LOGIN and JOIN exercise independent owners while the issuer bootstrap runs.
+        prove_issuer_open()
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with Path(output).open("a", encoding="utf-8") as stream:
@@ -508,6 +545,7 @@ def install_smoke_storage(scope, backing, head, *, image_tag, image_id):
 
 
 def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
+    from kind_first_open_storage import provision_first_open_lifecycle_role
     from kind_native_backing import (
         KindBacking,
         enable_held_login_storage,
@@ -541,6 +579,7 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     migrate_observer_owners(repo, root)
     provision_restricted_first_open_role(backing)
     enable_held_login_storage(backing)
+    provision_first_open_lifecycle_role(backing)
     if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
         from kind_installed_issuer_storage import provision_issuer_storage
 
@@ -680,6 +719,11 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                     migration_redis_run_id=migration["redisRunId"],
                 )
 
+            def check_clients(_, serve_initial_account=None):
+                if serve_initial_account is None:
+                    return prove_held_clients(scope, gateway, proxy, gs)
+                return prove_held_clients(scope, gateway, proxy, gs, serve_initial_account)
+
             hold_installed_world(
                 repo,
                 root,
@@ -688,7 +732,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 held_login_storage=True,
                 issuer_backing=backing,
                 include_actor_placement=os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true",
-                after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
+                after_terminal=check_clients,
             )
     finally:
         if terminal_receipt.is_file():

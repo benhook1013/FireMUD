@@ -51,7 +51,8 @@ public final class InstalledFixtureActorPlacement {
   }
 
   /** This caller runs only after the live connection completes its protected JOIN. */
-  public void placeAfterJoin(CanonicalGameplayLoginResult login, CanonicalPlayableTarget target) {
+  public CanonicalInitialPlayerLocationRequest placeAfterJoin(
+      CanonicalGameplayLoginResult login, CanonicalPlayableTarget target) {
     UUID account = login.evidence().accountId();
     var assignment = readAssignmentIntent(target.targetNamespace());
     var expected = assignment.getExpectedTarget();
@@ -111,6 +112,15 @@ public final class InstalledFixtureActorPlacement {
         || !placement.equals(current.observation().getPlacementResult())) {
       throw unavailable();
     }
+    return placementRequest;
+  }
+
+  /** Reads the exact current position created by this fixture before attempting player admission. */
+  public CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion readCurrentPlacement(
+      CanonicalInitialPlayerLocationRequest placementRequest) {
+    var current = regions.resolve(placementRequest);
+    if (!current.runOwnedFixture()) throw unavailable();
+    return current;
   }
 
   private AssignPreseededActorRequest readAssignmentIntent(String namespace) {

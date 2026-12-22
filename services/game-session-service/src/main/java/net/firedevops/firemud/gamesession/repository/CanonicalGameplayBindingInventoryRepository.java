@@ -5640,7 +5640,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
         "inventory_revision");
   }
 
-  private static CanonicalGameplayLegacyMigrationDisposition readVerifiedLegacyDisposition(
+  static CanonicalGameplayLegacyMigrationDisposition readVerifiedLegacyDisposition(
       DSLContext transaction, BigInteger currentInventoryRevision, boolean forShare) {
     Record row =
         transaction.fetchOne(
@@ -5680,11 +5680,7 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
   private static AccountCoverageControl lockAccountCoverageControl(
       DSLContext transaction, UUID accountId) {
-    transaction.execute(
-        "INSERT INTO game_session_canonical_account_coverage_control "
-            + "(account_id, state, last_operation_fence) "
-            + "VALUES (?, 'NO_ACTIVE_ACCOUNT_WIDE_FLOW', 0) ON CONFLICT (account_id) DO NOTHING",
-        accountId);
+    insertMissingAccountCoverageControl(transaction, accountId);
     Record control =
         Objects.requireNonNull(
             transaction.fetchOne(
@@ -5693,6 +5689,14 @@ public final class CanonicalGameplayBindingInventoryRepository {
                 accountId),
             "account coverage control row must exist");
     return toAccountCoverageControl(control, accountId);
+  }
+
+  static void insertMissingAccountCoverageControl(DSLContext transaction, UUID accountId) {
+    transaction.execute(
+        "INSERT INTO game_session_canonical_account_coverage_control "
+            + "(account_id, state, last_operation_fence) "
+            + "VALUES (?, 'NO_ACTIVE_ACCOUNT_WIDE_FLOW', 0) ON CONFLICT (account_id) DO NOTHING",
+        accountId);
   }
 
   private static AccountCoverageControl lockExistingAccountCoverageControl(

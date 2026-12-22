@@ -615,6 +615,11 @@ def install_coordination(scope, *, migration_observer_password=None):
     from kind_installed_play_manifest import PreboundClaim
 
     scope.check_scope()
+    initial_account_barrier = os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true"
+    if initial_account_barrier:
+        require(all(os.environ.get(flag) == "true" for flag in (
+            "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT", "FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP",
+        )), "Installed INITIAL Account requires the real actor and issuer owners")
     output = scope.artifacts / "coordination"
     output.mkdir(mode=0o700)
     pins = RunScope(scope.cluster, UUID(scope.cluster_uid), UUID(scope.namespace_uid), scope.cluster + "-protected")
@@ -640,6 +645,7 @@ def install_coordination(scope, *, migration_observer_password=None):
             owner_probe=owner,
             migration_observer_password=migration_observer_password,
             installed_issuer_bootstrap=migration_observer_password is not None,
+            installed_initial_account_barrier=initial_account_barrier,
         )
         write_private(output / "ca.crt", (directory / "ca.crt").read_bytes())
     require(transport.image == REDIS_IMAGE, "Unexpected Coordination image")

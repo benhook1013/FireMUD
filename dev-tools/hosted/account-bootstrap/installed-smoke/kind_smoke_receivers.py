@@ -61,6 +61,12 @@ stage = AccountApiProjectionStage(
 roots = home / "keys"
 jwks_uri = "https://account-service:443/.well-known/jwks.json"
 issuer_bootstrap_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true"
+actor_assignment_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true"
+entitlement_proof_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF") == "true"
+initial_account_barrier_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true"
+capacity_birth_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED") == "true"
+AUTHORED_SOURCE = "/app/run-owned-authored-world-source"
+ACCOUNT_AUTHORED_SOURCE = "account-authored-world-source"
 
 
 def run(command, raw=None, *, timeout=25):
@@ -102,7 +108,24 @@ def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def installed_account_capacity_policy():
+    keys = (
+        "FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_MAX_REFUSALS",
+        "FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_REQUIRED_HEADROOM",
+    )
+    values = [os.environ.get(key, "") for key in keys]
+    if any(not re.fullmatch(r"[1-9][0-9]{0,9}", value) for value in values):
+        raise ValueError("Installed Account capacity requires a finite limit and positive headroom")
+    maximum, headroom = map(int, values)
+    if not 1 <= headroom <= maximum <= 2_147_483_647:
+        raise ValueError("Installed Account capacity headroom exceeds its finite limit")
+    return dict(zip(keys, values, strict=True))
+
+
 def apply_receivers():
+    if capacity_birth_enabled and (not actor_assignment_enabled or not re.fullmatch(r"firemud-play-[0-9a-f]{8}", name)):
+        raise ValueError("Account capacity birth requires the exact installed actor fixture")
+    capacity_policy = installed_account_capacity_policy() if capacity_birth_enabled else {}
     images = {
         service: json.loads(
             (
@@ -172,6 +195,13 @@ def apply_receivers():
         obj("v1", "ServiceAccount", "account-service", automountServiceAccountToken=False),
         obj("v1", "ConfigMap", "jwt-jwks", data={"jwks.json": '{"keys":[]}'}),
     ]
+    if actor_assignment_enabled:
+        source = (home / "authored-source-owner-receipt.json").read_bytes()
+        if not 0 < len(source) <= 16 * 1024:
+            raise ValueError("Expected the bounded Game Design fixture receipt for Account")
+        objects.append(obj("v1", "ConfigMap", ACCOUNT_AUTHORED_SOURCE, immutable=True, data={
+            "source-receipt.json": source.decode("utf-8"),
+        }))
     passwords = json.loads((home / "database-credentials.json").read_bytes())["owners"]
     protected = json.loads((home / "coordination/private-client-inputs.json").read_bytes())["app"]
     request = UUID((home / "catalog-request").read_text().strip())
@@ -248,8 +278,12 @@ def apply_receivers():
             )
         else:
             env["FIREMUD_SERVICES_ACCOUNT_SERVICE"] = "account-service:6565"
-            if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+            if actor_assignment_enabled:
                 env["FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"] = "true"
+                if entitlement_proof_enabled:
+                    env["FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF"] = "true"
+                    if initial_account_barrier_enabled:
+                        env["FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER"] = "true"
         references = receiver_coordination_reference(workload)
         cred = references["valueFrom"]["secretKeyRef"]
         objects.append(
@@ -275,8 +309,16 @@ def apply_receivers():
                 FIREMUD_ACCOUNT_GAMEPLAY_LOGIN_REQUEST_DIGEST_KEYRING_PATH="/var/run/secrets/firemud/request-digest",
                 FIREMUD_ACCOUNT_RESPONSE_ENVELOPE_KEYRING_PATH="/var/run/secrets/firemud/response-envelope",
             )
-            if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
-                env["FIREMUD_ACCOUNT_ACTOR_STAGING_ELIGIBILITY_ENABLED"] = "true"
+            if actor_assignment_enabled:
+                env.update(
+                    FIREMUD_ACCOUNT_ACTOR_STAGING_ELIGIBILITY_ENABLED="true",
+                    FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH=AUTHORED_SOURCE + "/source-receipt.json",
+                    FIREMUD_SERVICES_GAME_DESIGN_SERVICE="game-design-service:6565",
+                    FIREMUD_SERVICES_GAME_SESSION_SERVICE="game-session-service:6565",
+                )
+            if capacity_birth_enabled:
+                env["FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED"] = "true"
+                env.update(capacity_policy)
         else:
             env.update(first_open_storage_environment())
             env.update(
@@ -292,7 +334,7 @@ def apply_receivers():
             env.update(
                 FIREMUD_CANONICAL_GAME_INSTANCE_LAUNCH_ASSOCIATION_OWNER_READ_ENABLED="true",
                 FIREMUD_CANONICAL_GAMEPLAY_ROSTER_OWNER_READ_ENABLED="true",
-                FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH="/app/run-owned-authored-world-source/source-receipt.json",
+                FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH=AUTHORED_SOURCE + "/source-receipt.json",
             )
             for owner in (
                 "world-management",
@@ -343,7 +385,14 @@ def apply_receivers():
                 "subPath": "initial-admission-capability.json",
             },
         ]
-        if not is_account and os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+        if not is_account or actor_assignment_enabled:
+            source_volume = (
+                {"configMap": {"name": ACCOUNT_AUTHORED_SOURCE, "defaultMode": 0o444}} if is_account
+                else {"persistentVolumeClaim": {"claimName": "authored-world-source", "readOnly": True}}
+            )
+            volumes.append({"name": "source", **source_volume})
+            mounts.append({"name": "source", "mountPath": AUTHORED_SOURCE, "readOnly": True})
+        if not is_account and actor_assignment_enabled:
             volumes.append({
                 "name": ACTOR_CAPABILITY_CLAIM,
                 "persistentVolumeClaim": {"claimName": ACTOR_CAPABILITY_CLAIM, "readOnly": True},
@@ -409,10 +458,6 @@ def apply_receivers():
             mounts.append({"name": RECEIVER_MARKER, "mountPath": RECEIVER_MOUNT, "readOnly": True})
             stage_protected_pod_uid(spec)
             _mount_catalog_output(spec, container)
-            volumes.append(
-                {"name": "source", "persistentVolumeClaim": {"claimName": "authored-world-source", "readOnly": True}}
-            )
-            mounts.append({"name": "source", "mountPath": "/app/run-owned-authored-world-source", "readOnly": True})
             volumes.append({"name": "jwks", "configMap": {"name": "jwt-jwks", "defaultMode": 0o444}})
             mounts.append({"name": "jwks", "mountPath": "/var/run/secrets/firemud/jwks", "readOnly": True})
         deployment = obj(

@@ -173,6 +173,31 @@ class CoordinationNativeProbe:
         _require(verified[0] == verified[1])
         return verified[0]
 
+    def verify_installed_initial_account_access(self, retained, tenant_tag, account_id, state_namespace):
+        """Observe the precise barrier key's role permissions on the held primary without mutating Redis."""
+        _require(self.transport.installed_initial_account_barrier)
+        account, namespace = UUID(account_id), UUID(state_namespace)
+        _require(account.int and namespace.int and str(account) == account_id and str(namespace) == state_namespace)
+        _require(tenant_tag.startswith("g1-") and len(tenant_tag) == 35
+                 and all(character in "0123456789abcdef" for character in tenant_tag[3:]))
+        key = f"session:game:account-admission:{{{tenant_tag}}}:{account}:{namespace}"
+        principal = "gamesession_coord_app"
+        with self._connected(PRIMARY_HOST) as (connection, stream, _):
+            _require(_read_info(connection, stream)["run_id"] == retained.primary_run_id)
+            for arguments in (
+                ("TYPE", key), ("PTTL", key), ("HGETALL", key), ("HSET", key, "schema", "probe"),
+                ("EVALSHA", "0" * 40, "1", key),
+            ):
+                _require(_request(connection, stream, "ACL", "DRYRUN", principal, *arguments) == b"OK")
+            for denied, arguments in (
+                (principal, ("DEL", key)),
+                (principal, ("HSET", key + ":other-purpose", "schema", "probe")),
+                ("account_coord_app", ("HGETALL", key)),
+            ):
+                answer = _request(connection, stream, "ACL", "DRYRUN", denied, *arguments)
+                _require(type(answer) is bytes and answer.startswith(f"User {denied} has no permissions to ".encode()))
+            _require(_read_info(connection, stream)["run_id"] == retained.primary_run_id)
+
     def capture_retained_aof(self, dispatch_epoch: UUID, migration_redis_run_id: str) -> RetainedAofReceipt:
         _require(type(dispatch_epoch) is UUID and dispatch_epoch.int != 0)
         key = self.owner.key

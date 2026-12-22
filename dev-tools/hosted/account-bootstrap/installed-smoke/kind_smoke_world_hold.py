@@ -21,6 +21,7 @@ from kind_application_custody import FixtureInstallationCustody
 from kind_catalog_output_readback import CatalogOutputReadback, _validate
 from kind_endpoint_readback import _complete_items
 from kind_first_open_lifecycle import first_open_owner_families
+from kind_first_open_storage import FIRST_OPEN_DATABASE_ROLE, FIRST_OPEN_LIFECYCLE_PASSWORD, FIRST_OPEN_LIFECYCLE_ROLE
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
@@ -426,6 +427,14 @@ def hold_installed_world(
                 }:
                     # Retained in the exact authored Pod spec. The token is never read here.
                     continue
+                if (workload, mount["name"], kind) == ("entity-management-service", "temporary", "emptyDir"):
+                    if mount != {"name": "temporary", "mountPath": "/tmp"} or source[kind] != {
+                        "medium": "Memory", "sizeLimit": "32Mi",
+                    }:
+                        raise ValueError("Entity temporary mount differs from its bounded runtime scratch")
+                    continue
+                if kind not in reference_fields:
+                    raise ValueError(f"Unexpected installed mount source: {workload}/{mount['name']}/{kind}")
                 resource_kind, field = reference_fields[kind]
                 resource = (resource_kind, "dev", source[kind][field])
                 assert resource in lineage, f"Mounted input is absent from the owner roster: {workload}/{mount['name']}"
@@ -483,6 +492,12 @@ def hold_installed_world(
         assert mounted_file_digests(node_exec, files) == files
         observed = {"sourceBacking": source_pin, "signerBacking": signer_pin, "signerKid": marker, "files": files}
         if include_actor_placement:
+            account_source_key = pod_mounts["account-service", source_mount]
+            assert account_source_key == ("ConfigMap", "dev", "account-authored-world-source")
+            account_source = items[account_source_key]
+            assert account_source["immutable"] is True and set(account_source["data"]) == {"source-receipt.json"}
+            assert digest(account_source["data"]["source-receipt.json"].encode()) == "sha256:" + expected_source
+            assert mounted_file_digests(pod_command("account-service"), [source_file])[source_file] == expected_source
             assignments = backing("game-session-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM)
             assert backing("entity-management-service", ACTOR_OWNER_PATH, ACTOR_CAPABILITY_CLAIM) == assignments
             writer = backing("entity-management-service", ENTITY_WRITER_PATH, ENTITY_WRITER_CLAIM)
@@ -631,12 +646,17 @@ def hold_installed_world(
                 raise ValueError("terminal deadline applies only to native read-only SQL")
             terminal_read_seconds(deadline, 15)
         schema = owner.replace("-", "_")
-        role = "game_session_first_open" if restricted else schema
-        password = (
-            (root / "game-session/first-open-runtime.password").read_text().strip()
-            if restricted
-            else (json.loads((root / "database-credentials.json").read_bytes())["owners"][schema])
-        )
+        if restricted:
+            if schema != "game_session_service" or not read_only:
+                raise ValueError("The restricted Game Session runtime connection is read-only")
+            role = FIRST_OPEN_DATABASE_ROLE
+            password = (root / "game-session/first-open-runtime.password").read_text().strip()
+        elif schema == "game_session_service":
+            role = FIRST_OPEN_LIFECYCLE_ROLE
+            password = (root / FIRST_OPEN_LIFECYCLE_PASSWORD).read_text().strip()
+        else:
+            role = schema
+            password = json.loads((root / "database-credentials.json").read_bytes())["owners"][schema]
         args = kube + [
             "exec",
             "-i",
@@ -657,7 +677,10 @@ def hold_installed_world(
             schema,
         ]
         bindings = [f"--set={key}={value}" for key, value in fields.items()]
+        bindings.append(f"--set=fixture_owner_schema={schema}")
         opening = "BEGIN READ ONLY;" if read_only else "BEGIN;"
+        # Deferred owner triggers execute at COMMIT, outside the called routine's search_path.
+        opening += '\nSET LOCAL search_path TO pg_catalog, :"fixture_owner_schema", pg_temp;'
         if deadline is None:
             payload = f"{password}\n{opening}\n{statement}\nCOMMIT;\n".encode()
             return run(args + bindings, payload).decode().strip()
@@ -930,6 +953,7 @@ def hold_installed_world(
                 coordination_endpoint=coordination_endpoint,
                 read_coordination_owner=read_coordination_owner if coordinate is not None else None,
                 coordination_exchange_seconds=90,
+                post_open_seconds=480 if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true" else None,
                 termination_request_id=uuid4(),
                 execute_owner_sql=lambda *args: pg(*args, read_only=False),
             )
@@ -943,10 +967,22 @@ def hold_installed_world(
             # The ordinary Coordination owner was independently sealed before this callback.
             if native_coordination is None or issuer_backing is None:
                 raise RuntimeError("The issuer requires the held Coordination owner")
+
+            def serve_initial_account(scope, actor_grant):
+                from kind_initial_account_barrier_attestor import serve_installed_initial_account_observations
+
+                return serve_installed_initial_account_observations(
+                    scope, actor_grant, issuer_backing, native_coordination, repo, custody.require_current,
+                )
+
             with serve_installed_issuer_hold(
                 issuer_backing, native_coordination, repo, root, custody.require_current,
             ):
-                return after_terminal(terminal) if after_terminal is not None else None
+                if after_terminal is not None:
+                    if os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true":
+                        return after_terminal(terminal, serve_initial_account)
+                    return after_terminal(terminal)
+                return None
 
         def record_termination(result):
             termination = {

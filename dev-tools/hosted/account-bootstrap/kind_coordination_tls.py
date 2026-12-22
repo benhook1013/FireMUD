@@ -24,6 +24,10 @@ ENDPOINT = f"{PRIMARY_HOST}:{REDIS_PORT}"
 REPLICA_PRINCIPAL = "coord_replica"
 OWNER_PRINCIPAL = "coord_fixture_owner"
 MIGRATION_OBSERVER = "coord_migration_observer"
+_INITIAL_ACCOUNT_BARRIER_PREFIX = "session:game:account-admission:"
+_HEX = "[0-9a-f]"
+_UUID_GLOB = "-".join(_HEX * group for group in (8, 4, 4, 4, 12))
+_INITIAL_ACCOUNT_BARRIER_GLOB = f"{_INITIAL_ACCOUNT_BARRIER_PREFIX}{{g1-{_HEX * 32}}}:{_UUID_GLOB}:{_UUID_GLOB}"
 _OWNER_READ_COMMANDS = "+hello +ping +client|setinfo +client|id +info"
 _MIGRATION_READ_COMMANDS = "+hello +ping +info +config|get +client|setinfo +client|list +select +quit +scan +acl|users +dbsize"
 BASE_CONFIG_SHA256 = "1a49d22e5a1e7572e5a06f14c9c73975fe7f1dce258ddaf8a6117ae201c9d9f0"
@@ -104,6 +108,7 @@ class CoordinationTransport:
     client_env: dict[str, dict[str, str]] = field(repr=False)
     owner_probe_key: str | None = None
     installed_issuer_bootstrap: bool = False
+    installed_initial_account_barrier: bool = False
 
 
 
@@ -233,7 +238,8 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
            command_timeout_ms: int, acknowledgement_timeout_ms: int,
            owner_probe: OwnerProbeInput | None = None,
            migration_observer_password: str | None = None,
-           installed_issuer_bootstrap: bool = False) -> CoordinationTransport:
+           installed_issuer_bootstrap: bool = False,
+           installed_initial_account_barrier: bool = False) -> CoordinationTransport:
     """Return private install inputs. The caller retains deployment and evidence custody."""
     files = _inputs(scope, pins)
     if (
@@ -278,6 +284,11 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         }
     ):
         raise ValueError("Installed issuer bootstrap requires a separate fixture ops profile")
+    if installed_initial_account_barrier and (
+        scope.namespace != "dev" or not installed_issuer_bootstrap
+        or not re.fullmatch(r"firemud-play-[0-9a-f]{8}", scope.run_id)
+    ):
+        raise ValueError("INITIAL Account bootstrapping requires the installed protected fixture ops profile")
     encoded_ca = _encode_installed_ca(files["ca.crt"])
     _verify_tls(files)
 
@@ -293,6 +304,11 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
             acl[-1] += (
                 f" (~{installed_issuer_partition_key()} +evalsha +type +pttl +hlen +hgetall +hset)"
             )
+            if installed_initial_account_barrier:
+                # The new tenant, account and state IDs are selected by real
+                # owners after Redis startup. The service only receives barrier
+                # hash operations for that key family in this disposable Redis.
+                acl[-1] += f" (~{_INITIAL_ACCOUNT_BARRIER_GLOB} +evalsha +type +pttl +hgetall +hset)"
         env[service] = {
             f"{prefix}URI": client_uris[principal],
             f"{prefix}COMMAND_TIMEOUT_MILLIS": str(command_timeout_ms),
@@ -364,4 +380,5 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
         REDIS_IMAGE, ("redis-server", str(REDIS_ROOT / "redis.conf")), pins.sha256_by_name["ca.crt"],
         pins.sha256_by_name["tls.crt"], pins.sha256_by_name["replica.crt"],
         primary_files, replica_files, env, None if owner_probe is None else owner_probe.key, installed_issuer_bootstrap,
+        installed_initial_account_barrier,
     )

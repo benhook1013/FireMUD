@@ -3,6 +3,8 @@
 import hashlib
 import json
 import re
+import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +22,7 @@ _SCRIPT = "game-session-issuer-bootstrap-partition-build"
 _ISSUER = "firemud-account-service"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _NATIVE_ID = re.compile(r"[0-9a-f]{40}\Z")
+ISSUER_EXCHANGE_SECONDS = 240
 
 
 def _require(condition):
@@ -94,14 +97,13 @@ class IssuerDeploymentObservation:
                      self.ops_acl_digest, self.observed_config_digest, self.durable_probe_digest, self.registry_digest,
                  )))
 
-    def exact_bytes(self, run, namespace, capability, layout):
-        _require(layout == installed_issuer_layout(run, namespace, capability))
-        target = {
+    def deployment_evidence(self, registry_version):
+        return {
             "deploymentIdentity": self.deployment,
             "deploymentGeneration": str(self.generation),
             "canonicalNodeSet": sorted(m.pod_uid for m in self.members),
             "redisBuildIdentity": self.redis_image,
-            "luaScriptRegistryVersion": _REGISTRY,
+            "luaScriptRegistryVersion": registry_version,
             "luaScriptRegistryDigest": self.registry_digest,
             "startupState": "READY",
             "bootGeneration": _digest(_encode([m.redis_run_id for m in self.members])),
@@ -115,6 +117,9 @@ class IssuerDeploymentObservation:
                 [m.volume_uid, m.aof_device, m.aof_inode] for m in self.members
             ])),
         }
+
+    def exact_bytes(self, run, namespace, capability, layout):
+        _require(layout == installed_issuer_layout(run, namespace, capability))
         payload = {
             "schema": _SCHEMA,
             "runId": run,
@@ -123,7 +128,7 @@ class IssuerDeploymentObservation:
             "capabilitySha256": _digest(capability)[7:],
             "authorizedLayoutSha256": _digest(layout)[7:],
             "attestorBinding": "firemud-kind-run-owner:" + run,
-            "targetDeploymentEvidence": target,
+            "targetDeploymentEvidence": self.deployment_evidence(_REGISTRY),
             "coordOpsRoAclDigest": self.ops_acl_digest,
             "coordRedisConfigObservedDigest": self.observed_config_digest,
         }
@@ -161,11 +166,17 @@ def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
     registry = issuer_registry(repo / "services/game-session-service/src/main/resources")
     directory = root / "coordination-hold/issuer"
     directory.mkdir(mode=0o700)
+
     def read_current():
-        require_custody()
-        observation = read_installed_issuer_deployment(scope, owner, registry)
-        require_custody()
-        return observation
+        started = time.monotonic()
+        try:
+            require_custody()
+            observation = read_installed_issuer_deployment(scope, owner, registry)
+            require_custody()
+            return observation
+        finally:
+            print(f"Installed issuer owner recheck took {time.monotonic() - started:.3f}s",
+                  file=sys.stderr, flush=True)
 
     with private_coordination_socket(directory / "coordination.sock") as endpoint:
         hold = seal_issuer_hold(
@@ -176,5 +187,7 @@ def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
             capability=capability,
             layout=layout,
         )
-        with serve_coordination_during_play(endpoint, hold, exchange_seconds=int(post_open_read_seconds(90))):
+        with serve_coordination_during_play(
+            endpoint, hold, exchange_seconds=int(post_open_read_seconds(ISSUER_EXCHANGE_SECONDS)),
+        ):
             yield

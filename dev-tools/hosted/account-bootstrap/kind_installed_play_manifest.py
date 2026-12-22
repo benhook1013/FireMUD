@@ -302,6 +302,7 @@ def serve_installed_play_fixture(
     coordination_endpoint=None,
     read_coordination_owner=None,
     coordination_exchange_seconds=20,
+    post_open_seconds=None,
     termination_request_id=None,
     execute_owner_sql=None,
 ):
@@ -426,6 +427,7 @@ def serve_installed_play_fixture(
         # First OPEN runs separate, bounded World preparation and activation calls under this owner.
         total_seconds=180 if manifest.first_open_only else 120,
         idle_seconds=15 if manifest.first_open_only else 5,
+        post_open_seconds=post_open_seconds,
         after_terminal=complete if coordination_requested or after_terminal is not None or termination_requested else None,
         after_receiver=terminate_after_receiver if termination_requested else None,
     )
