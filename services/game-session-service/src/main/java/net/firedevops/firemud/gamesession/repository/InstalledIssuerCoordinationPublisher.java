@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Deadline;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -67,6 +68,9 @@ public final class InstalledIssuerCoordinationPublisher implements CoordinationP
   private final RunOwnedFixtureOwnerHoldClient owner;
   private final PinnedRedisClient writer;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The runtime owns the injected Redis writer and its pinned endpoint.")
   public InstalledIssuerCoordinationPublisher(Path issuerOwnerSocket, PinnedRedisClient writer) {
     this.owner =
         RunOwnedFixtureOwnerHoldClient.withLatePin(
@@ -183,6 +187,9 @@ public final class InstalledIssuerCoordinationPublisher implements CoordinationP
       HeldRecord hold, PinnedRedisClient redisWriter, String issuerId, Incarnation incarnation)
       implements HeldCoordination {
     @Override
+    @SuppressFBWarnings(
+        value = "EI_EXPOSE_REP",
+        justification = "The issuer uses the runtime-owned writer only within this checked hold.")
     public PinnedRedisClient writer() {
       requireCurrent();
       return redisWriter;

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.config;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -100,6 +101,9 @@ public class AuthenticatedGameplayRuntimeConfiguration {
     }
 
     @Bean
+    @SuppressFBWarnings(
+        value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
+        justification = "The issuer hold uses the exact private mount owned by the Kind installer.")
     InstalledIssuerCoordinationPublisher installedIssuerCoordinationPublisher(
         @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer) {
       return new InstalledIssuerCoordinationPublisher(

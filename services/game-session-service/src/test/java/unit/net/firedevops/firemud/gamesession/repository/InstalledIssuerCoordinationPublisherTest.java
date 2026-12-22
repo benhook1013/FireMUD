@@ -59,6 +59,7 @@ class InstalledIssuerCoordinationPublisherTest {
         }
       }
       """
+          .replace("\n", "%n")
           .formatted(
               RUN,
               ISSUER,

@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -54,6 +55,9 @@ public final class RunOwnedIssuerBootstrap {
   private final Scope scope;
   private final QualifiedSources sources;
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected DSL context owns the fixture issuer transaction configuration.")
   public RunOwnedIssuerBootstrap(
       DSLContext dsl,
       AccountIssuerAuthoritySourceClient account,
