@@ -37,30 +37,24 @@ class AuthoredWorldVersionStateGrpcCodecTest {
     GetAuthoredWorldVersionStateRequest valid =
         AuthoredWorldVersionStateGrpcCodec.toRequest(request());
 
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateGrpcCodec.fromRequest(
-                    valid.toBuilder().setUnknownFields(unknownFields()).build()))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateGrpcCodec.fromRequest(
+                valid.toBuilder().setUnknownFields(unknownFields()).build()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("unsupported fields");
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateGrpcCodec.fromRequest(
-                    valid.toBuilder().setSchemaVersion(2).build()))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateGrpcCodec.fromRequest(
+                valid.toBuilder().setSchemaVersion(2).build()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("request is invalid");
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateGrpcCodec.fromRequest(
-                    valid.toBuilder().setVersionId(0L).build()))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateGrpcCodec.fromRequest(
+                valid.toBuilder().setVersionId(0L).build()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("request is invalid");
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateGrpcCodec.fromRequest(
-                    valid.toBuilder()
-                        .setReadRequestId("AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")
-                        .build()))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateGrpcCodec.fromRequest(
+                valid.toBuilder().setReadRequestId("AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA").build()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("request is invalid");
   }
@@ -107,10 +101,9 @@ class AuthoredWorldVersionStateGrpcCodecTest {
         AuthoredWorldVersionStateGrpcCodec.toResponse(evidence(request));
     var wireEvidence = valid.getEvidence();
 
-    assertThatThrownBy(
-            () ->
-                AuthoredWorldVersionStateGrpcCodec.fromResponse(
-                    request, GetAuthoredWorldVersionStateResponse.getDefaultInstance()))
+    assertThatThrownBy(() ->
+            AuthoredWorldVersionStateGrpcCodec.fromResponse(
+                request, GetAuthoredWorldVersionStateResponse.getDefaultInstance()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("no evidence");
     assertInvalidResponse(
