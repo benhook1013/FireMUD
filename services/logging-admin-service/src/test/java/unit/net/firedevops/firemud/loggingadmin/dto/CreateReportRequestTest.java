@@ -15,8 +15,10 @@ class CreateReportRequestTest {
   void acceptsCanonicalReporterAndOptionalTarget() {
     assertThat(new CreateReportRequest(1L, ACCOUNT, null, "BUG", "detail").targetAccountId())
         .isNull();
-    assertThat(new CreateReportRequest(1L, ACCOUNT, ACCOUNT, "BUG", "detail").reporterAccountId())
-        .isEqualTo(ACCOUNT);
+    String target = "c8d093f7-cb70-40ed-9fac-3c82d4bf28f1";
+    var report = new CreateReportRequest(1L, ACCOUNT, target, "BUG", "detail");
+    assertThat(report.reporterAccountId()).isEqualTo(ACCOUNT);
+    assertThat(report.targetAccountId()).isEqualTo(target);
   }
 
   @ParameterizedTest

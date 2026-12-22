@@ -6,6 +6,7 @@ import re
 import socket
 import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -36,14 +37,18 @@ class TransientUpstreamSmokeFailure(ProbeOperationalFailure):
     """A startup-time upstream error that a bounded smoke retry may retry."""
 
 
+LEGACY_PLAY_ENTITLEMENT_REFUSAL = "ERROR ENTITLEMENT_UNAVAILABLE"
+LEGACY_PLAY_ENTITLEMENT_REFUSALS = frozenset({
+    LEGACY_PLAY_ENTITLEMENT_REFUSAL,
+    f"{LEGACY_PLAY_ENTITLEMENT_REFUSAL} Gameplay entitlement is temporarily unavailable. Retry PLAY shortly.",
+})
+
+
 RETRYABLE_STARTUP_COMMAND_LABELS = frozenset({"WORLDS", "LOGIN"})
 INVALID_COMMAND_LINE_ERROR = "commands must not contain embedded CR or LF"
 PLAINTEXT_TELNET_HOST_ERROR = "tls_enabled=False requires a localhost-equivalent Telnet host"
 WORLD_DISCOVERY_ROW = re.compile(
     r"^\s*\S(?:.*?\S)?\s+\(([^()\r\n]+)\)\s*$"
-)
-CANONICAL_WORLD_DISCOVERY_ROW = re.compile(
-    r"^\s*([a-z0-9]+(?:-[a-z0-9]+)*)/([a-z0-9]+(?:-[a-z0-9]+)*)\s*$"
 )
 WORLD_DISCOVERY_POLL_INTERVAL_SECONDS = 0.5
 RETRYABLE_UPSTREAM_FAILURE_PREFIXES = ("ERROR UPSTREAM_FAILURE", "ERROR UNAVAILABLE")
@@ -231,29 +236,45 @@ def worlds_response_contains_selector(response, selector):
     if not isinstance(selector, str) or not selector.strip():
         raise ValueError("World discovery selector must be a non-empty string")
     normalized_selector = selector.strip().casefold()
-    matches = 0
+    slugs = []
     for line in response.splitlines():
         match = WORLD_DISCOVERY_ROW.fullmatch(line)
         if match is not None:
-            matches += match.group(1).strip().casefold() == normalized_selector
-            continue
-        canonical = CANONICAL_WORLD_DISCOVERY_ROW.fullmatch(line)
-        if canonical is not None:
-            tenant, world = canonical.groups()
-            # The canonical menu accepts the exact tenant/world or a unique tenant alias.
-            matches += normalized_selector == f"{tenant}/{world}" or (
-                not normalized_selector.isdecimal() and normalized_selector == tenant
-            )
+            slugs.append(match.group(1).strip().casefold())
 
-    if matches > 1:
+    matches = [slug for slug in slugs if slug == normalized_selector]
+
+    if len(matches) > 1:
         raise ProbeOperationalFailure(f"Configured smoke world selector {selector!r} appears ambiguously in WORLDS")
-    return matches == 1
+    return len(matches) == 1
 
 
-def wait_for_world_discovery(selector, expected_substrings, timeout_seconds, execute_worlds):
-    deadline = time.time() + timeout_seconds
+def fixture_worlds_response_contains_selector(response, selector):
+    """Match the receiver's exact tenant/world selector or its unique tenant alias."""
+    if not isinstance(selector, str) or not selector.strip():
+        raise ValueError("World discovery selector must be a non-empty string")
+    normalized_selector = selector.strip().casefold()
+    matches = []
+    for line in response.splitlines():
+        row = line.strip().casefold()
+        if not re.fullmatch(r"[a-z0-9_-]+/[a-z0-9_-]+", row):
+            continue
+        if normalized_selector in (row, row.split("/", 1)[0]):
+            matches.append(row)
+    if len(matches) > 1:
+        raise ProbeOperationalFailure(f"Configured smoke world selector {selector!r} appears ambiguously in WORLDS")
+    return len(matches) == 1
+
+
+def wait_for_world_discovery(
+    selector, expected_substrings, timeout_seconds, execute_worlds,
+    response_contains_selector=worlds_response_contains_selector,
+    *, monotonic_deadline=None,
+):
+    clock = time.time if monotonic_deadline is None else time.monotonic
+    deadline = clock() + timeout_seconds if monotonic_deadline is None else monotonic_deadline
     while True:
-        remaining = deadline - time.time()
+        remaining = deadline - clock()
         if remaining <= 0:
             raise ProbeOperationalFailure(
                 f"Configured smoke world selector {selector!r} was not listed in "
@@ -267,7 +288,7 @@ def wait_for_world_discovery(selector, expected_substrings, timeout_seconds, exe
                 f"WORLDS before the {timeout_seconds}s discovery deadline"
             ) from expired
         except TransientUpstreamSmokeFailure:
-            remaining = deadline - time.time()
+            remaining = deadline - clock()
             if remaining <= 0:
                 raise ProbeOperationalFailure(
                     f"Configured smoke world selector {selector!r} was not listed in "
@@ -275,14 +296,14 @@ def wait_for_world_discovery(selector, expected_substrings, timeout_seconds, exe
                 )
             time.sleep(min(WORLD_DISCOVERY_POLL_INTERVAL_SECONDS, remaining))
             continue
-        if time.time() >= deadline:
+        if clock() >= deadline:
             raise ProbeOperationalFailure(
                 f"Configured smoke world selector {selector!r} was not listed in "
                 f"WORLDS before the {timeout_seconds}s discovery deadline"
             )
-        if worlds_response_contains_selector(response, selector):
+        if response_contains_selector(response, selector):
             return response
-        remaining = deadline - time.time()
+        remaining = deadline - clock()
         if remaining <= 0:
             raise ProbeOperationalFailure(
                 f"Configured smoke world selector {selector!r} was not listed in "
@@ -298,7 +319,9 @@ def run_transport_session(
     retry_window_seconds=0,
     retry_interval_seconds=2,
     retriable_exceptions=(OSError,),
+    *, close_session=None,
 ):
+    close = close_session if close_session is not None else lambda session: session.close()
     deadline = time.time() + retry_window_seconds if retry_window_seconds > 0 else None
     while True:
         try:
@@ -316,10 +339,12 @@ def run_transport_session(
 
         try:
             result = execute_session(session)
-        except TransientUpstreamSmokeFailure:
+        except TransientUpstreamSmokeFailure as primary:
             try:
-                session.close()
+                close(session)
             except Exception as exc:
+                if close_session is not None:
+                    raise primary from exc
                 raise ProbeOperationalFailure(f"Failed to close {session_label}: {exc}") from exc
             if deadline is None:
                 raise
@@ -330,18 +355,21 @@ def run_transport_session(
             if time.time() >= deadline:
                 raise
             continue
-        except PlayEntitlementUnavailable:
+        except PlayEntitlementUnavailable as primary:
             # The temporary CI classification also requires a clean transport close.
             try:
-                session.close()
+                close(session)
             except Exception as close_exc:
-                raise ProbeOperationalFailure(
+                failure = ProbeOperationalFailure(
                     f"Failed to close {session_label} after known PLAY refusal: {close_exc}"
-                ) from close_exc
+                )
+                if close_session is not None:
+                    raise failure from primary
+                raise failure from close_exc
             raise
         except retriable_exceptions as exc:
             try:
-                session.close()
+                close(session)
             except Exception as close_exc:  # noqa: BLE001 - transport close failures vary by client
                 raise ProbeOperationalFailure(
                     f"Failed during {session_label}: {exc}; close failed: {close_exc}"
@@ -350,27 +378,14 @@ def run_transport_session(
         except Exception:
             # A secondary close failure must not hide the primary command failure.
             with contextlib.suppress(Exception):
-                session.close()
+                close(session)
             raise
         else:
             try:
-                session.close()
+                close(session)
             except Exception as exc:
                 raise ProbeOperationalFailure(f"Failed to close {session_label}: {exc}") from exc
             return result
-
-
-def websocket_fail_closed_play_steps(username, password, world, worlds_expect, login_expect):
-    """WebSocket steps until PLAY moves onto the canonical admission chain (#3481).
-
-    The run-owned fixture is canonical-only, so the retired numeric WebSocket PLAY must stay
-    fail-closed after a successful LOGIN; LOOK is proven once PLAY admits through the chain.
-    """
-    return [
-        ("WORLDS", [worlds_expect], "WORLDS"),
-        (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
-        (f"PLAY {world}", ["ERROR ENTITLEMENT_UNAVAILABLE"], "PLAY"),
-    ]
 
 
 def login_play_look_steps(
@@ -404,21 +419,46 @@ def login_play_look_steps(
     ]
 
 
+def authenticated_telnet_login_steps(username, password, world, login_expect):
+    """Telnet steps the authenticated Gateway path supports before canonical admission.
+
+    Telnet WORLDS/REALMS/JOIN/PLAY/LOOK is deferred until the canonical admission chain
+    (realm catalog, initial admission, final binding) has a runtime owner; WebSocket keeps
+    the LOGIN -> PLAY -> LOOK proof. Until then Telnet PLAY must stay fail-closed.
+    """
+    return [
+        (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
+        (f"PLAY {world}", ["ERROR ADMISSION_UNAVAILABLE"], "PLAY"),
+    ]
+
+
+def require_unopened_worlds_response(responses):
+    """An ordinary backend can browse an empty catalog before the fixture opens."""
+    if [response.strip() for response in responses] != ["OK WORLDS"]:
+        raise ProbeOperationalFailure("Expected an empty world catalog before fixture first OPEN")
+
+
+def held_login_steps(username, password, world):
+    """Prove discovery and authenticated LOGIN while legacy backend PLAY is held."""
+    return [
+        ("WORLDS", ["OK WORLDS"], "WORLDS"),
+        (f"LOGIN {username} {password}", ["OK LOGIN"], "LOGIN"),
+        (f"PLAY {world}", [LEGACY_PLAY_ENTITLEMENT_REFUSAL], "PLAY"),
+    ]
+
+
 def canonical_fixture_play_steps(
-    username, password, world, worlds_expect, login_expect, play_expect, look_expect, *,
-    startup_discovery_timeout,
+    username, password, world, worlds_expect, login_expect, play_expect, look_expect, look_timeout=30
 ):
     """Run the canonical fixture lobby, PLAY, and LOOK on one live connection."""
-    discovery = ("WORLDS", [worlds_expect], "WORLDS")
-    # Check startup convergence before LOGIN, which starts new custody and clears that menu.
     return [
-        (*discovery, startup_discovery_timeout),
+        ("WORLDS", [worlds_expect], "WORLDS"),
         (f"LOGIN {username} {password}", [login_expect], "LOGIN"),
-        discovery,
+        ("WORLDS", [worlds_expect], "WORLDS"),
         (f"REALMS {world}", ["OK REALMS"], "REALMS"),
         (f"JOIN {world}", ["OK JOIN"], "JOIN"),
         (f"PLAY {world}", [play_expect], "PLAY", 30),
-        ("LOOK", [look_expect, "Candle-lit Antechamber"], "LOOK", 30),
+        ("LOOK", [look_expect, "Candle-lit Antechamber"], "LOOK", look_timeout),
     ]
 
 
@@ -480,13 +520,25 @@ def unexpected_explicit_failure_line(response, explicit_failure_prefixes, expect
     response_lines = response.splitlines()
     for index, line in enumerate(response_lines):
         stripped = line.strip()
+        # A held-admission proof cannot accept a positive PLAY response,
+        # even if a denial line is also present in the same step.
+        if (
+            "ERROR ADMISSION_UNAVAILABLE" in expected_failures
+            and stripped.split(maxsplit=2)[:2] == ["OK", "PLAY"]
+        ):
+            return stripped
         if not any(stripped.startswith(prefix) for prefix in explicit_failure_prefixes):
             continue
         matching_expected_failure = next(
             (
                 expected_index
                 for expected_index, expected in enumerate(expected_failures)
-                if expected_index not in accepted_expected_failures and stripped.startswith(expected)
+                if expected_index not in accepted_expected_failures
+                and (
+                    stripped.split(maxsplit=2)[:2] == expected.split()
+                    if expected == "ERROR ADMISSION_UNAVAILABLE"
+                    else stripped.startswith(expected)
+                )
             ),
             None,
         )
@@ -534,6 +586,7 @@ def wait_for_incremental_response(
     sanitize_response=None,
     deadline=None,
     retryable_upstream_prefixes=RETRYABLE_UPSTREAM_FAILURE_PREFIXES,
+    chunks_are_messages=False,
 ):
     if deadline is None:
         deadline = time.time() + timeout
@@ -551,7 +604,19 @@ def wait_for_incremental_response(
                 sanitize_response,
                 retryable_upstream_prefixes,
             )
-            if all(substring in response for substring in expected_substrings):
+            if all(
+                any(
+                    (chunks_are_messages or line.endswith(("\n", "\r")))
+                    and line.split(maxsplit=2)[:2] == substring.split()
+                    for line in response.splitlines(keepends=True)
+                )
+                if (
+                    substring == "ERROR ADMISSION_UNAVAILABLE"
+                    or (chunks_are_messages and substring == "OK LOGIN")
+                )
+                else substring in response
+                for substring in expected_substrings
+            ):
                 if drain_remaining is not None:
                     trailing = drain_remaining()
                     if trailing:
@@ -740,7 +805,8 @@ def run_telnet_command_plan(
     default_drain_timeout=0.25,
     step_results=None,
     discovery_selector=None,
-    retry_login_unavailable=False,
+    retry_login_upstream_failure=False,
+    discovery_response_contains_selector=worlds_response_contains_selector,
 ):
     responses = []
 
@@ -755,7 +821,7 @@ def run_telnet_command_plan(
             play_drain_timeout if label == "PLAY" else default_drain_timeout,
             step_results,
             retry_upstream_failure=(
-                discovery_selector is None or (retry_login_unavailable and label == "LOGIN")
+                discovery_selector is None or (retry_login_upstream_failure and label == "LOGIN")
             ),
         )
 
@@ -773,12 +839,13 @@ def run_telnet_command_plan(
             retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
         )
 
-    def precondition(_line, expected_substrings, _label, timeout):
+    def precondition(_line, expected_substrings, _label, _timeout):
         return wait_for_world_discovery(
             discovery_selector,
             expected_substrings,
-            timeout_seconds if timeout is None else timeout,
+            timeout_seconds,
             send_discovery_worlds,
+            discovery_response_contains_selector,
         )
 
     run_command_plan(
@@ -844,7 +911,8 @@ def run_telnet_smoke_session(
     tls_server_hostname=None,
     tls_ca_file=None,
     discovery_selector=None,
-    retry_login_unavailable=False,
+    retry_login_upstream_failure=False,
+    discovery_response_contains_selector=worlds_response_contains_selector,
 ):
     return run_transport_session(
         open_session
@@ -866,7 +934,8 @@ def run_telnet_smoke_session(
             default_drain_timeout=default_drain_timeout,
             step_results=step_results,
             discovery_selector=discovery_selector,
-            retry_login_unavailable=retry_login_unavailable,
+            retry_login_upstream_failure=retry_login_upstream_failure,
+            discovery_response_contains_selector=discovery_response_contains_selector,
         ),
         f"Telnet session {host}:{port}",
         retry_window_seconds=retry_window_seconds,
@@ -913,6 +982,46 @@ def drain_available_websocket(ws, responses, quiet_timeout=0.25, *, deadline=Non
         responses.append(chunk)
 
 
+@contextlib.contextmanager
+def _interrupt_capped_websocket_io(ws, deadline, label):
+    if deadline is None:
+        yield
+        return
+
+    def timeout():
+        return ProbeCommandTimeout(f"Timed out during {label} at the command deadline")
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise timeout()
+    transport = ws.sock
+    if transport is None:
+        raise ProbeOperationalFailure("WebSocket command transport is unavailable")
+
+    def interrupt():
+        # Do not contend for websocket-client locks or close its object here.
+        # Wake the exact session transport; foreground teardown owns cleanup.
+        with contextlib.suppress(OSError):
+            transport.shutdown(socket.SHUT_RDWR)
+
+    timer = threading.Timer(remaining, interrupt)
+    timer.start()
+    try:
+        if time.monotonic() >= deadline:
+            raise timeout()
+        yield
+    except Exception as exc:
+        if time.monotonic() >= deadline:
+            raise timeout() from exc
+        raise
+    finally:
+        timer.cancel()
+        timer.join()
+
+    if time.monotonic() >= deadline:
+        raise timeout()
+
+
 def send_websocket_command_and_expect(
     ws,
     responses,
@@ -923,6 +1032,7 @@ def send_websocket_command_and_expect(
     step_results=None,
     retry_upstream_failure=True,
     retryable_upstream_prefixes=RETRYABLE_UPSTREAM_FAILURE_PREFIXES,
+    *, monotonic_deadline=None,
 ):
     line = _normalize_command_line(line)
     start_index = len(responses)
@@ -931,38 +1041,43 @@ def send_websocket_command_and_expect(
     remaining_timeout = command_deadline - time.time()
     if remaining_timeout <= 0:
         raise ProbeCommandTimeout(f"Timed out before sending {label}")
-    ws.settimeout(remaining_timeout)
-    ws.send(line)
-    remaining_timeout = max(0, command_deadline - time.time())
     try:
-        response = wait_for_incremental_response(
-            lambda: recv_optional_websocket_chunk(ws, f"{label} response chunk", deadline=command_deadline),
-            responses,
-            start_index,
-            expected_substrings,
-            remaining_timeout,
-            lambda parts: "\n".join(chunk for chunk in parts if chunk),
-            lambda: drain_available_websocket(ws, responses, deadline=command_deadline),
-            retry_upstream_failure=(retry_upstream_failure and label in RETRYABLE_STARTUP_COMMAND_LABELS),
-            sanitize_response=lambda value: redact_login_credential(value, line),
-            deadline=command_deadline,
-            retryable_upstream_prefixes=retryable_upstream_prefixes,
-        )
+        with _interrupt_capped_websocket_io(ws, monotonic_deadline, label):
+            ws.settimeout(remaining_timeout)
+            ws.send(line)
+            remaining_timeout = max(0, command_deadline - time.time())
+            response = wait_for_incremental_response(
+                lambda: recv_optional_websocket_chunk(ws, f"{label} response chunk", deadline=command_deadline),
+                responses,
+                start_index,
+                expected_substrings,
+                remaining_timeout,
+                lambda parts: "\n".join(chunk for chunk in parts if chunk),
+                lambda: drain_available_websocket(ws, responses, deadline=command_deadline),
+                retry_upstream_failure=(retry_upstream_failure and label in RETRYABLE_STARTUP_COMMAND_LABELS),
+                sanitize_response=lambda value: redact_login_credential(value, line),
+                deadline=command_deadline,
+                retryable_upstream_prefixes=retryable_upstream_prefixes,
+                chunks_are_messages=True,
+            )
     except ExplicitProtocolFailure as exc:
         if (
             label == "PLAY"
             and line.startswith("PLAY ")
-            and exc.response
-            in {
-                "ERROR ENTITLEMENT_UNAVAILABLE",
-                "ERROR ENTITLEMENT_UNAVAILABLE Gameplay entitlement is temporarily unavailable. Retry PLAY shortly.",
-            }
+            and exc.response in LEGACY_PLAY_ENTITLEMENT_REFUSALS
             and step_results
             and step_results[-1]["label"] == "LOGIN"
             and step_results[-1]["response"].startswith("OK LOGIN")
         ):
             raise PlayEntitlementUnavailable(exc.response) from exc
         raise
+    if (
+        label == "PLAY"
+        and expected_substrings == [LEGACY_PLAY_ENTITLEMENT_REFUSAL]
+        and response.strip() not in LEGACY_PLAY_ENTITLEMENT_REFUSALS
+    ):
+        # Match the entire collected WebSocket response, including any drained frames.
+        raise ExplicitProtocolFailure(response.strip())
     diagnostic_response = redact_login_credential(response, line)
     print(f"=== {label} response ===")
     print(diagnostic_response.strip() or "<empty>")
@@ -978,40 +1093,57 @@ def send_websocket_command_and_expect(
     return response
 
 
-def run_websocket_command_plan(ws, steps, timeout_seconds, step_results=None, discovery_selector=None):
+def run_websocket_command_plan(
+    ws, steps, timeout_seconds, step_results=None, discovery_selector=None,
+    discovery_response_contains_selector=worlds_response_contains_selector, cap_timeout=None,
+):
     responses = []
 
+    def command_budget(timeout):
+        if cap_timeout is None:
+            return timeout, None
+        started_at = time.monotonic()
+        remaining = cap_timeout(timeout)
+        return remaining, started_at + remaining
+
     def execute(line, expected_substrings, label, timeout):
+        budget, deadline = command_budget(timeout_seconds if timeout is None else timeout)
         return send_websocket_command_and_expect(
             ws,
             responses,
             line,
             expected_substrings,
             label,
-            timeout_seconds if timeout is None else timeout,
+            budget,
             step_results,
             retry_upstream_failure=discovery_selector is None,
+            monotonic_deadline=deadline,
         )
 
-    def send_discovery_worlds(command, expected, label, remaining):
-        return send_websocket_command_and_expect(
-            ws,
-            responses,
-            command,
-            expected,
-            label,
-            remaining,
-            step_results,
-            retry_upstream_failure=True,
-            retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
-        )
+    def precondition(_line, expected_substrings, _label, _timeout):
+        budget, deadline = command_budget(timeout_seconds)
 
-    def precondition(_line, expected_substrings, _label, timeout):
+        def send_discovery_worlds(command, expected, label, remaining):
+            return send_websocket_command_and_expect(
+                ws,
+                responses,
+                command,
+                expected,
+                label,
+                remaining,
+                step_results,
+                retry_upstream_failure=True,
+                retryable_upstream_prefixes=DISCOVERY_RETRYABLE_UPSTREAM_PREFIXES,
+                monotonic_deadline=deadline,
+            )
+
         return wait_for_world_discovery(
             discovery_selector,
             expected_substrings,
-            timeout_seconds if timeout is None else timeout,
+            budget,
             send_discovery_worlds,
+            discovery_response_contains_selector,
+            monotonic_deadline=deadline,
         )
 
     run_command_plan(
@@ -1020,6 +1152,46 @@ def run_websocket_command_plan(ws, steps, timeout_seconds, step_results=None, di
         first_step_precondition=(precondition if discovery_selector is not None else None),
     )
     return responses
+
+
+def _close_bounded_websocket(ws, cap_timeout):
+    # websocket-client starts a new receive window after sending the frame.
+    # Its abort() will not wake close(), which clears connected before sending.
+    try:
+        deadline = time.monotonic() + cap_timeout(3)
+        transport = ws.sock
+        if transport is None:
+            ws.shutdown()
+            return
+
+        def interrupt_close():
+            # Only wake I/O on this session's socket. Foreground close still
+            # owns closing the object and clearing websocket-client's state.
+            with contextlib.suppress(OSError):
+                transport.shutdown(socket.SHUT_RDWR)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProbeCommandTimeout("WebSocket close deadline expired")
+        timer = threading.Timer(remaining, interrupt_close)
+        timer.start()
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProbeCommandTimeout("WebSocket close deadline expired")
+            current = ws.gettimeout()
+            ws.settimeout(remaining if current is None else min(current, remaining))
+            ws.close(timeout=remaining)
+        finally:
+            timer.cancel()
+            timer.join()
+        if time.monotonic() >= deadline:
+            raise ProbeCommandTimeout("WebSocket close deadline expired")
+    except Exception:
+        # An expired receiver still owns this transport until local cleanup.
+        with contextlib.suppress(Exception):
+            ws.shutdown()
+        raise
 
 
 def run_websocket_smoke_session(
@@ -1032,6 +1204,8 @@ def run_websocket_smoke_session(
     session_label="WebSocket session",
     step_results=None,
     discovery_selector=None,
+    discovery_response_contains_selector=worlds_response_contains_selector,
+    cap_timeout=None,
 ):
     return run_transport_session(
         open_session,
@@ -1041,9 +1215,12 @@ def run_websocket_smoke_session(
             timeout_seconds,
             step_results=step_results,
             discovery_selector=discovery_selector,
+            discovery_response_contains_selector=discovery_response_contains_selector,
+            cap_timeout=cap_timeout,
         ),
         session_label,
         retry_window_seconds=retry_window_seconds,
         retry_interval_seconds=retry_interval_seconds,
         retriable_exceptions=retriable_exceptions,
+        close_session=None if cap_timeout is None else lambda ws: _close_bounded_websocket(ws, cap_timeout),
     )

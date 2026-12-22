@@ -62,9 +62,8 @@ class ConnectTokenRequestFingerprintTest {
     assertThatThrownBy(
             () -> ConnectTokenRequestFingerprint.lookup(null, TENANT, "scope", "request"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                ConnectTokenRequestFingerprint.lookup(ACCOUNT, new UUID(0, 0), "scope", "request"))
+    assertThatThrownBy(() ->
+            ConnectTokenRequestFingerprint.lookup(ACCOUNT, new UUID(0, 0), "scope", "request"))
         .isInstanceOf(IllegalArgumentException.class);
     for (String invalid :
         new String[] {"", " ", "a\0b", "\uD800", "x".repeat(129), "\u00e9".repeat(65)}) {
@@ -72,9 +71,8 @@ class ConnectTokenRequestFingerprintTest {
               () -> ConnectTokenRequestFingerprint.lookup(ACCOUNT, TENANT, "scope", invalid))
           .isInstanceOf(IllegalArgumentException.class);
     }
-    assertThatThrownBy(
-            () ->
-                ConnectTokenRequestFingerprint.lookup(ACCOUNT, TENANT, "x".repeat(2049), "request"))
+    assertThatThrownBy(() ->
+            ConnectTokenRequestFingerprint.lookup(ACCOUNT, TENANT, "x".repeat(2049), "request"))
         .isInstanceOf(IllegalArgumentException.class);
     assertThat(
             ConnectTokenRequestFingerprint.lookup(

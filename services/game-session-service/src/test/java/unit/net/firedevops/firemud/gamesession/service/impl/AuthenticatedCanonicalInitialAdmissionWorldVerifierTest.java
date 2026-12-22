@@ -60,14 +60,13 @@ class AuthenticatedCanonicalInitialAdmissionWorldVerifierTest {
     when(fixtures.worldClient.readIdentity(retained.holdRequest()))
         .thenReturn(retained.holdIdentity());
     when(fixtures.worldClient.readState(any(), any()))
-        .thenAnswer(
-            invocation ->
-                worldState(
-                    invocation.getArgument(0),
-                    invocation.getArgument(1),
-                    HoldStatus.PENDING,
-                    "ACTIVE",
-                    2L));
+        .thenAnswer(invocation ->
+            worldState(
+                invocation.getArgument(0),
+                invocation.getArgument(1),
+                HoldStatus.PENDING,
+                "ACTIVE",
+                2L));
 
     CanonicalInitialAdmissionWorldProof proof = fixtures.verifier.verify(expected);
 
@@ -84,6 +83,36 @@ class AuthenticatedCanonicalInitialAdmissionWorldVerifierTest {
         .isNotEqualTo(retained.lifecycleRequest().readRequestId());
     assertThat(lifecycleCaptor.getValue().canonicalTenantId()).isEqualTo(TENANT);
     assertThat(lifecycleCaptor.getValue().canonicalVersionId()).isEqualTo(VERSION);
+  }
+
+  @Test
+  void verifiesExactActiveFixtureOnlyInExplicitFixtureMode() {
+    Fixtures fixtures = configuredFixtures(HoldStatus.PENDING, "ACTIVE", 2L);
+    var fixtureVerifier =
+        AuthenticatedCanonicalInitialAdmissionWorldVerifier.forRunOwnedFixture(
+            fixtures.worldClient, fixtures.repository, NAMESPACE);
+    assertThatThrownBy(() -> fixtureVerifier.verify(expectedRequest()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("requires the canonical run-owned fixture");
+
+    org.mockito.Mockito.doAnswer(
+            invocation -> {
+              var observed =
+                  worldState(
+                      invocation.getArgument(0),
+                      invocation.getArgument(1),
+                      HoldStatus.PENDING,
+                      "ACTIVE",
+                      2L);
+              when(observed.isRunOwnedFixture()).thenReturn(true);
+              return observed;
+            })
+        .when(fixtures.worldClient)
+        .readState(any(), any());
+    fixtureVerifier.verify(expectedRequest()).requireMatches(expectedRequest());
+    assertThatThrownBy(() -> fixtures.verifier.verify(expectedRequest()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("requires the canonical Human World hold");
   }
 
   @Test
@@ -218,11 +247,10 @@ class AuthenticatedCanonicalInitialAdmissionWorldVerifierTest {
     CanonicalInitialAdmissionIntentSnapshot retained = attachedSnapshot();
     when(fixtures.repository.read(NAMESPACE, "request-1")).thenReturn(Optional.of(retained));
     when(fixtures.worldClient.readIdentity(retained.holdRequest()))
-        .thenAnswer(
-            invocation -> {
-              TransactionSynchronizationManager.setActualTransactionActive(true);
-              return retained.holdIdentity();
-            });
+        .thenAnswer(invocation -> {
+          TransactionSynchronizationManager.setActualTransactionActive(true);
+          return retained.holdIdentity();
+        });
 
     assertThatThrownBy(() -> fixtures.verifier.verify(expectedRequest()))
         .isInstanceOf(IllegalStateException.class)
@@ -254,14 +282,13 @@ class AuthenticatedCanonicalInitialAdmissionWorldVerifierTest {
     when(fixtures.worldClient.readIdentity(retained.holdRequest()))
         .thenReturn(retained.holdIdentity());
     when(fixtures.worldClient.readState(any(), any()))
-        .thenAnswer(
-            invocation ->
-                worldState(
-                    invocation.getArgument(0),
-                    invocation.getArgument(1),
-                    status,
-                    lifecycleStatus,
-                    lifecycleEpoch));
+        .thenAnswer(invocation ->
+            worldState(
+                invocation.getArgument(0),
+                invocation.getArgument(1),
+                status,
+                lifecycleStatus,
+                lifecycleEpoch));
     return fixtures;
   }
 

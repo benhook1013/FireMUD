@@ -182,10 +182,9 @@ class AccountFreshTenantReceiptMtlsCrossServiceTest {
                   1, binding, Outcome.CREATED, Optional.of(receipt)));
       assertThatThrownBy(() -> originalClient.readOriginal(changedAccount))
           .isInstanceOf(StatusRuntimeException.class)
-          .satisfies(
-              failure ->
-                  assertThat(Status.fromThrowable(failure).getCode())
-                      .isEqualTo(Status.Code.FAILED_PRECONDITION));
+          .satisfies(failure ->
+              assertThat(Status.fromThrowable(failure).getCode())
+                  .isEqualTo(Status.Code.FAILED_PRECONDITION));
     }
     verify(outcomes).readCommitted(binding);
     verify(outcomes).readCommitted(changedAccount);
@@ -204,10 +203,9 @@ class AccountFreshTenantReceiptMtlsCrossServiceTest {
       assertThatThrownBy(
               () -> client.resolveCreation(CREATION_REQUEST_ID, expected.requestDigest()))
           .isInstanceOf(StatusRuntimeException.class)
-          .satisfies(
-              failure ->
-                  assertThat(Status.fromThrowable(failure).getCode())
-                      .isEqualTo(Status.Code.UNAUTHENTICATED));
+          .satisfies(failure ->
+              assertThat(Status.fromThrowable(failure).getCode())
+                  .isEqualTo(Status.Code.UNAUTHENTICATED));
 
       // Server identity rejection is client-side: a read may race with rejection,
       // but no foreign-server result is accepted by the Account client.
@@ -231,10 +229,9 @@ class AccountFreshTenantReceiptMtlsCrossServiceTest {
       assertThatThrownBy(
               () -> client.resolveCreation(CREATION_REQUEST_ID, evidence().requestDigest()))
           .isInstanceOf(StatusRuntimeException.class)
-          .satisfies(
-              failure ->
-                  assertThat(Status.fromThrowable(failure).getCode())
-                      .isEqualTo(Status.Code.PERMISSION_DENIED));
+          .satisfies(failure ->
+              assertThat(Status.fromThrowable(failure).getCode())
+                  .isEqualTo(Status.Code.PERMISSION_DENIED));
       verifyNoInteractions(repository);
       stopTransport();
     }
@@ -269,10 +266,9 @@ class AccountFreshTenantReceiptMtlsCrossServiceTest {
     assertThatThrownBy(
             () -> client.resolveCreation(CREATION_REQUEST_ID, evidence().requestDigest()))
         .isInstanceOf(StatusRuntimeException.class)
-        .satisfies(
-            failure ->
-                assertThat(Status.fromThrowable(failure).getCode())
-                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
+        .satisfies(failure ->
+            assertThat(Status.fromThrowable(failure).getCode())
+                .isEqualTo(Status.Code.FAILED_PRECONDITION));
     verify(repository).read(CREATION_REQUEST_ID, NAMESPACE);
   }
 
@@ -285,15 +281,14 @@ class AccountFreshTenantReceiptMtlsCrossServiceTest {
             .sslContext(GrpcSslContexts.forClient().trustManager(pki.caCertificate()).build())
             .build();
     try {
-      assertThatThrownBy(
-              () ->
-                  TenantIdentityServiceGrpc.newBlockingStub(channel)
-                      .withDeadlineAfter(3, TimeUnit.SECONDS)
-                      .resolveFreshTenantCreation(
-                          ResolveFreshTenantCreationRequest.newBuilder()
-                              .setCreationRequestId(CREATION_REQUEST_ID.toString())
-                              .setExpectedRequestDigest(evidence().requestDigest())
-                              .build()))
+      assertThatThrownBy(() ->
+              TenantIdentityServiceGrpc.newBlockingStub(channel)
+                  .withDeadlineAfter(3, TimeUnit.SECONDS)
+                  .resolveFreshTenantCreation(
+                      ResolveFreshTenantCreationRequest.newBuilder()
+                          .setCreationRequestId(CREATION_REQUEST_ID.toString())
+                          .setExpectedRequestDigest(evidence().requestDigest())
+                          .build()))
           .isInstanceOf(StatusRuntimeException.class);
       verifyNoInteractions(repository);
       assertThat(rpcStarts).hasValue(0);

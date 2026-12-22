@@ -23,11 +23,15 @@ class CanonicalGameplayCapacityOriginTransferRepositoryTest {
     var readback =
         new CanonicalGameplayCapacityOriginRedisOwner.Readback(
             DIGEST, "successor", 12L, item.state());
-    byte[] first = CanonicalGameplayCapacityOriginTransferRepository.exactReadback(item, readback);
-    assertThat(first)
-        .isEqualTo(CanonicalGameplayCapacityOriginTransferRepository.exactReadback(item, readback));
-    assertThat(new String(first, StandardCharsets.UTF_8))
-        .contains(DIGEST, "successor", "12", "OPEN");
+    // Literal v1 framing: each UTF-8 field is prefixed by its byte length and a colon.
+    byte[] expected =
+        ("36:capacity-origin-transfer-readback/v1"
+                + "71:sha256:"
+                + "a".repeat(64)
+                + "9:successor2:124:OPEN")
+            .getBytes(StandardCharsets.UTF_8);
+    assertThat(CanonicalGameplayCapacityOriginTransferRepository.exactReadback(item, readback))
+        .containsExactly(expected);
   }
 
   @Test
@@ -72,17 +76,16 @@ class CanonicalGameplayCapacityOriginTransferRepositoryTest {
   @Test
   void nonIncreasingFenceCannotBecomeTransferWork() {
     var open = item(CanonicalGameplayCapacityOrigin.State.OPEN);
-    assertThatThrownBy(
-            () ->
-                new CanonicalGameplayCapacityOriginTransferRepository.Item(
-                    open.transferId(),
-                    0,
-                    open.origin(),
-                    OLD_OWNER,
-                    11,
-                    "successor",
-                    11,
-                    CanonicalGameplayCapacityOrigin.State.OPEN))
+    assertThatThrownBy(() ->
+            new CanonicalGameplayCapacityOriginTransferRepository.Item(
+                open.transferId(),
+                0,
+                open.origin(),
+                OLD_OWNER,
+                11,
+                "successor",
+                11,
+                CanonicalGameplayCapacityOrigin.State.OPEN))
         .isInstanceOf(IllegalStateException.class);
   }
 
@@ -93,12 +96,11 @@ class CanonicalGameplayCapacityOriginTransferRepositoryTest {
     assertThatThrownBy(
             () -> CanonicalGameplayCapacityOriginTransferRepository.exactReadback(denied, null))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                CanonicalGameplayCapacityOriginTransferRepository.exactReadback(
-                    denied,
-                    new CanonicalGameplayCapacityOriginRedisOwner.Readback(
-                        DIGEST, OLD_OWNER, 11, CanonicalGameplayCapacityOrigin.State.OPEN)))
+    assertThatThrownBy(() ->
+            CanonicalGameplayCapacityOriginTransferRepository.exactReadback(
+                denied,
+                new CanonicalGameplayCapacityOriginRedisOwner.Readback(
+                    DIGEST, OLD_OWNER, 11, CanonicalGameplayCapacityOrigin.State.OPEN)))
         .isInstanceOf(IllegalStateException.class);
     assertThat(
             CanonicalGameplayCapacityOriginTransferRepository.exactReadback(
@@ -139,45 +141,41 @@ class CanonicalGameplayCapacityOriginTransferRepositoryTest {
     assertThat(open).isNotEqualTo(claimed);
     assertThat(open.state()).isEqualTo(CanonicalGameplayCapacityOrigin.State.OPEN);
     assertThat(open.newLease()).isEqualTo("c".repeat(64));
-    assertThatThrownBy(
-            () ->
-                context(
-                    CanonicalGameplayCapacityOrigin.State.OPEN,
-                    "successor",
-                    11,
-                    "c".repeat(64),
-                    "FROZEN",
-                    null))
+    assertThatThrownBy(() ->
+            context(
+                CanonicalGameplayCapacityOrigin.State.OPEN,
+                "successor",
+                11,
+                "c".repeat(64),
+                "FROZEN",
+                null))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                context(
-                    CanonicalGameplayCapacityOrigin.State.OPEN,
-                    "successor",
-                    12,
-                    DIGEST,
-                    "FROZEN",
-                    null))
+    assertThatThrownBy(() ->
+            context(
+                CanonicalGameplayCapacityOrigin.State.OPEN,
+                "successor",
+                12,
+                DIGEST,
+                "FROZEN",
+                null))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                context(
-                    CanonicalGameplayCapacityOrigin.State.OPEN,
-                    "successor",
-                    12,
-                    "c".repeat(64),
-                    "FROZEN",
-                    DIGEST))
+    assertThatThrownBy(() ->
+            context(
+                CanonicalGameplayCapacityOrigin.State.OPEN,
+                "successor",
+                12,
+                "c".repeat(64),
+                "FROZEN",
+                DIGEST))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(
-            () ->
-                context(
-                    CanonicalGameplayCapacityOrigin.State.OPEN,
-                    "successor",
-                    12,
-                    "c".repeat(64),
-                    "COMPLETED",
-                    null))
+    assertThatThrownBy(() ->
+            context(
+                CanonicalGameplayCapacityOrigin.State.OPEN,
+                "successor",
+                12,
+                "c".repeat(64),
+                "COMPLETED",
+                null))
         .isInstanceOf(IllegalStateException.class);
     assertThat(
             context(

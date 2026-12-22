@@ -9,6 +9,7 @@ dependencies {
     testImplementation(libs.spring.boot.starter.webflux)
     testImplementation(libs.testcontainers.postgresql)
     testFixturesImplementation(project(":common-platform-core"))
+    testFixturesImplementation(libs.bouncycastle.pkix)
     testFixturesImplementation(libs.spring.boot.starter.test)
     testFixturesImplementation(libs.spring.boot.starter.webflux)
     testFixturesImplementation(libs.spring.boot.starter.websocket)

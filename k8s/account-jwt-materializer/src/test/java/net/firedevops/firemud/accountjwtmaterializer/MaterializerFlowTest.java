@@ -41,6 +41,31 @@ class MaterializerFlowTest {
           .build();
 
   @Test
+  void memorySecretRetainsTheNewerStoredVersionWhenAnOlderWriteIsRejected() {
+    MemorySecretApi api = new MemorySecretApi(secret(PRIOR_RV, Map.of(), Map.of()));
+    SecretState prior = api.read();
+    api.patchFixedSecret(prior, syntheticPatch(prior, "first"));
+    String currentVersion = api.read().resourceVersion();
+
+    assertThrows(
+        IllegalStateException.class,
+        () -> api.patchFixedSecret(prior, syntheticPatch(prior, "second")));
+    assertEquals(currentVersion, api.read().resourceVersion());
+    assertEquals("first", api.read().annotation("test"));
+  }
+
+  private static byte[] syntheticPatch(SecretState before, String annotation) {
+    return json(
+        Map.of(
+            "metadata",
+                Map.of(
+                    "uid", before.uid(),
+                    "resourceVersion", before.resourceVersion(),
+                    "annotations", Map.of("test", annotation)),
+            "data", Map.of()));
+  }
+
+  @Test
   void ambiguousGenerationPatchRecoversExactStoredKeyAndReportsOnlyItsPublicJwk() throws Exception {
     ProtectedBinding.Snapshot snapshot = snapshot();
     MemorySecretApi secret = new MemorySecretApi(secret(PRIOR_RV, Map.of(), Map.of()));
@@ -545,11 +570,14 @@ class MaterializerFlowTest {
           throw new IllegalStateException("simulated malformed patch");
         }
         JsonNode metadataPatch = patch.get("metadata");
-        if (!before.uid().equals(metadataPatch.get("uid").textValue())
-            || !before.resourceVersion().equals(metadataPatch.get("resourceVersion").textValue())) {
+        Map<String, Object> metadata = (Map<String, Object>) resource.get("metadata");
+        if (metadataPatch == null
+            || !metadata.get("uid").equals(metadataPatch.path("uid").textValue())
+            || !metadata
+                .get("resourceVersion")
+                .equals(metadataPatch.path("resourceVersion").textValue())) {
           throw new IllegalStateException("simulated stale Secret precondition");
         }
-        Map<String, Object> metadata = (Map<String, Object>) resource.get("metadata");
         Map<String, String> annotations = (Map<String, String>) metadata.get("annotations");
         if (annotations == null) {
           annotations = new LinkedHashMap<>();
@@ -567,7 +595,7 @@ class MaterializerFlowTest {
             data.put(entry.getKey(), entry.getValue().textValue());
           }
         }
-        int next = Integer.parseInt(before.resourceVersion()) + 1;
+        int next = Integer.parseInt((String) metadata.get("resourceVersion")) + 1;
         metadata.put("resourceVersion", Integer.toString(next));
         if (throwAfterApply) {
           throw new IllegalStateException("simulated lost patch response");

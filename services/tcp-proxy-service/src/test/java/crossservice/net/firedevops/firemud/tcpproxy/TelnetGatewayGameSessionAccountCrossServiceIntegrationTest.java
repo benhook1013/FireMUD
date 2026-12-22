@@ -162,11 +162,10 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
         .matches(GameplayTranscriptMatchers.matchesCanonicalLookWithOptionalPrompt());
 
     assertThat(accountStub().capturedAuthenticateRequests())
-        .anyMatch(
-            request ->
-                request.getEmail().equals(GameplayTelnetScenarios.DEMO_LOGIN_EMAIL)
-                    && request.getPassword().equals(GameplayTelnetScenarios.DEMO_PASSWORD)
-                    && request.getDescriptorForType().findFieldByName("tenant_id") == null);
+        .anyMatch(request ->
+            request.getEmail().equals(GameplayTelnetScenarios.DEMO_LOGIN_EMAIL)
+                && request.getPassword().equals(GameplayTelnetScenarios.DEMO_PASSWORD)
+                && request.getDescriptorForType().findFieldByName("tenant_id") == null);
   }
 
   @Test
@@ -252,16 +251,12 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
       assertThat(
               sessionContextService.findByGameplayName(
                   TENANT_ID, DEMO_WORLD_INSTANCE_ID, "Emberline"))
-          .hasValueSatisfying(
-              context ->
-                  assertThat(context.roomInstanceId())
-                      .isEqualTo(LookTestFixtures.DESTINATION_ROOM_ID));
+          .hasValueSatisfying(context ->
+              assertThat(context.roomInstanceId()).isEqualTo(LookTestFixtures.DESTINATION_ROOM_ID));
       assertThat(
               sessionContextService.findByGameplayName(TENANT_ID, DEMO_WORLD_INSTANCE_ID, "Sora"))
-          .hasValueSatisfying(
-              context ->
-                  assertThat(context.roomInstanceId())
-                      .isEqualTo(LookTestFixtures.DESTINATION_ROOM_ID));
+          .hasValueSatisfying(context ->
+              assertThat(context.roomInstanceId()).isEqualTo(LookTestFixtures.DESTINATION_ROOM_ID));
     }
   }
 
@@ -398,7 +393,7 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
   }
 
   @Test
-  void telnetItemLoopStillSucceedsAfterWebSocketLogoutRefusalOnSharedRuntime() throws Exception {
+  void telnetItemLoopStillSucceedsAfterWebSocketLogoutOnSharedRuntime() throws Exception {
     ensureTestServicesStarted();
 
     try (GameplayWebSocketDriver webSocketClient = openReadyGatewayWebSocketClient("gateway-1")) {
@@ -453,31 +448,12 @@ class TelnetGatewayGameSessionAccountCrossServiceIntegrationTest {
               webSocketClient.awaitResponseMatching(
                   response -> response.contains("You drop Torch."), "drop response"))
           .contains("You drop Torch.");
-      SessionContextService sessionContextService = gameSession().bean(SessionContextService.class);
-      var originalSession =
-          sessionContextService.findByGameplayIdentity(
-              TENANT_ID, DEMO_WORLD_INSTANCE_ID, ACCOUNT_ID);
-      assertThat(originalSession).isPresent();
       webSocketClient.send("LOGOUT");
       assertThat(
               webSocketClient.awaitResponseMatching(
-                  response -> response.contains("ERROR LOGOUT_UNAVAILABLE"),
-                  "retryable logout refusal"))
-          .contains("ERROR LOGOUT_UNAVAILABLE Logout is temporarily unavailable.")
-          .doesNotContain("OK LOGOUT");
-      assertThat(
-              sessionContextService.findByGameplayIdentity(
-                  TENANT_ID, DEMO_WORLD_INSTANCE_ID, ACCOUNT_ID))
-          .isEqualTo(originalSession);
-      webSocketClient.send("INV HERE");
-      assertThat(
-              webSocketClient.awaitResponseMatching(
-                  response ->
-                      response.contains("Room Inventory:")
-                          && response.contains("Torch")
-                          && response.contains("Backpack"),
-                  "room inventory after logout refusal"))
-          .contains("Room Inventory:");
+                  response -> response.contains("OK LOGOUT") && response.contains("Logged out."),
+                  "logout response"))
+          .contains("OK LOGOUT");
     }
 
     try (GameplayTelnetDriver telnetClient = openReadyTelnetClient()) {

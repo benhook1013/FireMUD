@@ -45,7 +45,15 @@ public final class AccountControlUiResponseCryptography {
       mac.update(purpose.getBytes(StandardCharsets.US_ASCII));
       return HexFormat.of().formatHex(mac.doFinal(exactRequest));
     } catch (java.security.GeneralSecurityException | RuntimeException exception) {
-      throw new IllegalStateException("Control-ui request MAC unavailable");
+      throw new RequestMacUnavailable();
+    }
+  }
+
+  static final class RequestMacUnavailable extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private RequestMacUnavailable() {
+      super("Control-ui request MAC unavailable");
     }
   }
 

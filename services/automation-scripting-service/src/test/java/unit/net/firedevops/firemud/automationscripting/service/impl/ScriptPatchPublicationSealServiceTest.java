@@ -79,17 +79,16 @@ class ScriptPatchPublicationSealServiceTest {
             new ScriptDesignDigestService.ScriptDraftDesignDigest(
                 "23", "patch-7", 6L, "script-patch:patch-7", "ab".repeat(32), 5));
     when(seals.seal(eq(23L), eq(6L), eq("patch-7"), eq(1), eq(5), eq("ab".repeat(32)), anyString()))
-        .thenAnswer(
-            invocation ->
-                new ScriptPatchPublicationSeal(
-                    invocation.getArgument(0),
-                    invocation.getArgument(1),
-                    invocation.getArgument(2),
-                    invocation.getArgument(3),
-                    invocation.getArgument(4),
-                    invocation.getArgument(5),
-                    invocation.getArgument(6),
-                    OffsetDateTime.now()));
+        .thenAnswer(invocation ->
+            new ScriptPatchPublicationSeal(
+                invocation.getArgument(0),
+                invocation.getArgument(1),
+                invocation.getArgument(2),
+                invocation.getArgument(3),
+                invocation.getArgument(4),
+                invocation.getArgument(5),
+                invocation.getArgument(6),
+                OffsetDateTime.now()));
 
     ScriptPatchPublicationSeal seal =
         service.sealSnapshot(
@@ -155,10 +154,9 @@ class ScriptPatchPublicationSealServiceTest {
   @Test
   void refusesUnretainedBaseEvenForEmptyPatch() {
     when(definitions.findScriptPatchBaseVersionId("23", "patch-7")).thenReturn(Optional.empty());
-    org.assertj.core.api.Assertions.assertThatThrownBy(
-            () ->
-                service.sealSnapshot(
-                    binding(), binding().derivedWorkflowIdentity(), binding().requestDigest()))
+    org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+            service.sealSnapshot(
+                binding(), binding().derivedWorkflowIdentity(), binding().requestDigest()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("retained_base");
     Mockito.verifyNoInteractions(bindings, digestService);

@@ -56,12 +56,11 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
         .isEqualTo(captured);
 
     var changedCheckpoint = advanced(operation, "2", "3");
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromResponse(
-                    AccountIssuerSourceSnapshotGrpcCodec.toWire(changedCheckpoint),
-                    parsedRequest,
-                    CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromResponse(
+                AccountIssuerSourceSnapshotGrpcCodec.toWire(changedCheckpoint),
+                parsedRequest,
+                CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact expected snapshot");
 
@@ -74,12 +73,9 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
             Optional.of(
                 sealedIssuerEvent(
                     "different-retained-event", "different-retained-event", "1", "2")));
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromResponse(
-                    AccountIssuerSourceSnapshotGrpcCodec.toWire(changedEvent),
-                    parsedRequest,
-                    CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromResponse(
+                AccountIssuerSourceSnapshotGrpcCodec.toWire(changedEvent), parsedRequest, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact expected snapshot");
   }
@@ -92,29 +88,24 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
     var otherOperation = request(UUID.randomUUID(), Optional.empty());
     var wireInitial = AccountIssuerSourceSnapshotGrpcCodec.toWire(initial);
 
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromResponse(
-                    wireInitial, otherOperation, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromResponse(wireInitial, otherOperation, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("does not match the request scope");
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromResponse(
-                    wireInitial, request, "spiffe://firemud/ns/other/sa/game-session-service"))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromResponse(
+                wireInitial, request, "spiffe://firemud/ns/other/sa/game-session-service"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("same-namespace");
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.toRequest(
-                    request, "other", "spiffe://firemud/ns/other/sa/game-session-service"))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.toRequest(
+                request, "other", "spiffe://firemud/ns/other/sa/game-session-service"))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("configured namespace");
-    assertThatThrownBy(
-            () ->
-                request(
-                    operation,
-                    Optional.of(snapshot(UUID.randomUUID(), "1", "1", "0", Optional.empty()))))
+    assertThatThrownBy(() ->
+            request(
+                operation,
+                Optional.of(snapshot(UUID.randomUUID(), "1", "1", "0", Optional.empty()))))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("does not match the request scope");
   }
@@ -125,9 +116,8 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
     var request = request(operation, Optional.empty());
     var wireRequest = AccountIssuerSourceSnapshotGrpcCodec.toRequest(request, NAMESPACE, CALLER);
     var unknownRequest = wireRequest.toBuilder().setUnknownFields(oneUnknownField()).build();
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromRequest(unknownRequest, NAMESPACE, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromRequest(unknownRequest, NAMESPACE, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("unknown protobuf fields");
 
@@ -145,10 +135,9 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
             .toBuilder()
             .setExpectedSource(nestedUnknown)
             .build();
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromRequest(
-                    outerWithNestedUnknown, NAMESPACE, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromRequest(
+                outerWithNestedUnknown, NAMESPACE, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("unknown protobuf fields");
   }
@@ -255,10 +244,9 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
     for (String sequence :
         List.of("0", "01", "+1", "-1", "1 ", "9223372036854775807", "9223372036854775808")) {
       var malformed = wire.toBuilder().setOutboxSequence(sequence).build();
-      assertThatThrownBy(
-              () ->
-                  AccountIssuerSourceSnapshotGrpcCodec.fromExactEventRequest(
-                      malformed, NAMESPACE, CALLER))
+      assertThatThrownBy(() ->
+              AccountIssuerSourceSnapshotGrpcCodec.fromExactEventRequest(
+                  malformed, NAMESPACE, CALLER))
           .isInstanceOf(IllegalArgumentException.class);
     }
     var largest = wire.toBuilder().setOutboxSequence(Long.toString(Long.MAX_VALUE - 1L)).build();
@@ -274,17 +262,15 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
             wire.toBuilder().setExpectedEventDigest("sha256:" + "A".repeat(64)).build(),
             wire.toBuilder().setExpectedEventDigest("sha256:" + "a".repeat(63)).build(),
             wire.toBuilder().setUnknownFields(oneUnknownField()).build())) {
-      assertThatThrownBy(
-              () ->
-                  AccountIssuerSourceSnapshotGrpcCodec.fromExactEventRequest(
-                      malformed, NAMESPACE, CALLER))
+      assertThatThrownBy(() ->
+              AccountIssuerSourceSnapshotGrpcCodec.fromExactEventRequest(
+                  malformed, NAMESPACE, CALLER))
           .isInstanceOf(IllegalArgumentException.class);
     }
     var scopeWithExpected = request(operation, Optional.of(advanced(operation, "1", "2")));
-    assertThatThrownBy(
-            () ->
-                new ExactEventRequest(
-                    scopeWithExpected, 1L, selected.eventId(), selected.eventDigest()))
+    assertThatThrownBy(() ->
+            new ExactEventRequest(
+                scopeWithExpected, 1L, selected.eventId(), selected.eventDigest()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("cannot carry an expected snapshot");
   }
@@ -310,10 +296,9 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
             AccountIssuerSourceSnapshotGrpcCodec.toWire(baseline),
             AccountIssuerSourceSnapshotGrpcCodec.toWire(alternateHead))) {
       var malformed = response.toBuilder().setCurrentSnapshot(invalidCurrent).build();
-      assertThatThrownBy(
-              () ->
-                  AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
-                      malformed, request, CALLER))
+      assertThatThrownBy(() ->
+              AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
+                  malformed, request, CALLER))
           .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -327,33 +312,28 @@ class AccountIssuerSourceSnapshotGrpcCodecTest {
             ByteString.copyFromUtf8(
                 sealedIssuerEvent("retained-event", "retained-event", "2", "3")))) {
       var malformed = response.toBuilder().setSelectedEvent(invalidEvent).build();
-      assertThatThrownBy(
-              () ->
-                  AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
-                      malformed, request, CALLER))
+      assertThatThrownBy(() ->
+              AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
+                  malformed, request, CALLER))
           .isInstanceOf(IllegalArgumentException.class);
     }
 
     var missingCurrent = response.toBuilder().clearCurrentSnapshot().build();
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
-                    missingCurrent, request, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
+                missingCurrent, request, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("currentSnapshot");
     var unknown = response.toBuilder().setUnknownFields(oneUnknownField()).build();
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
-                    unknown, request, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(unknown, request, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("unknown protobuf fields");
     var wrongDigest =
         new ExactEventRequest(request.scope(), 1L, selected.eventId(), "sha256:" + "0".repeat(64));
-    assertThatThrownBy(
-            () ->
-                AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
-                    response, wrongDigest, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerSourceSnapshotGrpcCodec.fromExactEventResponse(
+                response, wrongDigest, CALLER))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

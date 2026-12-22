@@ -59,10 +59,9 @@ class AccountControlUiCurrentSourceObservationPostgresIntegrationTest {
     assertThat(observation.toString()).contains("non-authorizing");
     assertThat(f.rows()).isEqualTo(before);
 
-    f.tx.executeWithoutResult(
-        status ->
-            f.sources.appendIssuerAuthorityChange(
-                ISSUER, "SIGNER_COMPROMISE", "observation-advance-" + UUID.randomUUID()));
+    f.tx.executeWithoutResult(status ->
+        f.sources.appendIssuerAuthorityChange(
+            ISSUER, "SIGNER_COMPROMISE", "observation-advance-" + UUID.randomUUID()));
     var advancedRows = f.rows();
     var advanced = f.tx.execute(status -> f.observer.observeExisting(account));
     var owner = f.tx.execute(status -> f.sources.readCurrentCanonicalIssuerSource(ISSUER));
@@ -106,61 +105,58 @@ class AccountControlUiCurrentSourceObservationPostgresIntegrationTest {
   void exactCountersCannotHideMissingOrContradictoryIssuerHistoryInIsolatedReaderClones() {
     var f = fixture();
     UUID account = f.createAccount();
-    f.tx.executeWithoutResult(
-        status ->
-            f.sources.appendIssuerAuthorityChange(
-                ISSUER, "SIGNER_COMPROMISE", "observed-event-" + UUID.randomUUID()));
+    f.tx.executeWithoutResult(status ->
+        f.sources.appendIssuerAuthorityChange(
+            ISSUER, "SIGNER_COMPROMISE", "observed-event-" + UUID.randomUUID()));
     var canonical = f.rows();
     for (boolean missing : List.of(true, false)) {
-      f.tx.executeWithoutResult(
-          status -> {
-            // Ordinary negative-input copies only: no production trigger, function or role is
-            // changed.
-            f.dsl.execute(
-                "CREATE TEMP TABLE account_authority_outbox_events ON COMMIT DROP AS SELECT * FROM "
-                    + f.schema
-                    + ".account_authority_outbox_events");
-            assertThat(
-                    f.dsl
-                        .fetchSingle(
-                            "SELECT 'account_authority_outbox_events'::regclass::oid = "
-                                + "'pg_temp.account_authority_outbox_events'::regclass::oid")
-                        .get(0, Boolean.class))
-                .isTrue();
-            // The unmodified clone must really route through the same canonical reader first.
-            assertThat(f.observer.observeExisting(account).sources().issuer().generation())
-                .isEqualTo(2L);
-            if (missing) {
-              assertThat(
-                      f.dsl.execute(
-                          "DELETE FROM pg_temp.account_authority_outbox_events WHERE outbox_stream_key=?",
-                          "account:auth-authority:v1:issuer/" + ISSUER))
-                  .isEqualTo(1);
-            } else {
-              assertThat(
-                      f.dsl.execute(
-                          "UPDATE pg_temp.account_authority_outbox_events SET event_digest=? WHERE outbox_stream_key=?",
-                          "sha256:" + "0".repeat(64),
-                          "account:auth-authority:v1:issuer/" + ISSUER))
-                  .isEqualTo(1);
-            }
-            var clone =
+      f.tx.executeWithoutResult(status -> {
+        // Ordinary negative-input copies only: no production trigger, function or role is
+        // changed.
+        f.dsl.execute(
+            "CREATE TEMP TABLE account_authority_outbox_events ON COMMIT DROP AS SELECT * FROM "
+                + f.schema
+                + ".account_authority_outbox_events");
+        assertThat(
+                f.dsl
+                    .fetchSingle(
+                        "SELECT 'account_authority_outbox_events'::regclass::oid = "
+                            + "'pg_temp.account_authority_outbox_events'::regclass::oid")
+                    .get(0, Boolean.class))
+            .isTrue();
+        // The unmodified clone must really route through the same canonical reader first.
+        assertThat(f.observer.observeExisting(account).sources().issuer().generation())
+            .isEqualTo(2L);
+        if (missing) {
+          assertThat(
+                  f.dsl.execute(
+                      "DELETE FROM pg_temp.account_authority_outbox_events WHERE outbox_stream_key=?",
+                      "account:auth-authority:v1:issuer/" + ISSUER))
+              .isEqualTo(1);
+        } else {
+          assertThat(
+                  f.dsl.execute(
+                      "UPDATE pg_temp.account_authority_outbox_events SET event_digest=? WHERE outbox_stream_key=?",
+                      "sha256:" + "0".repeat(64),
+                      "account:auth-authority:v1:issuer/" + ISSUER))
+              .isEqualTo(1);
+        }
+        var clone =
+            f.dsl
+                .fetch(
+                    "SELECT to_jsonb(t)::text AS row, xmin::text AS xmin FROM pg_temp.account_authority_outbox_events t ORDER BY 1,2")
+                .intoMaps();
+        assertThatThrownBy(() -> f.observer.observeExisting(account))
+            .isInstanceOf(
+                AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException.class);
+        assertThat(
                 f.dsl
                     .fetch(
                         "SELECT to_jsonb(t)::text AS row, xmin::text AS xmin FROM pg_temp.account_authority_outbox_events t ORDER BY 1,2")
-                    .intoMaps();
-            assertThatThrownBy(() -> f.observer.observeExisting(account))
-                .isInstanceOf(
-                    AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException
-                        .class);
-            assertThat(
-                    f.dsl
-                        .fetch(
-                            "SELECT to_jsonb(t)::text AS row, xmin::text AS xmin FROM pg_temp.account_authority_outbox_events t ORDER BY 1,2")
-                        .intoMaps())
-                .isEqualTo(clone);
-            assertThat(f.rows()).isEqualTo(canonical);
-          });
+                    .intoMaps())
+            .isEqualTo(clone);
+        assertThat(f.rows()).isEqualTo(canonical);
+      });
     }
     assertThat(
             f.tx
@@ -177,42 +173,40 @@ class AccountControlUiCurrentSourceObservationPostgresIntegrationTest {
     var f = fixture();
     UUID account = f.createAccount();
     var original = f.rows();
-    f.tx.executeWithoutResult(
-        status -> {
-          f.dsl.execute(
-              "CREATE TEMP TABLE account_authority_source_records ON COMMIT DROP AS SELECT * FROM "
-                  + f.schema
-                  + ".account_authority_source_records");
-          assertThat(
-                  f.dsl
-                      .fetchSingle(
-                          "SELECT 'account_authority_source_records'::regclass::oid = "
-                              + "'pg_temp.account_authority_source_records'::regclass::oid")
-                      .get(0, Boolean.class))
-              .isTrue();
-          assertThat(f.observer.observeExisting(account).accountId()).isEqualTo(account);
-          assertThat(
-                  f.dsl.execute(
-                      "DELETE FROM pg_temp.account_authority_source_records WHERE account_uuid=?",
-                      account))
-              .isEqualTo(1);
-          var missing =
+    f.tx.executeWithoutResult(status -> {
+      f.dsl.execute(
+          "CREATE TEMP TABLE account_authority_source_records ON COMMIT DROP AS SELECT * FROM "
+              + f.schema
+              + ".account_authority_source_records");
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT 'account_authority_source_records'::regclass::oid = "
+                          + "'pg_temp.account_authority_source_records'::regclass::oid")
+                  .get(0, Boolean.class))
+          .isTrue();
+      assertThat(f.observer.observeExisting(account).accountId()).isEqualTo(account);
+      assertThat(
+              f.dsl.execute(
+                  "DELETE FROM pg_temp.account_authority_source_records WHERE account_uuid=?",
+                  account))
+          .isEqualTo(1);
+      var missing =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(t)::text AS row,xmin::text AS xmin FROM pg_temp.account_authority_source_records t ORDER BY 1,2")
+              .intoMaps();
+      assertThatThrownBy(() -> f.observer.observeExisting(account))
+          .isInstanceOf(
+              AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException.class);
+      assertThat(
               f.dsl
                   .fetch(
                       "SELECT to_jsonb(t)::text AS row,xmin::text AS xmin FROM pg_temp.account_authority_source_records t ORDER BY 1,2")
-                  .intoMaps();
-          assertThatThrownBy(() -> f.observer.observeExisting(account))
-              .isInstanceOf(
-                  AccountAuthoritySourceEvidenceRepository.SourceEvidenceUnavailableException
-                      .class);
-          assertThat(
-                  f.dsl
-                      .fetch(
-                          "SELECT to_jsonb(t)::text AS row,xmin::text AS xmin FROM pg_temp.account_authority_source_records t ORDER BY 1,2")
-                      .intoMaps())
-              .isEqualTo(missing);
-          assertThat(f.rows()).isEqualTo(original);
-        });
+                  .intoMaps())
+          .isEqualTo(missing);
+      assertThat(f.rows()).isEqualTo(original);
+    });
     assertThat(f.tx.execute(status -> f.observer.observeExisting(account)).accountId())
         .isEqualTo(account);
     assertThat(f.rows()).isEqualTo(original);
@@ -229,35 +223,31 @@ class AccountControlUiCurrentSourceObservationPostgresIntegrationTest {
     var executor = Executors.newFixedThreadPool(2);
     try {
       var reader =
-          executor.submit(
-              () ->
-                  f.tx.execute(
-                      status -> {
-                        readerPid.complete(
-                            f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                        var cut = f.observer.observeExisting(account);
-                        ready.countDown();
-                        try {
-                          assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
-                        } catch (InterruptedException interrupted) {
-                          Thread.currentThread().interrupt();
-                          throw new IllegalStateException(interrupted);
-                        }
-                        return cut;
-                      }));
+          executor.submit(() ->
+              f.tx.execute(status -> {
+                readerPid.complete(
+                    f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                var cut = f.observer.observeExisting(account);
+                ready.countDown();
+                try {
+                  assertThat(release.await(30, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException interrupted) {
+                  Thread.currentThread().interrupt();
+                  throw new IllegalStateException(interrupted);
+                }
+                return cut;
+              }));
       var writer =
-          executor.submit(
-              () -> {
-                assertThat(ready.await(30, TimeUnit.SECONDS)).isTrue();
-                f.tx.executeWithoutResult(
-                    status -> {
-                      writerPid.complete(
-                          f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                      f.sources.appendIssuerAuthorityChange(
-                          ISSUER, "SIGNER_COMPROMISE", "waiting-" + UUID.randomUUID());
-                    });
-                return null;
-              });
+          executor.submit(() -> {
+            assertThat(ready.await(30, TimeUnit.SECONDS)).isTrue();
+            f.tx.executeWithoutResult(status -> {
+              writerPid.complete(
+                  f.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+              f.sources.appendIssuerAuthorityChange(
+                  ISSUER, "SIGNER_COMPROMISE", "waiting-" + UUID.randomUUID());
+            });
+            return null;
+          });
       int reading = readerPid.get(30, TimeUnit.SECONDS);
       int writing = writerPid.get(30, TimeUnit.SECONDS);
       boolean blocked = false;
@@ -338,15 +328,14 @@ class AccountControlUiCurrentSourceObservationPostgresIntegrationTest {
       AccountRepository accounts,
       AccountControlUiCurrentSourceObservationRepository observer) {
     UUID createAccount() {
-      return tx.execute(
-          status -> {
-            Account account = new Account();
-            String suffix = UUID.randomUUID().toString();
-            account.setUsername("observed-" + suffix);
-            account.setEmail(suffix + "@example.test");
-            account.setPasswordHash("test-only-hash");
-            return accounts.save(account).getAccountUuid();
-          });
+      return tx.execute(status -> {
+        Account account = new Account();
+        String suffix = UUID.randomUUID().toString();
+        account.setUsername("observed-" + suffix);
+        account.setEmail(suffix + "@example.test");
+        account.setPasswordHash("test-only-hash");
+        return accounts.save(account).getAccountUuid();
+      });
     }
 
     Map<String, List<Map<String, Object>>> rows() {

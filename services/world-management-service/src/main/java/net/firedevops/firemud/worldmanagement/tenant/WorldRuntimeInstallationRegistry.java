@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
@@ -7,8 +8,10 @@ import java.util.function.Supplier;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.jooq.DSLContext;
 import org.jooq.Record;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -17,6 +20,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * protected source is unavailable by default; no constructor registers a runtime component.
  */
 public final class WorldRuntimeInstallationRegistry {
+  private static final String STORAGE_UNAVAILABLE =
+      "World installation registry storage is unavailable";
   private final DSLContext dsl;
   private final String schema;
   private final String namespace;
@@ -69,8 +74,8 @@ public final class WorldRuntimeInstallationRegistry {
       held.requireCurrent();
       var artifact = artifact(held);
       Registration committed =
-          write.execute(
-              status -> {
+          registryStorage(() ->
+              write.execute(status -> {
                 // One namespace serializes registration; source authority remains held through
                 // commit.
                 dsl.execute(
@@ -121,7 +126,7 @@ public final class WorldRuntimeInstallationRegistry {
                 held.requireCurrent();
                 exact(artifact(held), artifact);
                 return registered;
-              });
+              }));
       held.requireCurrent();
       Registration result = current();
       if (committed.revision() != result.revision()) {
@@ -135,7 +140,7 @@ public final class WorldRuntimeInstallationRegistry {
   /** Independent durable readback is provenance, not evidence that the source is currently held. */
   public Registration current() {
     independent();
-    return read.execute(status -> currentInTransaction(false));
+    return registryStorage(() -> read.execute(status -> currentInTransaction(false)));
   }
 
   /**
@@ -154,17 +159,16 @@ public final class WorldRuntimeInstallationRegistry {
       held.requireCurrent();
       var artifact = artifact(held);
       artifact.requireResolved();
-      read.executeWithoutResult(
-          status -> {
-            var registered = currentInTransaction(false);
-            exact(registered.artifact(), artifact);
-            if (dsl.fetchExists(
-                dsl.selectOne()
-                    .from(table("world_runtime_required_owner_snapshot"))
-                    .where("canonical_game_instance_id=?", gameInstanceId))) {
-              requireFrozen(gameInstanceId, registered);
-            }
-          });
+      read.executeWithoutResult(status -> {
+        var registered = currentInTransaction(false);
+        exact(registered.artifact(), artifact);
+        if (dsl.fetchExists(
+            dsl.selectOne()
+                .from(table("world_runtime_required_owner_snapshot"))
+                .where("canonical_game_instance_id=?", gameInstanceId))) {
+          requireFrozen(gameInstanceId, registered);
+        }
+      });
       held.requireCurrent();
       exact(artifact(held), artifact);
     }
@@ -185,9 +189,14 @@ public final class WorldRuntimeInstallationRegistry {
         Objects.requireNonNull(source.acquireCurrent(), "held installation")) {
       held.requireCurrent();
       var artifact = artifact(held);
-      artifact.requireResolved();
-      write.executeWithoutResult(
-          status -> {
+      try {
+        artifact.requireResolved();
+      } catch (IllegalArgumentException invalid) {
+        throw new RegistryUnavailableException(
+            "Protected installation owner set is unresolved", invalid);
+      }
+      registryStorage(() ->
+          write.execute(status -> {
             var registered = currentInTransaction(true);
             exact(registered.artifact(), artifact);
             dsl.execute(
@@ -205,9 +214,13 @@ public final class WorldRuntimeInstallationRegistry {
             requireFrozen(gameInstanceId, registered);
             held.requireCurrent();
             exact(artifact(held), artifact);
-          });
-      read.executeWithoutResult(
-          status -> requireFrozen(gameInstanceId, currentInTransaction(false)));
+            return null;
+          }));
+      registryStorage(() ->
+          read.execute(status -> {
+            requireFrozen(gameInstanceId, currentInTransaction(false));
+            return null;
+          }));
       held.requireCurrent();
       exact(artifact(held), artifact);
       T result = launchOwner.get();
@@ -215,6 +228,36 @@ public final class WorldRuntimeInstallationRegistry {
       exact(artifact(held), artifact);
       return result;
     }
+  }
+
+  // Scope conversion to registry SQL; the independently owned launch callback is not wrapped.
+  static <T> T registryStorage(Supplier<T> operation) {
+    try {
+      return operation.get();
+    } catch (CannotCreateTransactionException
+        | TransactionSystemException
+        | org.jooq.exception.DataAccessException
+        | org.springframework.dao.DataAccessException failure) {
+      if (isStorageConnectionUnavailable(failure)) {
+        throw new RegistryUnavailableException(STORAGE_UNAVAILABLE, failure);
+      }
+      throw failure;
+    }
+  }
+
+  /** Connection loss only; SQL rejections and query cancellations retain their own semantics. */
+  public static boolean isStorageConnectionUnavailable(Throwable failure) {
+    if (failure instanceof CannotCreateTransactionException) return true;
+    for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+      if (cause instanceof SQLException sql && sql.getSQLState() != null) {
+        String state = sql.getSQLState();
+        return state.startsWith("08")
+            || "57P01".equals(state)
+            || "57P02".equals(state)
+            || "57P03".equals(state);
+      }
+    }
+    return failure instanceof org.springframework.dao.DataAccessResourceFailureException;
   }
 
   private void requireFrozen(UUID id, Registration registration) {
@@ -264,7 +307,12 @@ public final class WorldRuntimeInstallationRegistry {
   }
 
   private WorldRuntimeInstallationArtifact artifact(HeldInstallation held) {
-    var artifact = WorldRuntimeInstallationArtifact.parse(held.exactArtifactBytes());
+    final WorldRuntimeInstallationArtifact artifact;
+    try {
+      artifact = WorldRuntimeInstallationArtifact.parse(held.exactArtifactBytes());
+    } catch (IllegalArgumentException invalid) {
+      throw new RegistryUnavailableException("Protected installation evidence is invalid", invalid);
+    }
     if (!namespace.equals(artifact.namespace()))
       throw new RegistryUnavailableException("Wrong installation namespace");
     return artifact;
@@ -318,6 +366,10 @@ public final class WorldRuntimeInstallationRegistry {
   public static final class RegistryUnavailableException extends IllegalStateException {
     public RegistryUnavailableException(String message) {
       super(message);
+    }
+
+    public RegistryUnavailableException(String message, Throwable cause) {
+      super(message, cause);
     }
   }
 }

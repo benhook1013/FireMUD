@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.auth;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptContribution;
@@ -35,17 +36,29 @@ public final class AccountCredentialAbuseRedisScriptContribution
         descriptor(
             BUCKET_ID,
             "redis/account_credential_abuse_bucket_v1.lua",
-            "85af5355059b2d6953af964e2bc1fd8aaaaab1d9b8aa67d9bb5cd5d854ea4d3d",
+            "e873e02e90a2c08426865c97b1917f4576c3bf3d0c125a9932613f26f65ce948",
             "subject"),
         descriptor(
             ADMISSION_ID,
             "redis/account_credential_abuse_admission_v1.lua",
-            "172e789c1bba04cba4b1ec3322420a4f4441a2a7377ef7a112dc1ddb1ebb3e73",
+            "4b24cdda359bfb072f807603af723a5c07e1b634cf1bc0763676916f3a12cfe9",
             "pressure"));
   }
 
   private static RedisScriptDescriptor descriptor(
       String id, String resource, String digest, String kind) {
+    var outcomes = new ArrayList<OutcomeSpec>();
+    if (BUCKET_ID.equals(id)) {
+      outcomes.add(
+          new OutcomeSpec("OBSERVED", OutcomeCategory.SUCCESS, MutationEffect.NON_MUTATING));
+    }
+    outcomes.add(new OutcomeSpec("APPLIED", OutcomeCategory.SUCCESS, MutationEffect.MUTATING));
+    outcomes.add(
+        new OutcomeSpec("UNAVAILABLE", OutcomeCategory.DEFERRAL, MutationEffect.NON_MUTATING));
+    outcomes.add(
+        new OutcomeSpec("CLEANED_UNAVAILABLE", OutcomeCategory.SUCCESS, MutationEffect.MUTATING));
+    outcomes.add(
+        new OutcomeSpec("ACCOUNTED_UNAVAILABLE", OutcomeCategory.SUCCESS, MutationEffect.MUTATING));
     return new RedisScriptDescriptor(
         id,
         resource,
@@ -75,14 +88,7 @@ public final class AccountCredentialAbuseRedisScriptContribution
             .map(ArgumentSpec::new)
             .toList(),
         ScriptCategory.RATE_LIMIT,
-        List.of(
-            new OutcomeSpec("OBSERVED", OutcomeCategory.SUCCESS, MutationEffect.NON_MUTATING),
-            new OutcomeSpec("APPLIED", OutcomeCategory.SUCCESS, MutationEffect.MUTATING),
-            new OutcomeSpec("UNAVAILABLE", OutcomeCategory.DEFERRAL, MutationEffect.NON_MUTATING),
-            new OutcomeSpec(
-                "CLEANED_UNAVAILABLE", OutcomeCategory.SUCCESS, MutationEffect.MUTATING),
-            new OutcomeSpec(
-                "ACCOUNTED_UNAVAILABLE", OutcomeCategory.SUCCESS, MutationEffect.MUTATING)),
+        List.copyOf(outcomes),
         ResetSensitivity.NONE,
         LossClass.LOSSY_TIMER_OR_ADVISORY_HINT,
         "Eviction/reset can weaken credential heuristics only. Real-key admission survives lost"

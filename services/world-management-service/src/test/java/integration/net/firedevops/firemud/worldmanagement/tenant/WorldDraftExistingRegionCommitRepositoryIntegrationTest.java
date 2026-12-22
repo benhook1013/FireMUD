@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.HISTORY;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.migration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -134,6 +135,45 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var fresh = source(freshSchema);
     migration(fresh, freshSchema, "1072").migrate();
     assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 8);
+  }
+
+  @Test
+  void installedCatalogRequiresEveryInheritedDottedMigrationAtEveryComposedFrontier() {
+    String schema =
+        "world_existing_region_catalog_" + UUID.randomUUID().toString().replace("-", "");
+    var isolated = source(schema);
+    var context = DSL.using(new TransactionAwareDataSourceProxy(isolated), SQLDialect.POSTGRES);
+    var transaction = new TransactionTemplate(new DataSourceTransactionManager(isolated));
+    List<String> inherited = List.of("1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6");
+
+    for (String frontier : List.of("1070.6", "1071", "1072")) {
+      migration(isolated, schema, frontier).migrate();
+      assertThat(
+              one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))
+          .as("clean checkout at V%s", frontier)
+          .isTrue();
+      for (String required : inherited) {
+        transaction.executeWithoutResult(
+            status -> {
+              status.setRollbackOnly();
+              assertThat(
+                      context.execute(
+                          "DELETE FROM " + HISTORY + " WHERE version = ? AND success", required))
+                  .as("remove only the local fixture row for V%s", required)
+                  .isEqualTo(1);
+              assertThat(
+                      one(context, "SELECT world_runtime_family_catalog_installed()")
+                          .get(0, Boolean.class))
+                  .as("V%s does not qualify without V%s", frontier, required)
+                  .isFalse();
+            });
+        assertThat(
+                one(context, "SELECT world_runtime_family_catalog_installed()")
+                    .get(0, Boolean.class))
+            .as("rolled-back V%s fixture at V%s", required, frontier)
+            .isTrue();
+      }
+    }
   }
 
   @Test

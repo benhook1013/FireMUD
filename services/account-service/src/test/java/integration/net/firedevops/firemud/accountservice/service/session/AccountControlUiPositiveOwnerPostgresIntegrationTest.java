@@ -127,12 +127,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
           .withLabel(
               "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
           .withStartupTimeout(java.time.Duration.ofSeconds(60))
-          .withCreateContainerCmdModifier(
-              command ->
-                  java.util.Objects.requireNonNull(command.getHostConfig())
-                      .withMemory(512L * 1024 * 1024)
-                      .withMemorySwap(512L * 1024 * 1024)
-                      .withPidsLimit(256L));
+          .withCreateContainerCmdModifier(command ->
+              java.util.Objects.requireNonNull(command.getHostConfig())
+                  .withMemory(512L * 1024 * 1024)
+                  .withMemorySwap(512L * 1024 * 1024)
+                  .withPidsLimit(256L));
 
   @Container
   static final GenericContainer<?> redis =
@@ -141,12 +140,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
           .withLabel(
               "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
           .withStartupTimeout(java.time.Duration.ofSeconds(30))
-          .withCreateContainerCmdModifier(
-              command ->
-                  java.util.Objects.requireNonNull(command.getHostConfig())
-                      .withMemory(256L * 1024 * 1024)
-                      .withMemorySwap(256L * 1024 * 1024)
-                      .withPidsLimit(128L))
+          .withCreateContainerCmdModifier(command ->
+              java.util.Objects.requireNonNull(command.getHostConfig())
+                  .withMemory(256L * 1024 * 1024)
+                  .withMemorySwap(256L * 1024 * 1024)
+                  .withPidsLimit(128L))
           .withNetwork(NETWORK)
           .withNetworkAliases("positive-control-ui-primary")
           .withExposedPorts(6379)
@@ -172,12 +170,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
           .withLabel(
               "firemud.proof.run", System.getenv().getOrDefault("GITHUB_RUN_ID", "local-unrun"))
           .withStartupTimeout(java.time.Duration.ofSeconds(30))
-          .withCreateContainerCmdModifier(
-              command ->
-                  java.util.Objects.requireNonNull(command.getHostConfig())
-                      .withMemory(256L * 1024 * 1024)
-                      .withMemorySwap(256L * 1024 * 1024)
-                      .withPidsLimit(128L))
+          .withCreateContainerCmdModifier(command ->
+              java.util.Objects.requireNonNull(command.getHostConfig())
+                  .withMemory(256L * 1024 * 1024)
+                  .withMemorySwap(256L * 1024 * 1024)
+                  .withPidsLimit(128L))
           .withNetwork(NETWORK)
           .dependsOn(redis)
           .withCommand(
@@ -199,15 +196,24 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
               "6379");
 
   @Container
-  static final GenericContainer<?> credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static final AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
 
   @org.junit.jupiter.api.AfterAll
   static void closeOwnedNetwork() {
-    credentialCache.stop();
-    replica.stop();
-    redis.stop();
-    postgres.stop();
-    NETWORK.close();
+    Throwable failure = null;
+    for (Runnable cleanup :
+        List.<Runnable>of(
+            credentialCache::stop, replica::stop, redis::stop, postgres::stop, NETWORK::close)) {
+      try {
+        cleanup.run();
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (failure == null) failure = cleanupFailure;
+        else if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
+      }
+    }
+    if (failure instanceof RuntimeException runtimeFailure) throw runtimeFailure;
+    if (failure instanceof Error error) throw error;
   }
 
   @TempDir Path temporary;
@@ -239,6 +245,13 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     var originalSigner = f.tx(lifecycle.signer::captureCurrent);
     assertThat(f.tx(() -> lifecycle.signer.requireOriginal(originalSigner.receipt())).receipt())
         .isEqualTo(originalSigner.receipt());
+    var conflictingReceipt =
+        new java.util.LinkedHashMap<>(
+            AccountControlUiIssuanceRepository.object(originalSigner.receipt()));
+    conflictingReceipt.put("publicResourceVersion", "contradictory-retained-version");
+    byte[] conflicting = AccountControlUiAuthority.canonical(conflictingReceipt);
+    assertThatThrownBy(() -> f.tx(() -> lifecycle.signer.requireOriginal(conflicting)))
+        .isExactlyInstanceOf(AccountControlUiSignerOwner.SignerReceiptRefusedException.class);
     custody("encryption", "enc1", 11);
     custody("request-mac", "mac1", 29);
     try (var connections = new RedisFixture();
@@ -594,19 +607,17 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                   .setCurrentClaimFence(claimEvidence.currentClaimFence())
                   .build();
 
-          assertThatThrownBy(
-                  () ->
-                      accountTransport
-                          .gameDesign()
-                          .issueHumanOperatorAuthorizationReference(issueRequest))
+          assertThatThrownBy(() ->
+                  accountTransport
+                      .gameDesign()
+                      .issueHumanOperatorAuthorizationReference(issueRequest))
               .isInstanceOf(StatusRuntimeException.class)
               .extracting(failure -> ((StatusRuntimeException) failure).getStatus().getCode())
               .isEqualTo(Status.Code.PERMISSION_DENIED);
           assertThat(
-                  f.tx(
-                      () ->
-                          operatorRepository.findByControlPlaneRequestId(
-                              tuple.controlPlaneRequestId())))
+                  f.tx(() ->
+                      operatorRepository.findByControlPlaneRequestId(
+                          tuple.controlPlaneRequestId())))
               .isEmpty();
 
           var issuedOperator =
@@ -623,11 +634,10 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                   .setCurrentClaimFence(claimEvidence.currentClaimFence())
                   .build();
 
-          assertThatThrownBy(
-                  () ->
-                      accountTransport
-                          .logging()
-                          .recoverOperatorAuthorizationReference(staleRecoveryRequest))
+          assertThatThrownBy(() ->
+                  accountTransport
+                      .logging()
+                      .recoverOperatorAuthorizationReference(staleRecoveryRequest))
               .isInstanceOf(StatusRuntimeException.class)
               .extracting(failure -> ((StatusRuntimeException) failure).getStatus().getCode())
               .isEqualTo(Status.Code.INVALID_ARGUMENT);
@@ -750,21 +760,17 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
                       ByteString.copyFrom(
                           changedTuple.canonicalJson().getBytes(StandardCharsets.UTF_8)))
                   .build();
-          assertThatThrownBy(
-                  () ->
-                      accountTransport
-                          .gameDesign()
-                          .readRedeemedOperationProjection(wrongOperationRead))
+          assertThatThrownBy(() ->
+                  accountTransport.gameDesign().readRedeemedOperationProjection(wrongOperationRead))
               .isInstanceOf(StatusRuntimeException.class)
               .extracting(failure -> ((StatusRuntimeException) failure).getStatus().getCode())
               .isEqualTo(Status.Code.FAILED_PRECONDITION);
 
           var storedAfterDeniedRead =
-              f.tx(
-                  () ->
-                      operatorRepository
-                          .findByControlPlaneRequestId(tuple.controlPlaneRequestId())
-                          .orElseThrow());
+              f.tx(() ->
+                  operatorRepository
+                      .findByControlPlaneRequestId(tuple.controlPlaneRequestId())
+                      .orElseThrow());
           assertThat(storedAfterDeniedRead.status())
               .isEqualTo(AccountStartSessionOperatorAuthorizationRepository.Status.REDEEMED);
           assertThat(storedAfterDeniedRead.redemptionRedeemerWorkloadUri())
@@ -796,7 +802,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
           assertThat(exactRetry).isEqualTo(projection);
         }
       }
-      assertCertifiedAccountSignIn(f, lifecycle, registry, operations, actors, issuance);
+      assertCertifiedAccountSignIn(f, lifecycle, registry, operations, actors, issuance, abuse);
     }
   }
 
@@ -810,7 +816,8 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
       AccountControlUiCoordination registry,
       AccountControlUiIssuanceRepository operations,
       AccountControlUiActorService actors,
-      AccountControlUiIssuanceService issuance)
+      AccountControlUiIssuanceService issuance,
+      AccountCredentialAbuseCacheFixture abuse)
       throws Exception {
     String password = "test-only-certified-account-password";
     String otp = "test-only-certified-account-otp";
@@ -869,6 +876,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
             UUID.randomUUID(),
             new SourceContext("192.0.2.10"));
     String passwordCompact;
+    abuse.awaitAdmissionWindowHeadroom();
     try (var peer =
             AccountControlUiOwnerSourcesFixture.withPeer(
                 AccountControlUiOwnerSourcesFixture.CALLER);
@@ -943,16 +951,15 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     assertThat(callbackSource).isEqualTo(originalSource.evidence());
     // A mutation through the real Account owner shares the consumer transaction and rolls back
     // together with its generation, source, fence and outbox effects when the callback fails.
-    assertThatThrownBy(
-            () ->
-                actors.withCurrentAccount(
-                    passwordCompact,
-                    actor -> {
-                      var mutation = f.accounts.findByAccountUuid(actor.accountId()).orElseThrow();
-                      mutation.setRole("admin");
-                      f.accounts.save(mutation);
-                      throw new IllegalStateException("test-only Account callback rollback");
-                    }))
+    assertThatThrownBy(() ->
+            actors.withCurrentAccount(
+                passwordCompact,
+                actor -> {
+                  var mutation = f.accounts.findByAccountUuid(actor.accountId()).orElseThrow();
+                  mutation.setRole("admin");
+                  f.accounts.save(mutation);
+                  throw new IllegalStateException("test-only Account callback rollback");
+                }))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("test-only Account callback rollback");
     assertThat(f.accounts.findById(account.getId()).orElseThrow().getRole()).isNull();
@@ -970,6 +977,7 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
             new SourceContext("192.0.2.10"));
     byte[] originalCompact;
     Instant expiry, recoveryExpiry;
+    abuse.awaitAdmissionWindowHeadroom();
     try (var peer =
             AccountControlUiOwnerSourcesFixture.withPeer(
                 AccountControlUiOwnerSourcesFixture.CALLER);
@@ -996,64 +1004,62 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
       assertThat(retry.expiresAt()).isEqualTo(expiry);
       assertThat(retry.recoveryExpiresAt()).isEqualTo(recoveryExpiry);
       assertThat(f.tx(() -> operations.countReplayFailures(otpOperation))).isZero();
-      assertThatThrownBy(
-              () ->
-                  issuance.issueAccount(
-                      new AccountControlUiIssuanceService.AccountSignInRequest(
-                          otpRequest.requestId(),
-                          account.getEmail(),
-                          "changed-secret",
-                          otpRequest.callerContextId(),
-                          new SourceContext("192.0.2.10"))))
+      assertThatThrownBy(() ->
+              issuance.issueAccount(
+                  new AccountControlUiIssuanceService.AccountSignInRequest(
+                      otpRequest.requestId(),
+                      account.getEmail(),
+                      "changed-secret",
+                      otpRequest.callerContextId(),
+                      new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
-      assertThatThrownBy(
-              () ->
-                  issuance.issueAccount(
-                      new AccountControlUiIssuanceService.AccountSignInRequest(
-                          otpRequest.requestId(),
-                          "changed@example.test",
-                          otp,
-                          otpRequest.callerContextId(),
-                          new SourceContext("192.0.2.10"))))
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(1);
+      assertThatThrownBy(() ->
+              issuance.issueAccount(
+                  new AccountControlUiIssuanceService.AccountSignInRequest(
+                      otpRequest.requestId(),
+                      "changed@example.test",
+                      otp,
+                      otpRequest.callerContextId(),
+                      new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
-      assertThatThrownBy(
-              () ->
-                  issuance.issueAccount(
-                      new AccountControlUiIssuanceService.AccountSignInRequest(
-                          otpRequest.requestId(),
-                          account.getEmail(),
-                          otp,
-                          UUID.randomUUID(),
-                          new SourceContext("192.0.2.10"))))
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(2);
+      assertThatThrownBy(() ->
+              issuance.issueAccount(
+                  new AccountControlUiIssuanceService.AccountSignInRequest(
+                      otpRequest.requestId(),
+                      account.getEmail(),
+                      otp,
+                      UUID.randomUUID(),
+                      new SourceContext("192.0.2.10"))))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
-      assertThatThrownBy(
-              () ->
-                  issuance.issue(
-                      new AccountControlUiIssuanceService.Request(
-                          otpRequest.requestId(),
-                          account.getEmail(),
-                          otp,
-                          f.tenant,
-                          otpRequest.callerContextId()),
-                      environment))
+      assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(2);
+      assertThatThrownBy(() ->
+              issuance.issue(
+                  new AccountControlUiIssuanceService.Request(
+                      otpRequest.requestId(),
+                      account.getEmail(),
+                      otp,
+                      f.tenant,
+                      otpRequest.callerContextId()),
+                  environment))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Control-ui issuance idempotency conflict");
       // Only the two credential-bearing mismatches above count. Foreign context and scope
       // conflicts cannot consume the original request's budget or its already-consumed OTP.
       assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(2);
       for (int failure = 3; failure <= 4; failure++) {
-        assertThatThrownBy(
-                () ->
-                    issuance.issueAccount(
-                        new AccountControlUiIssuanceService.AccountSignInRequest(
-                            otpRequest.requestId(),
-                            account.getEmail(),
-                            "wrong-replay-secret",
-                            otpRequest.callerContextId(),
-                            new SourceContext("192.0.2.10"))))
+        assertThatThrownBy(() ->
+                issuance.issueAccount(
+                    new AccountControlUiIssuanceService.AccountSignInRequest(
+                        otpRequest.requestId(),
+                        account.getEmail(),
+                        "wrong-replay-secret",
+                        otpRequest.callerContextId(),
+                        new SourceContext("192.0.2.10"))))
             .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
       }
       try (var afterFailures = issuance.issueAccount(otpRequest)) {
@@ -1062,17 +1068,23 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
         assertThat(afterFailures.recoveryExpiresAt()).isEqualTo(recoveryExpiry);
       }
       assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(4);
-      assertThatThrownBy(
-              () ->
-                  issuance.issueAccount(
-                      new AccountControlUiIssuanceService.AccountSignInRequest(
-                          otpRequest.requestId(),
-                          account.getEmail(),
-                          "fifth-wrong-secret",
-                          otpRequest.callerContextId(),
-                          new SourceContext("192.0.2.10"))))
+      assertThatThrownBy(() ->
+              issuance.issueAccount(
+                  new AccountControlUiIssuanceService.AccountSignInRequest(
+                      otpRequest.requestId(),
+                      account.getEmail(),
+                      "fifth-wrong-secret",
+                      otpRequest.callerContextId(),
+                      new SourceContext("198.51.100.20"))))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
-      assertThatThrownBy(() -> issuance.issueAccount(otpRequest))
+      assertThatThrownBy(() ->
+              issuance.issueAccount(
+                  new AccountControlUiIssuanceService.AccountSignInRequest(
+                      otpRequest.requestId(),
+                      otpRequest.email(),
+                      otpRequest.secret(),
+                      otpRequest.callerContextId(),
+                      new SourceContext("203.0.113.30"))))
           .isInstanceOf(AccountControlUiIssuanceService.IdempotencyConflictException.class);
       assertThat(f.<Integer>tx(() -> operations.countReplayFailures(otpOperation))).isEqualTo(5);
     }
@@ -1104,12 +1116,11 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
     }
     var generations = new AccountAuthorityGenerationRepository(f.dsl);
     var beforeMutation = f.tx(() -> generations.read(AuthorityScope.account(accountId)));
-    f.tx(
-        () -> {
-          var mutation = f.accounts.findById(account.getId()).orElseThrow();
-          mutation.setRole("admin");
-          return f.accounts.save(mutation);
-        });
+    f.tx(() -> {
+      var mutation = f.accounts.findById(account.getId()).orElseThrow();
+      mutation.setRole("admin");
+      return f.accounts.save(mutation);
+    });
     // A generic scalar-role mutation advances the retained owner history, but it is not a
     // receipt-bearing operation or canonical global-role authority. Current-source use must deny.
     var advanced = f.tx(() -> generations.read(AuthorityScope.account(accountId)));
@@ -1141,14 +1152,13 @@ class AccountControlUiPositiveOwnerPostgresIntegrationTest {
         .isExactlyInstanceOf(SourceEvidenceUnavailableException.class);
     for (String compact : List.of(passwordCompact, otpCompact)) {
       var invoked = new java.util.concurrent.atomic.AtomicBoolean();
-      assertThatThrownBy(
-              () ->
-                  actors.withCurrentAccount(
-                      compact,
-                      actor -> {
-                        invoked.set(true);
-                        return actor.accountId();
-                      }))
+      assertThatThrownBy(() ->
+              actors.withCurrentAccount(
+                  compact,
+                  actor -> {
+                    invoked.set(true);
+                    return actor.accountId();
+                  }))
           .isExactlyInstanceOf(SourceEvidenceUnavailableException.class);
       assertThat(invoked).isFalse();
     }

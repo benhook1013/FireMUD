@@ -41,10 +41,9 @@ class AccountAuditOutboxRepositoryTest {
   void exactCommittedOrMinimizedTerminalReceiptAfterLostCompareAndSetIsANoOp() {
     for (String status : new String[] {"COMMITTED", "MINIMIZED"}) {
       boolean minimized = "MINIMIZED".equals(status);
-      assertThatCode(
-              () ->
-                  repositoryWithReadback(status, RECEIPT_ID, LOG_EVENT_ID, true)
-                      .markDelivered(envelope(), RECEIPT_ID, LOG_EVENT_ID, minimized))
+      assertThatCode(() ->
+              repositoryWithReadback(status, RECEIPT_ID, LOG_EVENT_ID, true)
+                  .markDelivered(envelope(), RECEIPT_ID, LOG_EVENT_ID, minimized))
           .doesNotThrowAnyException();
     }
   }
@@ -77,17 +76,20 @@ class AccountAuditOutboxRepositoryTest {
             AccountAuditTenantIdentity.canonicalTenantV2("f4df3b0a-5fc6-4f86-9efc-0f053103b200"))) {
       for (boolean minimized : new boolean[] {false, true}) {
         AtomicReference<String> executedSql = new AtomicReference<>();
+        AtomicReference<Object[]> executedBindings = new AtomicReference<>();
         AtomicInteger queryCount = new AtomicInteger();
         MockDataProvider provider =
             context -> {
               queryCount.incrementAndGet();
               executedSql.set(context.sql().toLowerCase(Locale.ROOT));
+              executedBindings.set(context.bindings().clone());
               return new MockResult[] {new MockResult(1)};
             };
         DSLContext dsl = DSL.using(new MockConnection(provider), SQLDialect.POSTGRES);
 
+        AccountAuditEnvelope expected = envelope(identity);
         new AccountAuditOutboxRepository(dsl)
-            .markDelivered(envelope(identity), RECEIPT_ID, LOG_EVENT_ID, minimized);
+            .markDelivered(expected, RECEIPT_ID, LOG_EVENT_ID, minimized);
 
         assertThat(queryCount.get()).isEqualTo(1);
         String sql = executedSql.get();
@@ -111,8 +113,23 @@ class AccountAuditOutboxRepositoryTest {
                 "receiver_log_event_id\" is null",
                 "receiver_receipt_id\" =",
                 "receiver_log_event_id\" =");
+        Object[] bindings = executedBindings.get();
+        assertThat(boundIdentityValue(sql, bindings, "tenant_identity_version"))
+            .isEqualTo(expected.tenantIdentityVersion());
+        assertThat(boundIdentityValue(sql, bindings, "tenant_id")).isEqualTo(expected.tenantId());
+        assertThat(boundIdentityValue(sql, bindings, "tenant_uuid"))
+            .isEqualTo(expected.tenantUuid());
       }
     }
+  }
+
+  private static Object boundIdentityValue(String sql, Object[] bindings, String column) {
+    int predicate = sql.indexOf("\"" + column + "\"", sql.indexOf("where"));
+    assertThat(predicate).as("%s predicate", column).isGreaterThanOrEqualTo(0);
+    // The minimized update has an additional SET parameter, so count the actual placeholders.
+    int binding = (int) sql.substring(0, predicate).chars().filter(c -> c == '?').count();
+    assertThat(bindings).as("%s parameter", column).hasSizeGreaterThan(binding);
+    return bindings[binding];
   }
 
   @Test
@@ -222,15 +239,11 @@ class AccountAuditOutboxRepositoryTest {
 
   @Test
   void canonicalTenantAuditIdentityRejectsNilAndNoncanonicalUuidForms() {
-    assertThatThrownBy(
-            () ->
-                AccountAuditTenantIdentity.canonicalTenantV2(
-                    "00000000-0000-0000-0000-000000000000"))
+    assertThatThrownBy(() ->
+            AccountAuditTenantIdentity.canonicalTenantV2("00000000-0000-0000-0000-000000000000"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                AccountAuditTenantIdentity.canonicalTenantV2(
-                    "F4DF3B0A-5FC6-4F86-9EFC-0F053103B200"))
+    assertThatThrownBy(() ->
+            AccountAuditTenantIdentity.canonicalTenantV2("F4DF3B0A-5FC6-4F86-9EFC-0F053103B200"))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

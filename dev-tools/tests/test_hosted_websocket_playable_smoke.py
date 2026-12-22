@@ -8,7 +8,8 @@ import time
 import unittest
 from collections import deque
 from email.message import Message
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 HELPER = pathlib.Path(__file__).parents[1] / "hosted/shared/hosted-websocket-playable-smoke.py"
 SPEC = importlib.util.spec_from_file_location("hosted_websocket_playable_smoke", HELPER)
@@ -61,6 +62,11 @@ def local_http_server():
         yield "http://offline.invalid", requests
 
 
+ADA_ID = "10000000-0000-4000-8000-000000000001"
+BEA_ID = "10000000-0000-4000-8000-000000000002"
+DEMO_TENANT = "demo-tenant"
+
+
 class FakeHttp:
     def __init__(
         self,
@@ -69,6 +75,7 @@ class FakeHttp:
         cookie_attributes="; HttpOnly; Secure; SameSite=Strict; Path=/ws/game; Max-Age=30",
         connect_token_metadata=None,
         readiness=None,
+        worlds=None,
         characters=None,
         character_rosters=None,
     ):
@@ -81,7 +88,9 @@ class FakeHttp:
             else {"issuedAt": "2026-01-01T00:00:00Z", "expiresAt": "2026-01-01T00:00:30Z"}
         )
         self.readiness = readiness
-        self.characters = characters if characters is not None else [{"characterName": "Ada"}]
+        self.worlds = worlds if worlds is not None else [{"tenantSlug": DEMO_TENANT, "worldSlug": "demo"}]
+        self.characters = characters if characters is not None else [{"characterId": ADA_ID, "characterName": "Ada"}]
+        self.realm_discovery_count = 0
         self.character_rosters = character_rosters
         self.character_discovery_count = 0
         self.connect_count = 0
@@ -93,14 +102,21 @@ class FakeHttp:
         if url.endswith("/auth/player-bootstrap"):
             return MODULE.HttpResponse(200, {}, {"data": {"bootstrapToken": "bootstrap"}})
         if url.endswith("/auth/bootstrap/worlds"):
-            return MODULE.HttpResponse(200, {}, {"data": [{"worldSlug": "demo"}]})
-        if url.endswith("/realms"):
+            return MODULE.HttpResponse(200, {}, {"data": self.worlds})
+        parsed = MODULE.urllib.parse.urlsplit(url)
+        query = MODULE.urllib.parse.parse_qs(parsed.query)
+        if parsed.path.endswith("/realms"):
+            if query != {"tenantSlug": [DEMO_TENANT]}:
+                raise AssertionError("realm discovery did not send the selected tenant")
+            self.realm_discovery_count += 1
             return MODULE.HttpResponse(
                 200,
                 {},
-                {"data": [{"realmSlug": "production", "connectScopeId": "scope-1"}]},
+                {"data": [{"realmSlug": "production", "connectScopeId": f"scope-{self.realm_discovery_count}"}]},
             )
-        if "/characters?" in url:
+        if parsed.path.endswith("/characters"):
+            if query != {"connectScopeId": [f"scope-{self.realm_discovery_count}"]}:
+                raise AssertionError("character discovery did not send the fresh realm scope")
             self.character_discovery_count += 1
             characters = self.characters
             if self.character_rosters is not None:
@@ -108,6 +124,8 @@ class FakeHttp:
                 characters = self.character_rosters[roster_index]
             return MODULE.HttpResponse(200, {}, {"data": characters})
         if url.endswith("/auth/connect-token"):
+            if payload.get("connectScopeId") != f"scope-{self.realm_discovery_count}":
+                raise AssertionError("connect-token issuance did not send the fresh realm scope")
             self.connect_count += 1
             cookie = self.cookie
             if self.connect_count > 1 and cookie == "Firemud-Connect-Token=token-1":
@@ -167,7 +185,7 @@ class FakeWebSocket:
         if self.commands and self.commands[-1] == "LOGOUT":
             self.close_observed = True
             self.closed = True
-            return MODULE.WEBSOCKET_CLOSE_OPCODE, b"\x03\xe8"
+            return MODULE.WEBSOCKET_CLOSE_OPCODE, b"\x03\xe8logout"
         raise RuntimeError("fake server did not close")
 
     def close(self):
@@ -269,6 +287,39 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
         }
         values.update(overrides)
         return MODULE.SmokeConfig(**values)
+
+    def test_endpoint_preflight_keeps_secure_remote_and_local_loopback(self):
+        for endpoints in (
+            ("https://preview.example", "wss://preview.example/ws/game", "https://preview.example/revoke"),
+            ("http://localhost:8080", "ws://127.0.0.1:8080/ws/game", "http://[::1]:8080/revoke"),
+        ):
+            with self.subTest(endpoints=endpoints):
+                config = self.config(auth_api_base=endpoints[0], websocket_url=endpoints[1], revoke_url=endpoints[2])
+                http = FakeHttp()
+                websocket = Mock(return_value=FakeWebSocket())
+                report = MODULE.run_smoke(config, http_request=http, websocket_factory=websocket)
+                self.assertEqual(report["steps"], ["LOGIN", "PLAY", "LOOK"])
+                self.assertEqual(websocket.call_args.args[0], endpoints[1])
+                self.assertEqual(http.calls[-1][1], endpoints[2])
+
+    def test_endpoint_preflight_refuses_remote_plaintext_before_any_transport(self):
+        for override, label in (
+            ({"auth_api_base": "http://preview.example"}, "authentication endpoint"),
+            ({"websocket_url": "ws://preview.example/ws/game"}, "WebSocket endpoint"),
+            ({"revoke_url": "http://preview.example/revoke"}, "revocation endpoint"),
+        ):
+            with self.subTest(label=label):
+                config = self.config(readiness_url="https://preview.example/ready", **override)
+                http, websocket = Mock(), Mock()
+                with (
+                    patch.object(MODULE.uuid, "uuid4") as request_id,
+                    self.assertRaisesRegex(MODULE.HostedWebSocketPlayableSmokeError, label) as error,
+                ):
+                    MODULE.run_smoke(config, http_request=http, websocket_factory=websocket)
+                http.assert_not_called()
+                websocket.assert_not_called()
+                request_id.assert_not_called()
+                self.assertNotIn("preview.example", str(error.exception))
 
     def make_bounded_wire_client(self, wire=b"", **socket_options):
         import websocket
@@ -376,7 +427,7 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
         self.assertLess(fake_socket.bytes_read, len(websocket_frame(0x1, b"{}")))
 
     def test_bounded_close_observes_close_opcode_and_timeout(self):
-        close_frame = websocket_frame(0x8, b"\x03\xe8")
+        close_frame = websocket_frame(0x8, b"\x03\xe8logout")
         client, fake_socket = self.make_bounded_wire_client(close_frame)
         MODULE._await_websocket_close(client, self.config(timeout_seconds=1))
         self.assertFalse(client.connected)
@@ -529,6 +580,17 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
         self.assertEqual(response.status, 401)
         self.assertTrue(response_body.closed)
 
+    def test_default_websocket_adapter_does_not_follow_redirects(self):
+        socket = Mock(return_value=LogoutUnavailableWebSocket())
+        fake_client = SimpleNamespace(create_connection=socket)
+        with (
+            patch.dict(sys.modules, {"websocket": fake_client}),
+            patch.object(MODULE, "_bounded_websocket_client", return_value=object()),
+        ):
+            MODULE.run_smoke(self.config(), http_request=FakeHttp())
+        socket.assert_called_once()
+        self.assertEqual(socket.call_args.kwargs["redirect_limit"], 0)
+
     def test_default_first_party_cookie_bootstrap_runs_read_only_baseline(self):
         http = FakeHttp()
         sockets = []
@@ -564,6 +626,26 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
             },
         )
 
+    def test_unqualified_or_ambiguous_world_stops_before_realm_discovery(self):
+        for worlds, message in (
+            ([{"worldSlug": "demo"}], "no tenant selector"),
+            (
+                [
+                    {"tenantSlug": DEMO_TENANT, "worldSlug": "demo"},
+                    {"tenantSlug": "other-tenant", "worldSlug": "demo"},
+                ],
+                "ambiguous",
+            ),
+        ):
+            with self.subTest(message=message):
+                http = FakeHttp(worlds=worlds)
+                factory = Mock()
+                with self.assertRaisesRegex(MODULE.HostedWebSocketPlayableSmokeError, message):
+                    MODULE.run_smoke(self.config(), http_request=http, websocket_factory=factory)
+                self.assertEqual(http.realm_discovery_count, 0)
+                self.assertEqual(http.connect_count, 0)
+                factory.assert_not_called()
+
     def test_ambiguous_character_discovery_fails_before_connect_token(self):
         http = FakeHttp(characters=[{"characterName": "Ada"}, {"characterName": "Bea"}])
 
@@ -589,6 +671,7 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
             [{"characterName": "   "}],
             [{"characterName": 7}],
             [{"characterName": malformed_name}],
+            [{"characterName": "Ada"}],
             [None],
         ):
             with self.subTest(roster=roster):
@@ -630,8 +713,8 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
     def test_reconnect_revalidates_character_before_issuing_fresh_token_or_socket(self):
         http = FakeHttp(
             character_rosters=[
-                [{"characterName": "Ada"}],
-                [{"characterName": " "}],
+                [{"characterId": ADA_ID, "characterName": "Ada"}],
+                [{"characterId": ADA_ID, "characterName": " "}],
             ]
         )
         socket_attempts = []
@@ -660,8 +743,31 @@ class HostedWebSocketPlayableSmokeTests(unittest.TestCase):
         self.assertEqual(len(sockets), 1)
         self.assertEqual(len(socket_attempts), 2)
 
+    def test_reconnect_refuses_a_replacement_even_with_the_original_name(self):
+        for name in ("Bea", "Ada"):
+            with self.subTest(name=name):
+                http = FakeHttp(
+                    character_rosters=[
+                        [{"characterId": ADA_ID, "characterName": "Ada"}],
+                        [{"characterId": BEA_ID, "characterName": name}],
+                    ],
+                )
+                factory = Mock(side_effect=[LogoutUnavailableWebSocket(), FakeHandshakeRejected()])
+                with self.assertRaisesRegex(MODULE.HostedWebSocketPlayableSmokeError, "original character identity"):
+                    MODULE.run_smoke(self.config(exercise_reconnect=True), http_request=http, websocket_factory=factory)
+                self.assertEqual(http.connect_count, 1)
+                self.assertEqual(factory.call_count, 2)
+
     def test_default_reconnect_uses_fresh_cookie_and_rejects_replay_without_logout(self):
-        http = FakeHttp()
+        http = FakeHttp(
+            character_rosters=[
+                [{"characterId": ADA_ID, "characterName": "Ada"}],
+                [
+                    {"characterId": BEA_ID, "characterName": "Bea"},
+                    {"characterId": ADA_ID, "characterName": "Ada"},
+                ],
+            ],
+        )
         attempts = []
         sockets = []
 

@@ -4,7 +4,6 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
@@ -39,17 +38,17 @@ public final class AccountTenantCapacityRepository {
   }
 
   /** Called by the actual Account player evaluator before its final source transaction commits. */
-  public void retainPlayerEvaluation(RuntimePlayerAdmissionEntitlementEvidence source) {
-    retain(Evidence.player(source));
-  }
-
-  private void retain(Evidence evidence) {
+  public void retainPlayerEvaluation(
+      RuntimePlayerAdmissionEntitlementEvidence source, Instant originalPaidCutoff) {
     transaction();
+    Evidence evidence = Evidence.player(source);
+    OffsetDateTime cutoff = originalPaidCutoff == null ? null : at(originalPaidCutoff);
+    requirePaidCutoff(evidence, cutoff);
     int inserted =
         dsl.execute(
             "INSERT INTO account_tenant_capacity_evaluations "
-                + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz) ON CONFLICT (evaluation_identity) DO NOTHING",
+                + "(evaluation_identity, snapshot_identity, tenant_uuid, caller_workload, owner_service, canonical_evidence, evaluated_at, expires_at, original_paid_cutoff) "
+                + "VALUES (?, ?, ?, ?, ?, ?, ?::timestamptz, ?::timestamptz, ?::timestamptz) ON CONFLICT (evaluation_identity) DO NOTHING",
             evidence.evaluationIdentity(),
             evidence.snapshotIdentity(),
             evidence.tenantId(),
@@ -57,12 +56,45 @@ public final class AccountTenantCapacityRepository {
             evidence.owner().service(),
             evidence.canonicalBytes(),
             at(evidence.evaluatedAt()),
-            at(evidence.expiresAt()));
+            at(evidence.expiresAt()),
+            cutoff);
     if (inserted != 0 && inserted != 1) throw unavailable();
-    requireRetained(evidence);
+    OffsetDateTime retained =
+        retainedEvaluation(evidence).get("original_paid_cutoff", OffsetDateTime.class);
+    if (!Objects.equals(toInstant(cutoff), toInstant(retained))) throw unavailable();
   }
 
-  public void requireRetained(Evidence evidence) {
+  /** Returns the retained application-clock cutoff. The caller must check evaluation freshness. */
+  public Instant requireRetained(Evidence evidence) {
+    OffsetDateTime cutoff =
+        retainedEvaluation(evidence).get("original_paid_cutoff", OffsetDateTime.class);
+    if ("PAID_HOSTING".equals(evidence.fields().get("sourceKind"))
+        && cutoff == null
+        && !evidence.hasSeparatePaidDeadline()) {
+      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+    }
+    requirePaidCutoff(evidence, cutoff);
+    return toInstant(cutoff);
+  }
+
+  public Instant requireRetainedOriginalPaidCutoff(Evidence evidence) {
+    return requireRetained(evidence);
+  }
+
+  private static void requirePaidCutoff(Evidence evidence, OffsetDateTime cutoff) {
+    if ("PAID_HOSTING".equals(evidence.fields().get("sourceKind")) != (cutoff != null)
+        || (cutoff != null && cutoff.isBefore(at(evidence.expiresAt())))
+        || (evidence.hasSeparatePaidDeadline()
+            && !Objects.equals(
+                at(evidence.originalPaidReceiptDeadline()).toInstant(), toInstant(cutoff))))
+      throw unavailable();
+  }
+
+  private static Instant toInstant(OffsetDateTime value) {
+    return value == null ? null : value.toInstant();
+  }
+
+  private Record retainedEvaluation(Evidence evidence) {
     transaction();
     Record row =
         dsl.fetchOne(
@@ -82,7 +114,39 @@ public final class AccountTenantCapacityRepository {
             .expiresAt()
             .truncatedTo(java.time.temporal.ChronoUnit.MICROS)
             .equals(time(row, "expires_at"))) throw unavailable();
+    return row;
   }
+
+  /**
+   * PostgreSQL time alone decides the retained evaluation lifetime, from one clock sample. An
+   * evaluation that has not started on that clock is stale.
+   */
+  public boolean retainedEvaluationExpired(Evidence evidence) {
+    return lifetime(evidence, null).evaluationExpired();
+  }
+
+  /**
+   * One PostgreSQL clock sample for the evaluation lifetime and, when given, the qualified
+   * connect-scope expiry, so both are judged on the same clock.
+   */
+  public Lifetime lifetime(Evidence evidence, Instant scopeExpiresAt) {
+    transaction();
+    Record observation =
+        dsl.fetchOne(
+            "SELECT observed < ?::timestamptz AS early, observed >= ?::timestamptz AS expired, observed >= COALESCE(?::timestamptz, 'infinity'::timestamptz) AS scope_elapsed FROM (SELECT clock_timestamp() AS observed) sample",
+            at(evidence.evaluatedAt()),
+            at(evidence.expiresAt()),
+            scopeExpiresAt == null ? null : at(scopeExpiresAt));
+    if (observation == null) throw unavailable();
+    Boolean early = observation.get("early", Boolean.class);
+    Boolean expired = observation.get("expired", Boolean.class);
+    Boolean scopeElapsed = observation.get("scope_elapsed", Boolean.class);
+    if (early == null || expired == null || scopeElapsed == null) throw unavailable();
+    if (early) throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
+    return new Lifetime(expired, scopeElapsed);
+  }
+
+  public record Lifetime(boolean evaluationExpired, boolean scopeElapsed) {}
 
   public Record find(Identity id) {
     return find(id, FIND_RESERVATION + " FOR UPDATE");
@@ -93,9 +157,25 @@ public final class AccountTenantCapacityRepository {
     return find(id, FIND_RESERVATION);
   }
 
+  /** Exact outcome read uses the same replay selector inside a genuine read-only transaction. */
+  public Record findForReplayReadOnly(Identity id) {
+    return find(id, FIND_RESERVATION, true);
+  }
+
   private Record find(Identity id, String query) {
-    transaction();
+    return find(id, query, false);
+  }
+
+  private Record find(Identity id, String query, boolean readOnly) {
+    if (readOnly) readOnlyTransaction();
+    else transaction();
     return dsl.fetchOne(query, id.tenantId(), id.requestId(), id.admissionId());
+  }
+
+  /** Reconciles the exact original binding without taking a mutation lock. */
+  public Result readExactReservation(Request request) {
+    Record row = findForReplayReadOnly(request.identity());
+    return row == null ? null : exactReadOnly(request, row);
   }
 
   public Record usage(Request request) {
@@ -110,14 +190,27 @@ public final class AccountTenantCapacityRepository {
   }
 
   public Result exact(Request request, Record row) {
-    if (!request.mutationDigest().equals(row.get("mutation_digest", String.class))
+    requireExact(request, row, false);
+    return result(row);
+  }
+
+  /** Read-only counterpart to exact replay; digest and identity checks are shared with mutation. */
+  public Result exactReadOnly(Request request, Record row) {
+    readOnlyTransaction();
+    requireExact(request, row, true);
+    return resultReadOnly(row);
+  }
+
+  private static void requireExact(Request request, Record row, boolean unavailableOnMismatch) {
+    if (row == null
+        || !request.mutationDigest().equals(row.get("mutation_digest", String.class))
         || !request.admissionAttemptId().equals(row.get("admission_attempt_id", UUID.class))
         || request.capacityRearmFence() != number(row, "capacity_rearm_fence")
         || !Arrays.equals(
             CapacityAdmissionDigest.preimage(request), row.get("canonical_payload", byte[].class))
-        || !request.evidence().callerWorkload().equals(row.get("caller_workload", String.class)))
-      throw conflict();
-    return result(row);
+        || !request.evidence().callerWorkload().equals(row.get("caller_workload", String.class))) {
+      throw unavailableOnMismatch ? unavailable() : conflict();
+    }
   }
 
   public void requirePriorHistory(Request prior, Request next) {
@@ -143,8 +236,8 @@ public final class AccountTenantCapacityRepository {
 
   /** Fresh database time, not the transaction-start timestamp or an injected application clock. */
   public void requireFresh(Evidence evidence) {
-    transaction();
-    requireCurrentLifetime(evidence, databaseNow(dsl));
+    if (retainedEvaluationExpired(evidence))
+      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
   }
 
   /**
@@ -157,12 +250,14 @@ public final class AccountTenantCapacityRepository {
   }
 
   /** Retains acceptance only after the locked quota check, in the same reservation transaction. */
-  public Optional<Result> createIfQuotaAvailable(Request request, Record usage, Instant expiresAt) {
-    requireFresh(request.evidence());
+  public Optional<Result> createWithLockedUsageIfQuotaAvailable(
+      Request request, Record usage, Instant expiresAt) {
     long delta = Objects.requireNonNull(request.capacityDelta());
     long occupied = Math.addExact(number(usage, "held_units"), number(usage, "used_units"));
     if (delta > request.evidence().quota() - occupied) return Optional.empty();
+    if (retainedEvaluationExpired(request.evidence())) throw new PreAcceptanceExpiredException();
     new AccountCapacityOriginDecisionRepository(dsl).accept(request);
+    requireFresh(request.evidence());
     long held = Math.addExact(number(usage, "held_units"), delta);
     updateUsage(request, usage, held, number(usage, "used_units"));
     int created =
@@ -185,15 +280,13 @@ public final class AccountTenantCapacityRepository {
             at(expiresAt),
             at(AccountCapacityOriginContinuation.reconcileDeadline(expiresAt)));
     if (created != 1) throw unavailable();
-    return Optional.of(exact(request, Objects.requireNonNull(find(request.identity()))));
-  }
-
-  public static void requireCurrentLifetime(Evidence evidence, Instant now) {
-    // PostgreSQL stores microseconds. Floor the bound, never round an expiry forward.
-    if (now.isBefore(evidence.evaluatedAt())
-        || !now.isBefore(evidence.expiresAt().truncatedTo(ChronoUnit.MICROS))) {
-      throw new CapacityException(Failure.CAPACITY_ADMISSION_STALE);
-    }
+    Result reservation = exact(request, Objects.requireNonNull(find(request.identity())));
+    // Check the completed inventory before the still-deferred attempt freshness guard samples
+    // PostgreSQL time at commit. The insert witness is queued after the reservation row event.
+    dsl.execute(
+        "SET CONSTRAINTS account_tenant_capacity_usage_complete, "
+            + "account_tenant_capacity_reservation_complete_insert IMMEDIATE");
+    return Optional.of(reservation);
   }
 
   public void updateUsage(Request request, Record before, long held, long used) {
@@ -214,6 +307,16 @@ public final class AccountTenantCapacityRepository {
 
   public Result result(Record row) {
     transaction();
+    return resultFromSnapshot(row);
+  }
+
+  /** Builds the exact retained positive result under the read-only transaction guard. */
+  public Result resultReadOnly(Record row) {
+    readOnlyTransaction();
+    return resultFromSnapshot(row);
+  }
+
+  private Result resultFromSnapshot(Record row) {
     Record evaluation =
         dsl.fetchOne(
             "SELECT snapshot_identity FROM account_tenant_capacity_evaluations WHERE evaluation_identity = ?",
@@ -256,6 +359,11 @@ public final class AccountTenantCapacityRepository {
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw unavailable();
   }
 
+  public static void readOnlyTransaction() {
+    if (!TransactionSynchronizationManager.isActualTransactionActive()
+        || !TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw unavailable();
+  }
+
   public static CapacityException conflict() {
     return new CapacityException(Failure.IDEMPOTENCY_CONFLICT);
   }
@@ -264,20 +372,29 @@ public final class AccountTenantCapacityRepository {
     return new CapacityException(Failure.ENTITLEMENT_UNAVAILABLE);
   }
 
+  /** An exact evaluation elapsed while no acceptance had yet been written. */
+  public static final class PreAcceptanceExpiredException extends IllegalStateException {
+    private PreAcceptanceExpiredException() {
+      super("Capacity evaluation expired before acceptance");
+    }
+  }
+
   public static final class CapacityException extends IllegalStateException {
     private final Failure code;
     private final UUID durableDenialId;
 
     public CapacityException(Failure code) {
       super(code.name());
+      if (code.supportsDurableDenial())
+        throw new IllegalArgumentException("This refusal requires a durable denial");
       this.code = code;
       this.durableDenialId = null;
     }
 
     public CapacityException(Failure code, UUID durableDenialId) {
       super(code.name());
-      if (code != Failure.CAPACITY_QUOTA_EXCEEDED)
-        throw new IllegalArgumentException("Only a quota refusal can carry a durable denial");
+      if (!code.supportsDurableDenial())
+        throw new IllegalArgumentException("This refusal cannot carry a durable denial");
       this.code = code;
       this.durableDenialId = TenantCapacityAdmission.uuid(durableDenialId);
     }

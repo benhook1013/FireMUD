@@ -665,12 +665,11 @@ public final class GameSessionGrpcService
           ListGameplayWorldsResponse.newBuilder()
               .addAllWorlds(
                   gameplayWorldCatalog.publicWorldsFromAuthoritySnapshot().stream()
-                      .map(
-                          world ->
-                              net.firedevops.firemud.gamesession.v1.GameplayWorld.newBuilder()
-                                  .setWorldSlug(world.slug())
-                                  .setDisplayName(world.displayName())
-                                  .build())
+                      .map(world ->
+                          net.firedevops.firemud.gamesession.v1.GameplayWorld.newBuilder()
+                              .setWorldSlug(world.slug())
+                              .setDisplayName(world.displayName())
+                              .build())
                       .toList())
               .build();
       responseObserver.onNext(response);
@@ -750,10 +749,9 @@ public final class GameSessionGrpcService
                   request.getWorldSlug(),
                   request.getRealmSlug(),
                   () -> gameplayAdmissionPointerAuthorityService.listPointersByTenant(tenantId))
-              .orElseThrow(
-                  () ->
-                      new GameplayWorldCatalog.AuthorityPointerUnavailableException(
-                          "Authoritative gameplay realm selection is missing"));
+              .orElseThrow(() ->
+                  new GameplayWorldCatalog.AuthorityPointerUnavailableException(
+                      "Authoritative gameplay realm selection is missing"));
       GetAdmissionPointerResponse response =
           GetAdmissionPointerResponse.newBuilder()
               .setAdmissionPointer(

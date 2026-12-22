@@ -171,16 +171,16 @@ public final class AccountPlatformRestrictionOperationRepository {
         dsl.execute(
             "INSERT INTO "
                 + OPERATIONS
-                + " (request_id, account_uuid, account_id, account_provenance, category, "
-                + "request_payload, request_digest, expected_account_generation, "
-                + "expected_account_source_version, expected_fence, expected_fence_source_version, "
-                + "expected_category_revision, "
-                + "expected_enforcement_epoch, expected_result_id, desired_state, source_kind, "
-                + "source_request_id, source_digest, result_id, result_category_revision, "
-                + "result_enforcement_epoch, result_state, result_generation, result_source_version, "
-                + "result_fence, result_fence_source_version, outbox_stream_key, event_sequence, "
-                + "event_id, event_digest, event_payload, status) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMMITTED')",
+                + " (request_id, account_uuid, account_id, account_provenance, category,"
+                + " request_payload, request_digest, expected_account_generation,"
+                + " expected_account_source_version, expected_fence, expected_fence_source_version,"
+                + " expected_category_revision, expected_enforcement_epoch, expected_result_id,"
+                + " desired_state, source_kind, source_request_id, source_digest, result_id,"
+                + " result_category_revision, result_enforcement_epoch, result_state,"
+                + " result_generation, result_source_version, result_fence,"
+                + " result_fence_source_version, outbox_stream_key, event_sequence, event_id,"
+                + " event_digest, event_payload, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                + " ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMMITTED')",
             request.requestId(),
             request.accountUuid(),
             identity.accountId(),
@@ -218,10 +218,11 @@ public final class AccountPlatformRestrictionOperationRepository {
         dsl.execute(
             "INSERT INTO "
                 + REVISIONS
-                + " (account_uuid, category, revision, enforcement_epoch, result_id, request_id, "
-                + "restriction_state, source_kind, source_request_id, source_digest, request_digest, "
-                + "result_generation, result_source_version, outbox_stream_key, outbox_sequence, "
-                + "event_id, event_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                + " (account_uuid, category, revision, enforcement_epoch, result_id, request_id,"
+                + " restriction_state, source_kind, source_request_id, source_digest,"
+                + " request_digest, result_generation, result_source_version, outbox_stream_key,"
+                + " outbox_sequence, event_id, event_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                + " ?, ?, ?, ?, ?, ?, ?)",
             request.accountUuid(),
             request.category().storageValue(),
             revision,
@@ -247,9 +248,9 @@ public final class AccountPlatformRestrictionOperationRepository {
           dsl.execute(
               "UPDATE "
                   + CURRENT
-                  + " SET revision = ?, enforcement_epoch = ?, result_id = ?, restriction_state = ?, "
-                  + "request_id = ? WHERE account_uuid = ? AND category = ? AND revision = ? "
-                  + "AND enforcement_epoch = ? AND result_id = ?",
+                  + " SET revision = ?, enforcement_epoch = ?, result_id = ?, restriction_state ="
+                  + " ?, request_id = ? WHERE account_uuid = ? AND category = ? AND revision = ?"
+                  + " AND enforcement_epoch = ? AND result_id = ?",
               revision,
               enforcementEpoch,
               resultId,
@@ -265,8 +266,8 @@ public final class AccountPlatformRestrictionOperationRepository {
           dsl.execute(
               "INSERT INTO "
                   + CURRENT
-                  + " (account_uuid, category, revision, enforcement_epoch, result_id, restriction_state, request_id) "
-                  + "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  + " (account_uuid, category, revision, enforcement_epoch, result_id,"
+                  + " restriction_state, request_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
               request.accountUuid(),
               request.category().storageValue(),
               revision,
@@ -329,7 +330,8 @@ public final class AccountPlatformRestrictionOperationRepository {
             operation.request().accountUuid(),
             category.storageValue());
     if (!current.equals(storedSource)
-        || !current.equals(receipt.sourceState())
+        || !matchesRestrictionReceiptSource(
+            dsl, operation.request().accountUuid(), current, receipt.sourceState())
         || checkpoint.outboxSequence() != receipt.event().outboxSequence()
         || !checkpoint.sourceEventId().equals(receipt.event().eventId())
         || !checkpoint.sourceEventDigest().equals(receipt.event().eventDigest())
@@ -342,6 +344,36 @@ public final class AccountPlatformRestrictionOperationRepository {
         || requiredPositive(latest, "revision") != projection.revision()) {
       throw new RestrictionProjectionUnavailableException();
     }
+  }
+
+  private static boolean matchesRestrictionReceiptSource(
+      DSLContext dsl, UUID accountId, ScopeState current, ScopeState retained) {
+    if (!current.scope().equals(AuthorityScope.account(accountId))
+        || !retained.scope().equals(current.scope())
+        || retained.generation() != current.generation()
+        || retained.sourceVersion() != current.sourceVersion()) {
+      return false;
+    }
+    IssuanceFence liveFence = current.issuanceFence();
+    IssuanceFence receiptFence = retained.issuanceFence();
+    if (liveFence == null
+        || receiptFence == null
+        || !accountId.equals(liveFence.accountId())
+        || !accountId.equals(receiptFence.accountId())
+        || receiptFence.value() > liveFence.value()
+        || receiptFence.sourceVersion() > liveFence.sourceVersion()) {
+      return false;
+    }
+    if (liveFence.equals(receiptFence)) return true;
+    Record table = dsl.fetchOne("SELECT to_regclass('account_issuance_fence_provenance')");
+    if (table == null || table.get(0) == null) return false;
+    Record proof =
+        dsl.fetchOne(
+            "SELECT account_has_current_fence_provenance(?, ?, ?)",
+            accountId,
+            liveFence.value(),
+            liveFence.sourceVersion());
+    return proof != null && Boolean.TRUE.equals(proof.get(0, Boolean.class));
   }
 
   private static Optional<Operation> findByRequestId(
@@ -470,8 +502,9 @@ public final class AccountPlatformRestrictionOperationRepository {
     }
     Record eventRow =
         dsl.fetchOne(
-            "SELECT request_id, event_id, event_digest, payload FROM account_authority_outbox_events "
-                + "WHERE outbox_stream_key = ? AND outbox_sequence = ?",
+            "SELECT request_id, event_id, event_digest, payload FROM"
+                + " account_authority_outbox_events WHERE outbox_stream_key = ? AND outbox_sequence"
+                + " = ?",
             event.outboxStreamKey(),
             event.outboxSequence());
     if (eventRow == null
@@ -677,7 +710,8 @@ public final class AccountPlatformRestrictionOperationRepository {
   public static final class OwnerAuthorizationUnresolvedException extends IllegalStateException {
     public OwnerAuthorizationUnresolvedException() {
       super(
-          "Account restriction mutation is unavailable until exact owner intent and authentication proof are verified");
+          "Account restriction mutation is unavailable until exact owner intent and authentication"
+              + " proof are verified");
     }
   }
 
@@ -696,12 +730,11 @@ public final class AccountPlatformRestrictionOperationRepository {
         throw new IllegalArgumentException(
             "Positive Account identity and matching predecessor fence are required");
       }
-      receipt.ifPresent(
-          committed -> {
-            if (committed.event().outboxSequence() != committed.sourceState().generation() - 1L) {
-              throw new RestrictionSourceUnavailableException();
-            }
-          });
+      receipt.ifPresent(committed -> {
+        if (committed.event().outboxSequence() != committed.sourceState().generation() - 1L) {
+          throw new RestrictionSourceUnavailableException();
+        }
+      });
     }
   }
 

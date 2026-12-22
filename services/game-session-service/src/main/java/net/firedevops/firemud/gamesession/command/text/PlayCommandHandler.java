@@ -28,11 +28,9 @@ import net.firedevops.firemud.gamesession.config.GameLogicProperties;
 import net.firedevops.firemud.gamesession.dto.CommandEnqueueResult;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
-import net.firedevops.firemud.gamesession.repository.GameSessionRetainedTenantAssociationReadRepository;
 import net.firedevops.firemud.gamesession.service.AccountRecentPresenceDisposition;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextRegistry;
 import net.firedevops.firemud.gamesession.service.FirstPartyConnectContextResolution;
-import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerSnapshot;
 import net.firedevops.firemud.gamesession.service.GameplayPresenceLifecycleService;
 import net.firedevops.firemud.gamesession.service.PositiveLongParsing;
 import net.firedevops.firemud.gamesession.service.ScriptEventPublisher;
@@ -54,7 +52,6 @@ import org.springframework.util.StringUtils;
 @Component
 public class PlayCommandHandler {
   private static final Logger LOG = LoggerFactory.getLogger(PlayCommandHandler.class);
-  private static final UUID NIL_UUID = new UUID(0L, 0L);
   private static final String INVOCATIONS_METRIC = "gamesession.command.play.invocations";
   private static final String FAILURES_METRIC = "gamesession.command.play.failures";
   private static final String TAKEOVER_METRIC = "gamesession.session.takeover";
@@ -82,8 +79,6 @@ public class PlayCommandHandler {
   private final Counter takeoverCounter;
   private final Counter resumeCounter;
   private volatile net.firedevops.firemud.gamesession.client.GameDesignClient gameDesignClient;
-  private volatile GameSessionRetainedTenantAssociationReadRepository
-      retainedTenantAssociationReader;
 
   public PlayCommandHandler(
       SessionAuthenticationService sessionAuthenticationService,
@@ -365,9 +360,8 @@ public class PlayCommandHandler {
                   .filter(SessionContext::hasGameplayRegionBinding);
           boolean resumedOrTookOver =
               existingBinding
-                  .map(
-                      existing ->
-                          handleExistingBinding(context, existing, gameInstanceId, characterId))
+                  .map(existing ->
+                      handleExistingBinding(context, existing, gameInstanceId, characterId))
                   .orElse(false);
 
           String roomInstanceId =
@@ -530,10 +524,9 @@ public class PlayCommandHandler {
     if (StringUtils.hasText(requestedCharacter)) {
       List<Character> matches =
           roster.stream()
-              .filter(
-                  character ->
-                      Objects.equals(
-                          normalizeName(character.getName()), normalizeName(requestedCharacter)))
+              .filter(character ->
+                  Objects.equals(
+                      normalizeName(character.getName()), normalizeName(requestedCharacter)))
               .toList();
       if (matches.size() != 1) {
         throw new CharacterSelectionRequiredException(
@@ -660,41 +653,10 @@ public class PlayCommandHandler {
     this.gameDesignClient = gameDesignClient;
   }
 
-  /** Supplies the trusted, namespace-bound retained tenant reader for manual composition. */
-  public void setRetainedTenantAssociationReader(
-      GameSessionRetainedTenantAssociationReadRepository reader) {
-    retainedTenantAssociationReader = Objects.requireNonNull(reader, "reader");
-  }
-
-  private Optional<UUID> resolveCanonicalTenantId(
-      GameplayWorldCatalog.WorldView world, GameplayWorldCatalog.RealmView realm) {
-    var retainedReader = retainedTenantAssociationReader;
+  private Optional<UUID> resolveCanonicalTenantId(long tenantId) {
+    var client = gameDesignClient;
     try {
-      if (retainedReader != null) {
-        var target =
-            new GameplayAdmissionPointerSnapshot(
-                world.slug(),
-                world.displayName(),
-                realm.slug(),
-                realm.displayName(),
-                realm.tenantId(),
-                realm.gameInstanceId(),
-                realm.pointerVersion(),
-                realm.visible(),
-                realm.publicProductionRealm(),
-                realm.requiresCharacterSelection(),
-                realm.stateScope(),
-                realm.characterCreationPolicy(),
-                realm.catalogRevision(),
-                realm.realmId(),
-                realm.playableStateNamespaceId(),
-                realm.representationVersion());
-        return retainedReader
-            .readCanonicalTenantId(target)
-            .filter(tenantId -> !NIL_UUID.equals(tenantId));
-      }
-      var client = gameDesignClient;
-      return client == null ? Optional.empty() : client.resolveCanonicalTenantId(realm.tenantId());
+      return client == null ? Optional.empty() : client.resolveCanonicalTenantId(tenantId);
     } catch (RuntimeException unavailable) {
       return Optional.empty();
     }
@@ -707,7 +669,7 @@ public class PlayCommandHandler {
       String tenantTag,
       long requestedCharacterId) {
     String requestId = context.sessionId() + ":" + UUID.randomUUID();
-    Optional<UUID> canonicalTenantId = resolveCanonicalTenantId(selectedWorld, selectedRealm);
+    Optional<UUID> canonicalTenantId = resolveCanonicalTenantId(selectedRealm.tenantId());
     if (canonicalTenantId.isEmpty()) {
       return Optional.of(
           entitlementUnavailableFailure(

@@ -75,17 +75,13 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
             transactionDsl -> seal(transactionDsl, 7L, "1a".repeat(32), "{\"definitions\":[]}"));
 
     assertThat(retry).isEqualTo(first);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transactionDsl ->
-                        seal(transactionDsl, 8L, "1a".repeat(32), "{\"definitions\":[]}")))
+    assertThatThrownBy(() ->
+            inTransaction(transactionDsl ->
+                seal(transactionDsl, 8L, "1a".repeat(32), "{\"definitions\":[]}")))
         .isInstanceOf(ScriptPatchAlreadySealedException.class);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transactionDsl ->
-                        seal(transactionDsl, 7L, "2b".repeat(32), "{\"definitions\":[1]}")))
+    assertThatThrownBy(() ->
+            inTransaction(transactionDsl ->
+                seal(transactionDsl, 7L, "2b".repeat(32), "{\"definitions\":[1]}")))
         .isInstanceOf(ScriptPatchAlreadySealedException.class);
     assertThat(
             dsl.fetchValue("SELECT count(*) FROM script_patch_publication_seals WHERE is_sealed"))
@@ -101,36 +97,32 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       Future<?> update =
-          executor.submit(
-              () ->
-                  inTransaction(
-                      transactionDsl -> {
-                        transactionDsl.execute(
-                            "INSERT INTO scripts (tenant_id, name, version, definition) "
-                                + "VALUES (23, 'alpha', 'patch-7', '{\"v\":1}')");
-                        updateHasLock.countDown();
-                        await(releaseUpdate);
-                        return null;
-                      }));
+          executor.submit(() ->
+              inTransaction(transactionDsl -> {
+                transactionDsl.execute(
+                    "INSERT INTO scripts (tenant_id, name, version, definition) "
+                        + "VALUES (23, 'alpha', 'patch-7', '{\"v\":1}')");
+                updateHasLock.countDown();
+                await(releaseUpdate);
+                return null;
+              }));
       assertThat(updateHasLock.await(5, TimeUnit.SECONDS)).isTrue();
       Future<?> seal =
-          executor.submit(
-              () ->
-                  inTransaction(
-                      transactionDsl -> {
-                        var repository = new ScriptPatchPublicationSealRepository(transactionDsl);
-                        repository.seal(
-                            23L,
-                            7L,
-                            "patch-7",
-                            1,
-                            5,
-                            "1a".repeat(32),
-                            "{\"definitions\":[{\"name\":\"alpha\"}]}");
-                        sealHasLock.countDown();
-                        sealCompleted.set(true);
-                        return null;
-                      }));
+          executor.submit(() ->
+              inTransaction(transactionDsl -> {
+                var repository = new ScriptPatchPublicationSealRepository(transactionDsl);
+                repository.seal(
+                    23L,
+                    7L,
+                    "patch-7",
+                    1,
+                    5,
+                    "1a".repeat(32),
+                    "{\"definitions\":[{\"name\":\"alpha\"}]}");
+                sealHasLock.countDown();
+                sealCompleted.set(true);
+                return null;
+              }));
 
       assertThat(sealHasLock.await(250, TimeUnit.MILLISECONDS)).isFalse();
       releaseUpdate.countDown();

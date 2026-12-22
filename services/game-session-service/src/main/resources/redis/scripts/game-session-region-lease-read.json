@@ -1,7 +1,7 @@
 {
   "scriptId": "game-session.region-lease-read.v1",
   "resourcePath": "redis/lua/game-session-region-lease-read.lua",
-  "sha256": "ef62557b212e9f19298f8066e6f4b499f2f7bebf09a05d9f79cfaa314add266e",
+  "sha256": "8fe192219e31fe2778315e68fbf44076302bd853631750b68aa6b3d0645f26d3",
   "owner": "game-session-service",
   "principal": "gamesession_coord_app",
   "role": "COORDINATION",
@@ -13,12 +13,13 @@
   "category": "TICK_LOCK",
   "outcomes": [
     {"code": "LEASE_CURRENT", "category": "SUCCESS", "effect": "NON_MUTATING"},
+    {"code": "LEASE_CURRENT_TTL", "category": "SUCCESS", "effect": "NON_MUTATING"},
     {"code": "STALE_OR_EXPIRED", "category": "STALE", "effect": "NON_MUTATING"},
     {"code": "INVALID_ARGS", "category": "VALIDATION_FAILURE", "effect": "NON_MUTATING"}
   ],
   "resetSensitivity": "REGION",
   "lossClass": "STAGED_EFFECT_OR_RETRY",
-  "tailLossBehavior": "Only exact physical readback of the live grant may support later owner checks. Missing or mismatched fields fail closed; lease possession is not a substitute for the durable executor fence or World assignment.",
+  "tailLossBehavior": "Only exact physical readback of the live grant may support later owner checks. Missing or mismatched fields fail closed; lease possession is not a substitute for the durable executor fence or World assignment. The existing gs_region_lease/v1 read returns 1 on success. The gs_region_lease_read_ttl/v1 read returns the exact live grant's positive PTTL after the same token and epoch checks; no lease is renewed. The caller anchors a conservative expiry before the read.",
   "compatibilityLevel": "COMPATIBLE",
   "supportedCoexistence": [{"callerVersion": "v1", "payloadVersion": "none"}],
   "legacyPayloadShape": null

@@ -183,27 +183,26 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcCodec {
     Set<UUID> realms = new HashSet<>();
     List<Target> targets =
         response.getCurrentTargetsList().stream()
-            .map(
-                wire -> {
-                  requireWireSize(
-                      wire.getSerializedSize(),
-                      MAX_TARGET_RESOLUTION_RESPONSE_WIRE_BYTES,
-                      "discovery target");
-                  Target target = parseTargetEvidence(wire);
-                  if (!expected.targetNamespace().equals(target.targetNamespace())
-                      || !"SHARED".equals(target.playableStateScope())
-                      || !("PRESEEDED_ONLY".equals(target.characterCreationPolicy())
-                          || "PLAYER_CREATED".equals(target.characterCreationPolicy()))
-                      || target.ownerProofOutcome() != OwnerProofOutcome.COMMITTED
-                      || target.positiveDurableAbort()
-                      || !tenants.add(target.canonicalTenantId())
-                      || !tenantSlugs.add(target.tenantSlug())
-                      || !realms.add(target.realmId())) {
-                    throw invalid(
-                        "Discovery requires unique current public SHARED owner targets with a supported creation policy");
-                  }
-                  return target;
-                })
+            .map(wire -> {
+              requireWireSize(
+                  wire.getSerializedSize(),
+                  MAX_TARGET_RESOLUTION_RESPONSE_WIRE_BYTES,
+                  "discovery target");
+              Target target = parseTargetEvidence(wire);
+              if (!expected.targetNamespace().equals(target.targetNamespace())
+                  || !"SHARED".equals(target.playableStateScope())
+                  || !("PRESEEDED_ONLY".equals(target.characterCreationPolicy())
+                      || "PLAYER_CREATED".equals(target.characterCreationPolicy()))
+                  || target.ownerProofOutcome() != OwnerProofOutcome.COMMITTED
+                  || target.positiveDurableAbort()
+                  || !tenants.add(target.canonicalTenantId())
+                  || !tenantSlugs.add(target.tenantSlug())
+                  || !realms.add(target.realmId())) {
+                throw invalid(
+                    "Discovery requires unique current public SHARED owner targets with a supported creation policy");
+              }
+              return target;
+            })
             .toList();
     return new VisiblePublicProductionTargets(expected, targets);
   }
@@ -871,9 +870,15 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcCodec {
       WorldRunOwnedFixtureLifecycleEvidence lifecycle) {
     Objects.requireNonNull(lifecycle, "Fresh World fixture lifecycle evidence is required");
     var request = lifecycle.request();
-    var bundle = fixtureSource.fixturePolicy().launchReadEvidence().publishedReleaseBundle();
+    var launch = fixtureSource.fixturePolicy().launchReadEvidence();
+    var bundle = launch.publishedReleaseBundle();
+    var descriptor = launch.launchDescriptor().getAuthoredWorldBinding();
     String sealEvidenceDigest = fixtureSource.fixturePolicySealEvidenceDigest();
     if (!selector.requestUuid().equals(request.readRequestId())
+        || !fixtureSource
+            .fixturePolicySealOperationId()
+            .toString()
+            .equals(request.controlPlaneRequestId())
         || !selector.targetNamespace().equals(request.targetNamespace())
         || !selector.canonicalTenantUuid().equals(request.canonicalTenantId())
         || !selector.worldSlug().equals(request.worldSlug())
@@ -882,6 +887,8 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcCodec {
         || !selector.playableStateScope().equals(request.playableStateScope())
         || !request.publicProduction()
         || !selector.canonicalVersionUuid().equals(request.canonicalVersionId())
+        || !request.expectedDescriptorRequestDigest().equals(descriptor.getRequestDigest())
+        || !request.expectedDescriptorResultDigest().equals(descriptor.getResultDigest())
         || !target.canonicalVersionId().toString().equals(bundle.getCanonicalVersionId())
         || target.runtimeVersionId() != bundle.getVersionId()
         || !"ACTIVE".equals(lifecycle.lifecycleStatus())
@@ -909,18 +916,17 @@ public final class CanonicalGameplayAdmissionDecisionReadGrpcCodec {
     var content = terminal.releaseContent();
     var participants =
         content.participantDigests().stream()
-            .map(
-                participant ->
-                    new AuthoredWorldReleaseAttestationEvidence.Participant(
-                        participant.participantKey(),
-                        participant.scopeValue(),
-                        participant.baseVersionId() != null,
-                        participant.baseVersionId(),
-                        participant.appliedCommitId(),
-                        participant.contentDigest(),
-                        participant.digestSchemaVersion(),
-                        participant.abilitySchemaDigest() != null,
-                        participant.abilitySchemaDigest()))
+            .map(participant ->
+                new AuthoredWorldReleaseAttestationEvidence.Participant(
+                    participant.participantKey(),
+                    participant.scopeValue(),
+                    participant.baseVersionId() != null,
+                    participant.baseVersionId(),
+                    participant.appliedCommitId(),
+                    participant.contentDigest(),
+                    participant.digestSchemaVersion(),
+                    participant.abilitySchemaDigest() != null,
+                    participant.abilitySchemaDigest()))
             .toList();
     int attestationSchema =
         switch (content.attestationSchemaVersion()) {

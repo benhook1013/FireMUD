@@ -20,14 +20,13 @@ class AccountIssuerSourceSnapshotEvidenceTest {
 
     assertThat(initial.sourceEvent()).isEmpty();
     assertThat(initial.sourceEventBytes()).isEmpty();
-    assertThatThrownBy(
-            () ->
-                snapshot(
-                    initial.reconciliationOperationId(),
-                    "1",
-                    "1",
-                    "0",
-                    event(initial.reconciliationOperationId(), "1", "2")))
+    assertThatThrownBy(() ->
+            snapshot(
+                initial.reconciliationOperationId(),
+                "1",
+                "1",
+                "0",
+                event(initial.reconciliationOperationId(), "1", "2")))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("sequence-zero");
     assertThatThrownBy(
@@ -147,32 +146,30 @@ class AccountIssuerSourceSnapshotEvidenceTest {
     assertThatThrownBy(() -> snapshot(operation, "1", "1", "00", Optional.empty()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("canonical decimal");
-    assertThatThrownBy(
-            () ->
-                new AccountIssuerSourceSnapshotEvidence(
-                    operation,
-                    NAMESPACE,
-                    "spiffe://firemud/ns/other/sa/game-session-service",
-                    ISSUER,
-                    "1",
-                    "1",
-                    STREAM,
-                    "0",
-                    Optional.empty()))
+    assertThatThrownBy(() ->
+            new AccountIssuerSourceSnapshotEvidence(
+                operation,
+                NAMESPACE,
+                "spiffe://firemud/ns/other/sa/game-session-service",
+                ISSUER,
+                "1",
+                "1",
+                STREAM,
+                "0",
+                Optional.empty()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("same-namespace");
-    assertThatThrownBy(
-            () ->
-                new AccountIssuerSourceSnapshotEvidence(
-                    operation,
-                    NAMESPACE,
-                    CALLER,
-                    "other-issuer",
-                    "1",
-                    "1",
-                    STREAM,
-                    "0",
-                    Optional.empty()))
+    assertThatThrownBy(() ->
+            new AccountIssuerSourceSnapshotEvidence(
+                operation,
+                NAMESPACE,
+                CALLER,
+                "other-issuer",
+                "1",
+                "1",
+                STREAM,
+                "0",
+                Optional.empty()))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("supported Account issuer");
     assertThatThrownBy(() -> snapshot(new UUID(0L, 0L), "1", "1", "0", Optional.empty()))

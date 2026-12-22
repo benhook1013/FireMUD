@@ -23,7 +23,8 @@ enum AccountControlUiCredentialTransportClass {
   ACCOUNT_CONTROL_UI_CREDENTIAL_TRANSPORT_CLASS_HTTP = 1;
 }
 
-// Repeated scalar members intentionally let the shared closed codec reject duplicate wire fields.
+// Repeated scalar members let the shared closed codec validate decoded value counts.
+// It does not count individual wire occurrences that contribute no values.
 message AuthLoginRequest {
   repeated uint32 schema_version = 1;
   repeated string target_namespace = 2;

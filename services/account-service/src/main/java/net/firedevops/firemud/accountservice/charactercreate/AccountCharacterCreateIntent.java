@@ -74,14 +74,25 @@ public record AccountCharacterCreateIntent(
 
   /** Includes the separately bound operation/source identities, not only the mutation digest. */
   public boolean sameBinding(AccountCharacterCreateIntent other) {
+    return sameBindingBeforeSource(other)
+        && Arrays.equals(originalSourceReadback, other.originalSourceReadback);
+  }
+
+  /** Only for a concurrent retain loser normalized to the winner's operation ID. */
+  boolean sameCompetingSubmission(AccountCharacterCreateIntent other) {
+    return sameBindingBeforeSource(other)
+        && AccountCharacterCreateSourceResolver.sameSourceExceptCorrelation(
+            originalSourceReadback, other.originalSourceReadback);
+  }
+
+  private boolean sameBindingBeforeSource(AccountCharacterCreateIntent other) {
     return other != null
         && operationId.equals(other.operationId)
         && createCharacterRequestId.equals(other.createCharacterRequestId)
         && connectScopeId.equals(other.connectScopeId)
         && accountId.equals(other.accountId)
         && mutationDigest.equals(other.mutationDigest)
-        && Arrays.equals(actionBytes, other.actionBytes)
-        && Arrays.equals(originalSourceReadback, other.originalSourceReadback);
+        && Arrays.equals(actionBytes, other.actionBytes);
   }
 
   static void requireConnectScope(String scope) {

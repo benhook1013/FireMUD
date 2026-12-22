@@ -35,6 +35,20 @@ components:
       schema:
         $ref: '#/components/schemas/AccountUuidSelector'
   responses:
+    FirstInvoiceUnsupportedMediaType:
+      description: The owner POST requires an application/json request.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FirstInvoiceUnsupportedMediaType'
+    FirstInvoiceOwnerAuthenticationRefused:
+      description: >-
+        Current control-ui owner authentication required. Preauthentication may return an empty
+        response; an Account owner refusal has code AUTH_SESSION_REVOKED.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
     RetryableAuthenticationUnavailable:
       description: Retryable authority outage; error code is AUTH_UNAVAILABLE or ENTITLEMENT_UNAVAILABLE
       content:
@@ -49,6 +63,96 @@ components:
               error:
                 $ref: '#/components/schemas/ErrorDetail'
   schemas:
+    FirstInvoiceInvalidRequest:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, enum: [FIRST_INVOICE_INVALID_REQUEST]}
+    FirstInvoiceUnsupportedMediaType:
+      type: object
+      additionalProperties: false
+      required: [status, error]
+      properties:
+        status: {type: string, enum: [ERROR]}
+        data: {type: object, nullable: true, enum: [null]}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code: {type: string, enum: [UNSUPPORTED_MEDIA_TYPE]}
+            message: {type: string}
+    FirstInvoiceMalformedTransport:
+      type: object
+      additionalProperties: false
+      required: [status, error]
+      properties:
+        status: {type: string, enum: [ERROR]}
+        data: {type: object, nullable: true, enum: [null]}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code: {type: string, enum: [INVALID_ARGUMENT]}
+            message: {type: string}
+    FirstInvoiceOwnerSessionRefusal:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, enum: [AUTH_SESSION_REVOKED]}
+    FirstInvoiceCredentialRefusal:
+      type: object
+      additionalProperties: false
+      required: [status, error]
+      properties:
+        status: {type: string, enum: [ERROR]}
+        data: {type: object, nullable: true, enum: [null]}
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code: {type: string, enum: [INVALID_CREDENTIALS, AUTH_INVALID_CREDENTIALS]}
+            message: {type: string}
+    FirstInvoiceEvidenceRefusal:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: {type: string, enum: [FIRST_INVOICE_EVIDENCE_REFUSED]}
+    FirstInvoiceHandoff:
+      description: >-
+        AUTHORIZED_NOT_CONFIRMED is not fulfillment and does not prove no provider call occurred.
+        Read the status of this same operation. If status still permits follow-up renewal, use fresh
+        FOLLOWUP_RENEWAL reauthentication and unchanged explicit consent on that operation; do not
+        create a replacement charge or resend a claimed command.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status, clientSecret]
+          properties:
+            status: {type: string, enum: [requires_action]}
+            clientSecret:
+              type: string
+              minLength: 1
+              description: Exact current-owner PaymentIntent secret; never persisted or logged.
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: {type: string, enum: [processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
+            clientSecret: {type: string, nullable: true, enum: [null], description: Omitted or null when no browser handoff is authorized}
+    FirstInvoiceWebhookCompletion:
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state: {type: string, enum: [COMMITTED, CANCELED, IGNORED, OPERATOR_RECONCILIATION_REQUIRED, RECONCILING]}
+        requestId: {type: string, format: uuid, nullable: true}
+        reason: {type: string, nullable: true}
     AccountUuidSelector:
       type: string
       format: uuid
@@ -343,6 +447,11 @@ paths:
     post:
       operationId: receiveHostingFirstInvoiceSignedEvent
       x-runtime-status: isolated_only_default_off
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
       summary: Receive an exact raw provider-signed first-invoice event
       description: Actual HTTPS only. Single bounded signature and exact raw UTF-8 body; provider signature is independent of user authentication. This handler is default-off and registered only for controlled-fixture source integration. Actual provider/customer data intake requires separate live-provider and customer-data qualification plus the applicable retention, custody and deployment prerequisites; production registration remains closed.
       security: []
@@ -356,16 +465,37 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              description: 'JSON object; signature verification uses exact original raw UTF-8 bytes, at most 262144 bytes'
+              type: string
+              format: binary
+              description: 'Send the original raw UTF-8 bytes of a JSON object, at most 262144 bytes; do not parse and reserialize the signed body.'
       responses:
-        '200': {description: Original Account completion state; no-store}
+        '200':
+          description: Terminal acknowledgement of the signed event; only COMMITTED denotes payment fulfillment. No-store.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FirstInvoiceWebhookCompletion'
+                  - type: object
+                    properties:
+                      state: {type: string, enum: [COMMITTED, CANCELED, IGNORED, OPERATOR_RECONCILIATION_REQUIRED]}
         '400': {description: 'Missing, ambiguous, malformed or invalid signed event'}
         '401': {description: Actual HTTPS required}
         '409': {description: Exact retained event or billing evidence refused}
         '413': {description: Event body exceeds the bound}
+        '415': {description: Content-Type must be application/json}
+        '500': {description: 'Delivery was not acknowledged and completion is unknown. Intake may already be retained; recovery uses the same signed event.'}
         '502': {description: Provider outcome remains uncertain}
-        '503': {description: Retained completion is still reconciling; same signed event may be redelivered}
+        '503':
+          description: The signed event was retained, but completion is not established; the same signed event may be redelivered.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/FirstInvoiceWebhookCompletion'
+                  - type: object
+                    properties:
+                      state: {type: string, enum: [RECONCILING]}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice:
     parameters:
       - name: subscriptionId
@@ -376,7 +506,12 @@ paths:
       summary: Retrieve the exact retained first invoice for its current billing owner
       operationId: getHostingFirstInvoice
       x-runtime-status: isolated_only_default_off
-      description: Current HTTPS control-ui billing owner only. No-store exact existing first invoice; never a client secret.
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
+      description: Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login, not a tenant-scoped bearer. Current HTTPS billing owner only. No-store exact existing first invoice; never a client secret.
       responses:
         '200':
           description: Existing invoice and non-authorizing payment or independently committed state
@@ -384,6 +519,7 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [subscriptionId, invoiceId, paymentIntentId, paymentInstrumentId, amount, currency, tupleDigest, expectedRowVersion, state, expiresAt, confirmationRequestId, preRowOriginalRequestId, authorizationVersion]
                 properties:
                   subscriptionId: {type: string, format: uuid}
@@ -394,13 +530,33 @@ paths:
                   currency: {type: string, pattern: '^[a-z]{3}$'}
                   tupleDigest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
                   expectedRowVersion: {type: integer, format: int64, minimum: 1}
-                  state: {type: string, enum: [AWAITING_PAYMENT, COMMITTED, CANCELED]}
+                  state: {type: string, enum: [AWAITING_PAYMENT, COMMITTED, CANCELED, RECONCILING, OPERATOR_RECONCILIATION_REQUIRED], description: 'Reconciliation states grant no payment or hosting authority'}
                   expiresAt: {type: string, format: date-time}
                   confirmationRequestId: {type: string, format: uuid, nullable: true}
                   preRowOriginalRequestId: {type: string, format: uuid, nullable: true, description: Server-verified original operation identity before a confirmation row exists. Observational only; requires fresh explicit consent and PRE_ROW_RENEWAL authentication. Null once a confirmation exists.}
                   authorizationVersion: {type: integer, format: int64, minimum: 0}
-        '401': {description: Protected current control-ui owner authentication required}
-        '409': {description: Exact evidence refused; prior provider outcome may remain uncertain}
+        '400': {description: Invalid subscriptionId; use a UUID}
+        '401':
+          $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
+        '409':
+          description: Exact evidence refused; prior provider outcome may remain uncertain
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
+        '503':
+          description: >-
+            Account authentication authority or the owner transaction is temporarily unavailable.
+            The response may be empty when preauthentication cannot verify authority.
+            An owner error body uses AUTH_UNAVAILABLE.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice/reauthenticate:
     parameters:
       - name: subscriptionId
@@ -411,7 +567,12 @@ paths:
       summary: Reauthenticate the current billing owner for first-invoice payment
       operationId: reauthenticateHostingFirstInvoice
       x-runtime-status: isolated_only_default_off
-      description: Actual ordinary primary authentication for HOSTING_FIRST_INVOICE_PAYMENT. A new billing proof requires an exact billingBinding. Omitting billingBinding only replays an exact previously retained unbound historical request; a fresh unbound billing request returns 409 without creating evidence, and historical unbound evidence cannot authorize consent. No gameplay or game-creation proof accepted.
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
+      description: Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login, not a tenant-scoped bearer. Actual ordinary primary authentication for HOSTING_FIRST_INVOICE_PAYMENT. An exact billingBinding is required for every request. Unbound historical evidence remains retained but cannot authorize consent or be replayed through this endpoint. No gameplay or game-creation proof accepted.
       requestBody:
         required: true
         content:
@@ -419,16 +580,31 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [requestId, confirmationRequestId, email, secret]
+              required: [requestId, confirmationRequestId, email, secret, billingBinding]
               properties:
-                requestId: {type: string, format: uuid}
-                confirmationRequestId: {type: string, format: uuid}
-                email: {type: string, format: email}
-                secret: {type: string, format: password, writeOnly: true}
+                requestId:
+                  type: string
+                  format: uuid
+                  description: Stable reauthentication evidence request ID, distinct from confirmationRequestId.
+                confirmationRequestId:
+                  type: string
+                  format: uuid
+                  description: Billing authorization request ID; equals billingBinding.originalRequestId for INITIAL_CONFIRMATION.
+                email: {type: string, format: email, maxLength: 254}
+                secret: {type: string, format: password, minLength: 1, maxLength: 1024, writeOnly: true}
                 billingBinding:
                   type: object
                   additionalProperties: false
-                  description: Required for a new billing proof. Bind the exact retained invoice and original operation. Omission permits only exact replay of a previously retained unbound historical request and cannot create new evidence or authorize consent.
+                  description: >-
+                    Binds the exact retained invoice and original operation.
+                    For a fresh INITIAL_CONFIRMATION, choose and retain one non-nil operation UUID.
+                    Use it as confirmationRequestId, billingBinding.originalRequestId, and the
+                    future /confirm requestId. Use a separate UUID for reauthentication requestId,
+                    and set expectedAuthorizationVersion to zero.
+                    PRE_ROW_RENEWAL uses the retained preRowOriginalRequestId at version zero.
+                    FOLLOWUP_RENEWAL uses the retained confirmationRequestId at the current positive
+                    authorization version. Both renewals use a fresh confirmationRequestId distinct
+                    from the retained original operation UUID.
                   required: [originalRequestId, expectedRowVersion, expectedAuthorizationVersion, acceptedTupleDigest, invoiceExpiresAt, authorizationPurpose]
                   properties:
                     originalRequestId: {type: string, format: uuid}
@@ -444,12 +620,51 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [evidenceId]
                 properties:
                   evidenceId: {type: string, format: uuid}
-        '401': {description: Current owner authentication or ordinary secret refused}
+        '400':
+          description: >-
+            Explicit invoice binding missing or request malformed. Account uses the typed body below for owner input validation;
+            malformed transport bodies use the shared INVALID_ARGUMENT envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                  - $ref: '#/components/schemas/FirstInvoiceMalformedTransport'
+        '401':
+          description: >-
+            Current owner authentication or ordinary secret refused. Preauthentication may return
+            an empty response; Account returns a session refusal or a credential error envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceOwnerSessionRefusal'
+                  - $ref: '#/components/schemas/FirstInvoiceCredentialRefusal'
         '409':
-          description: Fresh unbound billing request without evidence creation, exact binding refused, or exact current evidence unavailable
+          description: Exact binding refused or exact current evidence unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
+        '415':
+          $ref: '#/components/responses/FirstInvoiceUnsupportedMediaType'
+        '503':
+          description: >-
+            Account authentication authority or the owner transaction is temporarily unavailable.
+            The response may be empty when preauthentication cannot verify authority.
+            An owner error body uses AUTH_UNAVAILABLE.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice/confirm:
     parameters:
       - name: subscriptionId
@@ -460,7 +675,25 @@ paths:
       summary: Confirm explicit consent for the retained first-invoice payment
       operationId: confirmHostingFirstInvoice
       x-runtime-status: isolated_only_default_off
-      description: Exact explicit consent and one durable existing-intent command; repeat requests reconcile read-only and never create or confirm another payment.
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
+      description: >-
+        Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login,
+        not a tenant-scoped bearer. Exact explicit consent grants one durable existing-intent command.
+        If consent did not commit and the original bound proof is still current, retry the same
+        request with that proof for an eligible invoice awaiting payment. Do not substitute a new
+        proof in /confirm; an eligible owner uses /renew with PRE_ROW_RENEWAL proof instead.
+        Once consent is retained,
+        an exact replay only reconciles read-only, even if no provider command was claimed.
+        It never resends a claimed command or creates another payment. An expired-proof refusal or
+        an invoice already committed by signed fulfillment can return 409; read the retained
+        first-invoice status with GET for the outcome. If it returns preRowOriginalRequestId with
+        authorization version 0, an eligible owner may renew that same original operation with
+        fresh PRE_ROW_RENEWAL proof and explicit unchanged consent. When consent is already
+        retained, use fresh FOLLOWUP_RENEWAL proof for eligible renewal instead.
       requestBody:
         required: true
         content:
@@ -477,19 +710,63 @@ paths:
                 acceptCharge: {type: boolean, enum: [true]}
       responses:
         '200':
-          description: No-store provider status; browser success is not Account fulfillment
+          description: >-
+            No-store command status; browser success is not Account fulfillment. If a durable
+            command claim exists and billing authorization expires before the provider POST, a
+            retained no-send observation can return AUTHORIZED_NOT_CONFIRMED with no client secret
+            while the bearer remains current. This status alone does not prove no provider call
+            occurred. Read the original operation with GET; never create a replacement payment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceHandoff'
+        '400':
+          description: >-
+            Malformed request or missing explicit charge consent. Account uses the typed body below for owner input validation;
+            malformed transport bodies use the shared INVALID_ARGUMENT envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                  - $ref: '#/components/schemas/FirstInvoiceMalformedTransport'
+        '401':
+          $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
+        '409':
+          description: Exact evidence refused; preserve the original operation and uncertain outcome
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
+        '502':
+          description: >-
+            FIRST_INVOICE_PROVIDER_UNCERTAIN. Preserve the original operation and poll its status.
+            If it remains AWAITING_PAYMENT with retained consent and is eligible for follow-up renewal,
+            use fresh FOLLOWUP_RENEWAL proof and unchanged consent on that operation.
+            Never create a replacement charge or resend a claimed command.
           content:
             application/json:
               schema:
                 type: object
-                required: [status]
+                additionalProperties: false
+                required: [code]
                 properties:
-                  status: {type: string, enum: [requires_action, processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
-                  clientSecret: {type: string, nullable: true, description: Present only for current owner requires_action handoff; never persisted or logged}
-        '400': {description: Missing explicit charge consent}
-        '401': {description: Protected current control-ui owner authentication required}
-        '409': {description: Exact evidence refused; preserve the original operation and uncertain outcome}
-        '502': {description: FIRST_INVOICE_PROVIDER_UNCERTAIN; preserve original operation and poll status}
+                  code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
+        '415':
+          $ref: '#/components/responses/FirstInvoiceUnsupportedMediaType'
+        '503':
+          description: >-
+            Account authentication authority or the owner transaction is temporarily unavailable.
+            The response may be empty when preauthentication cannot verify authority.
+            An owner error body uses AUTH_UNAVAILABLE.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
   /billing/hosting/subscriptions/{subscriptionId}/first-invoice/renew:
     parameters:
       - name: subscriptionId
@@ -500,7 +777,20 @@ paths:
       summary: Renew authorization for the same first-invoice payment operation
       operationId: renewHostingFirstInvoiceAuthorization
       x-runtime-status: isolated_only_default_off
-      description: Fresh primary reauthentication and explicit unchanged consent renew authorization on the original operation. Use expectedAuthorizationVersion zero for PRE_ROW_RENEWAL before a confirmation exists. A prior durable command claim is never resent.
+      servers:
+        - url: https://{isolatedHost}
+          description: Configured isolated fixture Account HTTPS listener; not the production API.
+          variables:
+            isolatedHost: {default: localhost, description: Replace with the actual isolated Account TLS host and port.}
+      description: >-
+        Requires an Account-scoped control-ui bearer issued by the isolated Gateway Account login, not a tenant-scoped bearer.
+        Fresh primary reauthentication and explicit unchanged consent renew authorization on the
+        original operation. For PRE_ROW_RENEWAL, use the status read's preRowOriginalRequestId as
+        renew.requestId and expectedAuthorizationVersion zero. For FOLLOWUP_RENEWAL, use its
+        confirmationRequestId as renew.requestId and the current positive authorizationVersion
+        as expectedAuthorizationVersion. In both cases use the reauthentication confirmationRequestId
+        as renew.authorizationRequestId (not the reauthentication requestId).
+        A prior durable command claim is never resent.
       requestBody:
         required: true
         content:
@@ -519,19 +809,63 @@ paths:
                 acceptCharge: {type: boolean, enum: [true]}
       responses:
         '200':
-          description: No-store provider status; browser success is not Account fulfillment
+          description: >-
+            No-store command status; browser success is not Account fulfillment. If a durable
+            command claim exists and billing authorization expires before the provider POST, a
+            retained no-send observation can return AUTHORIZED_NOT_CONFIRMED with no client secret
+            while the bearer remains current. This status alone does not prove no provider call
+            occurred. Read the original operation with GET; never create a replacement payment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceHandoff'
+        '400':
+          description: >-
+            Malformed request or missing explicit charge consent or authorization version; send explicit zero for pre-row renewal. Account uses the typed body below for owner input validation;
+            malformed transport bodies use the shared INVALID_ARGUMENT envelope.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/FirstInvoiceInvalidRequest'
+                  - $ref: '#/components/schemas/FirstInvoiceMalformedTransport'
+        '401':
+          $ref: '#/components/responses/FirstInvoiceOwnerAuthenticationRefused'
+        '409':
+          description: Exact evidence refused; preserve the original operation and uncertain outcome
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstInvoiceEvidenceRefusal'
+        '502':
+          description: >-
+            FIRST_INVOICE_PROVIDER_UNCERTAIN. Preserve the original operation and poll its status.
+            If it remains AWAITING_PAYMENT with retained consent and is eligible for follow-up renewal,
+            use fresh FOLLOWUP_RENEWAL proof and unchanged consent on that operation.
+            Never create a replacement charge or resend a claimed command.
           content:
             application/json:
               schema:
                 type: object
-                required: [status]
+                additionalProperties: false
+                required: [code]
                 properties:
-                  status: {type: string, enum: [requires_action, processing, succeeded, requires_confirmation, requires_payment_method, AUTHORIZED_NOT_CONFIRMED]}
-                  clientSecret: {type: string, nullable: true, description: Present only for current owner requires_action handoff; never persisted or logged}
-        '400': {description: Missing explicit charge consent}
-        '401': {description: Protected current control-ui owner authentication required}
-        '409': {description: Exact evidence refused; preserve the original operation and uncertain outcome}
-        '502': {description: FIRST_INVOICE_PROVIDER_UNCERTAIN; preserve original operation and poll status}
+                  code: {type: string, enum: [FIRST_INVOICE_PROVIDER_UNCERTAIN]}
+        '415':
+          $ref: '#/components/responses/FirstInvoiceUnsupportedMediaType'
+        '503':
+          description: >-
+            Account authentication authority or the owner transaction is temporarily unavailable.
+            The response may be empty when preauthentication cannot verify authority.
+            An owner error body uses AUTH_UNAVAILABLE.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [code]
+                properties:
+                  code: {type: string, enum: [AUTH_UNAVAILABLE]}
   /ping:
     get:
       summary: Health check endpoint
@@ -579,6 +913,8 @@ paths:
                     $ref: '#/components/schemas/ErrorDetail'
         '400':
           description: Invalid credentials
+        '404':
+          description: Direct Account login is not available in isolated checkout receiving mode. Use the canonical Gateway login for that mode.
   /auth/player-bootstrap:
     post:
       summary: Authenticate and return a short-lived first-party bootstrap token

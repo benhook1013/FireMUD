@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Telnet -> Gateway -> Game Session smoke test over TCP Proxy and the authenticated Gateway listener.
-# Baseline proves LOGIN and fail-closed PLAY only: Telnet WORLDS/PLAY/LOOK is deferred until the
-# canonical admission chain has a runtime owner. WebSocket keeps the LOGIN -> PLAY -> LOOK proof.
+# The ordinary baseline requires successful WORLDS, LOGIN, PLAY and LOOK. Held admission
+# denial is qualified separately by the run-owned held-admission wrapper.
 set -euo pipefail
 
 FIREMUD_REPO_ROOT=${FIREMUD_REPO_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
@@ -29,6 +29,11 @@ SMOKE_STARTUP_EXPECT=${SMOKE_STARTUP_EXPECT:-"DISCONNECT startup_unavailable"}
 SMOKE_TIMEOUT_SECONDS=${SMOKE_TIMEOUT_SECONDS:-10}
 SMOKE_MUTATION_EXTENSION=${SMOKE_MUTATION_EXTENSION:-false}
 SMOKE_MUTATION_BOUNDARY=${SMOKE_MUTATION_BOUNDARY:-}
+if [[ ( "$SMOKE_MUTATION_EXTENSION" == true || "$SMOKE_MUTATION_EXTENSION" == 1 ) &&
+      "${FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED:-false}" == true ]]; then
+  echo "Telnet mutation smoke is not supported with the canonical admission fixture." >&2
+  exit 1
+fi
 require_smoke_mutation_boundary
 if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   if [[ "$SMOKE_HOST" != "localhost" || "$TCP_PORT" != "2323" || "${TCP_PROXY_PORT:-2323}" != "2323" ]]; then
@@ -51,7 +56,7 @@ fi
 if [[ "$SMOKE_MUTATION_EXTENSION" == "true" ]]; then
   echo "Running Telnet baseline plus explicit item/container/equipment mutation extension against ${SMOKE_HOST}:${TCP_PORT}"
 else
-  echo "Running Telnet LOGIN + WORLDS + REALMS + JOIN + PLAY + LOOK baseline against ${SMOKE_HOST}:${TCP_PORT}"
+  echo "Running Telnet WORLDS + LOGIN + PLAY + LOOK baseline against ${SMOKE_HOST}:${TCP_PORT}"
 fi
 echo "Using login credentials (email and password redacted)"
 echo "Using session='${SMOKE_SESSION_ID}' tenant='${SMOKE_TENANT_ID}'"
@@ -68,15 +73,17 @@ repo_root = Path(os.environ["FIREMUD_REPO_ROOT"])
 sys.path.insert(0, str(repo_root / "dev-tools" / "smoke"))
 
 from smoke_common import (
-    canonical_fixture_play_steps,
+    fixture_worlds_response_contains_selector,
     gameplay_item_container_equipment_steps,
     http_readiness_up,
     is_localhost_equivalent,
+    login_play_look_steps,
     recv_until_socket,
     run_telnet_smoke_session,
     verify_smoke_account,
     wait_for_account_schema,
     wait_for_http_readiness,
+    worlds_response_contains_selector,
 )
 
 host = os.environ.get("SMOKE_TELNET_HOST", "localhost")
@@ -171,15 +178,20 @@ if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
     )
     discovery_selector = world
     login_wait_seconds = 0
+    discovery_matcher = worlds_response_contains_selector
 else:
-    steps = canonical_fixture_play_steps(
+    steps = login_play_look_steps(
         login_email, password, world, worlds_expect, login_expect, play_expect, look_expect,
-        startup_discovery_timeout=startup_wait_seconds,
     )
     discovery_selector = world
     # Authenticated LOGIN answers UNAVAILABLE until the Account JWT signer is promoted, which the
     # pre-v1 stand-ins complete a few minutes after Account starts.
     login_wait_seconds = int(os.environ.get("SMOKE_TELNET_LOGIN_WAIT_SECONDS", "480"))
+    discovery_matcher = (
+        fixture_worlds_response_contains_selector
+        if os.environ.get("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED") == "true"
+        else worlds_response_contains_selector
+    )
 run_telnet_smoke_session(
     host,
     port,
@@ -189,11 +201,12 @@ run_telnet_smoke_session(
     retry_interval_seconds=15,
     tls_enabled=False,
     discovery_selector=discovery_selector,
-    retry_login_unavailable=login_wait_seconds > 0,
+    discovery_response_contains_selector=discovery_matcher,
+    retry_login_upstream_failure=login_wait_seconds > 0,
 )
 
 if os.environ["SMOKE_MUTATION_EXTENSION"] == "true":
     print("Telnet WORLDS + LOGIN + PLAY + item/container/equipment mutation extension passed.")
 else:
-    print("Telnet LOGIN + WORLDS + REALMS + JOIN + PLAY + LOOK baseline smoke test passed.")
+    print("Telnet WORLDS + LOGIN + PLAY + LOOK baseline smoke test passed.")
 PYTHON

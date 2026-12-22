@@ -6,7 +6,7 @@ Accepted
 
 ## Implementation Status
 
-This decision is partially implemented. Account has payment and subscription persistence plus Stripe/payment-operation foundations, but the complete target path is not yet converged: explicit owner-authorized instrument binding, the caller-stable `CreateSubscription` `requestId`/`requestDigest` retry boundary, the single-use transfer proof and database transfer fence, audited billing-owner handoff, provider creation without customer or provider defaults, replacement-before-detach enforcement, immutable provider-history resolution, verified webhook entitlement completion, and their end-to-end proof remain incomplete. This status describes implementation coverage only and does not change the human-reviewed decision metadata below.
+Explicit instrument binding, the `CreateSubscription` retry boundary, transfer fencing, billing-owner handoff, replacement-before-detach, verified webhook completion, and end-to-end proof are not yet complete. Status and proof: [Player access and session tracker](../../project-management/implementation-tracking/player-access-and-session.md).
 
 ## Decision Record
 

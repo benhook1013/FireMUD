@@ -110,8 +110,9 @@ public class HelpCommandHandler {
           success(
               "FRIENDS\n"
                   + "List your linked friends with bounded cross-game presence.\n"
-                  + "FRIENDS SUMMARY shows the linked friend count only.\n"
-                  + "FRIENDS ONLINE and FRIENDS RECENT filter disclosable presence without widening WHO; private policy and location filters are unavailable.\n"
+                  + "FRIENDS SUMMARY shows linked-friend counts by presence, visibility policy, and cross-game scope.\n"
+                  + "FRIENDS ONLINE and FRIENDS RECENT filter disclosable presence without widening WHO; location filters are unavailable.\n"
+                  + "FRIENDS PRIVATE filters linked friends by private visibility policy without showing their presence.\n"
                   + "FRIENDS SHOW <friendAccountId|characterName|#entryNumber> shows one canonical friend roster entry in detail, including #entryNumber lookups from the rendered roster.\n"
                   + "FRIENDS ADD <friendAccountId|characterName> links another account-scoped friend.\n"
                   + "FRIENDS REMOVE <friendAccountId|characterName|#entryNumber> removes an existing account-scoped friend, including canonical #entryNumber removal.\n"
@@ -292,11 +293,9 @@ public class HelpCommandHandler {
                 "- HELP SAY",
                 "- HELP WHISPER",
                 "- HELP TELL"));
-    lines.removeIf(
-        line ->
-            line.startsWith("- HELP ")
-                && !isEnabled(
-                    capabilityForTopic(line.substring("- HELP ".length())), maybeContext));
+    lines.removeIf(line ->
+        line.startsWith("- HELP ")
+            && !isEnabled(capabilityForTopic(line.substring("- HELP ".length())), maybeContext));
     List<TextCommandDefinition> admittedDefinitions =
         admittedRegistryResolver == null
             ? List.of()
@@ -327,10 +326,9 @@ public class HelpCommandHandler {
     }
     try {
       return maybeContext
-          .map(
-              context ->
-                  commandCapabilitiesSettingsResolver.isEnabled(
-                      capability, context.tenantId(), context.gameInstanceId()))
+          .map(context ->
+              commandCapabilitiesSettingsResolver.isEnabled(
+                  capability, context.tenantId(), context.gameInstanceId()))
           .orElseGet(() -> commandCapabilitiesSettingsResolver.isEnabled(capability, 0L, null));
     } catch (RuntimeException ex) {
       return false;

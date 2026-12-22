@@ -15,6 +15,7 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
 
 /** Explicit mTLS client for the exact World canonical instance lifecycle read. */
@@ -25,8 +26,8 @@ public final class WorldCanonicalInstanceLifecycleClient
   private static final long CALL_DEADLINE_SECONDS = 5L;
 
   private final String workloadNamespace;
-  private volatile boolean initialized;
-  private volatile boolean closed;
+  private static final String UNAVAILABLE =
+      "World canonical lifecycle client is not initialized and available";
 
   public WorldCanonicalInstanceLifecycleClient(
       ServiceEndpointsProperties endpoints,
@@ -45,18 +46,8 @@ public final class WorldCanonicalInstanceLifecycleClient
   }
 
   /** Initializes only when the owning Game Session service explicitly starts this client. */
-  public synchronized void init() throws SSLException, IOException {
-    if (closed) {
-      throw new IllegalStateException("World canonical lifecycle client is closed");
-    }
-    if (initialized) {
-      return;
-    }
-    initReloadingClient();
-    if (stub() == null) {
-      throw new IllegalStateException("World canonical lifecycle client has no gRPC stub");
-    }
-    initialized = true;
+  public void init() throws SSLException, IOException {
+    initOnce("World canonical lifecycle client is closed", UNAVAILABLE);
   }
 
   /** Reads and validates World-owned lifecycle evidence for this exact canonical request. */
@@ -68,20 +59,7 @@ public final class WorldCanonicalInstanceLifecycleClient
   /** Reads the exact lifecycle owner evidence within the receiving operation's deadline. */
   public WorldCanonicalInstanceLifecycleEvidence read(
       WorldCanonicalInstanceLifecycleEvidence.Request request, Deadline operationDeadline) {
-    Objects.requireNonNull(request, "request");
-    if (!workloadNamespace.equals(request.targetNamespace())) {
-      throw new IllegalArgumentException(
-          "World canonical lifecycle request must use the configured workload namespace");
-    }
-    var stub = requireStub();
-    var timedStub =
-        operationDeadline == null
-            ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            : stub.withDeadline(
-                operationDeadline.minimum(Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
-    var response =
-        timedStub.readWorldCanonicalInstanceLifecycle(
-            WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request));
+    var response = readWireResponse(request, operationDeadline);
     try {
       return WorldCanonicalInstanceLifecycleGrpcCodec.fromResponse(request, response);
     } catch (IllegalArgumentException invalid) {
@@ -93,26 +71,34 @@ public final class WorldCanonicalInstanceLifecycleClient
   /** Reads the exact run-owned fixture lifecycle, whose request carries its provenance digest. */
   public WorldRunOwnedFixtureLifecycleEvidence readRunOwnedFixture(
       WorldCanonicalInstanceLifecycleEvidence.Request request, Deadline operationDeadline) {
-    Objects.requireNonNull(request, "request");
-    if (!workloadNamespace.equals(request.targetNamespace())) {
-      throw new IllegalArgumentException(
-          "World canonical lifecycle request must use the configured workload namespace");
-    }
-    var stub = requireStub();
-    var timedStub =
-        operationDeadline == null
-            ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            : stub.withDeadline(
-                operationDeadline.minimum(Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
-    var response =
-        timedStub.readWorldCanonicalInstanceLifecycle(
-            WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request));
+    var response = readWireResponse(request, operationDeadline);
     try {
       return WorldCanonicalInstanceLifecycleGrpcCodec.fromFixtureResponse(request, response);
     } catch (IllegalArgumentException invalid) {
       throw new IllegalStateException(
           "World returned invalid run-owned fixture lifecycle evidence", invalid);
     }
+  }
+
+  private ReadWorldCanonicalInstanceLifecycleResponse readWireResponse(
+      WorldCanonicalInstanceLifecycleEvidence.Request request, Deadline operationDeadline) {
+    Objects.requireNonNull(request, "request");
+    if (!workloadNamespace.equals(request.targetNamespace())) {
+      throw new IllegalArgumentException(
+          "World canonical lifecycle request must use the configured workload namespace");
+    }
+    var wireRequest = WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request);
+    return withPublishedInitializedStub(
+        UNAVAILABLE,
+        stub -> {
+          var timedStub =
+              operationDeadline == null
+                  ? stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                  : stub.withDeadline(
+                      operationDeadline.minimum(
+                          Deadline.after(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)));
+          return timedStub.readWorldCanonicalInstanceLifecycle(wireRequest);
+        });
   }
 
   /** Reads the World-owned first room and same-snapshot lifecycle of an exact ACTIVE fixture. */
@@ -124,12 +110,15 @@ public final class WorldCanonicalInstanceLifecycleClient
           "World canonical lifecycle request must use the configured workload namespace");
     }
     var response =
-        requireStub()
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .readRunOwnedFixtureStartRoom(
-                ReadRunOwnedFixtureStartRoomRequest.newBuilder()
-                    .setLifecycle(WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request))
-                    .build());
+        withPublishedInitializedStub(
+            UNAVAILABLE,
+            stub ->
+                stub.withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .readRunOwnedFixtureStartRoom(
+                        ReadRunOwnedFixtureStartRoomRequest.newBuilder()
+                            .setLifecycle(
+                                WorldCanonicalInstanceLifecycleGrpcCodec.toRequest(request))
+                            .build()));
     try {
       if (!response.hasLifecycle() || !response.getUnknownFields().asMap().isEmpty()) {
         throw new IllegalArgumentException("World fixture start room has no exact lifecycle");
@@ -175,26 +164,6 @@ public final class WorldCanonicalInstanceLifecycleClient
         .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(expectedPeerUri))
         .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(expectedPeerUri))
         .withCompression("gzip");
-  }
-
-  @Override
-  public void close() throws IOException {
-    synchronized (this) {
-      closed = true;
-      initialized = false;
-    }
-    super.close();
-  }
-
-  private WorldCanonicalInstanceLifecycleReadServiceGrpc
-          .WorldCanonicalInstanceLifecycleReadServiceBlockingStub
-      requireStub() {
-    var currentStub = stub();
-    if (closed || !initialized || currentStub == null) {
-      throw new IllegalStateException(
-          "World canonical lifecycle client is not initialized and available");
-    }
-    return currentStub;
   }
 
   private static CommonGrpcClientProperties requireFileBackedMtls(

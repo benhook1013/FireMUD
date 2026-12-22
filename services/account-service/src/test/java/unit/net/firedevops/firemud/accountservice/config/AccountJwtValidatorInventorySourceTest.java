@@ -296,6 +296,10 @@ class AccountJwtValidatorInventorySourceTest {
   void returnsOnlyStableActualPodAndDeploymentIdentitiesAsNonAuthorizingEvidence()
       throws Exception {
     Fixture fixture = new Fixture();
+    JsonNode podList = JSON.readTree(podListJson());
+    ObjectNode pod = (ObjectNode) podList.path("items").get(0);
+    pod.remove(List.of("apiVersion", "kind"));
+    fixture.stubPods(new ApiResponse(200, JSON.writeValueAsBytes(podList)));
 
     InventorySnapshot snapshot = fixture.source.observe();
 
@@ -316,11 +320,10 @@ class AccountJwtValidatorInventorySourceTest {
     assertThat(snapshot.validators().get(0).pods().get(0).leafSpkiSha256()).isEqualTo(POD_SPKI);
     assertThat(snapshot.validators().get(0).replicaSets())
         .singleElement()
-        .satisfies(
-            replicaSet -> {
-              assertThat(replicaSet.ownerDeploymentName()).isEqualTo("player-service");
-              assertThat(replicaSet.ownerDeploymentUid()).isEqualTo(DEPLOYMENT_UID);
-            });
+        .satisfies(replicaSet -> {
+          assertThat(replicaSet.ownerDeploymentName()).isEqualTo("player-service");
+          assertThat(replicaSet.ownerDeploymentUid()).isEqualTo(DEPLOYMENT_UID);
+        });
     assertThat(snapshot.digest()).matches("[0-9a-f]{64}");
     assertThat(new String(snapshot.canonicalBytes(), StandardCharsets.UTF_8))
         .contains("ownerDeploymentUid", DEPLOYMENT_UID, "podTemplateHash", POD_TEMPLATE_HASH)
@@ -341,6 +344,10 @@ class AccountJwtValidatorInventorySourceTest {
     assertThat(later.observedAt()).isAfter(first.observedAt());
     assertThat(later.digest()).isEqualTo(first.digest());
     assertThat(later.canonicalBytes()).containsExactly(first.canonicalBytes());
+
+    ObservationContext context = initialObservationContext();
+    assertThat(fixture.source.observeReady(context).digest())
+        .isEqualTo(fixture.source.observe(context).digest());
   }
 
   @Test
@@ -355,14 +362,13 @@ class AccountJwtValidatorInventorySourceTest {
     assertThat(snapshot.observationContext()).contains(context);
     assertThat(snapshot.validators())
         .singleElement()
-        .satisfies(
-            validator -> {
-              assertThat(validator.pods())
-                  .extracting(AccountJwtValidatorInventorySource.PodObservation::uid)
-                  .containsExactly(POD_UID);
-              assertThat(validator.image()).isEqualTo(IMAGE);
-              assertThat(validator.verifierConfigSha256()).isNotBlank();
-            });
+        .satisfies(validator -> {
+          assertThat(validator.pods())
+              .extracting(AccountJwtValidatorInventorySource.PodObservation::uid)
+              .containsExactly(POD_UID);
+          assertThat(validator.image()).isEqualTo(IMAGE);
+          assertThat(validator.verifierConfigSha256()).isNotBlank();
+        });
     assertThat(new String(snapshot.canonicalBytes(), StandardCharsets.UTF_8))
         .contains(
             "INITIAL_NO_ACTIVE_SIGNER_CANDIDATES",
@@ -378,13 +384,15 @@ class AccountJwtValidatorInventorySourceTest {
     fixture.stubNotReadyCandidates();
 
     assertUnavailable(fixture);
-    assertThatThrownBy(
-            () ->
-                fixture.source.observe(
-                    new ObservationContext(
-                        ObservationPurpose.STRICT_READY,
-                        UUID.fromString("66666666-6666-4666-8666-666666666666"),
-                        "9".repeat(64))))
+    assertThatThrownBy(() -> fixture.source.observeReady(initialObservationContext()))
+        .isInstanceOf(InventoryUnavailableException.class)
+        .hasNoCause();
+    assertThatThrownBy(() ->
+            fixture.source.observe(
+                new ObservationContext(
+                    ObservationPurpose.STRICT_READY,
+                    UUID.fromString("66666666-6666-4666-8666-666666666666"),
+                    "9".repeat(64))))
         .isInstanceOf(InventoryUnavailableException.class)
         .hasNoCause();
   }

@@ -34,6 +34,7 @@ import org.jooq.DSLContext;
 import org.jooq.Field;
 import org.jooq.Record;
 import org.jooq.Table;
+import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -126,7 +127,8 @@ public class GameSessionCanonicalRealmCatalogRepository {
   @SuppressFBWarnings(
       value = "CT_CONSTRUCTOR_THROW",
       justification =
-          "Fail-fast validation is local; no overridable callback or partially initialized object escapes.")
+          "Fail-fast validation is local; no overridable callback or partially initialized object"
+              + " escapes.")
   public GameSessionCanonicalRealmCatalogRepository(DSLContext dsl) {
     this.dsl = Objects.requireNonNull(dsl, "dsl must not be null");
     this.workloadNamespace = null;
@@ -288,7 +290,8 @@ public class GameSessionCanonicalRealmCatalogRepository {
     if (persisted == null) {
       if (inserted == 0) {
         throw new CatalogConflictException(
-            "Canonical realm selector or public-production claim conflicts with existing authority");
+            "Canonical realm selector or public-production claim conflicts with existing"
+                + " authority");
       }
       throw new InvalidCatalogEvidenceException(
           "Canonical realm catalog creation did not read back its persisted request");
@@ -302,6 +305,13 @@ public class GameSessionCanonicalRealmCatalogRepository {
       String targetNamespace, UUID requestId) {
     requireReadSelector(targetNamespace, requestId);
     requireCommittedRead();
+    return readImmutableByRequest(targetNamespace, requestId);
+  }
+
+  /** Reads historical immutable evidence on the caller's own connection. */
+  Optional<CanonicalRealmCatalogSnapshot> readImmutableByRequest(
+      String targetNamespace, UUID requestId) {
+    requireReadSelector(targetNamespace, requestId);
     Record record = findByRequest(targetNamespace, requestId);
     return record == null ? Optional.empty() : Optional.of(toSnapshot(record));
   }
@@ -444,6 +454,7 @@ public class GameSessionCanonicalRealmCatalogRepository {
   @Transactional(propagation = Propagation.MANDATORY)
   public CanonicalRealmCatalogSnapshot lockInitialAdmissionTarget(
       String targetNamespace, UUID canonicalTenantId, UUID realmId, long catalogRevision) {
+    requireWritableOwnerTransaction();
     Condition identity =
         initialAdmissionTargetCondition(
             targetNamespace, canonicalTenantId, realmId, catalogRevision);
@@ -456,6 +467,14 @@ public class GameSessionCanonicalRealmCatalogRepository {
   @Transactional(propagation = Propagation.MANDATORY)
   public CanonicalRealmCatalogSnapshot lockCurrentOpenAdmissionTargetForShare(
       String targetNamespace, UUID canonicalTenantId, UUID realmId, long catalogRevision) {
+    requireWritableOwnerTransaction();
+    return lockCurrentOpenAdmissionTargetInTransaction(
+        targetNamespace, canonicalTenantId, realmId, catalogRevision);
+  }
+
+  // Only for callers that already validated the transaction connection they own.
+  CanonicalRealmCatalogSnapshot lockCurrentOpenAdmissionTargetInTransaction(
+      String targetNamespace, UUID canonicalTenantId, UUID realmId, long catalogRevision) {
     Condition identity =
         initialAdmissionTargetCondition(
             targetNamespace, canonicalTenantId, realmId, catalogRevision);
@@ -466,7 +485,6 @@ public class GameSessionCanonicalRealmCatalogRepository {
 
   private Condition initialAdmissionTargetCondition(
       String targetNamespace, UUID canonicalTenantId, UUID realmId, long catalogRevision) {
-    requireWritableOwnerTransaction();
     requireReadSelector(targetNamespace, canonicalTenantId);
     requireNonNil(realmId, "realmId");
     if (catalogRevision <= 0L) {
@@ -774,7 +792,8 @@ public class GameSessionCanonicalRealmCatalogRepository {
         || !expectedRequestDigest.equals(snapshot.requestDigest())
         || !sourceReceipt.equals(snapshot.sourceIntakeReceipt())) {
       throw new CatalogConflictException(
-          "Canonical realm creation request identity was reused with changed input or source evidence");
+          "Canonical realm creation request identity was reused with changed input or source"
+              + " evidence");
     }
     return snapshot;
   }
@@ -861,7 +880,8 @@ public class GameSessionCanonicalRealmCatalogRepository {
           || !expectedReceiptDigest.equals(
               required(record, RECEIPT_DIGEST, "catalog receipt digest"))) {
         throw new InvalidCatalogEvidenceException(
-            "Persisted canonical realm catalog request or receipt digest does not match its contents");
+            "Persisted canonical realm catalog request or receipt digest does not match its"
+                + " contents");
       }
 
       verifyPersistedSourceReceipt(sourceReceipt);
@@ -889,9 +909,21 @@ public class GameSessionCanonicalRealmCatalogRepository {
     } catch (InvalidCatalogEvidenceException | CatalogConflictException exception) {
       throw exception;
     } catch (RuntimeException exception) {
+      if (exception instanceof DataAccessException storage
+          && isCatalogStorageUnavailable(storage.sqlState())) {
+        throw storage;
+      }
       throw new InvalidCatalogEvidenceException(
           "Persisted canonical realm catalog evidence is invalid", exception);
     }
+  }
+
+  static boolean isCatalogStorageUnavailable(String sqlState) {
+    return sqlState != null
+        && (sqlState.startsWith("08")
+            || "57P01".equals(sqlState)
+            || "57P02".equals(sqlState)
+            || "57P03".equals(sqlState));
   }
 
   private void verifyNamespaceSelection(
@@ -915,8 +947,9 @@ public class GameSessionCanonicalRealmCatalogRepository {
       validateSharedNamespaceSource(shared);
     } else {
       if (dsl.fetchOne(
-              "SELECT playable_state_namespace_id FROM gameplay_tenant_shared_playable_state_namespace "
-                  + "WHERE playable_state_namespace_id = ?",
+              "SELECT playable_state_namespace_id FROM"
+                  + " gameplay_tenant_shared_playable_state_namespace WHERE"
+                  + " playable_state_namespace_id = ?",
               namespaceId)
           != null) {
         throw new InvalidCatalogEvidenceException(
@@ -1242,18 +1275,17 @@ public class GameSessionCanonicalRealmCatalogRepository {
       throw new IllegalStateException(
           "Canonical realm catalog creation requires a read-write transaction");
     }
-    dsl.connectionResult(
-        connection -> {
-          if (connection.getAutoCommit()) {
-            throw new IllegalStateException(
-                "Canonical realm catalog DSL connection must join the owner transaction");
-          }
-          if (connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
-            throw new IllegalStateException(
-                "Canonical realm catalog creation requires READ COMMITTED isolation");
-          }
-          return null;
-        });
+    dsl.connectionResult(connection -> {
+      if (connection.getAutoCommit()) {
+        throw new IllegalStateException(
+            "Canonical realm catalog DSL connection must join the owner transaction");
+      }
+      if (connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+        throw new IllegalStateException(
+            "Canonical realm catalog creation requires READ COMMITTED isolation");
+      }
+      return null;
+    });
     Record isolationRow = dsl.fetchOne("SHOW transaction_isolation");
     if (isolationRow == null
         || !"read committed".equalsIgnoreCase(isolationRow.get(0, String.class).trim())) {
@@ -1450,37 +1482,36 @@ public class GameSessionCanonicalRealmCatalogRepository {
           "Fixture source differs from configured owner namespace");
     }
     CanonicalRealmCatalogSnapshot committed =
-        writeTransaction.execute(
-            status -> {
-              FreshTenantAssociation association =
-                  new GameSessionFreshTenantAssociationRepository(dsl)
-                      .associateVerifiedFixtureInOwnerTransaction(evidence);
-              UUID requestId = UUID.fromString(evidence.fixtureCapability().operationId());
-              IntakeReceipt intake =
-                  new GameSessionAuthoredWorldSourceRepository(dsl)
-                      .register(requestId, evidence.sourceEvidence());
-              var cap = evidence.fixtureCapability();
-              var request =
-                  new CreateCanonicalRealmCatalogRequest(
-                      requestId,
-                      workloadNamespace,
-                      association.canonicalTenantId(),
-                      intake.operationId(),
-                      cap.realmSlug(),
-                      cap.realmDisplayName(),
-                      cap.visible(),
-                      cap.publicProductionRealm(),
-                      cap.stateScope(),
-                      cap.characterCreationPolicy(),
-                      null,
-                      null);
-              return createInitialPublicProduction(
-                  new PreparedInitialPublicProduction(
-                      request,
-                      intake,
-                      new FixturePolicy(evidence),
-                      evidence.fixturePolicyRequestBytes()));
-            });
+        writeTransaction.execute(status -> {
+          FreshTenantAssociation association =
+              new GameSessionFreshTenantAssociationRepository(dsl)
+                  .associateVerifiedFixtureInOwnerTransaction(evidence);
+          UUID requestId = UUID.fromString(evidence.fixtureCapability().operationId());
+          IntakeReceipt intake =
+              new GameSessionAuthoredWorldSourceRepository(dsl)
+                  .register(requestId, evidence.sourceEvidence());
+          var cap = evidence.fixtureCapability();
+          var request =
+              new CreateCanonicalRealmCatalogRequest(
+                  requestId,
+                  workloadNamespace,
+                  association.canonicalTenantId(),
+                  intake.operationId(),
+                  cap.realmSlug(),
+                  cap.realmDisplayName(),
+                  cap.visible(),
+                  cap.publicProductionRealm(),
+                  cap.stateScope(),
+                  cap.characterCreationPolicy(),
+                  null,
+                  null);
+          return createInitialPublicProduction(
+              new PreparedInitialPublicProduction(
+                  request,
+                  intake,
+                  new FixturePolicy(evidence),
+                  evidence.fixturePolicyRequestBytes()));
+        });
     Objects.requireNonNull(committed, "Fixture catalog owner returned no committed result");
     return readVerifiedFixtureRealm(evidence);
   }
@@ -1581,7 +1612,8 @@ public class GameSessionCanonicalRealmCatalogRepository {
   @SuppressFBWarnings(
       value = "CT_CONSTRUCTOR_THROW",
       justification =
-          "The managed DSL, transaction owner, and required namespace are validated locally; no reference escapes, no overridable callback runs, and the type has no finalizer.")
+          "The managed DSL, transaction owner, and required namespace are validated locally; no"
+              + " reference escapes, no overridable callback runs, and the type has no finalizer.")
   public GameSessionCanonicalRealmCatalogRepository(
       DSLContext dsl, PlatformTransactionManager transactionManager, String workloadNamespace) {
     this.dsl = Objects.requireNonNull(dsl, "dsl");
@@ -1605,10 +1637,10 @@ public class GameSessionCanonicalRealmCatalogRepository {
       FreshTenantAssociation association =
           new GameSessionFreshTenantAssociationRepository(dsl)
               .readCanonicalTenantAssociationSnapshot(source.targetNamespace(), canonicalTenantId)
-              .orElseThrow(
-                  () ->
-                      new InvalidCatalogEvidenceException(
-                          "Fresh canonical realm requires an existing complete Game Session tenant association"));
+              .orElseThrow(() ->
+                  new InvalidCatalogEvidenceException(
+                      "Fresh canonical realm requires an existing complete Game Session tenant"
+                          + " association"));
       FreshTenantCreationEvidence creation = association.sourceEvidence();
       if (!creation.targetNamespace().equals(source.targetNamespace())
           || !creation.canonicalTenantId().equals(source.canonicalTenantId())
@@ -1616,7 +1648,8 @@ public class GameSessionCanonicalRealmCatalogRepository {
           || !creation.sourceGameTenantKey().equals(source.sourceGameTenantKey())
           || !creation.provenanceKind().equals(source.provenanceKind())) {
         throw new InvalidCatalogEvidenceException(
-            "Stored fresh tenant association differs from complete source receipt or canonical claim");
+            "Stored fresh tenant association differs from complete source receipt or canonical"
+                + " claim");
       }
       return association;
     } catch (InvalidFreshTenantAssociationException | IllegalArgumentException invalid) {
@@ -1640,14 +1673,13 @@ public class GameSessionCanonicalRealmCatalogRepository {
             .equals(source.targetNamespace())
         || !"NEW_GAME_ROW".equals(publishedSet.target().sourceProvenanceKind())) {
       throw new InvalidCatalogEvidenceException(
-          "Published policy target or operation namespace differs from exact fresh authored-world source identity");
+          "Published policy target or operation namespace differs from exact fresh authored-world"
+              + " source identity");
     }
     List<RealmPolicyPublishedEvidence.Policy> publicPolicies =
         publishedSet.policies().stream()
-            .filter(
-                policy ->
-                    policy.source().policy().visible()
-                        && policy.source().policy().publicProduction())
+            .filter(policy ->
+                policy.source().policy().visible() && policy.source().policy().publicProduction())
             .toList();
     if (publishedSet.policyCount() != publishedSet.policies().size()
         || publicPolicies.size() != 1) {
@@ -1676,7 +1708,8 @@ public class GameSessionCanonicalRealmCatalogRepository {
   private static void requireNoActiveOwnerTransaction() {
     if (TransactionSynchronizationManager.isActualTransactionActive()) {
       throw new IllegalStateException(
-          "Authenticated Game Design reads must complete before opening a Game Session owner transaction");
+          "Authenticated Game Design reads must complete before opening a Game Session owner"
+              + " transaction");
     }
   }
 

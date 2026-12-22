@@ -39,9 +39,8 @@ public final class AccountIssuerSourceSnapshotGrpcCodec {
       }
       expectedSource =
           Objects.requireNonNull(expectedSource, "expectedSource presence is required");
-      expectedSource.ifPresent(
-          source ->
-              requireRequestBinding(source, targetNamespace, reconciliationOperationId, issuerId));
+      expectedSource.ifPresent(source ->
+          requireRequestBinding(source, targetNamespace, reconciliationOperationId, issuerId));
     }
   }
 
@@ -291,13 +290,12 @@ public final class AccountIssuerSourceSnapshotGrpcCodec {
     requireCaller(source, authenticatedCallerWorkload);
     request
         .expectedSource()
-        .ifPresent(
-            expected -> {
-              if (!expected.equals(source)) {
-                throw new IllegalArgumentException(
-                    "current issuer source differs from the exact expected snapshot");
-              }
-            });
+        .ifPresent(expected -> {
+          if (!expected.equals(source)) {
+            throw new IllegalArgumentException(
+                "current issuer source differs from the exact expected snapshot");
+          }
+        });
   }
 
   private static void requireRequestBinding(

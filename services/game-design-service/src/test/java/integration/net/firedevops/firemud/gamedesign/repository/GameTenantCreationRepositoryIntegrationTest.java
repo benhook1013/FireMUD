@@ -59,17 +59,15 @@ class GameTenantCreationRepositoryIntegrationTest {
   void exactRetryReturnsCommittedReceiptWithoutSecondGameWrite() {
     Fixture fixture = fixture();
     FreshTenantCreationEvidence first =
-        fixture.inTransaction(
-            () ->
-                fixture.repository.createCandidate(
-                    NAMESPACE, REQUEST_ID, SOURCE_KEY, "The First World", "A description"));
+        fixture.inTransaction(() ->
+            fixture.repository.createCandidate(
+                NAMESPACE, REQUEST_ID, SOURCE_KEY, "The First World", "A description"));
 
     assertThat(fixture.repository.read(REQUEST_ID, NAMESPACE)).contains(first);
     FreshTenantCreationEvidence exactRetry =
-        fixture.inTransaction(
-            () ->
-                fixture.repository.createCandidate(
-                    NAMESPACE, REQUEST_ID, SOURCE_KEY, "The First World", "A description"));
+        fixture.inTransaction(() ->
+            fixture.repository.createCandidate(
+                NAMESPACE, REQUEST_ID, SOURCE_KEY, "The First World", "A description"));
 
     assertThat(exactRetry).isEqualTo(first);
     assertThat(fixture.dsl.fetchCount(GAME)).isEqualTo(1);
@@ -85,29 +83,25 @@ class GameTenantCreationRepositoryIntegrationTest {
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       Future<OwnerWrite> first =
-          executor.submit(
-              () ->
-                  fixture.inTransaction(
-                      () -> {
-                        FreshTenantCreationEvidence receipt = createCandidate(fixture);
-                        RowVersions rowVersions = ownerRowVersions(fixture.dsl, receipt);
-                        firstBackend.complete(backendPid(fixture.dsl));
-                        assertThat(allowFirstCommit.await(30, TimeUnit.SECONDS))
-                            .as("release of the first creation transaction")
-                            .isTrue();
-                        return new OwnerWrite(receipt, rowVersions);
-                      }));
+          executor.submit(() ->
+              fixture.inTransaction(() -> {
+                FreshTenantCreationEvidence receipt = createCandidate(fixture);
+                RowVersions rowVersions = ownerRowVersions(fixture.dsl, receipt);
+                firstBackend.complete(backendPid(fixture.dsl));
+                assertThat(allowFirstCommit.await(30, TimeUnit.SECONDS))
+                    .as("release of the first creation transaction")
+                    .isTrue();
+                return new OwnerWrite(receipt, rowVersions);
+              }));
       int firstPid = firstBackend.get(10, TimeUnit.SECONDS);
 
       Future<FreshTenantCreationEvidence> second =
-          executor.submit(
-              () ->
-                  fixture.inTransaction(
-                      () -> {
-                        fixture.dsl.execute("SET LOCAL statement_timeout = '15s'");
-                        secondBackend.complete(backendPid(fixture.dsl));
-                        return createCandidate(fixture);
-                      }));
+          executor.submit(() ->
+              fixture.inTransaction(() -> {
+                fixture.dsl.execute("SET LOCAL statement_timeout = '15s'");
+                secondBackend.complete(backendPid(fixture.dsl));
+                return createCandidate(fixture);
+              }));
       int secondPid = secondBackend.get(10, TimeUnit.SECONDS);
       assertBackendWaitsForOwner(fixture.dsl, secondPid, firstPid);
       assertThat(fixture.repository.read(REQUEST_ID, NAMESPACE)).isEmpty();
@@ -137,23 +131,21 @@ class GameTenantCreationRepositoryIntegrationTest {
     Fixture fixture = fixture();
     String requestDigest =
         GameTenantCreationDigest.requestDigest(NAMESPACE, REQUEST_ID, SOURCE_KEY, NAME, null);
-    assertThatThrownBy(
-            () ->
-                fixture.inTransaction(
-                    () ->
-                        fixture.dsl.execute(
-                            """
-                            INSERT INTO game_tenant_creation_operations
-                              (operation_id, schema_version, target_namespace, creation_request_id,
-                               request_digest, source_game_tenant_key, name, status)
-                            VALUES (?, 1, ?, ?, ?, ?, ?, 'PENDING')
-                            """,
-                            UUID.randomUUID(),
-                            NAMESPACE,
-                            REQUEST_ID,
-                            requestDigest,
-                            SOURCE_KEY,
-                            NAME)))
+    assertThatThrownBy(() ->
+            fixture.inTransaction(() ->
+                fixture.dsl.execute(
+                    """
+                    INSERT INTO game_tenant_creation_operations
+                      (operation_id, schema_version, target_namespace, creation_request_id,
+                       request_digest, source_game_tenant_key, name, status)
+                    VALUES (?, 1, ?, ?, ?, ?, ?, 'PENDING')
+                    """,
+                    UUID.randomUUID(),
+                    NAMESPACE,
+                    REQUEST_ID,
+                    requestDigest,
+                    SOURCE_KEY,
+                    NAME)))
         .isInstanceOf(TransactionSystemException.class)
         .hasStackTraceContaining("Game tenant creation operation cannot commit while pending");
 
@@ -171,28 +163,24 @@ class GameTenantCreationRepositoryIntegrationTest {
   void completedCreationEvidenceCannotBeChangedOrDeleted() {
     Fixture fixture = fixture();
     FreshTenantCreationEvidence receipt =
-        fixture.inTransaction(
-            () ->
-                fixture.repository.createCandidate(
-                    NAMESPACE, REQUEST_ID, SOURCE_KEY, "World", null));
+        fixture.inTransaction(() ->
+            fixture.repository.createCandidate(NAMESPACE, REQUEST_ID, SOURCE_KEY, "World", null));
 
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl
-                    .update(OPERATIONS)
-                    .set(DSL.field(DSL.name("name"), String.class), "Changed")
-                    .where(OPERATION_ID.eq(receipt.operationId()))
-                    .execute())
+    assertThatThrownBy(() ->
+            fixture
+                .dsl
+                .update(OPERATIONS)
+                .set(DSL.field(DSL.name("name"), String.class), "Changed")
+                .where(OPERATION_ID.eq(receipt.operationId()))
+                .execute())
         .isInstanceOf(DataAccessException.class)
         .hasStackTraceContaining("evidence is immutable");
-    assertThatThrownBy(
-            () ->
-                fixture
-                    .dsl
-                    .deleteFrom(OPERATIONS)
-                    .where(OPERATION_ID.eq(receipt.operationId()))
-                    .execute())
+    assertThatThrownBy(() ->
+            fixture
+                .dsl
+                .deleteFrom(OPERATIONS)
+                .where(OPERATION_ID.eq(receipt.operationId()))
+                .execute())
         .isInstanceOf(DataAccessException.class)
         .hasStackTraceContaining("evidence is immutable");
 
@@ -279,16 +267,15 @@ class GameTenantCreationRepositoryIntegrationTest {
       GameTenantCreationRepository repository,
       TransactionTemplate transactionTemplate) {
     private <T> T inTransaction(java.util.concurrent.Callable<T> work) {
-      return transactionTemplate.execute(
-          status -> {
-            try {
-              return work.call();
-            } catch (RuntimeException exception) {
-              throw exception;
-            } catch (Exception exception) {
-              throw new IllegalStateException(exception);
-            }
-          });
+      return transactionTemplate.execute(status -> {
+        try {
+          return work.call();
+        } catch (RuntimeException exception) {
+          throw exception;
+        } catch (Exception exception) {
+          throw new IllegalStateException(exception);
+        }
+      });
     }
   }
 }

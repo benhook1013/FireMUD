@@ -14,6 +14,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -22,6 +23,7 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -45,6 +47,13 @@ import org.springframework.boot.health.contributor.Status;
 class TelnetServerTest {
   private static final int TLS_CONNECT_TIMEOUT_MILLIS = 5_000;
   private static final int TLS_READ_TIMEOUT_MILLIS = 5_000;
+
+  private static final String TELNET_GUIDANCE =
+      "OK CONNECTED\n"
+          + "Type WORLDS to list available worlds.\n"
+          + "Type LOGIN <email> <password> to authenticate.\n"
+          + "Type PLAY <world> after LOGIN to enter a world.\n"
+          + "Type HELP for commands.\n";
 
   private TelnetServer server;
 
@@ -339,22 +348,28 @@ class TelnetServerTest {
     SSLContext clientContext = tlsClientContext();
     try (SSLSocket existingConnection = connectTls(server, clientContext)) {
       X509Certificate initialCertificate = peerCertificate(existingConnection);
+      assertGuidance(existingConnection.getInputStream()); // Drain the unsolicited greeting.
+
+      Field contextField = TelnetServer.class.getDeclaredField("sslContext");
+      contextField.setAccessible(true);
+      Object initialContext = contextField.get(server);
+      assertNotNull(initialContext);
 
       switchProjectedGeneration(
           mount,
           "..2026_09_24_00_00_01",
           "/certs/rotated-gateway-client.crt",
           "/certs/rotated-gateway-client.key");
-      assertEquals("SUCCEEDED", invokeWatcherReload(server));
+      // Only the filesystem watcher may install this valid generation.
+      awaitObservedContextReplacement(server, contextField, initialContext);
 
-      java.math.BigInteger rotatedSerial;
       try (SSLSocket rotatedConnection = connectTls(server, clientContext)) {
         X509Certificate rotatedCertificate = peerCertificate(rotatedConnection);
         assertFalse(
             initialCertificate.getSerialNumber().equals(rotatedCertificate.getSerialNumber()));
-        rotatedSerial = rotatedCertificate.getSerialNumber();
       }
       assertExistingTlsSession(existingConnection, initialCertificate);
+      assertHelpRoundTrip(existingConnection);
 
       switchProjectedGeneration(mount, "..2026_09_24_00_00_02", "/certs/dev-cert.pem", null);
       assertEquals("FAILED", invokeWatcherReload(server));
@@ -364,6 +379,7 @@ class TelnetServerTest {
 
       assertThrows(IOException.class, () -> connectTls(server, clientContext));
       assertExistingTlsSession(existingConnection, initialCertificate);
+      assertHelpRoundTrip(existingConnection);
 
       switchProjectedGeneration(
           mount, "..2026_09_24_00_00_03", "/certs/dev-cert.pem", "/certs/dev-key.pem");
@@ -376,6 +392,7 @@ class TelnetServerTest {
             peerCertificate(recoveredConnection).getSerialNumber());
       }
       assertExistingTlsSession(existingConnection, initialCertificate);
+      assertHelpRoundTrip(existingConnection);
     }
 
     server.stop();
@@ -455,6 +472,18 @@ class TelnetServerTest {
         StandardCopyOption.REPLACE_EXISTING);
   }
 
+  private static void awaitObservedContextReplacement(
+      TelnetServer server, Field contextField, Object initialContext)
+      throws IllegalAccessException, InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (contextField.get(server) == initialContext) {
+      assertTrue(
+          System.nanoTime() - deadline < 0,
+          "The projected ..data swap did not replace the listener's TLS context");
+      Thread.sleep(25L);
+    }
+  }
+
   private static String invokeWatcherReload(TelnetServer server) throws Exception {
     Field watcherField = TelnetServer.class.getDeclaredField("tlsCertificateWatcher");
     watcherField.setAccessible(true);
@@ -518,6 +547,18 @@ class TelnetServerTest {
     assertFalse(socket.isClosed());
     assertTrue(socket.getSession().isValid());
     assertEquals(initialCertificate.getSerialNumber(), peerCertificate(socket).getSerialNumber());
+  }
+
+  private static void assertHelpRoundTrip(SSLSocket socket) throws IOException {
+    var output = socket.getOutputStream();
+    output.write("HELP\r\n".getBytes(StandardCharsets.US_ASCII));
+    output.flush();
+    assertGuidance(socket.getInputStream());
+  }
+
+  private static void assertGuidance(InputStream input) throws IOException {
+    byte[] guidance = input.readNBytes(TELNET_GUIDANCE.length());
+    assertEquals(TELNET_GUIDANCE, new String(guidance, StandardCharsets.US_ASCII));
   }
 
   private static int activeWatcherCount(Health health) {

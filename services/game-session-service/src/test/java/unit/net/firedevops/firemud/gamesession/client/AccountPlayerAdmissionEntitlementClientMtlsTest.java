@@ -223,7 +223,11 @@ class AccountPlayerAdmissionEntitlementClientMtlsTest {
             context.resolvedTarget(),
             Instant.ofEpochMilli(context.claims().expiresAtMillis()),
             login.evidence(),
-            (target, sources) -> sources.put("paidReceiptValidUntil", receiptExpiry.toString()),
+            (target, sources) -> {
+              sources.put("paidReceiptValidUntil", receiptExpiry.toString());
+              sources.put(
+                  "paidReceiptDatabaseValidUntil", receiptExpiry.minusMillis(500).toString());
+            },
             () -> {});
     try (var client =
         client(server, Clock.fixed(receiptExpiry.plusMillis(offsetMillis), ZoneOffset.UTC))) {
@@ -424,10 +428,9 @@ class AccountPlayerAdmissionEntitlementClientMtlsTest {
             refusal
                 .isExactlyInstanceOf(StatusRuntimeException.class)
                 .hasMessage("CANCELLED: Account player-admission entitlement read did not complete")
-                .satisfies(
-                    failure ->
-                        assertThat(Status.fromThrowable(failure).getCode())
-                            .isEqualTo(Status.Code.CANCELLED));
+                .satisfies(failure ->
+                    assertThat(Status.fromThrowable(failure).getCode())
+                        .isEqualTo(Status.Code.CANCELLED));
         case "original-request",
             "original-context",
             "attempt-fence",
@@ -650,10 +653,9 @@ class AccountPlayerAdmissionEntitlementClientMtlsTest {
         case "custody" ->
             refusal
                 .isExactlyInstanceOf(StatusRuntimeException.class)
-                .satisfies(
-                    failure ->
-                        assertThat(Status.fromThrowable(failure).getCode())
-                            .isEqualTo(Status.Code.CANCELLED));
+                .satisfies(failure ->
+                    assertThat(Status.fromThrowable(failure).getCode())
+                        .isEqualTo(Status.Code.CANCELLED));
         case "scope-expiry", "login-expiry" ->
             refusal
                 .isExactlyInstanceOf(IllegalArgumentException.class)
@@ -865,12 +867,11 @@ class AccountPlayerAdmissionEntitlementClientMtlsTest {
             canonical(List.of()));
     when(login.evidence()).thenReturn(evidence);
     when(login.compactJwtBytes())
-        .thenAnswer(
-            invocation -> {
-              byte[] bytes = JWT.getBytes(StandardCharsets.US_ASCII);
-              borrowed.add(bytes);
-              return bytes;
-            });
+        .thenAnswer(invocation -> {
+          byte[] bytes = JWT.getBytes(StandardCharsets.US_ASCII);
+          borrowed.add(bytes);
+          return bytes;
+        });
     return login;
   }
 

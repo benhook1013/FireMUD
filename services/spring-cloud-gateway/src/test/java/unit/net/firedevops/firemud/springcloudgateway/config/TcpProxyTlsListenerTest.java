@@ -216,15 +216,14 @@ class TcpProxyTlsListenerTest {
 
       Files.copy(fixture("tcp-proxy-client-ca.pem"), clientCa, StandardCopyOption.REPLACE_EXISTING);
       SslContext rotatedClient = clientContext("tcp-proxy-client.pem", "tcp-proxy-client-key.pem");
-      await(
-          () -> {
-            try {
-              return requestStatus(port, rotatedClient, "/actuator/health/liveness")
-                  == HttpStatus.NO_CONTENT.value();
-            } catch (RuntimeException handshakePending) {
-              return false;
-            }
-          });
+      await(() -> {
+        try {
+          return requestStatus(port, rotatedClient, "/actuator/health/liveness")
+              == HttpStatus.NO_CONTENT.value();
+        } catch (RuntimeException handshakePending) {
+          return false;
+        }
+      });
       assertThat(listener.isTlsMaterialHealthy()).isTrue();
       assertThat(websocket.isDisposed())
           .as("ordinary TLS rotation leaves the established WebSocket bridge open")
@@ -353,11 +352,10 @@ class TcpProxyTlsListenerTest {
     Throwable startupFailure;
     try (MockedStatic<SslContextBuilder> mocked = Mockito.mockStatic(SslContextBuilder.class)) {
       mocked
-          .when(
-              () ->
-                  SslContextBuilder.forServer(
-                      Path.of(properties.getCertificateChainPath()).toFile(),
-                      Path.of(properties.getPrivateKeyPath()).toFile()))
+          .when(() ->
+              SslContextBuilder.forServer(
+                  Path.of(properties.getCertificateChainPath()).toFile(),
+                  Path.of(properties.getPrivateKeyPath()).toFile()))
           .thenReturn(builder);
       startupFailure = catchThrowable(listener::start);
     }
@@ -365,11 +363,10 @@ class TcpProxyTlsListenerTest {
     assertThat(startupFailure)
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Unable to start TCP Proxy internal TLS listener")
-        .satisfies(
-            failure -> {
-              assertThat(failure.getCause()).isNotNull();
-              assertThat(failure.getCause().getSuppressed()).containsExactly(cleanupFailure);
-            });
+        .satisfies(failure -> {
+          assertThat(failure.getCause()).isNotNull();
+          assertThat(failure.getCause().getSuppressed()).containsExactly(cleanupFailure);
+        });
   }
 
   @Test
@@ -454,6 +451,7 @@ class TcpProxyTlsListenerTest {
         new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate, tlsHealthy::get);
 
     for (String path : new String[] {"/ws/game/demo", "/actuator/health/readiness"}) {
+      delegated.set(false);
       MockServerHttpResponse healthyResponse = new MockServerHttpResponse();
       handler.handle(MockServerHttpRequest.get(path).build(), healthyResponse).block();
       assertThat(delegated).as("healthy delegate for %s", path).isTrue();

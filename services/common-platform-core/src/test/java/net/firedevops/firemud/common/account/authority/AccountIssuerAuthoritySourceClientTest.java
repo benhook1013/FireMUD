@@ -1,21 +1,28 @@
 package net.firedevops.firemud.common.account.authority;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.grpc.ManagedChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.account.v1.AccountIssuerAuthoritySourceSnapshot;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -40,10 +47,55 @@ class AccountIssuerAuthoritySourceClientTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("not initialized");
 
+    assertThatThrownBy(() -> client.readExactEvent(null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("not initialized");
+
     client.close();
     assertThatThrownBy(() -> client.read(null))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("closed");
+    assertThatThrownBy(() -> client.readExactEvent(null))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("closed");
+  }
+
+  @Test
+  void closeReleasesTheMonitorBeforeWaitingForTheWatcher(@TempDir Path directory) throws Exception {
+    Path inertFile = Files.createFile(directory.resolve("inert"));
+    var tls = new CommonGrpcClientProperties();
+    tls.setPlaintext(false);
+    tls.setCertChain(inertFile.toString());
+    tls.setPrivateKey(inertFile.toString());
+    tls.setCaCert(inertFile.toString());
+    var factory = mock(GrpcChannelFactory.class);
+    var client =
+        new AccountIssuerAuthoritySourceClient(
+            new ServiceEndpointsProperties(), tls, factory, NAMESPACE);
+    // Install only a mocked watcher. No certificate parsing or worker thread is required.
+    var watcher = mock(TlsCertificateWatcher.class);
+    var watcherField = AbstractReloadingBlockingGrpcClient.class.getDeclaredField("watcher");
+    watcherField.setAccessible(true);
+    watcherField.set(client, watcher);
+    var reload = AbstractReloadingBlockingGrpcClient.class.getDeclaredMethod("reloadChannel");
+    reload.setAccessible(true);
+    doAnswer(
+            invocation -> {
+              assertThat(Thread.holdsLock(client)).isFalse();
+              assertThatThrownBy(client::init)
+                  .isInstanceOf(IllegalStateException.class)
+                  .hasMessageContaining("closed");
+              reload.invoke(client);
+              return null;
+            })
+        .when(watcher)
+        .close();
+
+    client.close();
+    client.close();
+
+    verify(watcher).close();
+    verifyNoInteractions(factory);
   }
 
   @Test
@@ -110,14 +162,13 @@ class AccountIssuerAuthoritySourceClientTest {
     var captured = positiveSource(operation, "1", "2");
     var request = request(operation, Optional.of(captured), NAMESPACE);
 
-    assertThatThrownBy(
-            () ->
-                AccountIssuerAuthoritySourceClient.decodeResponse(
-                    AccountIssuerAuthoritySourceSnapshot.newBuilder()
-                        .setSchemaVersion(AccountIssuerSourceSnapshotEvidence.SCHEMA_VERSION)
-                        .build(),
-                    request,
-                    CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerAuthoritySourceClient.decodeResponse(
+                AccountIssuerAuthoritySourceSnapshot.newBuilder()
+                    .setSchemaVersion(AccountIssuerSourceSnapshotEvidence.SCHEMA_VERSION)
+                    .build(),
+                request,
+                CALLER))
         .isInstanceOf(IllegalArgumentException.class);
 
     var unknownResponse =
@@ -131,17 +182,15 @@ class AccountIssuerAuthoritySourceClientTest {
                             .build())
                     .build())
             .build();
-    assertThatThrownBy(
-            () ->
-                AccountIssuerAuthoritySourceClient.decodeResponse(unknownResponse, request, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerAuthoritySourceClient.decodeResponse(unknownResponse, request, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("unknown protobuf fields");
 
     var changedSource = positiveSource(operation, "2", "3");
-    assertThatThrownBy(
-            () ->
-                AccountIssuerAuthoritySourceClient.decodeResponse(
-                    AccountIssuerSourceSnapshotGrpcCodec.toWire(changedSource), request, CALLER))
+    assertThatThrownBy(() ->
+            AccountIssuerAuthoritySourceClient.decodeResponse(
+                AccountIssuerSourceSnapshotGrpcCodec.toWire(changedSource), request, CALLER))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact expected snapshot");
   }
