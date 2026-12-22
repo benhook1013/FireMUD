@@ -11,7 +11,6 @@ This document lists automated jobs that run on a schedule. Each entry links to t
 | Weekly Security Scan | Weekly on Sundays at 03:00 | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/weekly-security-scan.yml](../../../.github/workflows/weekly-security-scan.yml) |
 | Weekly FireMUD Base Image Refresh | Weekly on Sundays at 02:00 | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/publish-base-image.yml](../../../.github/workflows/publish-base-image.yml) |
 | Weekly ORT Advisory Scan | Weekly on Sundays at 06:00 | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/ort-advisory.yml](../../../.github/workflows/ort-advisory.yml) |
-| Refresh Gradle Daemon JDK | Mondays at 03:23; scheduled refresh requires `DEPENDENCY_MAINTENANCE_APP_CLIENT_ID`, and publishing also requires its app private key | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/refresh-gradle-daemon-jvm.yml](../../../.github/workflows/refresh-gradle-daemon-jvm.yml) |
 
 Repository-app automation that is not driven by a GitHub Actions schedule:
 
