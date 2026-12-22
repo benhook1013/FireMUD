@@ -1225,14 +1225,9 @@ jobs:
       - name: ♿ Run Accessibility Audit
         run: |
           cd web-client
-          npm run build
-          npx serve dist -l 5000 &
-          SERVER_PID=$!
-          trap 'kill $SERVER_PID' EXIT
-          npx wait-on http://localhost:5000/index.html
           [[ "$(command -v google-chrome)" == "$CHROME_BIN_DIR/google-chrome" ]]
           [[ "$("$CHROME_PATH" --product-version)" == "${{ steps.workflow-tool-versions.outputs.chrome-for-testing-version }}" ]]
-          npx axe http://localhost:5000/index.html --chromedriver-path "$CHROMEDRIVER_PATH" --chrome-path "$CHROME_PATH" --chrome-options="--no-sandbox" --exit
+          npm run accessibility
 
   # Gradle module validation matrix
   build-and-test:

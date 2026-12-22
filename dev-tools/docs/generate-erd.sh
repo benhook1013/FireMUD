@@ -75,7 +75,11 @@ for service in "${SERVICES[@]}"; do
       "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; DROP SCHEMA IF EXISTS saga CASCADE; CREATE SCHEMA saga;"
 
     echo "Running Flyway migrations for $service"
-    ./gradlew --no-configuration-cache ":$service:flywayMigrate"
+    # The Gradle task doesn't read application.yml, so pass the settings the services set there.
+    ./gradlew --no-configuration-cache \
+      -Dflyway.placeholders.serviceSchema=public \
+      -Dflyway.postgresql.transactional.lock=false \
+      ":$service:flywayMigrate"
 
     echo "Generating ERD for $service"
     docker run --rm \

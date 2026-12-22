@@ -1148,10 +1148,13 @@ def main() -> int:
         fail("manual Velero restore must verify the exact publisher sidecar before installation")
 
     ci_text = (workflows / "ci.yml").read_text()
+    accessibility_text = (workflows.parent.parent / "web-client/scripts/accessibility.mjs").read_text()
     if (
         'echo "CHROME_PATH=$chrome_path"' not in ci_text
         or '} >> "$GITHUB_ENV"' not in ci_text
-        or '--chrome-path "$CHROME_PATH"' not in ci_text
+        or "npm run accessibility" not in ci_text
+        or "['--chrome-path', process.env.CHROME_PATH]" not in accessibility_text
+        or "['--chromedriver-path', process.env.CHROMEDRIVER_PATH]" not in accessibility_text
     ):
         fail("ci.yml axe audit must select the exact pinned Chrome for Testing binary")
     buf_curl_pattern = (
