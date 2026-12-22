@@ -116,39 +116,37 @@ class HostedTermsEnvironmentBindingTest {
     UUID priorBinding = UUID.randomUUID();
     UUID scopeId = UUID.randomUUID();
     UUID catalogId = UUID.randomUUID();
-    assertThatThrownBy(
-            () ->
-                new PublicationEvidence(
-                    "production",
-                    scopeId,
-                    "Test Operator",
-                    1,
-                    catalogId,
-                    1,
-                    "test-owner",
-                    "event-1",
-                    null,
-                    0L))
+    assertThatThrownBy(() ->
+            new PublicationEvidence(
+                "production",
+                scopeId,
+                "Test Operator",
+                1,
+                catalogId,
+                1,
+                "test-owner",
+                "event-1",
+                null,
+                0L))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("present together");
 
-    assertThatThrownBy(
-            () ->
-                new HostedTermsEnvironmentBinding(
-                    UUID.randomUUID(),
-                    requestId,
-                    "production",
-                    scopeId,
-                    "Test Operator",
-                    1,
-                    catalogId,
-                    1,
-                    "test-owner",
-                    "event-2",
-                    HostedTermsEncoding.digest(new byte[] {1}),
-                    priorBinding,
-                    4L,
-                    7))
+    assertThatThrownBy(() ->
+            new HostedTermsEnvironmentBinding(
+                UUID.randomUUID(),
+                requestId,
+                "production",
+                scopeId,
+                "Test Operator",
+                1,
+                catalogId,
+                1,
+                "test-owner",
+                "event-2",
+                HostedTermsEncoding.digest(new byte[] {1}),
+                priorBinding,
+                4L,
+                7))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("exact predecessor");
   }
@@ -167,14 +165,13 @@ class HostedTermsEnvironmentBindingTest {
     returned[0] = 9;
     assertThat(current.exactOwnerEvidence()).containsExactly(evidence);
 
-    assertThatThrownBy(
-            () ->
-                new HostedTermsEnvironmentBinding.CurrentEnvironmentBoundary(
-                    "staging",
-                    "test-only-environment-owner",
-                    "test-only-current-boundary-read-2",
-                    evidence,
-                    HostedTermsEncoding.digest(new byte[] {8})))
+    assertThatThrownBy(() ->
+            new HostedTermsEnvironmentBinding.CurrentEnvironmentBoundary(
+                "staging",
+                "test-only-environment-owner",
+                "test-only-current-boundary-read-2",
+                evidence,
+                HostedTermsEncoding.digest(new byte[] {8})))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("digest conflicts");
   }

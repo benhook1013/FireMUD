@@ -361,16 +361,15 @@ public class TextPlayerOutputRenderer {
 
   private String renderRealmsView(RealmBrowseViewOutput output) {
     return output.realms().stream()
-        .map(
-            realm ->
-                realm.displayName()
-                    + " ("
-                    + realm.realmSlug()
-                    + ") ["
-                    + realm.stateScope().toLowerCase(java.util.Locale.ROOT)
-                    + ", "
-                    + realm.characterCreationPolicy().toLowerCase(java.util.Locale.ROOT)
-                    + "]")
+        .map(realm ->
+            realm.displayName()
+                + " ("
+                + realm.realmSlug()
+                + ") ["
+                + realm.stateScope().toLowerCase(java.util.Locale.ROOT)
+                + ", "
+                + realm.characterCreationPolicy().toLowerCase(java.util.Locale.ROOT)
+                + "]")
         .collect(Collectors.joining("\n"));
   }
 
@@ -388,14 +387,13 @@ public class TextPlayerOutputRenderer {
     }
     String roster =
         output.characters().stream()
-            .map(
-                character ->
-                    character.ordinal()
-                        + ") "
-                        + character.characterName()
-                        + " [lvl "
-                        + character.level()
-                        + "]")
+            .map(character ->
+                character.ordinal()
+                    + ") "
+                    + character.characterName()
+                    + " [lvl "
+                    + character.level()
+                    + "]")
             .collect(Collectors.joining("\n"));
     return roster
         + "\n\n"
@@ -443,13 +441,12 @@ public class TextPlayerOutputRenderer {
 
   private String renderWhoEntries(List<WhoViewOutput.Entry> entries) {
     return entries.stream()
-        .map(
-            entry ->
-                switch (entry.activityState()) {
-                  case "AUTO_AFK" -> entry.characterName() + " (idle)";
-                  case "EXPLICIT_AFK" -> entry.characterName() + " (AFK)";
-                  default -> entry.characterName();
-                })
+        .map(entry ->
+            switch (entry.activityState()) {
+              case "AUTO_AFK" -> entry.characterName() + " (idle)";
+              case "EXPLICIT_AFK" -> entry.characterName() + " (AFK)";
+              default -> entry.characterName();
+            })
         .collect(Collectors.joining(", "));
   }
 
@@ -457,29 +454,47 @@ public class TextPlayerOutputRenderer {
     if (output.friends().isEmpty() && "ALL".equalsIgnoreCase(output.filter())) {
       return "Friends [0]: no linked friends. Use FRIENDS ADD <friendAccountId|characterName>.";
     }
-    if (output.friends().isEmpty()) {
+    boolean disclosureFiltered =
+        "ONLINE".equalsIgnoreCase(output.filter()) || "RECENT".equalsIgnoreCase(output.filter());
+    if (output.friends().isEmpty() && disclosureFiltered) {
       return "Friends "
           + output.filter().toUpperCase(java.util.Locale.ROOT)
           + ": no matching friends.";
     }
+    if (output.friends().isEmpty()) {
+      return "Friends "
+          + output.filter().toUpperCase(java.util.Locale.ROOT)
+          + " [0/"
+          + output.totalCount()
+          + "]: no matching friends.";
+    }
     String body =
         output.friends().stream()
-            .map(
-                entry ->
-                    entry.ordinal()
-                        + ") "
-                        + entry.displayName()
-                        + " [acct #"
-                        + entry.friendAccountId()
-                        + "]"
-                        + renderFriendStatusSuffix(entry)
-                        + " - "
-                        + renderFriendStatus(entry))
+            .map(entry ->
+                entry.ordinal()
+                    + ") "
+                    + entry.displayName()
+                    + " [acct #"
+                    + entry.friendAccountId()
+                    + "]"
+                    + renderFriendStatusSuffix(entry)
+                    + " - "
+                    + renderFriendStatus(entry))
             .collect(Collectors.joining("\n"));
     if ("ALL".equalsIgnoreCase(output.filter())) {
       return body;
     }
-    return "Friends " + output.filter().toUpperCase(java.util.Locale.ROOT) + ":\n" + body;
+    if (disclosureFiltered) {
+      return "Friends " + output.filter().toUpperCase(java.util.Locale.ROOT) + ":\n" + body;
+    }
+    return "Friends "
+        + output.filter().toUpperCase(java.util.Locale.ROOT)
+        + " ["
+        + output.matchCount()
+        + "/"
+        + output.totalCount()
+        + "]:\n"
+        + body;
   }
 
   private String renderFriendDetailView(FriendDetailViewOutput output) {
@@ -529,7 +544,29 @@ public class TextPlayerOutputRenderer {
   }
 
   private String renderFriendRosterSummaryView(FriendRosterSummaryViewOutput output) {
-    return "Friend roster summary:" + "\nLinked: " + output.totalCount();
+    return "Friend roster summary:"
+        + "\nLinked: "
+        + output.totalCount()
+        + "\nOnline: "
+        + output.onlineCount()
+        + "\nOffline: "
+        + output.offlineCount()
+        + "\nRecent offline: "
+        + output.recentCount()
+        + "\nVisibility public: "
+        + output.publicCount()
+        + "\nVisibility friends-only: "
+        + output.friendsOnlyCount()
+        + "\nVisibility private: "
+        + output.privateCount()
+        + "\nVisibility unspecified: "
+        + output.unspecifiedVisibilityCount()
+        + "\nScope shared: "
+        + output.sharedCount()
+        + "\nScope isolated: "
+        + output.isolatedCount()
+        + "\nScope unspecified: "
+        + output.unspecifiedScopeCount();
   }
 
   private String renderFriendPresencePolicyView(FriendPresencePolicyViewOutput output) {
@@ -560,10 +597,7 @@ public class TextPlayerOutputRenderer {
   }
 
   private String renderFriendStatus(FriendPresenceViewOutput.Entry entry) {
-    if (isRedactedFriendPresence(entry)) {
-      return "presence unavailable";
-    }
-    if (Boolean.TRUE.equals(entry.online())) {
+    if (entry.online()) {
       StringBuilder line = new StringBuilder("online");
       String location = renderFriendLocation(entry);
       if (StringUtils.hasText(location)) {
@@ -587,20 +621,6 @@ public class TextPlayerOutputRenderer {
     return "offline";
   }
 
-  private boolean isRedactedFriendPresence(FriendPresenceViewOutput.Entry entry) {
-    return !StringUtils.hasText(entry.visibilityPolicy())
-        && !Boolean.TRUE.equals(entry.online())
-        && entry.lastSeenAtEpochMs() == null
-        && !StringUtils.hasText(entry.worldSlug())
-        && !StringUtils.hasText(entry.worldDisplayName())
-        && !StringUtils.hasText(entry.realmSlug())
-        && !StringUtils.hasText(entry.realmDisplayName())
-        && !StringUtils.hasText(entry.characterName())
-        && !StringUtils.hasText(entry.playableStateScope())
-        && entry.pointerVersion() == null
-        && !StringUtils.hasText(entry.activityState());
-  }
-
   private String renderFriendLocation(FriendPresenceViewOutput.Entry entry) {
     if (StringUtils.hasText(entry.worldDisplayName())
         && StringUtils.hasText(entry.realmDisplayName())) {
@@ -613,9 +633,6 @@ public class TextPlayerOutputRenderer {
   }
 
   private String renderFriendActivity(String activityState) {
-    if (!StringUtils.hasText(activityState)) {
-      return null;
-    }
     return switch (activityState) {
       case "AUTO_AFK" -> "idle";
       case "EXPLICIT_AFK" -> "AFK";

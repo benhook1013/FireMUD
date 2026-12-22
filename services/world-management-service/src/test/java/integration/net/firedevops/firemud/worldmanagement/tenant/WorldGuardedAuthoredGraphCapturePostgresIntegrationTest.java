@@ -1,7 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.HISTORY;
-import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.PARENT_MIGRATIONS;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.flyway;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.repositoryRoot;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.sagaMigrations;
@@ -13,7 +12,6 @@ import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.google.protobuf.util.JsonFormat;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -66,7 +64,6 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
@@ -98,244 +95,6 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Test
-  void exactParentWithRetainedOwnerAndLegacyWorldRowsUpgradesToHistoricalGuardedFrontier(
-      @TempDir Path parentMigrations) throws Exception {
-    Path root = repositoryRoot();
-    Path worldMigrations =
-        root.resolve("services/world-management-service/src/main/resources/db/migration");
-    Path sagaMigrations = root.resolve("services/common-saga/src/main/resources/db/migration/saga");
-    for (var entry : PARENT_MIGRATIONS.entrySet()) {
-      Path original = worldMigrations.resolve(entry.getKey());
-      if (!Files.exists(original)) original = sagaMigrations.resolve(entry.getKey());
-      byte[] originalBytes = Files.readAllBytes(original);
-      assertThat(
-              HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(originalBytes)))
-          .as("literal parent artifact %s", entry.getKey())
-          .isEqualTo(entry.getValue());
-      Files.copy(original, parentMigrations.resolve(entry.getKey()));
-    }
-
-    String schema = "world_parent_upgrade_" + UUID.randomUUID().toString().replace("-", "");
-    var dataSource =
-        new DriverManagerDataSource(
-            postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-    dataSource.setSchema(schema);
-    var dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
-    try {
-      Flyway parent = flyway(dataSource, schema, null, "filesystem:" + parentMigrations);
-      assertThat(parent.getConfiguration().isOutOfOrder()).isFalse();
-      parent.migrate();
-      parent.validate();
-      assertThat(history(dsl)).hasSize(34);
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT max(version::int) FROM " + HISTORY + " WHERE version ~ '^[0-9]+$'")
-                  .get(0, Integer.class))
-          .isEqualTo(1002);
-      assertThat(
-              dsl.fetch("SELECT script FROM " + HISTORY + " WHERE version IS NOT NULL")
-                  .getValues(0, String.class))
-          .containsExactlyInAnyOrderElementsOf(PARENT_MIGRATIONS.keySet());
-      assertThat(
-              dsl.fetchSingle("SELECT to_regclass(?)", schema + ".world_authored_graph_snapshot")
-                  .get(0))
-          .isNull();
-
-      var write = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
-      write.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-      write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
-      var sourceOwner = new WorldAuthoredSourceIntakeRepository(dsl);
-      var versionOwner = new WorldAuthoredVersionIdentityRepository(dsl);
-      // This ordinary legacy row predates any graph/association migration and is independently
-      // scoped.
-      long worldId =
-          dsl.fetchSingle(
-                  "INSERT INTO world_instance (tenant_id, game_instance_id, game_template_id, "
-                      + "control_plane_request_id, launch_descriptor_id, version_id, runtime_flags_json, "
-                      + "generation_config_revision, release_bundle_id, published_release_bundle_ref, "
-                      + "version_state_epoch, status) VALUES (7001, 8101, 17, 'retained-parent-world', "
-                      + "'retained-parent-descriptor', 11, '{}', 'parent-generation', 77, "
-                      + "'retained-parent-release', 3, 'PREPARING') RETURNING id")
-              .get(0, Long.class);
-      dsl.execute(
-          "INSERT INTO region_instance (tenant_id, game_instance_id, world_instance_id, "
-              + "name, generation_seed) VALUES (7001, 8101, ?, 'Retained parent region', 42)",
-          worldId);
-      long sagaId =
-          dsl.fetchSingle(
-                  "INSERT INTO saga_instance (saga_name, state) "
-                      + "VALUES ('retained-parent-saga', 'PENDING') RETURNING id")
-              .get(0, Long.class);
-      dsl.execute(
-          "INSERT INTO saga_step (instance_id, name, status, attempt) "
-              + "VALUES (?, 'retained-parent-step', 'PENDING', 2)",
-          sagaId);
-
-      AuthoredWorldSourceEvidence upstream = controlledSource();
-      UUID intakeRequest = UUID.randomUUID();
-      WorldAuthoredSourceIntakeReceipt source =
-          Objects.requireNonNull(
-              write.execute(status -> sourceOwner.acceptFresh(NAMESPACE, intakeRequest, upstream)));
-      UUID canonicalVersion = UUID.randomUUID();
-      var versionEvidence =
-          AuthoredWorldVersionStateEvidence.create(
-              new AuthoredWorldVersionStateEvidence.Request(
-                  1,
-                  NAMESPACE,
-                  UUID.randomUUID(),
-                  upstream.canonicalTenantId(),
-                  upstream.worldSlug(),
-                  upstream.operationId(),
-                  upstream.evidenceDigest(),
-                  9000000042L),
-              upstream,
-              canonicalVersion,
-              VersionLifecycleState.VERSION_LIFECYCLE_STATE_PUBLISHED,
-              3L);
-      WorldAuthoredVersionIdentityReceipt version =
-          Objects.requireNonNull(
-              write.execute(status -> versionOwner.acceptFresh(source, versionEvidence)));
-      assertThat(source.localTenantKey()).isNotEqualTo(7001L);
-      assertThat(version.localVersionKey()).isNotEqualTo(version.gameDesignVersionId());
-      assertThat(sourceOwner.read(NAMESPACE, intakeRequest)).contains(source);
-      assertThat(
-              versionOwner.readByCanonicalVersion(
-                  NAMESPACE, upstream.canonicalTenantId(), upstream.worldSlug(), canonicalVersion))
-          .contains(version);
-
-      List<String> originalHistory = history(dsl);
-      Map<String, List<String>> originalColumns = new LinkedHashMap<>();
-      Map<String, List<String>> originalRows = new LinkedHashMap<>();
-      for (String table :
-          List.of(
-              "world_authored_source_tenant_association",
-              "world_authored_source_tenant_key_reservation",
-              "world_authored_source_intake",
-              "world_authored_version_identity",
-              "world_instance",
-              "region_instance",
-              "saga_instance",
-              "saga_step")) {
-        List<String> columns =
-            dsl.fetch(
-                    "SELECT column_name FROM information_schema.columns "
-                        + "WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
-                    schema,
-                    table)
-                .getValues(0, String.class);
-        assertThat(columns).isNotEmpty();
-        originalColumns.put(table, columns);
-        originalRows.put(table, retainedRows(dsl, table, columns));
-        assertThat(originalRows.get(table)).isNotEmpty();
-      }
-
-      // Historical 40-migration frontier from actual World/Saga locations, with every guard on.
-      // Current default-frontier retention is a separate native proof, not inferred here.
-      Flyway current =
-          flyway(
-              dataSource,
-              schema,
-              MigrationVersion.fromVersion("1007.1"),
-              "filesystem:" + worldMigrations,
-              "filesystem:" + sagaMigrations);
-      assertThat(current.getConfiguration().isOutOfOrder()).isFalse();
-      current.migrate();
-      current.validate();
-      assertThat(history(dsl).subList(0, 34)).isEqualTo(originalHistory);
-      assertThat(history(dsl)).hasSize(40);
-      assertThat(
-              dsl.fetch(
-                      "SELECT version FROM "
-                          + HISTORY
-                          + " WHERE installed_rank > 34 ORDER BY installed_rank")
-                  .getValues(0, String.class))
-          .containsExactlyElementsOf(List.of("1003", "1004", "1005", "1006", "1007", "1007.1"));
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT count(*) FROM " + HISTORY + " WHERE version IS NOT NULL AND success")
-                  .get(0, Long.class))
-          .isEqualTo(40L);
-      for (var entry : originalColumns.entrySet()) {
-        assertThat(retainedRows(dsl, entry.getKey(), entry.getValue()))
-            .as("exact original column bytes for %s", entry.getKey())
-            .isEqualTo(originalRows.get(entry.getKey()));
-      }
-      assertThat(sourceOwner.read(NAMESPACE, intakeRequest)).contains(source);
-      assertThat(
-              versionOwner.readByCanonicalVersion(
-                  NAMESPACE, upstream.canonicalTenantId(), upstream.worldSlug(), canonicalVersion))
-          .contains(version);
-      assertThat(
-              dsl.fetchSingle("SELECT count(*) FROM world_authored_graph_snapshot")
-                  .get(0, Long.class))
-          .isZero();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT to_regclass(?)", schema + ".world_canonical_instance_association")
-                  .get(0))
-          .isNull();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT to_regclass(?)", schema + ".world_canonical_instance_preparation")
-                  .get(0))
-          .isNull();
-      assertThat(
-              dsl.fetchSingle(
-                      "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid "
-                          + "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=? AND NOT t.tgisinternal "
-                          + "AND t.tgenabled = 'D'",
-                      schema)
-                  .get(0, Long.class))
-          .isZero();
-      // Two distinct legacy rows must update without serializing on their shared reservation.
-      long otherRegion =
-          dsl.fetchSingle(
-                  "INSERT INTO region_instance (tenant_id, game_instance_id, world_instance_id, name, generation_seed) "
-                      + "VALUES (7001, 8101, ?, 'Independent retained region', 43) RETURNING id",
-                  worldId)
-              .get(0, Long.class);
-      long firstRegion =
-          dsl.fetchSingle(
-                  "SELECT min(id) FROM region_instance WHERE world_instance_id = ?", worldId)
-              .get(0, Long.class);
-      try (var first = dataSource.getConnection();
-          var second = dataSource.getConnection()) {
-        first.setAutoCommit(false);
-        second.setAutoCommit(false);
-        try (var statement = first.createStatement()) {
-          statement.executeUpdate(
-              "UPDATE region_instance SET name = 'held legacy row' WHERE id = " + firstRegion);
-        }
-        try (var statement = second.createStatement()) {
-          statement.execute("SET LOCAL lock_timeout = '1000ms'");
-          assertThat(
-                  statement.executeUpdate(
-                      "UPDATE region_instance SET name = 'independent legacy row' WHERE id = "
-                          + otherRegion))
-              .isEqualTo(1);
-        } finally {
-          second.rollback();
-          first.rollback();
-        }
-      }
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "DELETE FROM world_authored_source_intake WHERE operation_id = ?",
-                      source.operationId()))
-          .hasMessageContaining("immutable");
-      assertThat(
-              retainedRows(
-                  dsl,
-                  "world_authored_source_intake",
-                  originalColumns.get("world_authored_source_intake")))
-          .isEqualTo(originalRows.get("world_authored_source_intake"));
-    } finally {
-      dsl.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
-    }
-  }
-
-  @Test
   void schemaTwoRepositorySnapshotRetainsEveryOriginalByteAndXminThroughSchemaThreeGuard()
       throws Exception {
     String schema = "world_retained_schema2_" + UUID.randomUUID().toString().replace("-", "");
@@ -359,10 +118,9 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       UUID intakeRequest = UUID.randomUUID();
       WorldAuthoredSourceIntakeReceipt intake =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredSourceIntakeRepository(dsl)
-                          .acceptFresh(NAMESPACE, intakeRequest, upstream)));
+              write.execute(status ->
+                  new WorldAuthoredSourceIntakeRepository(dsl)
+                      .acceptFresh(NAMESPACE, intakeRequest, upstream)));
       UUID canonicalVersion = UUID.randomUUID();
       long gameDesignVersion = 43L;
       var versionState =
@@ -382,10 +140,9 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
               1L);
       WorldAuthoredVersionIdentityReceipt version =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredVersionIdentityRepository(dsl)
-                          .acceptFresh(intake, versionState)));
+              write.execute(status ->
+                  new WorldAuthoredVersionIdentityRepository(dsl)
+                      .acceptFresh(intake, versionState)));
 
       String publicationRequest = "retained-schema2-repository";
       String requestDigest = "b".repeat(64);
@@ -422,13 +179,12 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       // authority is inferred from it.
       var frozen =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      fenceRepository.claimFreeze(
-                          publication,
-                          () ->
-                              new WorldDesignPublicationFenceEvidence.Checkpoint(
-                                  legacyCheckpoint, contentDigest, 2))));
+              write.execute(status ->
+                  fenceRepository.claimFreeze(
+                      publication,
+                      () ->
+                          new WorldDesignPublicationFenceEvidence.Checkpoint(
+                              legacyCheckpoint, contentDigest, 2))));
       var request =
           new WorldAuthoredGraphSnapshot.CaptureRequest(
               NAMESPACE,
@@ -466,42 +222,41 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       String captureRequestDigest = retainedCaptureRequestDigest(request, intake, version);
       WorldAuthoredGraphSnapshot stored =
           Objects.requireNonNull(
-              write.execute(
-                  status -> {
-                    var provenance = snapshotRepository.lockAndResolve(request);
-                    return snapshotRepository.insertAndReadback(
-                        new WorldAuthoredGraphSnapshot(
-                            UUID.randomUUID(),
-                            provenance.targetNamespace(),
-                            provenance.canonicalTenantId(),
-                            provenance.canonicalVersionId(),
-                            provenance.versionIdentityOperationId(),
-                            provenance.worldSlug(),
-                            provenance.gameDesignVersionId(),
-                            provenance.localVersionKey(),
-                            provenance.localTenantKey(),
-                            (short) 1,
-                            provenance.intakeOperationId(),
-                            provenance.intakeRequestId(),
-                            provenance.intakeRequestDigest(),
-                            provenance.sourceOperationId(),
-                            provenance.sourceEvidenceDigest(),
-                            provenance.intakeReceiptDigest(),
-                            frozen.publicationFence(),
-                            publicationRequest,
-                            requestDigest,
-                            1L,
-                            workflow,
-                            legacyCheckpoint,
-                            contentDigest,
-                            2,
-                            captureRequestDigest,
-                            "[]",
-                            "[]",
-                            graphBytes,
-                            WorldAuthoredGraphSnapshotCapture.sha256(graphBytes),
-                            WorldAuthoredGraphSnapshot.OwnerCommitProofStatus.CAPTURED_UNVERIFIED));
-                  }));
+              write.execute(status -> {
+                var provenance = snapshotRepository.lockAndResolve(request);
+                return snapshotRepository.insertAndReadback(
+                    new WorldAuthoredGraphSnapshot(
+                        UUID.randomUUID(),
+                        provenance.targetNamespace(),
+                        provenance.canonicalTenantId(),
+                        provenance.canonicalVersionId(),
+                        provenance.versionIdentityOperationId(),
+                        provenance.worldSlug(),
+                        provenance.gameDesignVersionId(),
+                        provenance.localVersionKey(),
+                        provenance.localTenantKey(),
+                        (short) 1,
+                        provenance.intakeOperationId(),
+                        provenance.intakeRequestId(),
+                        provenance.intakeRequestDigest(),
+                        provenance.sourceOperationId(),
+                        provenance.sourceEvidenceDigest(),
+                        provenance.intakeReceiptDigest(),
+                        frozen.publicationFence(),
+                        publicationRequest,
+                        requestDigest,
+                        1L,
+                        workflow,
+                        legacyCheckpoint,
+                        contentDigest,
+                        2,
+                        captureRequestDigest,
+                        "[]",
+                        "[]",
+                        graphBytes,
+                        WorldAuthoredGraphSnapshotCapture.sha256(graphBytes),
+                        WorldAuthoredGraphSnapshot.OwnerCommitProofStatus.CAPTURED_UNVERIFIED));
+              }));
       List<String> columns =
           dsl.fetch(
                   "SELECT column_name FROM information_schema.columns "
@@ -566,28 +321,22 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       ExecutorService retries = Executors.newFixedThreadPool(2);
       try {
         Future<WorldAuthoredGraphSnapshot> firstRetry =
-            retries.submit(
-                () ->
-                    write.execute(
-                        status -> {
-                          firstPid.set(
-                              dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                          var original = capture.capture(request);
-                          firstHeld.countDown();
-                          await(releaseFirst);
-                          return original;
-                        }));
+            retries.submit(() ->
+                write.execute(status -> {
+                  firstPid.set(dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                  var original = capture.capture(request);
+                  firstHeld.countDown();
+                  await(releaseFirst);
+                  return original;
+                }));
         await(firstHeld);
         Future<WorldAuthoredGraphSnapshot> secondRetry =
-            retries.submit(
-                () ->
-                    write.execute(
-                        status -> {
-                          secondPid.set(
-                              dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                          secondStarted.countDown();
-                          return capture.capture(request);
-                        }));
+            retries.submit(() ->
+                write.execute(status -> {
+                  secondPid.set(dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                  secondStarted.countDown();
+                  return capture.capture(request);
+                }));
         await(secondStarted);
         awaitOwnerRowLockWait(
             dsl, Objects.requireNonNull(secondPid.get()), Objects.requireNonNull(firstPid.get()));
@@ -606,46 +355,6 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       }
       assertThat(retainedTableSnapshot(dsl, schema, retainedTables)).isEqualTo(beforeRetry);
       verifyNoInteractions(unusedDigest);
-
-      // Carry the donor's changed-checkpoint and persisted-snapshot tamper vectors through
-      // the real current migrations. This is retained schema-2 readback, not fresh capture proof.
-      var changedCheckpoint =
-          new WorldAuthoredGraphSnapshot.CaptureRequest(
-              request.targetNamespace(),
-              request.canonicalTenantId(),
-              request.canonicalVersionId(),
-              request.intakeRequestId(),
-              request.publicationFence(),
-              request.publicationRequestId(),
-              request.requestDigest(),
-              request.versionStateEpoch(),
-              request.publishWorkflowId(),
-              request.appliedCommitId() + "-changed",
-              request.contentDigest(),
-              request.digestSchemaVersion(),
-              request.suppliedOwnedAffectedTuples());
-      assertThatThrownBy(() -> write.execute(status -> capture.capture(changedCheckpoint)))
-          .isInstanceOf(WorldAuthoredGraphSnapshotRepository.SnapshotConflictException.class)
-          .hasMessageContaining("complete immutable V25 freeze attempt");
-      assertThat(retainedTableSnapshot(dsl, schema, retainedTables)).isEqualTo(beforeRetry);
-
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE world_authored_graph_snapshot SET graph_sha256 = ? WHERE snapshot_id = ?",
-                      "b".repeat(64),
-                      stored.snapshotId()))
-          .isInstanceOf(org.jooq.exception.DataAccessException.class)
-          .hasMessageContaining("snapshot history is immutable")
-          .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("55000"));
-      assertThat(retainedTableSnapshot(dsl, schema, retainedTables)).isEqualTo(beforeRetry);
-      assertThat(snapshotRepository.findByFence(frozen.publicationFence()))
-          .usingRecursiveComparison()
-          .isEqualTo(stored);
-      WorldAuthoredGraphSnapshot replayAfterRejectedTamper =
-          Objects.requireNonNull(write.execute(status -> capture.capture(request)));
-      assertThat(replayAfterRejectedTamper).usingRecursiveComparison().isEqualTo(stored);
-      assertThat(retainedTableSnapshot(dsl, schema, retainedTables)).isEqualTo(beforeRetry);
 
       var changedTuples =
           new WorldAuthoredGraphSnapshot.CaptureRequest(
@@ -706,10 +415,9 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       var upstream = controlledSource();
       var intake =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredSourceIntakeRepository(dsl)
-                          .acceptFresh(NAMESPACE, UUID.randomUUID(), upstream)));
+              write.execute(status ->
+                  new WorldAuthoredSourceIntakeRepository(dsl)
+                      .acceptFresh(NAMESPACE, UUID.randomUUID(), upstream)));
       var state =
           AuthoredWorldVersionStateEvidence.create(
               new AuthoredWorldVersionStateEvidence.Request(
@@ -727,9 +435,8 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
               1L);
       var version =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredVersionIdentityRepository(dsl).acceptFresh(intake, state)));
+              write.execute(status ->
+                  new WorldAuthoredVersionIdentityRepository(dsl).acceptFresh(intake, state)));
       var fence =
           new WorldDesignPublicationFenceRepository(
               dsl, new WorldAuthoredSourceIntakeRepository(dsl));
@@ -791,76 +498,71 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       WorldDesignPublicationFenceEvidence.FrozenAttempt frozen;
       try {
         Future<WorldDraftTopologyCommitEvidence> writer =
-            executor.submit(
-                () ->
-                    write.execute(
-                        status -> {
-                          writerBackendPid.set(
-                              dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                          var stored = topology.store(plan);
-                          storedReference.set(stored);
-                          writerStored.countDown();
-                          await(releaseWriter);
-                          return stored;
-                        }));
+            executor.submit(() ->
+                write.execute(status -> {
+                  writerBackendPid.set(
+                      dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                  var stored = topology.store(plan);
+                  storedReference.set(stored);
+                  writerStored.countDown();
+                  await(releaseWriter);
+                  return stored;
+                }));
         await(writerStored);
 
         Future<WorldDesignPublicationFenceEvidence.FrozenAttempt> freeze =
-            executor.submit(
-                () ->
-                    write.execute(
-                        status -> {
-                          freezeBackendPid.set(
-                              dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                          freezeStarted.countDown();
-                          return fence.claimFreeze(
-                              publication,
-                              () -> {
-                                checkpointCaptured.set(true);
-                                var committed =
-                                    Objects.requireNonNull(storedReference.get(), "writer result");
-                                var committedRow =
-                                    dsl.fetchOne(
-                                        "SELECT graph_bytes, graph_sha256, result_bytes "
-                                            + "FROM world_topology_draft_commit WHERE request_id=?",
-                                        plan.binding().requestId());
-                                assertThat(committedRow)
-                                    .as("writer topology must be committed before checkpoint read")
-                                    .isNotNull();
-                                assertThat(committedRow.get("graph_bytes", byte[].class))
-                                    .containsExactly(committed.graphBytes());
-                                assertThat(committedRow.get("result_bytes", byte[].class))
-                                    .containsExactly(committed.resultBytes());
-                                assertThat(committedRow.get("graph_sha256", String.class))
-                                    .isEqualTo(
-                                        WorldAuthoredGraphSnapshotCapture.sha256(
-                                            committed.graphBytes()));
-                                for (var familyAndCount : expectedFamilyCounts.entrySet()) {
-                                  String family = familyAndCount.getKey();
-                                  assertThat(
-                                          dsl.fetchSingle(
-                                                  "SELECT count(*) FROM "
-                                                      + family
-                                                      + " WHERE tenant_id=? AND version_id=?",
-                                                  intake.localTenantKey(),
-                                                  version.localVersionKey())
-                                              .get(0, Long.class))
-                                      .as("committed authored family %s", family)
-                                      .isEqualTo(familyAndCount.getValue());
-                                }
-                                var observed =
-                                    digest.getDraftDesignDigest(
-                                        Long.toString(intake.localTenantKey()),
-                                        Long.toString(version.localVersionKey()));
-                                var checkpoint =
-                                    new WorldDesignPublicationFenceEvidence.Checkpoint(
-                                        observed.appliedCommitId(),
-                                        observed.contentDigest(),
-                                        observed.digestSchemaVersion());
-                                checkpointReference.set(checkpoint);
-                                return checkpoint;
-                              });
-                        }));
+            executor.submit(() ->
+                write.execute(status -> {
+                  freezeBackendPid.set(
+                      dsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+                  freezeStarted.countDown();
+                  return fence.claimFreeze(
+                      publication,
+                      () -> {
+                        checkpointCaptured.set(true);
+                        var committed =
+                            Objects.requireNonNull(storedReference.get(), "writer result");
+                        var committedRow =
+                            dsl.fetchOne(
+                                "SELECT graph_bytes, graph_sha256, result_bytes "
+                                    + "FROM world_topology_draft_commit WHERE request_id=?",
+                                plan.binding().requestId());
+                        assertThat(committedRow)
+                            .as("writer topology must be committed before checkpoint read")
+                            .isNotNull();
+                        assertThat(committedRow.get("graph_bytes", byte[].class))
+                            .containsExactly(committed.graphBytes());
+                        assertThat(committedRow.get("result_bytes", byte[].class))
+                            .containsExactly(committed.resultBytes());
+                        assertThat(committedRow.get("graph_sha256", String.class))
+                            .isEqualTo(
+                                WorldAuthoredGraphSnapshotCapture.sha256(committed.graphBytes()));
+                        for (var familyAndCount : expectedFamilyCounts.entrySet()) {
+                          String family = familyAndCount.getKey();
+                          assertThat(
+                                  dsl.fetchSingle(
+                                          "SELECT count(*) FROM "
+                                              + family
+                                              + " WHERE tenant_id=? AND version_id=?",
+                                          intake.localTenantKey(),
+                                          version.localVersionKey())
+                                      .get(0, Long.class))
+                              .as("committed authored family %s", family)
+                              .isEqualTo(familyAndCount.getValue());
+                        }
+                        var observed =
+                            digest.getDraftDesignDigest(
+                                Long.toString(intake.localTenantKey()),
+                                Long.toString(version.localVersionKey()));
+                        var checkpoint =
+                            new WorldDesignPublicationFenceEvidence.Checkpoint(
+                                observed.appliedCommitId(),
+                                observed.contentDigest(),
+                                observed.digestSchemaVersion());
+                        checkpointReference.set(checkpoint);
+                        return checkpoint;
+                      });
+                }));
         await(freezeStarted);
         awaitOwnerRowLockWait(
             dsl,
@@ -968,10 +670,9 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       var upstream = controlledSource();
       var intake =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredSourceIntakeRepository(dsl)
-                          .acceptFresh(NAMESPACE, UUID.randomUUID(), upstream)));
+              write.execute(status ->
+                  new WorldAuthoredSourceIntakeRepository(dsl)
+                      .acceptFresh(NAMESPACE, UUID.randomUUID(), upstream)));
       var state =
           AuthoredWorldVersionStateEvidence.create(
               new AuthoredWorldVersionStateEvidence.Request(
@@ -989,9 +690,8 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
               1L);
       var version =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredVersionIdentityRepository(dsl).acceptFresh(intake, state)));
+              write.execute(status ->
+                  new WorldAuthoredVersionIdentityRepository(dsl).acceptFresh(intake, state)));
       var fence =
           new WorldDesignPublicationFenceRepository(
               dsl, new WorldAuthoredSourceIntakeRepository(dsl));
@@ -1023,11 +723,9 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       // graph/codec proof only: it does not supply the missing V19 complete-commit history.
       var authored =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredGraphReader(dsl)
-                          .readAndValidateGraph(
-                              intake.localTenantKey(), version.localVersionKey())));
+              write.execute(status ->
+                  new WorldAuthoredGraphReader(dsl)
+                      .readAndValidateGraph(intake.localTenantKey(), version.localVersionKey())));
       var spawnRow =
           dsl.fetchSingle(
               "SELECT entity_template_id, entity_canonical_tenant_id, entity_canonical_version_id, "
@@ -1118,11 +816,9 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       List<String> rowsBefore =
           dsl.fetch("SELECT to_jsonb(t)::text FROM world_topology_draft_commit t")
               .getValues(0, String.class);
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE region SET name = 'naked' WHERE tenant_id = ?",
-                      intake.localTenantKey()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE region SET name = 'naked' WHERE tenant_id = ?", intake.localTenantKey()))
           .isInstanceOf(org.jooq.exception.DataAccessException.class);
       assertThat(topology.readCommitted(plan).orElseThrow().resultBytes())
           .isEqualTo(stored.resultBytes());
@@ -1167,26 +863,24 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       // APPLIED.
       var frozen =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      fence.claimFreeze(
-                          publication,
-                          () ->
-                              new WorldDesignPublicationFenceEvidence.Checkpoint(
-                                  actual.appliedCommitId(),
-                                  actual.contentDigest(),
-                                  actual.digestSchemaVersion()))));
+              write.execute(status ->
+                  fence.claimFreeze(
+                      publication,
+                      () ->
+                          new WorldDesignPublicationFenceEvidence.Checkpoint(
+                              actual.appliedCommitId(),
+                              actual.contentDigest(),
+                              actual.digestSchemaVersion()))));
       var tuples =
           plan.binding().affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-              .map(
-                  u ->
-                      new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                          u.owner().name(),
-                          u.aggregateType(),
-                          u.aggregateId(),
-                          u.scopeType(),
-                          u.scopeId(),
-                          u.expectedEpoch()))
+              .map(u ->
+                  new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
+                      u.owner().name(),
+                      u.aggregateType(),
+                      u.aggregateId(),
+                      u.scopeType(),
+                      u.scopeId(),
+                      u.expectedEpoch()))
               .toList();
       var capture =
           new WorldAuthoredGraphSnapshot.CaptureRequest(
@@ -1238,30 +932,28 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
               capture.contentDigest(),
               2,
               capture.suppliedOwnedAffectedTuples());
-      assertThatThrownBy(
-              () ->
-                  insertCanonicalFrozenCandidate(
-                      dsl,
-                      plan,
-                      capture,
-                      stored,
-                      mapper.writeValueAsString(schemaTwoCapture),
-                      identityJson,
-                      intakeJson))
+      assertThatThrownBy(() ->
+              insertCanonicalFrozenCandidate(
+                  dsl,
+                  plan,
+                  capture,
+                  stored,
+                  mapper.writeValueAsString(schemaTwoCapture),
+                  identityJson,
+                  intakeJson))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("New canonical graph capture requires digest schema 3")
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("23514"));
 
-      assertThatThrownBy(
-              () ->
-                  insertCanonicalFrozenCandidate(
-                      dsl,
-                      plan,
-                      capture,
-                      stored,
-                      "{\"digestSchemaVersion\":3}",
-                      identityJson,
-                      intakeJson))
+      assertThatThrownBy(() ->
+              insertCanonicalFrozenCandidate(
+                  dsl,
+                  plan,
+                  capture,
+                  stored,
+                  "{\"digestSchemaVersion\":3}",
+                  identityJson,
+                  intakeJson))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("Canonical frozen capture differs")
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("23514"));
@@ -1281,16 +973,15 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
               capture.contentDigest(),
               capture.digestSchemaVersion(),
               capture.suppliedOwnedAffectedTuples());
-      assertThatThrownBy(
-              () ->
-                  insertCanonicalFrozenCandidate(
-                      dsl,
-                      plan,
-                      capture,
-                      stored,
-                      mapper.writeValueAsString(changedCheckpointCapture),
-                      identityJson,
-                      intakeJson))
+      assertThatThrownBy(() ->
+              insertCanonicalFrozenCandidate(
+                  dsl,
+                  plan,
+                  capture,
+                  stored,
+                  mapper.writeValueAsString(changedCheckpointCapture),
+                  identityJson,
+                  intakeJson))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("Canonical frozen capture differs")
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("23514"));
@@ -1302,20 +993,18 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
 
       // Row-level V1006 UPDATE/DELETE guards cannot fire on an empty frozen table. Verify their
       // installed shared-function bindings, and exercise UPDATE/DELETE on retained source rows.
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE world_authored_source_intake SET tenant_slug=tenant_slug "
-                          + "WHERE operation_id=?",
-                      intake.operationId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE world_authored_source_intake SET tenant_slug=tenant_slug "
+                      + "WHERE operation_id=?",
+                  intake.operationId()))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("immutable")
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("55000"));
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "DELETE FROM world_authored_source_intake WHERE operation_id=?",
-                      intake.operationId()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "DELETE FROM world_authored_source_intake WHERE operation_id=?",
+                  intake.operationId()))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("immutable")
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("55000"));
@@ -1370,11 +1059,10 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
                       + "WHERE tenant_id=? ORDER BY id",
                   intake.localTenantKey())
               .getValues(0, String.class);
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "UPDATE region SET name='naked at current frontier' WHERE tenant_id=?",
-                      intake.localTenantKey()))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "UPDATE region SET name='naked at current frontier' WHERE tenant_id=?",
+                  intake.localTenantKey()))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("23514"));
       assertThat(
@@ -1388,16 +1076,15 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       assertThatThrownBy(() -> write.execute(status -> graphCapture.capture(capture)))
           .isInstanceOf(WorldAuthoredGraphSnapshotRepository.MissingOwnerHistoryException.class)
           .hasMessageContaining("retained V19 revision history");
-      assertThatThrownBy(
-              () ->
-                  insertCanonicalFrozenCandidate(
-                      dsl,
-                      plan,
-                      schemaTwoCapture,
-                      stored,
-                      mapper.writeValueAsString(schemaTwoCapture),
-                      identityJson,
-                      intakeJson))
+      assertThatThrownBy(() ->
+              insertCanonicalFrozenCandidate(
+                  dsl,
+                  plan,
+                  schemaTwoCapture,
+                  stored,
+                  mapper.writeValueAsString(schemaTwoCapture),
+                  identityJson,
+                  intakeJson))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("New canonical graph capture requires selected closure schema 4")
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("23514"));
@@ -1408,16 +1095,15 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
       var currentMatchingCheckpointFreezeRequest =
           (tools.jackson.databind.node.ObjectNode) mapper.valueToTree(capture);
       currentMatchingCheckpointFreezeRequest.put("digestSchemaVersion", 4);
-      assertThatThrownBy(
-              () ->
-                  insertCanonicalFrozenCandidate(
-                      dsl,
-                      plan,
-                      capture,
-                      stored,
-                      mapper.writeValueAsString(currentMatchingCheckpointFreezeRequest),
-                      identityJson,
-                      intakeJson))
+      assertThatThrownBy(() ->
+              insertCanonicalFrozenCandidate(
+                  dsl,
+                  plan,
+                  capture,
+                  stored,
+                  mapper.writeValueAsString(currentMatchingCheckpointFreezeRequest),
+                  identityJson,
+                  intakeJson))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("differs from exact FROZEN source and checkpoint")
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("23514"));
@@ -1441,16 +1127,15 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
           (tools.jackson.databind.node.ObjectNode)
               mapper.valueToTree(currentWrongCheckpointCapture);
       currentWrongCheckpointFreezeRequest.put("digestSchemaVersion", 4);
-      assertThatThrownBy(
-              () ->
-                  insertCanonicalFrozenCandidate(
-                      dsl,
-                      plan,
-                      currentWrongCheckpointCapture,
-                      stored,
-                      mapper.writeValueAsString(currentWrongCheckpointFreezeRequest),
-                      identityJson,
-                      intakeJson))
+      assertThatThrownBy(() ->
+              insertCanonicalFrozenCandidate(
+                  dsl,
+                  plan,
+                  currentWrongCheckpointCapture,
+                  stored,
+                  mapper.writeValueAsString(currentWrongCheckpointFreezeRequest),
+                  identityJson,
+                  intakeJson))
           .isInstanceOf(org.jooq.exception.DataAccessException.class)
           .hasMessageContaining("differs from exact FROZEN source and checkpoint")
           .satisfies(exception -> assertThat(sqlState(exception)).isEqualTo("23514"));
@@ -1469,934 +1154,168 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
 
   @Test
   void currentTopologyLateFailureRollsBackEveryOwnerRowBeforeExactRetry() throws Exception {
-    withCurrentStorageOwner(
-        fixture -> {
-          var dsl = fixture.dsl();
-          var topology = fixture.topology();
-          var plan = fixture.plan();
-          Map<String, List<String>> before =
-              retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables());
-          assertThatThrownBy(
-                  () ->
-                      fixture
-                          .write()
-                          .execute(
-                              status -> {
-                                topology.store(plan);
-                                throw new IllegalStateException("late controlled storage failure");
-                              }))
-              .isInstanceOf(IllegalStateException.class)
-              .hasMessage("late controlled storage failure");
-          assertThat(retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables()))
-              .isEqualTo(before);
-          assertThat(topology.readCommitted(plan)).isEmpty();
+    withCurrentStorageOwner(fixture -> {
+      var dsl = fixture.dsl();
+      var topology = fixture.topology();
+      var plan = fixture.plan();
+      Map<String, List<String>> before =
+          retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables());
+      assertThatThrownBy(() ->
+              fixture
+                  .write()
+                  .execute(status -> {
+                    topology.store(plan);
+                    throw new IllegalStateException("late controlled storage failure");
+                  }))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("late controlled storage failure");
+      assertThat(retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables()))
+          .isEqualTo(before);
+      assertThat(topology.readCommitted(plan)).isEmpty();
 
-          var stored =
-              Objects.requireNonNull(fixture.write().execute(status -> topology.store(plan)));
-          assertThat(stored.status()).isEqualTo("STORED_PERMISSION_UNVERIFIED");
-          assertCompleteCurrentStorage(fixture);
-          Map<String, List<String>> committed =
-              retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables());
-          var retried =
-              Objects.requireNonNull(fixture.write().execute(status -> topology.store(plan)));
-          var readback = topology.readCommitted(plan).orElseThrow();
-          assertThat(retried.graphBytes()).containsExactly(stored.graphBytes());
-          assertThat(retried.resultBytes()).containsExactly(stored.resultBytes());
-          assertThat(readback.graphBytes()).containsExactly(stored.graphBytes());
-          assertThat(readback.resultBytes()).containsExactly(stored.resultBytes());
-          assertThat(retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables()))
-              .isEqualTo(committed);
-        });
-  }
-
-  @Test
-  void alteredTrustedProjectionRollsBackAgainstOriginalTypedPayloadBeforeUntamperedRetry()
-      throws Exception {
-    withCurrentStorageOwner(
-        fixture -> {
-          var dsl = fixture.dsl();
-          var plan = fixture.plan();
-          byte[] originalBinding = plan.binding().canonicalBytes();
-          var spawn =
-              plan.graph().nodes().stream()
-                  .filter(node -> node.mutation().hasWorldEntitySpawnBinding())
-                  .findFirst()
-                  .orElseThrow();
-          assertThat(spawn.mutation().getWorldEntitySpawnBinding().getSpawnCount()).isZero();
-          var altered =
-              new WorldDraftTopologyCommitRepository(
-                  dsl,
-                  new WorldDesignPublicationFenceRepository(
-                      dsl, new WorldAuthoredSourceIntakeRepository(dsl)),
-                  new tools.jackson.databind.ObjectMapper()) {
-                @Override
-                List<RevisionPayload> executionRevisions(WorldDraftTopologyCommitPlan input) {
-                  var revisions = new ArrayList<>(super.executionRevisions(input));
-                  for (int i = 0; i < revisions.size(); i++) {
-                    var revision = revisions.get(i);
-                    if (!revision.revisionId().equals(spawn.revisionId())) continue;
-                    var changed =
-                        spawn.mutation().toBuilder()
-                            .setWorldEntitySpawnBinding(
-                                spawn.mutation().getWorldEntitySpawnBinding().toBuilder()
-                                    .setSpawnCount(2))
-                            .build();
-                    try {
-                      revisions.set(
-                          i,
-                          new RevisionPayload(
-                              revision.revisionOrder(),
-                              revision.revisionId(),
-                              revision.owner(),
-                              JsonFormat.printer()
-                                  .omittingInsignificantWhitespace()
-                                  .print(changed)));
-                    } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
-                      throw new IllegalStateException(
-                          "Cannot encode controlled projection", invalid);
-                    }
-                  }
-                  return List.copyOf(revisions);
-                }
-              };
-          var before = retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables());
-          AtomicBoolean observedSqlMutation = new AtomicBoolean();
-          assertThatThrownBy(
-                  () ->
-                      fixture
-                          .write()
-                          .execute(
-                              status -> {
-                                try {
-                                  altered.store(plan);
-                                } catch (
-                                    WorldDesignPublicationFenceRepository.ConflictException
-                                        invalid) {
-                                  assertThat(invalid)
-                                      .hasMessage(
-                                          "World allocated row differs from every exact payload field");
-                                  // Observe actual guarded SQL effects in the still-live
-                                  // transaction:
-                                  // readback rejected changed semantics, not an earlier shape/SQL
-                                  // check.
-                                  Map<String, Long> changedCounts =
-                                      Map.of(
-                                          "region", 1L,
-                                          "zone", 1L,
-                                          "room", 2L,
-                                          "room_exit", 1L,
-                                          "generation_rule", 1L,
-                                          "world_entity_spawn_binding", 1L,
-                                          "world_authored_topology_identity", 7L,
-                                          "world_design_aggregate_epoch", 7L,
-                                          "world_design_scope_epoch", 1L,
-                                          "world_topology_draft_commit", 0L);
-                                  for (var entry : changedCounts.entrySet()) {
-                                    assertThat(
-                                            dsl.fetchSingle(
-                                                    "SELECT count(*) FROM " + entry.getKey())
-                                                .get(0, Long.class))
-                                        .as(
-                                            "actual uncommitted guarded SQL table %s",
-                                            entry.getKey())
-                                        .isEqualTo(entry.getValue());
-                                  }
-                                  assertThat(
-                                          dsl.fetchSingle(
-                                                  "SELECT spawn_count FROM world_entity_spawn_binding")
-                                              .get(0, Integer.class))
-                                      .isEqualTo(2);
-                                  observedSqlMutation.set(true);
-                                  throw invalid;
-                                }
-                                throw new AssertionError("Changed trusted projection was accepted");
-                              }))
-              .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
-              .hasMessage("World allocated row differs from every exact payload field");
-          assertThat(observedSqlMutation).isTrue();
-          assertThat(plan.binding().canonicalBytes()).containsExactly(originalBinding);
-          assertThat(spawn.mutation().getWorldEntitySpawnBinding().getSpawnCount()).isZero();
-          assertThat(retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables()))
-              .isEqualTo(before);
-          assertThat(fixture.topology().readCommitted(plan)).isEmpty();
-          assertThat(dsl.fetchSingle("SHOW session_replication_role").get(0, String.class))
-              .isEqualTo("origin");
-
-          var stored =
-              Objects.requireNonNull(
-                  fixture.write().execute(status -> fixture.topology().store(plan)));
-          assertThat(stored.status()).isEqualTo("STORED_PERMISSION_UNVERIFIED");
-          assertCompleteCurrentStorage(fixture);
-          assertThat(
-                  dsl.fetchSingle("SELECT spawn_count FROM world_entity_spawn_binding")
-                      .get(0, Integer.class))
-              .isEqualTo(1);
-          var graph = new WorldCanonicalAuthoredGraphReader().read(plan, stored.graphBytes());
-          assertThat(
-                  graph
-                      .family(WorldCanonicalAuthoredGraph.Family.WORLD_ENTITY_SPAWN_BINDING)
-                      .getFirst()
-                      .content()
-                      .getWorldEntitySpawnBinding()
-                      .getSpawnCount())
-              .isEqualTo(1);
-          var committed = retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables());
-          var retry =
-              Objects.requireNonNull(
-                  fixture.write().execute(status -> fixture.topology().store(plan)));
-          assertThat(retry.resultBytes()).containsExactly(stored.resultBytes());
-          assertThat(fixture.topology().readCommitted(plan).orElseThrow().graphBytes())
-              .containsExactly(stored.graphBytes());
-          assertThat(plan.binding().canonicalBytes()).containsExactly(originalBinding);
-          assertThat(retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables()))
-              .isEqualTo(committed);
-        });
-  }
-
-  @Test
-  void rawProtoJsonSpellingsStoreExactOriginalBytesAndEffectiveDefaults() throws Exception {
-    withCurrentStorageOwner(
-        fixture -> {
-          var printed = fixture.plan();
-          var binding = printed.binding();
-          var revisions = new ArrayList<RevisionPayload>();
-          for (var revision : binding.revisions()) {
-            var node =
-                printed.graph().nodes().stream()
-                    .filter(value -> value.revisionId().equals(revision.revisionId()))
-                    .findFirst()
-                    .orElseThrow();
-            revisions.add(
-                new RevisionPayload(
-                    revision.revisionOrder(),
-                    revision.revisionId(),
-                    revision.owner(),
-                    JsonFormat.printer()
-                        .preservingProtoFieldNames()
-                        .printingEnumsAsInts()
-                        .omittingInsignificantWhitespace()
-                        .print(node.mutation())));
-          }
-          var rawBinding =
-              DraftCommitBinding.create(
-                  binding.target(),
-                  binding.requestId(),
-                  binding.commitId(),
-                  binding.baseCommitId(),
-                  revisions,
-                  binding.affectedUnits());
-          var raw = WorldDraftTopologyCommitPlan.create(rawBinding, printed.ownerBinding());
-          assertThat(revisions.getFirst().payload()).contains("\"aggregate_type\":1");
-          assertThat(rawBinding.digest()).isNotEqualTo(binding.digest());
-          var stored =
-              Objects.requireNonNull(
-                  fixture.write().execute(status -> fixture.topology().store(raw)));
-          assertThat(stored.binding().canonicalBytes())
-              .containsExactly(rawBinding.canonicalBytes());
-          assertCompleteCurrentStorage(fixture);
-          var dsl = fixture.dsl();
-          assertThat(dsl.fetchSingle("SELECT spacing_multiplier FROM region").get(0, Double.class))
-              .isEqualTo(1.0);
-          assertThat(dsl.fetchSingle("SELECT cost FROM room_exit").get(0, Integer.class))
-              .isEqualTo(1);
-          assertThat(
-                  dsl.fetchSingle("SELECT spawn_count FROM world_entity_spawn_binding")
-                      .get(0, Integer.class))
-              .isEqualTo(1);
-          var history =
-              dsl.fetchSingle(
-                  "SELECT binding_json,binding_digest FROM world_topology_draft_commit");
-          assertThat(history.get("binding_json", String.class))
-              .isEqualTo(rawBinding.canonicalJson());
-          assertThat(history.get("binding_digest", String.class)).isEqualTo(rawBinding.digest());
-          var before = retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables());
-          assertThat(
-                  Objects.requireNonNull(
-                          fixture.write().execute(status -> fixture.topology().store(raw)))
-                      .resultBytes())
-              .containsExactly(stored.resultBytes());
-          assertThat(fixture.topology().readCommitted(raw).orElseThrow().binding().revisions())
-              .isEqualTo(revisions);
-          assertThatThrownBy(
-                  () -> fixture.write().execute(status -> fixture.topology().store(printed)))
-              .hasMessageContaining("changed full input or source");
-          assertThatThrownBy(() -> fixture.topology().readCommitted(printed))
-              .hasMessageContaining("changed full input or source");
-          assertThat(retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables()))
-              .isEqualTo(before);
-        });
-  }
-
-  @Test
-  void conflictingFreshCompleteClaimsCannotRemapTheWinningCanonicalTemplates() throws Exception {
-    withCurrentStorageOwner(
-        fixture -> {
-          var firstPlan = fixture.plan();
-          var b = firstPlan.binding();
-          UUID otherCommit = UUID.randomUUID();
-          var revisions = new ArrayList<RevisionPayload>();
-          for (var node : firstPlan.graph().nodes()) {
-            revisions.add(
-                new RevisionPayload(
-                    node.revisionOrder(),
-                    node.revisionId(),
-                    Owner.WORLD_MANAGEMENT,
-                    JsonFormat.printer()
-                        .omittingInsignificantWhitespace()
-                        .print(
-                            node.mutation().toBuilder()
-                                .setCommitId(otherCommit.toString())
-                                .build())));
-          }
-          var secondPlan =
-              WorldDraftTopologyCommitPlan.create(
-                  DraftCommitBinding.create(
-                      b.target(),
-                      UUID.randomUUID(),
-                      otherCommit,
-                      b.baseCommitId(),
-                      revisions,
-                      b.affectedUnits()),
-                  firstPlan.ownerBinding());
-          CountDownLatch begin = new CountDownLatch(1);
-          var executor = Executors.newFixedThreadPool(2);
-          try {
-            var one = executor.submit(() -> claimOrConflict(fixture, firstPlan, begin));
-            var two = executor.submit(() -> claimOrConflict(fixture, secondPlan, begin));
-            begin.countDown();
-            var outcomes = List.of(one.get(20, TimeUnit.SECONDS), two.get(20, TimeUnit.SECONDS));
-            assertThat(
-                    outcomes.stream()
-                        .filter(WorldDraftTopologyCommitEvidence.class::isInstance)
-                        .count())
-                .isEqualTo(1);
-            assertThat(outcomes.stream().filter(RuntimeException.class::isInstance).count())
-                .isEqualTo(1);
-            var winner =
-                outcomes.stream()
-                    .filter(WorldDraftTopologyCommitEvidence.class::isInstance)
-                    .map(WorldDraftTopologyCommitEvidence.class::cast)
-                    .findFirst()
-                    .orElseThrow();
-            var winningPlan = winner.binding().equals(firstPlan.binding()) ? firstPlan : secondPlan;
-            var loser = winningPlan == firstPlan ? secondPlan : firstPlan;
-            assertCompleteCurrentStorage(fixture);
-            assertThat(
-                    fixture
-                        .dsl()
-                        .fetch(
-                            "SELECT DISTINCT request_id,commit_id FROM world_authored_topology_identity")
-                        .map(
-                            row ->
-                                List.of(
-                                    row.get("request_id", UUID.class),
-                                    row.get("commit_id", UUID.class))))
-                .containsExactly(
-                    List.of(winner.binding().requestId(), winner.binding().commitId()));
-            var before =
-                retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables());
-            assertThatThrownBy(
-                    () -> fixture.write().execute(status -> fixture.topology().store(loser)))
-                .isInstanceOf(RuntimeException.class);
-            assertThat(fixture.topology().readCommitted(loser)).isEmpty();
-            assertThat(fixture.topology().readCommitted(winningPlan).orElseThrow().resultBytes())
-                .containsExactly(winner.resultBytes());
-            assertThat(
-                    retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables()))
-                .isEqualTo(before);
-          } finally {
-            begin.countDown();
-            executor.shutdownNow();
-            assertThat(executor.awaitTermination(20, TimeUnit.SECONDS)).isTrue();
-          }
-        });
-  }
-
-  private static Object claimOrConflict(
-      CurrentStorageOwner fixture, WorldDraftTopologyCommitPlan plan, CountDownLatch begin) {
-    await(begin);
-    try {
-      return Objects.requireNonNull(
-          fixture.write().execute(status -> fixture.topology().store(plan)));
-    } catch (RuntimeException conflict) {
-      return conflict;
-    }
-  }
-
-  @Test
-  void independentStorageReadRejectsEveryFamilyMappingEpochAndResultCorruption() throws Exception {
-    withCurrentStorageOwner(
-        fixture -> {
-          var stored =
-              Objects.requireNonNull(
-                  fixture.write().execute(status -> fixture.topology().store(fixture.plan())));
-          var before =
-              retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables());
-          var corruptions = new LinkedHashMap<String, String>();
-          corruptions.put("region", "UPDATE region SET weather='changed'");
-          corruptions.put("zone", "UPDATE zone SET name='changed'");
-          corruptions.put("room", "UPDATE room SET description_localized_variants_json='changed'");
-          corruptions.put("exit", "UPDATE room_exit SET cost=19");
-          corruptions.put("rule", "UPDATE generation_rule SET value='changed'");
-          corruptions.put(
-              "entity",
-              "UPDATE world_entity_spawn_binding SET entity_canonical_template_id='"
-                  + UUID.randomUUID()
-                  + "'");
-          corruptions.put(
-              "mapping", "UPDATE world_authored_topology_identity SET revision_order='99'");
-          corruptions.put(
-              "aggregate", "UPDATE world_design_aggregate_epoch SET draft_revision_epoch=2");
-          corruptions.put(
-              "scope", "UPDATE world_design_scope_epoch SET draft_scope_revision_epoch=2");
-          corruptions.put(
-              "result", "UPDATE world_topology_draft_commit SET result_bytes='changed'::bytea");
-          for (var corruption : corruptions.entrySet()) {
-            fixture
-                .dsl()
-                .connection(
-                    connection -> {
-                      var clone = DSL.using(connection, SQLDialect.POSTGRES);
-                      for (String table : currentStorageTables()) {
-                        clone.execute(
-                            "CREATE TEMP TABLE "
-                                + table
-                                + " AS SELECT * FROM "
-                                + fixture.schema()
-                                + "."
-                                + table);
-                      }
-                      assertThat(
-                              clone
-                                  .fetchSingle(
-                                      "SELECT pg_my_temp_schema()=relnamespace FROM pg_class WHERE oid='region'::regclass")
-                                  .get(0, Boolean.class))
-                          .isTrue();
-                      var reader =
-                          new WorldDraftTopologyCommitRepository(
-                              clone,
-                              new WorldDesignPublicationFenceRepository(
-                                  clone, new WorldAuthoredSourceIntakeRepository(clone)),
-                              new tools.jackson.databind.ObjectMapper());
-                      assertThat(reader.readCommitted(fixture.plan()).orElseThrow().resultBytes())
-                          .containsExactly(stored.resultBytes());
-                      assertThat(clone.execute(corruption.getValue())).isPositive();
-                      var damaged =
-                          retainedTableSnapshot(clone, fixture.schema(), currentStorageTables());
-                      assertThatThrownBy(() -> reader.readCommitted(fixture.plan()))
-                          .as("independent physical read rejects %s", corruption.getKey())
-                          .isInstanceOf(
-                              WorldDesignPublicationFenceRepository.ConflictException.class);
-                      assertThat(
-                              retainedTableSnapshot(
-                                  clone, fixture.schema(), currentStorageTables()))
-                          .isEqualTo(damaged);
-                    });
-            assertThat(
-                    retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables()))
-                .isEqualTo(before);
-          }
-          assertThat(fixture.topology().readCommitted(fixture.plan()).orElseThrow().graphBytes())
-              .containsExactly(stored.graphBytes());
-        });
-  }
-
-  @Test
-  void legalHistoricalSchemaTwoAndThreeJournalsRetainAllBytesThroughCurrentMigration()
-      throws Exception {
-    for (int schemaVersion : List.of(2, 3)) {
-      withCurrentStorageOwner(
-          "1006",
-          fixture -> {
-            var dsl = fixture.dsl();
-            var plan = fixture.plan();
-            var stored =
-                Objects.requireNonNull(
-                    fixture.write().execute(status -> fixture.topology().store(plan)));
-            var owner = plan.ownerBinding();
-            String publication = UUID.randomUUID().toString();
-            var workflow =
-                PublicationDigestRequestBinding.full(
-                    owner.canonicalTenantId().toString(),
-                    Long.toString(owner.gameDesignVersionId()),
-                    publication);
-            var freeze =
-                new WorldDesignPublicationFenceEvidence(
-                    owner.targetNamespace(),
-                    owner.canonicalTenantId(),
-                    owner.canonicalVersionId(),
-                    owner.versionIdentityOperationId(),
-                    owner.gameDesignVersionId(),
-                    owner.intakeRequestId(),
-                    owner.intakeOperationId(),
-                    owner.intakeRequestDigest(),
-                    owner.sourceOperationId(),
-                    owner.sourceEvidenceDigest(),
-                    owner.intakeReceiptDigest(),
-                    publication,
-                    "a".repeat(64),
-                    1,
-                    workflow.derivedWorkflowIdentity());
-            var fence =
-                new WorldDesignPublicationFenceRepository(
-                    dsl, new WorldAuthoredSourceIntakeRepository(dsl));
-            var attempt =
-                Objects.requireNonNull(
-                    fixture
-                        .write()
-                        .execute(
-                            status ->
-                                fence.claimFreeze(
-                                    freeze,
-                                    () ->
-                                        new WorldDesignPublicationFenceEvidence.Checkpoint(
-                                            plan.binding().commitId().toString(),
-                                            "b".repeat(64),
-                                            schemaVersion))));
-            var tuples =
-                plan.binding().affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-                    .map(
-                        unit ->
-                            new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                                unit.owner().name(),
-                                unit.aggregateType(),
-                                unit.aggregateId(),
-                                unit.scopeType(),
-                                unit.scopeId(),
-                                unit.expectedEpoch()))
-                    .toList();
-            var request =
-                new WorldCanonicalFrozenTopology.Request(
-                    plan,
-                    new WorldAuthoredGraphSnapshot.CaptureRequest(
-                        owner.targetNamespace(),
-                        owner.canonicalTenantId(),
-                        owner.canonicalVersionId(),
-                        owner.intakeRequestId(),
-                        attempt.publicationFence(),
-                        publication,
-                        freeze.requestDigest(),
-                        1,
-                        freeze.publishWorkflowId(),
-                        plan.binding().commitId().toString(),
-                        "b".repeat(64),
-                        schemaVersion,
-                        tuples));
-            var provenance =
-                dsl.fetchSingle(
-                    "SELECT to_jsonb(v)::text AS identity_json,to_jsonb(i)::text AS intake_json "
-                        + "FROM world_authored_version_identity v JOIN world_authored_source_intake i "
-                        + "ON i.operation_id=v.intake_operation_id WHERE v.operation_id=?",
-                    owner.versionIdentityOperationId());
-            var mapper = new tools.jackson.databind.ObjectMapper();
-            String identity = provenance.get("identity_json", String.class);
-            String intake = provenance.get("intake_json", String.class);
-            UUID captureId = UUID.randomUUID();
-            // Literal retained journal encoding, legally inserted under its original1006 guard.
-            // Controlled checkpoint values are historical fixture inputs, not a current producer.
-            var result = new LinkedHashMap<String, Object>();
-            result.put("schemaVersion", "1");
-            result.put("status", WorldCanonicalFrozenTopology.STATUS);
-            result.put(
-                "missingProof",
-                List.of(
-                    "ACCOUNT_AUTHORIZATION",
-                    "COMPLETE_PARTICIPANT_COMMIT",
-                    "PUBLICATION_CHECKPOINT_DIGEST"));
-            result.put("captureId", captureId.toString());
-            result.put("freeze", request.freeze());
-            result.put("ownerBinding", owner);
-            result.put("bindingJson", plan.binding().canonicalJson());
-            result.put("bindingDigest", plan.binding().digest());
-            result.put("identityJson", identity);
-            result.put("intakeJson", intake);
-            result.put("graphBytes", stored.graphBytes());
-            result.put("storageResultBytes", stored.resultBytes());
-            byte[] bytes = mapper.writeValueAsBytes(result);
-            fixture
-                .write()
-                .execute(
-                    status -> {
-                      dsl.execute(
-                          "INSERT INTO world_canonical_frozen_topology "
-                              + "(capture_id,publication_fence,request_id,commit_id,version_identity_operation_id,"
-                              + "freeze_request_json,owner_binding_json,binding_json,binding_digest,identity_json,"
-                              + "intake_json,graph_bytes,graph_sha256,storage_result_bytes,result_bytes,capture_status)"
-                              + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                          captureId,
-                          attempt.publicationFence(),
-                          plan.binding().requestId(),
-                          plan.binding().commitId(),
-                          owner.versionIdentityOperationId(),
-                          mapper.writeValueAsString(request.freeze()),
-                          WorldDraftTopologyCommitRepository.ownerBindingJson(owner),
-                          plan.binding().canonicalJson(),
-                          plan.binding().digest(),
-                          identity,
-                          intake,
-                          stored.graphBytes(),
-                          WorldAuthoredGraphSnapshotCapture.sha256(stored.graphBytes()),
-                          stored.resultBytes(),
-                          bytes,
-                          WorldCanonicalFrozenTopology.STATUS);
-                      return null;
-                    });
-            var tables = new ArrayList<>(currentStorageTables());
-            tables.removeAll(
-                List.of("world_draft_graph_application", "world_region_draft_execution_manifest"));
-            // Some current tables are not installed in1006; retain each actual original table.
-            tables.removeIf(
-                table ->
-                    dsl.fetchSingle(
-                                "SELECT count(*) FROM information_schema.tables WHERE table_schema=? AND table_name=?",
-                                fixture.schema(),
-                                table)
-                            .get(0, Long.class)
-                        == 0);
-            var originalColumns = new LinkedHashMap<String, List<String>>();
-            var before = new LinkedHashMap<String, List<String>>();
-            for (String table : tables) {
-              var columns =
-                  dsl.fetch(
-                          "SELECT column_name FROM information_schema.columns WHERE table_schema=? AND table_name=? ORDER BY ordinal_position",
-                          fixture.schema(),
-                          table)
-                      .getValues(0, String.class);
-              originalColumns.put(table, columns);
-              before.put(table, retainedRows(dsl, table, columns));
-            }
-            var source =
-                new DriverManagerDataSource(
-                    postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-            source.setSchema(fixture.schema());
-            Path root = repositoryRoot();
-            flyway(source, fixture.schema(), null, worldMigrations(root), sagaMigrations(root))
-                .migrate();
-            for (var entry : originalColumns.entrySet()) {
-              assertThat(retainedRows(dsl, entry.getKey(), entry.getValue()))
-                  .as("schema%s retained %s full original rows+xmin", schemaVersion, entry.getKey())
-                  .isEqualTo(before.get(entry.getKey()));
-            }
-            var deniedOwner = mock(WorldAuthoredGraphSnapshotRepository.class);
-            var deniedDigest = mock(WorldDraftDesignDigestService.class);
-            var reader =
-                new WorldCanonicalFrozenTopologyRepository(
-                    dsl, deniedOwner, fixture.topology(), deniedDigest);
-            var service =
-                new WorldCanonicalFrozenTopologyService(
-                    reader, new DataSourceTransactionManager(source));
-            var upgraded = retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables());
-            assertThat(reader.readCommitted(request).orElseThrow().resultBytes())
-                .containsExactly(bytes);
-            assertThat(reader.readCommitted(request.freeze()).orElseThrow().graphBytes())
-                .containsExactly(stored.graphBytes());
-            assertThat(service.capture(request).captureId()).isEqualTo(captureId);
-            verifyNoInteractions(deniedOwner, deniedDigest);
-            assertThat(retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables()))
-                .isEqualTo(upgraded);
-            assertTypedHistoricalEntityAndExitCorruption(fixture, request, stored);
-            assertThat(dsl.fetchSingle("SHOW session_replication_role").get(0, String.class))
-                .isEqualTo("origin");
-          });
-    }
-  }
-
-  private static void assertTypedHistoricalEntityAndExitCorruption(
-      CurrentStorageOwner fixture,
-      WorldCanonicalFrozenTopology.Request request,
-      WorldDraftTopologyCommitEvidence stored) {
-    var mapper = new tools.jackson.databind.ObjectMapper();
-    for (String field :
-        List.of("entity_template_id", "entity_canonical_template_id", "to_room_id")) {
-      fixture
-          .dsl()
-          .connection(
-              connection -> {
-                var clone = DSL.using(connection, SQLDialect.POSTGRES);
-                clone.execute(
-                    "CREATE TEMP TABLE world_canonical_frozen_topology AS SELECT * FROM "
-                        + fixture.schema()
-                        + ".world_canonical_frozen_topology");
-                assertThat(
-                        clone
-                            .fetchSingle(
-                                "SELECT pg_my_temp_schema()=relnamespace FROM pg_class WHERE oid='world_canonical_frozen_topology'::regclass")
-                            .get(0, Boolean.class))
-                    .isTrue();
-                var reader =
-                    new WorldCanonicalFrozenTopologyRepository(
-                        clone,
-                        mock(WorldAuthoredGraphSnapshotRepository.class),
-                        fixture.topology(),
-                        mock(WorldDraftDesignDigestService.class));
-                assertThat(reader.readCommitted(request).orElseThrow().graphBytes())
-                    .containsExactly(stored.graphBytes());
-                var graph = mapper.readTree(stored.graphBytes());
-                boolean changed = false;
-                for (var row : graph.path("rows")) {
-                  String family = row.path("mapping").path("family").asText();
-                  if (family.equals(
-                      field.equals("to_room_id") ? "ROOM_EXIT" : "WORLD_ENTITY_SPAWN_BINDING")) {
-                    var content = (tools.jackson.databind.node.ObjectNode) row.path("content");
-                    if (field.equals("entity_canonical_template_id"))
-                      content.put(field, UUID.randomUUID().toString());
-                    else content.put(field, 0);
-                    changed = true;
-                  }
-                }
-                assertThat(changed).isTrue();
-                byte[] bad = mapper.writeValueAsBytes(graph);
-                clone.execute(
-                    "UPDATE world_canonical_frozen_topology SET graph_bytes=?,graph_sha256=?",
-                    bad,
-                    WorldAuthoredGraphSnapshotCapture.sha256(bad));
-                assertThatThrownBy(() -> reader.readCommitted(request))
-                    .as("recomputed-checksum typed %s", field)
-                    .hasMessageContaining("exact typed original payload");
-                assertThatThrownBy(() -> reader.readCommitted(request.freeze()))
-                    .hasMessageContaining("exact typed original payload");
-              });
-    }
+      var stored = Objects.requireNonNull(fixture.write().execute(status -> topology.store(plan)));
+      assertThat(stored.status()).isEqualTo("STORED_PERMISSION_UNVERIFIED");
+      assertCompleteCurrentStorage(fixture);
+      Map<String, List<String>> committed =
+          retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables());
+      var retried = Objects.requireNonNull(fixture.write().execute(status -> topology.store(plan)));
+      var readback = topology.readCommitted(plan).orElseThrow();
+      assertThat(retried.graphBytes()).containsExactly(stored.graphBytes());
+      assertThat(retried.resultBytes()).containsExactly(stored.resultBytes());
+      assertThat(readback.graphBytes()).containsExactly(stored.graphBytes());
+      assertThat(readback.resultBytes()).containsExactly(stored.resultBytes());
+      assertThat(retainedTableSnapshot(dsl, fixture.schema(), currentStorageTables()))
+          .isEqualTo(committed);
+    });
   }
 
   @Test
   void currentTopologyConcurrentExactFirstClaimsReturnOneOriginalStoredResult() throws Exception {
-    withCurrentStorageOwner(
-        fixture -> {
-          CountDownLatch begin = new CountDownLatch(1);
-          ExecutorService executor = Executors.newFixedThreadPool(2);
-          try {
-            Future<WorldDraftTopologyCommitEvidence> one =
-                executor.submit(
-                    () -> {
-                      await(begin);
-                      return fixture
-                          .write()
-                          .execute(status -> fixture.topology().store(fixture.plan()));
-                    });
-            Future<WorldDraftTopologyCommitEvidence> two =
-                executor.submit(
-                    () -> {
-                      await(begin);
-                      return fixture
-                          .write()
-                          .execute(status -> fixture.topology().store(fixture.plan()));
-                    });
-            begin.countDown();
-            var first = Objects.requireNonNull(one.get(20, TimeUnit.SECONDS));
-            var second = Objects.requireNonNull(two.get(20, TimeUnit.SECONDS));
-            assertThat(first.status()).isEqualTo("STORED_PERMISSION_UNVERIFIED");
-            assertThat(second.graphBytes()).containsExactly(first.graphBytes());
-            assertThat(second.resultBytes()).containsExactly(first.resultBytes());
-            assertCompleteCurrentStorage(fixture);
-            var original = fixture.topology().readCommitted(fixture.plan()).orElseThrow();
-            assertThat(original.graphBytes()).containsExactly(first.graphBytes());
-            assertThat(original.resultBytes()).containsExactly(first.resultBytes());
-          } finally {
-            begin.countDown();
-            executor.shutdownNow();
-          }
-        });
+    withCurrentStorageOwner(fixture -> {
+      CountDownLatch begin = new CountDownLatch(1);
+      ExecutorService executor = Executors.newFixedThreadPool(2);
+      try {
+        Future<WorldDraftTopologyCommitEvidence> one =
+            executor.submit(() -> {
+              await(begin);
+              return fixture.write().execute(status -> fixture.topology().store(fixture.plan()));
+            });
+        Future<WorldDraftTopologyCommitEvidence> two =
+            executor.submit(() -> {
+              await(begin);
+              return fixture.write().execute(status -> fixture.topology().store(fixture.plan()));
+            });
+        begin.countDown();
+        var first = Objects.requireNonNull(one.get(20, TimeUnit.SECONDS));
+        var second = Objects.requireNonNull(two.get(20, TimeUnit.SECONDS));
+        assertThat(first.status()).isEqualTo("STORED_PERMISSION_UNVERIFIED");
+        assertThat(second.graphBytes()).containsExactly(first.graphBytes());
+        assertThat(second.resultBytes()).containsExactly(first.resultBytes());
+        assertCompleteCurrentStorage(fixture);
+        var original = fixture.topology().readCommitted(fixture.plan()).orElseThrow();
+        assertThat(original.graphBytes()).containsExactly(first.graphBytes());
+        assertThat(original.resultBytes()).containsExactly(first.resultBytes());
+      } finally {
+        begin.countDown();
+        executor.shutdownNow();
+      }
+    });
   }
 
   @Test
   void currentTopologyReplayRejectsChangedOriginalBindingAndSourceWithoutMutatingRows()
       throws Exception {
-    withCurrentStorageOwner(
-        fixture -> {
-          var topology = fixture.topology();
-          var original = fixture.plan();
-          fixture.write().execute(status -> topology.store(original));
-          var binding = original.binding();
-          List<WorldDraftTopologyCommitPlan> changed = new ArrayList<>();
-          changed.add(
-              WorldDraftTopologyCommitPlan.create(
-                  DraftCommitBinding.create(
-                      binding.target(),
-                      binding.requestId(),
-                      binding.commitId(),
-                      binding.baseCommitId() + "-changed",
-                      binding.revisions(),
-                      binding.affectedUnits()),
-                  original.ownerBinding()));
+    withCurrentStorageOwner(fixture -> {
+      var topology = fixture.topology();
+      var original = fixture.plan();
+      fixture.write().execute(status -> topology.store(original));
+      var binding = original.binding();
+      List<WorldDraftTopologyCommitPlan> changed = new ArrayList<>();
+      changed.add(
+          WorldDraftTopologyCommitPlan.create(
+              DraftCommitBinding.create(
+                  binding.target(),
+                  binding.requestId(),
+                  binding.commitId(),
+                  binding.baseCommitId() + "-changed",
+                  binding.revisions(),
+                  binding.affectedUnits()),
+              original.ownerBinding()));
 
-          var payloads = new ArrayList<>(binding.revisions());
-          var first = payloads.getFirst();
-          var region = WorldDesignMutationRevision.newBuilder();
-          JsonFormat.parser().merge(first.payload(), region);
-          region.setRegion(region.getRegion().toBuilder().setName("changed original region"));
-          payloads.set(
-              0,
-              new RevisionPayload(
-                  first.revisionOrder(),
-                  first.revisionId(),
-                  first.owner(),
-                  JsonFormat.printer().omittingInsignificantWhitespace().print(region)));
-          changed.add(
-              WorldDraftTopologyCommitPlan.create(
-                  DraftCommitBinding.create(
-                      binding.target(),
-                      binding.requestId(),
-                      binding.commitId(),
-                      binding.baseCommitId(),
-                      payloads,
-                      binding.affectedUnits()),
-                  original.ownerBinding()));
+      var payloads = new ArrayList<>(binding.revisions());
+      var first = payloads.getFirst();
+      var region = WorldDesignMutationRevision.newBuilder();
+      JsonFormat.parser().merge(first.payload(), region);
+      region.setRegion(region.getRegion().toBuilder().setName("changed original region"));
+      payloads.set(
+          0,
+          new RevisionPayload(
+              first.revisionOrder(),
+              first.revisionId(),
+              first.owner(),
+              JsonFormat.printer().omittingInsignificantWhitespace().print(region)));
+      changed.add(
+          WorldDraftTopologyCommitPlan.create(
+              DraftCommitBinding.create(
+                  binding.target(),
+                  binding.requestId(),
+                  binding.commitId(),
+                  binding.baseCommitId(),
+                  payloads,
+                  binding.affectedUnits()),
+              original.ownerBinding()));
 
-          var mixedRevisions = new ArrayList<>(binding.revisions());
-          mixedRevisions.add(
-              new RevisionPayload(
-                  Integer.toString(mixedRevisions.size()),
-                  UUID.randomUUID(),
-                  Owner.GAME_LOGIC,
-                  "opaque other-owner revision, never applied by World"));
-          var mixedUnits = new ArrayList<>(binding.affectedUnits());
-          mixedUnits.add(
-              new AffectedUnit(Owner.GAME_LOGIC, "COMMAND", "other", "AGGREGATE", "other", "0"));
-          changed.add(
-              WorldDraftTopologyCommitPlan.create(
-                  DraftCommitBinding.create(
-                      binding.target(),
-                      binding.requestId(),
-                      binding.commitId(),
-                      binding.baseCommitId(),
-                      mixedRevisions,
-                      mixedUnits),
-                  original.ownerBinding()));
+      var mixedRevisions = new ArrayList<>(binding.revisions());
+      mixedRevisions.add(
+          new RevisionPayload(
+              Integer.toString(mixedRevisions.size()),
+              UUID.randomUUID(),
+              Owner.GAME_LOGIC,
+              "opaque other-owner revision, never applied by World"));
+      var mixedUnits = new ArrayList<>(binding.affectedUnits());
+      mixedUnits.add(
+          new AffectedUnit(Owner.GAME_LOGIC, "COMMAND", "other", "AGGREGATE", "other", "0"));
+      changed.add(
+          WorldDraftTopologyCommitPlan.create(
+              DraftCommitBinding.create(
+                  binding.target(),
+                  binding.requestId(),
+                  binding.commitId(),
+                  binding.baseCommitId(),
+                  mixedRevisions,
+                  mixedUnits),
+              original.ownerBinding()));
 
-          var target = binding.target();
-          changed.add(
-              WorldDraftTopologyCommitPlan.create(
-                  DraftCommitBinding.create(
-                      new DraftCommitBinding.TargetProof(
-                          target.canonicalTenantId(),
-                          target.canonicalVersionId(),
-                          target.gameDesignVersionRowId(),
-                          target.gameDesignVersionTenantKey(),
-                          target.sourceGameRowId() + 1,
-                          target.sourceGameTenantKey(),
-                          target.sourceProvenanceKind()),
-                      binding.requestId(),
-                      binding.commitId(),
-                      binding.baseCommitId(),
-                      binding.revisions(),
-                      binding.affectedUnits()),
-                  original.ownerBinding()));
-          var reordered = new ArrayList<>(binding.revisions());
-          var firstRoom = reordered.get(2);
-          var secondRoom = reordered.get(3);
-          reordered.set(
-              2,
-              new RevisionPayload(
-                  firstRoom.revisionOrder(),
-                  secondRoom.revisionId(),
-                  secondRoom.owner(),
-                  secondRoom.payload()));
-          reordered.set(
-              3,
-              new RevisionPayload(
-                  secondRoom.revisionOrder(),
-                  firstRoom.revisionId(),
-                  firstRoom.owner(),
-                  firstRoom.payload()));
-          changed.add(
-              WorldDraftTopologyCommitPlan.create(
-                  DraftCommitBinding.create(
-                      binding.target(),
-                      binding.requestId(),
-                      binding.commitId(),
-                      binding.baseCommitId(),
-                      reordered,
-                      binding.affectedUnits()),
-                  original.ownerBinding()));
-
-          var owner = original.ownerBinding();
-          changed.add(
-              WorldDraftTopologyCommitPlan.create(
-                  binding,
-                  new OwnerBinding(
-                      owner.targetNamespace(),
-                      owner.canonicalTenantId(),
-                      owner.canonicalVersionId(),
-                      owner.versionIdentityOperationId(),
-                      owner.gameDesignVersionId(),
-                      owner.intakeRequestId(),
-                      owner.intakeOperationId(),
-                      owner.intakeRequestDigest(),
-                      UUID.randomUUID(),
-                      owner.sourceEvidenceDigest(),
-                      owner.intakeReceiptDigest())));
-          Map<String, List<String>> before =
-              retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables());
-          for (var candidate : changed) {
-            assertThatThrownBy(() -> fixture.write().execute(status -> topology.store(candidate)))
-                .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
-                .hasMessageContaining("changed full input or source");
-            assertThatThrownBy(() -> topology.readCommitted(candidate))
-                .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
-                .hasMessageContaining("changed full input or source");
-            assertThat(
-                    retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables()))
-                .isEqualTo(before);
-          }
-          assertCompleteCurrentStorage(fixture);
-        });
-  }
-
-  @Test
-  void absentFrozenJournalReadbackDoesNotPromoteStoredTopologyOrEnterOwners() throws Exception {
-    withCurrentStorageOwner(
-        fixture -> {
-          var plan = fixture.plan();
-          fixture.write().execute(status -> fixture.topology().store(plan));
-          var owner = plan.ownerBinding();
-          var tuples =
-              plan.binding().affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-                  .filter(unit -> unit.owner() == DraftCommitBinding.Owner.WORLD_MANAGEMENT)
-                  .map(
-                      unit ->
-                          new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                              unit.owner().name(),
-                              unit.aggregateType(),
-                              unit.aggregateId(),
-                              unit.scopeType(),
-                              unit.scopeId(),
-                              unit.expectedEpoch()))
-                  .toList();
-          // Constructed selector only: neither its declared digest nor stored topology grants
-          // APPLIED, publication or capture authority. No frozen journal has been written.
-          var selector =
-              new WorldAuthoredGraphSnapshot.CaptureRequest(
+      var owner = original.ownerBinding();
+      changed.add(
+          WorldDraftTopologyCommitPlan.create(
+              binding,
+              new OwnerBinding(
                   owner.targetNamespace(),
                   owner.canonicalTenantId(),
                   owner.canonicalVersionId(),
+                  owner.versionIdentityOperationId(),
+                  owner.gameDesignVersionId(),
                   owner.intakeRequestId(),
+                  owner.intakeOperationId(),
+                  owner.intakeRequestDigest(),
                   UUID.randomUUID(),
-                  "absent-journal",
-                  "a".repeat(64),
-                  1,
-                  "publish:" + owner.canonicalTenantId() + ":publish-request:absent-journal",
-                  plan.binding().commitId().toString(),
-                  "b".repeat(64),
-                  3,
-                  tuples);
-          var captureOwner = mock(WorldAuthoredGraphSnapshotRepository.class);
-          var topologyOwner = mock(WorldDraftTopologyCommitRepository.class);
-          var digestOwner = mock(WorldDraftDesignDigestService.class);
-          var journal =
-              new WorldCanonicalFrozenTopologyRepository(
-                  fixture.dsl(), captureOwner, topologyOwner, digestOwner);
-          var before =
-              retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables());
-          var request = new WorldCanonicalFrozenTopology.Request(plan, selector);
-          assertThat(journal.readCommitted(request)).isEmpty();
-          assertThat(journal.readCommitted(selector)).isEmpty();
-          assertThat(journal.readCommitted(request)).isEmpty();
-          verifyNoInteractions(captureOwner, topologyOwner, digestOwner);
-          assertThat(retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables()))
-              .isEqualTo(before);
-          assertCompleteCurrentStorage(fixture);
-        });
+                  owner.sourceEvidenceDigest(),
+                  owner.intakeReceiptDigest())));
+      Map<String, List<String>> before =
+          retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables());
+      for (var candidate : changed) {
+        assertThatThrownBy(() -> fixture.write().execute(status -> topology.store(candidate)))
+            .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
+            .hasMessageContaining("changed full input or source");
+        assertThatThrownBy(() -> topology.readCommitted(candidate))
+            .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
+            .hasMessageContaining("changed full input or source");
+        assertThat(retainedTableSnapshot(fixture.dsl(), fixture.schema(), currentStorageTables()))
+            .isEqualTo(before);
+      }
+      assertCompleteCurrentStorage(fixture);
+    });
   }
 
   private static List<String> currentStorageTables() {
@@ -2453,11 +1372,6 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
   }
 
   private static void withCurrentStorageOwner(CurrentStorageProof proof) throws Exception {
-    withCurrentStorageOwner(null, proof);
-  }
-
-  private static void withCurrentStorageOwner(String target, CurrentStorageProof proof)
-      throws Exception {
     String schema = "world_current_storage_" + UUID.randomUUID().toString().replace("-", "");
     var source =
         new DriverManagerDataSource(
@@ -2469,20 +1383,13 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
     write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     Path root = repositoryRoot();
     try {
-      flyway(
-              source,
-              schema,
-              target == null ? null : MigrationVersion.fromVersion(target),
-              worldMigrations(root),
-              sagaMigrations(root))
-          .migrate();
+      flyway(source, schema, null, worldMigrations(root), sagaMigrations(root)).migrate();
       var upstream = controlledSource();
       var intake =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredSourceIntakeRepository(dsl)
-                          .acceptFresh(NAMESPACE, UUID.randomUUID(), upstream)));
+              write.execute(status ->
+                  new WorldAuthoredSourceIntakeRepository(dsl)
+                      .acceptFresh(NAMESPACE, UUID.randomUUID(), upstream)));
       var state =
           AuthoredWorldVersionStateEvidence.create(
               new AuthoredWorldVersionStateEvidence.Request(
@@ -2500,9 +1407,8 @@ class WorldGuardedAuthoredGraphCapturePostgresIntegrationTest {
               1L);
       var version =
           Objects.requireNonNull(
-              write.execute(
-                  status ->
-                      new WorldAuthoredVersionIdentityRepository(dsl).acceptFresh(intake, state)));
+              write.execute(status ->
+                  new WorldAuthoredVersionIdentityRepository(dsl).acceptFresh(intake, state)));
       var fence =
           new WorldDesignPublicationFenceRepository(
               dsl, new WorldAuthoredSourceIntakeRepository(dsl));

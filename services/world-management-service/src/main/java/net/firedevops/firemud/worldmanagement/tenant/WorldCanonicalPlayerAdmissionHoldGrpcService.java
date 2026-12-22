@@ -84,9 +84,8 @@ public final class WorldCanonicalPlayerAdmissionHoldGrpcService
                   parsed.bound().lease().sha256(),
                   parsed.bound().expectedLifecycleEpoch(),
                   parsed.bound().expectedRowVersion())
-              .orElseThrow(
-                  () ->
-                      new IllegalStateException("Exact World player-admission hold is unresolved"));
+              .orElseThrow(() ->
+                  new IllegalStateException("Exact World player-admission hold is unresolved"));
       var exact = requireResponse(parsed, held);
       observer.onNext(
           ReadCanonicalPlayerAdmissionHoldResponse.newBuilder()

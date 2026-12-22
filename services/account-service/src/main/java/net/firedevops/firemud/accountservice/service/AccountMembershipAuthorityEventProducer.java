@@ -412,7 +412,7 @@ public class AccountMembershipAuthorityEventProducer {
       throw new IllegalStateException("LEAVE authority and membership advances differ");
     }
     long sequence = Math.incrementExact(previous.eventSequence());
-    String eventRequest = "leave:" + binding.requestId();
+    String eventRequest = binding.membershipOutboxRequestId();
     String eventId =
         UUID.nameUUIDFromBytes(
                 ("account-leave-membership/v1:" + binding.requestId())
@@ -559,10 +559,9 @@ public class AccountMembershipAuthorityEventProducer {
     PairAuthority pair =
         pairAuthorityRepository
             .readForUpdate(accountUuid, tenantUuid)
-            .orElseThrow(
-                () ->
-                    new IllegalStateException(
-                        "Canonical first JOIN has no committed never-joined pair baseline"));
+            .orElseThrow(() ->
+                new IllegalStateException(
+                    "Canonical first JOIN has no committed never-joined pair baseline"));
     requireExactPairScope(pair, accountUuid, tenantUuid, provenance);
 
     String streamKey = membershipStreamKey(accountUuid, tenantUuid);
@@ -572,8 +571,8 @@ public class AccountMembershipAuthorityEventProducer {
             "Committed canonical first JOIN has no positive pair/event readback");
       }
       CompositeSnapshot authority =
-          authorityGenerationRepository.readCompositeSnapshot(
-              ACCOUNT_JWT_ISSUER, accountUuid, List.of(tenantUuid), List.of(tenantUuid));
+          authorityGenerationRepository.establishFirstJoinMembershipBaseline(
+              ACCOUNT_JWT_ISSUER, accountUuid, tenantUuid);
       ScopeState tenant = only(authority.tenants(), "tenant");
       IssuerAccountSourceSnapshot sourceSnapshot =
           sourceEvidenceRepository.readCurrentIssuerAccountSources(ACCOUNT_JWT_ISSUER, accountUuid);
@@ -682,9 +681,8 @@ public class AccountMembershipAuthorityEventProducer {
     Event bySequence =
         authorityOutboxRepository
             .findEvent(streamKey, 1L)
-            .orElseThrow(
-                () ->
-                    new IllegalStateException("Canonical first-JOIN sequence-one event is absent"));
+            .orElseThrow(() ->
+                new IllegalStateException("Canonical first-JOIN sequence-one event is absent"));
     if (!appended.equals(byRequest) || !appended.equals(bySequence)) {
       throw new IllegalStateException("Canonical first-JOIN event readback differs from append");
     }
@@ -750,9 +748,8 @@ public class AccountMembershipAuthorityEventProducer {
     Event bySequence =
         authorityOutboxRepository
             .findEvent(streamKey, 1L)
-            .orElseThrow(
-                () ->
-                    new IllegalStateException("Committed first-JOIN sequence-one event is absent"));
+            .orElseThrow(() ->
+                new IllegalStateException("Committed first-JOIN sequence-one event is absent"));
     if (!byRequest.equals(bySequence)) {
       throw new IllegalStateException("Committed first-JOIN event identity is contradictory");
     }
@@ -824,14 +821,13 @@ public class AccountMembershipAuthorityEventProducer {
     sourceSnapshot
         .account()
         .accountSecurityCutoff()
-        .ifPresent(
-            cutoff ->
-                authorityTuple.put(
-                    "accountSecurityCutoff",
-                    Map.of(
-                        "accountAuthorityGeneration", cutoff.accountAuthorityGeneration(),
-                        "outboxStreamKey", cutoff.outboxStreamKey(),
-                        "outboxSequence", cutoff.outboxSequence())));
+        .ifPresent(cutoff ->
+            authorityTuple.put(
+                "accountSecurityCutoff",
+                Map.of(
+                    "accountAuthorityGeneration", cutoff.accountAuthorityGeneration(),
+                    "outboxStreamKey", cutoff.outboxStreamKey(),
+                    "outboxSequence", cutoff.outboxSequence())));
     authorityTuple.put(
         "tenantBillingCutoff",
         Map.of(
@@ -958,7 +954,8 @@ public class AccountMembershipAuthorityEventProducer {
         || !"AVAILABLE".equals(operation.lastAttemptAuthorityAvailability())
         || operation.callerBoundAuthorityInvalidated()) {
       throw new IllegalStateException(
-          "Canonical JOIN request, caller, scope, or available policy differs from its persisted operation");
+          "Canonical JOIN request, caller, scope, or available policy differs from its persisted"
+              + " operation");
     }
     String expectedRequestDigest =
         AccountJoinDigest.requestV2(
@@ -1107,7 +1104,8 @@ public class AccountMembershipAuthorityEventProducer {
         || !provenance.equals(roles.tenantProvenance())
         || !exactRoles.contains("player")) {
       throw new IllegalStateException(
-          "Canonical JOIN role snapshot differs from its exact membership source or lacks player role");
+          "Canonical JOIN role snapshot differs from its exact membership source or lacks player"
+              + " role");
     }
     return exactRoles;
   }
@@ -1163,7 +1161,8 @@ public class AccountMembershipAuthorityEventProducer {
         || sourceSnapshot.account().initializationTransactionId()
             != sourceSnapshot.account().accountRepositoryInsertTransactionId()) {
       throw new IllegalStateException(
-          "Canonical first JOIN requires exact current Account, source, and tenant authority evidence");
+          "Canonical first JOIN requires exact current Account, source, and tenant authority"
+              + " evidence");
     }
   }
 
@@ -1171,13 +1170,15 @@ public class AccountMembershipAuthorityEventProducer {
       UUID tenantUuid, VerifiedTenantProvenance provenance, ScopeState tenantAuthority) {
     if (tenantAuthority.generation() == 1L && tenantAuthority.sourceVersion() == 1L) {
       throw new IllegalStateException(
-          "Canonical first JOIN requires exact current public-JOIN entitlement and tenant authority evidence");
+          "Canonical first JOIN requires exact current public-JOIN entitlement and tenant authority"
+              + " evidence");
     }
     TenantAuthorityEventV1Codec.Event event =
         tenantAuthorityEventRepository.readCurrentByTenant(tenantUuid);
     if (!tenantSourceEvidenceMatches(event, tenantAuthority, tenantUuid, provenance)) {
       throw new IllegalStateException(
-          "Canonical first JOIN requires exact current Account, source, and tenant authority evidence");
+          "Canonical first JOIN requires exact current Account, source, and tenant authority"
+              + " evidence");
     }
     return event;
   }
@@ -1600,20 +1601,18 @@ public class AccountMembershipAuthorityEventProducer {
         authorityTuple,
         issuanceFence,
         checkpoints.stream()
-            .map(
-                checkpoint ->
-                    new RuntimeMembershipAuthorityEvidenceValidator.Checkpoint(
-                        checkpoint.outboxStreamKey(), checkpoint.outboxSequence()))
+            .map(checkpoint ->
+                new RuntimeMembershipAuthorityEvidenceValidator.Checkpoint(
+                    checkpoint.outboxStreamKey(), checkpoint.outboxSequence()))
             .toList(),
         sourceEvidence.stream()
-            .map(
-                source ->
-                    new RuntimeMembershipAuthorityEvidenceValidator.SourceEvidence(
-                        source.outboxStreamKey(),
-                        source.outboxSequence(),
-                        source.eventId(),
-                        source.eventDigest(),
-                        source.canonicalEventJson()))
+            .map(source ->
+                new RuntimeMembershipAuthorityEvidenceValidator.SourceEvidence(
+                    source.outboxStreamKey(),
+                    source.outboxSequence(),
+                    source.eventId(),
+                    source.eventDigest(),
+                    source.canonicalEventJson()))
             .toList());
   }
 

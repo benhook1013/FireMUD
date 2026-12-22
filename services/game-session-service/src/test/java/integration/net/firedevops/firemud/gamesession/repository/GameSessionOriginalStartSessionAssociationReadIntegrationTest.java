@@ -363,12 +363,12 @@ class GameSessionOriginalStartSessionAssociationReadIntegrationTest {
     TestIdentity accountIdentity = identity(certificates, "account", namespace, "account-service");
     TestIdentity wrongIdentity =
         identity(certificates, "wrong", namespace, "logging-admin-service");
+    Fixture fixture = prepareFixture(Duration.ofSeconds(5));
     java.time.Instant referenceExpiry =
         java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS).plusSeconds(30);
     var tuple =
         GameSessionStartSessionTemplateAssociationRepositoryIntegrationTest
             .tupleWithAuthorizationExpiry("historical-socket-expired", referenceExpiry);
-    Fixture fixture = fixture(tuple, Duration.ofSeconds(5));
     OwnerBackedStarting starting = fixture.startWithOwnerPins(tuple);
     var request = historicalRequest(starting);
     assertThat(fixture.read(selector(starting.startingInstance().launchAssociation()))).isPresent();
@@ -427,19 +427,15 @@ class GameSessionOriginalStartSessionAssociationReadIntegrationTest {
       }
       ManagedChannel denied = historicalChannel(server.getPort(), serverIdentity, wrongIdentity);
       try {
-        assertThatThrownBy(
-                () ->
-                    HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc.newBlockingStub(
-                            denied)
-                        .withDeadlineAfter(10, TimeUnit.SECONDS)
-                        .readHistoricalOriginalStartSessionOwnerEvidence(
-                            HistoricalOriginalStartSessionOwnerEvidenceGrpcCodec.toRequest(
-                                request)))
+        assertThatThrownBy(() ->
+                HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc.newBlockingStub(denied)
+                    .withDeadlineAfter(10, TimeUnit.SECONDS)
+                    .readHistoricalOriginalStartSessionOwnerEvidence(
+                        HistoricalOriginalStartSessionOwnerEvidenceGrpcCodec.toRequest(request)))
             .isInstanceOf(StatusRuntimeException.class)
-            .satisfies(
-                failure ->
-                    assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                        .isEqualTo(Status.Code.PERMISSION_DENIED));
+            .satisfies(failure ->
+                assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                    .isEqualTo(Status.Code.PERMISSION_DENIED));
       } finally {
         denied.shutdownNow().awaitTermination(10, TimeUnit.SECONDS);
       }
@@ -868,6 +864,18 @@ class GameSessionOriginalStartSessionAssociationReadIntegrationTest {
       StartSessionPostAuthorizationExecutionTuple tuple, Duration ownerClaimLease) {
     String namespace = tuple.preAuthorizationTuple().action().scope().targetNamespace();
     UUID tenantId = tuple.preAuthorizationTuple().action().scope().tenantId();
+    var source = GameSessionStartSessionTemplateAssociationRepositoryIntegrationTest.source();
+    if (!source.targetNamespace().equals(namespace)
+        || !source.canonicalTenantId().equals(tenantId)) {
+      throw new IllegalStateException("Shared StartSession source fixture differs from its tuple");
+    }
+    return prepareFixture(ownerClaimLease);
+  }
+
+  private static Fixture prepareFixture(Duration ownerClaimLease) {
+    var source = GameSessionStartSessionTemplateAssociationRepositoryIntegrationTest.source();
+    String namespace = source.targetNamespace();
+    UUID tenantId = source.canonicalTenantId();
     String schema = "gs_original_assoc_" + UUID.randomUUID().toString().replace("-", "");
     DriverManagerDataSource dataSource = new DriverManagerDataSource();
     dataSource.setDriverClassName("org.postgresql.Driver");
@@ -889,24 +897,18 @@ class GameSessionOriginalStartSessionAssociationReadIntegrationTest {
     var tenantRepository = new GameSessionFreshTenantAssociationRepository(dsl);
     var catalogRepository = new GameSessionCanonicalRealmCatalogRepository(dsl);
     var startingRepository = new GameSessionCanonicalStartingInstanceRepository(dsl, namespace);
-    var source = GameSessionStartSessionTemplateAssociationRepositoryIntegrationTest.source();
-    if (!source.targetNamespace().equals(namespace)
-        || !source.canonicalTenantId().equals(tenantId)) {
-      throw new IllegalStateException("Shared StartSession source fixture differs from its tuple");
-    }
     var sourceReceipt =
         Objects.requireNonNull(
             transactions.execute(status -> sourceRepository.register(UUID.randomUUID(), source)),
             "registered fresh source receipt");
     FreshGameSessionTenantAssociation tenantAssociation =
         Objects.requireNonNull(
-            transactions.execute(
-                status ->
-                    tenantRepository.associateFresh(
-                        UUID.randomUUID(),
-                        namespace,
-                        sourceReceipt,
-                        CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(source))),
+            transactions.execute(status ->
+                tenantRepository.associateFresh(
+                    UUID.randomUUID(),
+                    namespace,
+                    sourceReceipt,
+                    CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(source))),
             "fresh tenant association");
     var createCatalog =
         new CreateCanonicalRealmCatalogRequest(
@@ -975,15 +977,14 @@ class GameSessionOriginalStartSessionAssociationReadIntegrationTest {
               dsl, transactions, tuple, source, publishedSet, binding, ownerClaimLease);
       StartingInstance startingInstance =
           Objects.requireNonNull(
-              transactions.execute(
-                  status ->
-                      starting.createStarting(
-                          tenantAssociation,
-                          binding,
-                          tuple.preAuthorizationTuple().action().target().ownerAccountId(),
-                          tuple.controlPlaneRequestId(),
-                          tuple.mutationDigest(),
-                          tuple)));
+              transactions.execute(status ->
+                  starting.createStarting(
+                      tenantAssociation,
+                      binding,
+                      tuple.preAuthorizationTuple().action().target().ownerAccountId(),
+                      tuple.controlPlaneRequestId(),
+                      tuple.mutationDigest(),
+                      tuple)));
       return new OwnerBackedStarting(startingInstance, claim);
     }
 
@@ -992,34 +993,16 @@ class GameSessionOriginalStartSessionAssociationReadIntegrationTest {
       ReservationResult reservation =
           Objects.requireNonNull(transactions.execute(status -> attempts.reserve(tuple)));
       AttemptClaim claim = reservation.claim().orElseThrow();
-      transactions.executeWithoutResult(
-          status ->
-              attempts.attachAccountRedemptionProjection(
-                  claim,
-                  GameSessionStartSessionTemplateAssociationRepositoryIntegrationTest.projection(
-                      tuple)));
+      transactions.executeWithoutResult(status ->
+          attempts.attachAccountRedemptionProjection(
+              claim,
+              GameSessionStartSessionTemplateAssociationRepositoryIntegrationTest.projection(
+                  tuple)));
       var descriptor = unpinnedDescriptor(tuple, source);
       var binding = completeBinding(descriptor, CANONICAL_VERSION, publishedSet);
       StartingInstance startingInstance =
           Objects.requireNonNull(
-              transactions.execute(
-                  status ->
-                      starting.createStarting(
-                          tenantAssociation,
-                          binding,
-                          tuple.preAuthorizationTuple().action().target().ownerAccountId(),
-                          tuple.controlPlaneRequestId(),
-                          tuple.mutationDigest(),
-                          tuple)));
-      return new OwnerBackedStarting(startingInstance, claim);
-    }
-
-    StartingInstance startWithoutOwnerPins(StartSessionPostAuthorizationExecutionTuple tuple) {
-      var descriptor = unpinnedDescriptor(tuple, source);
-      var binding = completeBinding(descriptor, CANONICAL_VERSION, publishedSet);
-      return Objects.requireNonNull(
-          transactions.execute(
-              status ->
+              transactions.execute(status ->
                   starting.createStarting(
                       tenantAssociation,
                       binding,
@@ -1027,6 +1010,21 @@ class GameSessionOriginalStartSessionAssociationReadIntegrationTest {
                       tuple.controlPlaneRequestId(),
                       tuple.mutationDigest(),
                       tuple)));
+      return new OwnerBackedStarting(startingInstance, claim);
+    }
+
+    StartingInstance startWithoutOwnerPins(StartSessionPostAuthorizationExecutionTuple tuple) {
+      var descriptor = unpinnedDescriptor(tuple, source);
+      var binding = completeBinding(descriptor, CANONICAL_VERSION, publishedSet);
+      return Objects.requireNonNull(
+          transactions.execute(status ->
+              starting.createStarting(
+                  tenantAssociation,
+                  binding,
+                  tuple.preAuthorizationTuple().action().target().ownerAccountId(),
+                  tuple.controlPlaneRequestId(),
+                  tuple.mutationDigest(),
+                  tuple)));
     }
 
     java.util.Optional<OriginalStartSessionAssociation> read(

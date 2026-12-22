@@ -35,7 +35,6 @@ import net.firedevops.firemud.gamesession.v1.AcquirePrivatePreparationProtection
 import net.firedevops.firemud.gamesession.v1.PrivatePreparationProtectionResponse;
 import net.firedevops.firemud.gamesession.v1.PrivatePreparationProtectionServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.ReadCurrentPrivatePreparationProtectionRequest;
-import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -111,10 +110,9 @@ class WorldPrivatePreparationProtectionClientMtlsTest {
       }
       try (var cancelled = Context.current().withCancellation()) {
         cancelled.cancel(null);
-        cancelled.run(
-            () ->
-                assertThatThrownBy(() -> h.client.acquire(UUID.randomUUID(), source()))
-                    .isInstanceOf(StatusRuntimeException.class));
+        cancelled.run(() ->
+            assertThatThrownBy(() -> h.client.acquire(UUID.randomUUID(), source()))
+                .isInstanceOf(StatusRuntimeException.class));
       }
       assertThat(h.calls.get()).isZero();
     }
@@ -137,18 +135,7 @@ class WorldPrivatePreparationProtectionClientMtlsTest {
 
     Harness(Path directory, String identity, Clock clock) throws Exception {
       Files.createDirectories(directory);
-      var pki =
-          LoopbackMtlsTestPki.create(
-              directory,
-              "Private protection test CA",
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "world", "spiffe://firemud/ns/" + NS + "/sa/world-management-service", false),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "gs", "spiffe://firemud/ns/" + NS + "/sa/game-session-service", true),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "wrong-service", "spiffe://firemud/ns/" + NS + "/sa/account-service", true),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "wrong-namespace", "spiffe://firemud/ns/other/sa/game-session-service", true));
+      var pki = WorldPrivatePreparationSourceClientMtlsTest.pkiForNamespace(directory, NS);
       var handler =
           new PrivatePreparationProtectionServiceGrpc
               .PrivatePreparationProtectionServiceImplBase() {

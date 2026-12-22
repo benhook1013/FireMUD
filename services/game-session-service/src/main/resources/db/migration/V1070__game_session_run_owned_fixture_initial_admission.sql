@@ -94,7 +94,8 @@ CREATE TABLE game_session_run_owned_fixture_runtime_completion (
         AND expected_catalog_revision > 0
         AND origin_kind IN ('NO_PRIOR_POINTER', 'EXPECT_CLOSED')
         AND ((origin_kind = 'NO_PRIOR_POINTER' AND expected_prior_pointer_version IS NULL)
-          OR (origin_kind = 'EXPECT_CLOSED' AND expected_prior_pointer_version > 0))
+          OR (origin_kind = 'EXPECT_CLOSED' AND expected_prior_pointer_version IS NOT NULL
+              AND expected_prior_pointer_version > 0))
         AND hold_binding_digest ~ '^sha256:[0-9a-f]{64}$'
         AND fixture_provenance_digest ~ '^sha256:[0-9a-f]{64}$'
         AND game_session_tenant_id > 0
@@ -202,7 +203,8 @@ CREATE TRIGGER gs_run_owned_fixture_runtime_completion_no_truncate
 BEFORE TRUNCATE ON game_session_run_owned_fixture_runtime_completion
 FOR EACH STATEMENT EXECUTE FUNCTION reject_gs_run_owned_fixture_runtime_completion_mutation();
 
--- A run-owned fixture runtime reaches RUNNING only with its exact retained completion row.
+-- First completion must match the STARTING compare-and-set exactly. Stop compensation
+-- can restore only a previously completed runtime with the same retained launch receipt.
 CREATE FUNCTION require_gs_run_owned_fixture_running_completion()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -227,9 +229,14 @@ BEGIN
          WHERE completion.game_session_tenant_id = NEW.tenant_id
            AND completion.game_instance_id = NEW.id
            AND completion.canonical_game_instance_id = NEW.game_instance_uuid
-           AND completion.captured_starting_row_version = OLD.row_version
-           AND completion.completed_running_row_version = NEW.row_version) THEN
-        RAISE EXCEPTION 'Run-owned fixture STARTING to RUNNING requires its exact retained runtime completion'
+           AND (
+               (OLD.status = 'STARTING'
+                AND completion.captured_starting_row_version = OLD.row_version
+                AND completion.completed_running_row_version = NEW.row_version)
+               OR (OLD.status = 'STOPPING'
+                   AND completion.completed_running_row_version < OLD.row_version
+                   AND NEW.row_version = OLD.row_version + 1))) THEN
+        RAISE EXCEPTION 'Run-owned fixture entry into RUNNING requires its exact retained runtime completion'
             USING ERRCODE = '23514',
                   CONSTRAINT = 'chk_gs_run_owned_fixture_running_completion_required';
     END IF;
@@ -241,7 +248,7 @@ CREATE CONSTRAINT TRIGGER game_instances_run_owned_fixture_running_completion
     AFTER UPDATE ON game_instances
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW
-    WHEN (OLD.status = 'STARTING' AND NEW.status = 'RUNNING')
+    WHEN (OLD.status IS DISTINCT FROM NEW.status AND NEW.status = 'RUNNING')
     EXECUTE FUNCTION require_gs_run_owned_fixture_running_completion();
 
 -- The fixture attempt guard mirrors the protected terminal guard with no Account protection; the
@@ -305,6 +312,8 @@ BEGIN
        OR selected_launch.fixture_policy_request_bytes IS NULL
        OR selected_launch.original_start_session_tuple IS NOT NULL
        OR selected_intent.original_start_session_tuple IS NOT NULL
+       OR selected_intent.catalog_source_intake_operation_id IS NULL
+       OR selected_intent.catalog_source_intake_request_id IS NULL
        OR selected_launch.fixture_policy_seal_evidence_digest IS DISTINCT FROM p_new.fixture_provenance_digest
        OR selected_intent.release_attestation_digest IS DISTINCT FROM p_new.fixture_provenance_digest
        OR selected_launch.game_instance_uuid IS DISTINCT FROM p_new.canonical_game_instance_id
@@ -330,12 +339,12 @@ BEGIN
        OR selected_launch.complete_launch_binding_evidence -> 'descriptor' ->> 'resultDigest'
             IS DISTINCT FROM selected_intent.descriptor_result_digest
        OR selected_intent.tenant_association_operation_id <> selected_launch.tenant_association_operation_id
-       OR selected_intent.catalog_source_intake_operation_id <> selected_launch.catalog_source_intake_operation_id
-       OR selected_intent.catalog_source_intake_request_id <> selected_launch.catalog_source_intake_request_id
+       OR selected_intent.catalog_source_intake_operation_id IS DISTINCT FROM selected_launch.catalog_source_intake_operation_id
+       OR selected_intent.catalog_source_intake_request_id IS DISTINCT FROM selected_launch.catalog_source_intake_request_id
        OR selected_catalog.creation_request_id <> selected_intent.catalog_creation_request_id
        OR selected_catalog.catalog_revision <> selected_intent.catalog_revision
-       OR selected_catalog.source_intake_operation_id <> selected_intent.catalog_source_intake_operation_id
-       OR selected_catalog.source_intake_request_id <> selected_intent.catalog_source_intake_request_id
+       OR selected_catalog.source_intake_operation_id IS DISTINCT FROM selected_intent.catalog_source_intake_operation_id
+       OR selected_catalog.source_intake_request_id IS DISTINCT FROM selected_intent.catalog_source_intake_request_id
        OR selected_catalog.request_digest <> selected_intent.catalog_request_digest
        OR selected_catalog.receipt_digest <> selected_intent.catalog_receipt_digest
        OR selected_catalog.fixture_policy_seal_evidence_digest IS DISTINCT FROM p_new.fixture_provenance_digest
@@ -361,8 +370,19 @@ BEGIN
        OR hold_json ->> 'holdId' IS DISTINCT FROM p_new.hold_id::TEXT
        OR hold_json ->> 'holdFence' IS DISTINCT FROM p_new.hold_fence::TEXT
        OR hold_json ->> 'holdBindingDigest' IS DISTINCT FROM p_new.hold_binding_digest
-       OR decode(hold_json ->> 'requestBytesBase64', 'base64')
-            IS DISTINCT FROM selected_intent.canonical_hold_request_bytes
+       -- World prefixes the digest string, not the canonical request bytes.
+       OR p_new.hold_binding_digest IS DISTINCT FROM
+            'sha256:' || encode(sha256(selected_intent.canonical_hold_request_bytes), 'hex')
+       -- The identity envelope has only fixed ASCII, UUID, digest and Base64
+       -- values. Rebuild World HoldIdentity's RFC 8785 outer encoding in key
+       -- order, using the exact retained request bytes (not JSONB rendering).
+       OR selected_intent.hold_identity_bytes IS DISTINCT FROM convert_to(
+            '{"holdBindingDigest":"' || p_new.hold_binding_digest
+            || '","holdFence":"' || p_new.hold_fence::TEXT
+            || '","holdId":"' || p_new.hold_id::TEXT
+            || '","requestBytesBase64":"'
+            || replace(encode(selected_intent.canonical_hold_request_bytes, 'base64'), E'\n', '')
+            || '","schema":"world-canonical-initial-admission-hold-identity/v1"}', 'UTF8')
     THEN
         RAISE EXCEPTION 'Fixture admission differs from its attached World hold identity'
             USING ERRCODE = '23514';
@@ -447,7 +467,44 @@ BEGIN
     original := $needle$            IF NEW.original_start_session_tuple IS NULL
                OR octet_length(NEW.original_start_session_tuple) NOT BETWEEN 1 AND 262144
                OR selected_launch.target_namespace IS NULL$needle$;
-    replacement := $replacement$            IF (CASE WHEN selected_launch.fixture_policy_request_bytes IS NOT NULL
+    replacement := $replacement$            IF selected_launch.fixture_policy_request_bytes IS NOT NULL THEN
+                DECLARE
+                    lifecycle_request_json JSONB;
+                    lifecycle_read_request_id TEXT;
+                BEGIN
+                    lifecycle_request_json := convert_from(NEW.canonical_lifecycle_request_bytes, 'UTF8')::JSONB;
+                    lifecycle_read_request_id := lifecycle_request_json -> 'request' ->> 'readRequestId';
+                    IF lifecycle_read_request_id IS NULL
+                       OR lifecycle_read_request_id !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                       OR lifecycle_read_request_id = '00000000-0000-0000-0000-000000000000'
+                       OR lifecycle_request_json IS DISTINCT FROM jsonb_build_object(
+                           'schema', 'world-canonical-instance-lifecycle-read-request/v1',
+                           'request', jsonb_build_object(
+                               'schemaVersion', 1,
+                               'readRequestId', lifecycle_read_request_id,
+                               'targetNamespace', NEW.target_namespace,
+                               'canonicalTenantId', NEW.canonical_tenant_id::TEXT,
+                               'worldSlug', NEW.world_slug,
+                               'canonicalGameInstanceId', NEW.canonical_game_instance_id::TEXT,
+                               'playableStateNamespaceId', NEW.playable_state_namespace_id::TEXT,
+                               'playableStateScope', NEW.playable_state_scope,
+                               'publicProduction', TRUE,
+                               'controlPlaneRequestId', NEW.control_plane_request_id,
+                               'canonicalVersionId', NEW.canonical_version_id::TEXT,
+                               'expectedDescriptorRequestDigest', NEW.descriptor_request_digest,
+                               'expectedDescriptorResultDigest', NEW.descriptor_result_digest,
+                               'expectedReleaseAttestationDigest', selected_launch.fixture_policy_seal_evidence_digest))
+                    THEN
+                        RAISE EXCEPTION 'Fixture initial-admission intent must retain the exact lifecycle selector'
+                            USING ERRCODE = '23514';
+                    END IF;
+                EXCEPTION WHEN data_exception THEN
+                    RAISE EXCEPTION 'Fixture initial-admission intent lifecycle bytes are not structurally readable'
+                        USING ERRCODE = '23514';
+                END;
+            END IF;
+
+            IF (CASE WHEN selected_launch.fixture_policy_request_bytes IS NOT NULL
                      THEN NEW.original_start_session_tuple IS NOT NULL
                      ELSE NEW.original_start_session_tuple IS NULL
                           OR octet_length(NEW.original_start_session_tuple) NOT BETWEEN 1 AND 262144
@@ -493,16 +550,26 @@ $replacement$ || original;
     definition := replace(definition,original,replacement);
     EXECUTE definition;
 
-    -- Atomic pointer/audit evidence: the fixture binds its canonical version through its completion.
+    -- Atomic pointer/audit evidence: the fixture binds its canonical version through its completion
+    -- and must terminalize the exact attached intent in the same transaction.
     SELECT pg_get_functiondef((quote_ident(current_schema())
         ||'.require_game_session_canonical_initial_admission_atomic_evidence()')::regprocedure)
         INTO STRICT definition;
     original := $needle$         AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
              = attempt.canonical_version_id::text$needle$;
-    replacement := $replacement$         AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-             = attempt.canonical_version_id::text
+    replacement := $replacement$         AND ((launch.fixture_policy_request_bytes IS NULL
+               AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                   = attempt.canonical_version_id::text)
               OR (launch.fixture_policy_request_bytes IS NOT NULL
                   AND attempt.fixture_provenance_digest = launch.fixture_policy_seal_evidence_digest
+                  AND EXISTS (
+                      SELECT 1 FROM game_session_canonical_initial_admission_intent intent
+                       WHERE intent.target_namespace = attempt.target_namespace
+                         AND intent.initial_admission_request_id = attempt.initial_admission_request_id
+                         AND intent.request_digest = attempt.request_digest
+                         AND intent.release_attestation_digest = attempt.fixture_provenance_digest
+                         AND intent.state = 'TERMINAL'
+                         AND intent.terminal_at = attempt.terminal_at)
                   AND EXISTS (
                       SELECT 1 FROM game_session_run_owned_fixture_runtime_completion completion
                        WHERE completion.target_namespace = attempt.target_namespace
@@ -520,8 +587,9 @@ $replacement$ || original;
         INTO STRICT definition;
     original := $needle$         AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
              = NEW.canonical_version_id::text$needle$;
-    replacement := $replacement$         AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-             = NEW.canonical_version_id::text
+    replacement := $replacement$         AND ((launch.fixture_policy_request_bytes IS NULL
+               AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                   = NEW.canonical_version_id::text)
               OR (launch.fixture_policy_request_bytes IS NOT NULL
                   AND EXISTS (
                       SELECT 1 FROM game_session_run_owned_fixture_runtime_completion completion
@@ -541,8 +609,9 @@ $replacement$ || original;
         INTO STRICT definition;
     original := $needle$              AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
                   = attempt.canonical_version_id::text$needle$;
-    replacement := $replacement$              AND (launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
-                  = attempt.canonical_version_id::text
+    replacement := $replacement$              AND ((launch.fixture_policy_request_bytes IS NULL
+                    AND launch.complete_launch_binding_evidence -> 'releaseAttestation' ->> 'canonicalVersionId'
+                        = attempt.canonical_version_id::text)
                    OR (launch.fixture_policy_request_bytes IS NOT NULL
                        AND attempt.fixture_provenance_digest = launch.fixture_policy_seal_evidence_digest
                        AND EXISTS (
@@ -567,29 +636,27 @@ VALUES ('game_session_run_owned_fixture_runtime_completion','game_session_run_ow
 DO $migration$
 DECLARE definition TEXT; original TEXT; replacement TEXT;
 BEGIN
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installed()')::regprocedure) INTO STRICT definition;
-    original := $needle$WHERE version='1066.1'
-    ) AND ($needle$;
-    replacement := $replacement$WHERE version='1066.1'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1070__game_session_run_owned_fixture_initial_admission.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1070'
-    ) AND ($replacement$;
+    -- Both exact history verification and canonical catalog facts derive from this registry.
+    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installers()')::regprocedure)
+        INTO STRICT definition;
+    original := $needle$    VALUES
+        ('1057','V1057__game_session_owner_runtime_family_catalog.sql'),
+        ('1058','V1058__game_session_catalog_view_options.sql'),
+        ('1059','V1059__private_lifecycle_preparation_after_catalog_allocation.sql'),
+        ('1060','V1060__private_catalog_lifecycle_revisions.sql'),
+        ('1061','V1061__private_fresh_runtime_identity_allocation.sql'),
+        ('1062','V1062__private_preparation_source_protection.sql'),
+        ('1063','V1063__original_new_tenant_capacity_execution.sql'),
+        ('1065','V1065__original_new_capacity_owner_transfer_fencing.sql'),
+        ('1065.0.13','V1065.0.13__qualify_capacity_send_and_region_transfer_custody.sql'),
+        ('1065.1','V1065.1__original_new_capacity_origin_custody.sql'),
+        ('1065.2','V1065.2__account_fence_historical_final_observation.sql'),
+        ('1066','V1066__original_new_admitted_logout_intent.sql'),
+        ('1066.1','V1066.1__transferred_capacity_origin_recovery.sql'),
+        ('1067','V1067__retain_ordinary_world_stop_dispatch.sql');$needle$;
+    replacement := left(original,-1)||E',\n'||$entry$        ('1070','V1070__game_session_run_owned_fixture_initial_admission.sql');$entry$;
     IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog installation clause'; END IF;
-    EXECUTE replace(definition,original,replacement);
-
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_bytes(bigint)')::regprocedure) INTO STRICT definition;
-    original := $needle$AND version IS DISTINCT FROM '1066.1'$needle$;
-    replacement := original||E'\n            AND version IS DISTINCT FROM ''1070''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor history exclusion'; END IF;
-    definition := replace(definition,original,replacement);
-    original := $needle$SELECT 'MIGRATION','catalog-installation:1066.1','V1066.1__transferred_capacity_origin_recovery.sql'$needle$;
-    replacement := original||E'\n        UNION ALL\n        SELECT ''MIGRATION'',''catalog-installation:1070'',''V1070__game_session_run_owned_fixture_initial_admission.sql''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog marker'; END IF;
+        RAISE EXCEPTION 'Expected exact predecessor catalog installer registry'; END IF;
     EXECUTE replace(definition,original,replacement);
 END;
 $migration$;

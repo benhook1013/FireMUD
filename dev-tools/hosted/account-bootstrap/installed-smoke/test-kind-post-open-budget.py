@@ -1,0 +1,129 @@
+"""Offline post-OPEN callback budget witnesses; no transports are opened."""
+
+import sys
+import unittest
+from concurrent.futures import Future
+from importlib import import_module
+from pathlib import Path
+from threading import Event
+from unittest.mock import Mock, patch
+
+bootstrap = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(bootstrap))
+sys.path.insert(0, str(bootstrap.parents[1] / "smoke"))
+hold = import_module("kind_serial_hold")
+smoke = import_module("smoke_common")
+
+
+class PostOpenBudgetTest(unittest.TestCase):
+    def test_same_deadline_caps_commands_and_refuses_next_phase(self):
+        now = [100.0]
+        observed = []
+        finished = Event()
+        receiver = Future()
+
+        def send(_ws, _responses, _line, _expected, label, seconds, _results, **_options):
+            observed.append((label, seconds))
+            now[0] += 3.0
+
+        with (
+            patch.object(hold.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(smoke, "send_websocket_command_and_expect", side_effect=send),
+            self.assertRaisesRegex(hold.TerminalHoldUnavailable, "receiver deadline"),
+        ):
+            hold._check_post_open_clients(
+                lambda _: smoke.run_websocket_command_plan(
+                    object(),
+                    [("first", [], "first", 5), ("second", [], "second", 100), ("third", [], "third")],
+                    20, cap_timeout=hold.post_open_read_seconds,
+                ),
+                object(), 106.0, receiver, finished,
+            )
+        self.assertEqual(observed, [("first", 5), ("second", 3.0)])
+        self.assertTrue(finished.is_set())
+        self.assertEqual(hold.post_open_read_seconds(17), 17)
+
+    def test_existing_receiver_error_propagates_at_cooperative_boundary(self):
+        receiver = Future()
+        receiver.set_exception(hold.TerminalHoldUnavailable("receiver already failed"))
+        finished = Event()
+        with self.assertRaisesRegex(hold.TerminalHoldUnavailable, "receiver already failed"):
+            hold._check_post_open_clients(lambda _: hold.post_open_read_seconds(12), object(), 999e9, receiver, finished)
+        self.assertTrue(finished.is_set())
+        self.assertEqual(hold.post_open_read_seconds(12), 12)
+
+    def test_websocket_close_uses_remaining_budget_without_changing_uncapped_close(self):
+        class Session:
+            def __init__(self):
+                self.calls = []
+                self.sock = Mock(spec=["shutdown"])
+
+            def gettimeout(self):
+                return 1.5
+
+            def settimeout(self, timeout):
+                self.calls.append(("socket timeout", timeout))
+
+            def close(self, **kwargs):
+                self.calls.append(("close", kwargs))
+
+        for cap, expected in (
+            (None, [("close", {})]),
+            (lambda timeout: min(timeout, 0.25), [("socket timeout", 0.25), ("close", {"timeout": 0.25})]),
+            (lambda timeout: timeout, [("socket timeout", 1.5), ("close", {"timeout": 3})]),
+        ):
+            with self.subTest(expected=expected):
+                self._assert_websocket_close_budget(Session(), cap, expected)
+
+    def _assert_websocket_close_budget(self, session, cap, expected):
+        with (
+            patch.object(smoke, "run_websocket_command_plan", return_value=["done"]),
+            patch.object(smoke.time, "monotonic", return_value=100.0),
+            patch.object(smoke.threading, "Timer") as timer,
+        ):
+            self.assertEqual(
+                smoke.run_websocket_smoke_session(lambda: session, [], 20, cap_timeout=cap),
+                ["done"],
+            )
+        self.assertEqual(session.calls, expected)
+        session.sock.shutdown.assert_not_called()
+        if cap is None:
+            timer.assert_not_called()
+        else:
+            timer.assert_called_once()
+            timer.return_value.start.assert_called_once_with()
+            timer.return_value.cancel.assert_called_once_with()
+            timer.return_value.join.assert_called_once_with()
+
+    def test_expired_websocket_close_shuts_down_and_preserves_primary_failure(self):
+        class Session:
+            def __init__(self):
+                self.shutdowns = 0
+
+            def shutdown(self):
+                self.shutdowns += 1
+
+        def no_budget(_):
+            raise hold.TerminalHoldUnavailable("receiver deadline elapsed")
+
+        primary = smoke.ProbeOperationalFailure("original probe failure")
+        session = Session()
+        with (
+            patch.object(smoke, "run_websocket_command_plan", side_effect=primary),
+            self.assertRaises(smoke.ProbeOperationalFailure) as failure,
+        ):
+            smoke.run_websocket_smoke_session(lambda: session, [], 20, cap_timeout=no_budget)
+        self.assertIs(failure.exception, primary)
+        self.assertEqual(session.shutdowns, 1)
+
+        finished = Session()
+        with (
+            patch.object(smoke, "run_websocket_command_plan", return_value=["done"]),
+            self.assertRaisesRegex(smoke.ProbeOperationalFailure, "receiver deadline elapsed"),
+        ):
+            smoke.run_websocket_smoke_session(lambda: finished, [], 20, cap_timeout=no_budget)
+        self.assertEqual(finished.shutdowns, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

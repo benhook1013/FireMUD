@@ -134,11 +134,10 @@ public final class CanonicalGameplayBindingRuntimeTestFixtures {
         CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(sourceEvidence);
     FreshGameSessionTenantAssociation tenantAssociation =
         java.util.Objects.requireNonNull(
-            transactions.execute(
-                status ->
-                    new GameSessionFreshTenantAssociationRepository(dsl)
-                        .associateFresh(
-                            UUID.randomUUID(), targetNamespace, sourceReceipt, creationEvidence)),
+            transactions.execute(status ->
+                new GameSessionFreshTenantAssociationRepository(dsl)
+                    .associateFresh(
+                        UUID.randomUUID(), targetNamespace, sourceReceipt, creationEvidence)),
             "fresh source-bound Game Session tenant association");
 
     UUID catalogRequestId = UUID.randomUUID();
@@ -231,29 +230,27 @@ public final class CanonicalGameplayBindingRuntimeTestFixtures {
         new GameSessionCanonicalStartingInstanceRepository(dsl, targetNamespace);
     StartingInstance startingInstance =
         java.util.Objects.requireNonNull(
-            transactions.execute(
-                status ->
-                    startingRepository.createStarting(
-                        tenantAssociation,
-                        binding,
-                        ownerAccountUuid,
-                        controlPlaneRequestId,
-                        originalTuple.mutationDigest(),
-                        originalTuple)),
+            transactions.execute(status ->
+                startingRepository.createStarting(
+                    tenantAssociation,
+                    binding,
+                    ownerAccountUuid,
+                    controlPlaneRequestId,
+                    originalTuple.mutationDigest(),
+                    originalTuple)),
             "created canonical STARTING instance");
     int consumerInputRows =
         java.util.Objects.requireNonNull(
-            transactions.execute(
-                status ->
-                    dsl.execute(
-                        // Controlled upstream World epoch inputs support only this downstream
-                        // guard-consumer proof; they are not World ACTIVE, Human terminal, Account
-                        // protection, or admission evidence.
-                        "UPDATE game_instances SET status = 'RUNNING',"
-                            + " row_version = row_version + 1, run_owned_start_preparing_epoch = 1,"
-                            + " run_owned_start_active_epoch = 2 WHERE tenant_id = ? AND id = ?",
-                        tenantAssociation.legacyGameSessionTenantId(),
-                        startingInstance.gameInstanceId())),
+            transactions.execute(status ->
+                dsl.execute(
+                    // Controlled upstream World epoch inputs support only this downstream
+                    // guard-consumer proof; they are not World ACTIVE, Human terminal, Account
+                    // protection, or admission evidence.
+                    "UPDATE game_instances SET status = 'RUNNING',"
+                        + " row_version = row_version + 1, run_owned_start_preparing_epoch = 1,"
+                        + " run_owned_start_active_epoch = 2 WHERE tenant_id = ? AND id = ?",
+                    tenantAssociation.legacyGameSessionTenantId(),
+                    startingInstance.gameInstanceId())),
             "controlled runtime consumer input row count");
     if (consumerInputRows != 1) {
       throw new IllegalStateException(
@@ -383,6 +380,14 @@ public final class CanonicalGameplayBindingRuntimeTestFixtures {
    */
   public static void markProvisional(
       DSLContext dsl, CanonicalPlayableTarget target, byte[] candidateRef) {
+    markProvisional(dsl, target, candidateRef, UUID.randomUUID());
+  }
+
+  static void markProvisional(
+      DSLContext dsl,
+      CanonicalPlayableTarget target,
+      byte[] candidateRef,
+      UUID admissionRequestId) {
     dsl.execute(
         "UPDATE game_session_canonical_binding_transition SET"
             + " status = 'PROVISIONAL', admission_request_id = ?, admission_lease_id = ?,"
@@ -407,7 +412,7 @@ public final class CanonicalGameplayBindingRuntimeTestFixtures {
             + " admission_target_positive_durable_abort = FALSE, admission_target_terminal_at = ?,"
             + " admission_target_character_creation_policy = ?"
             + " WHERE candidate_binding_ref = ?",
-        UUID.randomUUID(),
+        admissionRequestId,
         UUID.randomUUID(),
         RAW_SHA256,
         target.targetNamespace(),

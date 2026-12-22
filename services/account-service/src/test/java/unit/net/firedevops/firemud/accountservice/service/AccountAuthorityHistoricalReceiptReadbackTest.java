@@ -155,10 +155,8 @@ class AccountAuthorityHistoricalReceiptReadbackTest {
             valid.eventDigest(),
             changedPayload);
 
-    assertThatThrownBy(
-            () ->
-                readback.requireRetainedEvent(
-                    account(), changedBytes, accountState(3L, 3L, 8L, 7L)))
+    assertThatThrownBy(() ->
+            readback.requireRetainedEvent(account(), changedBytes, accountState(3L, 3L, 8L, 7L)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("Account source event is invalid");
 
@@ -170,10 +168,8 @@ class AccountAuthorityHistoricalReceiptReadbackTest {
             valid.eventId(),
             "sha256:" + "0".repeat(64),
             valid.payload());
-    assertThatThrownBy(
-            () ->
-                readback.requireRetainedEvent(
-                    account(), changedDigest, accountState(3L, 3L, 8L, 7L)))
+    assertThatThrownBy(() ->
+            readback.requireRetainedEvent(account(), changedDigest, accountState(3L, 3L, 8L, 7L)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("readback is inconsistent");
 
@@ -185,20 +181,17 @@ class AccountAuthorityHistoricalReceiptReadbackTest {
             "unsupported-event",
             "sha256:" + "1".repeat(64),
             "{}".getBytes(StandardCharsets.UTF_8));
-    assertThatThrownBy(
-            () ->
-                readback.requireRetainedEvent(
-                    account(), unsupportedSchema, accountState(3L, 3L, 8L, 7L)))
+    assertThatThrownBy(() ->
+            readback.requireRetainedEvent(
+                account(), unsupportedSchema, accountState(3L, 3L, 8L, 7L)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("schema is missing");
 
     Event wrongAccount =
         passwordResetEvent(
             UUID.fromString("d980fa44-619e-4ca4-8ad6-75b0538a66a3"), 1L, 2L, 2L, "f".repeat(64));
-    assertThatThrownBy(
-            () ->
-                readback.requireRetainedEvent(
-                    account(), wrongAccount, accountState(3L, 3L, 8L, 7L)))
+    assertThatThrownBy(() ->
+            readback.requireRetainedEvent(account(), wrongAccount, accountState(3L, 3L, 8L, 7L)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("readback is inconsistent");
 

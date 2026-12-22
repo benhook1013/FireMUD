@@ -41,56 +41,52 @@ class IssuerGenerationProjectionTest {
     assertThat(projection.lastAppliedSourceEventId()).contains(event.eventId());
     assertThat(projection.lastAppliedSourceEventDigest()).contains(event.eventDigest());
     assertThat(projection.sourceEvent()).contains(event.canonicalJson());
-    assertThatThrownBy(
-            () ->
-                new IssuerGenerationProjection(
-                    ISSUER,
-                    "3",
-                    "2",
-                    STREAM,
-                    "1",
-                    Optional.of(event.eventId()),
-                    Optional.of(event.eventDigest()),
-                    Optional.of(event.canonicalJson())))
+    assertThatThrownBy(() ->
+            new IssuerGenerationProjection(
+                ISSUER,
+                "3",
+                "2",
+                STREAM,
+                "1",
+                Optional.of(event.eventId()),
+                Optional.of(event.eventDigest()),
+                Optional.of(event.canonicalJson())))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new IssuerGenerationProjection(
-                    ISSUER,
-                    "2",
-                    "2",
-                    STREAM,
-                    "1",
-                    Optional.of("different-event"),
-                    Optional.of(event.eventDigest()),
-                    Optional.of(event.canonicalJson())))
+    assertThatThrownBy(() ->
+            new IssuerGenerationProjection(
+                ISSUER,
+                "2",
+                "2",
+                STREAM,
+                "1",
+                Optional.of("different-event"),
+                Optional.of(event.eventDigest()),
+                Optional.of(event.canonicalJson())))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new IssuerGenerationProjection(
-                    ISSUER,
-                    "2",
-                    "2",
-                    STREAM,
-                    "1",
-                    Optional.of(event.eventId()),
-                    Optional.of("sha256:" + "f".repeat(64)),
-                    Optional.of(event.canonicalJson())))
+    assertThatThrownBy(() ->
+            new IssuerGenerationProjection(
+                ISSUER,
+                "2",
+                "2",
+                STREAM,
+                "1",
+                Optional.of(event.eventId()),
+                Optional.of("sha256:" + "f".repeat(64)),
+                Optional.of(event.canonicalJson())))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new IssuerGenerationProjection(
-                    ISSUER,
-                    "2",
-                    "2",
-                    STREAM,
-                    "1",
-                    Optional.of(event.eventId()),
-                    Optional.of(event.eventDigest()),
-                    Optional.of(
-                        event
-                            .canonicalJson()
-                            .replace("\"sourceVersion\":\"2\"", "\"sourceVersion\":\"3\""))))
+    assertThatThrownBy(() ->
+            new IssuerGenerationProjection(
+                ISSUER,
+                "2",
+                "2",
+                STREAM,
+                "1",
+                Optional.of(event.eventId()),
+                Optional.of(event.eventDigest()),
+                Optional.of(
+                    event
+                        .canonicalJson()
+                        .replace("\"sourceVersion\":\"2\"", "\"sourceVersion\":\"3\""))))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -133,41 +129,38 @@ class IssuerGenerationProjectionTest {
           .isInstanceOf(IllegalArgumentException.class);
     }
     for (String counter : List.of("0", "-1", "+1", "01", " 1", "1 ", "1.0", "1e3", "")) {
-      assertThatThrownBy(
-              () ->
-                  IssuerGenerationProjection.parse(
-                      json.replace(
-                          "\"issuerAuthGeneration\":\"1\"",
-                          "\"issuerAuthGeneration\":\"" + counter + "\"")))
+      assertThatThrownBy(() ->
+              IssuerGenerationProjection.parse(
+                  json.replace(
+                      "\"issuerAuthGeneration\":\"1\"",
+                      "\"issuerAuthGeneration\":\"" + counter + "\"")))
           .isInstanceOf(IllegalArgumentException.class);
     }
   }
 
   @Test
   void sequenceZeroCannotInventAdvancedStateAndPositiveSequenceCannotOmitEvidence() {
-    assertThatThrownBy(
-            () ->
-                new IssuerGenerationProjection(
-                    ISSUER,
-                    "2",
-                    "2",
-                    STREAM,
-                    "0",
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty()))
+    assertThatThrownBy(() ->
+            new IssuerGenerationProjection(
+                ISSUER,
+                "2",
+                "2",
+                STREAM,
+                "0",
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                new IssuerGenerationProjection(
-                    ISSUER,
-                    "2",
-                    "2",
-                    STREAM,
-                    "1",
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty()))
+    assertThatThrownBy(() ->
+            new IssuerGenerationProjection(
+                ISSUER,
+                "2",
+                "2",
+                STREAM,
+                "1",
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty()))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -199,14 +192,13 @@ class IssuerGenerationProjectionTest {
             null);
     return new CanonicalIssuerSourceSnapshot(
         source,
-        event.map(
-            e ->
-                new Event(
-                    STREAM,
-                    e.requestId(),
-                    generation - 1L,
-                    e.eventId(),
-                    e.eventDigest(),
-                    e.canonicalJsonUtf8())));
+        event.map(e ->
+            new Event(
+                STREAM,
+                e.requestId(),
+                generation - 1L,
+                e.eventId(),
+                e.eventDigest(),
+                e.canonicalJsonUtf8())));
   }
 }

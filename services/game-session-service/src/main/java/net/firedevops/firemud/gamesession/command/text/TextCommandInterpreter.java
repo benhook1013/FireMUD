@@ -235,11 +235,6 @@ public class TextCommandInterpreter {
 
   public TextCommandInterpretationResult interpret(
       String sessionId, String rawLine, boolean requiresSoloTick) {
-    TextCommand baseCommand = parser.parse(rawLine, registry);
-    if (baseCommand.type() == TextCommandType.LOGOUT) {
-      return interpretLogoutWithoutNormalization(
-          sessionId, baseCommand, requiresSoloTick, Optional.empty());
-    }
     Optional<SessionContext> context =
         sessionAuthenticationService.resolveSessionContext(sessionId);
     TextCommandRegistry activeRegistry = registryFor(context);
@@ -271,40 +266,11 @@ public class TextCommandInterpreter {
         sessionId, command, requiresSoloTick, Optional.of(observedDirectTextTransport));
   }
 
-  private TextCommandInterpretationResult interpretLogoutWithoutNormalization(
-      String sessionId,
-      TextCommand command,
-      boolean requiresSoloTick,
-      Optional<ObservedDirectTextTransport> observedDirectTextTransport) {
-    // A rejected LOGOUT must not normalize a stale binding (and clear presence) before
-    // the fail-closed handler runs. The handler performs only a raw session read.
-    TextCommandDefinition definition =
-        registry
-            .findDefinition(command.commandId())
-            .orElseGet(
-                () ->
-                    TextCommandDefinition.extensionDefinition(command.type(), command.commandId()));
-    TextCommandInterpretationResult result =
-        dispatcher.dispatch(
-            TextCommandDispatchGroup.SESSION,
-            new TextCommandDispatchRequest(
-                sessionId,
-                command,
-                requiresSoloTick,
-                Optional.empty(),
-                observedDirectTextTransport));
-    return withResolvedCommand(result, command, definition);
-  }
-
   private TextCommandInterpretationResult interpret(
       String sessionId,
       TextCommand command,
       boolean requiresSoloTick,
       Optional<ObservedDirectTextTransport> observedDirectTextTransport) {
-    if (command.type() == TextCommandType.LOGOUT) {
-      return interpretLogoutWithoutNormalization(
-          sessionId, command, requiresSoloTick, observedDirectTextTransport);
-    }
     Optional<SessionContext> context =
         sessionAuthenticationService.resolveSessionContext(sessionId);
     TextCommandRegistry activeRegistry = registryFor(context);
@@ -331,9 +297,8 @@ public class TextCommandInterpreter {
     TextCommandDefinition definition =
         activeRegistry
             .findDefinition(command.commandId())
-            .orElseGet(
-                () ->
-                    TextCommandDefinition.extensionDefinition(command.type(), command.commandId()));
+            .orElseGet(() ->
+                TextCommandDefinition.extensionDefinition(command.type(), command.commandId()));
     if (command.type() == TextCommandType.NOOP) {
       return withResolvedCommand(
           new TextCommandInterpretationResult(CommandEnqueueResult.success()), command, definition);
@@ -412,28 +377,26 @@ public class TextCommandInterpreter {
       case NEVER -> result;
       case WHEN_LOGGED_IN ->
           maybeContext
-              .map(
-                  context ->
-                      new TextCommandInterpretationResult(
-                          result.commandResult(),
-                          appendPrompt(context, result.outputs()),
-                          result.reconnectRedrawRecommended(),
-                          result.meaningfulGameplayActivity(),
-                          result.resolvedCommand(),
-                          result.resolvedMetadata()))
+              .map(context ->
+                  new TextCommandInterpretationResult(
+                      result.commandResult(),
+                      appendPrompt(context, result.outputs()),
+                      result.reconnectRedrawRecommended(),
+                      result.meaningfulGameplayActivity(),
+                      result.resolvedCommand(),
+                      result.resolvedMetadata()))
               .orElse(result);
       case WHEN_GAMEPLAY ->
           maybeContext
               .filter(SessionContext::hasGameplayRegionBinding)
-              .map(
-                  context ->
-                      new TextCommandInterpretationResult(
-                          result.commandResult(),
-                          appendPrompt(context, result.outputs()),
-                          result.reconnectRedrawRecommended(),
-                          result.meaningfulGameplayActivity(),
-                          result.resolvedCommand(),
-                          result.resolvedMetadata()))
+              .map(context ->
+                  new TextCommandInterpretationResult(
+                      result.commandResult(),
+                      appendPrompt(context, result.outputs()),
+                      result.reconnectRedrawRecommended(),
+                      result.meaningfulGameplayActivity(),
+                      result.resolvedCommand(),
+                      result.resolvedMetadata()))
               .orElse(result);
     };
   }
@@ -506,10 +469,9 @@ public class TextCommandInterpreter {
     }
     try {
       return maybeContext
-          .map(
-              context ->
-                  commandCapabilitiesSettingsResolver.isEnabled(
-                      definition.capability(), context.tenantId(), context.gameInstanceId()))
+          .map(context ->
+              commandCapabilitiesSettingsResolver.isEnabled(
+                  definition.capability(), context.tenantId(), context.gameInstanceId()))
           .orElse(true);
     } catch (RuntimeException ex) {
       LOG.warn(
@@ -549,12 +511,11 @@ public class TextCommandInterpreter {
       List<PlayerOutput> outputs) {
     return promptComposer
         .compose(context)
-        .map(
-            prompt -> {
-              java.util.ArrayList<PlayerOutput> combined = new java.util.ArrayList<>(outputs);
-              combined.add(prompt);
-              return List.copyOf(combined);
-            })
+        .map(prompt -> {
+          java.util.ArrayList<PlayerOutput> combined = new java.util.ArrayList<>(outputs);
+          combined.add(prompt);
+          return List.copyOf(combined);
+        })
         .orElse(outputs);
   }
 

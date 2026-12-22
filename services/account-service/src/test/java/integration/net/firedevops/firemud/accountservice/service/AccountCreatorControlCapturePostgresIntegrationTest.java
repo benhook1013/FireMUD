@@ -101,19 +101,17 @@ class AccountCreatorControlCapturePostgresIntegrationTest {
 
     var committed =
         Objects.requireNonNull(
-            fixture.transaction.execute(
-                ignored -> {
-                  fixture.tenants.importVerified(creation);
-                  fixture.generations.initializeTenantIfAbsent(tenantId);
-                  var bootstrap = fixture.bootstrap.bootstrap(creator);
-                  fixture.insertControlledIndividualSource(party);
-                  var resolved =
-                      fixture.parties.readIndividualSource(party.creatorPartyId(), accountId);
-                  var association =
-                      fixture.parties.associateFresh(partyRequestId, creator, resolved);
-                  return new CommittedSources(
-                      bootstrap, new InitialAssociationReadback(creator, association, party));
-                }));
+            fixture.transaction.execute(ignored -> {
+              fixture.tenants.importVerified(creation);
+              fixture.generations.initializeTenantIfAbsent(tenantId);
+              var bootstrap = fixture.bootstrap.bootstrap(creator);
+              fixture.insertControlledIndividualSource(party);
+              var resolved =
+                  fixture.parties.readIndividualSource(party.creatorPartyId(), accountId);
+              var association = fixture.parties.associateFresh(partyRequestId, creator, resolved);
+              return new CommittedSources(
+                  bootstrap, new InitialAssociationReadback(creator, association, party));
+            }));
 
     var first = fixture.capture(fixture.bootstrap, tenantId);
     assertThat(first.party()).isEqualTo(committed.party());
@@ -367,14 +365,12 @@ class AccountCreatorControlCapturePostgresIntegrationTest {
 
     private CapturedSources capture(AccountTenantCreationBootstrapService owner, UUID tenantId) {
       return Objects.requireNonNull(
-          transaction.execute(
-              ignored -> {
-                var scope = parties.lockExistingInitialAssociationScope(tenantId);
-                var creator =
-                    owner.readExistingCreatorControlCaptureSources(scope.accountId(), tenantId);
-                return new CapturedSources(
-                    creator, parties.readExistingInitialAssociation(tenantId));
-              }));
+          transaction.execute(ignored -> {
+            var scope = parties.lockExistingInitialAssociationScope(tenantId);
+            var creator =
+                owner.readExistingCreatorControlCaptureSources(scope.accountId(), tenantId);
+            return new CapturedSources(creator, parties.readExistingInitialAssociation(tenantId));
+          }));
     }
   }
 }

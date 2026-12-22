@@ -104,7 +104,7 @@ final class AccountGameplayAdmissionOriginalAckReceiptCommitExecutor {
             if (!result.next()) throw denied();
             int version = result.getInt(1);
             if (version < 180000
-                || version >= 190000
+                || version >= 200000
                 || result.getBoolean(2)
                 || !"on".equals(result.getString(3))) throw denied();
             covered = result.getBoolean(4);
@@ -146,16 +146,15 @@ final class AccountGameplayAdmissionOriginalAckReceiptCommitExecutor {
     transaction.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
     transaction.setReadOnly(false);
     var result =
-        transaction.execute(
-            status -> {
-              if (!status.isNewTransaction()) throw denied();
-              Connection connection = manager.bindConnection();
-              var dsl = DSL.using(connection, SQLDialect.POSTGRES);
-              var repository =
-                  new AccountGameplayAdmissionOriginalAckReceiptRepository(
-                      dsl, new AccountGameplayAdmissionLeaseRepository(dsl));
-              return Objects.requireNonNull(operation.apply(repository));
-            });
+        transaction.execute(status -> {
+          if (!status.isNewTransaction()) throw denied();
+          Connection connection = manager.bindConnection();
+          var dsl = DSL.using(connection, SQLDialect.POSTGRES);
+          var repository =
+              new AccountGameplayAdmissionOriginalAckReceiptRepository(
+                  dsl, new AccountGameplayAdmissionLeaseRepository(dsl));
+          return Objects.requireNonNull(operation.apply(repository));
+        });
     if (!manager.committed) throw denied();
     return Objects.requireNonNull(result);
   }
@@ -216,7 +215,7 @@ final class AccountGameplayAdmissionOriginalAckReceiptCommitExecutor {
             if (!settings.next()) throw denied();
             int version = settings.getInt(1);
             if (version < 180000
-                || version >= 190000
+                || version >= 200000
                 || settings.getBoolean(2)
                 || !"on".equals(settings.getString(3))
                 || !"on".equals(settings.getString(4))

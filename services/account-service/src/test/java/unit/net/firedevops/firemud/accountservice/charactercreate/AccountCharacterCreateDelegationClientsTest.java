@@ -49,12 +49,9 @@ class AccountCharacterCreateDelegationClientsTest {
   @Test
   void resolverStaysUnavailableDespiteConcreteDelegationComposition() {
     var clients = clients();
-    assertThatThrownBy(
-            () ->
-                clients.resolvePublicProduction(
-                    NAMESPACE,
-                    mock(AccountCharacterCreatePrincipal.class),
-                    intent.connectScopeId()))
+    assertThatThrownBy(() ->
+            clients.resolvePublicProduction(
+                NAMESPACE, mock(AccountCharacterCreatePrincipal.class), intent.connectScopeId()))
         .hasMessageContaining("UNAVAILABLE");
     assertThatThrownBy(() -> clients.requireExactOriginalSource(intent))
         .hasMessageContaining("UNAVAILABLE");
@@ -182,10 +179,9 @@ class AccountCharacterCreateDelegationClientsTest {
                                 .setOperationId(UUID.randomUUID().toString())))
                 .build(),
             terminal.toBuilder().setUnknownFields(unknown()).build())) {
-      assertThatThrownBy(
-              () ->
-                  AccountCharacterCreateDelegationBindings.terminal(
-                      request, account, target, lifecycle, changed))
+      assertThatThrownBy(() ->
+              AccountCharacterCreateDelegationBindings.terminal(
+                  request, account, target, lifecycle, changed))
           .hasMessageContaining("original CHARACTER_CREATE");
     }
   }
@@ -196,31 +192,28 @@ class AccountCharacterCreateDelegationClientsTest {
     var lifecycle = lifecycle();
     var terminal = terminal(target, lifecycle);
     var request = AccountCharacterCreateDelegationBindings.request(account, target, lifecycle);
-    assertThatThrownBy(
-            () ->
-                AccountCharacterCreateDelegationBindings.terminal(
-                    request,
-                    account,
-                    target,
-                    lifecycle,
-                    terminal.toBuilder()
-                        .setOutcome(
-                            EntityCharacterCreateOutcome
-                                .ENTITY_CHARACTER_CREATE_OUTCOME_UNSPECIFIED)
-                        .build()))
+    assertThatThrownBy(() ->
+            AccountCharacterCreateDelegationBindings.terminal(
+                request,
+                account,
+                target,
+                lifecycle,
+                terminal.toBuilder()
+                    .setOutcome(
+                        EntityCharacterCreateOutcome.ENTITY_CHARACTER_CREATE_OUTCOME_UNSPECIFIED)
+                    .build()))
         .hasMessageContaining("original CHARACTER_CREATE");
-    assertThatThrownBy(
-            () ->
-                AccountCharacterCreateDelegationBindings.terminal(
-                    request,
-                    account,
-                    target,
-                    lifecycle,
-                    terminal.toBuilder()
-                        .clearCharacterId()
-                        .setOutcome(
-                            EntityCharacterCreateOutcome.ENTITY_CHARACTER_CREATE_OUTCOME_ABORTED)
-                        .build()))
+    assertThatThrownBy(() ->
+            AccountCharacterCreateDelegationBindings.terminal(
+                request,
+                account,
+                target,
+                lifecycle,
+                terminal.toBuilder()
+                    .clearCharacterId()
+                    .setOutcome(
+                        EntityCharacterCreateOutcome.ENTITY_CHARACTER_CREATE_OUTCOME_ABORTED)
+                    .build()))
         .hasMessageContaining("original CHARACTER_CREATE");
     // A genuine definitive abort may be returned by Entity after an independently fenced race;
     // recognizing its exact terminal here does not release any hold or invoke Abort RPC.
@@ -240,29 +233,27 @@ class AccountCharacterCreateDelegationClientsTest {
   void targetSnapshotCannotSubstituteAccountSourceLifecycleOrPointerVersion() {
     var target = target();
     AccountCharacterCreateDelegationBindings.gameSession(account, target);
-    assertThatThrownBy(
-            () ->
-                AccountCharacterCreateDelegationBindings.gameSession(
-                    account,
-                    target.toBuilder()
-                        .setAccountProtection(
-                            account.toBuilder()
-                                .setOriginalMembershipSnapshot(ByteString.copyFromUtf8("changed")))
-                        .build()))
+    assertThatThrownBy(() ->
+            AccountCharacterCreateDelegationBindings.gameSession(
+                account,
+                target.toBuilder()
+                    .setAccountProtection(
+                        account.toBuilder()
+                            .setOriginalMembershipSnapshot(ByteString.copyFromUtf8("changed")))
+                    .build()))
         .hasMessageContaining("original CHARACTER_CREATE");
     try {
       var snapshot = CharacterCreateTargetSnapshot.parseFrom(target.getOriginalTargetEvidence());
-      assertThatThrownBy(
-              () ->
-                  AccountCharacterCreateDelegationBindings.gameSession(
-                      account,
-                      target.toBuilder()
-                          .setOriginalTargetEvidence(
-                              snapshot.toBuilder()
-                                  .setPointerVersion(snapshot.getPointerVersion() + 1)
-                                  .build()
-                                  .toByteString())
-                          .build()))
+      assertThatThrownBy(() ->
+              AccountCharacterCreateDelegationBindings.gameSession(
+                  account,
+                  target.toBuilder()
+                      .setOriginalTargetEvidence(
+                          snapshot.toBuilder()
+                              .setPointerVersion(snapshot.getPointerVersion() + 1)
+                              .build()
+                              .toByteString())
+                      .build()))
           .hasMessageContaining("original CHARACTER_CREATE");
     } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
       throw new AssertionError(malformed);

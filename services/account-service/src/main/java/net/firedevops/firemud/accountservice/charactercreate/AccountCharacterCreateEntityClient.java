@@ -4,6 +4,7 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.ManagedChannel;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import net.firedevops.firemud.account.v1.ReadOriginalCharacterCreateProtectionResponse;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
@@ -72,7 +73,7 @@ public final class AccountCharacterCreateEntityClient
     AccountCharacterCreateDelegationBindings.gameSession(account, target);
     AccountCharacterCreateDelegationBindings.world(account, world);
     var request = AccountCharacterCreateDelegationBindings.request(account, target, world);
-    var committed = calls().commitProtectedCharacterCreate(request);
+    var committed = withEntityCall(stub -> stub.commitProtectedCharacterCreate(request));
     AccountCharacterCreateDelegationBindings.terminal(request, account, target, world, committed);
     var readback = readOriginalTerminal(account, target, world);
     if (!committed.equals(readback)) throw AccountCharacterCreateDelegationBindings.invalid();
@@ -90,19 +91,24 @@ public final class AccountCharacterCreateEntityClient
     AccountCharacterCreateDelegationBindings.world(account, world);
     var request = AccountCharacterCreateDelegationBindings.request(account, target, world);
     var terminal =
-        calls()
-            .readEntityCharacterCreateTerminal(
+        withEntityCall(stub ->
+            stub.readEntityCharacterCreateTerminal(
                 ReadEntityCharacterCreateTerminalRequest.newBuilder()
                     .setOriginal(request.getOriginal())
-                    .build());
+                    .build()));
     AccountCharacterCreateDelegationBindings.terminal(request, account, target, world, terminal);
     return terminal;
   }
 
-  private EntityCharacterCreateServiceGrpc.EntityCharacterCreateServiceBlockingStub calls() {
-    return requireInitializedStub("Creation Entity terminal client is not initialized")
-        .withMaxInboundMessageSize(AccountCharacterCreateDelegationBindings.MAX_TERMINAL_BYTES)
-        .withDeadlineAfter(5, TimeUnit.SECONDS);
+  private <R> R withEntityCall(
+      Function<EntityCharacterCreateServiceGrpc.EntityCharacterCreateServiceBlockingStub, R> call) {
+    return withPublishedInitializedStub(
+        "Creation Entity terminal client is not initialized",
+        stub ->
+            call.apply(
+                stub.withMaxInboundMessageSize(
+                        AccountCharacterCreateDelegationBindings.MAX_TERMINAL_BYTES)
+                    .withDeadlineAfter(5, TimeUnit.SECONDS)));
   }
 
   /**
@@ -114,11 +120,11 @@ public final class AccountCharacterCreateEntityClient
     requireNoAmbientSql("Entity creation calls require no ambient Account transaction");
     AccountCharacterCreateDelegationBindings.requireAccount(namespace, account);
     var terminal =
-        calls()
-            .readEntityCharacterCreateTerminal(
+        withEntityCall(stub ->
+            stub.readEntityCharacterCreateTerminal(
                 ReadEntityCharacterCreateTerminalRequest.newBuilder()
                     .setOriginal(AccountCharacterCreateDelegationBindings.original(account))
-                    .build());
+                    .build()));
     AccountCharacterCreateDelegationBindings.exact(
         terminal, AccountCharacterCreateDelegationBindings.MAX_TERMINAL_BYTES);
     try {

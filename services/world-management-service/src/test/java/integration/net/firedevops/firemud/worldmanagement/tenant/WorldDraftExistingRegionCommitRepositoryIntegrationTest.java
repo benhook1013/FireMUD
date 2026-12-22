@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.HISTORY;
 import static net.firedevops.firemud.worldmanagement.WorldPostgresMigrationTestSupport.migration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -111,13 +112,15 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
         function("world_consume_region_execution_manifest(text,text,jsonb,jsonb)");
     freshGuardBeforeUpgrade = function("world_guard_graph_application()");
     migration(source, SCHEMA, "1071").migrate();
-    assertCatalogSeal(dsl, 7);
+    assertCatalogSeal(dsl, 13);
     retainedV1Input = stage(retained, retained.region(), "Retained v1", 1, 1);
     retainedV1 = storeV1(retainedV1Input);
     retainedV1History = history(retainedV1Input);
+    migration(source, SCHEMA, "1072").migrate();
+    assertCatalogSeal(dsl, 14);
     migration(source, SCHEMA, "1074").migrate();
-    assertCatalogSeal(dsl, 10);
-    migration(source, SCHEMA, null).migrate();
+    assertCatalogSeal(dsl, 16);
+    migration(source, SCHEMA, "1076").migrate();
     repository = new WorldDraftExistingRegionCommitRepository(dsl, fence, JSON);
   }
 
@@ -129,12 +132,50 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(function("world_guard_graph_application()")).isEqualTo(freshGuardBeforeUpgrade);
     assertThat(catalogFacts())
         .startsWith(catalogBeforeUpgrade.substring(0, catalogBeforeUpgrade.length() - 1));
-    assertCatalogSeal(dsl, 13);
+    assertCatalogSeal(dsl, 18);
     String freshSchema =
         "world_existing_region_fresh_" + UUID.randomUUID().toString().replace("-", "");
     var fresh = source(freshSchema);
-    migration(fresh, freshSchema, null).migrate();
-    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 13);
+    migration(fresh, freshSchema, "1076").migrate();
+    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 18);
+  }
+
+  @Test
+  void installedCatalogRequiresEveryInheritedDottedMigrationAtEveryComposedFrontier() {
+    String schema =
+        "world_existing_region_catalog_" + UUID.randomUUID().toString().replace("-", "");
+    var isolated = source(schema);
+    var context = DSL.using(new TransactionAwareDataSourceProxy(isolated), SQLDialect.POSTGRES);
+    var transaction = new TransactionTemplate(new DataSourceTransactionManager(isolated));
+    List<String> inherited = List.of("1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6");
+
+    for (String frontier : List.of("1070.6", "1071", "1072")) {
+      migration(isolated, schema, frontier).migrate();
+      assertThat(
+              one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))
+          .as("clean checkout at V%s", frontier)
+          .isTrue();
+      for (String required : inherited) {
+        transaction.executeWithoutResult(status -> {
+          status.setRollbackOnly();
+          assertThat(
+                  context.execute(
+                      "DELETE FROM " + HISTORY + " WHERE version = ? AND success", required))
+              .as("remove only the local fixture row for V%s", required)
+              .isEqualTo(1);
+          assertThat(
+                  one(context, "SELECT world_runtime_family_catalog_installed()")
+                      .get(0, Boolean.class))
+              .as("V%s does not qualify without V%s", frontier, required)
+              .isFalse();
+        });
+        assertThat(
+                one(context, "SELECT world_runtime_family_catalog_installed()")
+                    .get(0, Boolean.class))
+            .as("rolled-back V%s fixture at V%s", required, frontier)
+            .isTrue();
+      }
+    }
   }
 
   @Test
@@ -173,26 +214,24 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
                     staged.originalOperation().commitId())
                 .get(0, Long.class))
         .isZero();
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status -> {
-                      var op = staged.originalOperation();
-                      dsl.execute(
-                          "INSERT INTO world_draft_graph_application "
-                              + "(operation_id,request_id,commit_id,authorization_fence_id,operation_bytes,account_binding_bytes,"
-                              + "account_binding_digest,result_bytes,result_digest) VALUES (?,?,?,?,?,?,?,?,?)",
-                          op.operationId(),
-                          op.requestId(),
-                          op.commitId(),
-                          op.authorizationFenceId(),
-                          op.canonicalBytes(),
-                          op.accountBindingBytes(),
-                          op.accountBindingDigest(),
-                          result.resultBytes(),
-                          WorldDraftGraphAppliedResult.digest(result.resultBytes()));
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            write.execute(status -> {
+              var op = staged.originalOperation();
+              dsl.execute(
+                  "INSERT INTO world_draft_graph_application "
+                      + "(operation_id,request_id,commit_id,authorization_fence_id,operation_bytes,account_binding_bytes,account_binding_digest,result_bytes,result_digest)"
+                      + " VALUES (?,?,?,?,?,?,?,?,?)",
+                  op.operationId(),
+                  op.requestId(),
+                  op.commitId(),
+                  op.authorizationFenceId(),
+                  op.canonicalBytes(),
+                  op.accountBindingBytes(),
+                  op.accountBindingDigest(),
+                  result.resultBytes(),
+                  WorldDraftGraphAppliedResult.digest(result.resultBytes()));
+              return null;
+            }))
         .isInstanceOf(RuntimeException.class);
   }
 
@@ -288,44 +327,41 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var staged = stage(f, f.region(), "Attempt", 1, 1);
     long row = rowKey(f, f.region());
     String before = currentFacts(f);
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status -> dsl.execute("UPDATE region SET name='numeric' WHERE id=?", row)))
+    assertThatThrownBy(() ->
+            write.execute(
+                status -> dsl.execute("UPDATE region SET name='numeric' WHERE id=?", row)))
         .isInstanceOf(RuntimeException.class);
     for (String oldOrNew : List.of("old", "new", "transaction", "numeric")) {
-      assertThatThrownBy(
-              () ->
-                  write.execute(
-                      status -> {
-                        var original =
-                            one(dsl, "SELECT to_jsonb(r)::text FROM region r WHERE id=?", row)
-                                .get(0, String.class);
-                        var after = JSON.readTree(original).deepCopy();
-                        ((tools.jackson.databind.node.ObjectNode) after).put("name", "forged");
-                        String binding = staged.originalOperation().binding().canonicalJson();
-                        if (oldOrNew.equals("numeric"))
-                          binding = binding.replace(f.region().toString(), Long.toString(row));
-                        dsl.execute(
-                            "INSERT INTO world_region_draft_execution_manifest "
-                                + "(transaction_id,operation_id,table_name,row_id,row_operation,version_identity_operation_id,"
-                                + "local_tenant_key,local_version_key,owner_binding,complete_binding,expected_old,expected_new) "
-                                + "VALUES (txid_current()+?,?,'region',?,'UPDATE',?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb)",
-                            oldOrNew.equals("transaction") ? 1 : 0,
-                            staged.originalOperation().commitId(),
-                            row,
-                            f.graph().plan().ownerBinding().versionIdentityOperationId(),
-                            f.graph().sourceIntake().localTenantKey(),
-                            f.graph().versionIdentity().localVersionKey(),
-                            org.jooq.JSONB.valueOf(
-                                WorldDraftTopologyCommitRepository.ownerBindingJson(
-                                    f.graph().plan().ownerBinding())),
-                            binding,
-                            oldOrNew.equals("old") ? "{}" : original,
-                            oldOrNew.equals("new") ? "{}" : after.toString());
-                        dsl.execute("UPDATE region SET name='forged' WHERE id=?", row);
-                        return null;
-                      }))
+      assertThatThrownBy(() ->
+              write.execute(status -> {
+                var original =
+                    one(dsl, "SELECT to_jsonb(r)::text FROM region r WHERE id=?", row)
+                        .get(0, String.class);
+                var after = JSON.readTree(original).deepCopy();
+                ((tools.jackson.databind.node.ObjectNode) after).put("name", "forged");
+                String binding = staged.originalOperation().binding().canonicalJson();
+                if (oldOrNew.equals("numeric"))
+                  binding = binding.replace(f.region().toString(), Long.toString(row));
+                dsl.execute(
+                    "INSERT INTO world_region_draft_execution_manifest "
+                        + "(transaction_id,operation_id,table_name,row_id,row_operation,version_identity_operation_id,local_tenant_key,local_version_key,owner_binding,complete_binding,expected_old,expected_new)"
+                        + " VALUES"
+                        + " (txid_current()+?,?,'region',?,'UPDATE',?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb)",
+                    oldOrNew.equals("transaction") ? 1 : 0,
+                    staged.originalOperation().commitId(),
+                    row,
+                    f.graph().plan().ownerBinding().versionIdentityOperationId(),
+                    f.graph().sourceIntake().localTenantKey(),
+                    f.graph().versionIdentity().localVersionKey(),
+                    org.jooq.JSONB.valueOf(
+                        WorldDraftTopologyCommitRepository.ownerBindingJson(
+                            f.graph().plan().ownerBinding())),
+                    binding,
+                    oldOrNew.equals("old") ? "{}" : original,
+                    oldOrNew.equals("new") ? "{}" : after.toString());
+                dsl.execute("UPDATE region SET name='forged' WHERE id=?", row);
+                return null;
+              }))
           .isInstanceOf(RuntimeException.class)
           .hasStackTraceContaining("Mapped UUID World content");
       assertThat(currentFacts(f)).isEqualTo(before);
@@ -333,19 +369,16 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThatThrownBy(
             () -> write.execute(status -> dsl.execute("DELETE FROM region WHERE id=?", row)))
         .isInstanceOf(RuntimeException.class);
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status ->
-                        dsl.execute(
-                            "UPDATE world_authored_topology_identity SET revision_order='99' WHERE private_row_key=? AND family='REGION'",
-                            row)))
+    assertThatThrownBy(() ->
+            write.execute(status ->
+                dsl.execute(
+                    "UPDATE world_authored_topology_identity SET revision_order='99' WHERE"
+                        + " private_row_key=? AND family='REGION'",
+                    row)))
         .isInstanceOf(RuntimeException.class);
     long zone = rowKey(f, f.zone());
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status -> dsl.execute("UPDATE zone SET name='forged' WHERE id=?", zone)))
+    assertThatThrownBy(() ->
+            write.execute(status -> dsl.execute("UPDATE zone SET name='forged' WHERE id=?", zone)))
         .isInstanceOf(RuntimeException.class);
     assertThat(currentFacts(f)).isEqualTo(before);
   }
@@ -364,34 +397,30 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
             binding
                 .canonicalJson()
                 .replace("\"scopeId\":\"" + f.region(), "\"scopeId\":\"" + UUID.randomUUID()))) {
-      assertThatThrownBy(
-              () ->
-                  write.execute(
-                      status ->
-                          dsl.fetch(
-                              "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
-                              WorldDraftTopologyCommitRepository.ownerBindingJson(
-                                  f.graph().plan().ownerBinding()),
-                              changed,
-                              JSON.writeValueAsString(
-                                  WorldDraftExistingRegionCommitRepository.executionRevision(
-                                      staged.delta())))))
+      assertThatThrownBy(() ->
+              write.execute(status ->
+                  dsl.fetch(
+                      "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
+                      WorldDraftTopologyCommitRepository.ownerBindingJson(
+                          f.graph().plan().ownerBinding()),
+                      changed,
+                      JSON.writeValueAsString(
+                          WorldDraftExistingRegionCommitRepository.executionRevision(
+                              staged.delta())))))
           .isInstanceOf(RuntimeException.class);
     }
     String wrongOwner =
         WorldDraftTopologyCommitRepository.ownerBindingJson(f.graph().plan().ownerBinding())
             .replace("firemud", "other");
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status ->
-                        dsl.fetch(
-                            "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
-                            wrongOwner,
-                            binding.canonicalJson(),
-                            JSON.writeValueAsString(
-                                WorldDraftExistingRegionCommitRepository.executionRevision(
-                                    staged.delta())))))
+    assertThatThrownBy(() ->
+            write.execute(status ->
+                dsl.fetch(
+                    "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
+                    wrongOwner,
+                    binding.canonicalJson(),
+                    JSON.writeValueAsString(
+                        WorldDraftExistingRegionCommitRepository.executionRevision(
+                            staged.delta())))))
         .isInstanceOf(RuntimeException.class);
     var changedDeltaBinding =
         updateBinding(
@@ -477,31 +506,25 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var pool = Executors.newFixedThreadPool(2);
     try {
       var writer =
-          pool.submit(
-              () ->
-                  write.execute(
-                      status -> {
-                        fence.lockOpenAndResolve(staged.originalOperation().ownerBinding());
-                        writerPid.set(one(dsl, "SELECT pg_backend_pid()").get(0, Integer.class));
-                        ownerLocked.countDown();
-                        await(releaseOwner);
-                        return repository.store(staged);
-                      }));
+          pool.submit(() ->
+              write.execute(status -> {
+                fence.lockOpenAndResolve(staged.originalOperation().ownerBinding());
+                writerPid.set(one(dsl, "SELECT pg_backend_pid()").get(0, Integer.class));
+                ownerLocked.countDown();
+                await(releaseOwner);
+                return repository.store(staged);
+              }));
       assertThat(ownerLocked.await(20, TimeUnit.SECONDS)).isTrue();
       var freezing =
-          pool.submit(
-              () ->
-                  write.execute(
-                      status -> {
-                        freezePid.set(one(dsl, "SELECT pg_backend_pid()").get(0, Integer.class));
-                        return fence.claimFreeze(
-                            freeze(f),
-                            () ->
-                                new WorldDesignPublicationFenceEvidence.Checkpoint(
-                                    f.graph().selectedCommit().commitId().toString(),
-                                    "c".repeat(64),
-                                    3));
-                      }));
+          pool.submit(() ->
+              write.execute(status -> {
+                freezePid.set(one(dsl, "SELECT pg_backend_pid()").get(0, Integer.class));
+                return fence.claimFreeze(
+                    freeze(f),
+                    () ->
+                        new WorldDesignPublicationFenceEvidence.Checkpoint(
+                            f.graph().selectedCommit().commitId().toString(), "c".repeat(64), 3));
+              }));
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
       boolean blocked = false;
       while (System.nanoTime() < deadline) {
@@ -540,18 +563,16 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     try {
       var futures =
           List.of(first, second).stream()
-              .map(
-                  staged ->
-                      pool.submit(
-                          () -> {
-                            await(start);
-                            try {
-                              store(staged);
-                              return true;
-                            } catch (RuntimeException conflict) {
-                              return false;
-                            }
-                          }))
+              .map(staged ->
+                  pool.submit(() -> {
+                    await(start);
+                    try {
+                      store(staged);
+                      return true;
+                    } catch (RuntimeException conflict) {
+                      return false;
+                    }
+                  }))
               .toList();
       start.countDown();
       var result = new ArrayList<Boolean>();
@@ -714,13 +735,12 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     String originalHistory = history(batch);
     store(stage(f, f.region(), "Later first", 2, 2));
     store(stage(f, f.otherRegion(), "Later second", 2, 2));
-    write.execute(
-        status ->
-            fence.claimFreeze(
-                freeze(f),
-                () ->
-                    new WorldDesignPublicationFenceEvidence.Checkpoint(
-                        f.graph().selectedCommit().commitId().toString(), "c".repeat(64), 4)));
+    write.execute(status ->
+        fence.claimFreeze(
+            freeze(f),
+            () ->
+                new WorldDesignPublicationFenceEvidence.Checkpoint(
+                    f.graph().selectedCommit().commitId().toString(), "c".repeat(64), 4)));
     String before = currentFacts(f);
     assertThat(store(batch).resultBytes()).containsExactly(result.resultBytes());
     assertThat(repository.readCommitted(batch).orElseThrow().graphBytes())
@@ -843,16 +863,14 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
             List.of(executions.getFirst(), executions.getFirst()));
     for (var variant : variants) {
       String before = currentFacts(f);
-      assertThatThrownBy(
-              () ->
-                  write.execute(
-                      status ->
-                          dsl.fetch(
-                              "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)",
-                              WorldDraftTopologyCommitRepository.ownerBindingJson(
-                                  staged.originalOperation().ownerBinding()),
-                              staged.originalOperation().binding().canonicalJson(),
-                              JSON.writeValueAsString(variant))))
+      assertThatThrownBy(() ->
+              write.execute(status ->
+                  dsl.fetch(
+                      "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)",
+                      WorldDraftTopologyCommitRepository.ownerBindingJson(
+                          staged.originalOperation().ownerBinding()),
+                      staged.originalOperation().binding().canonicalJson(),
+                      JSON.writeValueAsString(variant))))
           .isInstanceOf(RuntimeException.class);
       assertThat(currentFacts(f)).isEqualTo(before);
     }
@@ -861,16 +879,14 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
             JSON.readTree(staged.originalOperation().binding().canonicalJson());
     ((tools.jackson.databind.node.ArrayNode) changed.path("affectedUnits")).remove(0);
     String before = currentFacts(f);
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status ->
-                        dsl.fetch(
-                            "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)",
-                            WorldDraftTopologyCommitRepository.ownerBindingJson(
-                                staged.originalOperation().ownerBinding()),
-                            changed.toString(),
-                            JSON.writeValueAsString(executions))))
+    assertThatThrownBy(() ->
+            write.execute(status ->
+                dsl.fetch(
+                    "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)",
+                    WorldDraftTopologyCommitRepository.ownerBindingJson(
+                        staged.originalOperation().ownerBinding()),
+                    changed.toString(),
+                    JSON.writeValueAsString(executions))))
         .hasStackTraceContaining("complete exact UUID");
     assertThat(currentFacts(f)).isEqualTo(before);
   }
@@ -900,74 +916,72 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
       byte[] corrupt = original.resultBytes();
       corrupt[0] ^= 1;
       assertThat(corrupt).isNotEqualTo(original.resultBytes());
-      dsl.connection(
-          connection -> {
-            assertThat(connection.getAutoCommit()).isTrue();
-            var clone = DSL.using(connection, SQLDialect.POSTGRES);
-            assertThat(one(clone, "SHOW session_replication_role").get(0, String.class))
-                .isEqualTo("origin");
-            // Negative retained-row fixture only. The canonical table and every installed guard
-            // remain untouched; a connection-local TEMP shadow supplies the damaged reader input.
-            clone.execute(
-                "CREATE TEMP TABLE world_region_draft_commit AS SELECT * FROM "
-                    + SCHEMA
-                    + ".world_region_draft_commit WHERE request_id=?",
-                staged.originalOperation().requestId());
-            assertThat(
-                    one(
-                            clone,
-                            "SELECT pg_my_temp_schema()=relnamespace FROM pg_class "
-                                + "WHERE oid='world_region_draft_commit'::regclass")
-                        .get(0, Boolean.class))
-                .isTrue();
-            var reader =
-                new WorldDraftExistingRegionCommitRepository(
+      dsl.connection(connection -> {
+        assertThat(connection.getAutoCommit()).isTrue();
+        var clone = DSL.using(connection, SQLDialect.POSTGRES);
+        assertThat(one(clone, "SHOW session_replication_role").get(0, String.class))
+            .isEqualTo("origin");
+        // Negative retained-row fixture only. The canonical table and every installed guard
+        // remain untouched; a connection-local TEMP shadow supplies the damaged reader input.
+        clone.execute(
+            "CREATE TEMP TABLE world_region_draft_commit AS SELECT * FROM "
+                + SCHEMA
+                + ".world_region_draft_commit WHERE request_id=?",
+            staged.originalOperation().requestId());
+        assertThat(
+                one(
+                        clone,
+                        "SELECT pg_my_temp_schema()=relnamespace FROM pg_class "
+                            + "WHERE oid='world_region_draft_commit'::regclass")
+                    .get(0, Boolean.class))
+            .isTrue();
+        var reader =
+            new WorldDraftExistingRegionCommitRepository(
+                clone,
+                new WorldDesignPublicationFenceRepository(
+                    clone, new WorldAuthoredSourceIntakeRepository(clone)),
+                JSON);
+        // Prove this exact real reader accepts the unmodified copied v1/v2 receipt first.
+        assertThat(reader.readCommitted(staged).orElseThrow().resultBytes())
+            .containsExactly(original.resultBytes());
+        String before =
+            one(
                     clone,
-                    new WorldDesignPublicationFenceRepository(
-                        clone, new WorldAuthoredSourceIntakeRepository(clone)),
-                    JSON);
-            // Prove this exact real reader accepts the unmodified copied v1/v2 receipt first.
-            assertThat(reader.readCommitted(staged).orElseThrow().resultBytes())
-                .containsExactly(original.resultBytes());
-            String before =
+                    "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) "
+                        + "FROM world_region_draft_commit t")
+                .get(0, String.class);
+        assertThat(
+                clone.execute(
+                    "UPDATE world_region_draft_commit SET result_bytes=? WHERE request_id=?",
+                    corrupt,
+                    staged.originalOperation().requestId()))
+            .isEqualTo(1);
+        assertThat(
+                one(clone, "SELECT result_bytes FROM world_region_draft_commit")
+                    .get(0, byte[].class))
+            .containsExactly(corrupt);
+        String damaged =
+            one(
+                    clone,
+                    "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) "
+                        + "FROM world_region_draft_commit t")
+                .get(0, String.class);
+        assertThat(damaged).isNotEqualTo(before);
+        assertThatThrownBy(() -> reader.readCommitted(staged))
+            .isExactlyInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
+            .hasMessage("Retained existing REGION bytes differ from the complete original input");
+        assertThat(
                 one(
                         clone,
                         "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) "
                             + "FROM world_region_draft_commit t")
-                    .get(0, String.class);
-            assertThat(
-                    clone.execute(
-                        "UPDATE world_region_draft_commit SET result_bytes=? WHERE request_id=?",
-                        corrupt,
-                        staged.originalOperation().requestId()))
-                .isEqualTo(1);
-            assertThat(
-                    one(clone, "SELECT result_bytes FROM world_region_draft_commit")
-                        .get(0, byte[].class))
-                .containsExactly(corrupt);
-            String damaged =
-                one(
-                        clone,
-                        "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) "
-                            + "FROM world_region_draft_commit t")
-                    .get(0, String.class);
-            assertThat(damaged).isNotEqualTo(before);
-            assertThatThrownBy(() -> reader.readCommitted(staged))
-                .isExactlyInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
-                .hasMessage(
-                    "Retained existing REGION bytes differ from the complete original input");
-            assertThat(
-                    one(
-                            clone,
-                            "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) "
-                                + "FROM world_region_draft_commit t")
-                        .get(0, String.class))
-                .isEqualTo(damaged);
-            // The independent normal connection still reads the untouched original receipt.
-            assertThat(repository.readCommitted(staged).orElseThrow().resultBytes())
-                .containsExactly(original.resultBytes());
-            assertThat(connection.getAutoCommit()).isTrue();
-          });
+                    .get(0, String.class))
+            .isEqualTo(damaged);
+        // The independent normal connection still reads the untouched original receipt.
+        assertThat(repository.readCommitted(staged).orElseThrow().resultBytes())
+            .containsExactly(original.resultBytes());
+        assertThat(connection.getAutoCommit()).isTrue();
+      });
       assertThat(canonicalReceiptOwnerRows()).isEqualTo(canonicalBefore);
       assertThat(repository.readCommitted(staged).orElseThrow().graphBytes())
           .containsExactly(original.graphBytes());
@@ -1055,43 +1069,44 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
 
   private static WorldDraftExistingRegionStoredEvidence storeV1(StagedDelta staged) {
     return Objects.requireNonNull(
-        write.execute(
-            status -> {
-              var plan = staged.delta();
-              var binding = plan.binding();
-              var owner = fence.lockOpenAndResolve(plan.ownerBinding());
-              String snapshot =
-                  one(
-                          dsl,
-                          "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)::text",
-                          WorldDraftTopologyCommitRepository.ownerBindingJson(plan.ownerBinding()),
-                          binding.canonicalJson(),
-                          JSON.writeValueAsString(
-                              WorldDraftExistingRegionCommitRepository.executionRevision(plan)))
-                      .get(0, String.class);
-              var stored = WorldDraftExistingRegionStoredEvidence.create(staged, snapshot);
-              dsl.execute(
-                  "INSERT INTO world_region_draft_commit (target_namespace,canonical_tenant_id,canonical_version_id,"
-                      + "request_id,commit_id,version_identity_operation_id,local_tenant_key,local_version_key,"
-                      + "owner_binding_json,binding_json,binding_digest,graph_bytes,graph_sha256,result_bytes,storage_status)"
-                      + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                  plan.ownerBinding().targetNamespace(),
-                  binding.target().canonicalTenantId(),
-                  binding.target().canonicalVersionId(),
-                  binding.requestId(),
-                  binding.commitId(),
-                  plan.ownerBinding().versionIdentityOperationId(),
-                  owner.localTenantKey(),
-                  owner.localVersionKey(),
-                  WorldDraftTopologyCommitRepository.ownerBindingJson(plan.ownerBinding()),
-                  binding.canonicalJson(),
-                  binding.digest(),
-                  stored.graphBytes(),
-                  WorldAuthoredGraphSnapshotCapture.sha256(stored.graphBytes()),
-                  stored.resultBytes(),
-                  WorldDraftExistingRegionStoredEvidence.STATUS);
-              return stored;
-            }));
+        write.execute(status -> {
+          var plan = staged.delta();
+          var binding = plan.binding();
+          var owner = fence.lockOpenAndResolve(plan.ownerBinding());
+          String snapshot =
+              one(
+                      dsl,
+                      "SELECT"
+                          + " world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)::text",
+                      WorldDraftTopologyCommitRepository.ownerBindingJson(plan.ownerBinding()),
+                      binding.canonicalJson(),
+                      JSON.writeValueAsString(
+                          WorldDraftExistingRegionCommitRepository.executionRevision(plan)))
+                  .get(0, String.class);
+          var stored = WorldDraftExistingRegionStoredEvidence.create(staged, snapshot);
+          dsl.execute(
+              "INSERT INTO world_region_draft_commit"
+                  + " (target_namespace,canonical_tenant_id,canonical_version_id,"
+                  + "request_id,commit_id,version_identity_operation_id,local_tenant_key,local_version_key,"
+                  + "owner_binding_json,binding_json,binding_digest,graph_bytes,graph_sha256,result_bytes,storage_status)"
+                  + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              plan.ownerBinding().targetNamespace(),
+              binding.target().canonicalTenantId(),
+              binding.target().canonicalVersionId(),
+              binding.requestId(),
+              binding.commitId(),
+              plan.ownerBinding().versionIdentityOperationId(),
+              owner.localTenantKey(),
+              owner.localVersionKey(),
+              WorldDraftTopologyCommitRepository.ownerBindingJson(plan.ownerBinding()),
+              binding.canonicalJson(),
+              binding.digest(),
+              stored.graphBytes(),
+              WorldAuthoredGraphSnapshotCapture.sha256(stored.graphBytes()),
+              stored.resultBytes(),
+              WorldDraftExistingRegionStoredEvidence.STATUS);
+          return stored;
+        }));
   }
 
   private static DraftCommitBinding binding(
@@ -1246,34 +1261,32 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var result = f.graph().applied();
     var vector =
         binding.requiredOwners().stream()
-            .map(
-                owner -> {
-                  var item = new LinkedHashMap<String, Object>();
-                  item.put("owner", owner.name());
-                  item.put("status", "APPLIED");
-                  item.put("commitId", binding.commitId().toString());
-                  item.put("bindingDigest", binding.digest());
-                  item.put(
-                      "resultIdentity",
-                      owner == Owner.WORLD_MANAGEMENT
-                          ? result.resultIdentity()
-                          : "controlled-game-design");
-                  item.put(
-                      "resultBytesBase64",
-                      Base64.getEncoder()
-                          .encodeToString(
-                              owner == Owner.WORLD_MANAGEMENT
-                                  ? result.canonicalBytes()
-                                  : new byte[] {1}));
-                  item.put(
-                      "appliedEpochs",
-                      owner == Owner.WORLD_MANAGEMENT
-                          ? result.appliedEpochs()
-                          : List.of(
-                              new AppliedEpoch(
-                                  "SOURCE", "source", "AGGREGATE", "source", "0", "1")));
-                  return item;
-                })
+            .map(owner -> {
+              var item = new LinkedHashMap<String, Object>();
+              item.put("owner", owner.name());
+              item.put("status", "APPLIED");
+              item.put("commitId", binding.commitId().toString());
+              item.put("bindingDigest", binding.digest());
+              item.put(
+                  "resultIdentity",
+                  owner == Owner.WORLD_MANAGEMENT
+                      ? result.resultIdentity()
+                      : "controlled-game-design");
+              item.put(
+                  "resultBytesBase64",
+                  Base64.getEncoder()
+                      .encodeToString(
+                          owner == Owner.WORLD_MANAGEMENT
+                              ? result.canonicalBytes()
+                              : new byte[] {1}));
+              item.put(
+                  "appliedEpochs",
+                  owner == Owner.WORLD_MANAGEMENT
+                      ? result.appliedEpochs()
+                      : List.of(
+                          new AppliedEpoch("SOURCE", "source", "AGGREGATE", "source", "0", "1")));
+              return item;
+            })
             .toList();
     try {
       String canonical =
@@ -1347,7 +1360,8 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
   private static String physicalRegion(Fixture f, UUID region) {
     return one(
             dsl,
-            "SELECT jsonb_build_object('row',to_jsonb(r),'xmin',xmin::text)::text FROM region r WHERE id=?",
+            "SELECT jsonb_build_object('row',to_jsonb(r),'xmin',xmin::text)::text FROM region r"
+                + " WHERE id=?",
             rowKey(f, region))
         .get(0, String.class);
   }
@@ -1356,8 +1370,9 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(
             one(
                     dsl,
-                    "SELECT draft_revision_epoch FROM world_design_aggregate_epoch "
-                        + "WHERE tenant_id=? AND version_id=? AND aggregate_type='REGION' AND aggregate_id=?",
+                    "SELECT draft_revision_epoch FROM world_design_aggregate_epoch WHERE"
+                        + " tenant_id=? AND version_id=? AND aggregate_type='REGION' AND"
+                        + " aggregate_id=?",
                     f.graph().sourceIntake().localTenantKey(),
                     f.graph().versionIdentity().localVersionKey(),
                     rowKey(f, region))
@@ -1366,8 +1381,9 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(
             one(
                     dsl,
-                    "SELECT draft_scope_revision_epoch FROM world_design_scope_epoch "
-                        + "WHERE tenant_id=? AND version_id=? AND scope_type='REGION_SUBTREE' AND scope_id=?",
+                    "SELECT draft_scope_revision_epoch FROM world_design_scope_epoch WHERE"
+                        + " tenant_id=? AND version_id=? AND scope_type='REGION_SUBTREE' AND"
+                        + " scope_id=?",
                     f.graph().sourceIntake().localTenantKey(),
                     f.graph().versionIdentity().localVersionKey(),
                     region.toString())

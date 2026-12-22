@@ -74,11 +74,8 @@ public final class AccountCharacterCreateService {
     AccountCharacterCreateIntent.requireConnectScope(connectScopeId);
 
     AccountCharacterCreateIntent original =
-        transaction.execute(
-            status ->
-                repository
-                    .findOriginal(namespace, accountId, createCharacterRequestId)
-                    .orElse(null));
+        transaction.execute(status ->
+            repository.findOriginal(namespace, accountId, createCharacterRequestId).orElse(null));
     if (original == null) {
       var source =
           Objects.requireNonNull(

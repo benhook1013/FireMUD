@@ -402,6 +402,13 @@ public final class GameSessionControlPlaneGrpcService
               .withDescription("Exact fixed fixture launch owner read is unavailable")
               .asRuntimeException());
     } catch (RuntimeException failure) {
+      if (isPersistenceAvailabilityFailure(failure)) {
+        responseObserver.onError(
+            Status.UNAVAILABLE
+                .withDescription("Fixture launch owner storage is temporarily unavailable")
+                .asRuntimeException());
+        return;
+      }
       logger.error("GetRunOwnedFixtureLaunchAssociation failed", failure);
       responseObserver.onError(
           Status.INTERNAL.withDescription("Fixture launch owner read failed").asRuntimeException());

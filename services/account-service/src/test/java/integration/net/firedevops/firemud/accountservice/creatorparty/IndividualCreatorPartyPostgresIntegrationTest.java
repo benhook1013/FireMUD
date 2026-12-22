@@ -107,31 +107,29 @@ class IndividualCreatorPartyPostgresIntegrationTest {
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       Future<?> retained =
-          executor.submit(
-              () ->
-                  tx(
-                      fixture.db(),
-                      () -> {
-                        insertRetainedHistory(fixture);
-                        retainedPid.set(backendPid(fixture.db()));
-                        retainedLocked.countDown();
-                        await(releaseRetained);
-                        return null;
-                      }));
+          executor.submit(() ->
+              tx(
+                  fixture.db(),
+                  () -> {
+                    insertRetainedHistory(fixture);
+                    retainedPid.set(backendPid(fixture.db()));
+                    retainedLocked.countDown();
+                    await(releaseRetained);
+                    return null;
+                  }));
       assertThat(retainedLocked.await(10, TimeUnit.SECONDS)).isTrue();
 
       Future<?> fresh =
-          executor.submit(
-              () ->
-                  tx(
-                      fixture.db(),
-                      () -> {
-                        freshPid.set(backendPid(fixture.db()));
-                        freshStarted.countDown();
-                        return fixture
-                            .owner()
-                            .associateFresh(UUID.randomUUID(), fixture.creator(), fixture.party());
-                      }));
+          executor.submit(() ->
+              tx(
+                  fixture.db(),
+                  () -> {
+                    freshPid.set(backendPid(fixture.db()));
+                    freshStarted.countDown();
+                    return fixture
+                        .owner()
+                        .associateFresh(UUID.randomUUID(), fixture.creator(), fixture.party());
+                  }));
       assertThat(freshStarted.await(10, TimeUnit.SECONDS)).isTrue();
       assertDatabaseLockWait(fixture.db(), freshPid.get(), retainedPid.get());
 

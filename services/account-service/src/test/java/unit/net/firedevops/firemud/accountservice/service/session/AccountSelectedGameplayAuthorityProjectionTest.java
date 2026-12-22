@@ -34,15 +34,13 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
                     value.canonicalBytes(), ACCOUNT, TENANT)
                 .canonicalBytes())
         .containsExactly(value.canonicalBytes());
-    assertThatThrownBy(
-            () ->
-                AccountSelectedGameplayAuthorityProjection.decode(
-                    value.canonicalBytes(), UUID.randomUUID(), TENANT))
+    assertThatThrownBy(() ->
+            AccountSelectedGameplayAuthorityProjection.decode(
+                value.canonicalBytes(), UUID.randomUUID(), TENANT))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                AccountSelectedGameplayAuthorityProjection.membership(
-                    member(ACCOUNT, TENANT, "1", "7", "2"), 9L))
+    assertThatThrownBy(() ->
+            AccountSelectedGameplayAuthorityProjection.membership(
+                member(ACCOUNT, TENANT, "1", "7", "2"), 9L))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -95,6 +93,14 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
     assertThatThrownBy(() -> sequenceOneCheckpoint.requireSuccessorOf(null))
         .isInstanceOf(IllegalArgumentException.class);
 
+    for (String tenantGeneration : List.of("1", "2")) {
+      var nonAdvancingTenant =
+          AccountSelectedGameplayAuthorityProjection.membership(
+              authorityCheckpoint(ACCOUNT, TENANT, "2", "7", "2", tenantGeneration, "player"));
+      assertThatThrownBy(() -> nonAdvancingTenant.requireSuccessorOf(prior))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+
     var changedVersion =
         AccountSelectedGameplayAuthorityProjection.membership(
             authorityCheckpoint(ACCOUNT, TENANT, "2", "8", "2", "3", "player"));
@@ -112,9 +118,9 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
   void invalidatingMembershipTransitionCanBeCheckpointedAndFollowedByOrdinaryChange() {
     var joined =
         AccountSelectedGameplayAuthorityProjection.membership(
-            member(ACCOUNT, TENANT, "1", "2", "1"));
+            member(ACCOUNT, TENANT, "1", "2", "1", "2", List.of("designer", "player"), false));
     joined.requireSuccessorOf(null);
-    var roleRemovalEvent = member(ACCOUNT, TENANT, "2", "3", "2", true);
+    var roleRemovalEvent = member(ACCOUNT, TENANT, "2", "3", "2", "2", List.of("player"), true);
     var roleRemoved = AccountSelectedGameplayAuthorityProjection.membership(roleRemovalEvent);
     roleRemoved.requireSuccessorOf(joined);
 
@@ -124,7 +130,7 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
 
     var ordinaryChange =
         AccountSelectedGameplayAuthorityProjection.membership(
-            member(ACCOUNT, TENANT, "4", "4", "2"));
+            member(ACCOUNT, TENANT, "4", "4", "2", "3", List.of("player"), false));
     ordinaryChange.requireSuccessorOf(paidCheckpoint);
 
     assertThat(roleRemovalEvent.callerBoundAuthorityInvalidated()).isTrue();
@@ -150,10 +156,9 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
             json.replace("\"sourceVersion\":\"2\"", "\"generation\":\"2\""),
             json.replace("\"sourceVersion\":\"2\"", "\"sourceVersion\":\"2\",\"extra\":true"),
             json.replace("\"sourceVersion\":\"2\"", "\"sourceVersion\":2"))) {
-      assertThatThrownBy(
-              () ->
-                  AccountSelectedGameplayAuthorityProjection.decode(
-                      malformed.getBytes(StandardCharsets.UTF_8), ACCOUNT, TENANT))
+      assertThatThrownBy(() ->
+              AccountSelectedGameplayAuthorityProjection.decode(
+                  malformed.getBytes(StandardCharsets.UTF_8), ACCOUNT, TENANT))
           .isInstanceOf(IllegalArgumentException.class);
     }
   }
@@ -206,7 +211,7 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
 
   public static MembershipAuthorityEventV1Codec.MembershipEvent member(
       UUID account, UUID tenant, String sequence, String version, String generation) {
-    return member(account, tenant, sequence, version, generation, false);
+    return member(account, tenant, sequence, version, generation, "2", List.of("player"), false);
   }
 
   private static MembershipAuthorityEventV1Codec.MembershipEvent member(
@@ -215,6 +220,8 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
       String sequence,
       String version,
       String generation,
+      String tenantGeneration,
+      List<String> roles,
       boolean callerBoundAuthorityInvalidated) {
     return MembershipAuthorityEventV1Codec.seal(
         Map.ofEntries(
@@ -241,13 +248,13 @@ public class AccountSelectedGameplayAuthorityProjectionTest {
                     "accountAuthorityGeneration",
                     "1",
                     "tenantAuthorityGeneration",
-                    Map.of(tenant.toString(), "2"),
+                    Map.of(tenant.toString(), tenantGeneration),
                     "membershipAuthorityGeneration",
                     Map.of(tenant.toString(), generation),
                     "privateRealmGrantVersions",
                     List.of())),
             Map.entry("issuanceFence", "1"),
-            Map.entry("roles", List.of("player")),
+            Map.entry("roles", roles),
             Map.entry("gameplayAdmissionAllowed", true),
             Map.entry("callerBoundAuthorityInvalidated", callerBoundAuthorityInvalidated)));
   }

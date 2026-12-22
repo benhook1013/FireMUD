@@ -140,10 +140,7 @@ class CanonicalLaunchGrpcAuthWiringTest {
     assertThat(descriptorRead.closedStatus()).isNull();
     assertThat(descriptorRead.response()).isNotNull();
     assertThat(descriptorRead.response().getError().getCode()).isNotEqualTo("PERMISSION_DENIED");
-    assertThat(completeRead.dispatched()).isTrue();
-    assertThat(completeRead.closedStatus()).isNull();
-    assertThat(completeRead.response()).isNotNull();
-    assertThat(completeRead.response().getError().getCode()).isEqualTo("PERMISSION_DENIED");
+    assertCompleteBindingDenied(completeRead);
     verify(harness.launchDescriptorService()).resolveLaunchDescriptor(any());
     verify(harness.launchDescriptorService())
         .getLaunchDescriptor(
@@ -209,14 +206,8 @@ class CanonicalLaunchGrpcAuthWiringTest {
             GameDesignGrpcService::getCompleteLaunchBinding);
 
     assertAllowedHandlerReached(worldDescriptorRead);
-    assertThat(worldCompleteRead.dispatched()).isTrue();
-    assertThat(worldCompleteRead.closedStatus()).isNull();
-    assertThat(worldCompleteRead.response()).isNotNull();
-    assertThat(worldCompleteRead.response().getError().getCode()).isEqualTo("PERMISSION_DENIED");
-    assertThat(entityCompleteRead.dispatched()).isTrue();
-    assertThat(entityCompleteRead.closedStatus()).isNull();
-    assertThat(entityCompleteRead.response()).isNotNull();
-    assertThat(entityCompleteRead.response().getError().getCode()).isEqualTo("PERMISSION_DENIED");
+    assertCompleteBindingDenied(worldCompleteRead);
+    assertCompleteBindingDenied(entityCompleteRead);
     verify(harness.launchDescriptorService())
         .getLaunchDescriptor(
             any(UUID.class), any(UUID.class), anyString(), anyString(), anyString(), anyString());
@@ -341,16 +332,19 @@ class CanonicalLaunchGrpcAuthWiringTest {
         readRequest(),
         GameDesignGrpcService::getLaunchDescriptor,
         response -> response.getError().getCode());
-    assertDenied(
-        interceptor,
-        peer,
-        headers,
-        GET_COMPLETE_LAUNCH_BINDING_METHOD,
-        GetLaunchDescriptorRequest.getDefaultInstance(),
-        GetCompleteLaunchBindingResponse.getDefaultInstance(),
-        readRequest(),
-        GameDesignGrpcService::getCompleteLaunchBinding,
-        response -> response.getError().getCode());
+    Harness harness = harness();
+    assertCompleteBindingDenied(
+        dispatchHandler(
+            interceptor,
+            harness,
+            peer,
+            headers,
+            GET_COMPLETE_LAUNCH_BINDING_METHOD,
+            GetLaunchDescriptorRequest.getDefaultInstance(),
+            GetCompleteLaunchBindingResponse.getDefaultInstance(),
+            readRequest(),
+            GameDesignGrpcService::getCompleteLaunchBinding));
+    verifyNoInteractions(harness.launchDescriptorService(), harness.completeLaunchBindingService());
   }
 
   private static <RequestT extends Message, ResponseT extends Message> void assertDenied(
@@ -381,6 +375,12 @@ class CanonicalLaunchGrpcAuthWiringTest {
     assertThat(result.response()).isNotNull();
     assertThat(errorCode.apply(result.response())).isEqualTo("PERMISSION_DENIED");
     verifyNoInteractions(harness.launchDescriptorService(), harness.completeLaunchBindingService());
+  }
+
+  private static void assertCompleteBindingDenied(DispatchResult<?> result) {
+    assertThat(result.dispatched()).isTrue();
+    assertThat(result.closedStatus()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(result.response()).isNull();
   }
 
   private static void assertAllowedHandlerReached(DispatchResult<?> result) {

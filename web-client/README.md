@@ -59,8 +59,19 @@ The owning [Account contract](../design/architecture/microservices/account-servi
 
 ### Disabled static-host preparation
 
-Build the static image from the repository root with
-`docker build -f web-client/Dockerfile -t firemud-frontend:local .`.
+To include checkout configuration in a test image, build from the repository
+root. Set
+`STRIPE_PUBLISHABLE_KEY` in the build shell to the public Stripe test-mode key.
+
+```sh
+docker build -f web-client/Dockerfile -t firemud-frontend:local \
+  --build-arg VITE_STRIPE_PUBLISHABLE_KEY="$STRIPE_PUBLISHABLE_KEY" .
+```
+
+Vite embeds this public value in the browser bundle at build time. Never pass
+a Stripe secret key. Omitting the argument still builds the image and keeps
+the checkout missing-key message; it does not disable account status recovery.
+
 The Dockerfile-specific ignore file includes frontend sources and the shared
 TypeScript configuration without broadening service-image contexts. A
 `web-client/`-only context cannot resolve that shared configuration during Vite's

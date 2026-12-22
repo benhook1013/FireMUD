@@ -103,14 +103,13 @@ class CommunicationWebSocketCrossServiceTest {
     assertThat(responses)
         .anyMatch(response -> response.contains(ChatTestFixtures.canonicalSayText()));
     assertThat(socialStub().lastRequest())
-        .hasValueSatisfying(
-            request -> {
-              assertThat(request.getSenderId()).isEqualTo(ACCOUNT_UUID);
-              assertThat(request.getContent()).isEqualTo("hello travelers");
-              assertThat(request.getType())
-                  .isEqualTo(net.firedevops.firemud.socialgroups.v1.ChatType.CHAT_TYPE_SAY);
-              assertThat(request.getEffectId()).isNotBlank();
-            });
+        .hasValueSatisfying(request -> {
+          assertThat(request.getSenderId()).isEqualTo(ACCOUNT_UUID);
+          assertThat(request.getContent()).isEqualTo("hello travelers");
+          assertThat(request.getType())
+              .isEqualTo(net.firedevops.firemud.socialgroups.v1.ChatType.CHAT_TYPE_SAY);
+          assertThat(request.getEffectId()).isNotBlank();
+        });
 
     GameplayAsyncAssertions.assertMetricEventually(
         gameSession().bean(io.micrometer.core.instrument.MeterRegistry.class),
@@ -204,10 +203,8 @@ class CommunicationWebSocketCrossServiceTest {
             sessionId, "FRIENDS", "Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
     assertThat(responses).hasSizeGreaterThanOrEqualTo(3);
-    assertThat(responses)
-        .anyMatch(
-            response ->
-                response.contains("Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)"));
+    String rosterLine = "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)";
+    assertThat(responses).anyMatch(response -> response.lines().anyMatch(rosterLine::equals));
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(), Long.toString(TENANT_ID), ACCOUNT_UUID);
   }
@@ -223,12 +220,12 @@ class CommunicationWebSocketCrossServiceTest {
             "FRIENDS ONLINE",
             "Friends ONLINE:\n" + "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
+    String rosterLine = "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)";
     assertThat(responses)
-        .anyMatch(
-            response ->
-                response.contains("Friends ONLINE:")
-                    && response.contains(
-                        "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)"));
+        .anyMatch(response -> {
+          var lines = response.lines().toList();
+          return lines.contains("Friends ONLINE:") && lines.contains(rosterLine);
+        });
     GameplaySocialAssertions.assertListFriendsRequest(
         socialStub().lastFriendsRequest(),
         Long.toString(TENANT_ID),
@@ -237,14 +234,29 @@ class CommunicationWebSocketCrossServiceTest {
   }
 
   @Test
-  void websocketLocationScopeFiltersFailClosedWithoutSocialQuery() throws Exception {
+  void websocketFriendsSharedQueriesCanonicalRosterWithoutLocation() throws Exception {
     ensureTestServicesStarted();
     long sessionId = prepareGameInstance();
-    var before = socialStub().lastFriendsRequest();
     List<String> responses =
-        runCommunicationSequence(sessionId, "FRIENDS SHARED", "FRIEND_PRESENCE_UNAVAILABLE");
-    assertThat(responses).anyMatch(response -> response.contains("FRIEND_PRESENCE_UNAVAILABLE"));
-    assertThat(socialStub().lastFriendsRequest()).isEqualTo(before);
+        runCommunicationSequence(
+            sessionId,
+            "FRIENDS SHARED",
+            "Friends SHARED [1/1]:\n"
+                + "1) Sora [acct #"
+                + SORA_ACCOUNT_UUID
+                + "] - online (idle)");
+
+    String rosterLine = "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)";
+    assertThat(responses)
+        .anyMatch(response -> {
+          var lines = response.lines().toList();
+          return lines.contains("Friends SHARED [1/1]:") && lines.contains(rosterLine);
+        });
+    GameplaySocialAssertions.assertListFriendsRequest(
+        socialStub().lastFriendsRequest(),
+        Long.toString(TENANT_ID),
+        ACCOUNT_UUID,
+        net.firedevops.firemud.socialgroups.v1.FriendRosterFilter.FRIEND_ROSTER_FILTER_SHARED);
   }
 
   @Test
@@ -258,10 +270,8 @@ class CommunicationWebSocketCrossServiceTest {
         runCommunicationSequence(
             sessionId, "FRIENDS", "Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)");
 
-    assertThat(responses)
-        .anyMatch(
-            response ->
-                response.contains("Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)"));
+    String rosterLine = "1) Sora [acct #" + SORA_ACCOUNT_UUID + "] - online (idle)";
+    assertThat(responses).anyMatch(response -> response.lines().anyMatch(rosterLine::equals));
   }
 
   @Test
@@ -373,6 +383,8 @@ class CommunicationWebSocketCrossServiceTest {
       client.awaitContains("Friend Sora [acct #" + SORA_ACCOUNT_UUID + "]");
       client.awaitContains("Presence: online (idle)");
       client.awaitContains("Roster entry: #1");
+      assertThat(client.responses())
+          .anyMatch(response -> response.lines().anyMatch("Presence: online (idle)"::equals));
     }
 
     GameplaySocialAssertions.assertGetFriendByOrdinalRequest(
@@ -620,10 +632,6 @@ class CommunicationWebSocketCrossServiceTest {
                               .setPlayableStateScope(
                                   net.firedevops.firemud.entitymanagement.v1.PlayableStateScope
                                       .PLAYABLE_STATE_SCOPE_SHARED)
-                              .setWorldSlug("demo")
-                              .setWorldDisplayName("Demo World")
-                              .setRealmSlug("production")
-                              .setRealmDisplayName("Live Realm")
                               .setActivityState(
                                   FriendPresenceActivityState
                                       .FRIEND_PRESENCE_ACTIVITY_STATE_AUTO_AFK)

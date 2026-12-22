@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import ipaddress
 import json
 import math
 import os
@@ -130,9 +131,12 @@ def _bounded_websocket_client(websocket: Any) -> type:
                 previous_size = len(self.cont_data[1]) if self.cont_data else 0
                 if previous_size + len(frame.data) > MAX_WEBSOCKET_MESSAGE_BYTES:
                     raise _WebSocketReceiveLimitExceeded("WebSocket message exceeds its size limit")
-            elif frame.opcode == _abnf.ABNF.OPCODE_CONT and self.cont_data:
-                if len(self.cont_data[1]) + len(frame.data) > MAX_WEBSOCKET_MESSAGE_BYTES:
-                    raise _WebSocketReceiveLimitExceeded("WebSocket message exceeds its size limit")
+            elif (
+                frame.opcode == _abnf.ABNF.OPCODE_CONT
+                and self.cont_data
+                and len(self.cont_data[1]) + len(frame.data) > MAX_WEBSOCKET_MESSAGE_BYTES
+            ):
+                raise _WebSocketReceiveLimitExceeded("WebSocket message exceeds its size limit")
             super().add(frame)
 
     class BoundedWebSocket(websocket.WebSocket):
@@ -399,6 +403,32 @@ def _validate_origin(config: SmokeConfig) -> None:
         )
 
 
+def _validate_credential_endpoint(config: SmokeConfig, url: str, label: str, secure: str, local: str) -> None:
+    """Allow plaintext only for the explicit local diagnostic endpoint."""
+    try:
+        if not isinstance(url, str) or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+            raise ValueError
+        parsed = urllib.parse.urlsplit(url)
+        hostname = parsed.hostname
+        if not hostname or parsed.username is not None or parsed.password is not None or parsed.fragment:
+            raise ValueError
+        _ = parsed.port
+    except ValueError:
+        raise _fail(f"{label} must be a valid {secure.upper()} endpoint", config) from None
+
+    if parsed.scheme == secure:
+        return
+    if parsed.scheme == local:
+        if hostname == "localhost":
+            return
+        try:
+            if ipaddress.ip_address(hostname).is_loopback:
+                return
+        except ValueError:
+            pass
+    raise _fail(f"{label} requires {secure.upper()} outside local loopback", config)
+
+
 def _bootstrap(config: SmokeConfig, http_request: HttpRequest) -> str:
     data = _require_envelope(
         _request(
@@ -419,23 +449,54 @@ def _bootstrap(config: SmokeConfig, http_request: HttpRequest) -> str:
     return data["bootstrapToken"]
 
 
+@dataclass(frozen=True)
+class _DiscoveredTarget:
+    tenant_slug: str
+    connect_scope_id: str
+    character_id: uuid.UUID
+    character_name: str
+
+
+def _character_id(candidate: dict[str, Any]) -> uuid.UUID | None:
+    value = candidate.get("characterId")
+    if isinstance(value, str):
+        try:
+            return uuid.UUID(value)
+        except ValueError:
+            pass
+    return None
+
+
 def _discover_target(
     config: SmokeConfig,
     http_request: HttpRequest,
     bootstrap_token: str,
-) -> tuple[str, str | None]:
+    *,
+    reconnect_target: _DiscoveredTarget | None = None,
+) -> _DiscoveredTarget:
     headers = {"Authorization": f"Bearer {bootstrap_token}"}
     worlds = _require_envelope(
         _request(http_request, config, "GET", _auth_url(config, "/auth/bootstrap/worlds"), headers=headers),
         "bootstrap worlds",
         config,
     )
-    if not isinstance(worlds, list) or not any(
-        isinstance(world, dict) and world.get("worldSlug") == config.world for world in worlds
-    ):
+    matching_worlds = (
+        [world for world in worlds if isinstance(world, dict) and world.get("worldSlug") == config.world]
+        if isinstance(worlds, list)
+        else []
+    )
+    if not matching_worlds:
         raise _fail(f"world {config.world!r} was not visible during bootstrap discovery", config)
+    if len(matching_worlds) != 1:
+        raise _fail(f"world {config.world!r} was ambiguous during bootstrap discovery", config)
+    tenant_slug = matching_worlds[0].get("tenantSlug")
+    if not isinstance(tenant_slug, str) or not tenant_slug.strip():
+        raise _fail("bootstrap world returned no tenant selector", config)
+    if reconnect_target is not None and tenant_slug != reconnect_target.tenant_slug:
+        raise _fail("original world tenant was not visible during reconnect discovery", config)
 
-    realms_url = _auth_url(config, f"/auth/bootstrap/worlds/{_quote(config.world)}/realms")
+    query = urllib.parse.urlencode({"tenantSlug": tenant_slug})
+    realms_url = _auth_url(config, f"/auth/bootstrap/worlds/{_quote(config.world)}/realms?{query}")
     realms = _require_envelope(
         _request(http_request, config, "GET", realms_url, headers=headers),
         "bootstrap realms",
@@ -471,34 +532,54 @@ def _discover_target(
     )
     if not isinstance(characters, list):
         raise _fail("bootstrap characters returned a malformed list", config)
-    if config.character:
+    if reconnect_target is not None:
+        matches = [
+            candidate
+            for candidate in characters
+            if isinstance(candidate, dict) and _character_id(candidate) == reconnect_target.character_id
+        ]
+        if len(matches) != 1:
+            raise _fail("original character identity was missing or ambiguous during reconnect discovery", config)
+        selected = matches[0]
+    elif config.character:
         if not _valid_character_name(config.character):
             raise _fail("configured character name is malformed", config)
-        if not any(
-            isinstance(candidate, dict)
-            and _valid_character_name(candidate.get("characterName"))
-            and candidate.get("characterName") == config.character
+        matches = [
+            candidate
             for candidate in characters
-        ):
+            if isinstance(candidate, dict) and candidate.get("characterName") == config.character
+        ]
+        if not matches:
             raise _fail("configured character was not visible during bootstrap discovery", config)
-        return connect_scope_id, config.character
-    if len(characters) > 1:
-        raise _fail(
-            "bootstrap character discovery returned multiple characters; configure an explicit character",
-            config,
-        )
-    if not characters:
-        raise _fail(
-            "bootstrap character discovery returned no valid current character",
-            config,
-        )
-    first = characters[0]
-    if not isinstance(first, dict):
+        if len(matches) != 1:
+            raise _fail("configured character was ambiguous during bootstrap discovery", config)
+        selected = matches[0]
+    else:
+        if len(characters) > 1:
+            raise _fail(
+                "bootstrap character discovery returned multiple characters; configure an explicit character",
+                config,
+            )
+        if not characters:
+            raise _fail(
+                "bootstrap character discovery returned no valid current character",
+                config,
+            )
+        selected = characters[0]
+    if not isinstance(selected, dict):
         raise _fail("bootstrap characters returned a malformed entry", config)
-    character = first.get("characterName")
-    if not _valid_character_name(character):
+    character_name = selected.get("characterName")
+    if not _valid_character_name(character_name):
         raise _fail("bootstrap characters returned a malformed name", config)
-    return connect_scope_id, character
+    if any(
+        candidate is not selected and isinstance(candidate, dict) and candidate.get("characterName") == character_name
+        for candidate in characters
+    ):
+        raise _fail("selected character name was ambiguous during bootstrap discovery", config)
+    character_id = _character_id(selected)
+    if character_id is None:
+        raise _fail("bootstrap character returned no valid identity", config)
+    return _DiscoveredTarget(tenant_slug, connect_scope_id, character_id, character_name)
 
 
 def _connect_context(
@@ -506,16 +587,18 @@ def _connect_context(
     http_request: HttpRequest,
     bootstrap_token: str,
     request_id: str,
-) -> tuple[str, str | None]:
+    *,
+    reconnect_target: _DiscoveredTarget | None = None,
+) -> tuple[str, _DiscoveredTarget]:
     # Discovery and connect-token issuance intentionally happen together for
     # reconnect: each fresh WSS admission receives a fresh one-use cookie.
-    scope, character = _discover_target(config, http_request, bootstrap_token)
+    target = _discover_target(config, http_request, bootstrap_token, reconnect_target=reconnect_target)
     response = _request(
         http_request,
         config,
         "POST",
         _auth_url(config, "/auth/connect-token"),
-        payload={"connectScopeId": scope, "requestId": request_id},
+        payload={"connectScopeId": target.connect_scope_id, "requestId": request_id},
         headers={
             "Authorization": f"Bearer {bootstrap_token}",
             "Content-Type": "application/json",
@@ -582,7 +665,7 @@ def _connect_context(
         or cookie_seconds > ttl_seconds
     ):
         raise _fail("connect-token cookie lifetime exceeds its token lifetime", config)
-    return f"Firemud-Connect-Token={value}", character
+    return f"Firemud-Connect-Token={value}", target
 
 
 def _set_receive_deadline(ws: Any, deadline: float) -> None:
@@ -704,6 +787,10 @@ def _await_websocket_close(ws: Any, config: SmokeConfig) -> None:
         if received_frames > MAX_WEBSOCKET_WAIT_FRAMES or received_bytes > MAX_WEBSOCKET_WAIT_BYTES:
             raise _fail("WebSocket receive budget exceeded while waiting for close", config)
         if observation[0] == WEBSOCKET_CLOSE_OPCODE:
+            # RFC 6455 encodes the close status as a two-byte network-order integer.
+            expected = (1000).to_bytes(2, "big") + b"logout"
+            if not isinstance(observation[1], (bytes, bytearray)) or observation[1] != expected:
+                raise _fail("first-party WSS close did not match 1000/logout after accepted LOGOUT", config)
             return
 
     raise _fail(
@@ -812,6 +899,10 @@ def run_smoke(
     if not math.isfinite(config.timeout_seconds) or config.timeout_seconds <= 0:
         raise _fail("diagnostic timeout must be finite and positive", config)
     _validate_origin(config)
+    _validate_credential_endpoint(config, config.auth_api_base, "authentication endpoint", "https", "http")
+    _validate_credential_endpoint(config, config.websocket_url, "WebSocket endpoint", "wss", "ws")
+    if config.revoke_url:
+        _validate_credential_endpoint(config, config.revoke_url, "revocation endpoint", "https", "http")
     _check_readiness(config, http_request)
     if websocket_factory is None:
         try:
@@ -828,13 +919,14 @@ def run_smoke(
                 url,
                 timeout=timeout,
                 class_=bounded_websocket,
+                redirect_limit=0,
                 header=[header for header in headers if not header.lower().startswith("origin:")],
                 origin=config.origin,
             )
 
     bootstrap_token = _bootstrap(config, http_request)
     sessions: list[dict[str, str]] = []
-    cookie, character = _connect_context(
+    cookie, target = _connect_context(
         config,
         http_request,
         bootstrap_token,
@@ -845,25 +937,26 @@ def run_smoke(
             config,
             websocket_factory,
             cookie,
-            character,
+            target.character_name,
             logout=False if config.exercise_reconnect else None,
         )
     )
     if config.exercise_reconnect:
         _require_replayed_cookie_rejected(config, websocket_factory, cookie)
         second_bootstrap = _bootstrap(config, http_request)
-        cookie, second_character = _connect_context(
+        cookie, second_target = _connect_context(
             config,
             http_request,
             second_bootstrap,
             f"hosted-websocket-playable-reconnect-{uuid.uuid4()}",
+            reconnect_target=target,
         )
         sessions.append(
             _run_gameplay_session(
                 config,
                 websocket_factory,
                 cookie,
-                second_character,
+                second_target.character_name,
                 logout=config.exercise_logout,
             )
         )

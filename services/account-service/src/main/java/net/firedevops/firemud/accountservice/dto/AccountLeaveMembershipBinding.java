@@ -10,6 +10,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.UUID;
+import net.firedevops.firemud.common.account.authority.MembershipAuthorityEventV1Codec;
 
 /** Exact caller-bound LEAVE intent. This value is not caller authentication or authority. */
 public record AccountLeaveMembershipBinding(
@@ -19,6 +20,17 @@ public record AccountLeaveMembershipBinding(
     requireUuid(tenantId);
     requireText(requestId, 256);
     requireText(callerBinding, 512);
+  }
+
+  /** Stable LEAVE key longer than the maximum original JOIN or restore request ID. */
+  public String membershipOutboxRequestId() {
+    return MembershipAuthorityEventV1Codec.EVENT_STREAM_PREFIX
+        + "membership/"
+        + accountId
+        + "/"
+        + tenantId
+        + "/operations/leave/original-request-id/"
+        + requestId;
   }
 
   public String digest() {

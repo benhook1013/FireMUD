@@ -294,14 +294,13 @@ class WorldCanonicalInitialAdmissionHoldReadStateTest {
     when(lifecycle.readForCurrentLocationInOwnerTransaction(SELECTOR))
         .thenReturn(Optional.of(evidence));
     when(sql.fetchOne(anyString()))
-        .thenAnswer(
-            invocation -> {
-              assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
-              assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly()).isTrue();
-              assertThat(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
-                  .isEqualTo(TransactionDefinition.ISOLATION_REPEATABLE_READ);
-              return row(Map.of("isolation", "repeatable read", "read_only", "on"));
-            });
+        .thenAnswer(invocation -> {
+          assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isTrue();
+          assertThat(TransactionSynchronizationManager.isCurrentTransactionReadOnly()).isTrue();
+          assertThat(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
+              .isEqualTo(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+          return row(Map.of("isolation", "repeatable read", "read_only", "on"));
+        });
     Record stored = values == null ? null : row(values);
     when(sql.fetchOne(anyString(), any(Object[].class))).thenReturn(stored);
     return new Fixture(

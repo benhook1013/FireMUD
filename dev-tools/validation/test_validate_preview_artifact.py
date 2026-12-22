@@ -1172,7 +1172,7 @@ class PreviewArtifactMetadataTest(unittest.TestCase):
     def _metadata_fixture(manifest_path):
         return {
             "schemaVersion": 1,
-            "event": "pull_request_target",
+            "event": "pull_request",
             "repository": "example/FireMUD",
             "sourceWorkflow": ".github/workflows/preview.yml",
             "sourceRunId": 42,
@@ -1482,15 +1482,15 @@ class PreviewArtifactTelnetInjectionTest(unittest.TestCase):
                 self.validator.validate_runtime_target(
                     prepared, "pr-42", 32000, "hosted-controller"
                 )
-            for annotations in (
+            for issuer_annotations in (
                 {"cert-manager.io/cluster-issuer": "attacker"},
                 {
                     "cert-manager.io/cluster-issuer": "letsencrypt-prod",
                     "unexpected": "value",
                 },
             ):
-                with self.subTest(annotations=annotations):
-                    result[1]["metadata"]["annotations"] = annotations
+                with self.subTest(annotations=issuer_annotations):
+                    result[1]["metadata"]["annotations"] = issuer_annotations
                     prepared.write_text(yaml.safe_dump_all(result), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "unsafe certificate issuer"):
                         self.validator.validate_runtime_target(
@@ -2674,6 +2674,26 @@ class PreviewArtifactGatewayContractTest(unittest.TestCase):
                 [self._gateway_document()], "pr-42"
             )
 
+    def test_gateway_accepts_exact_environment_from_before_footprint_tuning(self):
+        document = self._gateway_document()
+        container = document["spec"]["template"]["spec"]["containers"][0]
+        expected = container["env"]
+        tuning = {"JAVA_TOOL_OPTIONS", "MALLOC_ARENA_MAX"}
+        with patch.object(self.validator, "SERVICE_IMAGES", {"spring-cloud-gateway"}):
+            container["env"] = [entry for entry in expected if entry["name"] not in tuning]
+            self.validator.validate_service_consumers([document], "pr-42")
+            for missing in ("JAVA_TOOL_OPTIONS", "MALLOC_ARENA_MAX", "SPRING_FLYWAY_TABLE"):
+                with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "unsafe container env"):
+                    container["env"] = [entry for entry in expected if entry["name"] != missing]
+                    self.validator.validate_service_consumers([document], "pr-42")
+            with self.subTest(missing="both JVM tuning variables and SPRING_FLYWAY_TABLE"), \
+                    self.assertRaisesRegex(ValueError, "unsafe container env"):
+                container["env"] = [
+                    entry for entry in expected
+                    if entry["name"] not in tuning | {"SPRING_FLYWAY_TABLE"}
+                ]
+                self.validator.validate_service_consumers([document], "pr-42")
+
     def test_gateway_rejects_unsafe_gameplay_mount(self):
         for option, value in (("readOnly", False), ("subPath", "tls.key")):
             with self.subTest(option=option):
@@ -2701,6 +2721,29 @@ class PreviewArtifactGatewayContractTest(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "unsafe grpc-tls projection"),
         ):
             self.validator.validate_service_consumers([document], "pr-42")
+
+    def test_gateway_jvm_profile_matches_chart_and_rejects_value_changes(self):
+        defaults = yaml.safe_load((ROOT / "k8s/helm/firemud/values.yaml").read_text())
+        expected = {
+            "JAVA_TOOL_OPTIONS": defaults["previewStack"]["jvm"]["javaToolOptions"],
+            "MALLOC_ARENA_MAX": defaults["previewStack"]["jvm"]["mallocArenaMax"],
+        }
+        env = self.validator._expected_gateway_container_env("pr-42")
+        self.assertEqual(
+            {row["name"]: row["value"] for row in env if row["name"] in expected},
+            expected,
+        )
+        for name in expected:
+            with self.subTest(name=name):
+                document = self._gateway_document()
+                for row in document["spec"]["template"]["spec"]["containers"][0]["env"]:
+                    if row["name"] == name:
+                        row["value"] = "unapproved"
+                with (
+                    patch.object(self.validator, "SERVICE_IMAGES", {"spring-cloud-gateway"}),
+                    self.assertRaisesRegex(ValueError, "unsafe container env"),
+                ):
+                    self.validator.validate_service_consumers([document], "pr-42")
 
     def test_gateway_rejects_redirect_and_jvm_environment_injection(self):
         for injected in (
@@ -2902,6 +2945,14 @@ class PreviewArtifactFrontendValidationTest(unittest.TestCase):
             source.write_text(yaml.safe_dump_all(documents), encoding="utf-8")
             self.validator.sanitize(source, destination)
             sanitized = list(yaml.safe_load_all(destination.read_text(encoding="utf-8")))
+            modified = copy.deepcopy(documents)
+            rendered_ingress = next(
+                document for document in modified if document["kind"] == "Ingress"
+            )
+            rendered_ingress["metadata"]["annotations"]["example.test/unsupported"] = "fixture"
+            source.write_text(yaml.safe_dump_all(modified), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unsupported frontend annotations"):
+                self.validator.sanitize(source, destination)
         ingress = next(document for document in sanitized if document["kind"] == "Ingress")
         self.assertEqual(
             ingress["metadata"]["annotations"],
@@ -2921,6 +2972,76 @@ class PreviewArtifactFrontendValidationTest(unittest.TestCase):
                 ("Ingress", "firemud-preview"),
             },
         )
+
+    def test_frontend_annotations_survive_runtime_preparation_in_both_identity_modes(self):
+        middleware_annotations = {
+            "traefik.ingress.kubernetes.io/router.middlewares": (
+                "pr-42-firemud-preview-auth-path-rewrite@kubernetescrd"
+            ),
+        }
+        for mode, service_type, port, expected_annotations in (
+            ("hosted-controller", "ClusterIP", 0, middleware_annotations),
+            (
+                "standalone",
+                "NodePort",
+                32000,
+                {"cert-manager.io/cluster-issuer": "letsencrypt-prod", **middleware_annotations},
+            ),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                labels = self.validator._expected_object_labels("pr-42")
+                documents = [
+                    self._frontend_deployment(),
+                    self._frontend_service(),
+                    self._frontend_policy(),
+                    self._frontend_middleware(),
+                    self._frontend_ingress(),
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {"name": "tcp-proxy-service"},
+                        "spec": {"type": service_type, "ports": [{"port": 2323}]},
+                    },
+                ]
+                for document in documents:
+                    document["metadata"]["labels"] = dict(labels)
+                documents[-1]["metadata"]["labels"][self.validator.CERTIFICATE_IDENTITY_LABEL] = mode
+                source = Path(directory) / "render.yaml"
+                sanitized = Path(directory) / "sanitized.yaml"
+                prepared = Path(directory) / "prepared.yaml"
+                source.write_text(yaml.safe_dump_all(documents), encoding="utf-8")
+                self.validator.sanitize(source, sanitized)
+                self.validator.inject_telnet_port(sanitized, prepared, port, "pr-42", mode)
+                self.validator.validate_runtime_target(prepared, "pr-42", port, mode)
+                ingress = next(
+                    document
+                    for document in yaml.safe_load_all(prepared.read_text(encoding="utf-8"))
+                    if document["kind"] == "Ingress"
+                )
+                self.assertEqual(ingress["metadata"]["annotations"], expected_annotations)
+
+                prepared_documents = list(
+                    yaml.safe_load_all(prepared.read_text(encoding="utf-8"))
+                )
+                for case in ("missing", "extra"):
+                    with self.subTest(annotation_case=case):
+                        modified = copy.deepcopy(prepared_documents)
+                        modified_ingress = next(
+                            document for document in modified
+                            if document["kind"] == "Ingress"
+                        )
+                        annotations = modified_ingress["metadata"]["annotations"]
+                        if case == "missing":
+                            annotations.pop(self.validator.FRONTEND_MIDDLEWARE_ANNOTATION)
+                        else:
+                            annotations["example.test/unsupported"] = "fixture"
+                        prepared.write_text(
+                            yaml.safe_dump_all(modified), encoding="utf-8"
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError, "prepared preview Ingress has an unsafe certificate issuer"
+                        ):
+                            self.validator.validate_runtime_target(prepared, "pr-42", port, mode)
 
     def test_validate_manifest_accepts_complete_opt_in_closed_set(self):
         documents = [
@@ -3084,6 +3205,23 @@ class PreviewArtifactFrontendValidationTest(unittest.TestCase):
                 ingress = self._frontend_ingress()
                 mutate(ingress)
                 with self.assertRaisesRegex(ValueError, "route"):
+                    self.validator.validate_ingress(
+                        ingress, "pr-42", "pr-42.preview.example.test", True
+                    )
+
+    def test_frontend_ingress_rejects_missing_and_unsupported_annotations(self):
+        for case in ("missing", "extra"):
+            with self.subTest(case=case):
+                ingress = self._frontend_ingress()
+                annotations = ingress["metadata"]["annotations"]
+                if case == "missing":
+                    annotations.pop(self.validator.FRONTEND_MIDDLEWARE_ANNOTATION)
+                else:
+                    annotations["example.test/unsupported"] = "fixture"
+
+                with self.assertRaisesRegex(
+                    ValueError, "unsafe frontend middleware reference"
+                ):
                     self.validator.validate_ingress(
                         ingress, "pr-42", "pr-42.preview.example.test", True
                     )

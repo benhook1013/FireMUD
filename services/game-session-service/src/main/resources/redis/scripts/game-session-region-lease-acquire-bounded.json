@@ -1,0 +1,28 @@
+{
+  "scriptId": "game-session.region-lease-acquire-bounded.v1",
+  "resourcePath": "redis/lua/game-session-region-lease-acquire-bounded.lua",
+  "sha256": "1fb7076679052de11760bff61aea09f22a74a018eb363b20d3b2e43e091b3a93",
+  "owner": "game-session-service",
+  "principal": "gamesession_coord_app",
+  "role": "COORDINATION",
+  "keys": [
+    {"name": "regionLease", "ownedPrefix": "tick-executor-lease:", "hashTagDeclaration": "REQUIRED"},
+    {"name": "regionMeta", "ownedPrefix": "tick:", "hashTagDeclaration": "REQUIRED"}
+  ],
+  "arguments": [{"name": "schema"}, {"name": "token"}, {"name": "expectedRegionEpoch"}, {"name": "absoluteExpiryMillis"}, {"name": "absoluteDeadlineMillis"}],
+  "category": "TICK_LOCK",
+  "outcomes": [
+    {"code": "LEASE_ACQUIRED", "category": "SUCCESS", "effect": "MUTATING"},
+    {"code": "LEASE_REPLAY", "category": "REPLAY", "effect": "NON_MUTATING"},
+    {"code": "LEASE_BUSY", "category": "CONTENTION", "effect": "NON_MUTATING"},
+    {"code": "INVALID_ARGS", "category": "VALIDATION_FAILURE", "effect": "NON_MUTATING"},
+    {"code": "DEADLINE_EXPIRED", "category": "STALE", "effect": "NON_MUTATING"},
+    {"code": "TYPE_OR_LEASE_STATE_REFUSED", "category": "VALIDATION_FAILURE", "effect": "NON_MUTATING"}
+  ],
+  "resetSensitivity": "REGION",
+  "lossClass": "STAGED_EFFECT_OR_RETRY",
+  "tailLossBehavior": "The bounded successor declares both the operation cutoff and a capped absolute expiry from the same admitted Redis clock sample. TIME refuses a late creation; success writes the supplied PXAT unchanged. Lease loss or expiry ends the current owner attempt and holds continuation at the initial installation boundary while the durable owner fence remains. Normal handoff requires a qualified successor grant, a new durable fence, and revalidation of the exact grant before bridge or tick work.",
+  "compatibilityLevel": "COMPATIBLE",
+  "supportedCoexistence": [{"callerVersion": "v1", "payloadVersion": "none"}],
+  "legacyPayloadShape": null
+}

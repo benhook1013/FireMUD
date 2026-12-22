@@ -124,6 +124,8 @@ def strict_inspection() -> None:
     parsed_test_count = 0
     suite_reports: dict[str, list[dict[str, object]]] = defaultdict(list)
     required_suite_set = set(required_suites)
+    required_case_set = set(required_cases)
+    case_reports: dict[str, list[tuple[str, dict[str, object]]]] = defaultdict(list)
 
     def non_negative_count(value: str | None) -> int | None:
         if value is None or not value.isascii() or not value.isdecimal():
@@ -212,6 +214,10 @@ def strict_inspection() -> None:
             suite_name = str(suite["name"])
             if suite_name in required_suite_set:
                 suite_reports[suite_name].append(suite)
+            for case in suite["cases"]:
+                identity = str(case["identity"])
+                if identity in required_case_set:
+                    case_reports[identity].append((suite_name, case))
 
     problems: list[str] = []
     suite_status: dict[str, tuple[str, dict[str, object] | None]] = {}
@@ -244,23 +250,32 @@ def strict_inspection() -> None:
             suite_status[suite_name] = ("failed or skipped", suite)
             problems.append(f"Required suite is failing, errored, or skipped: {suite_name}")
 
+    case_status: dict[str, tuple[int, str]] = {}
     for case_spec in required_cases:
         case_suite, _ = case_spec.split("#", 1)
-        suite = suite_status[case_suite][1]
-        matching_cases = (
-            [case for case in suite["cases"] if case["identity"] == case_spec]
-            if suite is not None
-            else []
-        )
-        if not matching_cases:
+        matches = case_reports.get(case_spec, [])
+        if not matches:
+            outcome = "missing"
             problems.append(f"Missing required case: {case_spec}")
-            continue
-        if len(matching_cases) != 1:
-            problems.append(f"Duplicate required case: {case_spec} ({len(matching_cases)} execution(s))")
-            continue
-        case = matching_cases[0]
-        if bool(case["failed"]) or bool(case["errored"]) or bool(case["skipped"]):
-            problems.append(f"Required case did not pass: {case_spec}")
+        elif len(matches) != 1:
+            outcome = "duplicate"
+            problems.append(f"Duplicate required case: {case_spec} ({len(matches)} execution(s))")
+        else:
+            observed_suite, case = matches[0]
+            if observed_suite != case_suite:
+                outcome = "wrong suite"
+                problems.append(f"Required case did not execute in its named suite: {case_spec}")
+            elif bool(case["failed"]):
+                outcome = "failure"
+            elif bool(case["errored"]):
+                outcome = "error"
+            elif bool(case["skipped"]):
+                outcome = "skipped"
+            else:
+                outcome = "passed"
+            if outcome in ("failure", "error", "skipped"):
+                problems.append(f"Required case did not pass: {case_spec}")
+        case_status[case_spec] = (len(matches), outcome)
 
     print("Strict JUnit proof: passed" if not problems and malformed_reports == 0 else "Strict JUnit proof: failed")
     print(
@@ -279,26 +294,8 @@ def strict_inspection() -> None:
             )
 
     for case_spec in required_cases:
-        case_suite, _ = case_spec.split("#", 1)
-        suite = suite_status[case_suite][1]
-        matching_cases = (
-            [case for case in suite["cases"] if case["identity"] == case_spec]
-            if suite is not None
-            else []
-        )
-        if not matching_cases:
-            outcome = "missing"
-        elif len(matching_cases) != 1:
-            outcome = "duplicate"
-        elif bool(matching_cases[0]["failed"]):
-            outcome = "failure"
-        elif bool(matching_cases[0]["errored"]):
-            outcome = "error"
-        elif bool(matching_cases[0]["skipped"]):
-            outcome = "skipped"
-        else:
-            outcome = "passed"
-        print(f"Case {case_spec}: executions={len(matching_cases)} outcome={outcome}")
+        count, outcome = case_status[case_spec]
+        print(f"Case {case_spec}: executions={count} outcome={outcome}")
 
     if malformed_reports > 0:
         problems.append(f"Malformed report(s): {malformed_reports}")

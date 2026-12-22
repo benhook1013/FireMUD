@@ -90,31 +90,25 @@ class DraftAuthorizationFencePostgresIntegrationTest {
         mock(GameDesignDraftTerminalReadClient.class);
     WorldDraftTerminalReadClient worldClient = mock(WorldDraftTerminalReadClient.class);
     when(gameDesignClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              assertThat(request.originalAccountBinding())
-                  .containsExactly(binding.canonicalBytes());
-              return new GameDesignDraftTerminalReadEvidence(request, Optional.empty());
-            })
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              assertThat(request.originalAccountBinding())
-                  .containsExactly(binding.canonicalBytes());
-              return new GameDesignDraftTerminalReadEvidence(request, Optional.of(gameDesignAbort));
-            });
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          assertThat(request.originalAccountBinding()).containsExactly(binding.canonicalBytes());
+          return new GameDesignDraftTerminalReadEvidence(request, Optional.empty());
+        })
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          assertThat(request.originalAccountBinding()).containsExactly(binding.canonicalBytes());
+          return new GameDesignDraftTerminalReadEvidence(request, Optional.of(gameDesignAbort));
+        });
     when(worldClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (WorldDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              assertThat(request.originalAccountBinding())
-                  .containsExactly(binding.canonicalBytes());
-              return new WorldDraftTerminalReadEvidence(request, Optional.of(worldAbort));
-            });
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (WorldDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          assertThat(request.originalAccountBinding()).containsExactly(binding.canonicalBytes());
+          return new WorldDraftTerminalReadEvidence(request, Optional.of(worldAbort));
+        });
     var service =
         new AccountDraftTerminalReconciliationService(
             context.repository(),
@@ -139,9 +133,8 @@ class DraftAuthorizationFencePostgresIntegrationTest {
             stored -> assertThat(stored.readback()).containsExactly(worldAbort.canonicalBytes()));
     assertThat(tx(context, () -> context.repository().readOwnerResult(binding, Owner.GAME_DESIGN)))
         .get()
-        .satisfies(
-            stored ->
-                assertThat(stored.readback()).containsExactly(gameDesignAbort.canonicalBytes()));
+        .satisfies(stored ->
+            assertThat(stored.readback()).containsExactly(gameDesignAbort.canonicalBytes()));
     assertThat(tx(context, () -> context.repository().sourceMutationPermitted(change))).isTrue();
     verify(gameDesignClient, times(2)).read(any());
     verify(worldClient).read(any());
@@ -163,19 +156,17 @@ class DraftAuthorizationFencePostgresIntegrationTest {
         mock(GameDesignDraftTerminalReadClient.class);
     WorldDraftTerminalReadClient worldClient = mock(WorldDraftTerminalReadClient.class);
     when(gameDesignClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              return new GameDesignDraftTerminalReadEvidence(request, Optional.of(gameDesignAbort));
-            });
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          return new GameDesignDraftTerminalReadEvidence(request, Optional.of(gameDesignAbort));
+        });
     when(worldClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (WorldDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              return worldEvidence(request, originalWorldCommit);
-            });
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (WorldDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          return worldEvidence(request, originalWorldCommit);
+        });
     var service =
         new AccountDraftTerminalReconciliationService(
             context.repository(),
@@ -187,10 +178,8 @@ class DraftAuthorizationFencePostgresIntegrationTest {
     assertThat(service.reconcile(binding.operationId())).contains(Settlement.PENDING);
     assertThat(tx(context, () -> context.repository().readOwnerResult(binding, Owner.WORLD)))
         .get()
-        .satisfies(
-            stored ->
-                assertThat(stored.readback())
-                    .containsExactly(originalWorldCommit.canonicalBytes()));
+        .satisfies(stored ->
+            assertThat(stored.readback()).containsExactly(originalWorldCommit.canonicalBytes()));
     assertThat(tx(context, () -> context.repository().sourceMutationPermitted(change))).isFalse();
     assertSourceGuardBlocked(context, change);
     assertThat(service.reconcile(binding.operationId())).contains(Settlement.PENDING);
@@ -213,21 +202,19 @@ class DraftAuthorizationFencePostgresIntegrationTest {
         mock(GameDesignDraftTerminalReadClient.class);
     WorldDraftTerminalReadClient worldClient = mock(WorldDraftTerminalReadClient.class);
     when(gameDesignClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              return new GameDesignDraftTerminalReadEvidence(request, Optional.of(gameDesignAbort));
-            });
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          return new GameDesignDraftTerminalReadEvidence(request, Optional.of(gameDesignAbort));
+        });
     when(worldClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (WorldDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              concurrentWorldReads.countDown();
-              await(concurrentWorldReads);
-              return new WorldDraftTerminalReadEvidence(request, Optional.of(worldAbort));
-            });
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (WorldDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          concurrentWorldReads.countDown();
+          await(concurrentWorldReads);
+          return new WorldDraftTerminalReadEvidence(request, Optional.of(worldAbort));
+        });
     var service =
         new AccountDraftTerminalReconciliationService(
             context.repository(),
@@ -242,11 +229,10 @@ class DraftAuthorizationFencePostgresIntegrationTest {
       List<ReconciliationAttempt> attempts =
           List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS));
       assertThat(attempts)
-          .allSatisfy(
-              attempt -> {
-                assertThat(attempt.failure()).isNull();
-                assertThat(attempt.settlement()).isEqualTo(Settlement.FAILED_NONPUBLICATION);
-              });
+          .allSatisfy(attempt -> {
+            assertThat(attempt.failure()).isNull();
+            assertThat(attempt.settlement()).isEqualTo(Settlement.FAILED_NONPUBLICATION);
+          });
     }
     assertThat(tx(context, () -> context.repository().readOwnerResult(binding, Owner.WORLD)))
         .get()
@@ -254,9 +240,8 @@ class DraftAuthorizationFencePostgresIntegrationTest {
             stored -> assertThat(stored.readback()).containsExactly(worldAbort.canonicalBytes()));
     assertThat(tx(context, () -> context.repository().readOwnerResult(binding, Owner.GAME_DESIGN)))
         .get()
-        .satisfies(
-            stored ->
-                assertThat(stored.readback()).containsExactly(gameDesignAbort.canonicalBytes()));
+        .satisfies(stored ->
+            assertThat(stored.readback()).containsExactly(gameDesignAbort.canonicalBytes()));
   }
 
   @Test
@@ -274,29 +259,27 @@ class DraftAuthorizationFencePostgresIntegrationTest {
         mock(GameDesignDraftTerminalReadClient.class);
     WorldDraftTerminalReadClient worldClient = mock(WorldDraftTerminalReadClient.class);
     when(gameDesignClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              return new GameDesignDraftTerminalReadEvidence(request, Optional.of(gameDesignAbort));
-            });
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (GameDesignDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          return new GameDesignDraftTerminalReadEvidence(request, Optional.of(gameDesignAbort));
+        });
     when(worldClient.read(any()))
-        .thenAnswer(
-            invocation -> {
-              assertOutsideOwnerTransaction();
-              var request = (WorldDraftTerminalReadEvidence.Request) invocation.getArgument(0);
-              int resultNumber = resultSequence.incrementAndGet();
-              OwnerReadback worldAbort =
-                  ownerReadback(
-                      binding,
-                      Owner.WORLD,
-                      Outcome.DEFINITIVELY_ABORTED,
-                      new byte[] {(byte) (60 + resultNumber)});
-              returnedWorldResults.put(request.readRequestId(), worldAbort);
-              concurrentWorldReads.countDown();
-              await(concurrentWorldReads);
-              return new WorldDraftTerminalReadEvidence(request, Optional.of(worldAbort));
-            });
+        .thenAnswer(invocation -> {
+          assertOutsideOwnerTransaction();
+          var request = (WorldDraftTerminalReadEvidence.Request) invocation.getArgument(0);
+          int resultNumber = resultSequence.incrementAndGet();
+          OwnerReadback worldAbort =
+              ownerReadback(
+                  binding,
+                  Owner.WORLD,
+                  Outcome.DEFINITIVELY_ABORTED,
+                  new byte[] {(byte) (60 + resultNumber)});
+          returnedWorldResults.put(request.readRequestId(), worldAbort);
+          concurrentWorldReads.countDown();
+          await(concurrentWorldReads);
+          return new WorldDraftTerminalReadEvidence(request, Optional.of(worldAbort));
+        });
     var service =
         new AccountDraftTerminalReconciliationService(
             context.repository(),
@@ -320,12 +303,11 @@ class DraftAuthorizationFencePostgresIntegrationTest {
     assertThat(rejected).hasSize(1);
     assertThat(rejected.getFirst().failure())
         .isInstanceOf(IllegalArgumentException.class)
-        .satisfies(
-            failure ->
-                assertThat(failure.getMessage())
-                    .isIn(
-                        "Concurrent owner recovery changed immutable evidence",
-                        "Changed owner terminal evidence"));
+        .satisfies(failure ->
+            assertThat(failure.getMessage())
+                .isIn(
+                    "Concurrent owner recovery changed immutable evidence",
+                    "Changed owner terminal evidence"));
     byte[] storedWorldReadback =
         tx(context, () -> context.repository().readOwnerResult(binding, Owner.WORLD))
             .orElseThrow()
@@ -335,9 +317,8 @@ class DraftAuthorizationFencePostgresIntegrationTest {
             returned -> assertThat(returned.canonicalBytes()).containsExactly(storedWorldReadback));
     assertThat(tx(context, () -> context.repository().readOwnerResult(binding, Owner.GAME_DESIGN)))
         .get()
-        .satisfies(
-            stored ->
-                assertThat(stored.readback()).containsExactly(gameDesignAbort.canonicalBytes()));
+        .satisfies(stored ->
+            assertThat(stored.readback()).containsExactly(gameDesignAbort.canonicalBytes()));
   }
 
   @Test
@@ -531,14 +512,13 @@ class DraftAuthorizationFencePostgresIntegrationTest {
           .isEqualTo(Settlement.PENDING);
       assertThat(tx(context, () -> context.repository().requestSourceChange(change))).isFalse();
       assertThat(tx(context, () -> context.repository().sourceMutationPermitted(change))).isFalse();
-      assertThatThrownBy(
-              () ->
-                  tx(
-                      context,
-                      () -> {
-                        context.repository().markSourceCommitted(change);
-                        return null;
-                      }))
+      assertThatThrownBy(() ->
+              tx(
+                  context,
+                  () -> {
+                    context.repository().markSourceCommitted(change);
+                    return null;
+                  }))
           .isInstanceOf(IllegalStateException.class);
       assertSourceGuardBlocked(context, change);
     }
@@ -580,28 +560,27 @@ class DraftAuthorizationFencePostgresIntegrationTest {
           field == 7
               ? DraftAuthorizationFenceBinding.digest(new byte[] {12})
               : DraftAuthorizationFenceBinding.digest(input);
-      assertThatThrownBy(
-              () ->
-                  tx(
-                      context,
-                      () ->
-                          context
-                              .repository()
-                              .reserve(
-                                  new DraftAuthorizationFenceBinding(
-                                      b.operationId(),
-                                      changedField == 0 ? UUID.randomUUID() : b.requestId(),
-                                      changedField == 1 ? UUID.randomUUID() : b.commitId(),
-                                      b.fenceId(),
-                                      b.actorAccountId(),
-                                      changedField == 2 ? UUID.randomUUID() : b.tenantId(),
-                                      changedField == 3 ? UUID.randomUUID() : b.versionId(),
-                                      changedField == 4 ? "different/base" : b.baseCommitId(),
-                                      b.expectedDraftEpoch(),
-                                      gameDesign,
-                                      input,
-                                      digest,
-                                      b.sources()))))
+      assertThatThrownBy(() ->
+              tx(
+                  context,
+                  () ->
+                      context
+                          .repository()
+                          .reserve(
+                              new DraftAuthorizationFenceBinding(
+                                  b.operationId(),
+                                  changedField == 0 ? UUID.randomUUID() : b.requestId(),
+                                  changedField == 1 ? UUID.randomUUID() : b.commitId(),
+                                  b.fenceId(),
+                                  b.actorAccountId(),
+                                  changedField == 2 ? UUID.randomUUID() : b.tenantId(),
+                                  changedField == 3 ? UUID.randomUUID() : b.versionId(),
+                                  changedField == 4 ? "different/base" : b.baseCommitId(),
+                                  b.expectedDraftEpoch(),
+                                  gameDesign,
+                                  input,
+                                  digest,
+                                  b.sources()))))
           .isInstanceOf(IllegalArgumentException.class);
       assertThat(context.dsl().fetchCount(DSL.table("account_draft_authorization_fences")))
           .isZero();
@@ -617,15 +596,14 @@ class DraftAuthorizationFencePostgresIntegrationTest {
   void rollbackPreservesReservationAndIntentTogetherAndDisjointSourcesDoNotConflict() {
     Context context = context();
     DraftAuthorizationFenceBinding original = binding(context);
-    assertThatThrownBy(
-            () ->
-                tx(
-                    context,
-                    () -> {
-                      context.repository().reserve(original);
-                      context.repository().requestSourceChange(change(original));
-                      throw new IllegalStateException("injected rollback");
-                    }))
+    assertThatThrownBy(() ->
+            tx(
+                context,
+                () -> {
+                  context.repository().reserve(original);
+                  context.repository().requestSourceChange(change(original));
+                  throw new IllegalStateException("injected rollback");
+                }))
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> tx(context, () -> context.repository().read(original)))
         .isInstanceOf(IllegalArgumentException.class);
@@ -685,26 +663,24 @@ class DraftAuthorizationFencePostgresIntegrationTest {
     CountDownLatch secondStarted = new CountDownLatch(1);
     try (var executor = Executors.newFixedThreadPool(2)) {
       var firstTask =
-          executor.submit(
-              () ->
-                  tx(
-                      context,
-                      () -> {
-                        boolean permitted = context.repository().requestSourceChange(first);
-                        firstClaimed.countDown();
-                        await(secondStarted);
-                        return permitted;
-                      }));
+          executor.submit(() ->
+              tx(
+                  context,
+                  () -> {
+                    boolean permitted = context.repository().requestSourceChange(first);
+                    firstClaimed.countDown();
+                    await(secondStarted);
+                    return permitted;
+                  }));
       var secondTask =
-          executor.submit(
-              () -> {
-                await(firstClaimed);
-                secondStarted.countDown();
-                assertThatThrownBy(
-                        () -> tx(context, () -> context.repository().requestSourceChange(second)))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("already pending");
-              });
+          executor.submit(() -> {
+            await(firstClaimed);
+            secondStarted.countDown();
+            assertThatThrownBy(
+                    () -> tx(context, () -> context.repository().requestSourceChange(second)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("already pending");
+          });
       assertThat(firstTask.get(15, TimeUnit.SECONDS)).isFalse();
       secondTask.get(15, TimeUnit.SECONDS);
     }
@@ -728,33 +704,31 @@ class DraftAuthorizationFencePostgresIntegrationTest {
       CountDownLatch secondStarted = new CountDownLatch(1);
       try (var executor = Executors.newFixedThreadPool(2)) {
         var first =
-            executor.submit(
-                () ->
-                    tx(
-                        context,
-                        () -> {
-                          if (commitWins) {
-                            context.repository().claimCommitOrder(binding);
-                          } else {
-                            context.repository().requestSourceChange(change);
-                          }
-                          firstOrdered.countDown();
-                          await(secondStarted);
-                          return null;
-                        }));
+            executor.submit(() ->
+                tx(
+                    context,
+                    () -> {
+                      if (commitWins) {
+                        context.repository().claimCommitOrder(binding);
+                      } else {
+                        context.repository().requestSourceChange(change);
+                      }
+                      firstOrdered.countDown();
+                      await(secondStarted);
+                      return null;
+                    }));
         var second =
-            executor.submit(
-                () -> {
-                  await(firstOrdered);
-                  secondStarted.countDown();
-                  if (commitWins) {
-                    return tx(context, () -> context.repository().requestSourceChange(change));
-                  }
-                  assertThatThrownBy(
-                          () -> tx(context, () -> context.repository().claimCommitOrder(binding)))
-                      .isInstanceOf(IllegalStateException.class);
-                  return false;
-                });
+            executor.submit(() -> {
+              await(firstOrdered);
+              secondStarted.countDown();
+              if (commitWins) {
+                return tx(context, () -> context.repository().requestSourceChange(change));
+              }
+              assertThatThrownBy(
+                      () -> tx(context, () -> context.repository().claimCommitOrder(binding)))
+                  .isInstanceOf(IllegalStateException.class);
+              return false;
+            });
         first.get(15, TimeUnit.SECONDS);
         assertThat(second.get(15, TimeUnit.SECONDS)).isFalse();
       }
@@ -783,11 +757,10 @@ class DraftAuthorizationFencePostgresIntegrationTest {
         .isInstanceOf(IllegalStateException.class);
     restarted.transaction().setReadOnly(true);
     try {
-      assertThatThrownBy(
-              () ->
-                  tx(
-                      restarted,
-                      () -> restarted.repository().readOriginalBinding(binding.operationId())))
+      assertThatThrownBy(() ->
+              tx(
+                  restarted,
+                  () -> restarted.repository().readOriginalBinding(binding.operationId())))
           .isInstanceOf(IllegalStateException.class);
     } finally {
       restarted.transaction().setReadOnly(false);
@@ -936,18 +909,17 @@ class DraftAuthorizationFencePostgresIntegrationTest {
             b.inputDigest(),
             b.canonicalBytes(),
             new byte[] {1});
-    assertThatThrownBy(
-            () ->
-                tx(
-                    context,
-                    () ->
-                        context
-                            .dsl()
-                            .execute(
-                                "INSERT INTO account_draft_authorization_owner_readbacks"
-                                    + " (operation_id, owner, outcome, readback) VALUES (?, 'WORLD', 'DEFINITIVELY_ABORTED', ?)",
-                                b.operationId(),
-                                readback.canonicalBytes())))
+    assertThatThrownBy(() ->
+            tx(
+                context,
+                () ->
+                    context
+                        .dsl()
+                        .execute(
+                            "INSERT INTO account_draft_authorization_owner_readbacks"
+                                + " (operation_id, owner, outcome, readback) VALUES (?, 'WORLD', 'DEFINITIVELY_ABORTED', ?)",
+                            b.operationId(),
+                            readback.canonicalBytes())))
         .isInstanceOf(DataAccessException.class);
     assertThat(tx(context, () -> context.repository().readOwnerResult(b, Owner.WORLD))).isEmpty();
   }
@@ -1113,16 +1085,15 @@ class DraftAuthorizationFencePostgresIntegrationTest {
       }
       DraftAuthorizationFenceBinding.frame(output, Integer.toString(labels.size()));
       labels.forEach(label -> DraftAuthorizationFenceBinding.frame(output, label));
-      assertThatThrownBy(
-              () ->
-                  tx(
-                      context,
-                      () ->
-                          context
-                              .dsl()
-                              .fetch(
-                                  "SELECT account_draft_authorization_required_owners(?::bytea)",
-                                  output.toByteArray())))
+      assertThatThrownBy(() ->
+              tx(
+                  context,
+                  () ->
+                      context
+                          .dsl()
+                          .fetch(
+                              "SELECT account_draft_authorization_required_owners(?::bytea)",
+                              output.toByteArray())))
           .isInstanceOf(DataAccessException.class);
     }
   }
@@ -1167,26 +1138,24 @@ class DraftAuthorizationFencePostgresIntegrationTest {
     assertThat(tx(context, () -> context.repository().readSettlement(b)))
         .isEqualTo(Settlement.PENDING);
     assertSourceGuardBlocked(context, change);
-    assertThatThrownBy(
-            () ->
-                tx(
-                    context,
-                    () ->
-                        context
-                            .dsl()
-                            .execute(
-                                "UPDATE account_draft_authorization_source_changes SET status = 'SOURCE_ABORTED',"
-                                    + " aborted_at = CURRENT_TIMESTAMP, abort_reason = 'DEFINITIVE_ABORT' WHERE change_id = ?",
-                                change.changeId())))
+    assertThatThrownBy(() ->
+            tx(
+                context,
+                () ->
+                    context
+                        .dsl()
+                        .execute(
+                            "UPDATE account_draft_authorization_source_changes SET status = 'SOURCE_ABORTED',"
+                                + " aborted_at = CURRENT_TIMESTAMP, abort_reason = 'DEFINITIVE_ABORT' WHERE change_id = ?",
+                            change.changeId())))
         .isInstanceOf(DataAccessException.class);
     assertThat(tx(context, () -> context.repository().readOwnerResult(b, Owner.WORLD)))
         .get()
-        .satisfies(
-            result ->
-                assertThat(result.readback())
-                    .containsExactly(
-                        ownerReadback(b, Owner.WORLD, Outcome.COMMITTED, new byte[] {1})
-                            .canonicalBytes()));
+        .satisfies(result ->
+            assertThat(result.readback())
+                .containsExactly(
+                    ownerReadback(b, Owner.WORLD, Outcome.COMMITTED, new byte[] {1})
+                        .canonicalBytes()));
   }
 
   @Test
@@ -1254,18 +1223,17 @@ class DraftAuthorizationFencePostgresIntegrationTest {
   }
 
   private void assertSourceGuardBlocked(Context context, SourceChange change) {
-    assertThatThrownBy(
-            () ->
-                tx(
-                    context,
-                    () ->
-                        context
-                            .dsl()
-                            .execute(
-                                "UPDATE account_draft_authorization_source_changes"
-                                    + " SET status = 'SOURCE_COMMITTED', committed_at = CURRENT_TIMESTAMP"
-                                    + " WHERE change_id = ?",
-                                change.changeId())))
+    assertThatThrownBy(() ->
+            tx(
+                context,
+                () ->
+                    context
+                        .dsl()
+                        .execute(
+                            "UPDATE account_draft_authorization_source_changes"
+                                + " SET status = 'SOURCE_COMMITTED', committed_at = CURRENT_TIMESTAMP"
+                                + " WHERE change_id = ?",
+                            change.changeId())))
         .isInstanceOf(DataAccessException.class);
   }
 

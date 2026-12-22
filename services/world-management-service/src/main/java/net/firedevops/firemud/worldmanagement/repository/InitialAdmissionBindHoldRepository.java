@@ -58,14 +58,15 @@ public class InitialAdmissionBindHoldRepository {
         UUID.fromString(holdId));
   }
 
-  public List<InitialAdmissionBindHold> findNonterminalLegacy(int limit) {
+  /** Selects only legacy holds for the scheduled legacy proof reader. */
+  public List<InitialAdmissionBindHold> findNonterminal(int limit) {
     Result<Record> rows =
         dsl.fetch(
             "SELECT "
                 + SELECT_COLUMNS
-                + " FROM initial_admission_bind_hold WHERE canonical_request_bytes IS NULL "
-                + "AND status IN "
-                + "('PENDING', 'RECONCILIATION_REQUIRED') ORDER BY updated_at, hold_id LIMIT ?",
+                + " FROM initial_admission_bind_hold WHERE status IN "
+                + "('PENDING', 'RECONCILIATION_REQUIRED') AND canonical_request_bytes IS NULL "
+                + "ORDER BY updated_at, hold_id LIMIT ?",
             Math.max(1, Math.min(limit, 256)));
     return rows.map(this::toEntity);
   }

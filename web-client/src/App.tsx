@@ -1,8 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import Button from '@mui/material/Button';
 import GameEditor from './GameEditor';
 import EmailLinkLanding from './EmailLinkLanding';
-import { emailLinkLanding } from './emailLinkLanding';
+import {
+  readEmailLinkPage,
+  subscribeToEmailLinkPage,
+} from './emailLinkLanding';
 import ScriptEditor from './ScriptEditor';
 import AccountCheckoutRoute, {
   type AccountCheckoutRouteProps,
@@ -16,25 +19,22 @@ export interface AppProps {
 }
 
 function App({ accountCheckoutRouteProps }: AppProps = {}) {
-  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const { pathname, route, revision } = useSyncExternalStore(
+    subscribeToEmailLinkPage,
+    readEmailLinkPage
+  );
   const [count, setCount] = useState(0);
   const [mode, setMode] = useState<'demo' | 'game' | 'script'>('demo');
 
-  useEffect(() => {
-    const updatePathname = () => setPathname(window.location.pathname);
-    window.addEventListener('popstate', updatePathname);
-    return () => window.removeEventListener('popstate', updatePathname);
-  }, []);
-
-  if (emailLinkLanding) {
-    return <EmailLinkLanding route={emailLinkLanding} />;
+  if (route) {
+    return <EmailLinkLanding key={revision} route={route} />;
   }
 
   if (pathname.startsWith('/account/')) {
     return (
       <AccountCheckoutRoute
-        pathname={pathname}
         {...(accountCheckoutRouteProps ?? {})}
+        pathname={pathname}
       />
     );
   }

@@ -75,7 +75,8 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
         "SELECT xmin::text, to_jsonb(binding)::text "
             + "FROM game_session_authored_world_tenant_source_binding binding";
     String intakeImage =
-        "SELECT xmin::text, to_jsonb(intake)::text FROM game_session_authored_world_source_intake intake";
+        "SELECT xmin::text, to_jsonb(intake)::text FROM game_session_authored_world_source_intake"
+            + " intake";
     var bindingsBefore = fixture.dsl.fetch(tenantBindingImage);
     var intakesBefore = fixture.dsl.fetch(intakeImage);
     assertThat(bindingsBefore).hasSize(1);
@@ -88,10 +89,9 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
     assertThat(independentReader.readByWorldSelector(NAMESPACE, TENANT, "unknown-world")).isEmpty();
     assertThatThrownBy(() -> independentReader.readByWorldSelector(NAMESPACE, TENANT, "Bad Slug"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                fixture.transactions.execute(
-                    status -> independentReader.readByWorldSelector(NAMESPACE, TENANT, slug)))
+    assertThatThrownBy(() ->
+            fixture.transactions.execute(
+                status -> independentReader.readByWorldSelector(NAMESPACE, TENANT, slug)))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("committed-outcome owner read");
 
@@ -201,32 +201,29 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
         new AtomicReference<>();
     try {
       var legacyReservation =
-          fixture.transactions.execute(
-              status -> {
-                fixture.dsl.execute(
-                    "INSERT INTO feature_flag (tenant_id, name, enabled)"
-                        + " VALUES (1, 'concurrent-legacy-scope', true)");
-                var reservation = fixture.dsl.fetchSingle(reservationSql);
-                assertThat(reservation.get("reservation_kind", String.class))
-                    .isEqualTo("LEGACY_OCCUPIED");
-                int legacyPid =
-                    fixture.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, int.class);
-                freshWriter.set(
-                    executor.submit(() -> fixture.associate(operation, NAMESPACE, source)));
-                awaitDatabaseWait(
-                    () ->
-                        Boolean.TRUE.equals(
-                            fixture
-                                .dsl
-                                .fetchSingle(
-                                    "SELECT EXISTS (SELECT 1 FROM pg_locks "
-                                        + "WHERE locktype = 'transactionid' AND NOT granted "
-                                        + "AND ? = ANY(pg_blocking_pids(pid)))",
-                                    legacyPid)
-                                .get(0, Boolean.class)),
-                    "Fresh allocation did not wait for the legacy reservation transaction");
-                return reservation;
-              });
+          fixture.transactions.execute(status -> {
+            fixture.dsl.execute(
+                "INSERT INTO feature_flag (tenant_id, name, enabled)"
+                    + " VALUES (1, 'concurrent-legacy-scope', true)");
+            var reservation = fixture.dsl.fetchSingle(reservationSql);
+            assertThat(reservation.get("reservation_kind", String.class))
+                .isEqualTo("LEGACY_OCCUPIED");
+            int legacyPid = fixture.dsl.fetchSingle("SELECT pg_backend_pid()").get(0, int.class);
+            freshWriter.set(executor.submit(() -> fixture.associate(operation, NAMESPACE, source)));
+            awaitDatabaseWait(
+                () ->
+                    Boolean.TRUE.equals(
+                        fixture
+                            .dsl
+                            .fetchSingle(
+                                "SELECT EXISTS (SELECT 1 FROM pg_locks "
+                                    + "WHERE locktype = 'transactionid' AND NOT granted "
+                                    + "AND ? = ANY(pg_blocking_pids(pid)))",
+                                legacyPid)
+                            .get(0, Boolean.class)),
+                "Fresh allocation did not wait for the legacy reservation transaction");
+            return reservation;
+          });
 
       FreshGameSessionTenantAssociation association = freshWriter.get().get(20, TimeUnit.SECONDS);
       assertThat(association.legacyGameSessionTenantId()).isEqualTo(2L);
@@ -359,18 +356,16 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
     AtomicReference<Future<FreshTenantAssociation>> retry = new AtomicReference<>();
     try {
       FreshGameSessionTenantAssociation first =
-          fixture.transactions.execute(
-              status -> {
-                fixture.dsl.fetch(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", canonicalLockKey);
-                retry.set(
-                    executor.submit(
-                        () ->
-                            fixture.associationRepository.associateFreshTenant(
-                                creation.creationRequestId(), creation.requestDigest())));
-                awaitAdvisoryWait(fixture, canonicalLockKey);
-                return fixture.associateFresh(uuid(640), NAMESPACE, source);
-              });
+          fixture.transactions.execute(status -> {
+            fixture.dsl.fetch(
+                "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", canonicalLockKey);
+            retry.set(
+                executor.submit(() ->
+                    fixture.associationRepository.associateFreshTenant(
+                        creation.creationRequestId(), creation.requestDigest())));
+            awaitAdvisoryWait(fixture, canonicalLockKey);
+            return fixture.associateFresh(uuid(640), NAMESPACE, source);
+          });
 
       FreshTenantAssociation actualRetry = retry.get().get(15, TimeUnit.SECONDS);
       assertThat(actualRetry.targetNamespace()).isEqualTo(creation.targetNamespace());
@@ -437,8 +432,9 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
     assertThat(
             Objects.requireNonNull(
                     fixture.dsl.fetchOne(
-                        "SELECT legacy_game_session_tenant_id FROM game_session_fresh_tenant_association "
-                            + "WHERE association_operation_id = ?",
+                        "SELECT legacy_game_session_tenant_id FROM"
+                            + " game_session_fresh_tenant_association WHERE"
+                            + " association_operation_id = ?",
                         associationOperationId),
                     "expected retained fresh tenant association row")
                 .get("legacy_game_session_tenant_id", Long.class))
@@ -493,10 +489,9 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
                 original.legacyGameSessionTenantId()),
             "expected original source-bound tenant reservation");
 
-    assertThatThrownBy(
-            () ->
-                fixture.associationRepository.associateFreshTenant(
-                    competingEvidence.creationRequestId(), competingEvidence.requestDigest()))
+    assertThatThrownBy(() ->
+            fixture.associationRepository.associateFreshTenant(
+                competingEvidence.creationRequestId(), competingEvidence.requestDigest()))
         .isExactlyInstanceOf(FreshTenantAssociationConflictException.class)
         .hasMessageContaining("canonical tenant");
     verify(humanFixture.gameDesignClient())
@@ -584,8 +579,9 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
     String bindingXmin =
         Objects.requireNonNull(
                 fixture.dsl.fetchOne(
-                    "SELECT xmin::text AS xmin FROM game_session_authored_world_tenant_source_binding "
-                        + "WHERE canonical_tenant_id = ?",
+                    "SELECT xmin::text AS xmin FROM"
+                        + " game_session_authored_world_tenant_source_binding WHERE"
+                        + " canonical_tenant_id = ?",
                     retainedSource.source().canonicalTenantId()),
                 "expected retained tenant source binding")
             .get("xmin", String.class);
@@ -600,13 +596,12 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
 
     // A complete NEW_GAME_ROW candidate is deliberately paired with the committed retained
     // receipt so the real GS intake reader exercises its provenance refusal before allocation.
-    assertThatThrownBy(
-            () ->
-                fixture.associate(
-                    uuid(622),
-                    NAMESPACE,
-                    retainedSource,
-                    creationEvidence(retainedSource.source(), "NEW_GAME_ROW")))
+    assertThatThrownBy(() ->
+            fixture.associate(
+                uuid(622),
+                NAMESPACE,
+                retainedSource,
+                creationEvidence(retainedSource.source(), "NEW_GAME_ROW")))
         .isInstanceOf(InvalidFreshTenantSourceException.class)
         .hasMessageContaining("NEW_GAME_ROW");
 
@@ -618,11 +613,10 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
                         + "WHERE canonical_tenant_id = ?",
                     retainedSource.source().canonicalTenantId()),
                 "expected retained tenant source binding after denial"))
-        .satisfies(
-            row -> {
-              assertThat(row.get("xmin", String.class)).isEqualTo(bindingXmin);
-              assertThat(row.get("provenance_kind", String.class)).isEqualTo("RETAINED_GAME_V29");
-            });
+        .satisfies(row -> {
+          assertThat(row.get("xmin", String.class)).isEqualTo(bindingXmin);
+          assertThat(row.get("provenance_kind", String.class)).isEqualTo("RETAINED_GAME_V29");
+        });
     assertThat(
             Objects.requireNonNull(
                 fixture.dsl.fetchOne(
@@ -630,12 +624,11 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
                         + "FROM game_session_authored_world_source_intake WHERE operation_id = ?",
                     retainedSource.operationId()),
                 "expected retained source intake after denial"))
-        .satisfies(
-            row -> {
-              assertThat(row.get("xmin", String.class)).isEqualTo(intakeXmin);
-              assertThat(row.get("source_provenance_kind", String.class))
-                  .isEqualTo("RETAINED_GAME_V29");
-            });
+        .satisfies(row -> {
+          assertThat(row.get("xmin", String.class)).isEqualTo(intakeXmin);
+          assertThat(row.get("source_provenance_kind", String.class))
+              .isEqualTo("RETAINED_GAME_V29");
+        });
     assertNoFreshAssociation(fixture);
   }
 
@@ -921,10 +914,9 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
 
     FreshGameSessionTenantAssociation associateFresh(
         UUID associationOperationId, String namespace, IntakeReceipt source) {
-      return transactions.execute(
-          status ->
-              associationRepository.associateFresh(
-                  associationOperationId, namespace, source, creationEvidence(source.source())));
+      return transactions.execute(status ->
+          associationRepository.associateFresh(
+              associationOperationId, namespace, source, creationEvidence(source.source())));
     }
 
     FreshGameSessionTenantAssociation associate(
@@ -939,10 +931,9 @@ class GameSessionFreshTenantAssociationRepositoryIntegrationTest {
         IntakeReceipt source,
         FreshTenantCreationEvidence creationEvidence) {
       return Objects.requireNonNull(
-          transactions.execute(
-              status ->
-                  associationRepository.associateFresh(
-                      associationOperationId, namespace, source, creationEvidence)),
+          transactions.execute(status ->
+              associationRepository.associateFresh(
+                  associationOperationId, namespace, source, creationEvidence)),
           "fresh tenant association result");
     }
   }

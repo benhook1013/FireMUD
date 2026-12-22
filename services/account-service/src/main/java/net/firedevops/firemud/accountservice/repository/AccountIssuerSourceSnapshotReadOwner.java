@@ -79,14 +79,13 @@ public final class AccountIssuerSourceSnapshotReadOwner {
   private <T> T readInOwnerTransaction(Supplier<T> read) {
     try {
       return Objects.requireNonNull(
-          transaction.execute(
-              ignored -> {
-                if (!TransactionSynchronizationManager.isActualTransactionActive()
-                    || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
-                  throw failedPrecondition("Owned writable Account source transaction required");
-                }
-                return read.get();
-              }),
+          transaction.execute(ignored -> {
+            if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+              throw failedPrecondition("Owned writable Account source transaction required");
+            }
+            return read.get();
+          }),
           "Account issuer source transaction returned no evidence");
     } catch (StatusRuntimeException failure) {
       throw failure;
@@ -111,13 +110,12 @@ public final class AccountIssuerSourceSnapshotReadOwner {
 
     request
         .expectedSource()
-        .ifPresent(
-            expected -> {
-              if (!expected.equals(current)) {
-                throw failedPrecondition(
-                    "Account issuer source differs from the exact expected snapshot");
-              }
-            });
+        .ifPresent(expected -> {
+          if (!expected.equals(current)) {
+            throw failedPrecondition(
+                "Account issuer source differs from the exact expected snapshot");
+          }
+        });
     return current;
   }
 

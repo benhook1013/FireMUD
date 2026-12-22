@@ -82,7 +82,8 @@ class AccountHostedTermsPostgresIntegrationTest {
             Objects.requireNonNull(
                     db.dsl()
                         .fetchOne(
-                            "SELECT * FROM account_individual_creator_party_sources WHERE creator_party_id = ?",
+                            "SELECT * FROM account_individual_creator_party_sources WHERE"
+                                + " creator_party_id = ?",
                             party.creatorPartyId()))
                 .intoMap());
     byte[] partySourceBefore = (byte[]) partyBefore.remove("source_payload");
@@ -99,7 +100,8 @@ class AccountHostedTermsPostgresIntegrationTest {
             Objects.requireNonNull(
                     db.dsl()
                         .fetchOne(
-                            "SELECT * FROM account_individual_creator_party_sources WHERE creator_party_id = ?",
+                            "SELECT * FROM account_individual_creator_party_sources WHERE"
+                                + " creator_party_id = ?",
                             party.creatorPartyId()))
                 .intoMap());
     byte[] partySourceAfter = (byte[]) partyAfter.remove("source_payload");
@@ -352,7 +354,7 @@ class AccountHostedTermsPostgresIntegrationTest {
     var accepted = service.accept(actionId);
 
     UUID futureRequest = UUID.randomUUID();
-    Instant deadline = databaseNow(db).plusSeconds(5).truncatedTo(ChronoUnit.MICROS);
+    Instant deadline = databaseNow(db).plusSeconds(15).truncatedTo(ChronoUnit.MICROS);
     publications.put(
         futureRequest,
         publication(
@@ -390,23 +392,20 @@ class AccountHostedTermsPostgresIntegrationTest {
     AtomicInteger blockerPid = new AtomicInteger();
     ExecutorService executor = Executors.newFixedThreadPool(2);
     Future<?> blocker =
-        executor.submit(
-            () ->
-                db.transactions()
-                    .executeWithoutResult(
-                        ignored -> {
-                          blockerPid.set(
-                              Objects.requireNonNull(
-                                      db.dsl().fetchOne("SELECT pg_backend_pid() AS pid"))
-                                  .get("pid", Integer.class));
-                          db.dsl()
-                              .fetchOne(
-                                  "SELECT hosted_scope_id FROM account_hosted_terms_scopes "
-                                      + "WHERE hosted_scope_id = ? FOR UPDATE",
-                                  scopeId);
-                          scopeLocked.countDown();
-                          awaitLatch(releaseScope, "Hosted scope blocker was not released");
-                        }));
+        executor.submit(() ->
+            db.transactions()
+                .executeWithoutResult(ignored -> {
+                  blockerPid.set(
+                      Objects.requireNonNull(db.dsl().fetchOne("SELECT pg_backend_pid() AS pid"))
+                          .get("pid", Integer.class));
+                  db.dsl()
+                      .fetchOne(
+                          "SELECT hosted_scope_id FROM account_hosted_terms_scopes "
+                              + "WHERE hosted_scope_id = ? FOR UPDATE",
+                          scopeId);
+                  scopeLocked.countDown();
+                  awaitLatch(releaseScope, "Hosted scope blocker was not released", 25);
+                }));
     try {
       assertThat(scopeLocked.await(5, TimeUnit.SECONDS)).isTrue();
       Future<AccountHostedTermsService.CurrentnessEvidence> waiter =
@@ -461,7 +460,7 @@ class AccountHostedTermsPostgresIntegrationTest {
   }
 
   private static void awaitDatabaseTime(Database db, Instant deadline) throws InterruptedException {
-    long timeoutAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    long timeoutAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
     while (System.nanoTime() < timeoutAt) {
       Instant databaseTime = databaseNow(db);
       if (!databaseTime.isBefore(deadline)) {
@@ -478,9 +477,9 @@ class AccountHostedTermsPostgresIntegrationTest {
         .toInstant();
   }
 
-  private static void awaitLatch(CountDownLatch latch, String message) {
+  private static void awaitLatch(CountDownLatch latch, String message, long timeoutSeconds) {
     try {
-      if (!latch.await(10, TimeUnit.SECONDS)) {
+      if (!latch.await(timeoutSeconds, TimeUnit.SECONDS)) {
         throw new IllegalStateException(message);
       }
     } catch (InterruptedException failure) {
@@ -506,20 +505,18 @@ class AccountHostedTermsPostgresIntegrationTest {
             now().minusSeconds(1),
             UUID.randomUUID());
 
-    assertThatThrownBy(
-            () ->
-                tx(
-                    db,
-                    () ->
-                        db.transactions()
-                            .executeWithoutResult(
-                                status -> {
-                                  repository.ensureScope(scopeId);
-                                  repository.claimPublication(requestId, scopeId, request);
-                                  repository.lockScope(scopeId);
-                                  repository.insertCandidate(candidate);
-                                  throw new IllegalStateException("test-only rollback");
-                                })))
+    assertThatThrownBy(() ->
+            tx(
+                db,
+                () ->
+                    db.transactions()
+                        .executeWithoutResult(status -> {
+                          repository.ensureScope(scopeId);
+                          repository.claimPublication(requestId, scopeId, request);
+                          repository.lockScope(scopeId);
+                          repository.insertCandidate(candidate);
+                          throw new IllegalStateException("test-only rollback");
+                        })))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("rollback");
 

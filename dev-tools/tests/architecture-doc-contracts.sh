@@ -3,17 +3,27 @@
 set -euo pipefail
 
 defer_unit_tests=false
-if [[ $# -gt 1 ]]; then
-  echo "Usage: $0 [--defer-unit-tests]" >&2
+defer_metrics_cardinality=false
+invalid_options() {
+  echo "Usage: $0 [--defer-unit-tests] [--defer-metrics-cardinality]" >&2
   exit 2
-fi
-if [[ $# -eq 1 ]]; then
-  if [[ "$1" != "--defer-unit-tests" ]]; then
-    echo "Usage: $0 [--defer-unit-tests]" >&2
-    exit 2
-  fi
-  defer_unit_tests=true
-fi
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --defer-unit-tests)
+      [[ "$defer_unit_tests" == false ]] || invalid_options
+      defer_unit_tests=true
+      ;;
+    --defer-metrics-cardinality)
+      [[ "$defer_metrics_cardinality" == false ]] || invalid_options
+      defer_metrics_cardinality=true
+      ;;
+    *)
+      invalid_options
+      ;;
+  esac
+done
 
 python3 - <<'PY'
 import pathlib
@@ -1014,7 +1024,8 @@ require_contains(
 require_contains(
     "design/architecture/system-architecture-cicd.md",
     [
-        "builds pull-request images locally and runs the explicit held-admission qualification without a registry-write token",
+        "builds pull-request images locally and runs held-admission qualification when required by runtime scope, without a registry-write token",
+        "A build-only archive carries no held-admission smoke proof.",
         "Successful smoke preserves direct backend `LOGIN` -> `PLAY` -> `LOOK` proof and verifies Gateway/Telnet fail closed; it does not establish successful public admission.",
         "The diagnostic exception below provides no passing `PLAY` or `LOOK` proof.",
         "image export and upload must be skipped",
@@ -1028,7 +1039,7 @@ require_contains(
 require_contains(
     "design/architecture/infrastructure/deployment-environments.md",
     [
-        "builds and smoke-tests PR merge images without registry credentials",
+        "builds PR merge images locally and runs held-admission smoke when required by runtime scope, without registry credentials",
         "verifies their exact base/head/merge provenance and publishes immutable",
     ],
 )
@@ -3052,7 +3063,10 @@ python3 dev-tools/validation/check-design-capability-allocation.py
 python3 dev-tools/validation/check-adr-review-status.py
 python3 dev-tools/validation/check-implementation-capability-tracking.py
 python3 dev-tools/validation/test_implementation_capability_tracking.py
-python3 dev-tools/observability/check-metrics-cardinality.py
+# Full CI runs this scan in its separately required Metrics Cardinality Policy Check.
+if [[ "$defer_metrics_cardinality" == false ]]; then
+  python3 dev-tools/observability/check-metrics-cardinality.py
+fi
 python3 dev-tools/validation/check-authz-route-matrix.py
 
 if [[ "$defer_unit_tests" == false ]]; then

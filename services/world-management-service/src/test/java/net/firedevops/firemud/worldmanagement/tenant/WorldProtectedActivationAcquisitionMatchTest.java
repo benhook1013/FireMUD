@@ -48,10 +48,8 @@ class WorldProtectedActivationAcquisitionMatchTest {
     when(evidence.request().worldActivationRequest().canonicalRequestBytes())
         .thenReturn(new byte[] {4, 5, 6});
 
-    assertThatCode(
-            () ->
-                WorldCanonicalInstanceActivationRepository.requireSameAcquisitionInput(
-                    input, evidence))
+    assertThatCode(() ->
+            WorldCanonicalInstanceActivationRepository.requireSameAcquisitionInput(input, evidence))
         .doesNotThrowAnyException();
 
     Runnable[] mismatches = {
@@ -78,16 +76,14 @@ class WorldProtectedActivationAcquisitionMatchTest {
       when(input.worldActivationRequest().activationRequestId())
           .thenReturn(UUID.fromString("33333333-3333-4333-8333-333333333333"));
       when(input.worldActivationRequest().canonicalRequestBytes()).thenReturn(new byte[] {4, 5, 6});
-      assertThatCode(
-              () ->
-                  WorldCanonicalInstanceActivationRepository.requireSameAcquisitionInput(
-                      input, evidence))
+      assertThatCode(() ->
+              WorldCanonicalInstanceActivationRepository.requireSameAcquisitionInput(
+                  input, evidence))
           .doesNotThrowAnyException();
       mismatch.run();
-      assertThatThrownBy(
-              () ->
-                  WorldCanonicalInstanceActivationRepository.requireSameAcquisitionInput(
-                      input, evidence))
+      assertThatThrownBy(() ->
+              WorldCanonicalInstanceActivationRepository.requireSameAcquisitionInput(
+                  input, evidence))
           .isInstanceOf(
               WorldCanonicalInstanceActivationRepository.ActivationConflictException.class)
           .hasMessageContaining("changed its exact original caller acquisition statement");

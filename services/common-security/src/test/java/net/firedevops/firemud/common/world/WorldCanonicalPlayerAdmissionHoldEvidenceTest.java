@@ -88,10 +88,9 @@ class WorldCanonicalPlayerAdmissionHoldEvidenceTest {
     ((tools.jackson.databind.node.ObjectNode) uuid)
         .put("holdId", "00000000-0000-1000-8000-000000000001");
     assertRejected(canonical(uuid));
-    assertThatThrownBy(
-            () ->
-                WorldCanonicalPlayerAdmissionHoldEvidence.fromCanonical(
-                    original.canonicalBytes(), "c".repeat(64)))
+    assertThatThrownBy(() ->
+            WorldCanonicalPlayerAdmissionHoldEvidence.fromCanonical(
+                original.canonicalBytes(), "c".repeat(64)))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

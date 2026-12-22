@@ -38,6 +38,27 @@ class AccountLeaveMembershipBindingTest {
   }
 
   @Test
+  void membershipOutboxKeysRemainWithinTheirDisjointOperationRange() {
+    UUID account = UUID.fromString("11111111-1111-4111-8111-111111111111");
+    UUID tenant = UUID.fromString("22222222-2222-4222-8222-222222222222");
+    String supplementary = "🟢".repeat(256);
+    var smallest = new AccountLeaveMembershipBinding("a", account, tenant, "caller");
+    var largest = new AccountLeaveMembershipBinding(supplementary, account, tenant, "caller");
+    assertThat(smallest.membershipOutboxRequestId()).hasSizeGreaterThan(128);
+    String actual = largest.membershipOutboxRequestId();
+    assertThat(actual)
+        .isEqualTo(
+            "account:auth-authority:v1:membership/"
+                + account
+                + "/"
+                + tenant
+                + "/operations/leave/original-request-id/"
+                + supplementary);
+    assertThat(actual.codePointCount(0, actual.length())).isLessThanOrEqualTo(512);
+    assertThat(largest.membershipOutboxRequestId()).isEqualTo(actual);
+  }
+
+  @Test
   void refusesAbsentOrMalformedCallerAndRequestIdentity() {
     UUID account = UUID.randomUUID();
     UUID tenant = UUID.randomUUID();

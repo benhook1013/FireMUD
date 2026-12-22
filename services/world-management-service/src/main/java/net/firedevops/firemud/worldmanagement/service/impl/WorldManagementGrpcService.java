@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -16,6 +17,7 @@ import net.firedevops.firemud.common.security.RequestIdValidation;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException;
 import net.firedevops.firemud.worldmanagement.dto.InitialAdmissionBindHoldDto;
 import net.firedevops.firemud.worldmanagement.dto.InitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.dto.PreparedWorldInstanceRequest;
@@ -29,6 +31,7 @@ import net.firedevops.firemud.worldmanagement.service.WorldDesignMutationService
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 import net.firedevops.firemud.worldmanagement.service.WorldInstanceActivationService;
 import net.firedevops.firemud.worldmanagement.service.WorldUpgradeValidationService;
+import net.firedevops.firemud.worldmanagement.tenant.WorldRuntimeInstallationRegistry.RegistryUnavailableException;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldRequest;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceRequest;
@@ -204,6 +207,22 @@ public class WorldManagementGrpcService
                   request.getVersionStateEpoch(),
                   request.getRemapSetId().isBlank() ? null : request.getRemapSetId()));
       builder.setWorldInstance(toProto(snapshot));
+    } catch (RetryableFixtureOwnerReadException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.fromCode(unavailable.code())
+              .withDescription("World fixture owner read temporarily unavailable"));
+      return;
+    } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World fixture storage temporarily unavailable"));
+      return;
+    } catch (RegistryUnavailableException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable"));
+      return;
     } catch (AdminAuthorizationException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -236,6 +255,22 @@ public class WorldManagementGrpcService
                   request.getGameInstanceId(), "gameInstanceId"),
               request.getExpectedLifecycleEpoch());
       builder.setWorldInstance(toProto(snapshot));
+    } catch (RetryableFixtureOwnerReadException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.fromCode(unavailable.code())
+              .withDescription("World fixture owner read temporarily unavailable"));
+      return;
+    } catch (WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World fixture storage temporarily unavailable"));
+      return;
+    } catch (RegistryUnavailableException unavailable) {
+      reportFixtureTransportError(
+          responseObserver,
+          Status.UNAVAILABLE.withDescription("World runtime installation registry unavailable"));
+      return;
     } catch (AdminAuthorizationException ex) {
       builder.setError(
           GrpcAppErrors.error(
@@ -258,6 +293,11 @@ public class WorldManagementGrpcService
     }
     responseObserver.onNext(builder.build());
     responseObserver.onCompleted();
+  }
+
+  private void reportFixtureTransportError(StreamObserver<?> observer, Status status) {
+    GrpcAppErrors.error(meterRegistry, status.getCode().name(), status.getDescription());
+    observer.onError(status.asRuntimeException());
   }
 
   @Override
@@ -577,7 +617,8 @@ public class WorldManagementGrpcService
                     logger,
                     "ApplyWorldDesignMutation",
                     "FAILED_PRECONDITION",
-                    "Complete Draft caller/tenant authorization and owner publication proof are unavailable."))
+                    "Complete Draft caller/tenant authorization and owner publication proof are"
+                        + " unavailable."))
             .build());
     responseObserver.onCompleted();
   }
