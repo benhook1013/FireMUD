@@ -1850,8 +1850,25 @@ def main() -> int:
     ):
         fail("Renovate hashed Python requirements must refresh with the weekly update when the branch conflicts")
     custom_managers = renovate.get("customManagers", [])
-    if len(custom_managers) != 23:
-        fail("Renovate must define workflow authorities, local Velero pins, bounded runtime images, and BSR Java generators")
+    if len(custom_managers) != 24:
+        fail(
+            "Renovate must define workflow authorities, local Velero pins, bounded runtime images, "
+            "BSR Java generators, and the Gradle daemon JDK"
+        )
+    daemon_jdk_managers = [
+        manager for manager in custom_managers if manager.get("depNameTemplate") == "temurin-25-daemon-jdk"
+    ]
+    daemon_criteria = (root / "gradle/gradle-daemon-jvm.properties").read_text(encoding="utf-8")
+    daemon_links = re.findall(r"^toolchainUrl\..*$", daemon_criteria, re.MULTILINE)
+    if (
+        len(daemon_jdk_managers) != 1
+        or not daemon_links
+        or not all(
+            re.fullmatch(daemon_jdk_managers[0]["matchStrings"][0].replace("(?<", "(?P<"), link)
+            for link in daemon_links
+        )
+    ):
+        fail("Every Gradle daemon JDK link must match the Renovate rule that updates it")
     bsr_managers = [
         manager for manager in custom_managers if manager.get("datasourceTemplate", "").startswith("custom.bsr-")
     ]

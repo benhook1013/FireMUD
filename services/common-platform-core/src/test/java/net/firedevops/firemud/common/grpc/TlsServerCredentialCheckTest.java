@@ -1,7 +1,9 @@
 package net.firedevops.firemud.common.grpc;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.file.Path;
@@ -24,6 +26,60 @@ class TlsServerCredentialCheckTest {
             Path.of(credentials.getCertChain()), Path.of(credentials.getPrivateKey())));
   }
 
+  @Test
+  void rejectsMismatchedServerPrivateKey(@TempDir Path directory) throws Exception {
+    var pki =
+        LoopbackMtlsTestPki.createInProcessWithLeafValidity(
+            "test-ca",
+            Duration.ofDays(-1),
+            Duration.ofDays(1),
+            new LoopbackMtlsTestPki.IdentitySpec("first", "spiffe://test/first", true),
+            new LoopbackMtlsTestPki.IdentitySpec("second", "spiffe://test/second", true));
+    var first = pki.clientProperties(directory, pki.identity("first"));
+    var second = pki.clientProperties(directory, pki.identity("second"));
+    assertDoesNotThrow(() ->
+        TlsServerCredentialCheck.requireUsable(
+            Path.of(first.getCertChain()), Path.of(first.getPrivateKey())));
+    assertDoesNotThrow(() ->
+        TlsServerCredentialCheck.requireUsable(
+            Path.of(second.getCertChain()), Path.of(second.getPrivateKey())));
+
+    SSLException failure =
+        assertThrows(
+            SSLException.class,
+            () ->
+                TlsServerCredentialCheck.requireUsable(
+                    Path.of(first.getCertChain()), Path.of(second.getPrivateKey())));
+    assertEquals(
+        "TLS server certificate and private key are not a usable pair", failure.getMessage());
+    assertNotNull(failure.getCause());
+  }
+
+  @Test
+  void rejectsClientOnlyCredentialForServerAuthentication(@TempDir Path directory)
+      throws Exception {
+    var pki =
+        LoopbackMtlsTestPki.createInProcessWithLeafValidity(
+            "test-ca",
+            Duration.ofDays(-1),
+            Duration.ofDays(1),
+            new LoopbackMtlsTestPki.IdentitySpec("client", "spiffe://test/client", false));
+    var identity = pki.identity("client");
+    identity.certificate().checkValidity();
+    assertEquals(
+        java.util.List.of("1.3.6.1.5.5.7.3.2"), identity.certificate().getExtendedKeyUsage());
+    var credentials = pki.clientProperties(directory, identity);
+
+    SSLException failure =
+        assertThrows(
+            SSLException.class,
+            () ->
+                TlsServerCredentialCheck.requireUsable(
+                    Path.of(credentials.getCertChain()), Path.of(credentials.getPrivateKey())));
+    assertEquals(
+        "TLS server certificate is not valid for server authentication", failure.getMessage());
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void serverCredentialsOutsideValidityIntervalAreRejected(boolean future, @TempDir Path directory)
@@ -43,6 +99,44 @@ class TlsServerCredentialCheckTest {
     } else {
       assertInstanceOf(CertificateExpiredException.class, failure.getCause());
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void intermediateOutsideValidityIntervalIsRejected(boolean future, @TempDir Path directory)
+      throws Exception {
+    var credentials =
+        LoopbackMtlsTestPki.serverChainProperties(
+            directory,
+            Duration.ofDays(future ? 1 : -2),
+            Duration.ofDays(future ? 2 : -1),
+            Duration.ofDays(3));
+    SSLException failure =
+        assertThrows(
+            SSLException.class,
+            () ->
+                TlsServerCredentialCheck.requireUsable(
+                    Path.of(credentials.getCertChain()), Path.of(credentials.getPrivateKey())));
+    if (future) {
+      assertInstanceOf(CertificateNotYetValidException.class, failure.getCause());
+    } else {
+      assertInstanceOf(CertificateExpiredException.class, failure.getCause());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void validLeafAndIntermediateAcceptIncludedSelfSignedRoot(
+      boolean expiredRoot, @TempDir Path directory) throws Exception {
+    var credentials =
+        LoopbackMtlsTestPki.serverChainProperties(
+            directory,
+            Duration.ofDays(-1),
+            Duration.ofDays(1),
+            Duration.ofDays(expiredRoot ? -1 : 3));
+    assertDoesNotThrow(() ->
+        TlsServerCredentialCheck.requireUsable(
+            Path.of(credentials.getCertChain()), Path.of(credentials.getPrivateKey())));
   }
 
   private static CommonGrpcClientProperties credentials(
