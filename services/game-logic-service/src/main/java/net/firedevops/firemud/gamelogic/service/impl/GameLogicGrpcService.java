@@ -1,6 +1,5 @@
 package net.firedevops.firemud.gamelogic.service.impl;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
@@ -83,17 +82,11 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
   private final CommunicationAggregationService communicationAggregationService;
   private final MoveAggregationService moveAggregationService;
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "Spring services are framework-managed singletons and only stored")
   private final ItemRuntimeService itemRuntimeService;
 
   private final GameLogicDraftDesignDigestService gameLogicDraftDesignDigestService;
   private final GameplaySessionAttestationService gameplaySessionAttestationService;
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "MeterRegistry is thread-safe and only stored")
   private final MeterRegistry meterRegistry;
 
   private final PublicationReadGuard publicationReadGuard;
