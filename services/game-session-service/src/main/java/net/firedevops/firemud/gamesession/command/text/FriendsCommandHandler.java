@@ -173,9 +173,6 @@ public class FriendsCommandHandler {
 
   private TextCommandInterpretationResult handleList(
       SessionContext context, FriendListFilter filter, String rawCommandText) {
-    if (!isPlayerSafeFilter(filter)) {
-      return friendFilterUnavailable();
-    }
     ListFriendsResponse response =
         filter == FriendListFilter.ALL
             ? socialGroupsClient.listFriends(context.tenantId(), context.accountId())
@@ -202,27 +199,6 @@ public class FriendsCommandHandler {
     publishCommandEvent(context, rawCommandText);
     return new TextCommandInterpretationResult(
         CommandEnqueueResult.success(), List.of(PlayerOutput.view(view)));
-  }
-
-  private TextCommandInterpretationResult friendFilterUnavailable() {
-    return new TextCommandInterpretationResult(
-        CommandEnqueueResult.failure("FRIEND_PRESENCE_UNAVAILABLE", "Friend presence unavailable"),
-        List.of(PlayerOutput.error("FRIEND_PRESENCE_UNAVAILABLE", "Friend presence unavailable")));
-  }
-
-  private boolean isPlayerSafeFilter(FriendListFilter filter) {
-    return switch (filter) {
-      case OFFLINE,
-          PUBLIC,
-          FRIENDS_ONLY,
-          PRIVATE,
-          UNSPECIFIED_VISIBILITY,
-          SHARED,
-          ISOLATED,
-          UNSPECIFIED_SCOPE ->
-          false;
-      default -> true;
-    };
   }
 
   private TextCommandInterpretationResult handleAdd(
@@ -356,7 +332,18 @@ public class FriendsCommandHandler {
         CommandEnqueueResult.success(),
         List.of(
             PlayerOutput.view(
-                new FriendRosterSummaryViewOutput(response.getSummary().getTotalCount()))));
+                new FriendRosterSummaryViewOutput(
+                    response.getSummary().getTotalCount(),
+                    response.getSummary().getOnlineCount(),
+                    response.getSummary().getOfflineCount(),
+                    response.getSummary().getRecentCount(),
+                    response.getSummary().getPublicCount(),
+                    response.getSummary().getFriendsOnlyCount(),
+                    response.getSummary().getPrivateCount(),
+                    response.getSummary().getUnspecifiedVisibilityCount(),
+                    response.getSummary().getSharedCount(),
+                    response.getSummary().getIsolatedCount(),
+                    response.getSummary().getUnspecifiedScopeCount()))));
   }
 
   private TextCommandInterpretationResult handleVisibilityView(
@@ -487,34 +474,43 @@ public class FriendsCommandHandler {
   private FriendPresenceViewOutput toView(ListFriendsResponse response, FriendListFilter filter) {
     List<FriendPresenceViewOutput.Entry> allEntries =
         java.util.stream.IntStream.range(0, response.getFriendsCount())
-            .mapToObj(
-                index -> {
-                  FriendRosterEntry entry = response.getFriends(index);
-                  int ordinal = entry.getOrdinal() > 0 ? entry.getOrdinal() : index + 1;
-                  return toEntry(ordinal, entry);
-                })
+            .mapToObj(index -> {
+              FriendRosterEntry entry = response.getFriends(index);
+              int ordinal = entry.getOrdinal() > 0 ? entry.getOrdinal() : index + 1;
+              return toEntry(ordinal, entry);
+            })
             .toList();
     boolean disclosureFiltered =
         filter == FriendListFilter.ONLINE || filter == FriendListFilter.RECENT;
-    List<FriendPresenceViewOutput.Entry> mapped =
-        allEntries.stream()
-            .filter(
-                entry ->
-                    !disclosureFiltered
-                        || "PUBLIC".equals(entry.visibilityPolicy())
-                        || "FRIENDS_ONLY".equals(entry.visibilityPolicy()))
-            .filter(filter::matches)
-            .toList();
+    boolean canonicalFiltered =
+        filter == FriendListFilter.ALL
+            || response.getFilter() == mapRosterFilter(filter)
+            || response.getMatchCount() > 0
+            || response.getTotalCount() > 0;
+    List<FriendPresenceViewOutput.Entry> mapped;
+    if (disclosureFiltered) {
+      mapped =
+          allEntries.stream()
+              .filter(entry ->
+                  "PUBLIC".equals(entry.visibilityPolicy())
+                      || "FRIENDS_ONLY".equals(entry.visibilityPolicy()))
+              .filter(filter::matches)
+              .toList();
+    } else {
+      mapped =
+          canonicalFiltered ? allEntries : allEntries.stream().filter(filter::matches).toList();
+    }
     int totalCount = response.getTotalCount() > 0 ? response.getTotalCount() : allEntries.size();
-    return new FriendPresenceViewOutput(filter.name(), totalCount, mapped);
+    int matchCount =
+        disclosureFiltered
+            ? mapped.size()
+            : response.getMatchCount() > 0 ? response.getMatchCount() : mapped.size();
+    return new FriendPresenceViewOutput(filter.name(), totalCount, matchCount, mapped);
   }
 
   private FriendPresenceViewOutput.Entry toEntry(int ordinal, FriendRosterEntry entry) {
     FriendPresenceEntry presence = entry.getPresence();
     String friendAccountId = requireFriendAccountId(entry.getFriendAccountId());
-    if (!isPlayerDisclosablePolicy(presence.getVisibilityPolicy())) {
-      return redactedEntry(ordinal, entry, friendAccountId, "Friend #" + friendAccountId);
-    }
     String characterName =
         presence.getCharacterName().isBlank() ? null : presence.getCharacterName().trim();
     return new FriendPresenceViewOutput.Entry(
@@ -525,48 +521,16 @@ public class FriendsCommandHandler {
         entry.getCreatedAtMs() > 0 ? entry.getCreatedAtMs() : null,
         characterName != null ? characterName : "Friend #" + friendAccountId,
         presence.getOnline(),
-        null,
-        null,
-        null,
-        null,
+        blankToNull(presence.getWorldSlug()),
+        blankToNull(presence.getWorldDisplayName()),
+        blankToNull(presence.getRealmSlug()),
+        blankToNull(presence.getRealmDisplayName()),
         characterName,
-        null,
-        null,
+        playableStateScope(presence.getPlayableStateScope()),
+        presence.getPointerVersion() > 0 ? presence.getPointerVersion() : null,
         activityState(presence.getActivityState()),
         presence.getLastSeenAtMs() > 0 ? presence.getLastSeenAtMs() : null,
         visibilityPolicy(presence.getVisibilityPolicy()));
-  }
-
-  private FriendPresenceViewOutput.Entry redactedEntry(
-      int ordinal, FriendRosterEntry entry, String friendAccountId, String displayName) {
-    return new FriendPresenceViewOutput.Entry(
-        ordinal,
-        parseOptionalLong(entry.getFriendLinkId()),
-        friendAccountId,
-        blankToNull(entry.getStatus()),
-        entry.getCreatedAtMs() > 0 ? entry.getCreatedAtMs() : null,
-        displayName,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null,
-        null);
-  }
-
-  private boolean isPlayerDisclosablePolicy(
-      net.firedevops.firemud.socialgroups.v1.FriendPresenceVisibilityPolicy policy) {
-    return policy
-            == net.firedevops.firemud.socialgroups.v1.FriendPresenceVisibilityPolicy
-                .FRIEND_PRESENCE_VISIBILITY_POLICY_PUBLIC
-        || policy
-            == net.firedevops.firemud.socialgroups.v1.FriendPresenceVisibilityPolicy
-                .FRIEND_PRESENCE_VISIBILITY_POLICY_FRIENDS_ONLY;
   }
 
   private String activityState(FriendPresenceActivityState activityState) {
@@ -601,6 +565,14 @@ public class FriendsCommandHandler {
 
   private String blankToNull(String value) {
     return value == null || value.isBlank() ? null : value;
+  }
+
+  private String playableStateScope(PlayableStateScope scope) {
+    return switch (scope) {
+      case PLAYABLE_STATE_SCOPE_SHARED -> "SHARED";
+      case PLAYABLE_STATE_SCOPE_ISOLATED -> "ISOLATED";
+      default -> null;
+    };
   }
 
   private String visibilityPolicy(
@@ -883,19 +855,19 @@ public class FriendsCommandHandler {
     ONLINE {
       @Override
       boolean matches(FriendPresenceViewOutput.Entry entry) {
-        return Boolean.TRUE.equals(entry.online());
+        return entry.online();
       }
     },
     OFFLINE {
       @Override
       boolean matches(FriendPresenceViewOutput.Entry entry) {
-        return Boolean.FALSE.equals(entry.online());
+        return !entry.online();
       }
     },
     RECENT {
       @Override
       boolean matches(FriendPresenceViewOutput.Entry entry) {
-        return Boolean.FALSE.equals(entry.online()) && entry.lastSeenAtEpochMs() != null;
+        return !entry.online() && entry.lastSeenAtEpochMs() != null;
       }
     },
     PUBLIC {

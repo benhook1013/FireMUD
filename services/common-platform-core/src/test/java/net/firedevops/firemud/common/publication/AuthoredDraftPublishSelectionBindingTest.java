@@ -67,24 +67,22 @@ class AuthoredDraftPublishSelectionBindingTest {
           json.replaceFirst(
               "\\\"" + field + "\\\":\\\"[0-9a-f-]+\\\"",
               "\"" + field + "\":\"66666666-6666-4666-8666-666666666666\"");
-      assertThatThrownBy(
-              () ->
-                  AuthoredDraftPublishSelectionBinding.fromStored(
-                      changed,
-                      DraftAuthorizationFenceBinding.digest(
-                          changed.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+      assertThatThrownBy(() ->
+              AuthoredDraftPublishSelectionBinding.fromStored(
+                  changed,
+                  DraftAuthorizationFenceBinding.digest(
+                      changed.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
           .isInstanceOf(IllegalArgumentException.class);
     }
     String changedDigest =
         json.replaceFirst(
             "\\\"selectedCommitDigest\\\":\\\"sha256:[0-9a-f]{64}\\\"",
             "\"selectedCommitDigest\":\"sha256:" + "0".repeat(64) + "\"");
-    assertThatThrownBy(
-            () ->
-                AuthoredDraftPublishSelectionBinding.fromStored(
-                    changedDigest,
-                    DraftAuthorizationFenceBinding.digest(
-                        changedDigest.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+    assertThatThrownBy(() ->
+            AuthoredDraftPublishSelectionBinding.fromStored(
+                changedDigest,
+                DraftAuthorizationFenceBinding.digest(
+                    changedDigest.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
@@ -93,25 +91,22 @@ class AuthoredDraftPublishSelectionBindingTest {
     var original = selection("notes");
     String corrupt =
         original.canonicalJson().replace("\"inputDigest\":\"", "\"inputDigest\":\"changed-");
-    assertThatThrownBy(
-            () ->
-                AuthoredDraftPublishSelectionBinding.fromStored(
-                    corrupt,
-                    DraftAuthorizationFenceBinding.digest(
-                        corrupt.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+    assertThatThrownBy(() ->
+            AuthoredDraftPublishSelectionBinding.fromStored(
+                corrupt,
+                DraftAuthorizationFenceBinding.digest(
+                    corrupt.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
         .isInstanceOf(IllegalArgumentException.class);
     String changed = original.canonicalJson().replace("900719925474099312345", "01");
-    assertThatThrownBy(
-            () ->
-                AuthoredDraftPublishSelectionBinding.fromStored(
-                    changed,
-                    DraftAuthorizationFenceBinding.digest(
-                        changed.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
+    assertThatThrownBy(() ->
+            AuthoredDraftPublishSelectionBinding.fromStored(
+                changed,
+                DraftAuthorizationFenceBinding.digest(
+                    changed.getBytes(java.nio.charset.StandardCharsets.UTF_8))))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(
-            () ->
-                AuthoredDraftPublishSelectionBinding.fromStored(
-                    original.canonicalJson() + " ", original.digest()))
+    assertThatThrownBy(() ->
+            AuthoredDraftPublishSelectionBinding.fromStored(
+                original.canonicalJson() + " ", original.digest()))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

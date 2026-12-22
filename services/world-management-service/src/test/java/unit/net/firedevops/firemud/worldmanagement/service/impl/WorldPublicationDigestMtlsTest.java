@@ -343,13 +343,11 @@ class WorldPublicationDigestMtlsTest {
   void unrelatedMutationAndLifecycleRpcsStillRequireBearerAuthentication() throws Exception {
     ManagedChannel channel = channel(pki.gameDesignClient());
     try {
-      assertMissingBearer(
-          () ->
-              stub(channel).prepareWorldInstance(PrepareWorldInstanceRequest.getDefaultInstance()));
-      assertMissingBearer(
-          () ->
-              stub(channel)
-                  .applyWorldDesignMutation(ApplyWorldDesignMutationRequest.getDefaultInstance()));
+      assertMissingBearer(() ->
+          stub(channel).prepareWorldInstance(PrepareWorldInstanceRequest.getDefaultInstance()));
+      assertMissingBearer(() ->
+          stub(channel)
+              .applyWorldDesignMutation(ApplyWorldDesignMutationRequest.getDefaultInstance()));
     } finally {
       stopChannel(channel);
     }

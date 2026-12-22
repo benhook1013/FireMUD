@@ -8,6 +8,7 @@ import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.capacity.CapacityAdmissionDigest;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission.Request;
 import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.impl.DSL;
@@ -39,65 +40,63 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
   void capture(UUID transferId) {
     transfers
         .sql()
-        .transaction(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              Record transfer =
-                  CanonicalGameplayRegionOwnerTransferRepository.current(tx, transferId, true);
-              var rows =
-                  tx.fetch(
-                      "SELECT o.* FROM "
-                          + ORIGIN
-                          + " o WHERE o.tenant_id=?"
-                          + " AND o.game_instance_id=? AND o.region_id=?"
-                          + " AND NOT EXISTS (SELECT 1 FROM "
+        .transaction(configuration -> {
+          var tx = DSL.using(configuration);
+          Record transfer =
+              CanonicalGameplayRegionOwnerTransferRepository.current(tx, transferId, true);
+          var rows =
+              tx.fetch(
+                  "SELECT o.* FROM "
+                      + ORIGIN
+                      + " o WHERE o.tenant_id=?"
+                      + " AND o.game_instance_id=? AND o.region_id=?"
+                      + " AND NOT EXISTS (SELECT 1 FROM "
+                      + ITEM
+                      + " i WHERE i.transfer_id=? AND i.origin_digest=o.origin_digest)"
+                      + " ORDER BY o.origin_digest LIMIT ? FOR UPDATE OF o",
+                  transfer.get("tenant_id", UUID.class),
+                  transfer.get("game_instance_id", UUID.class),
+                  transfer.get("region_id", UUID.class),
+                  transferId,
+                  CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE);
+          long ordinal =
+              tx.fetchSingle(
+                      "SELECT coalesce(max(target_ordinal),-1) FROM "
                           + ITEM
-                          + " i WHERE i.transfer_id=? AND i.origin_digest=o.origin_digest)"
-                          + " ORDER BY o.origin_digest LIMIT ? FOR UPDATE OF o",
-                      transfer.get("tenant_id", UUID.class),
-                      transfer.get("game_instance_id", UUID.class),
-                      transfer.get("region_id", UUID.class),
-                      transferId,
-                      CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE);
-              long ordinal =
-                  tx.fetchSingle(
-                          "SELECT coalesce(max(target_ordinal),-1) FROM "
-                              + ITEM
-                              + " WHERE transfer_id=?",
-                          transferId)
-                      .get(0, Long.class);
-              for (Record row : rows) {
-                var origin = decodeOrigin(row);
-                if (!transfer
-                        .get("old_owner_id", String.class)
-                        .equals(row.get("custody_owner_id", String.class))
-                    || !transfer
-                        .get("old_owner_fence", Long.class)
-                        .equals(row.get("custody_owner_fence", Long.class))) throw held();
-                var assignment = transfers.assignmentForOrigin(tx, origin.transitionId());
-                if (!assignment.tenantGameplayTag().equals(origin.tenantGameplayTag()))
-                  throw held();
-                ordinal = Math.incrementExact(ordinal);
-                if (tx.execute(
-                        "INSERT INTO "
-                            + ITEM
-                            + " (transfer_id,target_ordinal,origin_digest,canonical_origin,captured_state,old_owner_id,old_owner_fence,account_resolution_bytes,account_resolution_digest,tenant_gameplay_tag,workload_namespace,allocation_version)"
-                            + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                        transferId,
-                        ordinal,
-                        origin.digest(),
-                        origin.canonicalBytes(),
-                        row.get("state", String.class),
-                        row.get("custody_owner_id", String.class),
-                        row.get("custody_owner_fence", Long.class),
-                        row.get("account_resolution_bytes", byte[].class),
-                        row.get("account_resolution_digest", String.class),
-                        assignment.tenantGameplayTag(),
-                        assignment.workloadNamespace(),
-                        assignment.allocationVersion())
-                    != 1) throw held();
-              }
-            });
+                          + " WHERE transfer_id=?",
+                      transferId)
+                  .get(0, Long.class);
+          for (Record row : rows) {
+            var origin = decodeOrigin(row);
+            if (!transfer
+                    .get("old_owner_id", String.class)
+                    .equals(row.get("custody_owner_id", String.class))
+                || !transfer
+                    .get("old_owner_fence", Long.class)
+                    .equals(row.get("custody_owner_fence", Long.class))) throw held();
+            var assignment = transfers.assignmentForOrigin(tx, origin.transitionId());
+            if (!assignment.tenantGameplayTag().equals(origin.tenantGameplayTag())) throw held();
+            ordinal = Math.incrementExact(ordinal);
+            if (tx.execute(
+                    "INSERT INTO "
+                        + ITEM
+                        + " (transfer_id,target_ordinal,origin_digest,canonical_origin,captured_state,old_owner_id,old_owner_fence,account_resolution_bytes,account_resolution_digest,tenant_gameplay_tag,workload_namespace,allocation_version)"
+                        + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    transferId,
+                    ordinal,
+                    origin.digest(),
+                    origin.canonicalBytes(),
+                    row.get("state", String.class),
+                    row.get("custody_owner_id", String.class),
+                    row.get("custody_owner_fence", Long.class),
+                    row.get("account_resolution_bytes", byte[].class),
+                    row.get("account_resolution_digest", String.class),
+                    assignment.tenantGameplayTag(),
+                    assignment.workloadNamespace(),
+                    assignment.allocationVersion())
+                != 1) throw held();
+          }
+        });
   }
 
   void requireCaptured(UUID transferId) {
@@ -156,12 +155,16 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
                 transferId,
                 afterOrdinal,
                 CanonicalGameplayRegionOwnerTransferRepository.PAGE_SIZE)) {
-      result.add(load(transfer, row));
+      result.add(load(transfers.sql(), transfer, row));
     }
     return List.copyOf(result);
   }
 
-  private Item load(Record transfer, Record row) {
+  private Item load(DSLContext transaction, Record transfer, Record row) {
+    return load(transaction, transfer, row, true);
+  }
+
+  private Item load(DSLContext transaction, Record transfer, Record row, boolean lockInventory) {
     var origin = decodeOrigin(row);
     boolean completed = "COMPLETED".equals(transfer.get("state", String.class));
     var capturedState =
@@ -187,7 +190,10 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
     if (!Arrays.equals(origin.canonicalBytes(), row.get("captured_origin", byte[].class))
         || !origin.tenantGameplayTag().equals(row.get("captured_tag", String.class))
         || (!unchangedClaim && !successorClaim)) throw held();
-    var assignment = transfers.assignmentForOrigin(transfers.sql(), origin.transitionId());
+    var assignment =
+        lockInventory
+            ? transfers.assignmentForOrigin(transaction, origin.transitionId())
+            : transfers.readAssignmentForOrigin(transaction, origin.transitionId());
     if (!assignment.tenantGameplayTag().equals(row.get("tenant_gameplay_tag", String.class))
         || !assignment.workloadNamespace().equals(row.get("workload_namespace", String.class))
         || assignment.allocationVersion() != row.get("allocation_version", Integer.class))
@@ -226,27 +232,27 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
         currentState);
   }
 
-  Context readCurrent(UUID transferId, long targetOrdinal, long deadline) {
-    return transfers.within(
-        deadline,
-        budget -> {
-          if (deadline < budget.absoluteDeadlineMillis()) throw held();
+  Context readCurrent(
+      UUID transferId,
+      long targetOrdinal,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return transfers.readProtected(
+        budget,
+        transaction -> {
           Record transfer =
               CanonicalGameplayRegionOwnerTransferRepository.observationCurrent(
-                  transfers.sql(), transferId);
+                  transaction, transferId);
           Record row =
-              transfers
-                  .sql()
-                  .fetchOne(
-                      "SELECT o.*,i.target_ordinal,i.captured_state,i.old_owner_id,i.old_owner_fence,i.canonical_origin AS captured_origin,i.account_resolution_bytes AS captured_resolution,i.account_resolution_digest AS captured_resolution_digest,i.tenant_gameplay_tag AS captured_tag,i.workload_namespace,i.allocation_version FROM "
-                          + ITEM
-                          + " i JOIN "
-                          + ORIGIN
-                          + " o ON o.origin_digest=i.origin_digest WHERE i.transfer_id=? AND i.target_ordinal=?",
-                      transferId,
-                      targetOrdinal);
+              transaction.fetchOne(
+                  "SELECT o.*,i.target_ordinal,i.captured_state,i.old_owner_id,i.old_owner_fence,i.canonical_origin AS captured_origin,i.account_resolution_bytes AS captured_resolution,i.account_resolution_digest AS captured_resolution_digest,i.tenant_gameplay_tag AS captured_tag,i.workload_namespace,i.allocation_version FROM "
+                      + ITEM
+                      + " i JOIN "
+                      + ORIGIN
+                      + " o ON o.origin_digest=i.origin_digest WHERE i.transfer_id=? AND i.target_ordinal=?",
+                  transferId,
+                  targetOrdinal);
           if (row == null) throw held();
-          var item = load(transfer, row);
+          var item = load(transaction, transfer, row, false);
           var binding = item.origin().candidate().bindingIdentity();
           String completion =
               "COMPLETED".equals(transfer.get("state", String.class))
@@ -290,8 +296,12 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
   }
 
   CanonicalGameplayTenantGameplayTagRepository.Assignment readAssignment(
-      UUID transitionId, CanonicalGameplayTenantGameplayTagRepository tags, long deadline) {
-    return transfers.readAssignment(transitionId, tags, deadline);
+      UUID transitionId,
+      CanonicalGameplayTenantGameplayTagRepository tags,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    return transfers.readProtected(
+        budget,
+        transaction -> tags.readAssignmentForRetainedCapacityExecution(transaction, transitionId));
   }
 
   void retainFence(
@@ -299,63 +309,62 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
       CanonicalGameplayCapacityOriginRedisOwner.Readback actual,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after,
-      long deadline) {
-    requireObservation(item, before, after, deadline);
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    requireObservation(item, before, after, budget);
     byte[] readback = exactReadback(item, actual);
+    var freshness =
+        transfers.limitToObservation(
+            transfers.limitToObservation(budget.deadline(), before), after);
     transfers
-        .sql()
-        .transaction(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              Record transfer =
-                  CanonicalGameplayRegionOwnerTransferRepository.current(
-                      tx, item.transferId(), true);
-              String incarnation = transfer.get("incarnation_digest", String.class);
-              if (incarnation != null && !incarnation.equals(after.incarnationDigest()))
-                throw held();
-              tx.execute(
-                  "UPDATE "
-                      + TRANSFER
-                      + " SET incarnation_digest=? WHERE transfer_id=? AND incarnation_digest IS NULL",
-                  after.incarnationDigest(),
-                  item.transferId());
-              Record row =
-                  tx.fetchSingle(
-                      "SELECT * FROM "
-                          + ITEM
-                          + " WHERE transfer_id=? AND target_ordinal=? FOR UPDATE",
-                      item.transferId(),
-                      item.ordinal());
-              if (row.get("fence_readback", byte[].class) != null
-                  && !Arrays.equals(readback, row.get("fence_readback", byte[].class)))
-                throw held();
-              if (!item.origin().digest().equals(row.get("origin_digest", String.class)))
-                throw held();
-              tx.execute(
-                  "UPDATE "
-                      + ITEM
-                      + " SET fence_readback=?,incarnation_digest=?,before_payload_digest=?,after_payload_digest=?"
-                      + " WHERE transfer_id=? AND target_ordinal=? AND fence_readback IS NULL",
-                  readback,
-                  after.incarnationDigest(),
-                  before.payloadDigest(),
-                  after.payloadDigest(),
+        .sqlWithObservationCommitGuard(freshness)
+        .transaction(configuration -> {
+          var tx = DSL.using(configuration);
+          Record transfer =
+              CanonicalGameplayRegionOwnerTransferRepository.current(tx, item.transferId(), true);
+          transfers.requireLiveObservation(freshness);
+          String incarnation = transfer.get("incarnation_digest", String.class);
+          if (incarnation != null && !incarnation.equals(after.incarnationDigest())) throw held();
+          tx.execute(
+              "UPDATE "
+                  + TRANSFER
+                  + " SET incarnation_digest=? WHERE transfer_id=? AND incarnation_digest IS NULL",
+              after.incarnationDigest(),
+              item.transferId());
+          Record row =
+              tx.fetchSingle(
+                  "SELECT * FROM " + ITEM + " WHERE transfer_id=? AND target_ordinal=? FOR UPDATE",
                   item.transferId(),
                   item.ordinal());
-            });
+          if (row.get("fence_readback", byte[].class) != null
+              && !Arrays.equals(readback, row.get("fence_readback", byte[].class))) throw held();
+          if (!item.origin().digest().equals(row.get("origin_digest", String.class))) throw held();
+          tx.execute(
+              "UPDATE "
+                  + ITEM
+                  + " SET fence_readback=?,incarnation_digest=?,before_payload_digest=?,after_payload_digest=?"
+                  + " WHERE transfer_id=? AND target_ordinal=? AND fence_readback IS NULL",
+              readback,
+              after.incarnationDigest(),
+              before.payloadDigest(),
+              after.payloadDigest(),
+              item.transferId(),
+              item.ordinal());
+        });
   }
 
   UUID beginVerification(UUID transferId) {
     requireComplete(transfers.sql(), transferId);
     UUID round = UUID.randomUUID();
-    transfers
-        .sql()
-        .execute(
-            "UPDATE "
-                + TRANSFER
-                + " SET origin_verification_round=? WHERE transfer_id=? AND state='FROZEN'",
-            round,
-            transferId);
+    int updated =
+        transfers
+            .sql()
+            .execute(
+                "UPDATE "
+                    + TRANSFER
+                    + " SET origin_verification_round=? WHERE transfer_id=? AND state='FROZEN'",
+                round,
+                transferId);
+    if (updated != 1) throw held();
     return round;
   }
 
@@ -365,39 +374,39 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
       CanonicalGameplayCapacityOriginRedisOwner.Readback actual,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after,
-      long deadline) {
-    requireObservation(item, before, after, deadline);
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    requireObservation(item, before, after, budget);
     byte[] readback = exactReadback(item, actual);
+    var freshness =
+        transfers.limitToObservation(
+            transfers.limitToObservation(budget.deadline(), before), after);
     transfers
-        .sql()
-        .transaction(
-            configuration -> {
-              var tx = DSL.using(configuration);
-              Record transfer =
-                  CanonicalGameplayRegionOwnerTransferRepository.current(
-                      tx, item.transferId(), true);
-              if (!round.equals(transfer.get("origin_verification_round", UUID.class))
-                  || !after
-                      .incarnationDigest()
-                      .equals(transfer.get("incarnation_digest", String.class))) throw held();
-              Record retained =
-                  tx.fetchSingle(
-                      "SELECT origin_digest,fence_readback FROM "
-                          + ITEM
-                          + " WHERE transfer_id=? AND target_ordinal=? FOR UPDATE",
-                      item.transferId(),
-                      item.ordinal());
-              if (!item.origin().digest().equals(retained.get("origin_digest", String.class))
-                  || !Arrays.equals(readback, retained.get("fence_readback", byte[].class)))
-                throw held();
-              tx.execute(
-                  "UPDATE "
+        .sqlWithObservationCommitGuard(freshness)
+        .transaction(configuration -> {
+          var tx = DSL.using(configuration);
+          Record transfer =
+              CanonicalGameplayRegionOwnerTransferRepository.current(tx, item.transferId(), true);
+          transfers.requireLiveObservation(freshness);
+          if (!round.equals(transfer.get("origin_verification_round", UUID.class))
+              || !after
+                  .incarnationDigest()
+                  .equals(transfer.get("incarnation_digest", String.class))) throw held();
+          Record retained =
+              tx.fetchSingle(
+                  "SELECT origin_digest,fence_readback FROM "
                       + ITEM
-                      + " SET verified_round=? WHERE transfer_id=? AND target_ordinal=?",
-                  round,
+                      + " WHERE transfer_id=? AND target_ordinal=? FOR UPDATE",
                   item.transferId(),
                   item.ordinal());
-            });
+          if (!item.origin().digest().equals(retained.get("origin_digest", String.class))
+              || !Arrays.equals(readback, retained.get("fence_readback", byte[].class)))
+            throw held();
+          tx.execute(
+              "UPDATE " + ITEM + " SET verified_round=? WHERE transfer_id=? AND target_ordinal=?",
+              round,
+              item.transferId(),
+              item.ordinal());
+        });
   }
 
   void requireRetainedPhysical(
@@ -488,8 +497,8 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
     if (changed != count) throw held();
   }
 
-  Context requireCurrent(Item item, long deadline) {
-    var context = readCurrent(item.transferId(), item.ordinal(), deadline);
+  Context requireCurrent(Item item, CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    var context = readCurrent(item.transferId(), item.ordinal(), budget);
     if (!context.originDigest().equals(item.origin().digest())
         || !context.oldRegionOwnerId().equals(item.oldOwner())
         || context.oldRegionOwnerFence() != item.oldFence()
@@ -503,8 +512,8 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
       Item item,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation before,
       CanonicalGameplayProtectedIncarnationReceiver.VerifiedIncarnation after,
-      long deadline) {
-    var context = requireCurrent(item, deadline);
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+    var context = requireCurrent(item, budget);
     if (before.ownerKind()
             != CanonicalGameplayProtectedIncarnationReceiver.OwnerKind.ORIGIN_OWNER_TRANSFER
         || after.ownerKind()
@@ -550,9 +559,14 @@ final class CanonicalGameplayCapacityOriginTransferRepository {
   }
 
   static CanonicalGameplayCapacityOrigin decodeOrigin(Record row) {
-    var request =
-        CapacityAdmissionDigest.decodeCommittable(
-            row.get("canonical_request", byte[].class), row.get("mutation_digest", String.class));
+    Request request;
+    try {
+      request =
+          CapacityAdmissionDigest.decodeCommittable(
+              row.get("canonical_request", byte[].class), row.get("mutation_digest", String.class));
+    } catch (IllegalArgumentException invalidRetainedRequest) {
+      throw held();
+    }
     var candidate =
         CanonicalGameplayOriginalNewCandidate.parseCanonical(
             row.get("canonical_candidate", byte[].class));

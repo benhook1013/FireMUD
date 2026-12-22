@@ -32,10 +32,9 @@ class WorldCanonicalPlayerAdmissionHoldServiceTest {
             "spiffe://firemud/ns/firemud/sa/game-session-service",
             "spiffe://firemud/ns/other/sa/account-service")) {
       peer(uri)
-          .run(
-              () ->
-                  assertThatThrownBy(() -> service.read(null, null, 0, 0))
-                      .isInstanceOf(SecurityException.class));
+          .run(() ->
+              assertThatThrownBy(() -> service.read(null, null, 0, 0))
+                  .isInstanceOf(SecurityException.class));
     }
     verifyNoInteractions(repository);
   }
@@ -46,14 +45,13 @@ class WorldCanonicalPlayerAdmissionHoldServiceTest {
         WorldCanonicalPlayerAdmissionHoldTest.ACCOUNT, java.util.List.of(), java.util.Map.of());
     try {
       account()
-          .run(
-              () -> {
-                assertThatThrownBy(() -> service.acquire(null, null, 0, 0))
-                    .isInstanceOf(SecurityException.class);
-                assertThatThrownBy(() -> service.read(null, null, 0, 0))
-                    .isInstanceOf(SecurityException.class);
-                assertThatThrownBy(service::release).isInstanceOf(SecurityException.class);
-              });
+          .run(() -> {
+            assertThatThrownBy(() -> service.acquire(null, null, 0, 0))
+                .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> service.read(null, null, 0, 0))
+                .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(service::release).isInstanceOf(SecurityException.class);
+          });
       verifyNoInteractions(repository);
     } finally {
       SessionContext.clear();
@@ -73,13 +71,12 @@ class WorldCanonicalPlayerAdmissionHoldServiceTest {
     when(repository.acquire(request)).thenReturn(retained);
     when(repository.read(request)).thenReturn(Optional.of(retained));
     account()
-        .run(
-            () -> {
-              assertThat(service.acquire(lease.canonicalJson(), lease.sha256(), 7L, 8L))
-                  .isSameAs(retained);
-              assertThat(service.read(lease.canonicalJson(), lease.sha256(), 7L, 8L))
-                  .contains(retained);
-            });
+        .run(() -> {
+          assertThat(service.acquire(lease.canonicalJson(), lease.sha256(), 7L, 8L))
+              .isSameAs(retained);
+          assertThat(service.read(lease.canonicalJson(), lease.sha256(), 7L, 8L))
+              .contains(retained);
+        });
     verify(repository).acquire(request);
     verify(repository).read(request);
   }
@@ -88,26 +85,23 @@ class WorldCanonicalPlayerAdmissionHoldServiceTest {
   void changedDigestOrNonCanonicalBytesDenyWithoutSql() {
     var lease = WorldCanonicalPlayerAdmissionHoldTest.lease();
     account()
-        .run(
-            () -> {
-              assertThatThrownBy(
-                      () -> service.acquire(lease.canonicalJson(), "b".repeat(64), 7L, 8L))
-                  .isInstanceOf(IllegalArgumentException.class);
-              assertThatThrownBy(
-                      () -> service.acquire(" " + lease.canonicalJson(), lease.sha256(), 7L, 8L))
-                  .isInstanceOf(IllegalArgumentException.class);
-            });
+        .run(() -> {
+          assertThatThrownBy(() -> service.acquire(lease.canonicalJson(), "b".repeat(64), 7L, 8L))
+              .isInstanceOf(IllegalArgumentException.class);
+          assertThatThrownBy(
+                  () -> service.acquire(" " + lease.canonicalJson(), lease.sha256(), 7L, 8L))
+              .isInstanceOf(IllegalArgumentException.class);
+        });
     verifyNoInteractions(repository);
   }
 
   @Test
   void releaseHasNoAcceptingPathEvenForAuthenticatedAccount() {
     account()
-        .run(
-            () ->
-                assertThatThrownBy(service::release)
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("Account terminal AND Game Session"));
+        .run(() ->
+            assertThatThrownBy(service::release)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Account terminal AND Game Session"));
     verifyNoInteractions(repository);
   }
 

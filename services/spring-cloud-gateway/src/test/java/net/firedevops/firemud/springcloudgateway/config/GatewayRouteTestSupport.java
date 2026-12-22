@@ -77,21 +77,18 @@ final class GatewayRouteTestSupport {
       GatewayProperties gatewayProperties, String path, String method) {
     assertThat(
             gatewayProperties.getRoutes().stream()
-                .noneMatch(
-                    route ->
-                        route.getPredicates().stream()
-                                .filter(predicate -> "Path".equalsIgnoreCase(predicate.getName()))
+                .noneMatch(route ->
+                    route.getPredicates().stream()
+                            .filter(predicate -> "Path".equalsIgnoreCase(predicate.getName()))
+                            .flatMap(predicate -> predicate.getArgs().values().stream())
+                            .anyMatch(configuredPath -> pathPatternMatches(configuredPath, path))
+                        && (route.getPredicates().stream()
+                                .noneMatch(
+                                    predicate -> "Method".equalsIgnoreCase(predicate.getName()))
+                            || route.getPredicates().stream()
+                                .filter(predicate -> "Method".equalsIgnoreCase(predicate.getName()))
                                 .flatMap(predicate -> predicate.getArgs().values().stream())
-                                .anyMatch(
-                                    configuredPath -> pathPatternMatches(configuredPath, path))
-                            && (route.getPredicates().stream()
-                                    .noneMatch(
-                                        predicate -> "Method".equalsIgnoreCase(predicate.getName()))
-                                || route.getPredicates().stream()
-                                    .filter(
-                                        predicate -> "Method".equalsIgnoreCase(predicate.getName()))
-                                    .flatMap(predicate -> predicate.getArgs().values().stream())
-                                    .anyMatch(method::equals))))
+                                .anyMatch(method::equals))))
         .as("route %s %s must not be configured", method, path)
         .isTrue();
   }
@@ -133,9 +130,7 @@ final class GatewayRouteTestSupport {
     return route(gatewayProperties, routeId).getPredicates().stream()
         .filter(predicate -> predicateName.equalsIgnoreCase(predicate.getName()))
         .findFirst()
-        .orElseThrow(
-            () ->
-                new AssertionError(
-                    "Expected " + predicateName + " predicate for route " + routeId));
+        .orElseThrow(() ->
+            new AssertionError("Expected " + predicateName + " predicate for route " + routeId));
   }
 }

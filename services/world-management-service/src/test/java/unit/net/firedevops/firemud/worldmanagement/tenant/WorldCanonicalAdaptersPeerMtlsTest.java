@@ -86,21 +86,19 @@ class WorldCanonicalAdaptersPeerMtlsTest {
         try {
           Status.Code expected =
               peer.equals("wrong") ? Status.Code.PERMISSION_DENIED : Status.Code.INVALID_ARGUMENT;
-          assertThatThrownBy(
-                  () ->
-                      WorldCanonicalInstancePreparationServiceGrpc.newBlockingStub(channel)
-                          .withDeadlineAfter(5, TimeUnit.SECONDS)
-                          .prepareCanonicalWorldInstance(
-                              PrepareCanonicalWorldInstanceRequest.getDefaultInstance()))
+          assertThatThrownBy(() ->
+                  WorldCanonicalInstancePreparationServiceGrpc.newBlockingStub(channel)
+                      .withDeadlineAfter(5, TimeUnit.SECONDS)
+                      .prepareCanonicalWorldInstance(
+                          PrepareCanonicalWorldInstanceRequest.getDefaultInstance()))
               .isInstanceOfSatisfying(
                   StatusRuntimeException.class,
                   failure -> assertThat(failure.getStatus().getCode()).isEqualTo(expected));
-          assertThatThrownBy(
-                  () ->
-                      WorldCanonicalInstanceActivationServiceGrpc.newBlockingStub(channel)
-                          .withDeadlineAfter(5, TimeUnit.SECONDS)
-                          .activateCanonicalWorldInstance(
-                              ActivateCanonicalWorldInstanceRequest.getDefaultInstance()))
+          assertThatThrownBy(() ->
+                  WorldCanonicalInstanceActivationServiceGrpc.newBlockingStub(channel)
+                      .withDeadlineAfter(5, TimeUnit.SECONDS)
+                      .activateCanonicalWorldInstance(
+                          ActivateCanonicalWorldInstanceRequest.getDefaultInstance()))
               .isInstanceOfSatisfying(
                   StatusRuntimeException.class,
                   failure -> assertThat(failure.getStatus().getCode()).isEqualTo(expected));

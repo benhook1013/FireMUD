@@ -13,6 +13,8 @@ import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.AccountServiceGrpc;
 import net.firedevops.firemud.account.v1.AuthenticateRequest;
 import net.firedevops.firemud.account.v1.AuthenticateResponse;
+import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionRequest;
+import net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionResponse;
 import net.firedevops.firemud.account.v1.CreateAccountRequest;
 import net.firedevops.firemud.account.v1.CreateAccountResponse;
 import net.firedevops.firemud.account.v1.DeleteAccountRequest;
@@ -49,7 +51,6 @@ import net.firedevops.firemud.accountservice.dto.DirectTextJoinTarget;
 import net.firedevops.firemud.accountservice.dto.JoinPublicProductionRequest;
 import net.firedevops.firemud.accountservice.dto.PasswordResetRequest;
 import net.firedevops.firemud.accountservice.entity.ProfilePresenceVisibilityPolicy;
-import net.firedevops.firemud.accountservice.security.AccountTenantCapacityWorkloadGuard;
 import net.firedevops.firemud.accountservice.service.AccountService;
 import net.firedevops.firemud.accountservice.service.AccountTenantCapacityOwner;
 import net.firedevops.firemud.accountservice.service.PingService;
@@ -78,7 +79,9 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-@GrpcService
+@GrpcService(
+    interceptorNames = "accountSharedTenantCapacityInterceptor",
+    blendWithGlobalInterceptors = false)
 public class AccountGrpcService extends AccountServiceGrpc.AccountServiceImplBase {
   private static final Logger logger = LoggerFactory.getLogger(AccountGrpcService.class);
   private static final int MAX_ACCOUNT_IDS_PER_REQUEST = 100;
@@ -101,31 +104,55 @@ public class AccountGrpcService extends AccountServiceGrpc.AccountServiceImplBas
 
   private AccountTenantCapacityGrpcService tenantCapacity;
 
-  /** Tenant capacity shares this AccountService registration; its receiver checks Game Session. */
+  /** Tenant capacity shares the existing AccountService registration. */
   @Autowired
-  void tenantCapacityReceiver(
-      ObjectProvider<AccountTenantCapacityOwner> owner,
-      ObjectProvider<AccountTenantCapacityWorkloadGuard> guard) {
+  void tenantCapacityReceiver(ObjectProvider<AccountTenantCapacityOwner> owner) {
     var available = owner.getIfAvailable();
     tenantCapacity =
         available == null
             ? null
-            : new AccountTenantCapacityGrpcService(available, guard.getObject());
+            : new AccountTenantCapacityGrpcService(available, workloadNamespace);
+  }
+
+  AccountTenantCapacityGrpcService tenantCapacityDelegate() {
+    return tenantCapacity;
   }
 
   @Override
   public void commitTenantCapacityAdmission(
-      net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionRequest request,
-      StreamObserver<net.firedevops.firemud.account.v1.CommitTenantCapacityAdmissionResponse>
-          observer) {
+      CommitTenantCapacityAdmissionRequest request,
+      StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
     if (tenantCapacity == null) {
-      observer.onError(
-          io.grpc.Status.UNIMPLEMENTED
-              .withDescription("Tenant capacity admission is not composed")
-              .asRuntimeException());
+      observer.onError(tenantCapacityNotComposed().asRuntimeException());
       return;
     }
     tenantCapacity.commitTenantCapacityAdmission(request, observer);
+  }
+
+  @Override
+  public void readTenantCapacityAdmissionOutcome(
+      CommitTenantCapacityAdmissionRequest request,
+      StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+    if (tenantCapacity == null) {
+      observer.onError(tenantCapacityNotComposed().asRuntimeException());
+      return;
+    }
+    tenantCapacity.readTenantCapacityAdmissionOutcome(request, observer);
+  }
+
+  @Override
+  public void readTenantCapacityAdmissionReservation(
+      CommitTenantCapacityAdmissionRequest request,
+      StreamObserver<CommitTenantCapacityAdmissionResponse> observer) {
+    if (tenantCapacity == null) {
+      observer.onError(tenantCapacityNotComposed().asRuntimeException());
+      return;
+    }
+    tenantCapacity.readTenantCapacityAdmissionReservation(request, observer);
+  }
+
+  static Status tenantCapacityNotComposed() {
+    return Status.UNIMPLEMENTED.withDescription("Tenant capacity admission is not composed");
   }
 
   public AccountGrpcService(PingService pingService, AccountService accountService) {
@@ -920,13 +947,12 @@ public class AccountGrpcService extends AccountServiceGrpc.AccountServiceImplBas
       }
       var builder =
           net.firedevops.firemud.account.v1.ListPresenceVisibilityPoliciesResponse.newBuilder();
-      policies.forEach(
-          (storageId, policy) ->
-              builder.addPolicies(
-                  net.firedevops.firemud.account.v1.PresenceVisibilityPolicyEntry.newBuilder()
-                      .setAccountId(accountUuidsByStorageId.get(storageId).toString())
-                      .setPolicy(policy.name())
-                      .build()));
+      policies.forEach((storageId, policy) ->
+          builder.addPolicies(
+              net.firedevops.firemud.account.v1.PresenceVisibilityPolicyEntry.newBuilder()
+                  .setAccountId(accountUuidsByStorageId.get(storageId).toString())
+                  .setPolicy(policy.name())
+                  .build()));
       responseObserver.onNext(builder.build());
       responseObserver.onCompleted();
     } catch (AdminAuthorizationException ex) {

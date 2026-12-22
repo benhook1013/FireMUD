@@ -51,10 +51,9 @@ public final class GameAuthoredWorldSourceDeliveryService {
     DeliveryClaim claim =
         repository
             .read(sourceOperationId)
-            .orElseThrow(
-                () ->
-                    new DeliveryNotFoundException(
-                        "No durable fresh authored-world delivery claim exists for the source"));
+            .orElseThrow(() ->
+                new DeliveryNotFoundException(
+                    "No durable fresh authored-world delivery claim exists for the source"));
     if (!workloadNamespace.equals(claim.request().targetNamespace())) {
       throw new DeliveryConflictException(
           "Authored-world source delivery belongs to another workload namespace");

@@ -52,46 +52,43 @@ class WorldCanonicalPlayerAdmissionHoldGrpcServiceTest {
             "spiffe://firemud/ns/firemud/sa/game-session-service",
             "spiffe://firemud/ns/other/sa/account-service")) {
       peer(peer)
-          .run(
-              () -> {
-                var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
-                adapter.acquireCanonicalPlayerAdmissionHold(null, acquire);
-                assertThat(acquire.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
-                var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
-                adapter.readCanonicalPlayerAdmissionHold(null, read);
-                assertThat(read.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
-              });
+          .run(() -> {
+            var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
+            adapter.acquireCanonicalPlayerAdmissionHold(null, acquire);
+            assertThat(acquire.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
+            var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
+            adapter.readCanonicalPlayerAdmissionHold(null, read);
+            assertThat(read.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
+          });
     }
     SessionContext.setContext(
         WorldCanonicalPlayerAdmissionHoldTest.ACCOUNT, java.util.List.of(), java.util.Map.of());
     account()
-        .run(
-            () -> {
-              var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
-              adapter.acquireCanonicalPlayerAdmissionHold(null, acquire);
-              assertThat(acquire.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
-              var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
-              adapter.readCanonicalPlayerAdmissionHold(null, read);
-              assertThat(read.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
-            });
+        .run(() -> {
+          var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
+          adapter.acquireCanonicalPlayerAdmissionHold(null, acquire);
+          assertThat(acquire.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
+          var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
+          adapter.readCanonicalPlayerAdmissionHold(null, read);
+          assertThat(read.code()).isEqualTo(Status.Code.PERMISSION_DENIED);
+        });
     verifyNoInteractions(service);
   }
 
   @Test
   void ambientTransactionAndSynchronizationDenyBeforeDecode() {
     account()
-        .run(
-            () -> {
-              TransactionSynchronizationManager.setActualTransactionActive(true);
-              var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
-              adapter.acquireCanonicalPlayerAdmissionHold(null, acquire);
-              assertThat(acquire.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-              TransactionSynchronizationManager.setActualTransactionActive(false);
-              TransactionSynchronizationManager.initSynchronization();
-              var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
-              adapter.readCanonicalPlayerAdmissionHold(null, read);
-              assertThat(read.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-            });
+        .run(() -> {
+          TransactionSynchronizationManager.setActualTransactionActive(true);
+          var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
+          adapter.acquireCanonicalPlayerAdmissionHold(null, acquire);
+          assertThat(acquire.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+          TransactionSynchronizationManager.setActualTransactionActive(false);
+          TransactionSynchronizationManager.initSynchronization();
+          var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
+          adapter.readCanonicalPlayerAdmissionHold(null, read);
+          assertThat(read.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+        });
     verifyNoInteractions(service);
   }
 
@@ -112,47 +109,44 @@ class WorldCanonicalPlayerAdmissionHoldGrpcServiceTest {
             8L))
         .thenReturn(Optional.of(held));
     account()
-        .run(
-            () -> {
-              var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
-              adapter.acquireCanonicalPlayerAdmissionHold(request, acquire);
-              assertThat(acquire.error).isNull();
-              assertThat(acquire.completed).isTrue();
-              assertThat(acquire.value.getRequestId()).isEqualTo(request.getRequestId());
-              assertThat(acquire.value.getOriginalLeaseSha256())
-                  .isEqualTo(request.getOriginalLeaseSha256());
-              assertThat(acquire.value.getHoldEvidenceJson().toByteArray())
-                  .containsExactly(held.canonicalBytes());
-              assertThat(acquire.value.getHoldEvidenceSha256()).isEqualTo(held.sha256());
-              String readCorrelation = UUID.randomUUID().toString();
-              var readRequest =
-                  readRequest(request).toBuilder().setRequestId(readCorrelation).build();
-              var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
-              adapter.readCanonicalPlayerAdmissionHold(readRequest, read);
-              assertThat(read.error).isNull();
-              assertThat(read.completed).isTrue();
-              assertThat(read.value.getRequestId()).isEqualTo(readCorrelation);
-              assertThat(read.value.getOriginalLeaseSha256())
-                  .isEqualTo(request.getOriginalLeaseSha256());
-              assertThat(read.value.getHoldEvidenceJson())
-                  .isEqualTo(acquire.value.getHoldEvidenceJson());
-              assertThat(read.value.getHoldEvidenceSha256())
-                  .isEqualTo(acquire.value.getHoldEvidenceSha256());
-            });
+        .run(() -> {
+          var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
+          adapter.acquireCanonicalPlayerAdmissionHold(request, acquire);
+          assertThat(acquire.error).isNull();
+          assertThat(acquire.completed).isTrue();
+          assertThat(acquire.value.getRequestId()).isEqualTo(request.getRequestId());
+          assertThat(acquire.value.getOriginalLeaseSha256())
+              .isEqualTo(request.getOriginalLeaseSha256());
+          assertThat(acquire.value.getHoldEvidenceJson().toByteArray())
+              .containsExactly(held.canonicalBytes());
+          assertThat(acquire.value.getHoldEvidenceSha256()).isEqualTo(held.sha256());
+          String readCorrelation = UUID.randomUUID().toString();
+          var readRequest = readRequest(request).toBuilder().setRequestId(readCorrelation).build();
+          var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
+          adapter.readCanonicalPlayerAdmissionHold(readRequest, read);
+          assertThat(read.error).isNull();
+          assertThat(read.completed).isTrue();
+          assertThat(read.value.getRequestId()).isEqualTo(readCorrelation);
+          assertThat(read.value.getOriginalLeaseSha256())
+              .isEqualTo(request.getOriginalLeaseSha256());
+          assertThat(read.value.getHoldEvidenceJson())
+              .isEqualTo(acquire.value.getHoldEvidenceJson());
+          assertThat(read.value.getHoldEvidenceSha256())
+              .isEqualTo(acquire.value.getHoldEvidenceSha256());
+        });
   }
 
   @Test
   void missingReadIsUnresolvedAndNeverAnAbsenceOrReleaseProof() {
     when(service.read(anyString(), anyString(), anyLong(), anyLong())).thenReturn(Optional.empty());
     account()
-        .run(
-            () -> {
-              var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
-              adapter.readCanonicalPlayerAdmissionHold(readRequest(request()), read);
-              assertThat(read.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-              assertThat(read.value).isNull();
-              assertThat(read.completed).isFalse();
-            });
+        .run(() -> {
+          var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
+          adapter.readCanonicalPlayerAdmissionHold(readRequest(request()), read);
+          assertThat(read.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+          assertThat(read.value).isNull();
+          assertThat(read.completed).isFalse();
+        });
   }
 
   @Test
@@ -181,21 +175,19 @@ class WorldCanonicalPlayerAdmissionHoldGrpcServiceTest {
                 .build(),
             original.toBuilder().setUnknownFields(unknown).build())) {
       account()
-          .run(
-              () -> {
-                var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
-                adapter.acquireCanonicalPlayerAdmissionHold(changed, acquire);
-                assertThat(acquire.code()).isEqualTo(Status.Code.INVALID_ARGUMENT);
-              });
+          .run(() -> {
+            var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
+            adapter.acquireCanonicalPlayerAdmissionHold(changed, acquire);
+            assertThat(acquire.code()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+          });
     }
     var unknownRead = readRequest(original).toBuilder().setUnknownFields(unknown).build();
     account()
-        .run(
-            () -> {
-              var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
-              adapter.readCanonicalPlayerAdmissionHold(unknownRead, read);
-              assertThat(read.code()).isEqualTo(Status.Code.INVALID_ARGUMENT);
-            });
+        .run(() -> {
+          var read = new Collector<ReadCanonicalPlayerAdmissionHoldResponse>();
+          adapter.readCanonicalPlayerAdmissionHold(unknownRead, read);
+          assertThat(read.code()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+        });
     verifyNoInteractions(service);
   }
 
@@ -217,23 +209,21 @@ class WorldCanonicalPlayerAdmissionHoldGrpcServiceTest {
             held.worldEvidence());
     when(service.acquire(anyString(), anyString(), anyLong(), anyLong())).thenReturn(changed);
     account()
-        .run(
-            () -> {
-              var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
-              adapter.acquireCanonicalPlayerAdmissionHold(request, acquire);
-              assertThat(acquire.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-              assertThat(acquire.value).isNull();
-            });
+        .run(() -> {
+          var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
+          adapter.acquireCanonicalPlayerAdmissionHold(request, acquire);
+          assertThat(acquire.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+          assertThat(acquire.value).isNull();
+        });
     when(service.acquire(anyString(), anyString(), anyLong(), anyLong())).thenReturn(held);
     when(held.worldEvidence().request().worldSlug()).thenReturn("substituted-world");
     account()
-        .run(
-            () -> {
-              var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
-              adapter.acquireCanonicalPlayerAdmissionHold(request, acquire);
-              assertThat(acquire.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-              assertThat(acquire.value).isNull();
-            });
+        .run(() -> {
+          var acquire = new Collector<AcquireCanonicalPlayerAdmissionHoldResponse>();
+          adapter.acquireCanonicalPlayerAdmissionHold(request, acquire);
+          assertThat(acquire.code()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+          assertThat(acquire.value).isNull();
+        });
   }
 
   private static AcquireCanonicalPlayerAdmissionHoldRequest request() {

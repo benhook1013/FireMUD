@@ -110,7 +110,7 @@ public class WorldProofMigrationInputsTest {
             @TaskAction void capture() {
                 def root = project.rootProject.projectDir.toPath()
                 result.get().asFile.text = inputs.files.files.collect {
-                    root.relativize(it.toPath()).toString() + '=' + it.text
+                    root.relativize(it.toPath()).toString().replace(File.separator, '/') + '=' + it.text
                 }.sort().join('\\n')
             }
         }

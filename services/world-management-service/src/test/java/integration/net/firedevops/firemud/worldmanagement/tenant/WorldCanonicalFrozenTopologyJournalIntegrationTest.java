@@ -176,28 +176,23 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
     assertThat(snapshotRows()).isEqualTo(after);
 
     // The installed immutability trigger, not a row manufactured under disabled guards.
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status -> {
-                      dsl.execute(
-                          "UPDATE world_canonical_frozen_topology SET result_bytes='changed'::bytea WHERE publication_fence=?",
-                          fixture.request().freeze().publicationFence());
-                      throw new AssertionError(
-                          "Journal UPDATE guard unexpectedly permitted a write");
-                    }))
+    assertThatThrownBy(() ->
+            write.execute(status -> {
+              dsl.execute(
+                  "UPDATE world_canonical_frozen_topology SET result_bytes='changed'::bytea WHERE"
+                      + " publication_fence=?",
+                  fixture.request().freeze().publicationFence());
+              throw new AssertionError("Journal UPDATE guard unexpectedly permitted a write");
+            }))
         .isInstanceOf(org.jooq.exception.DataAccessException.class)
         .hasStackTraceContaining("immutable");
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status -> {
-                      dsl.execute(
-                          "DELETE FROM world_canonical_frozen_topology WHERE publication_fence=?",
-                          fixture.request().freeze().publicationFence());
-                      throw new AssertionError(
-                          "Journal DELETE guard unexpectedly permitted a write");
-                    }))
+    assertThatThrownBy(() ->
+            write.execute(status -> {
+              dsl.execute(
+                  "DELETE FROM world_canonical_frozen_topology WHERE publication_fence=?",
+                  fixture.request().freeze().publicationFence());
+              throw new AssertionError("Journal DELETE guard unexpectedly permitted a write");
+            }))
         .isInstanceOf(org.jooq.exception.DataAccessException.class)
         .hasStackTraceContaining("immutable");
     assertThat(snapshotRows()).isEqualTo(after);
@@ -303,8 +298,8 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
       blocker.setAutoCommit(false);
       try (var lock =
           blocker.prepareStatement(
-              "SELECT 1 FROM world_design_publication_fence_owner "
-                  + "WHERE target_namespace=? AND canonical_tenant_id=? AND version_id=? FOR UPDATE")) {
+              "SELECT 1 FROM world_design_publication_fence_owner WHERE target_namespace=? AND"
+                  + " canonical_tenant_id=? AND version_id=? FOR UPDATE")) {
         lock.setString(1, NAMESPACE);
         lock.setObject(2, fixture.applied().selectedCommit().target().canonicalTenantId());
         lock.setLong(3, fixture.applied().versionIdentity().localVersionKey());
@@ -565,7 +560,8 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
         String damaged =
             clone
                 .fetchSingle(
-                    "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) FROM world_canonical_frozen_topology t")
+                    "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) FROM"
+                        + " world_canonical_frozen_topology t")
                 .get(0, String.class);
         assertThatThrownBy(() -> reader.readCommitted(fixture.request()))
             .as("complete original journal field %s", mutation.getKey())
@@ -576,22 +572,19 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
         assertThat(
                 clone
                     .fetchSingle(
-                        "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) FROM world_canonical_frozen_topology t")
+                        "SELECT concat(to_jsonb(t)::text,'|xmin=',xmin::text) FROM"
+                            + " world_canonical_frozen_topology t")
                     .get(0, String.class))
             .isEqualTo(damaged);
         verifyNoInteractions(deniedOwner, deniedDigest);
       }
       assertThat(snapshotRows()).isEqualTo(before);
     }
-    assertThatThrownBy(
-            () ->
-                write.execute(
-                    status -> {
-                      dsl.execute(
-                          "TRUNCATE " + SCHEMA + ".world_canonical_frozen_topology CASCADE");
-                      throw new AssertionError(
-                          "Journal TRUNCATE guard unexpectedly permitted a write");
-                    }))
+    assertThatThrownBy(() ->
+            write.execute(status -> {
+              dsl.execute("TRUNCATE " + SCHEMA + ".world_canonical_frozen_topology CASCADE");
+              throw new AssertionError("Journal TRUNCATE guard unexpectedly permitted a write");
+            }))
         .isInstanceOf(org.jooq.exception.DataAccessException.class)
         .hasMessageContaining("immutable");
     assertThat(snapshotRows()).isEqualTo(before);
@@ -685,7 +678,8 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
         assertThat(
                 clone
                     .fetchSingle(
-                        "SELECT count(*) FROM world_canonical_frozen_topology WHERE publication_fence=?",
+                        "SELECT count(*) FROM world_canonical_frozen_topology WHERE"
+                            + " publication_fence=?",
                         fixture.request().freeze().publicationFence())
                     .get(0, Long.class))
             .isZero();
@@ -714,23 +708,21 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
 
   private static DSLContext observeOwnerLock(AtomicInteger pid, CountDownLatch entered) {
     var listener =
-        ExecuteListener.onExecuteStart(
-            context -> {
-              String sql = Objects.requireNonNull(context.sql()).toLowerCase(Locale.ROOT);
-              if (sql.contains("world_design_publication_fence_owner")
-                  && sql.contains("for update")) {
-                try {
-                  pid.set(
-                      Objects.requireNonNull(context.connection())
-                          .unwrap(PGConnection.class)
-                          .getBackendPID());
-                  entered.countDown();
-                } catch (SQLException failure) {
-                  throw new IllegalStateException(
-                      "Cannot identify physical capture owner connection", failure);
-                }
-              }
-            });
+        ExecuteListener.onExecuteStart(context -> {
+          String sql = Objects.requireNonNull(context.sql()).toLowerCase(Locale.ROOT);
+          if (sql.contains("world_design_publication_fence_owner") && sql.contains("for update")) {
+            try {
+              pid.set(
+                  Objects.requireNonNull(context.connection())
+                      .unwrap(PGConnection.class)
+                      .getBackendPID());
+              entered.countDown();
+            } catch (SQLException failure) {
+              throw new IllegalStateException(
+                  "Cannot identify physical capture owner connection", failure);
+            }
+          }
+        });
     return DSL.using(dsl.configuration().derive(new DefaultExecuteListenerProvider(listener)));
   }
 
@@ -922,36 +914,33 @@ class WorldCanonicalFrozenTopologyJournalIntegrationTest {
     // This controlled exact commit choice is not a Game Design checkpoint producer.
     var attempt =
         Objects.requireNonNull(
-            write.execute(
-                status ->
-                    fence(dsl)
-                        .claimFreeze(
-                            freeze,
-                            () -> {
-                              var checkpoint =
-                                  digest(dsl)
-                                      .getSelectedDraftDesignDigest(
-                                          Long.toString(applied.sourceIntake().localTenantKey()),
-                                          Long.toString(
-                                              applied.versionIdentity().localVersionKey()),
-                                          graph.inboundSourceClosure().orElseThrow());
-                              assertThat(checkpoint.digestSchemaVersion()).isEqualTo(4);
-                              return new WorldDesignPublicationFenceEvidence.Checkpoint(
-                                  commit.toString(),
-                                  checkpoint.contentDigest(),
-                                  checkpoint.digestSchemaVersion());
-                            })));
+            write.execute(status ->
+                fence(dsl)
+                    .claimFreeze(
+                        freeze,
+                        () -> {
+                          var checkpoint =
+                              digest(dsl)
+                                  .getSelectedDraftDesignDigest(
+                                      Long.toString(applied.sourceIntake().localTenantKey()),
+                                      Long.toString(applied.versionIdentity().localVersionKey()),
+                                      graph.inboundSourceClosure().orElseThrow());
+                          assertThat(checkpoint.digestSchemaVersion()).isEqualTo(4);
+                          return new WorldDesignPublicationFenceEvidence.Checkpoint(
+                              commit.toString(),
+                              checkpoint.contentDigest(),
+                              checkpoint.digestSchemaVersion());
+                        })));
     var tuples =
         binding.affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-            .map(
-                unit ->
-                    new OwnedAffectedTuple(
-                        unit.owner().name(),
-                        unit.aggregateType(),
-                        unit.aggregateId(),
-                        unit.scopeType(),
-                        unit.scopeId(),
-                        unit.expectedEpoch()))
+            .map(unit ->
+                new OwnedAffectedTuple(
+                    unit.owner().name(),
+                    unit.aggregateType(),
+                    unit.aggregateId(),
+                    unit.scopeType(),
+                    unit.scopeId(),
+                    unit.expectedEpoch()))
             .toList();
     var capture =
         new CaptureRequest(

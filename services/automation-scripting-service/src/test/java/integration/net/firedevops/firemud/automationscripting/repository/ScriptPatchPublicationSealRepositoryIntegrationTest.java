@@ -5,12 +5,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Path;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import net.firedevops.firemud.automationscripting.model.ScriptPatchAlreadySealedException;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
@@ -75,17 +75,13 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
             transactionDsl -> seal(transactionDsl, 7L, "1a".repeat(32), "{\"definitions\":[]}"));
 
     assertThat(retry).isEqualTo(first);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transactionDsl ->
-                        seal(transactionDsl, 8L, "1a".repeat(32), "{\"definitions\":[]}")))
+    assertThatThrownBy(() ->
+            inTransaction(transactionDsl ->
+                seal(transactionDsl, 8L, "1a".repeat(32), "{\"definitions\":[]}")))
         .isInstanceOf(ScriptPatchAlreadySealedException.class);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    transactionDsl ->
-                        seal(transactionDsl, 7L, "2b".repeat(32), "{\"definitions\":[1]}")))
+    assertThatThrownBy(() ->
+            inTransaction(transactionDsl ->
+                seal(transactionDsl, 7L, "2b".repeat(32), "{\"definitions\":[1]}")))
         .isInstanceOf(ScriptPatchAlreadySealedException.class);
     assertThat(
             dsl.fetchValue("SELECT count(*) FROM script_patch_publication_seals WHERE is_sealed"))
@@ -96,48 +92,44 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
   void rowLockSerializesMutationAndSealTransactionsForOnePatch() throws Exception {
     CountDownLatch updateHasLock = new CountDownLatch(1);
     CountDownLatch releaseUpdate = new CountDownLatch(1);
-    CountDownLatch sealHasLock = new CountDownLatch(1);
-    AtomicBoolean sealCompleted = new AtomicBoolean();
+    CompletableFuture<Integer> updatePid = new CompletableFuture<>();
+    CompletableFuture<Integer> sealPid = new CompletableFuture<>();
     ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
       Future<?> update =
-          executor.submit(
-              () ->
-                  inTransaction(
-                      transactionDsl -> {
-                        transactionDsl.execute(
-                            "INSERT INTO scripts (tenant_id, name, version, definition) "
-                                + "VALUES (23, 'alpha', 'patch-7', '{\"v\":1}')");
-                        updateHasLock.countDown();
-                        await(releaseUpdate);
-                        return null;
-                      }));
+          executor.submit(() ->
+              inTransaction(transactionDsl -> {
+                transactionDsl.execute(
+                    "INSERT INTO scripts (tenant_id, name, version, definition) "
+                        + "VALUES (23, 'alpha', 'patch-7', '{\"v\":1}')");
+                updatePid.complete(backendPid(transactionDsl));
+                updateHasLock.countDown();
+                await(releaseUpdate);
+                return null;
+              }));
       assertThat(updateHasLock.await(5, TimeUnit.SECONDS)).isTrue();
       Future<?> seal =
-          executor.submit(
-              () ->
-                  inTransaction(
-                      transactionDsl -> {
-                        var repository = new ScriptPatchPublicationSealRepository(transactionDsl);
-                        repository.seal(
-                            23L,
-                            7L,
-                            "patch-7",
-                            1,
-                            5,
-                            "1a".repeat(32),
-                            "{\"definitions\":[{\"name\":\"alpha\"}]}");
-                        sealHasLock.countDown();
-                        sealCompleted.set(true);
-                        return null;
-                      }));
+          executor.submit(() ->
+              inTransaction(transactionDsl -> {
+                sealPid.complete(backendPid(transactionDsl));
+                var repository = new ScriptPatchPublicationSealRepository(transactionDsl);
+                repository.seal(
+                    23L,
+                    7L,
+                    "patch-7",
+                    1,
+                    5,
+                    "1a".repeat(32),
+                    "{\"definitions\":[{\"name\":\"alpha\"}]}");
+                return null;
+              }));
 
-      assertThat(sealHasLock.await(250, TimeUnit.MILLISECONDS)).isFalse();
+      awaitBlockedByWriter(
+          sealPid.get(5, TimeUnit.SECONDS), updatePid.get(5, TimeUnit.SECONDS), seal);
       releaseUpdate.countDown();
       update.get(10, TimeUnit.SECONDS);
       seal.get(10, TimeUnit.SECONDS);
 
-      assertThat(sealCompleted).isTrue();
       assertThat(dsl.fetchCount(DSL.table("scripts"))).isEqualTo(1);
       assertThat(
               dsl.fetchValue(
@@ -147,7 +139,32 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
     } finally {
       releaseUpdate.countDown();
       executor.shutdownNow();
+      assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
     }
+  }
+
+  private static int backendPid(DSLContext transactionDsl) {
+    return transactionDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
+  }
+
+  private static void awaitBlockedByWriter(int sealPid, int writerPid, Future<?> seal)
+      throws Exception {
+    DSLContext observer = adminDsl();
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    do {
+      if (Boolean.TRUE.equals(
+          observer
+              .fetchSingle("SELECT ? = ANY(pg_blocking_pids(?))", writerPid, sealPid)
+              .get(0, Boolean.class))) {
+        return;
+      }
+      if (seal.isDone()) {
+        seal.get(); // Preserve SQL failures rather than reporting them as a missing lock.
+        throw new AssertionError("Seal finished before waiting for the writer transaction");
+      }
+      TimeUnit.MILLISECONDS.sleep(25);
+    } while (System.nanoTime() - deadline < 0);
+    throw new AssertionError("PostgreSQL did not observe the seal waiting for the writer");
   }
 
   @Test

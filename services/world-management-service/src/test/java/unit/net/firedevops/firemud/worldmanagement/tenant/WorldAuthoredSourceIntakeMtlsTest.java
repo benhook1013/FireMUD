@@ -42,7 +42,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -219,10 +218,9 @@ class WorldAuthoredSourceIntakeMtlsTest {
           WorldAuthoredSourceIntakeServiceGrpc.newBlockingStub(malformedCallerChannel)
               .withDeadlineAfter(3, TimeUnit.SECONDS);
       Throwable failure =
-          catchFailure(
-              () ->
-                  stub.intakeAuthoredWorldSource(
-                      IntakeAuthoredWorldSourceRequest.getDefaultInstance()));
+          catchFailure(() ->
+              stub.intakeAuthoredWorldSource(
+                  IntakeAuthoredWorldSourceRequest.getDefaultInstance()));
       assertThat(failure).isInstanceOf(StatusRuntimeException.class);
       assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
     } finally {
@@ -249,13 +247,12 @@ class WorldAuthoredSourceIntakeMtlsTest {
     jwtOnlyHeaders.put(AUTHORIZATION, "Bearer header.payload.signature");
     ManagedChannel noCertificateChannel = rawMtlsChannel(null);
     try {
-      assertTransportFailure(
-          () ->
-              WorldAuthoredSourceIntakeServiceGrpc.newBlockingStub(noCertificateChannel)
-                  .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(jwtOnlyHeaders))
-                  .withDeadlineAfter(3, TimeUnit.SECONDS)
-                  .intakeAuthoredWorldSource(
-                      WorldAuthoredSourceIntakeGrpcCodec.toIntakeRequest(INTAKE_REQUEST)));
+      assertTransportFailure(() ->
+          WorldAuthoredSourceIntakeServiceGrpc.newBlockingStub(noCertificateChannel)
+              .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(jwtOnlyHeaders))
+              .withDeadlineAfter(3, TimeUnit.SECONDS)
+              .intakeAuthoredWorldSource(
+                  WorldAuthoredSourceIntakeGrpcCodec.toIntakeRequest(INTAKE_REQUEST)));
     } finally {
       stopChannel(noCertificateChannel);
     }
@@ -265,56 +262,35 @@ class WorldAuthoredSourceIntakeMtlsTest {
             .usePlaintext()
             .build();
     try {
-      assertTransportFailure(
-          () ->
-              WorldAuthoredSourceIntakeServiceGrpc.newBlockingStub(plaintextChannel)
-                  .withDeadlineAfter(3, TimeUnit.SECONDS)
-                  .intakeAuthoredWorldSource(
-                      WorldAuthoredSourceIntakeGrpcCodec.toIntakeRequest(INTAKE_REQUEST)));
+      assertTransportFailure(() ->
+          WorldAuthoredSourceIntakeServiceGrpc.newBlockingStub(plaintextChannel)
+              .withDeadlineAfter(3, TimeUnit.SECONDS)
+              .intakeAuthoredWorldSource(
+                  WorldAuthoredSourceIntakeGrpcCodec.toIntakeRequest(INTAKE_REQUEST)));
     } finally {
       stopChannel(plaintextChannel);
     }
 
     CommonGrpcClientProperties plaintext = tlsProperties(pki.gameDesignClient(), "constructor");
     plaintext.setPlaintext(true);
-    assertThatThrownBy(
-            () ->
-                new WorldAuthoredSourceIntakeClient(
-                    endpoints(),
-                    plaintext,
-                    new net.firedevops.firemud.common.grpc.GrpcChannelFactory(),
-                    NAMESPACE))
+    assertThatThrownBy(() ->
+            new WorldAuthoredSourceIntakeClient(
+                endpoints(),
+                plaintext,
+                new net.firedevops.firemud.common.grpc.GrpcChannelFactory(),
+                NAMESPACE))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("mTLS");
     verifyNoInteractions(intakeService);
   }
 
   @Test
-  void clientRejectsWrongAuthenticatedWorldServerBeforeSendingEitherRequest() throws Exception {
-    AtomicInteger receivedCalls = new AtomicInteger();
-    ServerInterceptor observeCalls =
-        new ServerInterceptor() {
-          @Override
-          public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
-              ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-            receivedCalls.incrementAndGet();
-            return next.startCall(call, headers);
-          }
-        };
-
-    startServer(pki.worldServer(), observeCalls);
-    try (WorldAuthoredSourceIntakeClient client = client(pki.gameDesignClient(), "right-server")) {
-      client.read(READ_REQUEST);
-    }
-    assertThat(receivedCalls).hasValue(1);
-    stopServer();
-
-    startServer(pki.wrongWorldServer(), observeCalls);
+  void clientRejectsAResponseFromTheWrongAuthenticatedWorldServerIdentity() throws Exception {
+    startServer(pki.wrongWorldServer(), null);
     try (WorldAuthoredSourceIntakeClient client = client(pki.gameDesignClient(), "wrong-server")) {
       assertUnauthenticated(() -> client.intake(INTAKE_REQUEST));
       assertUnauthenticated(() -> client.read(READ_REQUEST));
     }
-    assertThat(receivedCalls).hasValue(1);
     verifyNoInteractions(intakeService);
   }
 

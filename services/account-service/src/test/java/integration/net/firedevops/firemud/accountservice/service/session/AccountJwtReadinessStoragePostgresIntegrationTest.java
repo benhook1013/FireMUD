@@ -6,7 +6,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import integration.net.firedevops.firemud.accountservice.repository.AccountPostgresIntegrationFixture;
+import io.grpc.StatusRuntimeException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import java.math.BigInteger;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -22,6 +27,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -32,9 +38,17 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.account.v1.AccountSourceIdentity;
+import net.firedevops.firemud.account.v1.ReadinessReceiverLocalIdentity;
+import net.firedevops.firemud.accountservice.config.AccountJwtJwksApiBinding;
+import net.firedevops.firemud.accountservice.config.AccountJwtReadinessProbeOwnerWorkloadGuard;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtReadinessTrustBinding.PeerIdentity;
+import net.firedevops.firemud.accountservice.config.AccountJwtSignerMaterializerTrustBinding;
 import net.firedevops.firemud.accountservice.config.AccountJwtValidatorInventoryBinding.ProfileExpectation;
 import net.firedevops.firemud.accountservice.repository.AccountJwtJwksPublicationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJwtReadinessProbeRepository;
@@ -64,6 +78,8 @@ import net.firedevops.firemud.accountservice.service.session.AccountJwtValidator
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.PodObservation;
 import net.firedevops.firemud.accountservice.service.session.AccountJwtValidatorInventorySource.ValidatorObservation;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
+import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
+import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import org.awaitility.Awaitility;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
@@ -84,11 +100,10 @@ import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Physical PostgreSQL proof for Account-owned V2 readiness inventory, signing-state, per-Pod
- * receipt storage, and dispatched promotion recovery after plan expiry. The inventory,
- * authenticated-acceptance, and resource readback inputs are synthetic owner values, as in the
- * retained donor proof; this does not establish live Kubernetes currentness, receiver
- * authentication, readiness activation, or signer activation. The local ephemeral canary key is
- * only a real signing precondition for the storage transition.
+ * receipt storage, and dispatched promotion recovery after plan expiry. The owner canary invokes
+ * the actual receiver with loopback mutual TLS and an ephemeral signing key. Kubernetes inventory
+ * and resource readback inputs are controlled fixtures, so installed workload currentness and
+ * signer activation remain outside this suite.
  */
 class AccountJwtReadinessStoragePostgresIntegrationTest {
   private static final String SCHEMA_PREFIX = "jwt_readiness_owner_storage";
@@ -166,13 +181,12 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     ReadinessProbePlan planTemplate =
         context
             .transaction()
-            .execute(
-                status -> {
-                  ReadinessProbePlan candidate =
-                      owner.readiness().planCurrent(BINDING, owner.trust(), plannedAt, inventory);
-                  status.setRollbackOnly();
-                  return candidate;
-                });
+            .execute(status -> {
+              ReadinessProbePlan candidate =
+                  owner.readiness().planCurrent(BINDING, owner.trust(), plannedAt, inventory);
+              status.setRollbackOnly();
+              return candidate;
+            });
     assertThat(planTemplate).isNotNull();
     assertThat(count(context, "account_jwt_readiness_probe_plans")).isZero();
 
@@ -190,13 +204,12 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     ReadinessProbePlan legacyPlanTemplate =
         context
             .transaction()
-            .execute(
-                status -> {
-                  ReadinessProbePlan candidate =
-                      owner.readiness().planCurrent(BINDING, owner.trust(), plannedAt);
-                  status.setRollbackOnly();
-                  return candidate;
-                });
+            .execute(status -> {
+              ReadinessProbePlan candidate =
+                  owner.readiness().planCurrent(BINDING, owner.trust(), plannedAt);
+              status.setRollbackOnly();
+              return candidate;
+            });
     assertThat(legacyPlanTemplate).isNotNull();
     assertThat(legacyPlanTemplate.planVersion()).isEqualTo(1);
     assertThat(count(context, "account_jwt_readiness_probe_plans")).isZero();
@@ -223,6 +236,80 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     assertThat(count(context, "account_jwt_readiness_probe_plans")).isEqualTo(1L);
     assertThat(count(context, "account_jwt_readiness_probe_entries")).isEqualTo(8L);
     assertThat(count(context, "account_jwt_readiness_validator_pods")).isEqualTo(12L);
+  }
+
+  @Test
+  void oneFixtureReceiptKeepsAnOtherwiseCompletePlanIneligibleForPromotion() throws Exception {
+    TestContext context = newTestContext(null);
+    OwnerState owner = createOwnerState(context);
+    ObservationContext observationContext =
+        inTransaction(
+            context,
+            () -> owner.readiness().readCurrentInventoryObservationContext(BINDING, owner.trust()));
+    Instant plannedAt =
+        Instant.ofEpochSecond(
+            databaseNow(context)
+                - AccountJwtReadinessProbeRepository.MAX_VALIDATOR_CACHE_AGE_SECONDS);
+    InventorySnapshot planningInventory = completeInventorySnapshot(plannedAt, observationContext);
+    ReadinessProbePlan plan =
+        inTransaction(
+            context,
+            () ->
+                owner
+                    .readiness()
+                    .planCurrent(BINDING, owner.trust(), plannedAt, planningInventory));
+    InventorySnapshot freshInventory =
+        completeInventorySnapshot(
+            Instant.ofEpochSecond(databaseClockNow(context)), observationContext);
+    Path privateMount = Files.createDirectory(tempDirectory.resolve("mixed-private"));
+    Path publicMount = Files.createDirectory(tempDirectory.resolve("mixed-public"));
+    Files.writeString(
+        privateMount.resolve("pending.key"),
+        privateBundleJson(owner.request(), owner.result(), owner.keyPair()));
+    Files.writeString(publicMount.resolve("jwks.json"), owner.desiredJwks());
+    var expectedIdentity =
+        new AccountMountedJwtSignerBundle.ExpectedIdentity(
+            BINDING.environmentId(),
+            BINDING.clusterId(),
+            BINDING.namespace(),
+            owner.result().operationId().toString(),
+            owner.result().targetGeneration(),
+            owner.result().targetKid(),
+            owner.result().publicKeyFingerprint());
+    assertThat(
+            completeRemainingProbes(
+                context,
+                owner,
+                plan,
+                freshInventory,
+                privateMount,
+                publicMount,
+                expectedIdentity,
+                true))
+        .isEqualTo(12L);
+    ReadinessProbePlan retained =
+        inTransaction(
+            context,
+            () ->
+                owner
+                    .readiness()
+                    .readCurrentPlan(BINDING, owner.trust(), owner.result().operationId()));
+    assertThat(retained.entries())
+        .allSatisfy(entry -> {
+          assertThat(entry.state()).isEqualTo(ProbeState.VERIFIED);
+          assertThat(entry.verificationReceipt().orElseThrow().receiptVersion()).isEqualTo(2);
+        });
+    assertThat(
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .readCurrentPromotionPrerequisites(
+                            BINDING, owner.trust(), owner.result().operationId(), freshInventory)))
+        .isEmpty();
+    assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(12L);
+    assertThat(count(context, "account_jwt_signer_promotion_operations")).isZero();
   }
 
   @Test
@@ -480,6 +567,369 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
   }
 
   @Test
+  void accountFixtureCanaryUsesMutualTlsAndTheActualStoredOwner() throws Exception {
+    TestContext context = newTestContext(null);
+    OwnerState owner = createOwnerState(context);
+    long now = databaseNow(context);
+    Clock clock = Clock.fixed(Instant.ofEpochSecond(now), java.time.ZoneOffset.UTC);
+    String uri = "spiffe://firemud/ns/" + BINDING.namespace() + "/sa/account-service";
+    String authority = AccountFixtureOwnPodReadinessClient.authority(BINDING.namespace());
+    Path store = tempDirectory.resolve("readiness-loopback.p12");
+    Path diagnostic = tempDirectory.resolve("readiness-keytool.log");
+    var keytool =
+        new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
+                "-genkeypair",
+                "-alias",
+                "account",
+                "-keyalg",
+                "RSA",
+                "-storetype",
+                "PKCS12",
+                "-keystore",
+                store.toString(),
+                "-storepass",
+                "fixture-only",
+                "-dname",
+                "CN=" + authority,
+                "-ext",
+                "SAN=dns:" + authority + ",uri:" + uri,
+                "-ext",
+                "EKU=serverAuth,clientAuth",
+                "-validity",
+                "1")
+            .redirectErrorStream(true)
+            .redirectOutput(diagnostic.toFile())
+            .start();
+    ReadinessKeytoolSetup.await(keytool, () -> keytoolFailureCategory(diagnostic));
+    var keys = java.security.KeyStore.getInstance("PKCS12");
+    try (var input = Files.newInputStream(store)) {
+      keys.load(input, "fixture-only".toCharArray());
+    }
+    var leaf = keys.getCertificate("account");
+    String pin = sha256(leaf.getPublicKey().getEncoded());
+    var keyManager = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+    keyManager.init(keys, "fixture-only".toCharArray());
+    var trustStore = java.security.KeyStore.getInstance("PKCS12");
+    trustStore.load(null, null);
+    trustStore.setCertificateEntry("account", leaf);
+    var trustManager = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trustManager.init(trustStore);
+
+    var materializer = org.mockito.Mockito.mock(AccountJwtSignerMaterializerTrustBinding.class);
+    var binding = org.mockito.Mockito.mock(AccountJwtSignerMaterializerTrustBinding.Binding.class);
+    org.mockito.Mockito.when(materializer.current()).thenReturn(java.util.Optional.of(binding));
+    org.mockito.Mockito.when(binding.accountBinding()).thenReturn(BINDING);
+    org.mockito.Mockito.when(binding.namespace()).thenReturn(BINDING.namespace());
+    org.mockito.Mockito.when(binding.environmentId()).thenReturn(BINDING.environmentId());
+    org.mockito.Mockito.when(binding.clusterId()).thenReturn(BINDING.clusterId());
+    org.mockito.Mockito.when(binding.expectedClusterIncarnationUid()).thenReturn(CLUSTER_UID);
+    org.mockito.Mockito.when(binding.expectedNamespaceUid()).thenReturn(NAMESPACE_UID);
+    org.mockito.Mockito.when(binding.bindingDigest()).thenReturn(TRUST_DIGEST);
+    org.mockito.Mockito.when(binding.configRevision()).thenReturn(TRUST_REVISION);
+    var api = org.mockito.Mockito.mock(AccountJwtJwksApiBinding.class);
+    var apiValue = org.mockito.Mockito.mock(AccountJwtJwksApiBinding.ParsedBinding.class);
+    org.mockito.Mockito.when(api.current()).thenReturn(apiValue);
+    org.mockito.Mockito.when(apiValue.namespace()).thenReturn(BINDING.namespace());
+    org.mockito.Mockito.when(apiValue.environmentId()).thenReturn(BINDING.environmentId());
+    org.mockito.Mockito.when(apiValue.clusterId()).thenReturn(BINDING.clusterId());
+    org.mockito.Mockito.when(apiValue.expectedClusterIncarnationUid()).thenReturn(CLUSTER_UID);
+    org.mockito.Mockito.when(apiValue.expectedNamespaceUid()).thenReturn(NAMESPACE_UID);
+    var guard =
+        new AccountJwtReadinessProbeOwnerWorkloadGuard(materializer, api, BINDING.namespace());
+    var inventory = org.mockito.Mockito.mock(AccountJwtValidatorInventorySource.class);
+    AtomicReference<InventorySnapshot> observed = new AtomicReference<>();
+    org.mockito.Mockito.when(
+            inventory.observe(org.mockito.ArgumentMatchers.any(ObservationContext.class)))
+        .thenAnswer(ignored -> observed.get());
+    var reader =
+        new AccountJwtReadinessProbeService(
+            owner.readiness(), context.transaction(), clock, inventory);
+    var jwks = owner.desiredJwks().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    var source =
+        new AccountPublicJwksCache.SourceIdentity(
+            BINDING.environmentId(),
+            BINDING.clusterId(),
+            CLUSTER_UID,
+            BINDING.namespace(),
+            NAMESPACE_UID,
+            "99999999-9999-4999-8999-999999999999",
+            "fixture-r1",
+            "https://kubernetes.default.svc:443",
+            "a".repeat(64));
+    var cache =
+        new AccountPublicJwksCache(
+            () -> new AccountPublicJwksCache.PublicJwksSnapshot(source, jwks),
+            source,
+            clock,
+            Duration.ofSeconds(60));
+    AtomicReference<AccountFixtureJwtReadinessProbeEngine.ProtectedObservation> local =
+        new AtomicReference<>();
+    var engine =
+        new AccountFixtureJwtReadinessProbeEngine(
+            reader,
+            materializer,
+            local::get,
+            new AccountFixtureJwtReadinessProbeCrypto(
+                new AccountAsymmetricJwtVerifier(cache, clock), 1),
+            clock);
+    var server =
+        NettyServerBuilder.forAddress(new InetSocketAddress("127.0.0.1", 0))
+            .sslContext(
+                GrpcSslContexts.configure(
+                        io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder.forServer(
+                            keyManager))
+                    .trustManager(trustManager)
+                    .clientAuth(ClientAuth.REQUIRE)
+                    .build())
+            .addService(
+                AccountFixtureJwtReadinessReceiverGrpcService.bindFixture(
+                    guard, new AccountJwtReadinessProbeOwnerProtoMapper(), engine))
+            .build()
+            .start();
+    try (AutoCloseable shutdown =
+        () -> {
+          if (!server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS)) {
+            throw new AssertionError(
+                "Account readiness canary server failed to terminate within 5 seconds");
+          }
+        }) {
+      var inventoryContext =
+          inTransaction(
+              context,
+              () ->
+                  owner.readiness().readCurrentInventoryObservationContext(BINDING, owner.trust()));
+      Instant planAt =
+          Instant.ofEpochSecond(
+              now
+                  - AccountJwtReadinessProbeRepository.MAX_VALIDATOR_CACHE_AGE_SECONDS
+                  - AccountJwtReadinessProbeRepository.PROBE_LIFETIME_SECONDS
+                  + BULK_READINESS_PLAN_HEADROOM_SECONDS);
+      var planning =
+          completeInventorySnapshot(
+              planAt, "127.0.0.1", inventoryContext, server.getPort(), uri, pin);
+      observed.set(
+          completeInventorySnapshot(
+              clock.instant(), "127.0.0.1", inventoryContext, server.getPort(), uri, pin));
+      var plan =
+          inTransaction(
+              context,
+              () -> owner.readiness().planCurrent(BINDING, owner.trust(), planAt, planning));
+      var harness = deliveryHarnessBinding(plan.expiresAtEpochSecond() + 600);
+      inTransaction(
+          context,
+          () ->
+              owner
+                  .readiness()
+                  .claimSingleDelivery(
+                      BINDING,
+                      owner.trust(),
+                      plan,
+                      harness,
+                      new PeerIdentity(harness.expectedPeerUri(), "f".repeat(64)),
+                      clock.instant()));
+      var canary =
+          plan.entries().stream()
+              .filter(entry ->
+                  entry.validatorId().equals("account-service")
+                      && entry.probeKind() == AccountMountedJwtSignerBundle.ProbeKind.CANARY)
+              .findFirst()
+              .orElseThrow();
+      Path privateMount = Files.createDirectory(tempDirectory.resolve("mtls-private"));
+      Path publicMount = Files.createDirectory(tempDirectory.resolve("mtls-public"));
+      Files.writeString(
+          privateMount.resolve("pending.key"),
+          privateBundleJson(owner.request(), owner.result(), owner.keyPair()));
+      Files.writeString(publicMount.resolve("jwks.json"), owner.desiredJwks());
+      var client =
+          new AccountFixtureOwnPodReadinessClient(
+              GrpcSslContexts.forClient().keyManager(keyManager).trustManager(trustManager).build(),
+              clock);
+      AccountMountedJwtSignerBundle.signReadinessProbeDigest(
+          privateMount,
+          Path.of("pending.key"),
+          publicMount,
+          Path.of("jwks.json"),
+          new AccountMountedJwtSignerBundle.ExpectedIdentity(
+              BINDING.environmentId(),
+              BINDING.clusterId(),
+              BINDING.namespace(),
+              plan.operationId().toString(),
+              canary.targetGeneration(),
+              canary.targetKid(),
+              owner.result().publicKeyFingerprint()),
+          new AccountMountedJwtSignerBundle.ReadinessProbeSigningSpec(
+              canary.validatorId(),
+              canary.probeKind(),
+              canary.tokenProfile(),
+              canary.audience(),
+              canary.jti(),
+              canary.targetGeneration(),
+              canary.targetKid(),
+              canary.plannedIssuedAtEpochSecond(),
+              canary.expiresAtEpochSecond()),
+          (digest, jwt) -> {
+            Instant issuedAt = Instant.ofEpochSecond(digest.issuedAtEpochSecond());
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .recordSigningAttempt(BINDING, owner.trust(), digest, issuedAt));
+            var issued =
+                inTransaction(
+                    context,
+                    () -> owner.readiness().recordIssued(BINDING, owner.trust(), digest, issuedAt));
+            var pod =
+                reader.readCurrentExpectedPods(BINDING, owner.trust(), issued).stream()
+                    .filter(value -> value.target().podIp().equals("127.0.0.1"))
+                    .findFirst()
+                    .orElseThrow();
+            var identity = ownerSelector(plan, issued, pod).localIdentity();
+            local.set(
+                new AccountFixtureJwtReadinessProbeEngine.ProtectedObservation(
+                    identity, source, sha256(jwks)));
+            var identityWire =
+                ReadinessReceiverLocalIdentity.newBuilder()
+                    .setValidatorId(identity.validatorId())
+                    .setDeploymentUid(identity.deploymentUid())
+                    .setPodUid(identity.podUid())
+                    .setPodIp(identity.podIp())
+                    .setDirectPodEndpoint(identity.directPodEndpoint())
+                    .setCanonicalServiceUri(identity.canonicalServiceUri())
+                    .setImage(identity.image())
+                    .setVerifierConfigSha256(identity.verifierConfigSha256())
+                    .setApplicabilityMatrixDigest(identity.applicabilityMatrixDigest())
+                    .setSourceInventoryRevision(identity.sourceInventoryRevision())
+                    .setSourceInventoryDigest(identity.sourceInventoryDigest())
+                    .setServerLeafSpkiSha256(identity.serverLeafSpkiSha256())
+                    .setAccountJwksSourceIdentity(
+                        AccountSourceIdentity.newBuilder()
+                            .setEnvironmentId(source.environmentId())
+                            .setClusterId(source.clusterId())
+                            .setClusterIncarnationUid(source.clusterIncarnationUid())
+                            .setNamespace(source.namespace())
+                            .setNamespaceUid(source.namespaceUid())
+                            .setConfigMapUid(source.configMapUid())
+                            .setBindingRevision(source.bindingRevision())
+                            .setApiServerOrigin(source.apiServerOrigin())
+                            .setServingCaSha256(source.servingCaSha256()))
+                    .setAccountJwksTrustBindingRevision(source.bindingRevision())
+                    .setAccountPublicJwksSha256(sha256(jwks))
+                    .build();
+            var invocation =
+                new AccountJwtReadinessReceiverInvocationPort.Invocation(
+                    plan.operationId(),
+                    plan.operationDigest(),
+                    plan.planDigest(),
+                    plan.planVersion(),
+                    plan.expiresAtEpochSecond(),
+                    issued.validatorId(),
+                    issued.tokenProfile(),
+                    issued.audience(),
+                    issued.probeKind(),
+                    pod.target().expectation(),
+                    issued.registryVersion(),
+                    issued.entryVersion(),
+                    issued.jti(),
+                    new String(jwt, java.nio.charset.StandardCharsets.US_ASCII),
+                    digest.compactTokenSha256(),
+                    issued.targetGeneration(),
+                    issued.targetKid(),
+                    java.util.Optional.empty(),
+                    java.util.Optional.empty(),
+                    issued.plannedIssuedAtEpochSecond(),
+                    issued.expiresAtEpochSecond(),
+                    pod.target());
+            AuthenticatedAcceptance result;
+            try {
+              result =
+                  new AccountFixtureOwnPodInvocationPort(client, () -> {}, ignored -> identityWire)
+                      .invoke(invocation);
+            } catch (StatusRuntimeException deliveryFailure) {
+              throw new AssertionError(
+                  "Account readiness canary delivery failed: "
+                      + deliveryFailure.getStatus().getCode());
+            }
+            assertThat(result.verifiedKid()).isEqualTo(issued.targetKid());
+            assertThat(result.podUid()).isEqualTo(pod.target().podUid());
+            reader.recordPodAcceptance(BINDING, owner.trust(), issued, pod, result);
+            assertThat(result.receiverAuthenticated()).isTrue();
+            var storedReceipt =
+                context
+                    .dsl()
+                    .fetchSingle(
+                        "SELECT receipt_sha256 FROM account_jwt_readiness_pod_receipts "
+                            + "WHERE rotation_operation_id = ? AND plan_digest = ? AND jti = ? "
+                            + "AND pod_uid = ?",
+                        plan.operationId(),
+                        plan.planDigest(),
+                        issued.jti(),
+                        UUID.fromString(pod.target().podUid()));
+            assertThat(storedReceipt.get("receipt_sha256", String.class))
+                .isEqualTo(receiverAuthenticatedReceiptDigest(issued, pod, result));
+          });
+    }
+  }
+
+  private static String keytoolFailureCategory(Path diagnostic) throws java.io.IOException {
+    // Never print arbitrary child output or paths; report only a fixed diagnostic category.
+    try (var output = Files.newInputStream(diagnostic)) {
+      String prefix =
+          new String(output.readNBytes(4096), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+      if (prefix.contains("accessdenied")
+          || prefix.contains("access is denied")
+          || prefix.contains("permission denied")) {
+        return "keystore access denied";
+      }
+      if (prefix.contains("filenotfound") || prefix.contains("no such file")) {
+        return "keystore path not found";
+      }
+      if (prefix.contains("already exists")) {
+        return "keystore entry already exists";
+      }
+      if (prefix.contains("keytool error")) {
+        return "keytool reported an error (raw output omitted)";
+      }
+      return prefix.isBlank() ? "no diagnostic output" : "unclassified output omitted";
+    }
+  }
+
+  private static String receiverAuthenticatedReceiptDigest(
+      ProbeEntry issued, ExpectedPod pod, AuthenticatedAcceptance observed) {
+    assertThat(issued.expectedActive()).isEmpty();
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("domain", "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2");
+    fields.put("rotationOperationId", issued.rotationOperationId().toString());
+    fields.put("planDigest", issued.planDigest());
+    fields.put("validatorId", issued.validatorId());
+    fields.put("tokenProfile", issued.tokenProfile());
+    fields.put("audience", issued.audience());
+    fields.put("probeKind", issued.probeKind().name());
+    fields.put("podUid", pod.target().podUid());
+    fields.put("jti", issued.jti().toString());
+    fields.put("sourceEntryVersion", issued.entryVersion());
+    fields.put("compactTokenSha256", issued.compactTokenSha256().orElseThrow());
+    fields.put("targetGeneration", issued.targetGeneration());
+    fields.put("targetKid", issued.targetKid());
+    fields.put("expectedActive", Map.of("present", false));
+    fields.put("outcome", observed.result().name());
+    fields.put("observedPodUid", observed.podUid());
+    fields.put("image", observed.image());
+    fields.put("verifierConfigSha256", observed.verifierConfigSha256());
+    fields.put("verifiedKid", observed.verifiedKid());
+    fields.put("receiverEndpoint", observed.actualPodEndpoint());
+    fields.put("receiverServiceUri", observed.actualServiceUri());
+    fields.put("receiverPeerSpkiSha256", observed.actualPeerSpkiSha256());
+    fields.put("observedAtEpochSecond", observed.observedAtEpochSecond());
+    try {
+      return sha256(Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(fields)));
+    } catch (java.io.IOException failure) {
+      throw new AssertionError("Could not canonicalize the expected receiver receipt", failure);
+    }
+  }
+
+  @Test
   void persistsExactV2PodProjectionAndClosesPerPodReceiptsAcrossRepositoryRestart()
       throws Exception {
     TestContext context = newTestContext(null);
@@ -520,11 +970,10 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     assertThat(plan.expectedFence().publishedActive()).isEmpty();
     assertThat(plan.entries())
         .hasSize(8)
-        .allSatisfy(
-            entry -> {
-              assertThat(entry.expectedActive()).isEmpty();
-              assertThat(entry.state()).isEqualTo(ProbeState.PLANNED);
-            });
+        .allSatisfy(entry -> {
+          assertThat(entry.expectedActive()).isEmpty();
+          assertThat(entry.state()).isEqualTo(ProbeState.PLANNED);
+        });
     assertThat(count(context, "account_jwt_readiness_validator_pods")).isEqualTo(12L);
     assertThat(count(context, "account_jwt_readiness_probe_plans")).isEqualTo(1L);
     assertThat(count(context, "account_jwt_readiness_probe_entries")).isEqualTo(8L);
@@ -608,42 +1057,39 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             observationContext.operationDigest());
     InventorySnapshot wrongPurposeInventory =
         completeInventorySnapshot(Instant.ofEpochSecond(databaseNow), wrongPurpose);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .planCurrent(
-                                BINDING,
-                                owner.trust(),
-                                Instant.ofEpochSecond(databaseNow),
-                                wrongPurposeInventory)))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .planCurrent(
+                            BINDING,
+                            owner.trust(),
+                            Instant.ofEpochSecond(databaseNow),
+                            wrongPurposeInventory)))
         .isInstanceOf(AccountJwtReadinessProbeRepository.InventoryPlanConflictException.class);
     InventorySnapshot changedInventory =
         completeInventorySnapshot(
             Instant.ofEpochSecond(databaseNow), "10.11.0.99", observationContext);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .planCurrent(
-                                BINDING,
-                                owner.trust(),
-                                Instant.ofEpochSecond(databaseNow),
-                                changedInventory)))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .planCurrent(
+                            BINDING,
+                            owner.trust(),
+                            Instant.ofEpochSecond(databaseNow),
+                            changedInventory)))
         .isInstanceOf(AccountJwtReadinessProbeRepository.InventoryPlanConflictException.class);
 
     ProbeEntry plannedCanary =
         plan.entries().stream()
-            .filter(
-                entry ->
-                    entry.validatorId().equals("account-service")
-                        && entry.probeKind() == AccountMountedJwtSignerBundle.ProbeKind.CANARY)
+            .filter(entry ->
+                entry.validatorId().equals("account-service")
+                    && entry.probeKind() == AccountMountedJwtSignerBundle.ProbeKind.CANARY)
             .findFirst()
             .orElseThrow();
     Path privateMount = Files.createDirectory(tempDirectory.resolve("private-mount"));
@@ -742,23 +1188,21 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
         .extracting(pod -> pod.target().exactPodEndpoint().orElseThrow().toString())
         .containsExactly("grpcs://10.11.0.11:9443", "grpcs://10.11.0.12:9443");
     assertThat(expectedPods)
-        .allSatisfy(
-            pod -> {
-              assertThat(pod.planDigest()).isEqualTo(plan.planDigest());
-              assertThat(pod.jti()).isEqualTo(issuedEntry.jti());
-              assertThat(pod.target().inventorySnapshotDigest())
-                  .isEqualTo(planningInventory.digest());
-              assertThat(pod.target().inventoryBindingDigest())
-                  .isEqualTo(planningInventory.inventoryBindingDigest());
-              assertThat(pod.target().applicabilityMatrixDigest())
-                  .isEqualTo(plan.applicabilityMatrixDigest());
-              assertThat(pod.target().namespaceUid()).isEqualTo(NAMESPACE_UID);
-              assertThat(pod.target().exactPodEndpoint()).isPresent();
-              assertThat(pod.target().canonicalServiceUri())
-                  .contains("spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator");
-              assertThat(pod.target().podLeafSpkiSha256()).isPresent();
-              assertThat(pod.target().expectation()).isEqualTo(ProbeExpectation.ACCEPT);
-            });
+        .allSatisfy(pod -> {
+          assertThat(pod.planDigest()).isEqualTo(plan.planDigest());
+          assertThat(pod.jti()).isEqualTo(issuedEntry.jti());
+          assertThat(pod.target().inventorySnapshotDigest()).isEqualTo(planningInventory.digest());
+          assertThat(pod.target().inventoryBindingDigest())
+              .isEqualTo(planningInventory.inventoryBindingDigest());
+          assertThat(pod.target().applicabilityMatrixDigest())
+              .isEqualTo(plan.applicabilityMatrixDigest());
+          assertThat(pod.target().namespaceUid()).isEqualTo(NAMESPACE_UID);
+          assertThat(pod.target().exactPodEndpoint()).isPresent();
+          assertThat(pod.target().canonicalServiceUri())
+              .contains("spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator");
+          assertThat(pod.target().podLeafSpkiSha256()).isPresent();
+          assertThat(pod.target().expectation()).isEqualTo(ProbeExpectation.ACCEPT);
+        });
 
     var selector = ownerSelector(plan, issuedEntry, expectedPods.getFirst());
     var ownerEvidence =
@@ -772,65 +1216,62 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     assertThat(ownerEvidence.plan().planDigest()).isEqualTo(plan.planDigest());
     assertThat(ownerEvidence.entry()).isEqualTo(issuedEntry);
     assertThat(ownerEvidence.expectedPod()).isEqualTo(expectedPods.getFirst());
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .readCurrentProbeOwner(
-                                BINDING,
-                                owner.trust(),
-                                ownerSelector(
-                                    plan,
-                                    issuedEntry,
-                                    expectedPods.getFirst(),
-                                    issuedEntry.expectedActive(),
-                                    "inventory-r2",
-                                    expectedPods.getFirst().target().inventorySnapshotDigest()),
-                                refreshedInventory,
-                                BINDING.namespace())))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .readCurrentProbeOwner(
+                            BINDING,
+                            owner.trust(),
+                            ownerSelector(
+                                plan,
+                                issuedEntry,
+                                expectedPods.getFirst(),
+                                issuedEntry.expectedActive(),
+                                "inventory-r2",
+                                expectedPods.getFirst().target().inventorySnapshotDigest()),
+                            refreshedInventory,
+                            BINDING.namespace())))
         .isInstanceOf(AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException.class);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .readCurrentProbeOwner(
-                                BINDING,
-                                owner.trust(),
-                                ownerSelector(
-                                    plan,
-                                    issuedEntry,
-                                    expectedPods.getFirst(),
-                                    issuedEntry.expectedActive(),
-                                    "inventory-r1",
-                                    "e".repeat(64)),
-                                refreshedInventory,
-                                BINDING.namespace())))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .readCurrentProbeOwner(
+                            BINDING,
+                            owner.trust(),
+                            ownerSelector(
+                                plan,
+                                issuedEntry,
+                                expectedPods.getFirst(),
+                                issuedEntry.expectedActive(),
+                                "inventory-r1",
+                                "e".repeat(64)),
+                            refreshedInventory,
+                            BINDING.namespace())))
         .isInstanceOf(AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException.class);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .readCurrentProbeOwner(
-                                BINDING,
-                                owner.trust(),
-                                ownerSelector(
-                                    plan,
-                                    issuedEntry,
-                                    expectedPods.getFirst(),
-                                    issuedEntry.expectedActive(),
-                                    expectedPods.getFirst().target().inventoryBindingRevision(),
-                                    expectedPods.getFirst().target().inventoryBindingDigest()),
-                                refreshedInventory,
-                                BINDING.namespace())))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .readCurrentProbeOwner(
+                            BINDING,
+                            owner.trust(),
+                            ownerSelector(
+                                plan,
+                                issuedEntry,
+                                expectedPods.getFirst(),
+                                issuedEntry.expectedActive(),
+                                expectedPods.getFirst().target().inventoryBindingRevision(),
+                                expectedPods.getFirst().target().inventoryBindingDigest()),
+                            refreshedInventory,
+                            BINDING.namespace())))
         .isInstanceOf(AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException.class);
     var inventedActiveFence =
         ownerSelector(
@@ -838,37 +1279,35 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             issuedEntry,
             expectedPods.getFirst(),
             Optional.of(new AccountJwtSignerDesiredStateRepository.ActiveSigner("2", "old-key")));
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .readCurrentProbeOwner(
-                                BINDING,
-                                owner.trust(),
-                                inventedActiveFence,
-                                refreshedInventory,
-                                BINDING.namespace())))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .readCurrentProbeOwner(
+                            BINDING,
+                            owner.trust(),
+                            inventedActiveFence,
+                            refreshedInventory,
+                            BINDING.namespace())))
         .isInstanceOf(AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException.class);
 
     AuthenticatedAcceptance firstAcceptance =
         testAcceptance(issuedEntry, expectedPods.getFirst(), databaseNow);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .recordPodAcceptance(
-                                BINDING,
-                                owner.trust(),
-                                issuedEntry,
-                                expectedPods.getFirst(),
-                                firstAcceptance,
-                                changedInventory)))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .recordPodAcceptance(
+                            BINDING,
+                            owner.trust(),
+                            issuedEntry,
+                            expectedPods.getFirst(),
+                            firstAcceptance,
+                            changedInventory)))
         .isInstanceOf(AccountJwtReadinessReceiverInvocationPort.ReceiverUnavailableException.class);
     assertThat(count(context, "account_jwt_readiness_pod_receipts")).isZero();
 
@@ -879,38 +1318,36 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             databaseNow,
             issuedEntry.targetKid(),
             "grpcs://192.0.2.1:9443");
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .recordPodAcceptance(
-                                BINDING,
-                                owner.trust(),
-                                issuedEntry,
-                                expectedPods.getFirst(),
-                                wrongEndpoint,
-                                refreshedInventory)))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .recordPodAcceptance(
+                            BINDING,
+                            owner.trust(),
+                            issuedEntry,
+                            expectedPods.getFirst(),
+                            wrongEndpoint,
+                            refreshedInventory)))
         .isInstanceOf(AccountJwtReadinessProbeRepository.IdempotencyConflictException.class);
     AuthenticatedAcceptance wrongKid =
         testAcceptance(
             issuedEntry, expectedPods.getFirst(), databaseNow, issuedEntry.targetKid() + "-wrong");
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .recordPodAcceptance(
-                                BINDING,
-                                owner.trust(),
-                                issuedEntry,
-                                expectedPods.getFirst(),
-                                wrongKid,
-                                refreshedInventory)))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .recordPodAcceptance(
+                            BINDING,
+                            owner.trust(),
+                            issuedEntry,
+                            expectedPods.getFirst(),
+                            wrongKid,
+                            refreshedInventory)))
         .isInstanceOf(AccountJwtReadinessProbeRepository.IdempotencyConflictException.class);
 
     ProbeEntry partial =
@@ -945,6 +1382,18 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
         .isEqualTo(partial);
     assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(1L);
 
+    // A later fixture pass reads the durable first-Pod receipt and resumes the second Pod.
+    AccountJwtReadinessProbeRepository retryRepository =
+        new AccountJwtReadinessProbeRepository(
+            context.dsl(), owner.desired(), owner.publication(), owner.inventory());
+    assertThat(
+            inTransaction(
+                context,
+                () ->
+                    retryRepository.readCurrentPendingPods(
+                        BINDING, owner.trust(), partial, refreshedInventory)))
+        .containsExactly(expectedPods.get(1));
+
     AuthenticatedAcceptance mismatchedDuplicate =
         testAcceptance(
             issuedEntry,
@@ -952,20 +1401,19 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             databaseNow,
             issuedEntry.targetKid(),
             "grpcs://192.0.2.2:9443");
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .recordPodAcceptance(
-                                BINDING,
-                                owner.trust(),
-                                issuedEntry,
-                                expectedPods.getFirst(),
-                                mismatchedDuplicate,
-                                refreshedInventory)))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .recordPodAcceptance(
+                            BINDING,
+                            owner.trust(),
+                            issuedEntry,
+                            expectedPods.getFirst(),
+                            mismatchedDuplicate,
+                            refreshedInventory)))
         .isInstanceOf(AccountJwtReadinessProbeRepository.IdempotencyConflictException.class);
     assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(1L);
 
@@ -1018,20 +1466,19 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             databaseNow,
             issuedEntry.targetKid(),
             "grpcs://192.0.2.3:9443");
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .recordPodAcceptance(
-                                BINDING,
-                                owner.trust(),
-                                verified,
-                                expectedPods.get(1),
-                                changedClosedReceipt,
-                                refreshedInventory)))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .recordPodAcceptance(
+                            BINDING,
+                            owner.trust(),
+                            verified,
+                            expectedPods.get(1),
+                            changedClosedReceipt,
+                            refreshedInventory)))
         .isInstanceOf(AccountJwtReadinessProbeRepository.IdempotencyConflictException.class);
 
     AccountJwtReadinessProbeRepository restartedRepository =
@@ -1088,44 +1535,38 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     assertIndependentPartialPromotionInsertsRejected(context, owner, proof, exactPreimage);
     assertThatThrownBy(
             () -> insertDirectPromotion(context, owner, proof, "0".repeat(64), exactPreimage))
-        .satisfies(
-            failure ->
-                assertThat(postgresConstraint(failure))
-                    .isEqualTo("account_jwt_signer_promotion_readiness_digest"));
+        .satisfies(failure ->
+            assertThat(postgresConstraint(failure))
+                .isEqualTo("account_jwt_signer_promotion_readiness_digest"));
     String changedProofText =
         new String(exactPreimage, StandardCharsets.UTF_8)
             .replace(
                 proof.inventoryEvidenceReference(),
                 proof.inventoryEvidenceReference() + ":changed");
     byte[] changedPreimage = changedProofText.getBytes(StandardCharsets.UTF_8);
-    assertThatThrownBy(
-            () ->
-                insertDirectPromotion(
-                    context, owner, proof, sha256(changedPreimage), changedPreimage))
-        .satisfies(
-            failure ->
-                assertThat(postgresConstraint(failure))
-                    .isEqualTo("account_jwt_signer_promotion_readiness_binding"));
+    assertThatThrownBy(() ->
+            insertDirectPromotion(context, owner, proof, sha256(changedPreimage), changedPreimage))
+        .satisfies(failure ->
+            assertThat(postgresConstraint(failure))
+                .isEqualTo("account_jwt_signer_promotion_readiness_binding"));
 
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () -> {
-                      insertDirectGenerationAbortReceipt(context, owner);
-                      insertDirectPromotionInCurrentTransaction(
-                          context,
-                          owner,
-                          proof,
-                          UUID.randomUUID(),
-                          proof.readinessEvidenceDigest(),
-                          exactPreimage);
-                      return null;
-                    }))
-        .satisfies(
-            failure ->
-                assertThat(postgresConstraint(failure))
-                    .isEqualTo("account_jwt_signer_promotion_insert_binding"));
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () -> {
+                  insertDirectGenerationAbortReceipt(context, owner);
+                  insertDirectPromotionInCurrentTransaction(
+                      context,
+                      owner,
+                      proof,
+                      UUID.randomUUID(),
+                      proof.readinessEvidenceDigest(),
+                      exactPreimage);
+                  return null;
+                }))
+        .satisfies(failure ->
+            assertThat(postgresConstraint(failure))
+                .isEqualTo("account_jwt_signer_promotion_insert_binding"));
     assertThat(count(context, "account_jwt_signer_generation_abort_receipts")).isZero();
 
     var publicationEvidence = proof.publication();
@@ -1184,40 +1625,36 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 "Prepared promotion must retain its exact readiness preimage")
             .get("readiness_evidence_preimage", byte[].class);
     assertThat(persistedPreimage).isEqualTo(exactPreimage);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        context
-                            .dsl()
-                            .execute(
-                                "UPDATE account_jwt_signer_promotion_operations "
-                                    + "SET readiness_evidence_digest = ? WHERE operation_id = ?",
-                                "0".repeat(64),
-                                prepared.operationId())))
-        .satisfies(
-            failure ->
-                assertThat(postgresConstraint(failure))
-                    .isEqualTo("account_jwt_signer_operation_immutable"));
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    context
+                        .dsl()
+                        .execute(
+                            "UPDATE account_jwt_signer_promotion_operations "
+                                + "SET readiness_evidence_digest = ? WHERE operation_id = ?",
+                            "0".repeat(64),
+                            prepared.operationId())))
+        .satisfies(failure ->
+            assertThat(postgresConstraint(failure))
+                .isEqualTo("account_jwt_signer_operation_immutable"));
     byte[] changedStoredPreimage = exactPreimage.clone();
     changedStoredPreimage[0] ^= 1;
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        context
-                            .dsl()
-                            .execute(
-                                "UPDATE account_jwt_signer_promotion_operations "
-                                    + "SET readiness_evidence_preimage = ? WHERE operation_id = ?",
-                                changedStoredPreimage,
-                                prepared.operationId())))
-        .satisfies(
-            failure ->
-                assertThat(postgresConstraint(failure))
-                    .isEqualTo("account_jwt_signer_operation_immutable"));
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    context
+                        .dsl()
+                        .execute(
+                            "UPDATE account_jwt_signer_promotion_operations "
+                                + "SET readiness_evidence_preimage = ? WHERE operation_id = ?",
+                            changedStoredPreimage,
+                            prepared.operationId())))
+        .satisfies(failure ->
+            assertThat(postgresConstraint(failure))
+                .isEqualTo("account_jwt_signer_operation_immutable"));
 
     AccountJwtSignerDesiredStateRepository restartedDesired =
         new AccountJwtSignerDesiredStateRepository(context.dsl());
@@ -1228,11 +1665,10 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     AccountJwtReadinessProbeRepository restartedReadiness =
         new AccountJwtReadinessProbeRepository(
             context.dsl(), restartedDesired, restartedPublication, restartedInventory);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () -> restartedDesired.readCurrentGenerationRequest(BINDING, owner.trust())))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () -> restartedDesired.readCurrentGenerationRequest(BINDING, owner.trust())))
         .isInstanceOf(
             AccountJwtSignerDesiredStateRepository.PromotionPrerequisitesIncompleteException.class)
         .hasMessage("Existing PREPARED signer state requires unavailable lifecycle evidence");
@@ -1448,12 +1884,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     owner.readiness().readCurrentPlan(BINDING, owner.trust(), plan.operationId())))
         .isEqualTo(plan);
     assertThat(plan.entries())
-        .allSatisfy(
-            entry -> {
-              assertThat(entry.state()).isEqualTo(ProbeState.PLANNED);
-              assertThat(entry.signingAttemptedAtEpochSecond()).isEmpty();
-              assertThat(entry.compactTokenSha256()).isEmpty();
-            });
+        .allSatisfy(entry -> {
+          assertThat(entry.state()).isEqualTo(ProbeState.PLANNED);
+          assertThat(entry.signingAttemptedAtEpochSecond()).isEmpty();
+          assertThat(entry.compactTokenSha256()).isEmpty();
+        });
     assertThat(count(context, "account_jwt_readiness_delivery_claims")).isZero();
 
     var harnessBinding = deliveryHarnessBinding(plan.expiresAtEpochSecond() + 600);
@@ -1537,11 +1972,10 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     () -> restarted.readCurrentPlan(BINDING, owner.trust(), plan.operationId()));
             assertThat(verifiedReadback.entries())
                 .hasSize(8)
-                .allSatisfy(
-                    entry -> {
-                      assertThat(entry.state()).isEqualTo(ProbeState.VERIFIED);
-                      assertThat(entry).isEqualTo(verifiedBeforeFailure.get(entry.jti()));
-                    });
+                .allSatisfy(entry -> {
+                  assertThat(entry.state()).isEqualTo(ProbeState.VERIFIED);
+                  assertThat(entry).isEqualTo(verifiedBeforeFailure.get(entry.jti()));
+                });
             assertThat(count(context, "account_jwt_readiness_pod_receipts")).isEqualTo(12L);
             verifiedInterruptionReached[0] = true;
             throw new IllegalStateException(
@@ -1549,16 +1983,12 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                     + new String(compactJwt, StandardCharsets.US_ASCII));
           }
         };
-    assertThatThrownBy(
-            () ->
-                producer.issueCurrentPlan(
-                    BINDING, owner.trust(), plan.operationId(), claim, delivery))
-        .satisfies(
-            failure ->
-                assertThat(verifiedInterruptionReached[0])
-                    .as(
-                        "the controlled interruption follows durable verification of all eight probes")
-                    .isTrue())
+    assertThatThrownBy(() ->
+            producer.issueCurrentPlan(BINDING, owner.trust(), plan.operationId(), claim, delivery))
+        .satisfies(failure ->
+            assertThat(verifiedInterruptionReached[0])
+                .as("the controlled interruption follows durable verification of all eight probes")
+                .isTrue())
         // The mounted signer sanitizes callback RuntimeExceptions, including the producer's
         // delivery-quarantine exception, rather than exposing callback details or credentials.
         .isInstanceOf(AccountMountedJwtSignerBundle.InvalidMountedSignerBundleException.class)
@@ -1576,19 +2006,18 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     List<ProbeEntry> cleaned = cleanedPlan.entries();
     assertThat(cleaned)
         .hasSize(8)
-        .allSatisfy(
-            entry -> {
-              ProbeEntry verified =
-                  java.util.Objects.requireNonNull(
-                      verifiedBeforeFailure.get(entry.jti()),
-                      "Every cleaned entry must retain its independently observed V2 receipt");
-              assertThat(entry.state()).isEqualTo(ProbeState.CLEANED);
-              assertThat(entry.terminalOutcome()).contains("ABORTED");
-              assertThat(entry.compactTokenSha256()).isEqualTo(verified.compactTokenSha256());
-              assertThat(entry.signingAttemptedAtEpochSecond())
-                  .isEqualTo(verified.signingAttemptedAtEpochSecond());
-              assertThat(entry.verificationReceipt()).isEqualTo(verified.verificationReceipt());
-            });
+        .allSatisfy(entry -> {
+          ProbeEntry verified =
+              java.util.Objects.requireNonNull(
+                  verifiedBeforeFailure.get(entry.jti()),
+                  "Every cleaned entry must retain its independently observed V2 receipt");
+          assertThat(entry.state()).isEqualTo(ProbeState.CLEANED);
+          assertThat(entry.terminalOutcome()).contains("ABORTED");
+          assertThat(entry.compactTokenSha256()).isEqualTo(verified.compactTokenSha256());
+          assertThat(entry.signingAttemptedAtEpochSecond())
+              .isEqualTo(verified.signingAttemptedAtEpochSecond());
+          assertThat(entry.verificationReceipt()).isEqualTo(verified.verificationReceipt());
+        });
     assertThat(
             producer.issueCurrentPlan(BINDING, owner.trust(), plan.operationId(), claim, delivery))
         .isEqualTo(cleaned);
@@ -1600,47 +2029,44 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 () ->
                     owner.readiness().readCurrentPlan(BINDING, owner.trust(), plan.operationId())))
         .isEqualTo(cleanedPlan);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        context
-                            .dsl()
-                            .execute(
-                                "UPDATE account_jwt_readiness_probe_entries SET state = 'VERIFIED', "
-                                    + "entry_version = entry_version + 1 WHERE rotation_operation_id = ?",
-                                plan.operationId())))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    context
+                        .dsl()
+                        .execute(
+                            "UPDATE account_jwt_readiness_probe_entries SET state = 'VERIFIED', "
+                                + "entry_version = entry_version + 1 WHERE rotation_operation_id = ?",
+                            plan.operationId())))
         .isInstanceOf(DataAccessException.class);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .claimSingleDelivery(
-                                BINDING,
-                                owner.trust(),
-                                cleanedPlan,
-                                harnessBinding,
-                                peer,
-                                Instant.ofEpochSecond(now))))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .claimSingleDelivery(
+                            BINDING,
+                            owner.trust(),
+                            cleanedPlan,
+                            harnessBinding,
+                            peer,
+                            Instant.ofEpochSecond(now))))
         .isInstanceOf(AccountJwtReadinessProbeRepository.DeliveryAlreadyClaimedException.class);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () ->
-                        owner
-                            .readiness()
-                            .claimSingleDelivery(
-                                BINDING,
-                                owner.trust(),
-                                plan,
-                                harnessBinding,
-                                peer,
-                                Instant.ofEpochSecond(now))))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () ->
+                    owner
+                        .readiness()
+                        .claimSingleDelivery(
+                            BINDING,
+                            owner.trust(),
+                            plan,
+                            harnessBinding,
+                            peer,
+                            Instant.ofEpochSecond(now))))
         .isInstanceOf(AccountJwtReadinessProbeRepository.StaleOperationException.class);
     assertThat(
             inTransaction(
@@ -1747,6 +2173,21 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       Path publicMount,
       AccountMountedJwtSignerBundle.ExpectedIdentity expectedIdentity)
       throws Exception {
+    return completeRemainingProbes(
+        context, owner, plan, inventory, privateMount, publicMount, expectedIdentity, false);
+  }
+
+  private static long completeRemainingProbes(
+      TestContext context,
+      OwnerState owner,
+      ReadinessProbePlan plan,
+      InventorySnapshot inventory,
+      Path privateMount,
+      Path publicMount,
+      AccountMountedJwtSignerBundle.ExpectedIdentity expectedIdentity,
+      boolean firstFixtureReceipt)
+      throws Exception {
+    boolean fixturePending = firstFixtureReceipt;
     long expectedPodReceiptCount = 0;
     for (ProbeEntry planned : plan.entries()) {
       ProbeEntry current =
@@ -1818,7 +2259,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       expectedPodReceiptCount += pods.size();
       for (ExpectedPod pod : pods) {
         ProbeEntry currentEvidence = issued;
-        var acceptance = testAcceptance(currentEvidence, pod, databaseNow(context));
+        var acceptance =
+            fixturePending
+                ? fixtureAcceptance(currentEvidence, pod, databaseNow(context))
+                : testAcceptance(currentEvidence, pod, databaseNow(context));
+        fixturePending = false;
         issued =
             inTransaction(
                 context,
@@ -1843,27 +2288,25 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     String validRow =
         context
             .transaction()
-            .execute(
-                status -> {
-                  insertDirectPromotionInCurrentTransaction(
-                      context,
-                      owner,
-                      proof,
-                      UUID.randomUUID(),
-                      proof.readinessEvidenceDigest(),
-                      exactPreimage);
-                  String row =
-                      java.util.Objects.requireNonNull(
-                              context
-                                  .dsl()
-                                  .fetchOne(
-                                      "SELECT to_jsonb(promotion)::text FROM account_jwt_signer_promotion_operations AS promotion"))
-                          .get(0, String.class);
-                  assertThat(count(context, "account_jwt_signer_promotion_operations"))
-                      .isEqualTo(1L);
-                  status.setRollbackOnly();
-                  return row;
-                });
+            .execute(status -> {
+              insertDirectPromotionInCurrentTransaction(
+                  context,
+                  owner,
+                  proof,
+                  UUID.randomUUID(),
+                  proof.readinessEvidenceDigest(),
+                  exactPreimage);
+              String row =
+                  java.util.Objects.requireNonNull(
+                          context
+                              .dsl()
+                              .fetchOne(
+                                  "SELECT to_jsonb(promotion)::text FROM account_jwt_signer_promotion_operations AS promotion"))
+                      .get(0, String.class);
+              assertThat(count(context, "account_jwt_signer_promotion_operations")).isEqualTo(1L);
+              status.setRollbackOnly();
+              return row;
+            });
     assertThat(validRow).isNotNull();
     for (String field :
         List.of(
@@ -1871,22 +2314,21 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             "api_config_revision",
             "expected_public_config_map_uid")) {
       for (boolean explicitNull : new boolean[] {false, true}) {
-        assertThatThrownBy(
-                () ->
-                    inTransaction(
-                        context,
-                        () ->
-                            context
-                                .dsl()
-                                .execute(
-                                    "INSERT INTO account_jwt_signer_promotion_operations SELECT * FROM "
-                                        + "jsonb_populate_record(NULL::account_jwt_signer_promotion_operations, "
-                                        + (explicitNull
-                                            ? "?::jsonb || jsonb_build_object(?, NULL)"
-                                            : "?::jsonb - ?::text")
-                                        + ")",
-                                    validRow,
-                                    field)))
+        assertThatThrownBy(() ->
+                inTransaction(
+                    context,
+                    () ->
+                        context
+                            .dsl()
+                            .execute(
+                                "INSERT INTO account_jwt_signer_promotion_operations SELECT * FROM "
+                                    + "jsonb_populate_record(NULL::account_jwt_signer_promotion_operations, "
+                                    + (explicitNull
+                                        ? "?::jsonb || jsonb_build_object(?, NULL)"
+                                        : "?::jsonb - ?::text")
+                                    + ")",
+                                validRow,
+                                field)))
             .as("independent promotion INSERT with %s %s", explicitNull ? "null" : "missing", field)
             .isInstanceOf(DataAccessException.class)
             .satisfies(failure -> assertThat(postgresSqlState(failure)).isEqualTo("23514"));
@@ -1900,20 +2342,19 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             "expected_private_secret_resource_version",
             "expected_public_jwks_resource_version")) {
       String invalid = field.endsWith("resource_version") ? "r\n" : "not-a-sha256";
-      assertThatThrownBy(
-              () ->
-                  inTransaction(
-                      context,
-                      () ->
-                          context
-                              .dsl()
-                              .execute(
-                                  "INSERT INTO account_jwt_signer_promotion_operations SELECT * FROM "
-                                      + "jsonb_populate_record(NULL::account_jwt_signer_promotion_operations, "
-                                      + "?::jsonb || jsonb_build_object(?, ?))",
-                                  validRow,
-                                  field,
-                                  invalid)))
+      assertThatThrownBy(() ->
+              inTransaction(
+                  context,
+                  () ->
+                      context
+                          .dsl()
+                          .execute(
+                              "INSERT INTO account_jwt_signer_promotion_operations SELECT * FROM "
+                                  + "jsonb_populate_record(NULL::account_jwt_signer_promotion_operations, "
+                                  + "?::jsonb || jsonb_build_object(?, ?))",
+                              validRow,
+                              field,
+                              invalid)))
           .as("independent malformed promotion INSERT: %s", field)
           .isInstanceOf(DataAccessException.class)
           .satisfies(failure -> assertThat(postgresSqlState(failure)).isEqualTo("23514"));
@@ -2317,18 +2758,16 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       ReadinessProbePlan plan,
       String mismatchedMatrixJson,
       String mismatchDescription) {
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () -> {
-                      insertRawReadinessPlanClosure(context, plan, mismatchedMatrixJson, false);
-                      assertThat(count(context, "account_jwt_readiness_probe_entries"))
-                          .isEqualTo(plan.entries().size());
-                      assertThat(count(context, "account_jwt_readiness_validator_pods"))
-                          .isEqualTo(12L);
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () -> {
+                  insertRawReadinessPlanClosure(context, plan, mismatchedMatrixJson, false);
+                  assertThat(count(context, "account_jwt_readiness_probe_entries"))
+                      .isEqualTo(plan.entries().size());
+                  assertThat(count(context, "account_jwt_readiness_validator_pods")).isEqualTo(12L);
+                  return null;
+                }))
         .as("deferred V2 closure must reject %s", mismatchDescription)
         .satisfies(failure -> assertThat(postgresSqlState(failure)).isEqualTo("23514"));
     assertThat(count(context, "account_jwt_readiness_probe_plans")).isZero();
@@ -2446,14 +2885,13 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             readinessMatrixWithMissingOrNullField(
                 plan.applicabilityMatrixJson(), field, explicitNull);
         String fieldState = explicitNull ? "null " : "missing ";
-        assertThatThrownBy(
-                () ->
-                    inTransaction(
-                        context,
-                        () -> {
-                          insertRawReadinessPlan(context, plan, malformedMatrix);
-                          return null;
-                        }))
+        assertThatThrownBy(() ->
+                inTransaction(
+                    context,
+                    () -> {
+                      insertRawReadinessPlan(context, plan, malformedMatrix);
+                      return null;
+                    }))
             .as("raw SQL must reject V%s %s%s", plan.planVersion(), fieldState, field)
             .satisfies(failure -> assertThat(postgresSqlState(failure)).isEqualTo("23514"));
         assertThat(count(context, "account_jwt_readiness_probe_plans")).isZero();
@@ -2462,13 +2900,12 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
 
     context
         .transaction()
-        .execute(
-            status -> {
-              insertRawReadinessPlan(context, plan, plan.applicabilityMatrixJson());
-              assertThat(count(context, "account_jwt_readiness_probe_plans")).isEqualTo(1L);
-              status.setRollbackOnly();
-              return null;
-            });
+        .execute(status -> {
+          insertRawReadinessPlan(context, plan, plan.applicabilityMatrixJson());
+          assertThat(count(context, "account_jwt_readiness_probe_plans")).isEqualTo(1L);
+          status.setRollbackOnly();
+          return null;
+        });
     assertThat(count(context, "account_jwt_readiness_probe_plans")).isZero();
   }
 
@@ -2552,29 +2989,26 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
 
     for (String table : tables) {
       for (String cascade : List.of("", " CASCADE")) {
-        assertThatThrownBy(
-                () ->
-                    inTransaction(
-                        context,
-                        () -> {
-                          context.dsl().execute("TRUNCATE TABLE " + table + cascade);
-                          return null;
-                        }))
+        assertThatThrownBy(() ->
+                inTransaction(
+                    context,
+                    () -> {
+                      context.dsl().execute("TRUNCATE TABLE " + table + cascade);
+                      return null;
+                    }))
             .as("raw TRUNCATE must retain readiness evidence in %s%s", table, cascade)
-            .satisfies(
-                failure -> {
-                  String sqlState = postgresSqlState(failure);
-                  List<String> expectedSqlStates =
-                      cascade.isEmpty() ? List.of("23514", "0A000") : List.of("23514");
-                  assertThat(sqlState).isIn(expectedSqlStates);
-                  if ("23514".equals(sqlState)) {
-                    assertThat(postgresServerMessage(failure))
-                        .contains("Account JWT readiness evidence");
-                  }
-                });
-        retainedCounts.forEach(
-            (retainedTable, expectedCount) ->
-                assertThat(count(context, retainedTable)).isEqualTo(expectedCount));
+            .satisfies(failure -> {
+              String sqlState = postgresSqlState(failure);
+              List<String> expectedSqlStates =
+                  cascade.isEmpty() ? List.of("23514", "0A000") : List.of("23514");
+              assertThat(sqlState).isIn(expectedSqlStates);
+              if ("23514".equals(sqlState)) {
+                assertThat(postgresServerMessage(failure))
+                    .contains("Account JWT readiness evidence");
+              }
+            });
+        retainedCounts.forEach((retainedTable, expectedCount) ->
+            assertThat(count(context, retainedTable)).isEqualTo(expectedCount));
       }
     }
   }
@@ -2585,7 +3019,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       ExpectedPod expectedPod,
       AuthenticatedAcceptance acceptance) {
     Map<String, Object> digestFields = new LinkedHashMap<>();
-    digestFields.put("domain", "account-jwt-readiness-per-pod-receipt/v1");
+    digestFields.put(
+        "domain",
+        acceptance.receiverAuthenticated()
+            ? "account-jwt-readiness-per-pod-receipt/receiver-authenticated-v2"
+            : "account-jwt-readiness-per-pod-receipt/v1");
     digestFields.put("rotationOperationId", entry.rotationOperationId().toString());
     digestFields.put("planDigest", entry.planDigest());
     digestFields.put("validatorId", entry.validatorId());
@@ -2602,11 +3040,10 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     expectedActive.put("present", entry.expectedActive().isPresent());
     entry
         .expectedActive()
-        .ifPresent(
-            active -> {
-              expectedActive.put("generation", active.generation());
-              expectedActive.put("kid", active.kid());
-            });
+        .ifPresent(active -> {
+          expectedActive.put("generation", active.generation());
+          expectedActive.put("kid", active.kid());
+        });
     digestFields.put("expectedActive", expectedActive);
     digestFields.put("outcome", acceptance.result().name());
     digestFields.put("observedPodUid", acceptance.podUid());
@@ -2668,43 +3105,42 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
       int expectedPodCount,
       long verifiedAtEpochSecond) {
     String alteredReceiptDigest = "f".repeat(64);
-    assertThatThrownBy(
-            () ->
-                inTransaction(
-                    context,
-                    () -> {
-                      context
-                          .dsl()
-                          .execute(
-                              "UPDATE account_jwt_readiness_probe_entries SET "
-                                  + "state = 'VERIFIED', entry_version = entry_version + 1, "
-                                  + "signing_attempted_at_epoch_seconds = "
-                                  + "signing_attempted_at_epoch_seconds + 1, "
-                                  + "verification_receipt_version = 2, "
-                                  + "verification_source_entry_version = entry_version, "
-                                  + "verified_at_epoch_seconds = ?, verified_kid = target_kid, "
-                                  + "validator_instance_id = 'raw-sql-validator-1', "
-                                  + "validator_binding_digest = ?, "
-                                  + "validator_config_revision = 'config-r1', "
-                                  + "validator_peer_uri = ?, validator_peer_spki_sha256 = ?, "
-                                  + "verification_receipt_sha256 = ?, pod_receipt_count = ?, "
-                                  + "pod_receipt_closure_sha256 = ? "
-                                  + "WHERE rotation_operation_id = ? AND validator_id = ? "
-                                  + "AND token_profile = ? AND audience = ? AND probe_kind = ?",
-                              verifiedAtEpochSecond,
-                              "d".repeat(64),
-                              "spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator",
-                              "e".repeat(64),
-                              alteredReceiptDigest,
-                              expectedPodCount,
-                              alteredReceiptDigest,
-                              issuedEntry.rotationOperationId(),
-                              issuedEntry.validatorId(),
-                              issuedEntry.tokenProfile(),
-                              issuedEntry.audience(),
-                              issuedEntry.probeKind().name());
-                      return null;
-                    }))
+    assertThatThrownBy(() ->
+            inTransaction(
+                context,
+                () -> {
+                  context
+                      .dsl()
+                      .execute(
+                          "UPDATE account_jwt_readiness_probe_entries SET "
+                              + "state = 'VERIFIED', entry_version = entry_version + 1, "
+                              + "signing_attempted_at_epoch_seconds = "
+                              + "signing_attempted_at_epoch_seconds + 1, "
+                              + "verification_receipt_version = 2, "
+                              + "verification_source_entry_version = entry_version, "
+                              + "verified_at_epoch_seconds = ?, verified_kid = target_kid, "
+                              + "validator_instance_id = 'raw-sql-validator-1', "
+                              + "validator_binding_digest = ?, "
+                              + "validator_config_revision = 'config-r1', "
+                              + "validator_peer_uri = ?, validator_peer_spki_sha256 = ?, "
+                              + "verification_receipt_sha256 = ?, pod_receipt_count = ?, "
+                              + "pod_receipt_closure_sha256 = ? "
+                              + "WHERE rotation_operation_id = ? AND validator_id = ? "
+                              + "AND token_profile = ? AND audience = ? AND probe_kind = ?",
+                          verifiedAtEpochSecond,
+                          "d".repeat(64),
+                          "spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator",
+                          "e".repeat(64),
+                          alteredReceiptDigest,
+                          expectedPodCount,
+                          alteredReceiptDigest,
+                          issuedEntry.rotationOperationId(),
+                          issuedEntry.validatorId(),
+                          issuedEntry.tokenProfile(),
+                          issuedEntry.audience(),
+                          issuedEntry.probeKind().name());
+                  return null;
+                }))
         .satisfies(failure -> assertThat(postgresSqlState(failure)).isEqualTo("23514"));
 
     var retainedEntry =
@@ -2773,6 +3209,23 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
             .resultQuery("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
             .fetchOne(0, Long.class),
         "Database clock query returned no row.");
+  }
+
+  private static AuthenticatedAcceptance fixtureAcceptance(
+      ProbeEntry entry, ExpectedPod pod, long observedAtEpochSecond) {
+    var target = pod.target();
+    return AccountJwtReadinessReceiverInvocationPort.fixtureAcceptance(
+        target.podUid(),
+        target.exactPodEndpoint().orElseThrow().toString(),
+        target.image(),
+        target.verifierConfigSha256(),
+        target.canonicalServiceUri().orElseThrow(),
+        target.podLeafSpkiSha256().orElseThrow(),
+        entry.jti(),
+        entry.compactTokenSha256().orElseThrow(),
+        entry.targetKid(),
+        target.expectation(),
+        observedAtEpochSecond);
   }
 
   private static AuthenticatedAcceptance testAcceptance(
@@ -2883,11 +3336,26 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
 
   private static InventorySnapshot completeInventorySnapshot(
       Instant observedAt, String firstAccountPodIp, ObservationContext observationContext) {
+    return completeInventorySnapshot(
+        observedAt,
+        firstAccountPodIp,
+        observationContext,
+        9443,
+        "spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator",
+        "5".repeat(64));
+  }
+
+  private static InventorySnapshot completeInventorySnapshot(
+      Instant observedAt,
+      String firstAccountPodIp,
+      ObservationContext observationContext,
+      int port,
+      String fixtureUri,
+      String fixturePin) {
     String accountImage = "registry.example/account-validator@sha256:" + "1".repeat(64);
     String gameSessionImage = "registry.example/game-session-validator@sha256:" + "3".repeat(64);
     String accountConfigDigest = "2".repeat(64);
     String gameSessionConfigDigest = "4".repeat(64);
-    String accountServiceUri = "spiffe://firemud/ns/firemud-prod/sa/account-jwt-validator";
     String gameSessionServiceUri = "spiffe://firemud/ns/firemud-prod/sa/game-session-jwt-validator";
     List<ProfileExpectation> accountProfiles =
         List.of(
@@ -2905,11 +3373,11 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
                 "acct1",
                 firstAccountPodIp,
-                9443,
+                port,
                 accountImage,
                 accountConfigDigest,
-                accountServiceUri,
-                "5".repeat(64)),
+                fixtureUri,
+                fixturePin),
             inventoryPod(
                 "account-b",
                 "88888888-8888-4888-8888-888888888888",
@@ -2917,10 +3385,10 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
                 "acct1",
                 "10.11.0.12",
-                9443,
+                port,
                 accountImage,
                 accountConfigDigest,
-                accountServiceUri,
+                fixtureUri,
                 "6".repeat(64)));
     List<PodObservation> gameSessionPods =
         List.of(
@@ -2966,7 +3434,7 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
                 List.of()));
     List<Map<String, Object>> validatorMaps =
         List.of(
-            inventoryValidatorMap(validators.get(0), accountServiceUri, 9443),
+            inventoryValidatorMap(validators.get(0), fixtureUri, port),
             inventoryValidatorMap(validators.get(1), gameSessionServiceUri, 9444));
     Map<String, Object> preimage = new LinkedHashMap<>();
     preimage.put("domain", "firemud-account-validator-inventory/v2");
@@ -3053,28 +3521,26 @@ class AccountJwtReadinessStoragePostgresIntegrationTest {
     result.put(
         "profiles",
         validator.profiles().stream()
-            .map(
-                profile ->
-                    Map.of("tokenProfile", profile.tokenProfile(), "audience", profile.audience()))
+            .map(profile ->
+                Map.of("tokenProfile", profile.tokenProfile(), "audience", profile.audience()))
             .toList());
     result.put(
         "pods",
         validator.pods().stream()
-            .map(
-                pod ->
-                    Map.ofEntries(
-                        Map.entry("name", pod.name()),
-                        Map.entry("uid", pod.uid()),
-                        Map.entry("resourceVersion", pod.resourceVersion()),
-                        Map.entry("ownerReplicaSetName", pod.ownerName()),
-                        Map.entry("ownerReplicaSetUid", pod.ownerUid()),
-                        Map.entry("podTemplateHash", pod.podTemplateHash()),
-                        Map.entry("image", pod.image()),
-                        Map.entry("verifierConfigSha256", pod.verifierConfigSha256()),
-                        Map.entry("podIp", pod.podIp()),
-                        Map.entry("exactPodEndpoint", pod.endpoint().toString()),
-                        Map.entry("canonicalServiceUri", pod.receiverServiceUri()),
-                        Map.entry("leafSpkiSha256", pod.leafSpkiSha256())))
+            .map(pod ->
+                Map.ofEntries(
+                    Map.entry("name", pod.name()),
+                    Map.entry("uid", pod.uid()),
+                    Map.entry("resourceVersion", pod.resourceVersion()),
+                    Map.entry("ownerReplicaSetName", pod.ownerName()),
+                    Map.entry("ownerReplicaSetUid", pod.ownerUid()),
+                    Map.entry("podTemplateHash", pod.podTemplateHash()),
+                    Map.entry("image", pod.image()),
+                    Map.entry("verifierConfigSha256", pod.verifierConfigSha256()),
+                    Map.entry("podIp", pod.podIp()),
+                    Map.entry("exactPodEndpoint", pod.endpoint().toString()),
+                    Map.entry("canonicalServiceUri", pod.receiverServiceUri()),
+                    Map.entry("leafSpkiSha256", pod.leafSpkiSha256())))
             .toList());
     result.put("receiverServiceUri", serviceUri);
     result.put("receiverPort", receiverPort);

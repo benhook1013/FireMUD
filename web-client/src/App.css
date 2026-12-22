@@ -57,12 +57,14 @@
 }
 
 .email-link-panel {
+  box-sizing: border-box;
   width: min(100%, 32rem);
   padding: clamp(1.5rem, 5vw, 2.5rem);
   border: 1px solid #d7dce2;
   border-radius: 0.75rem;
   background: #fff;
   color: #18212b;
+  color-scheme: light;
   box-shadow: 0 1rem 3rem rgb(20 32 44 / 10%);
 }
 

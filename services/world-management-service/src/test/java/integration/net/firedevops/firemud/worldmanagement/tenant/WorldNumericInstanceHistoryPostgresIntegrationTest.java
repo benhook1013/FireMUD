@@ -38,12 +38,13 @@ class WorldNumericInstanceHistoryPostgresIntegrationTest {
     assertThat(sql.fetchValue("SHOW session_replication_role", String.class)).isEqualTo("origin");
     long id =
         sql.fetchSingle(
-                "INSERT INTO world_instance (tenant_id, game_instance_id, game_template_id, "
-                    + "control_plane_request_id, launch_descriptor_id, version_id, "
-                    + "generation_config_revision, release_bundle_id, published_release_bundle_ref, "
-                    + "version_state_epoch, status) VALUES (8100001, 8200001, 71, "
-                    + "'retained-request', 'retained-descriptor', 83, 'retained-config', 97, "
-                    + "'retained-release', 5, 'LEGACY_FIXTURE') RETURNING id")
+                "INSERT INTO world_instance (tenant_id, game_instance_id, game_template_id,"
+                    + " control_plane_request_id, launch_descriptor_id, version_id,"
+                    + " generation_config_revision, release_bundle_id,"
+                    + " published_release_bundle_ref, version_state_epoch, status) VALUES (8100001,"
+                    + " 8200001, 71, 'retained-request', 'retained-descriptor', 83,"
+                    + " 'retained-config', 97, 'retained-release', 5, 'LEGACY_FIXTURE') RETURNING"
+                    + " id")
             .get(0, Long.class);
     Map<String, Object> original = row(sql, id);
     assertThat(original).doesNotContainKey("canonical_game_instance_id");
@@ -69,12 +70,11 @@ class WorldNumericInstanceHistoryPostgresIntegrationTest {
       }
       assertThat(sql.fetchCount(DSL.table("world_canonical_instance_association"))).isZero();
       Map<String, Object> beforeRefusal = row(sql, id);
-      assertThatThrownBy(
-              () ->
-                  sql.execute(
-                      "UPDATE world_instance SET canonical_game_instance_id = ? WHERE id = ?",
-                      UUID.randomUUID(),
-                      id))
+      assertThatThrownBy(() ->
+              sql.execute(
+                  "UPDATE world_instance SET canonical_game_instance_id = ? WHERE id = ?",
+                  UUID.randomUUID(),
+                  id))
           .isInstanceOf(DataAccessException.class)
           .hasMessageContaining(
               "A retained World instance cannot acquire canonical creation identity");

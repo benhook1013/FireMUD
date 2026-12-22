@@ -33,7 +33,8 @@ public final class AccountCharacterCreateRepository {
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
-          "Injected SQL collaborators are shared owner repositories and cannot be copied as values.")
+          "Injected SQL collaborators are shared owner repositories and cannot be copied as"
+              + " values.")
   public AccountCharacterCreateRepository(
       DSLContext dsl,
       AccountCanonicalRuntimeMembershipSnapshotRepository memberships,
@@ -70,29 +71,30 @@ public final class AccountCharacterCreateRepository {
   /** Persists the full intent before any protection or delegation; never replaces its winner. */
   public AccountCharacterCreateIntent retain(AccountCharacterCreateIntent candidate) {
     requireTransaction();
-    dsl.execute(
-        "INSERT INTO account_character_create_intents "
-            + "(operation_id, target_namespace, account_uuid, tenant_uuid, request_id, "
-            + "connect_scope_id, purpose, action_bytes, mutation_digest, original_source_readback) "
-            + "VALUES (?, ?, ?, ?, ?, ?, 'CHARACTER_CREATE', ?, ?, ?) "
-            + "ON CONFLICT (target_namespace, account_uuid, request_id) DO NOTHING",
-        candidate.operationId(),
-        candidate.targetNamespace(),
-        candidate.accountId(),
-        candidate.tenantId(),
-        candidate.createCharacterRequestId(),
-        candidate.connectScopeId(),
-        candidate.actionBytes(),
-        candidate.mutationDigest(),
-        candidate.originalSourceReadback());
+    int inserted =
+        dsl.execute(
+            "INSERT INTO account_character_create_intents (operation_id, target_namespace,"
+                + " account_uuid, tenant_uuid, request_id, connect_scope_id, purpose, action_bytes,"
+                + " mutation_digest, original_source_readback) VALUES (?, ?, ?, ?, ?, ?,"
+                + " 'CHARACTER_CREATE', ?, ?, ?) ON CONFLICT (target_namespace, account_uuid,"
+                + " request_id) DO NOTHING",
+            candidate.operationId(),
+            candidate.targetNamespace(),
+            candidate.accountId(),
+            candidate.tenantId(),
+            candidate.createCharacterRequestId(),
+            candidate.connectScopeId(),
+            candidate.actionBytes(),
+            candidate.mutationDigest(),
+            candidate.originalSourceReadback());
     AccountCharacterCreateIntent retained =
         findOriginal(
                 candidate.targetNamespace(),
                 candidate.accountId(),
                 candidate.createCharacterRequestId())
             .orElseThrow(AccountCharacterCreateRepository::unavailable);
-    // Concurrent first producers may allocate distinct operation UUIDs; only the immutable winner
-    // is returned, and all caller/source bindings must still match exactly.
+    // A concurrent loser may allocate different operation and read-correlation UUIDs.
+    // Only the immutable winner is returned; every other binding must still match exactly.
     AccountCharacterCreateIntent boundToWinner =
         new AccountCharacterCreateIntent(
             retained.operationId(),
@@ -102,7 +104,8 @@ public final class AccountCharacterCreateRepository {
             candidate.actionBytes(),
             candidate.mutationDigest(),
             candidate.originalSourceReadback());
-    if (!retained.sameBinding(boundToWinner)) throw conflict();
+    if (!retained.sameBinding(boundToWinner)
+        && (inserted != 0 || !retained.sameCompetingSubmission(boundToWinner))) throw conflict();
     return retained;
   }
 
@@ -179,7 +182,8 @@ public final class AccountCharacterCreateRepository {
     if (!actual.sameBinding(expected)) throw conflict();
     Record row =
         dsl.fetchOne(
-            "SELECT terminal_bytes FROM account_character_create_settlements WHERE protection_id = ?",
+            "SELECT terminal_bytes FROM account_character_create_settlements WHERE protection_id ="
+                + " ?",
             expected.protectionId());
     if (row == null) return Optional.empty();
     try {
@@ -210,7 +214,8 @@ public final class AccountCharacterCreateRepository {
         expected.intent().accountId(),
         expected.intent().tenantId());
     dsl.fetchOne(
-        "SELECT protection_id FROM account_character_create_protections WHERE protection_id = ? FOR UPDATE",
+        "SELECT protection_id FROM account_character_create_protections WHERE protection_id = ? FOR"
+            + " UPDATE",
         expected.protectionId());
     var actual =
         findProtection(expected.intent())
@@ -222,10 +227,11 @@ public final class AccountCharacterCreateRepository {
       return original.orElseThrow();
     }
     dsl.execute(
-        "INSERT INTO account_character_create_settlements (protection_id, protection_fence, operation_id, "
-            + "original_membership_snapshot, original_entitlement_snapshot, original_action, original_source_readback, "
-            + "entity_terminal_id, entity_terminal_fence, outcome, terminal_bytes, terminal_digest) "
-            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO account_character_create_settlements (protection_id, protection_fence,"
+            + " operation_id, original_membership_snapshot, original_entitlement_snapshot,"
+            + " original_action, original_source_readback, entity_terminal_id,"
+            + " entity_terminal_fence, outcome, terminal_bytes, terminal_digest) VALUES (?, ?, ?,"
+            + " ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         expected.protectionId(),
         expected.protectionFence(),
         expected.intent().operationId(),
@@ -347,14 +353,13 @@ public final class AccountCharacterCreateRepository {
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
       throw new IllegalStateException("Writable Account READ_COMMITTED transaction required");
     }
-    dsl.connection(
-        connection -> {
-          if (connection.getAutoCommit()
-              || connection.isReadOnly()
-              || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
-            throw new IllegalStateException("Writable Account READ_COMMITTED transaction required");
-          }
-        });
+    dsl.connection(connection -> {
+      if (connection.getAutoCommit()
+          || connection.isReadOnly()
+          || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+        throw new IllegalStateException("Writable Account READ_COMMITTED transaction required");
+      }
+    });
   }
 
   private static IllegalStateException unavailable() {

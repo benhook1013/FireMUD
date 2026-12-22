@@ -89,27 +89,25 @@ class GatewayAuthRoutesTest {
       var exchange = MockServerWebExchange.from(MockServerHttpRequest.method(method, path).build());
       boolean matches =
           route.getPredicates().stream()
-              .allMatch(
-                  predicate -> {
-                    if ("Path".equals(predicate.getName())) {
-                      var config = new PathRoutePredicateFactory.Config();
-                      config.setPatterns(List.copyOf(predicate.getArgs().values()));
-                      return new PathRoutePredicateFactory(
-                              new org.springframework.boot.webflux.autoconfigure
-                                  .WebFluxProperties())
-                          .apply(config)
-                          .test(exchange);
-                    }
-                    if ("Method".equals(predicate.getName())) {
-                      var config = new MethodRoutePredicateFactory.Config();
-                      config.setMethods(
-                          predicate.getArgs().values().stream()
-                              .map(HttpMethod::valueOf)
-                              .toArray(HttpMethod[]::new));
-                      return new MethodRoutePredicateFactory().apply(config).test(exchange);
-                    }
-                    throw new AssertionError("Unexpected predicate " + predicate.getName());
-                  });
+              .allMatch(predicate -> {
+                if ("Path".equals(predicate.getName())) {
+                  var config = new PathRoutePredicateFactory.Config();
+                  config.setPatterns(List.copyOf(predicate.getArgs().values()));
+                  return new PathRoutePredicateFactory(
+                          new org.springframework.boot.webflux.autoconfigure.WebFluxProperties())
+                      .apply(config)
+                      .test(exchange);
+                }
+                if ("Method".equals(predicate.getName())) {
+                  var config = new MethodRoutePredicateFactory.Config();
+                  config.setMethods(
+                      predicate.getArgs().values().stream()
+                          .map(HttpMethod::valueOf)
+                          .toArray(HttpMethod[]::new));
+                  return new MethodRoutePredicateFactory().apply(config).test(exchange);
+                }
+                throw new AssertionError("Unexpected predicate " + predicate.getName());
+              });
       if (matches) return true;
     }
     return false;

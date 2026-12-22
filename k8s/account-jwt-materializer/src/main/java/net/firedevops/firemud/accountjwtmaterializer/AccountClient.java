@@ -70,19 +70,16 @@ final class AccountClient implements AutoCloseable, Materializer.AccountOperatio
 
   @Override
   public EnrollBootstrapResponse enrollBootstrap() {
-    return invoke(
-        () ->
-            stub()
-                .enrollBootstrap(EnrollBootstrapRequest.newBuilder().setSchemaVersion(1).build()));
+    return invoke(() ->
+        stub().enrollBootstrap(EnrollBootstrapRequest.newBuilder().setSchemaVersion(1).build()));
   }
 
   @Override
   public GetCurrentGenerationRequestResponse getCurrentGenerationRequest() {
-    return invoke(
-        () ->
-            stub()
-                .getCurrentGenerationRequest(
-                    GetCurrentGenerationRequestRequest.newBuilder().setSchemaVersion(1).build()));
+    return invoke(() ->
+        stub()
+            .getCurrentGenerationRequest(
+                GetCurrentGenerationRequestRequest.newBuilder().setSchemaVersion(1).build()));
   }
 
   @Override
@@ -91,17 +88,16 @@ final class AccountClient implements AutoCloseable, Materializer.AccountOperatio
       String operationDigest,
       String secretUid,
       String observedResourceVersion) {
-    return invoke(
-        () ->
-            stub()
-                .recordSecretObservation(
-                    RecordSecretObservationRequest.newBuilder()
-                        .setSchemaVersion(1)
-                        .setOperationId(operationId)
-                        .setOperationDigest(operationDigest)
-                        .setSecretUid(secretUid)
-                        .setObservedResourceVersion(observedResourceVersion)
-                        .build()));
+    return invoke(() ->
+        stub()
+            .recordSecretObservation(
+                RecordSecretObservationRequest.newBuilder()
+                    .setSchemaVersion(1)
+                    .setOperationId(operationId)
+                    .setOperationDigest(operationDigest)
+                    .setSecretUid(secretUid)
+                    .setObservedResourceVersion(observedResourceVersion)
+                    .build()));
   }
 
   @Override
@@ -112,28 +108,26 @@ final class AccountClient implements AutoCloseable, Materializer.AccountOperatio
       String expectedPriorResourceVersion,
       String observedResourceVersion,
       String publicJwkJson) {
-    return invoke(
-        () ->
-            stub()
-                .recordGenerationResult(
-                    RecordGenerationResultRequest.newBuilder()
-                        .setSchemaVersion(1)
-                        .setOperationId(operationId)
-                        .setGenerationRequestDigest(generationRequestDigest)
-                        .setSecretUid(secretUid)
-                        .setExpectedPriorResourceVersion(expectedPriorResourceVersion)
-                        .setObservedResourceVersion(observedResourceVersion)
-                        .setPublicJwkJson(publicJwkJson)
-                        .build()));
+    return invoke(() ->
+        stub()
+            .recordGenerationResult(
+                RecordGenerationResultRequest.newBuilder()
+                    .setSchemaVersion(1)
+                    .setOperationId(operationId)
+                    .setGenerationRequestDigest(generationRequestDigest)
+                    .setSecretUid(secretUid)
+                    .setExpectedPriorResourceVersion(expectedPriorResourceVersion)
+                    .setObservedResourceVersion(observedResourceVersion)
+                    .setPublicJwkJson(publicJwkJson)
+                    .build()));
   }
 
   @Override
   public GetCurrentPromotionRequestResponse getCurrentPromotionRequest() {
-    return invoke(
-        () ->
-            stub()
-                .getCurrentPromotionRequest(
-                    GetCurrentPromotionRequestRequest.newBuilder().setSchemaVersion(1).build()));
+    return invoke(() ->
+        stub()
+            .getCurrentPromotionRequest(
+                GetCurrentPromotionRequestRequest.newBuilder().setSchemaVersion(1).build()));
   }
 
   @Override

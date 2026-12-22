@@ -11,7 +11,7 @@ for service_dir in "$ROOT_DIR"/services/*/; do
 done
 cp "$ROOT_DIR/dev-tools/validation/"{run-locked-gradle.sh,gradle-run-supervisor.py,inspect-test-results.sh} "$FIXTURE_ROOT/dev-tools/validation/"
 cp "$ROOT_DIR/dev-tools/"{verify-fresh-bootstrap.sh,ensure-local-compose-env.sh} "$FIXTURE_ROOT/dev-tools/"
-cp "$ROOT_DIR/dev-tools/smoke/"{run-owned-compose.sh,held-admission-qualification.sh} "$FIXTURE_ROOT/dev-tools/smoke/"
+cp "$ROOT_DIR/dev-tools/smoke/"{run-owned-compose.sh,held-admission-qualification.sh,pre-v1-signer-fixtures.sh} "$FIXTURE_ROOT/dev-tools/smoke/"
 cp "$ROOT_DIR/.env.sample" "$FIXTURE_ROOT/.env.sample"
 LOCKED_RUNNER="$FIXTURE_ROOT/dev-tools/validation/run-locked-gradle.sh"
 INSPECTOR="$FIXTURE_ROOT/dev-tools/validation/inspect-test-results.sh"
@@ -246,6 +246,24 @@ if duplicate_case_output="$(inspect_strict "$STRICT_DUPLICATE_CASE_ROOT" 2>&1)";
   exit 1
 fi
 grep -Fq "Duplicate required case: $JOIN_CASE (2 execution(s))" <<<"$duplicate_case_output"
+
+STRICT_CROSS_SUITE_CASE_ROOT="$TMP_DIR/strict-cross-suite-case"
+new_strict_fixture "$STRICT_CROSS_SUITE_CASE_ROOT"
+cross_suite_reports="$STRICT_CROSS_SUITE_CASE_ROOT/services/account-service/build/test-results/integrationTest"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-join.xml" "$cross_suite_reports/"
+cp "$STRICT_GREEN_ROOT/services/account-service/build/test-results/integrationTest/TEST-exchange.xml" "$cross_suite_reports/"
+cat >"$cross_suite_reports/TEST-unrelated.xml" <<XML
+<testsuite name="example.Unrelated" tests="1" failures="0" errors="0" skipped="0">
+  <testcase classname="$JOIN_SUITE" name="${JOIN_CASE#*#}"/>
+</testsuite>
+XML
+if cross_suite_case_output="$(inspect_strict "$STRICT_CROSS_SUITE_CASE_ROOT" 2>&1)"; then
+  echo "Strict proof unexpectedly accepted a case duplicated in another suite" >&2
+  exit 1
+fi
+grep -Fq "Case $JOIN_CASE: executions=2 outcome=duplicate" <<<"$cross_suite_case_output"
+grep -Fq "Duplicate required case: $JOIN_CASE (2 execution(s))" <<<"$cross_suite_case_output"
+grep -Fq "Suite $JOIN_SUITE: tests=2 skipped=0 failures=0 errors=0 outcome=passed" <<<"$cross_suite_case_output"
 
 STRICT_MALFORMED_ROOT="$TMP_DIR/strict-malformed"
 new_strict_fixture "$STRICT_MALFORMED_ROOT"

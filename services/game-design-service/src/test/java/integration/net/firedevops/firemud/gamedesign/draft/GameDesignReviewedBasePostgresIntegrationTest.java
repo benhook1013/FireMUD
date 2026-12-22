@@ -72,29 +72,25 @@ class GameDesignReviewedBasePostgresIntegrationTest {
     assertThatThrownBy(() -> fixture.tx(() -> fixture.sources().claimReviewed(binding, changed)))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("REVIEWED_BASE_OWNER_EVIDENCE_CONFLICT");
-    assertThatThrownBy(
-            () ->
-                fixture.tx(
-                    () -> {
-                      fixture.coordinator().claim(binding);
-                      return insertReview(fixture.dsl(), binding, changed);
-                    }))
+    assertThatThrownBy(() ->
+            fixture.tx(() -> {
+              fixture.coordinator().claim(binding);
+              return insertReview(fixture.dsl(), binding, changed);
+            }))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("Reviewed base bytes or digest differ from exact owner provenance");
     assertThat(fixture.coordinator().read(fixture.target(), binding.requestId())).isEmpty();
     assertThat(fixture.reviewed().read(binding)).isEmpty();
 
     var claim = fixture.tx(() -> fixture.sources().claimReviewed(binding, actual));
-    assertThatThrownBy(
-            () ->
-                fixture.tx(
-                    () ->
-                        fixture
-                            .dsl()
-                            .execute(
-                                "UPDATE game_design_reviewed_draft_base SET evidence_digest = ? WHERE request_id = ?",
-                                changed.digest(),
-                                binding.requestId())))
+    assertThatThrownBy(() ->
+            fixture.tx(() ->
+                fixture
+                    .dsl()
+                    .execute(
+                        "UPDATE game_design_reviewed_draft_base SET evidence_digest = ? WHERE request_id = ?",
+                        changed.digest(),
+                        binding.requestId())))
         .isInstanceOf(DataAccessException.class)
         .hasMessageContaining("Reviewed Draft base evidence is immutable");
     assertThatThrownBy(() -> fixture.tx(() -> fixture.sources().claimReviewed(binding, changed)))
@@ -154,14 +150,13 @@ class GameDesignReviewedBasePostgresIntegrationTest {
     Fixture fixture = fixture();
     // Retain the actual local selection and operation using stipulated Account and World evidence.
     var operation =
-        fixture.tx(
-            () -> {
-              try {
-                return IsolatedPublicationOwnerSetup.retain(fixture.dsl(), fixture.target(), 1);
-              } catch (Exception failure) {
-                throw new IllegalStateException(failure);
-              }
-            });
+        fixture.tx(() -> {
+          try {
+            return IsolatedPublicationOwnerSetup.retain(fixture.dsl(), fixture.target(), 1);
+          } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+          }
+        });
     var selected = operation.account().input().selection().selectedCommit();
     assertThat(fixture.coordinator().readVisibilityFence(fixture.target()).orElseThrow().commitId())
         .isEqualTo(selected.commitId());
@@ -254,25 +249,24 @@ class GameDesignReviewedBasePostgresIntegrationTest {
     write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     var dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     TargetProof target =
-        write.execute(
-            status -> {
-              var game = new Game();
-              game.setTenantId("ISOLATED-" + UUID.randomUUID().toString().substring(0, 8));
-              game.setName("ISOLATED reviewed source");
-              var savedGame = new GameRepository(dsl).save(game);
-              var version = new Version();
-              version.setTenantId(savedGame.getTenantId());
-              version.setVersionNumber(1);
-              var saved = new VersionRepository(dsl).save(version);
-              return new TargetProof(
-                  saved.getCanonicalTenantId(),
-                  saved.getCanonicalVersionId(),
-                  saved.getId(),
-                  saved.getTenantId(),
-                  saved.getIdentitySourceGameRowId(),
-                  saved.getIdentitySourceGameTenantKey(),
-                  saved.getIdentitySourceProvenanceKind());
-            });
+        write.execute(status -> {
+          var game = new Game();
+          game.setTenantId("ISOLATED-" + UUID.randomUUID().toString().substring(0, 8));
+          game.setName("ISOLATED reviewed source");
+          var savedGame = new GameRepository(dsl).save(game);
+          var version = new Version();
+          version.setTenantId(savedGame.getTenantId());
+          version.setVersionNumber(1);
+          var saved = new VersionRepository(dsl).save(version);
+          return new TargetProof(
+              saved.getCanonicalTenantId(),
+              saved.getCanonicalVersionId(),
+              saved.getId(),
+              saved.getTenantId(),
+              saved.getIdentitySourceGameRowId(),
+              saved.getIdentitySourceGameTenantKey(),
+              saved.getIdentitySourceProvenanceKind());
+        });
     return new Fixture(
         dsl,
         write,

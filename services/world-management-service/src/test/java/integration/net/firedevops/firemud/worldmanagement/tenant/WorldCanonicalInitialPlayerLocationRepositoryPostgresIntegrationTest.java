@@ -236,26 +236,25 @@ class WorldCanonicalInitialPlayerLocationRepositoryPostgresIntegrationTest {
                 "World initial-location operation differs from its canonical association";
             default -> "World initial-location operation differs from its canonical request/result";
           };
-      assertThatThrownBy(
-              () ->
-                  dsl.execute(
-                      "INSERT INTO world_canonical_initial_player_location_operation "
-                          + "(canonical_tenant_id, playable_state_namespace_id, "
-                          + "canonical_game_instance_id, operation_id, world_instance_id, "
-                          + "request_digest, request_bytes, original_lifecycle_evidence_bytes, "
-                          + "outcome, conflict_code, result_bytes, result_digest) "
-                          + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFLICT', ?, ?, ?)",
-                      lifecycle.request().canonicalTenantId(),
-                      lifecycle.request().playableStateNamespaceId(),
-                      lifecycle.request().canonicalGameInstanceId(),
-                      request.operationId(),
-                      1L,
-                      requestDigest,
-                      requestBytes,
-                      request.originalLifecycleEvidenceBytes(),
-                      "FIXTURE_CONFLICT",
-                      resultBytes,
-                      resultDigest))
+      assertThatThrownBy(() ->
+              dsl.execute(
+                  "INSERT INTO world_canonical_initial_player_location_operation "
+                      + "(canonical_tenant_id, playable_state_namespace_id, "
+                      + "canonical_game_instance_id, operation_id, world_instance_id, "
+                      + "request_digest, request_bytes, original_lifecycle_evidence_bytes, "
+                      + "outcome, conflict_code, result_bytes, result_digest) "
+                      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFLICT', ?, ?, ?)",
+                  lifecycle.request().canonicalTenantId(),
+                  lifecycle.request().playableStateNamespaceId(),
+                  lifecycle.request().canonicalGameInstanceId(),
+                  request.operationId(),
+                  1L,
+                  requestDigest,
+                  requestBytes,
+                  request.originalLifecycleEvidenceBytes(),
+                  "FIXTURE_CONFLICT",
+                  resultBytes,
+                  resultDigest))
           .as("initial-admission origin %s", origin)
           .isInstanceOfSatisfying(
               DataAccessException.class,

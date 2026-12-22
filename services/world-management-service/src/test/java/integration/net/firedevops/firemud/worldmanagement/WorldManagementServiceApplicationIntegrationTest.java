@@ -194,7 +194,8 @@ class WorldManagementServiceApplicationIntegrationTest {
     assertThat(authenticatedResponse.body()).contains("\"code\":\"FAILED_PRECONDITION\"");
     assertThat(authenticatedResponse.body())
         .contains(
-            "\"message\":\"Generation rule writes are unavailable without canonical Draft and Account commit authorization\"");
+            "\"message\":\"Generation rule writes are unavailable without canonical Draft and"
+                + " Account commit authorization\"");
     assertThat(dsl.selectFrom(GENERATION_RULE).orderBy(GENERATION_RULE.ID).fetchMaps())
         .isEqualTo(before);
   }
@@ -254,17 +255,15 @@ class WorldManagementServiceApplicationIntegrationTest {
     CountDownLatch releaseFirst = new CountDownLatch(1);
     try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
       Future<List<WorldEvent>> firstSweep =
-          executor.submit(
-              () ->
-                  transactionTemplate.execute(
-                      status -> {
-                        List<WorldEvent> claimed =
-                            worldEventRepository.findDueEventsForShard(repositoryCutoff, 0);
-                        assertThat(claimed).extracting(WorldEvent::getId).contains(eventId);
-                        firstClaimed.countDown();
-                        awaitLatch(releaseFirst);
-                        return claimed;
-                      }));
+          executor.submit(() ->
+              transactionTemplate.execute(status -> {
+                List<WorldEvent> claimed =
+                    worldEventRepository.findDueEventsForShard(repositoryCutoff, 0);
+                assertThat(claimed).extracting(WorldEvent::getId).contains(eventId);
+                firstClaimed.countDown();
+                awaitLatch(releaseFirst);
+                return claimed;
+              }));
 
       assertThat(firstClaimed.await(5, TimeUnit.SECONDS)).isTrue();
 

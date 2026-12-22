@@ -12,7 +12,6 @@ import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -46,8 +45,8 @@ import net.firedevops.firemud.gamesession.repository.CanonicalGameplayIssuerTest
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalConflictException;
 import net.firedevops.firemud.gamesession.repository.InitialGameplayLoginCoordinationJournalRepository.JournalUnavailableException;
-import net.firedevops.firemud.test.PostgresBackedServiceTestSupport;
-import net.firedevops.firemud.test.TestContainerImages;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate;
+import net.firedevops.firemud.test.ForkPostgresDatabaseTemplate.ConnectionSettings;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.exception.DataAccessException;
@@ -61,8 +60,6 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -74,6 +71,7 @@ import tools.jackson.databind.json.JsonMapper;
 @Testcontainers(disabledWithoutDocker = true)
 @SuppressWarnings("resource")
 class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
+  private static final String SCHEMA = "gs_login_journal";
   private static final String TABLE = "game_session_initial_gameplay_login_journal";
   private static final Clock CLOCK =
       Clock.fixed(Instant.parse("2026-10-05T10:00:00Z"), ZoneOffset.UTC);
@@ -82,11 +80,16 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
   private static final JsonMapper JSON = JsonMapper.builder().build();
   private static KeyPair keys;
 
-  @Container
-  static PostgreSQLContainer<?> postgres =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  private static final ForkPostgresDatabaseTemplate DATABASES =
+      new ForkPostgresDatabaseTemplate(connection ->
+          CanonicalGameplayIssuerTestFixtures.migrateSchema(
+              journalDataSource(connection),
+              SCHEMA,
+              "filesystem:"
+                  + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize(),
+              null));
 
-  private String schema;
+  private ForkPostgresDatabaseTemplate.Database database;
   private DriverManagerDataSource dataSource;
   private DSLContext dsl;
   private TransactionTemplate transactions;
@@ -94,26 +97,15 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
 
   @BeforeAll
   static void controlledSigningKey() throws Exception {
-    PostgresBackedServiceTestSupport.awaitPostgresJdbcReady(postgres);
     var generator = KeyPairGenerator.getInstance("RSA");
     generator.initialize(3072);
     keys = generator.generateKeyPair();
   }
 
   @BeforeEach
-  void migratedIsolatedSchema() {
-    schema = "gs_login_journal_" + UUID.randomUUID().toString().replace("-", "");
-    dataSource = new DriverManagerDataSource();
-    dataSource.setDriverClassName("org.postgresql.Driver");
-    dataSource.setUrl(postgres.getJdbcUrl());
-    dataSource.setUsername(postgres.getUsername());
-    dataSource.setPassword(postgres.getPassword());
-    dataSource.setSchema(schema);
-    CanonicalGameplayIssuerTestFixtures.migrateSchema(
-        dataSource,
-        schema,
-        "filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize(),
-        null);
+  void migratedIsolatedDatabase() {
+    database = DATABASES.checkout();
+    dataSource = journalDataSource(database.connectionSettings());
     dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
     transactions = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
     transactions.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -122,26 +114,28 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
   }
 
   @AfterEach
-  void disposeOnlyOwnedSchema() throws Exception {
-    if (schema != null) {
-      try (var connection =
-              DriverManager.getConnection(
-                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
-          var statement = connection.createStatement()) {
-        statement.execute("DROP SCHEMA IF EXISTS \"" + schema + "\" CASCADE");
-      }
+  void disposeOnlyOwnedDatabase() {
+    if (database != null) {
+      database.close();
     }
+  }
+
+  private static DriverManagerDataSource journalDataSource(ConnectionSettings connection) {
+    var source =
+        new DriverManagerDataSource(connection.url(), connection.username(), connection.password());
+    source.setDriverClassName("org.postgresql.Driver");
+    source.setSchema(SCHEMA);
+    return source;
   }
 
   @Test
   void committedReservationIsExactReplayableAndSurvivesOwnerReplacementWithoutCredentials() {
     var original = coordinates();
-    transactions.executeWithoutResult(
-        status -> {
-          assertThat(journal.reserve(original).coordinates()).isEqualTo(original);
-          assertThatThrownBy(() -> journal.readCommitted(original))
-              .isInstanceOf(JournalUnavailableException.class);
-        });
+    transactions.executeWithoutResult(status -> {
+      assertThat(journal.reserve(original).coordinates()).isEqualTo(original);
+      assertThatThrownBy(() -> journal.readCommitted(original))
+          .isInstanceOf(JournalUnavailableException.class);
+    });
     var committed = journal.readCommitted(original).orElseThrow();
     assertThat(committed.abandoned()).isFalse();
     assertThat(committed.verifiedWitness()).isEmpty();
@@ -165,7 +159,7 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
             dsl.fetch(
                     "SELECT column_name FROM information_schema.columns"
                         + " WHERE table_schema = ? AND table_name = ?",
-                    schema,
+                    SCHEMA,
                     TABLE)
                 .getValues("column_name", String.class))
         .containsExactlyInAnyOrder(
@@ -188,11 +182,10 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
   @Test
   void rolledBackReservationIsNotCommittedDispatchEvidence() {
     var original = coordinates();
-    transactions.executeWithoutResult(
-        status -> {
-          journal.reserve(original);
-          status.setRollbackOnly();
-        });
+    transactions.executeWithoutResult(status -> {
+      journal.reserve(original);
+      status.setRollbackOnly();
+    });
     assertThat(journal.readCommitted(original)).isEmpty();
     assertThat(journal.readRetainedPage(Optional.empty(), 128)).isEmpty();
     assertThatThrownBy(() -> transactions.executeWithoutResult(status -> journal.abandon(original)))
@@ -227,10 +220,8 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
   void frozenWitnessAbsenceSurvivesLateValidatedResultAndReceiptReplay() throws Exception {
     var original = coordinates();
     reserve(original);
-    assertThatThrownBy(
-            () ->
-                transactions.executeWithoutResult(
-                    status -> journal.freezeRetirementRequest(original)))
+    assertThatThrownBy(() ->
+            transactions.executeWithoutResult(status -> journal.freezeRetirementRequest(original)))
         .isInstanceOf(JournalConflictException.class);
     transactions.executeWithoutResult(status -> journal.abandon(original));
     transactions.executeWithoutResult(status -> journal.freezeRetirementRequest(original));
@@ -246,16 +237,14 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     assertThat(frozenBytes(original)).containsExactly(frozen);
     transactions.executeWithoutResult(status -> journal.recordVerifiedResult(original, result));
     var changedResult = validatedResult(original, UUID.randomUUID());
-    assertThatThrownBy(
-            () ->
-                transactions.executeWithoutResult(
-                    status -> journal.recordVerifiedResult(original, changedResult)))
+    assertThatThrownBy(() ->
+            transactions.executeWithoutResult(
+                status -> journal.recordVerifiedResult(original, changedResult)))
         .isInstanceOf(JournalConflictException.class);
     var otherOriginalResult = validatedResult(coordinates(), UUID.randomUUID());
-    assertThatThrownBy(
-            () ->
-                transactions.executeWithoutResult(
-                    status -> journal.recordVerifiedResult(original, otherOriginalResult)))
+    assertThatThrownBy(() ->
+            transactions.executeWithoutResult(
+                status -> journal.recordVerifiedResult(original, otherOriginalResult)))
         .isInstanceOf(JournalConflictException.class);
     UUID operation = UUID.randomUUID();
     var pending = receipt(original, operation, Disposition.PENDING);
@@ -269,10 +258,9 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
             pending,
             receipt(original, operation, Disposition.NO_TOKEN),
             receipt(original, UUID.randomUUID(), Disposition.RETIRED))) {
-      assertThatThrownBy(
-              () ->
-                  transactions.executeWithoutResult(
-                      status -> journal.recordDisposalReceipt(original, conflict)))
+      assertThatThrownBy(() ->
+              transactions.executeWithoutResult(
+                  status -> journal.recordDisposalReceipt(original, conflict)))
           .isInstanceOf(JournalConflictException.class);
     }
     assertThat(journal.readCommitted(original).orElseThrow().retainedReceipt()).contains(terminal);
@@ -313,32 +301,27 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     var executor = Executors.newFixedThreadPool(2);
     try {
       var freezer =
-          executor.submit(
-              () ->
-                  transactions.execute(
-                      status -> {
-                        journal.abandon(original);
-                        var request =
-                            journal
-                                .freezeRetirementRequest(original)
-                                .frozenRetirementRequest()
-                                .orElseThrow();
-                        frozenInsideTransaction.countDown();
-                        await(releaseCommit);
-                        return request;
-                      }));
+          executor.submit(() ->
+              transactions.execute(status -> {
+                journal.abandon(original);
+                var request =
+                    journal
+                        .freezeRetirementRequest(original)
+                        .frozenRetirementRequest()
+                        .orElseThrow();
+                frozenInsideTransaction.countDown();
+                await(releaseCommit);
+                return request;
+              }));
       assertThat(frozenInsideTransaction.await(5, TimeUnit.SECONDS)).isTrue();
       var late =
-          executor.submit(
-              () ->
-                  transactions.execute(
-                      status -> {
-                        lateBackend.set(
-                            dsl.fetchSingle("SELECT pg_backend_pid() AS pid")
-                                .get("pid", Integer.class));
-                        lateStarted.countDown();
-                        return journal.recordVerifiedResult(original, result);
-                      }));
+          executor.submit(() ->
+              transactions.execute(status -> {
+                lateBackend.set(
+                    dsl.fetchSingle("SELECT pg_backend_pid() AS pid").get("pid", Integer.class));
+                lateStarted.countDown();
+                return journal.recordVerifiedResult(original, result);
+              }));
       assertThat(lateStarted.await(5, TimeUnit.SECONDS)).isTrue();
       long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
       boolean waiting = false;
@@ -487,22 +470,19 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
     assertThatThrownBy(
             () -> transactions.executeWithoutResult(status -> unjoined.reserve(original)))
         .isInstanceOf(JournalUnavailableException.class);
-    assertThatThrownBy(
-            () ->
-                transactions.executeWithoutResult(
-                    status -> {
-                      dsl.execute("SET LOCAL synchronous_commit = 'off'");
-                      journal.reserve(original);
-                    }))
+    assertThatThrownBy(() ->
+            transactions.executeWithoutResult(status -> {
+              dsl.execute("SET LOCAL synchronous_commit = 'off'");
+              journal.reserve(original);
+            }))
         .isInstanceOf(JournalUnavailableException.class);
     reserve(original);
-    transactions.executeWithoutResult(
-        status -> {
-          assertThatThrownBy(() -> journal.readCommitted(original))
-              .isInstanceOf(JournalUnavailableException.class);
-          assertThatThrownBy(() -> journal.readRetainedPage(Optional.empty(), 1))
-              .isInstanceOf(JournalUnavailableException.class);
-        });
+    transactions.executeWithoutResult(status -> {
+      assertThatThrownBy(() -> journal.readCommitted(original))
+          .isInstanceOf(JournalUnavailableException.class);
+      assertThatThrownBy(() -> journal.readRetainedPage(Optional.empty(), 1))
+          .isInstanceOf(JournalUnavailableException.class);
+    });
     try (Connection connection = dataSource.getConnection()) {
       var reader =
           new InitialGameplayLoginCoordinationJournalRepository(
@@ -527,13 +507,12 @@ class InitialGameplayLoginCoordinationJournalRepositoryIntegrationTest {
         List.of(coordinates(), coordinates(), coordinates(), coordinates(), coordinates());
     originals.forEach(this::reserve);
     var terminalOriginal = originals.get(0);
-    transactions.executeWithoutResult(
-        status -> {
-          journal.abandon(terminalOriginal);
-          journal.freezeRetirementRequest(terminalOriginal);
-          journal.recordDisposalReceipt(
-              terminalOriginal, receipt(terminalOriginal, UUID.randomUUID(), Disposition.NO_TOKEN));
-        });
+    transactions.executeWithoutResult(status -> {
+      journal.abandon(terminalOriginal);
+      journal.freezeRetirementRequest(terminalOriginal);
+      journal.recordDisposalReceipt(
+          terminalOriginal, receipt(terminalOriginal, UUID.randomUUID(), Disposition.NO_TOKEN));
+    });
     var expected =
         dsl.fetch("SELECT request_id FROM " + TABLE + " ORDER BY request_id")
             .getValues("request_id", UUID.class);

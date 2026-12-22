@@ -4,21 +4,25 @@ import io.lettuce.core.RedisCredentials;
 import io.lettuce.core.RedisCredentialsProvider;
 import io.lettuce.core.RedisURI;
 import java.net.URI;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import net.firedevops.firemud.common.config.InstalledPlayCoordinationTls;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCoordinationQualification;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding.AcknowledgementPolicy;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding.Profile;
+import net.firedevops.firemud.gamesession.service.KindInitialGameplayLoginCoordinationQualification;
 import net.firedevops.firemud.gamesession.service.LettuceInitialGameplayLoginConnectionProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 /**
  * Composes the dedicated Coordination source without granting JWT trust, maintenance qualification
@@ -37,11 +41,21 @@ public class InitialGameplayLoginProtectedSourcesConfiguration {
       @Value(
               "${firemud.game-session.initial-gameplay-login.protected-sources.coordination.command-timeout-millis:0}")
           int commandTimeoutMillis,
+      @Value(
+              "${firemud.game-session.initial-gameplay-login.protected-sources.coordination.installed-ca-pem-base64:}")
+          String installedCaPemBase64,
+      @Value(
+              "${firemud.game-session.initial-gameplay-login.protected-sources.coordination.installed-ca-sha256:}")
+          String installedCaSha256,
+      Environment environment,
       org.springframework.beans.factory.ObjectProvider<PreV1GateWaivers> waivers) {
     boolean waived = waivers.getIfAvailable(PreV1GateWaivers::disabled).enabled();
     try {
-      return new LettuceInitialGameplayLoginConnectionProvider(
-          requiredCoordinationUri(configuredUri, commandTimeoutMillis, waived));
+      RedisURI uri = requiredCoordinationUri(configuredUri, commandTimeoutMillis, waived);
+      return InstalledPlayCoordinationTls.options(
+              uri, environment, installedCaPemBase64, installedCaSha256)
+          .map(options -> new LettuceInitialGameplayLoginConnectionProvider(uri, options))
+          .orElseGet(() -> new LettuceInitialGameplayLoginConnectionProvider(uri));
     } catch (RuntimeException failure) {
       throw unavailable();
     }
@@ -130,6 +144,31 @@ public class InitialGameplayLoginProtectedSourcesConfiguration {
     } finally {
       if (password != null) Arrays.fill(password, '\0');
     }
+  }
+
+  @Bean
+  @org.springframework.context.annotation.Profile("installed-play-kind & !prod & !production")
+  @ConditionalOnProperty(
+      name = {
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
+        "FIREMUD_SMOKE_COORDINATION_OWNER_HOLD_ENABLED"
+      },
+      havingValue = "true")
+  @ConditionalOnProperty(
+      name = PreV1GateWaivers.PROPERTY,
+      havingValue = "false",
+      matchIfMissing = true)
+  InitialGameplayLoginCoordinationQualification installedInitialGameplayLoginQualification(
+      InitialGameplayLoginRedisBinding binding,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
+      @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId,
+      @Value("${FIREMUD_SMOKE_COORDINATION_OWNER_HOLD_SOCKET:}") String socket) {
+    if (!"dev".equals(namespace)
+        || binding.acknowledgementPolicy().profile() != Profile.REPLICATED) {
+      throw unavailable();
+    }
+    return new KindInitialGameplayLoginCoordinationQualification(
+        Path.of(socket), runId, binding.protectedBindingId());
   }
 
   /**

@@ -41,14 +41,13 @@ public final class AccountControlUiCurrentSourceObservationRepository {
   public Observation observeExisting(UUID lookupAccountId) {
     if (!TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) throw unavailable();
-    dsl.connection(
-        connection -> {
-          if (connection.getAutoCommit()
-              || connection.isReadOnly()
-              || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
-            throw unavailable();
-          }
-        });
+    dsl.connection(connection -> {
+      if (connection.getAutoCommit()
+          || connection.isReadOnly()
+          || connection.getTransactionIsolation() != Connection.TRANSACTION_READ_COMMITTED) {
+        throw unavailable();
+      }
+    });
     Objects.requireNonNull(lookupAccountId);
     var account =
         accounts

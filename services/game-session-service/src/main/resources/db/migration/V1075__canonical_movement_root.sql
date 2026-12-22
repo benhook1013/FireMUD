@@ -56,31 +56,13 @@ VALUES ('game_session_movement_root','game_session_movement_root','PROVENANCE','
 DO $migration$
 DECLARE definition TEXT; original TEXT; replacement TEXT;
 BEGIN
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installed()')::regprocedure)
+    -- Both exact history verification and canonical catalog facts derive from this registry.
+    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_installers()')::regprocedure)
         INTO STRICT definition;
-    original := $needle$WHERE version='1074.1'
-    ) AND ($needle$;
-    replacement := $replacement$WHERE version='1074.1'
-    ) AND (
-        SELECT count(*)=1 AND coalesce(bool_and(type='SQL'
-            AND script='V1075__canonical_movement_root.sql' AND success),false)
-        FROM "${flyway:table}" WHERE version='1075'
-    ) AND ($replacement$;
+    original := $needle$        ('1075','V1075__canonical_movement_root.sql');$needle$;
+    replacement := left(original,-1)||E',\n'||$entry$        ('1075','V1075__canonical_movement_root.sql');$entry$;
     IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog installation clause'; END IF;
-    EXECUTE replace(definition,original,replacement);
-
-    SELECT pg_get_functiondef((quote_ident(current_schema())||'.gs_runtime_family_catalog_bytes(bigint)')::regprocedure)
-        INTO STRICT definition;
-    original := $needle$AND version IS DISTINCT FROM '1074.1'$needle$;
-    replacement := original||E'\n            AND version IS DISTINCT FROM ''1075''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor history exclusion'; END IF;
-    definition := replace(definition,original,replacement);
-    original := $needle$SELECT 'MIGRATION','catalog-installation:1074.1','V1074.1__index_gameplay_admission_pointer_event_tenant_lookup.sql'$needle$;
-    replacement := original||E'\n        UNION ALL\n        SELECT ''MIGRATION'',''catalog-installation:1075'',''V1075__canonical_movement_root.sql''';
-    IF (length(definition)-length(replace(definition,original,'')))/length(original)<>1 THEN
-        RAISE EXCEPTION 'Expected exact predecessor catalog marker'; END IF;
+        RAISE EXCEPTION 'Expected exact predecessor catalog installer registry'; END IF;
     EXECUTE replace(definition,original,replacement);
 END;
 $migration$;

@@ -3,8 +3,6 @@ package net.firedevops.firemud.accountservice.service.session;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import io.lettuce.core.RedisClient;
-import io.lettuce.core.RedisURI;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.UUID;
@@ -16,14 +14,12 @@ import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.repository.AccountPlatformRestrictionOperationRepository;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseCacheFixture;
 import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseService;
-import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseSubjectKeys;
 import net.firedevops.firemud.accountservice.service.exception.AuthenticationException;
 import net.firedevops.firemud.common.account.auth.AccountControlUiAuthenticationGrpcCodec.SourceContext;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -46,7 +42,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
       new PostgreSQLContainer<>(TestContainerImages.postgres());
 
   @Container
-  static GenericContainer<?> credentialCache = AccountCredentialAbuseCacheFixture.container();
+  static AccountCredentialAbuseCacheFixture.CacheContainer credentialCache =
+      AccountCredentialAbuseCacheFixture.container();
 
   @BeforeAll
   static void awaitMappedOwnerJdbc() {
@@ -63,9 +60,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
     assertNoMembership(fixture, account);
 
     var passwordIdentity =
-        fixture.tx(
-            () ->
-                fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
+        fixture.tx(() ->
+            fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
     assertThat(passwordIdentity.accountId()).isEqualTo(account.getAccountUuid());
     assertThat(passwordIdentity.accountId()).isNotEqualTo(fixture.account.getAccountUuid());
     fixture.installGlobalOtp(account, OTP);
@@ -97,6 +93,7 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
           AccountControlUiOwnerSourcesFixture.withPeer(
               AccountControlUiOwnerSourcesFixture.CALLER)) {
         for (int attempt = 0; attempt < 2; attempt++) {
+          abuse.awaitAdmissionWindowHeadroom();
           assertThatThrownBy(() -> fixture.service.issueAccount(request))
               .isInstanceOf(
                   AccountPlatformRestrictionOperationRepository
@@ -114,10 +111,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
       // consumed it.
       assertThat(
               fixture
-                  .tx(
-                      () ->
-                          fixture.primary.authenticateControlUiPrimaryIdentity(
-                              account.getEmail(), OTP))
+                  .tx(() ->
+                      fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), OTP))
                   .accountId())
           .isEqualTo(account.getAccountUuid());
       assertThat(fixture.challenges.findByAccountId(account.getId())).isEmpty();
@@ -159,12 +154,9 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
           .isInstanceOf(
               AccountPlatformRestrictionOperationRepository.OwnerAuthorizationUnresolvedException
                   .class);
-      assertThatThrownBy(
-              () ->
-                  fixture.tx(
-                      () ->
-                          fixture.restrictionOperations.readCurrent(
-                              account.getAccountUuid(), category)))
+      assertThatThrownBy(() ->
+              fixture.tx(() ->
+                  fixture.restrictionOperations.readCurrent(account.getAccountUuid(), category)))
           .isInstanceOf(
               AccountPlatformRestrictionOperationRepository
                   .RestrictionProjectionUnavailableException.class);
@@ -188,9 +180,8 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
     var fixture = fixture();
     var account = fixture.createGlobalAccount(PASSWORD);
     var identity =
-        fixture.tx(
-            () ->
-                fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
+        fixture.tx(() ->
+            fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), PASSWORD));
 
     assertThatThrownBy(
             () -> fixture.tx(() -> fixture.authority.captureAccount(identity.accountId())))
@@ -208,21 +199,17 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
     fixture.installGlobalOtp(account, OTP);
     assertThat(
             fixture
-                .tx(
-                    () ->
-                        fixture.primary.authenticateControlUiPrimaryIdentity(
-                            account.getEmail(), OTP))
+                .tx(() ->
+                    fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), OTP))
                 .accountId())
         .isEqualTo(account.getAccountUuid());
     assertThat(fixture.challenges.findByAccountId(account.getId())).isEmpty();
     var before = retainedOwners(fixture);
 
     // A new primary attempt, not recovery of an original issuance request.
-    assertInvalidCredentials(
-        () ->
-            fixture.tx(
-                () ->
-                    fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), OTP)));
+    assertInvalidCredentials(() ->
+        fixture.tx(
+            () -> fixture.primary.authenticateControlUiPrimaryIdentity(account.getEmail(), OTP)));
 
     assertThat(fixture.challenges.findByAccountId(account.getId())).isEmpty();
     assertThat(retainedOwners(fixture)).isEqualTo(before);
@@ -233,21 +220,14 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
   @Test
   void invalidPasswordAndOtpCommitOnlyChallengeFailuresAndRealSharedAbuseAccounting()
       throws Exception {
-    var admin =
-        RedisClient.create(
-            RedisURI.Builder.redis(credentialCache.getHost(), credentialCache.getMappedPort(6379))
-                .withTimeout(java.time.Duration.ofSeconds(2))
-                .build());
-    try (var inspector = admin.connect();
+    try (var inspector = credentialCache.openSubjectInspector();
         var abuse = new AccountCredentialAbuseCacheFixture(credentialCache)) {
       var fixture = fixture(abuse.service());
       var account = fixture.createGlobalAccount(PASSWORD);
       fixture.installGlobalOtp(account, OTP);
       var ownersBefore = retainedOwners(fixture);
       var challengeBefore = challengeContent(fixture, account);
-      var oldKeys =
-          new java.util.HashSet<>(
-              inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "subject:*"));
+      var oldKeys = new java.util.HashSet<>(inspector.keys());
       try (var ignored =
           AccountControlUiOwnerSourcesFixture.withPeer(
               AccountControlUiOwnerSourcesFixture.CALLER)) {
@@ -274,7 +254,7 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
           assertNoMembership(fixture, account);
           fixture.assertNoIssuance();
 
-          var keys = inspector.sync().keys(AccountCredentialAbuseSubjectKeys.PREFIX + "subject:*");
+          var keys = new java.util.ArrayList<>(inspector.keys());
           keys.removeAll(oldKeys);
           // The fixture uses a unique policy scope; only this new attempt creates these buckets.
           // Sum across retained windows so a wall-clock window boundary cannot lose accounting.
@@ -284,29 +264,26 @@ class AccountGlobalControlUiIssuancePostgresIntegrationTest {
             assertThat(subjectKeys).isNotEmpty();
             long actualFailures = 0;
             for (String key : subjectKeys) {
-              String[] fields = inspector.sync().get(key).split("\\|", -1);
+              String[] fields = inspector.value(key).split("\\|", -1);
               assertThat(fields).hasSize(4);
               assertThat(fields[0]).isEqualTo("v1");
               assertThat(fields[3]).isEqualTo("0000000000000000");
               actualFailures += Long.parseLong(fields[2]);
-              assertThat(inspector.sync().pttl(key)).isPositive();
+              assertThat(inspector.ttlMillis(key)).isPositive();
             }
             assertThat(actualFailures).isEqualTo(failures);
           }
         }
       }
-    } finally {
-      admin.shutdown();
     }
   }
 
   private static void assertInvalidCredentials(Runnable action) {
     assertThatThrownBy(action::run)
         .isInstanceOf(AuthenticationException.class)
-        .satisfies(
-            failure ->
-                assertThat(((AuthenticationException) failure).getCode())
-                    .isEqualTo("AUTH_INVALID_CREDENTIALS"));
+        .satisfies(failure ->
+            assertThat(((AuthenticationException) failure).getCode())
+                .isEqualTo("AUTH_INVALID_CREDENTIALS"));
   }
 
   private static java.util.Map<String, Object> challengeContent(

@@ -92,11 +92,10 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
     assertThat(snapshot.checkpoints()).hasSize(4);
     assertThat(snapshot.sourceEvidence()).hasSize(2);
     assertThat(snapshot.checkpoints())
-        .anySatisfy(
-            checkpoint -> {
-              assertThat(checkpoint.outboxStreamKey()).isEqualTo(fixture.membershipStream());
-              assertThat(checkpoint.outboxSequence()).isEqualTo("1");
-            });
+        .anySatisfy(checkpoint -> {
+          assertThat(checkpoint.outboxStreamKey()).isEqualTo(fixture.membershipStream());
+          assertThat(checkpoint.outboxSequence()).isEqualTo("1");
+        });
     assertThat(snapshot.authorityTuple().tenantBillingCutoff())
         .hasValueSatisfying(
             cutoffs -> assertThat(cutoffs).containsKey(fixture.tenantUuid.toString()));
@@ -120,11 +119,10 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
     assertThat(snapshot.membershipVersion()).containsEntry(fixture.tenantUuid.toString(), "1");
     assertThat(snapshot.membershipAuthorityGeneration()).isEqualTo("1");
     assertThat(snapshot.checkpoints())
-        .anySatisfy(
-            checkpoint -> {
-              assertThat(checkpoint.outboxStreamKey()).isEqualTo(fixture.membershipStream());
-              assertThat(checkpoint.outboxSequence()).isEqualTo("0");
-            });
+        .anySatisfy(checkpoint -> {
+          assertThat(checkpoint.outboxStreamKey()).isEqualTo(fixture.membershipStream());
+          assertThat(checkpoint.outboxSequence()).isEqualTo("0");
+        });
     assertThat(snapshot.sourceEvidence())
         .noneMatch(source -> source.outboxStreamKey().equals(fixture.membershipStream()));
     assertThat(fixture.schemaImage()).isEqualTo(before);
@@ -148,20 +146,18 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
     Fixture fixture = newFixture();
     fixture.commitFirstJoin();
     long membershipId = fixture.membershipId();
-    fixture.inTransaction(
-        () -> {
-          fixture.dsl.execute(
-              "DELETE FROM account_tenant_membership_role_snapshot_roles WHERE membership_id = ?",
-              membershipId);
-          fixture.dsl.execute(
-              "DELETE FROM account_tenant_membership_role_snapshots WHERE membership_id = ?",
-              membershipId);
-          return null;
-        });
+    fixture.inTransaction(() -> {
+      fixture.dsl.execute(
+          "DELETE FROM account_tenant_membership_role_snapshot_roles WHERE membership_id = ?",
+          membershipId);
+      fixture.dsl.execute(
+          "DELETE FROM account_tenant_membership_role_snapshots WHERE membership_id = ?",
+          membershipId);
+      return null;
+    });
 
-    assertThatThrownBy(
-            () ->
-                fixture.snapshots.readCurrent(fixture.account.getAccountUuid(), fixture.tenantUuid))
+    assertThatThrownBy(() ->
+            fixture.snapshots.readCurrent(fixture.account.getAccountUuid(), fixture.tenantUuid))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("Committed current membership role snapshot is absent");
   }
@@ -173,15 +169,15 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
     Account target = f.commitSecondMember();
     List<String> before = f.schemaImage();
     var forward =
-        f.inTransaction(
-            () ->
-                f.capture.capture(
-                    f.account.getAccountUuid(), target.getAccountUuid(), f.tenantUuid));
+        f.inTransaction(() ->
+            f.capture.capture(f.account.getAccountUuid(), target.getAccountUuid(), f.tenantUuid));
     var reverse =
-        f.inTransaction(
-            () ->
-                f.capture.capture(
-                    target.getAccountUuid(), f.account.getAccountUuid(), f.tenantUuid));
+        f.inTransaction(() ->
+            f.capture.capture(target.getAccountUuid(), f.account.getAccountUuid(), f.tenantUuid));
+    assertCapturedOwner(f, f.account, forward.actor());
+    assertCapturedOwner(f, target, forward.target());
+    assertCapturedOwner(f, target, reverse.actor());
+    assertCapturedOwner(f, f.account, reverse.target());
     assertThat(
             net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.encode(forward))
         .containsExactly(
@@ -196,10 +192,8 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
                     bytes)))
         .containsExactly(bytes);
     assertThat(f.schemaImage()).isEqualTo(before);
-    assertThatThrownBy(
-            () ->
-                f.capture.capture(
-                    f.account.getAccountUuid(), target.getAccountUuid(), f.tenantUuid))
+    assertThatThrownBy(() ->
+            f.capture.capture(f.account.getAccountUuid(), target.getAccountUuid(), f.tenantUuid))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("owner transaction");
   }
@@ -223,67 +217,66 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
                 net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.Pair>>();
     List<String> before = f.schemaImage();
     try {
-      f.inTransaction(
-          () -> {
-            f.dsl.fetchOne(
-                "SELECT account_uuid FROM accounts WHERE account_uuid=? FOR UPDATE",
-                ordered.getFirst());
-            jobs.add(
-                executor.submit(
-                    () ->
-                        f.inTransaction(
-                            () -> {
-                              f.dsl.execute("SET LOCAL lock_timeout='8s'");
-                              firstPid.set(
-                                  Objects.requireNonNull(
-                                          f.dsl.fetchOne("SELECT pg_backend_pid() AS pid"))
-                                      .get("pid", Integer.class));
-                              return f.capture.capture(actor, other, f.tenantUuid);
-                            })));
-            jobs.add(
-                executor.submit(
-                    () ->
-                        f.inTransaction(
-                            () -> {
-                              f.dsl.execute("SET LOCAL lock_timeout='8s'");
-                              secondPid.set(
-                                  Objects.requireNonNull(
-                                          f.dsl.fetchOne("SELECT pg_backend_pid() AS pid"))
-                                      .get("pid", Integer.class));
-                              return f.capture.capture(other, actor, f.tenantUuid);
-                            })));
-            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
-            boolean bothBlocked = false;
-            while (System.nanoTime() < deadline) {
-              if (firstPid.get() > 0 && secondPid.get() > 0) {
-                int blocked =
-                    Objects.requireNonNull(
-                            f.dsl.fetchOne(
-                                "SELECT count(*) AS n FROM pg_stat_activity WHERE pid IN (?,?) AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0",
-                                firstPid.get(),
-                                secondPid.get()))
-                        .get("n", Integer.class);
-                if (blocked == 2) {
-                  bothBlocked = true;
-                  break;
-                }
-              }
-              java.util.concurrent.locks.LockSupport.parkNanos(
-                  java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(10));
+      f.inTransaction(() -> {
+        f.dsl.fetchOne(
+            "SELECT account_uuid FROM accounts WHERE account_uuid=? FOR UPDATE",
+            ordered.getFirst());
+        jobs.add(
+            executor.submit(() ->
+                f.inTransaction(() -> {
+                  f.dsl.execute("SET LOCAL lock_timeout='8s'");
+                  firstPid.set(
+                      Objects.requireNonNull(f.dsl.fetchOne("SELECT pg_backend_pid() AS pid"))
+                          .get("pid", Integer.class));
+                  return f.capture.capture(actor, other, f.tenantUuid);
+                })));
+        jobs.add(
+            executor.submit(() ->
+                f.inTransaction(() -> {
+                  f.dsl.execute("SET LOCAL lock_timeout='8s'");
+                  secondPid.set(
+                      Objects.requireNonNull(f.dsl.fetchOne("SELECT pg_backend_pid() AS pid"))
+                          .get("pid", Integer.class));
+                  return f.capture.capture(other, actor, f.tenantUuid);
+                })));
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+        boolean bothBlocked = false;
+        while (System.nanoTime() < deadline) {
+          if (firstPid.get() > 0 && secondPid.get() > 0) {
+            int blocked =
+                Objects.requireNonNull(
+                        f.dsl.fetchOne(
+                            "SELECT count(*) AS n FROM pg_stat_activity WHERE pid IN (?,?) AND"
+                                + " wait_event_type='Lock' AND"
+                                + " cardinality(pg_blocking_pids(pid))>0",
+                            firstPid.get(),
+                            secondPid.get()))
+                    .get("n", Integer.class);
+            if (blocked == 2) {
+              bothBlocked = true;
+              break;
             }
-            assertThat(bothBlocked).isTrue();
-            assertThat(firstPid.get()).isNotEqualTo(secondPid.get());
-            // A reversed-order implementation would already own the second row and NOWAIT would
-            // fail.
-            assertThat(
-                    f.dsl.fetchOne(
-                        "SELECT account_uuid FROM accounts WHERE account_uuid=? FOR UPDATE NOWAIT",
-                        ordered.getLast()))
-                .isNotNull();
-            return null;
-          });
+          }
+          java.util.concurrent.locks.LockSupport.parkNanos(
+              java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(10));
+        }
+        assertThat(bothBlocked).isTrue();
+        assertThat(firstPid.get()).isNotEqualTo(secondPid.get());
+        // A reversed-order implementation would already own the second row and NOWAIT would
+        // fail.
+        assertThat(
+                f.dsl.fetchOne(
+                    "SELECT account_uuid FROM accounts WHERE account_uuid=? FOR UPDATE NOWAIT",
+                    ordered.getLast()))
+            .isNotNull();
+        return null;
+      });
       var forward = jobs.get(0).get(10, java.util.concurrent.TimeUnit.SECONDS);
       var reverse = jobs.get(1).get(10, java.util.concurrent.TimeUnit.SECONDS);
+      assertCapturedOwner(f, f.account, forward.actor());
+      assertCapturedOwner(f, target, forward.target());
+      assertCapturedOwner(f, target, reverse.actor());
+      assertCapturedOwner(f, f.account, reverse.target());
       assertThat(
               net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.encode(forward))
           .containsExactly(
@@ -295,6 +288,35 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
       executor.shutdownNow();
       assertThat(executor.awaitTermination(12, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
     }
+  }
+
+  private static void assertCapturedOwner(
+      Fixture f,
+      Account expected,
+      net.firedevops.firemud.accountservice.tenantrole.TransferCaptureCodec.Member member) {
+    UUID accountId = expected.getAccountUuid();
+    assertThat(member.account()).isEqualTo(accountId);
+    assertThat(member.numericAccountId()).isEqualTo(expected.getId());
+    assertThat(member.tenant()).isEqualTo(f.tenantUuid);
+    var snapshot = f.snapshots.readCurrent(accountId, f.tenantUuid);
+    var authority =
+        f.inTransaction(() ->
+            f.generations.readCompositeSnapshot(
+                snapshot.issuerId(), accountId, List.of(f.tenantUuid), List.of(f.tenantUuid)));
+    var tenant = authority.tenants().getFirst();
+    var membership = authority.memberships().getFirst();
+    assertThat(member.currentIssuerGeneration()).isEqualTo(authority.issuer().generation());
+    assertThat(member.issuerSourceVersion()).isEqualTo(authority.issuer().sourceVersion());
+    assertThat(member.currentAccountGeneration()).isEqualTo(authority.account().generation());
+    assertThat(member.accountSourceVersion()).isEqualTo(authority.account().sourceVersion());
+    assertThat(member.currentTenantGeneration()).isEqualTo(tenant.generation());
+    assertThat(member.tenantSourceVersion()).isEqualTo(tenant.sourceVersion());
+    assertThat(member.currentMembershipGeneration()).isEqualTo(membership.generation());
+    assertThat(member.membershipSourceVersion()).isEqualTo(membership.sourceVersion());
+    assertThat(member.currentIssuanceFence()).isEqualTo(authority.issuanceFence().value());
+    assertThat(member.issuanceFenceSourceVersion())
+        .isEqualTo(authority.issuanceFence().sourceVersion());
+    assertThat(member.event().roles()).containsExactlyElementsOf(snapshot.roles());
   }
 
   private Fixture newFixture() {
@@ -436,33 +458,29 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
     }
 
     private void seedOwnerRowsAndOperation(AccountConnectScopeRepository connectScopes) {
-      inTransaction(
-          () -> {
-            freshTenants.importVerified(tenantEvidence);
-            sourceEvidence.initializeIssuerIfAbsent(ACCOUNT_ISSUER);
-            generations.initializeTenantIfAbsent(tenantUuid);
-            generations.initialize(
-                AccountAuthorityGenerationRepository.AuthorityScope.membership(
-                    account.getAccountUuid(), tenantUuid));
-            connectScopes.insertCanonical(account.getId(), scope, provenance);
-            operations.insertCanonicalIntent(requestId, scope, callerBinding);
-            return null;
-          });
+      inTransaction(() -> {
+        freshTenants.importVerified(tenantEvidence);
+        sourceEvidence.initializeIssuerIfAbsent(ACCOUNT_ISSUER);
+        generations.initializeTenantIfAbsent(tenantUuid);
+        generations.initialize(
+            AccountAuthorityGenerationRepository.AuthorityScope.membership(
+                account.getAccountUuid(), tenantUuid));
+        connectScopes.insertCanonical(account.getId(), scope, provenance);
+        operations.insertCanonicalIntent(requestId, scope, callerBinding);
+        return null;
+      });
       this.entitlement =
-          inTransaction(
-              () ->
-                  demoEntitlements.provision(
-                      entitlementRequest(UUID.randomUUID()), tenantEvidence));
-      inTransaction(
-          () -> {
-            operations.bindCanonicalPolicyEvidence(
-                requestId,
-                scope,
-                callerBinding,
-                entitlement.allowPublicJoin(),
-                entitlement.entitlementVersion());
-            return null;
-          });
+          inTransaction(() ->
+              demoEntitlements.provision(entitlementRequest(UUID.randomUUID()), tenantEvidence));
+      inTransaction(() -> {
+        operations.bindCanonicalPolicyEvidence(
+            requestId,
+            scope,
+            callerBinding,
+            entitlement.allowPublicJoin(),
+            entitlement.entitlementVersion());
+        return null;
+      });
     }
 
     private Account commitSecondMember() {
@@ -470,40 +488,36 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
       var secondScope = canonicalScope(second.getAccountUuid(), tenantUuid);
       String request = UUID.randomUUID().toString();
       String caller = "second-controlled-caller-" + UUID.randomUUID();
-      inTransaction(
-          () -> {
-            generations.initialize(
-                AccountAuthorityGenerationRepository.AuthorityScope.membership(
-                    second.getAccountUuid(), tenantUuid));
-            connectScopes.insertCanonical(second.getId(), secondScope, provenance);
-            operations.insertCanonicalIntent(request, secondScope, caller);
-            operations.bindCanonicalPolicyEvidence(
-                request,
-                secondScope,
-                caller,
-                entitlement.allowPublicJoin(),
-                entitlement.entitlementVersion());
-            terminalCoordinator.commitCanonicalFirstJoin(secondScope, request, caller);
-            return null;
-          });
+      inTransaction(() -> {
+        generations.initialize(
+            AccountAuthorityGenerationRepository.AuthorityScope.membership(
+                second.getAccountUuid(), tenantUuid));
+        connectScopes.insertCanonical(second.getId(), secondScope, provenance);
+        operations.insertCanonicalIntent(request, secondScope, caller);
+        operations.bindCanonicalPolicyEvidence(
+            request,
+            secondScope,
+            caller,
+            entitlement.allowPublicJoin(),
+            entitlement.entitlementVersion());
+        terminalCoordinator.commitCanonicalFirstJoin(secondScope, request, caller);
+        return null;
+      });
       return second;
     }
 
     private void enrollAbsenceBaseline() {
-      inTransaction(
-          () -> {
-            accounts
-                .findByAccountUuidForUpdate(account.getAccountUuid())
-                .orElseThrow(() -> new IllegalStateException("Account owner row is absent"));
-            if (!tenantEvidence.equals(freshTenants.read(tenantUuid).orElseThrow())
-                || memberships
-                    .findFreshMembership(account.getAccountUuid(), tenantUuid)
-                    .isPresent()) {
-              throw new IllegalStateException("Absence fixture is not the exact fresh empty pair");
-            }
-            pairs.enrollAbsence(account.getAccountUuid(), tenantUuid, provenance);
-            return null;
-          });
+      inTransaction(() -> {
+        accounts
+            .findByAccountUuidForUpdate(account.getAccountUuid())
+            .orElseThrow(() -> new IllegalStateException("Account owner row is absent"));
+        if (!tenantEvidence.equals(freshTenants.read(tenantUuid).orElseThrow())
+            || memberships.findFreshMembership(account.getAccountUuid(), tenantUuid).isPresent()) {
+          throw new IllegalStateException("Absence fixture is not the exact fresh empty pair");
+        }
+        pairs.enrollAbsence(account.getAccountUuid(), tenantUuid, provenance);
+        return null;
+      });
     }
 
     private AccountJoinOperationRepository.CanonicalJoinTerminalProof commitFirstJoin() {
@@ -512,12 +526,11 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
     }
 
     private long membershipId() {
-      return inTransaction(
-          () ->
-              memberships
-                  .findFreshMembership(account.getAccountUuid(), tenantUuid)
-                  .orElseThrow()
-                  .getId());
+      return inTransaction(() ->
+          memberships
+              .findFreshMembership(account.getAccountUuid(), tenantUuid)
+              .orElseThrow()
+              .getId());
     }
 
     private DemoTenantEntitlementRequest entitlementRequest(UUID entitlementRequestId) {
@@ -548,7 +561,8 @@ class AccountCanonicalRuntimeMembershipSnapshotPostgresIntegrationTest {
       List<String> image = new ArrayList<>();
       for (Record tableRecord :
           dsl.fetch(
-              "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename")) {
+              "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY"
+                  + " tablename")) {
         String table = tableRecord.get("tablename", String.class);
         String safeTable = table.replace("\"", "\"\"");
         Record state =

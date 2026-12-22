@@ -23,7 +23,9 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -64,6 +66,7 @@ class WorldPrivatePreparationSourceClientMtlsTest {
   static final Instant NOW = Instant.parse("2026-11-04T00:00:00Z");
   static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
   private static final String DIGEST = "sha256:" + "a".repeat(64);
+  private static final Map<String, LoopbackMtlsTestPki.Pki> PKI_BY_NAMESPACE = new HashMap<>();
   @TempDir Path directory;
 
   @Test
@@ -101,20 +104,18 @@ class WorldPrivatePreparationSourceClientMtlsTest {
                       WorldPrivatePreparationBuildAssembly.capture(world.request())),
                   org.mockito.ArgumentMatchers.any(Deadline.class)))
           .thenReturn(java.util.Optional.empty());
-      assertThatThrownBy(
-              () ->
-                  new WorldPrivatePreparationBuildAssembly(h.client, topology, CLOCK)
-                      .assemble(scope, facts.preparation().requestId()))
+      assertThatThrownBy(() ->
+              new WorldPrivatePreparationBuildAssembly(h.client, topology, CLOCK)
+                  .assemble(scope, facts.preparation().requestId()))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("frozen graph is absent");
       org.mockito.Mockito.verify(topology)
           .readCommitted(
               org.mockito.ArgumentMatchers.eq(
                   WorldPrivatePreparationBuildAssembly.capture(world.request())),
-              org.mockito.ArgumentMatchers.argThat(
-                  deadline ->
-                      deadline.timeRemaining(TimeUnit.NANOSECONDS) > 0
-                          && deadline.timeRemaining(TimeUnit.SECONDS) <= 5));
+              org.mockito.ArgumentMatchers.argThat(deadline ->
+                  deadline.timeRemaining(TimeUnit.NANOSECONDS) > 0
+                      && deadline.timeRemaining(TimeUnit.SECONDS) <= 5));
       assertThat(h.requests).hasSize(2);
     }
   }
@@ -194,11 +195,10 @@ class WorldPrivatePreparationSourceClientMtlsTest {
             "gs",
             CLOCK,
             (request, index) -> PrivateWorldPreparationReadGrpcCodec.toResponse(request, facts))) {
-      assertThatThrownBy(
-              () ->
-                  f.client.read(
-                      new Scope("other", facts.scope().tenantId(), "world", "private"),
-                      facts.preparation().requestId()))
+      assertThatThrownBy(() ->
+              f.client.read(
+                  new Scope("other", facts.scope().tenantId(), "world", "private"),
+                  facts.preparation().requestId()))
           .isInstanceOf(IllegalArgumentException.class);
       try {
         TransactionSynchronizationManager.setActualTransactionActive(true);
@@ -209,21 +209,43 @@ class WorldPrivatePreparationSourceClientMtlsTest {
       }
       try (var cancelled = Context.current().withCancellation()) {
         cancelled.cancel(null);
-        cancelled.run(
-            () ->
-                assertThatThrownBy(
-                        () -> f.client.read(facts.scope(), facts.preparation().requestId()))
-                    .isInstanceOf(StatusRuntimeException.class));
+        cancelled.run(() ->
+            assertThatThrownBy(() -> f.client.read(facts.scope(), facts.preparation().requestId()))
+                .isInstanceOf(StatusRuntimeException.class));
       }
-      assertThatThrownBy(
-              () ->
-                  f.client.read(
-                      facts.scope(),
-                      facts.preparation().requestId(),
-                      Deadline.after(-1, TimeUnit.SECONDS)))
+      assertThatThrownBy(() ->
+              f.client.read(
+                  facts.scope(),
+                  facts.preparation().requestId(),
+                  Deadline.after(-1, TimeUnit.SECONDS)))
           .isInstanceOf(StatusRuntimeException.class);
       assertThat(f.requests).isEmpty();
     }
+  }
+
+  /** Reuses issued test identities only. Each harness creates fresh sockets and client PEMs. */
+  static synchronized LoopbackMtlsTestPki.Pki pkiForNamespace(Path directory, String namespace)
+      throws Exception {
+    var existing = PKI_BY_NAMESPACE.get(namespace);
+    if (existing != null) {
+      return existing;
+    }
+    var issued =
+        LoopbackMtlsTestPki.create(
+            Files.createTempDirectory(directory, "loopback-mtls-issuer-"),
+            "Private World test CA",
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "world",
+                "spiffe://firemud/ns/" + namespace + "/sa/world-management-service",
+                false),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "gs", "spiffe://firemud/ns/" + namespace + "/sa/game-session-service", true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "wrong-service", "spiffe://firemud/ns/" + namespace + "/sa/account-service", true),
+            new LoopbackMtlsTestPki.IdentitySpec(
+                "wrong-namespace", "spiffe://firemud/ns/other/sa/game-session-service", true));
+    PKI_BY_NAMESPACE.put(namespace, issued);
+    return issued;
   }
 
   /** Same-package fixture reuse by the input-assembly proof, always exercising a physical RPC. */
@@ -251,22 +273,7 @@ class WorldPrivatePreparationSourceClientMtlsTest {
         BiFunction<Request, Integer, ReadPrivateWorldPreparationBuildResponse> buildResponse)
         throws Exception {
       Files.createDirectories(directory);
-      var pki =
-          LoopbackMtlsTestPki.create(
-              directory,
-              "Private World source test CA",
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "world",
-                  "spiffe://firemud/ns/" + namespace + "/sa/world-management-service",
-                  false),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "gs", "spiffe://firemud/ns/" + namespace + "/sa/game-session-service", true),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "wrong-service",
-                  "spiffe://firemud/ns/" + namespace + "/sa/account-service",
-                  true),
-              new LoopbackMtlsTestPki.IdentitySpec(
-                  "wrong-namespace", "spiffe://firemud/ns/other/sa/game-session-service", true));
+      var pki = pkiForNamespace(directory, namespace);
       var handler =
           new PrivateWorldPreparationReadServiceGrpc.PrivateWorldPreparationReadServiceImplBase() {
             @Override
@@ -347,9 +354,9 @@ class WorldPrivatePreparationSourceClientMtlsTest {
     var policy =
         RealmEntryPolicy.parse(
             """
-        {"schemaVersion":1,"worldSlug":"world","worldDisplayName":"World","realmSlug":"private",
-         "realmDisplayName":"Private","visible":true,"publicProduction":false,"stateScope":"ISOLATED","entryPolicy":"PRESEEDED_ONLY"}
-        """,
+            {"schemaVersion":1,"worldSlug":"world","worldDisplayName":"World","realmSlug":"private",
+             "realmDisplayName":"Private","visible":true,"publicProduction":false,"stateScope":"ISOLATED","entryPolicy":"PRESEEDED_ONLY"}
+            """,
             JsonMapper.builder().build());
     var source =
         new Source(

@@ -67,13 +67,12 @@ class GameAuthoredWorldSourceDeliveryWorkerTest {
 
   @Test
   void invalidPollingBoundsFailBeforeTheWorkerCanStart() {
-    assertThatThrownBy(
-            () ->
-                new GameAuthoredWorldSourceDeliveryWorker(
-                    mock(GameAuthoredWorldSourceDeliveryRepository.class),
-                    mock(GameAuthoredWorldSourceDeliveryService.class),
-                    GameAuthoredWorldSourceDeliveryRepository.MAX_PENDING_BATCH_SIZE + 1,
-                    NAMESPACE))
+    assertThatThrownBy(() ->
+            new GameAuthoredWorldSourceDeliveryWorker(
+                mock(GameAuthoredWorldSourceDeliveryRepository.class),
+                mock(GameAuthoredWorldSourceDeliveryService.class),
+                GameAuthoredWorldSourceDeliveryRepository.MAX_PENDING_BATCH_SIZE + 1,
+                NAMESPACE))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("batch size");
   }
@@ -108,14 +107,13 @@ class GameAuthoredWorldSourceDeliveryWorkerTest {
     CountDownLatch pageReadStarted = new CountDownLatch(1);
     CountDownLatch releasePageRead = new CountDownLatch(1);
     when(repository.readPending(NAMESPACE, null, 1))
-        .thenAnswer(
-            invocation -> {
-              pageReadStarted.countDown();
-              if (!releasePageRead.await(5, TimeUnit.SECONDS)) {
-                throw new IllegalStateException("test did not release the pending page read");
-              }
-              return List.of(claim);
-            });
+        .thenAnswer(invocation -> {
+          pageReadStarted.countDown();
+          if (!releasePageRead.await(5, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("test did not release the pending page read");
+          }
+          return List.of(claim);
+        });
     GameAuthoredWorldSourceDeliveryWorker worker =
         new GameAuthoredWorldSourceDeliveryWorker(repository, deliveryService, 1, NAMESPACE);
     ExecutorService executor = Executors.newSingleThreadExecutor();

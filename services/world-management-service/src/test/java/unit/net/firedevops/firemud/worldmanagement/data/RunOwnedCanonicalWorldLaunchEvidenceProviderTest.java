@@ -78,29 +78,23 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
         RunOwnedCanonicalWorldLaunchEvidenceTestFixtures.create();
     assertThatThrownBy(() -> withControlledPeer(null, null, evidence::requireFixedGameSessionPeer))
         .isInstanceOf(SecurityException.class);
-    assertThatThrownBy(
-            () ->
-                withControlledPeer(
-                    peer("dev", "game-session-service"),
-                    null,
-                    evidence::requireFixedGameSessionPeer))
+    assertThatThrownBy(() ->
+            withControlledPeer(
+                peer("dev", "game-session-service"), null, evidence::requireFixedGameSessionPeer))
         .isInstanceOf(SecurityException.class);
     for (GrpcPeerIdentity wrongPeer :
         new GrpcPeerIdentity[] {
           peer("dev", "world-management-service"), peer("other", "game-session-service")
         }) {
-      assertThatThrownBy(
-              () ->
-                  withControlledPeer(
-                      wrongPeer, "a".repeat(64), evidence::requireFixedGameSessionPeer))
+      assertThatThrownBy(() ->
+              withControlledPeer(wrongPeer, "a".repeat(64), evidence::requireFixedGameSessionPeer))
           .isInstanceOf(SecurityException.class);
     }
-    assertThatThrownBy(
-            () ->
-                withControlledPeer(
-                    peer("dev", "game-session-service"),
-                    "d".repeat(64),
-                    evidence::requireFixedGameSessionPeer))
+    assertThatThrownBy(() ->
+            withControlledPeer(
+                peer("dev", "game-session-service"),
+                "d".repeat(64),
+                evidence::requireFixedGameSessionPeer))
         .isInstanceOf(SecurityException.class);
     withControlledPeer(
         peer("dev", "game-session-service"),
@@ -188,11 +182,10 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
             .CanonicalGameInstanceLaunchAssociationReadGrpcCodec.toFixtureResponse(original);
     for (var status : java.util.List.of("RUNNING", "STOPPED")) {
       var changed = response.toBuilder().setCurrentGameInstanceStatus(status).build();
-      assertThatThrownBy(
-              () ->
-                  net.firedevops.firemud.common.gamesession
-                      .CanonicalGameInstanceLaunchAssociationReadGrpcCodec.fromFixtureResponse(
-                      original.request(), changed))
+      assertThatThrownBy(() ->
+              net.firedevops.firemud.common.gamesession
+                  .CanonicalGameInstanceLaunchAssociationReadGrpcCodec.fromFixtureResponse(
+                  original.request(), changed))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Fixture launch association read requires the current STARTING snapshot");
     }
@@ -389,7 +382,8 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
         new Status.Code[] {Status.Code.UNAVAILABLE, Status.Code.DEADLINE_EXCEEDED}) {
       ProviderFixture fixture = providerFixture();
       GameDesignClient gameDesignClient = mock(GameDesignClient.class);
-      StatusRuntimeException failure = Status.fromCode(code).asRuntimeException();
+      StatusRuntimeException failure =
+          Status.fromCode(code).withDescription("synthetic owner detail").asRuntimeException();
       when(gameDesignClient.getLaunchDescriptor(any())).thenThrow(failure);
       RunOwnedCanonicalWorldLaunchEvidenceProvider.GameSessionFixtureClientFactory factory = mock();
       RunOwnedCanonicalWorldLaunchEvidenceProvider provider =
@@ -402,7 +396,16 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
               factory);
 
       try (PeerContext ignored = fixture.attachGameSessionPeer()) {
-        assertThatThrownBy(provider::requireAuthenticatedEvidence).isSameAs(failure);
+        assertThatThrownBy(provider::requireAuthenticatedEvidence)
+            .isInstanceOfSatisfying(
+                RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException
+                    .class,
+                unavailable -> {
+                  assertThat(unavailable.code()).isEqualTo(code);
+                  assertThat(unavailable.getCause()).isNull();
+                  assertThat(unavailable.getMessage())
+                      .isEqualTo("World fixture owner read temporarily unavailable");
+                });
       }
 
       verify(gameDesignClient).getLaunchDescriptor(any());
@@ -417,7 +420,8 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
       ProviderFixture fixture = providerFixture();
       GameDesignClient gameDesignClient = mockDescriptorReader(fixture.evidence());
       CanonicalGameInstanceLaunchAssociationClient fixtureClient = mock();
-      StatusRuntimeException failure = Status.fromCode(code).asRuntimeException();
+      StatusRuntimeException failure =
+          Status.fromCode(code).withDescription("synthetic owner detail").asRuntimeException();
       when(fixtureClient.readFixture(any(), anyString())).thenThrow(failure);
       RunOwnedCanonicalWorldLaunchEvidenceProvider.GameSessionFixtureClientFactory factory = mock();
       when(factory.create(any(), any(), any(), anyString())).thenReturn(fixtureClient);
@@ -431,7 +435,16 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
               factory);
 
       try (PeerContext ignored = fixture.attachGameSessionPeer()) {
-        assertThatThrownBy(provider::requireAuthenticatedEvidence).isSameAs(failure);
+        assertThatThrownBy(provider::requireAuthenticatedEvidence)
+            .isInstanceOfSatisfying(
+                RunOwnedCanonicalWorldLaunchEvidenceProvider.RetryableFixtureOwnerReadException
+                    .class,
+                unavailable -> {
+                  assertThat(unavailable.code()).isEqualTo(code);
+                  assertThat(unavailable.getCause()).isNull();
+                  assertThat(unavailable.getMessage())
+                      .isEqualTo("World fixture owner read temporarily unavailable");
+                });
       } finally {
         provider.closeGameSessionFixtureClient();
       }
@@ -811,8 +824,8 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
   private static String capabilityJson(
       RunOwnedInitialAdmissionFixtureWireCodec.Capability capability) {
     return """
-        {"schema":"%s","runId":"%s","composeProjectName":"%s","operationId":"%s","tenantId":%d,"gameTemplateId":%d,"ownerAccountId":%d,"worldSlug":"%s","worldDisplayName":"%s","realmSlug":"%s","realmDisplayName":"%s","visible":%s,"publicProductionRealm":%s,"requiresCharacterSelection":%s,"stateScope":"%s","characterCreationPolicy":"%s","gameSessionLeafSha256":"%s","gameSessionUriSan":"%s","caCertificateSha256":"%s","worldManagementUriSan":"%s","worldManagementLeafSha256":"%s","claimDigest":"%s"}%n\
-        """
+    {"schema":"%s","runId":"%s","composeProjectName":"%s","operationId":"%s","tenantId":%d,"gameTemplateId":%d,"ownerAccountId":%d,"worldSlug":"%s","worldDisplayName":"%s","realmSlug":"%s","realmDisplayName":"%s","visible":%s,"publicProductionRealm":%s,"requiresCharacterSelection":%s,"stateScope":"%s","characterCreationPolicy":"%s","gameSessionLeafSha256":"%s","gameSessionUriSan":"%s","caCertificateSha256":"%s","worldManagementUriSan":"%s","worldManagementLeafSha256":"%s","claimDigest":"%s"}%n\
+    """
         .formatted(
             capability.schema(),
             capability.runId(),
@@ -845,8 +858,8 @@ class RunOwnedCanonicalWorldLaunchEvidenceProviderTest {
     var launch = receipt.launchReadEvidence();
     var seal = receipt.fixturePolicySeal();
     return """
-        {"schema":"%s","runId":"%s","composeProjectName":"%s","fixtureOperationId":"%s","ownerService":"%s","gameSessionUriSan":"%s","gameSessionLeafSha256":"%s","caCertificateSha256":"%s","worldManagementUriSan":"%s","worldManagementLeafSha256":"%s","sourceEvidence":{"schemaVersion":%d,"targetNamespace":"%s","registrationRequestId":"%s","operationId":"%s","requestDigest":"%s","canonicalTenantId":"%s","tenantSlug":"%s","worldSlug":"%s","worldDisplayName":"%s","sourceGameRowId":%d,"sourceGameTenantKey":"%s","provenanceKind":"%s","evidenceDigest":"%s"},"launchReadEvidence":{"schema":"%s","gameTemplateId":%d,"publishedReleaseBundleBase64":"%s","versionAssetArtifactStateBase64":"%s","versionStateBase64":"%s","launchDescriptorBase64":"%s"},"creationEvidence":{"schemaVersion":%d,"targetNamespace":"%s","creationRequestId":"%s","operationId":"%s","requestDigest":"%s","canonicalTenantId":"%s","sourceGameRowId":%d,"sourceGameTenantKey":"%s","provenanceKind":"%s","evidenceDigest":"%s"},"fixturePolicySeal":{"schema":"%s","ownerService":"%s","operationId":"%s","requestDigest":"%s","evidenceDigest":"%s"}}%n\
-        """
+    {"schema":"%s","runId":"%s","composeProjectName":"%s","fixtureOperationId":"%s","ownerService":"%s","gameSessionUriSan":"%s","gameSessionLeafSha256":"%s","caCertificateSha256":"%s","worldManagementUriSan":"%s","worldManagementLeafSha256":"%s","sourceEvidence":{"schemaVersion":%d,"targetNamespace":"%s","registrationRequestId":"%s","operationId":"%s","requestDigest":"%s","canonicalTenantId":"%s","tenantSlug":"%s","worldSlug":"%s","worldDisplayName":"%s","sourceGameRowId":%d,"sourceGameTenantKey":"%s","provenanceKind":"%s","evidenceDigest":"%s"},"launchReadEvidence":{"schema":"%s","gameTemplateId":%d,"publishedReleaseBundleBase64":"%s","versionAssetArtifactStateBase64":"%s","versionStateBase64":"%s","launchDescriptorBase64":"%s"},"creationEvidence":{"schemaVersion":%d,"targetNamespace":"%s","creationRequestId":"%s","operationId":"%s","requestDigest":"%s","canonicalTenantId":"%s","sourceGameRowId":%d,"sourceGameTenantKey":"%s","provenanceKind":"%s","evidenceDigest":"%s"},"fixturePolicySeal":{"schema":"%s","ownerService":"%s","operationId":"%s","requestDigest":"%s","evidenceDigest":"%s"}}%n\
+    """
         .formatted(
             receipt.schema(),
             receipt.runId(),

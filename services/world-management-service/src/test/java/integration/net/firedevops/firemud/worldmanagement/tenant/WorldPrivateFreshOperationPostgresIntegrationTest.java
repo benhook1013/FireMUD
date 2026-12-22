@@ -90,22 +90,20 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
           f.dsl
               .fetchSingle("SELECT original_operation_bytes FROM world_private_fresh_operation")
               .get(0, byte[].class);
-      assertThatThrownBy(
-              () ->
-                  f.dsl.fetchValue(
-                      "SELECT world_private_fresh_intent(?,?,?)",
-                      changedJson,
-                      hash(changedJson.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
-                      originalOperation))
+      assertThatThrownBy(() ->
+              f.dsl.fetchValue(
+                  "SELECT world_private_fresh_intent(?,?,?)",
+                  changedJson,
+                  hash(changedJson.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                  originalOperation))
           .hasMessageContaining("different exact original inputs");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.fetchValue(
-                      "SELECT world_private_fresh_intent(?,?,?)",
-                      prepared.inputJson(),
-                      prepared.inputDigest(),
-                      "substituted original operation"
-                          .getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+      assertThatThrownBy(() ->
+              f.dsl.fetchValue(
+                  "SELECT world_private_fresh_intent(?,?,?)",
+                  prepared.inputJson(),
+                  prepared.inputDigest(),
+                  "substituted original operation"
+                      .getBytes(java.nio.charset.StandardCharsets.UTF_8)))
           .hasMessageContaining("different exact original inputs");
       assertThat(f.rows()).isEqualTo(originalRows);
       assertThat(f.owner().read(prepared.operationId())).contains(terminal);
@@ -138,21 +136,25 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       assertThat(
               f.dsl
                   .fetchSingle(
-                      "SELECT graph_bytes=(SELECT graph_bytes FROM world_canonical_frozen_topology f WHERE f.capture_id=o.capture_id) FROM world_private_fresh_operation o")
+                      "SELECT graph_bytes=(SELECT graph_bytes FROM world_canonical_frozen_topology"
+                          + " f WHERE f.capture_id=o.capture_id) FROM world_private_fresh_operation"
+                          + " o")
                   .get(0, Boolean.class))
           .isTrue();
       assertThat(
               f.dsl
                   .fetchSingle(
-                      "SELECT count(*) FROM world_canonical_instance_topology_identity t JOIN world_private_instance_association a ON a.operation_id=t.private_fresh_operation_id AND a.world_instance_id=t.world_instance_id")
+                      "SELECT count(*) FROM world_canonical_instance_topology_identity t JOIN"
+                          + " world_private_instance_association a ON"
+                          + " a.operation_id=t.private_fresh_operation_id AND"
+                          + " a.world_instance_id=t.world_instance_id")
                   .get(0, Long.class))
           .isEqualTo(5);
       assertThatThrownBy(() -> owner.abort(prepared))
           .hasMessageContaining("different terminal outcome");
-      assertThatThrownBy(
-              () ->
-                  f.dsl.execute(
-                      "UPDATE world_instance SET status='ACTIVE',lifecycle_epoch=2,row_version=1"))
+      assertThatThrownBy(() ->
+              f.dsl.execute(
+                  "UPDATE world_instance SET status='ACTIVE',lifecycle_epoch=2,row_version=1"))
           .isInstanceOf(RuntimeException.class);
       assertThatThrownBy(() -> f.dsl.execute("UPDATE room_instance SET name='foreign'"))
           .hasMessageContaining("no exact transaction execution manifest");
@@ -197,33 +199,41 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       var history =
           f.dsl
               .fetch(
-                  "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM flyway_schema_history_world_management_service h ORDER BY installed_rank")
+                  "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM"
+                      + " flyway_schema_history_world_management_service h ORDER BY installed_rank")
               .getValues(0, String.class);
       var epochs =
           f.dsl
               .fetch(
-                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
+                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM"
+                      + " world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
               .getValues(0, String.class);
       var snapshots =
           f.dsl
               .fetch(
-                  "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
+                  "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM"
+                      + " world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
               .getValues(0, String.class);
-      migration(f.dataSource, f.schema, null).migrate();
+      var upgraded = migration(f.dataSource, f.schema, null);
+      upgraded.migrate();
+      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1078");
       assertThat(f.rows()).isEqualTo(rows);
       assertAppendedMigrationHistory(
-          f.dsl, history, "1050", "1070", "1071", "1072", "1073", "1074", "1075", "1076", "1077",
-          "1078");
+          f.dsl, history, "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
+          "1070.6", "1071", "1072", "1073", "1074", "1075", "1076", "1078");
       assertThat(
               f.dsl
                   .fetch(
-                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e WHERE catalog_epoch<=4 ORDER BY catalog_epoch")
+                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM"
+                          + " world_runtime_family_catalog_epoch e WHERE catalog_epoch<=4 ORDER BY"
+                          + " catalog_epoch")
                   .getValues(0, String.class))
           .isEqualTo(epochs);
       assertThat(
               f.dsl
                   .fetch(
-                      "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
+                      "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM"
+                          + " world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
                   .getValues(0, String.class))
           .isEqualTo(snapshots);
       assertThat(f.owner().read(input.operationId())).contains(aborted);
@@ -335,19 +345,17 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       input.put("zoneCount", 1);
       input.put("roomCount", 1);
       input.put("exitCount", 0);
-      assertThatThrownBy(
-              () ->
-                  f.dsl.fetchValue(
-                      "SELECT world_private_fresh_assert_inputs(?::JSONB)",
-                      JSON.writeValueAsString(input)))
+      assertThatThrownBy(() ->
+              f.dsl.fetchValue(
+                  "SELECT world_private_fresh_assert_inputs(?::JSONB)",
+                  JSON.writeValueAsString(input)))
           .hasMessageContaining("nonpublic generation-one FRESH target required");
       input.put("forkExpiresAt", Instant.now().plusSeconds(600).toString());
       input.put("publicProduction", true);
-      assertThatThrownBy(
-              () ->
-                  f.dsl.fetchValue(
-                      "SELECT world_private_fresh_assert_inputs(?::JSONB)",
-                      JSON.writeValueAsString(input)))
+      assertThatThrownBy(() ->
+              f.dsl.fetchValue(
+                  "SELECT world_private_fresh_assert_inputs(?::JSONB)",
+                  JSON.writeValueAsString(input)))
           .hasMessageContaining("nonpublic generation-one FRESH target required");
       assertThat(f.count("world_instance")).isZero();
     }
@@ -361,41 +369,47 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       var old =
           f.dsl
               .fetch(
-                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
+                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM"
+                      + " world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
               .getValues(0, String.class);
       var snapshots =
           f.dsl
               .fetch(
-                  "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
+                  "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM"
+                      + " world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
               .getValues(0, String.class);
       var history =
           f.dsl
               .fetch(
-                  "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM flyway_schema_history_world_management_service h ORDER BY installed_rank")
+                  "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM"
+                      + " flyway_schema_history_world_management_service h ORDER BY installed_rank")
               .getValues(0, String.class);
       migration(f.dataSource, f.schema, null).migrate();
       assertThat(
               f.dsl
                   .fetch(
-                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e WHERE catalog_epoch<=3 ORDER BY catalog_epoch")
+                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM"
+                          + " world_runtime_family_catalog_epoch e WHERE catalog_epoch<=3 ORDER BY"
+                          + " catalog_epoch")
                   .getValues(0, String.class))
           .isEqualTo(old);
       assertThat(
               f.dsl
                   .fetch(
-                      "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
+                      "SELECT to_jsonb(s)::TEXT||':'||xmin::TEXT value FROM"
+                          + " world_runtime_family_catalog_snapshot s ORDER BY read_request_id")
                   .getValues(0, String.class))
           .isEqualTo(snapshots);
       assertAppendedMigrationHistory(
-          f.dsl, history, "1049", "1050", "1070", "1071", "1072", "1073", "1074", "1075", "1076",
-          "1077", "1078");
+          f.dsl, history, "1049", "1050", "1070", "1070.1", "1070.2", "1070.3", "1070.4", "1070.5",
+          "1070.6", "1071", "1072", "1073", "1074", "1075", "1076", "1078");
       assertThatThrownBy(() -> oldOwner.readExact(oldSnapshot.request()))
           .isInstanceOf(WorldRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       var catalog =
           new WorldRuntimeFamilyCatalogRepository(f.dsl, f.manager, f.schema, NS)
               .read(new WorldRuntimeFamilyCatalog.Request(UUID.randomUUID(), NS))
               .catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(14);
+      assertThat(catalog.catalogEpoch()).isEqualTo(19);
       assertThat(catalog.families())
           .extracting(WorldRuntimeFamilyCatalog.Family::familyId)
           .contains(
@@ -406,7 +420,9 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       assertThat(
               f.dsl
                   .fetchSingle(
-                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=14")
+                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM"
+                          + " world_runtime_family_catalog_epoch WHERE catalog_epoch=?",
+                      catalog.catalogEpoch())
                   .get(0, Boolean.class))
           .isTrue();
       assertThat(f.count("world_private_fresh_operation")).isZero();
@@ -597,7 +613,8 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
     member.put("ownership", "RUNTIME_OWNER");
     var current =
         dsl.fetchSingle(
-            "SELECT catalog_epoch,catalog_digest,catalog_bytes FROM world_runtime_family_catalog_epoch ORDER BY catalog_epoch DESC LIMIT 1");
+            "SELECT catalog_epoch,catalog_digest,catalog_bytes FROM"
+                + " world_runtime_family_catalog_epoch ORDER BY catalog_epoch DESC LIMIT 1");
     var catalogSource = member.putArray("catalogSources").addObject();
     catalogSource.put("sourceId", "world-sql");
     catalogSource.put("contract", "world-runtime-family-catalog/v1");
@@ -758,11 +775,15 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
 
     List<String> rows() {
       return dsl.fetch(
-              "SELECT value FROM (SELECT 'operation:'||to_jsonb(o)::TEXT||':'||xmin::TEXT value FROM world_private_fresh_operation o"
-                  + " UNION ALL SELECT 'terminal:'||to_jsonb(t)::TEXT||':'||xmin::TEXT FROM world_private_fresh_terminal t"
-                  + " UNION ALL SELECT 'world:'||to_jsonb(w)::TEXT||':'||xmin::TEXT FROM world_instance w"
-                  + " UNION ALL SELECT 'association:'||to_jsonb(a)::TEXT||':'||xmin::TEXT FROM world_private_instance_association a"
-                  + " UNION ALL SELECT 'topology:'||to_jsonb(i)::TEXT||':'||xmin::TEXT FROM world_canonical_instance_topology_identity i) s ORDER BY value")
+              "SELECT value FROM (SELECT 'operation:'||to_jsonb(o)::TEXT||':'||xmin::TEXT value"
+                  + " FROM world_private_fresh_operation o UNION ALL SELECT"
+                  + " 'terminal:'||to_jsonb(t)::TEXT||':'||xmin::TEXT FROM"
+                  + " world_private_fresh_terminal t UNION ALL SELECT"
+                  + " 'world:'||to_jsonb(w)::TEXT||':'||xmin::TEXT FROM world_instance w UNION ALL"
+                  + " SELECT 'association:'||to_jsonb(a)::TEXT||':'||xmin::TEXT FROM"
+                  + " world_private_instance_association a UNION ALL SELECT"
+                  + " 'topology:'||to_jsonb(i)::TEXT||':'||xmin::TEXT FROM"
+                  + " world_canonical_instance_topology_identity i) s ORDER BY value")
           .getValues(0, String.class);
     }
 

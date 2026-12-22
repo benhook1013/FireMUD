@@ -50,54 +50,52 @@ public final class WorldCanonicalPlayerAdmissionHoldRepository {
       WorldCanonicalPlayerAdmissionHoldEvidence.Request request) {
     requireBoundary(request);
     return Objects.requireNonNull(
-        writeTransaction.execute(
-            status -> {
-              requireActualTransaction(false, "read committed");
-              Record previous = findOriginal(request);
-              if (previous != null) return retained(previous, request);
+        writeTransaction.execute(status -> {
+          requireActualTransaction(false, "read committed");
+          Record previous = findOriginal(request);
+          if (previous != null) return retained(previous, request);
 
-              var association =
-                  associations
-                      .readOwnerAssociationInActivationTransaction(
-                          request.canonicalGameInstanceId())
-                      .orElseThrow(() -> denied("Canonical World instance association is missing"));
-              var selector = selector(association, request.attemptId());
-              request.requireExactWorldSelector(selector);
-              var current =
-                  lifecycles
-                      .readForActivationInOwnerTransaction(selector)
-                      .orElseThrow(() -> denied("Canonical World lifecycle source is unavailable"));
-              request.requireExactActiveWorld(current);
+          var association =
+              associations
+                  .readOwnerAssociationInActivationTransaction(request.canonicalGameInstanceId())
+                  .orElseThrow(() -> denied("Canonical World instance association is missing"));
+          var selector = selector(association, request.attemptId());
+          request.requireExactWorldSelector(selector);
+          var current =
+              lifecycles
+                  .readForActivationInOwnerTransaction(selector)
+                  .orElseThrow(() -> denied("Canonical World lifecycle source is unavailable"));
+          request.requireExactActiveWorld(current);
 
-              // Another exact retry may have inserted while this transaction waited on the row.
-              previous = findOriginal(request);
-              if (previous != null) return retained(previous, request);
-              UUID id = UUID.randomUUID();
-              UUID fence = UUID.randomUUID();
-              dsl.execute(
-                  "INSERT INTO world_canonical_player_admission_hold "
-                      + "(hold_id,hold_fence,lease_id,attempt_id,lease_sha256,lease_bytes,"
-                      + "canonical_game_instance_id,world_instance_id,active_lifecycle_epoch,"
-                      + "active_row_version,world_evidence_bytes,diagnostic_expires_at_millis) "
-                      + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                  id,
-                  fence,
-                  request.leaseId(),
-                  request.attemptId(),
-                  request.lease().sha256(),
-                  request.lease().canonicalJson().getBytes(StandardCharsets.UTF_8),
-                  request.canonicalGameInstanceId(),
-                  association.worldInstanceId(),
-                  current.lifecycleEpoch(),
-                  current.rowVersion(),
-                  current.canonicalBytes(),
-                  Long.parseLong((String) request.lease().carrier().get("expiresAt")));
-              var result = retained(Objects.requireNonNull(findOriginal(request)), request);
-              if (!id.equals(result.holdId()) || !fence.equals(result.holdFence())) {
-                throw denied("New hold readback differs from allocated identity");
-              }
-              return result;
-            }));
+          // Another exact retry may have inserted while this transaction waited on the row.
+          previous = findOriginal(request);
+          if (previous != null) return retained(previous, request);
+          UUID id = UUID.randomUUID();
+          UUID fence = UUID.randomUUID();
+          dsl.execute(
+              "INSERT INTO world_canonical_player_admission_hold "
+                  + "(hold_id,hold_fence,lease_id,attempt_id,lease_sha256,lease_bytes,"
+                  + "canonical_game_instance_id,world_instance_id,active_lifecycle_epoch,"
+                  + "active_row_version,world_evidence_bytes,diagnostic_expires_at_millis) "
+                  + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+              id,
+              fence,
+              request.leaseId(),
+              request.attemptId(),
+              request.lease().sha256(),
+              request.lease().canonicalJson().getBytes(StandardCharsets.UTF_8),
+              request.canonicalGameInstanceId(),
+              association.worldInstanceId(),
+              current.lifecycleEpoch(),
+              current.rowVersion(),
+              current.canonicalBytes(),
+              Long.parseLong((String) request.lease().carrier().get("expiresAt")));
+          var result = retained(Objects.requireNonNull(findOriginal(request)), request);
+          if (!id.equals(result.holdId()) || !fence.equals(result.holdFence())) {
+            throw denied("New hold readback differs from allocated identity");
+          }
+          return result;
+        }));
   }
 
   /** Exact durable retained identity; absence is UNKNOWN, never an abort or release result. */
@@ -105,12 +103,11 @@ public final class WorldCanonicalPlayerAdmissionHoldRepository {
       WorldCanonicalPlayerAdmissionHoldEvidence.Request request) {
     requireBoundary(request);
     return Optional.ofNullable(
-        readTransaction.execute(
-            status -> {
-              requireActualTransaction(true, "repeatable read");
-              Record row = findOriginal(request);
-              return row == null ? null : retained(row, request);
-            }));
+        readTransaction.execute(status -> {
+          requireActualTransaction(true, "repeatable read");
+          Record row = findOriginal(request);
+          return row == null ? null : retained(row, request);
+        }));
   }
 
   private void requireBoundary(WorldCanonicalPlayerAdmissionHoldEvidence.Request request) {

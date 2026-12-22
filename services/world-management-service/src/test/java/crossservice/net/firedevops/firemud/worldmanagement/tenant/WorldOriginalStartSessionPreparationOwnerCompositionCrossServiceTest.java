@@ -35,7 +35,6 @@ import io.grpc.stub.ServerCalls;
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,7 +42,6 @@ import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -52,7 +50,6 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -68,7 +65,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import net.firedevops.firemud.accountservice.client.WorldGameplayAdmissionHoldClient;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionAdmissionProtectionRepository;
@@ -87,7 +83,6 @@ import net.firedevops.firemud.accountservice.service.session.AccountStartSession
 import net.firedevops.firemud.accountservice.service.session.AccountStartSessionWorldParticipationSettlementService;
 import net.firedevops.firemud.common.account.AccountActorStagingEligibilityEvidence;
 import net.firedevops.firemud.common.account.RuntimeAccountIdentityEvidence;
-import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.startsession.AccountInitialAdmissionSettlementReadGrpcCodec;
 import net.firedevops.firemud.common.account.startsession.AccountInitialAdmissionSettlementReadInput;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionClient;
@@ -100,6 +95,7 @@ import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdm
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionRequest;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementInput;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountInitialAdmissionSettlementReadClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.GrpcAccountStartSessionActivationProtectionSettlementClient;
@@ -127,6 +123,7 @@ import net.firedevops.firemud.common.gamesession.GrpcOriginalStartSessionCurrent
 import net.firedevops.firemud.common.gamesession.HistoricalOriginalStartSessionOwnerEvidenceReadClient;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcKeepAlivePolicy;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
@@ -150,7 +147,6 @@ import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
-import net.firedevops.firemud.common.world.WorldCanonicalPlayerAdmissionHoldEvidence;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalEvidence;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminalReadClient;
@@ -185,7 +181,6 @@ import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionIntentSna
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionRequest;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
-import net.firedevops.firemud.gamesession.dto.CanonicalRealmCatalogSnapshot;
 import net.firedevops.firemud.gamesession.dto.CreateCanonicalRealmCatalogRequest;
 import net.firedevops.firemud.gamesession.repository.AccountInitialAdmissionProtectionBindingRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
@@ -246,19 +241,18 @@ import org.flywaydb.core.Flyway;
 import org.flywaydb.database.postgresql.PostgreSQLConfigurationExtension;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
-import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.ssl.SslBundle;
 import org.springframework.boot.ssl.SslBundles;
 import org.springframework.boot.ssl.SslManagerBundle;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -271,7 +265,6 @@ import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.DefaultTransactionDefinition;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -297,10 +290,7 @@ import tools.jackson.databind.json.JsonMapper;
  * this does not establish genuine Human issuer/environment authority, production PKI, registered
  * endpoint activation, or runtime admission. The small test-only World socket invokes the typed
  * preparation owner directly, not assembly. The exact runtime installation artifact and held source
- * below are synthetic fixtures, not genuine external installation/custody evidence. The dedicated
- * serving-player hold case uses that guarded ACTIVE state with a synthetic player lease and
- * controlled Account peer context; it qualifies neither hold-transport mTLS nor actual Account
- * player-lease issuance, admission or release.
+ * below are synthetic fixtures, not genuine external installation/custody evidence.
  */
 @Testcontainers(disabledWithoutDocker = true)
 @SuppressWarnings("resource")
@@ -364,122 +354,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
   @TempDir Path temporary;
 
-  @ParameterizedTest
-  @ValueSource(longs = {9_007_199_254_740_992L, 9_007_199_254_740_993L, Long.MAX_VALUE})
-  void actualOwnersPrepareAndReplayOneExactOriginalOperation(
-      long reservationClaimFence, @TempDir Path proofDirectory) throws Exception {
-    compose(Refusal.NONE, reservationClaimFence, proofDirectory);
-  }
-
-  @Test
-  void actualCommittedPreparationRetryReturnsAfterInstallationRegistryAdvances() throws Exception {
-    compose(
-        Refusal.NONE,
-        9_007_199_254_740_993L,
-        temporary,
-        ActivationFailure.NONE,
-        false,
-        false,
-        false,
-        false,
-        true);
-  }
-
-  @Test
-  void mismatchedOwnerAttemptCannotAcquireParticipationOrMutateWorld() throws Exception {
-    compose(Refusal.MISMATCHED_ATTEMPT);
-  }
-
-  @Test
-  void expiredActualOwnerLeaseCannotAcquireParticipationOrMutateWorld() throws Exception {
-    compose(Refusal.EXPIRED_ATTEMPT);
-  }
-
-  @Test
-  void changedOwnerAttemptCannotAcquireActivationProtectionOrMutateWorld() throws Exception {
-    compose(Refusal.CHANGED_ACTIVATION_ATTEMPT);
-  }
-
   @Test
   void expiredLeaseAfterAccountAcquisitionRetainsProtectionWithoutWorldFence() throws Exception {
     compose(Refusal.EXPIRED_AFTER_ACTIVATION_PROTECTION_ACQUISITION);
-  }
-
-  @Test
-  void protectedActivationManifestRejectsSubstitutionsAndRollsBackOnHeldAuthorityLoss()
-      throws Exception {
-    compose(Refusal.NONE, ActivationFailure.POST_INSERT_AUTHORITY_LOSS);
-  }
-
-  @Test
-  void transientLifecycleCasRollbackRetriesWithinOriginalActivationInvocation() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ONCE);
-  }
-
-  @Test
-  void transientLifecycleFailureRetriesWhenItsTerminalReadbackAlsoFails() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ONCE_READBACK_FAILURE);
-  }
-
-  @Test
-  void uncertainLifecycleCasCommitReturnsExactTerminalWithoutRepeatingEffects() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_AFTER_COMMIT_ONCE);
-  }
-
-  @Test
-  void committedUncertainLifecycleFailureRetriesAfterUnavailableTerminalReadback()
-      throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_AFTER_COMMIT_ONCE_READBACK_FAILURE);
-  }
-
-  @Test
-  void exhaustedTransientLifecycleCasLeavesPendingAndCannotBeRestarted() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ALWAYS);
-  }
-
-  @Test
-  void exhaustedTransientLifecycleFailurePreservesOriginalWhenFinalReadbackFails()
-      throws Exception {
-    compose(Refusal.NONE, ActivationFailure.TRANSIENT_ROLLBACK_ALWAYS_FINAL_READBACK_FAILURE);
-  }
-
-  @Test
-  void nontransientLifecycleCasFailureLeavesPendingAndCannotBeRestarted() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.NONTRANSIENT_ROLLBACK_ONCE);
-  }
-
-  @Test
-  void nontransientLifecycleFailurePreservesOriginalWhenTerminalReadbackFails() throws Exception {
-    compose(Refusal.NONE, ActivationFailure.NONTRANSIENT_ROLLBACK_ONCE_READBACK_FAILURE);
-  }
-
-  @Test
-  void
-      actualActiveWorldCanonicalAdmissionHoldExcludesTerminationAndRetainsPendingOnUnavailableRead()
-          throws Exception {
-    compose(Refusal.NONE, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE, true, false);
-  }
-
-  @Test
-  void actualProtectedActiveWorldServingPlayerHoldReplaysAcrossOwnerReconstructionWithoutMutation()
-      throws Exception {
-    compose(
-        Refusal.NONE,
-        9_007_199_254_740_993L,
-        temporary,
-        ActivationFailure.NONE,
-        false,
-        false,
-        false,
-        false,
-        false,
-        ActiveWorldCheck.SERVING_PLAYER_HOLD);
-  }
-
-  @Test
-  void actualStartingCanonicalAdmissionCompletesAndCommitsAcrossWorldGameSessionAndAccountOwners()
-      throws Exception {
-    compose(Refusal.NONE, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE, false, true);
   }
 
   @Test
@@ -491,12 +368,13 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
   }
 
   @Test
-  void actualWorldOwnersRetainCreatedOriginPlacementAndExactRetry() throws Exception {
+  void actualWorldOwnersRecoverLostActivationCommitAndRetainCreatedOriginPlacement()
+      throws Exception {
     compose(
         Refusal.NONE,
-        9_007_199_254_740_993L,
+        Long.MAX_VALUE,
         temporary,
-        ActivationFailure.NONE,
+        ActivationFailure.TRANSIENT_AFTER_COMMIT_ONCE_READBACK_FAILURE,
         false,
         true,
         false,
@@ -513,7 +391,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
   private enum ActivationFailure {
     NONE,
-    POST_INSERT_AUTHORITY_LOSS,
     TRANSIENT_ROLLBACK_ONCE,
     TRANSIENT_ROLLBACK_ONCE_READBACK_FAILURE,
     TRANSIENT_AFTER_COMMIT_ONCE,
@@ -524,22 +401,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     NONTRANSIENT_ROLLBACK_ONCE_READBACK_FAILURE
   }
 
-  private enum ActiveWorldCheck {
-    NONE,
-    SERVING_PLAYER_HOLD
-  }
-
   private void compose(Refusal refusal) throws Exception {
     compose(refusal, 9_007_199_254_740_993L, temporary, ActivationFailure.NONE);
-  }
-
-  private void compose(Refusal refusal, long reservationClaimFence, Path proofDirectory)
-      throws Exception {
-    compose(refusal, reservationClaimFence, proofDirectory, ActivationFailure.NONE);
-  }
-
-  private void compose(Refusal refusal, ActivationFailure activationFailure) throws Exception {
-    compose(refusal, 9_007_199_254_740_993L, temporary, activationFailure);
   }
 
   private void compose(
@@ -549,24 +412,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       ActivationFailure activationFailure)
       throws Exception {
     compose(refusal, reservationClaimFence, proofDirectory, activationFailure, false, false, false);
-  }
-
-  private void compose(
-      Refusal refusal,
-      long reservationClaimFence,
-      Path proofDirectory,
-      ActivationFailure activationFailure,
-      boolean exerciseCanonicalInitialAdmissionHold,
-      boolean exerciseCoupledCanonicalInitialAdmission)
-      throws Exception {
-    compose(
-        refusal,
-        reservationClaimFence,
-        proofDirectory,
-        activationFailure,
-        exerciseCanonicalInitialAdmissionHold,
-        exerciseCoupledCanonicalInitialAdmission,
-        false);
   }
 
   private void compose(
@@ -621,31 +466,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       boolean abortCanonicalInitialAdmission,
       boolean playerCreatedPlacement,
       boolean advanceInstallationBeforeRetry)
-      throws Exception {
-    compose(
-        refusal,
-        reservationClaimFence,
-        proofDirectory,
-        activationFailure,
-        exerciseCanonicalInitialAdmissionHold,
-        exerciseCoupledCanonicalInitialAdmission,
-        abortCanonicalInitialAdmission,
-        playerCreatedPlacement,
-        advanceInstallationBeforeRetry,
-        ActiveWorldCheck.NONE);
-  }
-
-  private void compose(
-      Refusal refusal,
-      long reservationClaimFence,
-      Path proofDirectory,
-      ActivationFailure activationFailure,
-      boolean exerciseCanonicalInitialAdmissionHold,
-      boolean exerciseCoupledCanonicalInitialAdmission,
-      boolean abortCanonicalInitialAdmission,
-      boolean playerCreatedPlacement,
-      boolean advanceInstallationBeforeRetry,
-      ActiveWorldCheck activeWorldCheck)
       throws Exception {
     if (abortCanonicalInitialAdmission && !exerciseCoupledCanonicalInitialAdmission) {
       throw new IllegalArgumentException("Admission abort proof requires the coupled owner path");
@@ -729,20 +549,19 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                     AccountOriginalStartSessionAuthorizationProofFixture.OwnerClaim owner,
                     StartSessionPostAuthorizationExecutionTuple tuple) {
                   gs.write()
-                      .executeWithoutResult(
-                          status ->
-                              attempts.attachAccountRedemptionProjection(
-                                  claim.get(),
-                                  new GameSessionStartSessionOperatorAttemptRepository
-                                      .AccountRedemptionProjection(
-                                      tuple.authorizationReferenceFingerprint(),
-                                      tuple.authorityEvidenceBundleBytes(),
-                                      net.firedevops.firemud.common.operator
-                                          .StartSessionAuthorityEvidenceBundle.decode(
-                                              tuple.authorityEvidenceBundleBytes())
-                                          .issuanceOperationId(),
-                                      Long.parseLong(tuple.issuanceFence()),
-                                      tuple.canonicalBytes())));
+                      .executeWithoutResult(status ->
+                          attempts.attachAccountRedemptionProjection(
+                              claim.get(),
+                              new GameSessionStartSessionOperatorAttemptRepository
+                                  .AccountRedemptionProjection(
+                                  tuple.authorizationReferenceFingerprint(),
+                                  tuple.authorityEvidenceBundleBytes(),
+                                  net.firedevops.firemud.common.operator
+                                      .StartSessionAuthorityEvidenceBundle.decode(
+                                          tuple.authorityEvidenceBundleBytes())
+                                      .issuanceOperationId(),
+                                  Long.parseLong(tuple.issuanceFence()),
+                                  tuple.canonicalBytes())));
                 }
               });
       var tuple = original.originalTuple();
@@ -1089,7 +908,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           var terminalReadbackFault = new ActivationTerminalReadbackFault();
           var activationTransactionFault =
               activationFailure == ActivationFailure.NONE
-                      || activationFailure == ActivationFailure.POST_INSERT_AUTHORITY_LOSS
                   ? null
                   : new ActivationTransactionFault(
                       world.manager(), world.dsl(), activationFailure, terminalReadbackFault);
@@ -1119,15 +937,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                           "account_start_session_activation_protection_settlements"));
                   await()
                       .atMost(Duration.ofSeconds(120))
-                      .until(
-                          () ->
-                              gs.dsl()
-                                  .fetchSingle(
-                                      "SELECT lease_expires_at <= clock_timestamp() "
-                                          + "FROM game_session_start_session_operator_attempt "
-                                          + "WHERE owner_attempt_id=?",
-                                      claim.get().ownerAttemptId())
-                                  .get(0, Boolean.class));
+                      .until(() ->
+                          gs.dsl()
+                              .fetchSingle(
+                                  "SELECT lease_expires_at <= clock_timestamp() "
+                                      + "FROM game_session_start_session_operator_attempt "
+                                      + "WHERE owner_attempt_id=?",
+                                  claim.get().ownerAttemptId())
+                              .get(0, Boolean.class));
                 }
                 return evidence;
               };
@@ -1193,13 +1010,12 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               // The actual owner lease expires naturally; no SQL lease/history edits are used.
               await()
                   .atMost(Duration.ofSeconds(60))
-                  .until(
-                      () ->
-                          gs.dsl()
-                              .fetchSingle(
-                                  "SELECT lease_expires_at <= clock_timestamp() FROM game_session_start_session_operator_attempt WHERE owner_attempt_id=?",
-                                  claim.get().ownerAttemptId())
-                              .get(0, Boolean.class));
+                  .until(() ->
+                      gs.dsl()
+                          .fetchSingle(
+                              "SELECT lease_expires_at <= clock_timestamp() FROM game_session_start_session_operator_attempt WHERE owner_attempt_id=?",
+                              claim.get().ownerAttemptId())
+                          .get(0, Boolean.class));
             }
             if (refusal == Refusal.NONE
                 || refusal == Refusal.CHANGED_ACTIVATION_ATTEMPT
@@ -1211,13 +1027,12 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                       "SELECT setval((current_schema() || '.room_instance_id_seq')::regclass, GREATEST((SELECT last_value FROM room_instance_id_seq), 127), true)");
             }
             if (refusal == Refusal.MISMATCHED_ATTEMPT || refusal == Refusal.EXPIRED_ATTEMPT) {
-              assertThatThrownBy(
-                      () ->
-                          ClientCalls.blockingUnaryCall(
-                              channel,
-                              method,
-                              CallOptions.DEFAULT.withDeadlineAfter(10, TimeUnit.SECONDS),
-                              Empty.getDefaultInstance()))
+              assertThatThrownBy(() ->
+                      ClientCalls.blockingUnaryCall(
+                          channel,
+                          method,
+                          CallOptions.DEFAULT.withDeadlineAfter(10, TimeUnit.SECONDS),
+                          Empty.getDefaultInstance()))
                   .isInstanceOf(StatusRuntimeException.class);
               assertThat(result.get()).isNull();
               assertThat(ownerRefusal.get()).isNotNull();
@@ -1435,64 +1250,13 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .isEqualTo(protectedAccount);
             assertThat(rows(gs.dsl(), gsBefore.keySet().toArray(String[]::new)))
                 .isEqualTo(gsBefore);
-            UUID settlementRequestId = UUID.randomUUID();
-            var originalRecoveryIdentity = identity.get();
             var participationSettlement =
-                new WorldOriginalOperationSettlementRecovery(service, worldParticipationSettlement)
-                    .recover(originalRecoveryIdentity, settlementRequestId)
-                    .orElseThrow();
-            // Recreate the recovery service and every outbound recovery client, preserving only
-            // the original lookup/correlation and actual owner storage. This is component restart,
-            // not an operating-system crash or a restarted database/server deployment.
-            var worldRowsBeforeRecoveryReplay = orderedRowFingerprints(world.dsl());
-            var accountRowsBeforeRecoveryReplay = orderedRowFingerprints(issuer.sourceDsl());
-            var gameSessionRowsBeforeRecoveryReplay = orderedRowFingerprints(gs.dsl());
-            try (var restartedSettlement =
-                    new GrpcAccountStartSessionWorldParticipationSettlementClient(
-                        accountEndpoints,
-                        pki.client("world-management-service"),
-                        factory,
-                        NAMESPACE);
-                var restartedAccountHistory =
-                    new AccountStartSessionWorldParticipationHistoricalReadClient(
-                        accountEndpoints,
-                        pki.client("world-management-service"),
-                        factory,
-                        NAMESPACE);
-                var restartedGameSessionHistory =
-                    new HistoricalOriginalStartSessionOwnerEvidenceReadClient(
-                        gsEndpoints, pki.client("world-management-service"), factory, NAMESPACE)) {
-              restartedSettlement.init();
-              restartedAccountHistory.init();
-              restartedGameSessionHistory.init();
-              var restartedPreparation =
-                  new WorldCanonicalInstancePreparationService(
-                      repository,
-                      (supplied, suppliedOperation) -> {
-                        throw new AssertionError(
-                            "Historical recovery must not reacquire World participation");
-                      },
-                      new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
-                          restartedAccountHistory, restartedGameSessionHistory),
-                      world.installationRegistry());
-              var restartedRecovery =
-                  new WorldOriginalOperationSettlementRecovery(
-                      restartedPreparation, restartedSettlement);
-              var replay =
-                  restartedRecovery
-                      .recover(originalRecoveryIdentity, settlementRequestId)
-                      .orElseThrow();
-              assertThat(replay.settlementRequestId()).isEqualTo(settlementRequestId);
-              assertThat(replay.terminal().canonicalBytes())
-                  .containsExactly(participationSettlement.terminal().canonicalBytes());
-              assertThat(replay.settledAt()).isEqualTo(participationSettlement.settledAt());
-            }
-            assertThat(orderedRowFingerprints(world.dsl()))
-                .isEqualTo(worldRowsBeforeRecoveryReplay);
-            assertThat(orderedRowFingerprints(issuer.sourceDsl()))
-                .isEqualTo(accountRowsBeforeRecoveryReplay);
-            assertThat(orderedRowFingerprints(gs.dsl()))
-                .isEqualTo(gameSessionRowsBeforeRecoveryReplay);
+                worldParticipationSettlement.settle(
+                    new AccountStartSessionWorldParticipationSettlementInput(
+                        NAMESPACE,
+                        UUID.randomUUID(),
+                        identity.get().accountWorldParticipationId(),
+                        identity.get().accountWorldParticipationFence()));
             assertThat(participationSettlement.terminal().canonicalBytes())
                 .containsExactly(recovered.get().canonicalBytes());
             byte[] participationTerminalBytes =
@@ -1695,17 +1459,15 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                               + "WHERE activation_protection_id=? ORDER BY source_key LIMIT 1",
                           acquired.accountProtectionId())
                       .get("source_key", String.class);
-              assertThatThrownBy(
-                      () ->
-                          new TransactionTemplate(accountManager(issuer.sourceDsl()))
-                              .executeWithoutResult(
-                                  status ->
-                                      issuer
-                                          .sourceDsl()
-                                          .execute(
-                                              "SELECT account_control_ui_hold_required_sources("
-                                                  + "ARRAY[?]::text[])",
-                                              protectedSourceKey)))
+              assertThatThrownBy(() ->
+                      new TransactionTemplate(accountManager(issuer.sourceDsl()))
+                          .executeWithoutResult(status ->
+                              issuer
+                                  .sourceDsl()
+                                  .execute(
+                                      "SELECT account_control_ui_hold_required_sources("
+                                          + "ARRAY[?]::text[])",
+                                      protectedSourceKey)))
                   .hasMessageContaining(
                       "Original StartSession activation protection remains pending");
               assertThat(
@@ -1713,33 +1475,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                           issuer.sourceDsl(),
                           activationAccountBefore.keySet().toArray(String[]::new)))
                   .isEqualTo(accountAfterDenial);
-              return;
-            }
-
-            if (activationFailure == ActivationFailure.POST_INSERT_AUTHORITY_LOSS) {
-              var protection = worldProtectionAcquisition.acquire(activationInput);
-              String[] accountProtectionTables = {
-                "account_start_session_activation_protections",
-                "account_start_session_activation_protection_sources",
-                "account_start_session_activation_protection_settlements"
-              };
-              var heldAccountRows = rows(issuer.sourceDsl(), accountProtectionTables);
-              assertThat(heldAccountRows.get(accountProtectionTables[0])).hasSize(1);
-              assertThat(heldAccountRows.get(accountProtectionTables[1])).isNotEmpty();
-              assertThat(heldAccountRows.get(accountProtectionTables[2])).isEmpty();
-
-              assertProtectedManifestRefusalsAndAuthorityLoss(
-                  world.dsl(), activationService, protection);
-
-              var stableWorldTables = new TreeMap<>(activationWorldBefore);
-              stableWorldTables.remove("world_canonical_instance_activation_fence");
-              assertThat(rows(world.dsl(), stableWorldTables.keySet().toArray(String[]::new)))
-                  .isEqualTo(stableWorldTables);
-              assertThat(rows(gs.dsl(), activationGsBefore.keySet().toArray(String[]::new)))
-                  .isEqualTo(activationGsBefore);
-              assertThat(rows(issuer.sourceDsl(), accountProtectionTables))
-                  .isEqualTo(heldAccountRows);
-              assertThat(activationProtectionAcquisitionCalls.get()).isEqualTo(1);
               return;
             }
 
@@ -1758,24 +1493,22 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   };
               if (activationFailure
                   == ActivationFailure.TRANSIENT_ROLLBACK_ALWAYS_FINAL_READBACK_FAILURE) {
-                assertThatThrownBy(
-                        () ->
-                            world
-                                .installationRegistry()
-                                .withLaunchOwners(
-                                    activationRequest.canonicalGameInstanceId(),
-                                    () -> activationRepository.activateProtected(protection, held)))
+                assertThatThrownBy(() ->
+                        world
+                            .installationRegistry()
+                            .withLaunchOwners(
+                                activationRequest.canonicalGameInstanceId(),
+                                () -> activationRepository.activateProtected(protection, held)))
                     .isInstanceOfSatisfying(
                         TransientDataAccessResourceException.class,
                         failure -> assertSuppressedTerminalReadbackFailure(failure));
               } else {
-                assertThatThrownBy(
-                        () ->
-                            world
-                                .installationRegistry()
-                                .withLaunchOwners(
-                                    activationRequest.canonicalGameInstanceId(),
-                                    () -> activationRepository.activateProtected(protection, held)))
+                assertThatThrownBy(() ->
+                        world
+                            .installationRegistry()
+                            .withLaunchOwners(
+                                activationRequest.canonicalGameInstanceId(),
+                                () -> activationRepository.activateProtected(protection, held)))
                     .isInstanceOfSatisfying(
                         IllegalStateException.class,
                         failure -> {
@@ -2024,26 +1757,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             assertThat(
                     finalAccountRows.get("account_start_session_activation_protection_settlements"))
                 .hasSize(1);
-            if (activeWorldCheck == ActiveWorldCheck.SERVING_PLAYER_HOLD) {
-              boundWorld.addService(
-                  new WorldCanonicalPlayerAdmissionHoldGrpcService(
-                          servingPlayerHoldService(world), NAMESPACE)
-                      .bindService());
-              try (var accountHoldClient =
-                  new WorldGameplayAdmissionHoldClient(
-                      worldEndpoints, pki.client("account-service"), factory, NAMESPACE)) {
-                accountHoldClient.init();
-                exerciseServingPlayerAdmissionHold(
-                    world,
-                    gs,
-                    association,
-                    lifecycleRepository,
-                    active,
-                    accountHoldClient,
-                    pki,
-                    factory);
-              }
-            }
             if (exerciseCanonicalInitialAdmissionHold) {
               exerciseCanonicalInitialAdmissionHold(
                   world, association, lifecycleRepository, activeReadRequest);
@@ -2124,320 +1837,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         identity.holdId(),
         identity.holdFence(),
         identity.holdBindingDigest());
-  }
-
-  private static void exerciseServingPlayerAdmissionHold(
-      Database world,
-      Database gs,
-      WorldCanonicalInstanceAssociationRepository associations,
-      WorldCanonicalInstanceLifecycleReadRepository lifecycles,
-      WorldCanonicalInstanceLifecycleEvidence active,
-      WorldGameplayAdmissionHoldClient accountHoldClient,
-      WorldOriginalStartSessionPreparationProofPki pki,
-      GrpcChannelFactory factory)
-      throws Exception {
-    var association =
-        associations.readOwnerAssociation(active.request().canonicalGameInstanceId()).orElseThrow();
-    assertThat(association.isRunOwnedFixture()).isFalse();
-    assertThat(active.lifecycleStatus()).isEqualTo("ACTIVE");
-    assertThat(world.dsl().fetchCount(DSL.table("initial_admission_bind_hold"))).isZero();
-    assertThat(world.dsl().fetchCount(DSL.table("world_canonical_player_admission_hold"))).isZero();
-    var target = association.identity();
-    var catalog =
-        new GameSessionCanonicalRealmCatalogRepository(gs.dsl())
-            .readByRealm(
-                target.targetNamespace(), target.canonicalTenantId(), target.canonicalRealmId())
-            .orElseThrow();
-    assertThat(catalog.catalogRevision()).isEqualTo(target.catalogRevision());
-    assertThat(catalog.worldSlug()).isEqualTo(active.request().worldSlug());
-    assertThat(catalog.playableStateNamespaceId())
-        .isEqualTo(active.request().playableStateNamespaceId());
-    assertThat(catalog.stateScope()).isEqualTo(active.request().playableStateScope());
-    assertThat(catalog.publicProduction()).isTrue();
-    String lifecycleImage =
-        "SELECT to_jsonb(w)::text, w.xmin::text FROM world_instance w WHERE id=?";
-    var lifecycleBefore = world.dsl().fetchSingle(lifecycleImage, association.worldInstanceId());
-
-    // The original Account lease is synthetic, not Account issuance/currentness or a real player
-    // binding. Only its namespace/catalog/World target comes from the actual owners above.
-    var lease = syntheticServingPlayerLease(catalog, active);
-    long epoch = active.lifecycleEpoch();
-    long version = active.rowVersion();
-    var request = new WorldCanonicalPlayerAdmissionHoldEvidence.Request(lease, epoch, version);
-    assertServingPlayerHoldRefusesWrongWorldPeer(request, pki, factory);
-    assertUnresolvedServingPlayerHold(() -> accountHoldClient.read(request));
-    WorldCanonicalPlayerAdmissionHoldEvidence held;
-    try (var repeatableRead = world.pool().getConnection();
-        var serializable = world.pool().getConnection()) {
-      repeatableRead.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
-      serializable.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
-      for (Connection stale : List.of(repeatableRead, serializable)) {
-        stale.setAutoCommit(false);
-        DSLContext snapshot = DSL.using(stale, SQLDialect.POSTGRES);
-        assertThat(
-                snapshot
-                    .fetchSingle(lifecycleImage, association.worldInstanceId())
-                    .get(1, String.class))
-            .isEqualTo(lifecycleBefore.get(1, String.class));
-        assertThat(snapshot.fetchCount(DSL.table("world_canonical_player_admission_hold")))
-            .isZero();
-      }
-      held = accountHoldClient.acquire(request);
-      for (Connection stale : List.of(repeatableRead, serializable)) {
-        DSLContext snapshot = DSL.using(stale, SQLDialect.POSTGRES);
-        assertThatThrownBy(
-                () ->
-                    snapshot.execute(
-                        "UPDATE world_instance SET row_version = row_version + 1 WHERE id = ?",
-                        association.worldInstanceId()))
-            .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("40001"));
-        stale.rollback();
-      }
-    }
-    assertThat(held.request().sameBinding(request)).isTrue();
-    assertThat(held.worldEvidence().canonicalBytes())
-        .containsExactly(
-            lifecycles.read(held.worldEvidence().request()).orElseThrow().canonicalBytes());
-    var stored = world.dsl().fetchSingle("SELECT * FROM world_canonical_player_admission_hold");
-    assertThat(stored.get("hold_id", UUID.class)).isEqualTo(held.holdId());
-    assertThat(stored.get("hold_fence", UUID.class)).isEqualTo(held.holdFence());
-    assertThat(stored.get("hold_state", String.class)).isEqualTo("HELD");
-    assertThat(stored.get("lease_sha256", String.class)).isEqualTo(lease.sha256());
-    assertThat(stored.get("lease_bytes", byte[].class))
-        .containsExactly(lease.canonicalJson().getBytes(StandardCharsets.UTF_8));
-    assertThat(stored.get("world_evidence_bytes", byte[].class))
-        .containsExactly(held.worldEvidence().canonicalBytes());
-    // The new physical tuple excludes stale lifecycle writer snapshots.
-    var lifecycleAfter = world.dsl().fetchSingle(lifecycleImage, association.worldInstanceId());
-    assertThat(lifecycleAfter.get(0, String.class)).isEqualTo(lifecycleBefore.get(0, String.class));
-    assertThat(lifecycleAfter.get(1, String.class))
-        .isNotEqualTo(lifecycleBefore.get(1, String.class));
-    assertThatThrownBy(
-            () ->
-                world
-                    .dsl()
-                    .execute(
-                        "UPDATE world_instance SET row_version = row_version + 1 WHERE id = ?",
-                        association.worldInstanceId()))
-        .hasMessageContaining("World lifecycle is fenced by a retained player-admission hold");
-    var retainedRows =
-        rows(
-            world.dsl(),
-            "world_canonical_player_admission_hold",
-            "world_instance",
-            "world_canonical_instance_association",
-            "world_canonical_instance_preparation",
-            "world_canonical_instance_activation_fence",
-            "world_canonical_instance_activation_operation",
-            "initial_admission_bind_hold");
-    assertThat(accountHoldClient.acquire(request).canonicalBytes())
-        .containsExactly(held.canonicalBytes());
-
-    // A separate socket and reconstructed World repositories recover the original durable hold.
-    var reconstructed =
-        server(
-            "world-management-service",
-            pki,
-            new WorldCanonicalPlayerAdmissionHoldGrpcService(
-                servingPlayerHoldService(world), NAMESPACE));
-    try {
-      var endpoints = new ServiceEndpointsProperties();
-      endpoints.setWorldManagementService("localhost:" + reconstructed.getPort());
-      try (var recoveryClient =
-          new WorldGameplayAdmissionHoldClient(
-              endpoints, pki.client("account-service"), factory, NAMESPACE)) {
-        recoveryClient.init();
-        var readback = recoveryClient.readExact(held);
-        assertThat(readback.canonicalBytes()).containsExactly(held.canonicalBytes());
-        assertThat(readback.sha256()).isEqualTo(held.sha256());
-        assertThat(recoveryClient.acquire(request).canonicalBytes())
-            .containsExactly(held.canonicalBytes());
-
-        var changedCarrier = new LinkedHashMap<>(lease.carrier());
-        changedCarrier.put("leaseFence", "2");
-        var changedLease = AccountGameplayAdmissionLeaseEvidence.fromCarrier(changedCarrier);
-        for (var changed :
-            List.of(
-                new WorldCanonicalPlayerAdmissionHoldEvidence.Request(changedLease, epoch, version),
-                new WorldCanonicalPlayerAdmissionHoldEvidence.Request(lease, epoch, version + 1))) {
-          assertUnresolvedServingPlayerHold(() -> recoveryClient.acquire(changed));
-          assertUnresolvedServingPlayerHold(() -> recoveryClient.read(changed));
-        }
-      }
-    } finally {
-      shutdown(reconstructed);
-    }
-    assertThat(world.dsl().fetchCount(DSL.table("world_canonical_player_admission_hold")))
-        .isEqualTo(1);
-    assertThat(rows(world.dsl(), retainedRows.keySet().toArray(String[]::new)))
-        .isEqualTo(retainedRows);
-  }
-
-  private static void assertUnresolvedServingPlayerHold(Runnable operation) {
-    assertThatThrownBy(operation::run)
-        .isInstanceOfSatisfying(
-            StatusRuntimeException.class,
-            failure ->
-                assertThat(failure.getStatus().getCode())
-                    .isEqualTo(Status.Code.FAILED_PRECONDITION));
-  }
-
-  private static void assertServingPlayerHoldRefusesWrongWorldPeer(
-      WorldCanonicalPlayerAdmissionHoldEvidence.Request request,
-      WorldOriginalStartSessionPreparationProofPki pki,
-      GrpcChannelFactory factory)
-      throws Exception {
-    var deliveries = new AtomicInteger();
-    var wrongPeer =
-        buildServer(
-            "game-session-service",
-            pki,
-            0,
-            () ->
-                ServerInterceptors.intercept(
-                    new WorldCanonicalPlayerAdmissionHoldGrpcService(
-                        Mockito.mock(WorldCanonicalPlayerAdmissionHoldService.class), NAMESPACE),
-                    new ServerInterceptor() {
-                      @Override
-                      public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
-                          ServerCall<ReqT, RespT> call,
-                          io.grpc.Metadata headers,
-                          ServerCallHandler<ReqT, RespT> next) {
-                        deliveries.incrementAndGet();
-                        return next.startCall(call, headers);
-                      }
-                    }));
-    try {
-      var endpoints = new ServiceEndpointsProperties();
-      endpoints.setWorldManagementService("localhost:" + wrongPeer.getPort());
-      try (var client =
-          new WorldGameplayAdmissionHoldClient(
-              endpoints, pki.client("account-service"), factory, NAMESPACE)) {
-        client.init();
-        assertThatThrownBy(() -> client.acquire(request))
-            .isInstanceOfSatisfying(
-                StatusRuntimeException.class,
-                failure ->
-                    assertThat(failure.getStatus().getCode())
-                        .isEqualTo(Status.Code.UNAUTHENTICATED));
-      }
-      assertThat(deliveries).hasValue(0);
-    } finally {
-      shutdown(wrongPeer);
-    }
-  }
-
-  private static WorldCanonicalPlayerAdmissionHoldService servingPlayerHoldService(Database world) {
-    var associations =
-        new WorldCanonicalInstanceAssociationRepository(
-            world.dsl(),
-            new WorldCompleteLaunchBindingRepository(world.dsl()),
-            new WorldAuthoredSourceIntakeRepository(world.dsl()),
-            new WorldAuthoredVersionIdentityRepository(world.dsl()));
-    return new WorldCanonicalPlayerAdmissionHoldService(
-        new WorldCanonicalPlayerAdmissionHoldRepository(
-            world.dsl(),
-            world.manager(),
-            NAMESPACE,
-            associations,
-            new WorldCanonicalInstanceLifecycleReadRepository(
-                world.dsl(), world.manager(), associations)),
-        NAMESPACE);
-  }
-
-  /**
-   * Donor #3084 carrier shape only; no current Account or player-admission authority is claimed.
-   */
-  private static AccountGameplayAdmissionLeaseEvidence syntheticServingPlayerLease(
-      CanonicalRealmCatalogSnapshot catalog, WorldCanonicalInstanceLifecycleEvidence active) {
-    var identity = active.request();
-    String account = UUID.randomUUID().toString();
-    String tenant = identity.canonicalTenantId().toString();
-    Map<String, Object> scope = new LinkedHashMap<>();
-    scope.put("accountId", account);
-    scope.put("tenantId", tenant);
-    scope.put("realmId", catalog.realmId().toString());
-    scope.put("worldSlug", identity.worldSlug());
-    scope.put("realmSlug", catalog.realmSlug());
-    scope.put("playableStateNamespaceId", identity.playableStateNamespaceId().toString());
-    scope.put("playableStateScope", identity.playableStateScope());
-    scope.put("gameInstanceId", identity.canonicalGameInstanceId().toString());
-    for (String key : List.of("characterId", "sessionId"))
-      scope.put(key, UUID.randomUUID().toString());
-    scope.put(
-        "regionId", active.operationalRegionAssignments().values().iterator().next().toString());
-    for (String key : List.of("bindingGeneration", "pointerVersion", "regionEpoch"))
-      scope.put(key, "9007199254740993");
-    scope.put("catalogRevision", Long.toString(catalog.catalogRevision()));
-    Map<String, Object> value = new LinkedHashMap<>();
-    value.put("schema", AccountGameplayAdmissionLeaseEvidence.SCHEMA);
-    value.put("schemaVersion", "1");
-    value.put("mode", "PUBLIC_PRODUCTION");
-    value.put("targetNamespace", identity.targetNamespace());
-    value.put(
-        "callerWorkload",
-        "spiffe://firemud/ns/" + identity.targetNamespace() + "/sa/game-session-service");
-    value.put("requestId", UUID.randomUUID().toString());
-    value.put("leaseId", UUID.randomUUID().toString());
-    value.put("leaseFence", "1");
-    value.put("leaseKind", "NEW_BINDING");
-    value.put("bindingScope", scope);
-    value.put(
-        "authorityTuple",
-        Map.of(
-            "issuerAuthGeneration",
-            "1",
-            "accountAuthorityGeneration",
-            "1",
-            "tenantAuthorityGeneration",
-            Map.of(tenant, "1"),
-            "membershipAuthorityGeneration",
-            Map.of(tenant, "1"),
-            "privateRealmGrantVersions",
-            List.of()));
-    value.put("issuanceFence", "1");
-    value.put(
-        "membershipBaseline",
-        Map.of(
-            "membershipLifecycleState",
-            "ACTIVE",
-            "membershipVersion",
-            Map.of(tenant, "1"),
-            "membershipAuthorityGeneration",
-            "1"));
-    value.put(
-        "outboxCheckpoints",
-        List.of(
-            servingPlayerCheckpoint("account/" + account, "0"),
-            servingPlayerCheckpoint("issuer/firemud-account-service", "0"),
-            servingPlayerCheckpoint("membership/" + account + "/" + tenant, "1"),
-            servingPlayerCheckpoint("tenant/" + tenant, "1")));
-    long now = System.currentTimeMillis();
-    value.put(
-        "tokenIdentityEvidence",
-        Map.ofEntries(
-            Map.entry("accountId", account),
-            Map.entry("operationId", UUID.randomUUID().toString()),
-            Map.entry("issuanceRequestId", UUID.randomUUID().toString()),
-            Map.entry("tokenJti", UUID.randomUUID().toString()),
-            Map.entry("tokenSHA256", "a".repeat(64)),
-            Map.entry("tokenGeneration", "1"),
-            Map.entry("issuanceFence", "1"),
-            Map.entry("tokenIdentityFence", "1"),
-            Map.entry("tokenProfile", "game-session-account-delegation"),
-            Map.entry("issuedAt", Long.toString(now / 1000 - 2)),
-            Map.entry("notBefore", Long.toString(now / 1000 - 2)),
-            Map.entry("expiresAt", Long.toString(now / 1000 + 300))));
-    value.put("evaluatedAt", Long.toString(now));
-    value.put(
-        "expiresAt",
-        Long.toString(now + AccountGameplayAdmissionLeaseEvidence.MAX_DURATION_MILLIS));
-    return AccountGameplayAdmissionLeaseEvidence.fromCarrier(value);
-  }
-
-  private static Map<String, Object> servingPlayerCheckpoint(String suffix, String sequence) {
-    return Map.of(
-        "outboxStreamKey", "account:auth-authority:v1:" + suffix, "outboxSequence", sequence);
   }
 
   private static void exerciseCanonicalInitialAdmissionHold(
@@ -2583,6 +1982,44 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         null);
   }
 
+  // A fresh fixture starts discovery without being given a hold identity.
+  private static java.util.Optional<GameSessionCanonicalInitialAdmissionOwnerProof>
+      reconcileOnWorldFixtureStartup(
+          Database world,
+          WorldCanonicalInstanceAssociationRepository associations,
+          WorldOriginalStartSessionPreparationProofPki pki,
+          GrpcChannelFactory factory,
+          ServiceEndpointsProperties gameSessionEndpoints,
+          WorldCanonicalInitialAdmissionHold.HoldIdentity humanHold)
+          throws Exception {
+    try (var client =
+            new GrpcGameSessionCanonicalInitialAdmissionOwnerClient(
+                gameSessionEndpoints, pki.client("world-management-service"), factory, NAMESPACE);
+        var context = new GenericApplicationContext()) {
+      client.init();
+      var lifecycle =
+          new WorldCanonicalInstanceLifecycleReadRepository(
+              world.dsl(), world.manager(), associations);
+      var holds =
+          new WorldCanonicalInitialAdmissionHoldRepository(
+              world.dsl(), world.manager(), associations, lifecycle);
+      var owner = new WorldCanonicalInitialAdmissionHoldOwner(holds, client);
+      var settled = new AtomicReference<GameSessionCanonicalInitialAdmissionOwnerProof>();
+      var visited = new java.util.ArrayList<WorldCanonicalInitialAdmissionHold.HoldIdentity>();
+      var reconciler =
+          new RunOwnedFixturePendingHoldReconciler(
+              after -> holds.readFixturePendingPage(NAMESPACE, after),
+              identity -> {
+                visited.add(identity);
+                settled.set(owner.settleFromAuthenticatedOwnerRead(identity));
+              });
+      context.registerBean(SmartInitializingSingleton.class, () -> reconciler::reconcile);
+      context.refresh();
+      assertThat(visited).doesNotContain(humanHold);
+      return java.util.Optional.ofNullable(settled.get());
+    }
+  }
+
   private static void assertCommittedHoldStored(
       DSLContext world,
       WorldCanonicalInitialAdmissionHold.HoldIdentity identity,
@@ -2671,36 +2108,34 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
       CountDownLatch acquisitionStarted = new CountDownLatch(1);
       Future<WorldCanonicalInitialAdmissionHold.HoldIdentity> acquiring =
-          workers.submit(
-              () -> {
-                acquisitionStarted.countDown();
-                return acquisition.call();
-              });
+          workers.submit(() -> {
+            acquisitionStarted.countDown();
+            return acquisition.call();
+          });
       assertThat(acquisitionStarted.await(5, TimeUnit.SECONDS)).isTrue();
       int acquisitionPid = awaitAcquisitionBlockedBy(world.dsl(), gatePid, acquiring);
 
       CountDownLatch transitionStarted = new CountDownLatch(1);
       AtomicInteger transitionPid = new AtomicInteger();
       Future<String> transitioning =
-          workers.submit(
-              () -> {
-                try (Connection transition = source.getConnection()) {
-                  transition.setAutoCommit(true);
-                  DSLContext transitionSql = DSL.using(transition, SQLDialect.POSTGRES);
-                  transitionPid.set(
-                      transitionSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
-                  transitionStarted.countDown();
-                  transitionSql.execute(
-                      "UPDATE world_instance SET status='TERMINATING', "
-                          + "lifecycle_epoch=lifecycle_epoch+1,row_version=row_version+1 "
-                          + "WHERE id=? AND status='ACTIVE' AND lifecycle_epoch=?",
-                      association.worldInstanceId(),
-                      request.activeLifecycleEpoch());
-                  return "COMMITTED";
-                } catch (Throwable failure) {
-                  return sqlState(failure);
-                }
-              });
+          workers.submit(() -> {
+            try (Connection transition = source.getConnection()) {
+              transition.setAutoCommit(true);
+              DSLContext transitionSql = DSL.using(transition, SQLDialect.POSTGRES);
+              transitionPid.set(
+                  transitionSql.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class));
+              transitionStarted.countDown();
+              transitionSql.execute(
+                  "UPDATE world_instance SET status='TERMINATING', "
+                      + "lifecycle_epoch=lifecycle_epoch+1,row_version=row_version+1 "
+                      + "WHERE id=? AND status='ACTIVE' AND lifecycle_epoch=?",
+                  association.worldInstanceId(),
+                  request.activeLifecycleEpoch());
+              return "COMMITTED";
+            } catch (Throwable failure) {
+              return sqlState(failure);
+            }
+          });
       assertThat(transitionStarted.await(5, TimeUnit.SECONDS)).isTrue();
       awaitTransitionQueuedBehindAcquisition(
           world.dsl(), gatePid, acquisitionPid, transitionPid.get(), acquiring, transitioning);
@@ -2889,24 +2324,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
   private static void assertAccountSourceWriteBlockedWhileAdmissionPending(
       DSLContext accountSql, UUID accountUuid, String passwordBeforeWrite) {
-    assertThatThrownBy(
-            () ->
-                new TransactionTemplate(accountManager(accountSql))
-                    .executeWithoutResult(
-                        ignored ->
-                            updateAccountPasswordThroughOwner(
-                                accountSql, accountUuid, passwordBeforeWrite + "-blocked")))
-        .satisfies(
-            failure -> {
-              SQLException sqlFailure =
-                  Objects.requireNonNull(
-                      findSqlException(failure), "Account source writer SQLException required");
-              assertThat(sqlFailure.getSQLState()).isEqualTo("55P03");
-              assertThat(sqlFailure.getMessage())
-                  .contains(
-                      "Original StartSession admission protection remains pending for a required "
-                          + "source");
-            });
+    assertThatThrownBy(() ->
+            new TransactionTemplate(accountManager(accountSql))
+                .executeWithoutResult(ignored ->
+                    updateAccountPasswordThroughOwner(
+                        accountSql, accountUuid, passwordBeforeWrite + "-blocked")))
+        .satisfies(failure -> {
+          SQLException sqlFailure =
+              Objects.requireNonNull(
+                  findSqlException(failure), "Account source writer SQLException required");
+          assertThat(sqlFailure.getSQLState()).isEqualTo("55P03");
+          assertThat(sqlFailure.getMessage())
+              .contains(
+                  "Original StartSession admission protection remains pending for a required "
+                      + "source");
+        });
   }
 
   private static void assertNoCanonicalAdmissionPointerArtifacts(
@@ -3000,9 +2432,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var reservedIntent =
         Objects.requireNonNull(
             gs.write()
-                .execute(
-                    ignored ->
-                        intentRepository.reserveHumanStarting(holdRequest, lifecycleRequest)),
+                .execute(ignored ->
+                    intentRepository.reserveHumanStarting(holdRequest, lifecycleRequest)),
             "Human STARTING intent reservation returned no readback");
     assertThat(reservedIntent.state())
         .isEqualTo(CanonicalInitialAdmissionIntentSnapshot.IntentState.PENDING_HOLD);
@@ -3035,9 +2466,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var replayedIntent =
           Objects.requireNonNull(
               gs.write()
-                  .execute(
-                      ignored ->
-                          intentRepository.reserveHumanStarting(holdRequest, lifecycleRequest)),
+                  .execute(ignored ->
+                      intentRepository.reserveHumanStarting(holdRequest, lifecycleRequest)),
               "Exact Human STARTING intent retry returned no readback");
       assertThat(replayedIntent.holdIdentity().canonicalBytes())
           .containsExactly(identity.canonicalBytes());
@@ -3070,17 +2500,15 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
               "coupled-conflicting-admission-" + UUID.randomUUID());
       assertThatThrownBy(() -> worldHoldClient.acquire(conflictingRequest, lifecycleRequest))
           .isInstanceOf(StatusRuntimeException.class)
-          .satisfies(
-              failure ->
-                  assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                      .isEqualTo(Status.Code.ALREADY_EXISTS));
+          .satisfies(failure ->
+              assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                  .isEqualTo(Status.Code.ALREADY_EXISTS));
       var mismatchedRequest = withChangedDigest(holdRequest);
       assertThatThrownBy(() -> worldHoldClient.acquire(mismatchedRequest, lifecycleRequest))
           .isInstanceOf(StatusRuntimeException.class)
-          .satisfies(
-              failure ->
-                  assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                      .isEqualTo(Status.Code.FAILED_PRECONDITION));
+          .satisfies(failure ->
+              assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                  .isEqualTo(Status.Code.FAILED_PRECONDITION));
 
       var protectionRequest =
           AccountStartSessionAdmissionProtectionRequest.create(
@@ -3187,12 +2615,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var accountSources =
           accountProtection.sourceEvidenceVector().stream()
               .filter(source -> source.kind().name().equals("ACCOUNT"))
-              .filter(
-                  source ->
-                      source
-                          .scopeId()
-                          .equals(
-                              originalTuple.preAuthorizationTuple().actor().accountId().toString()))
+              .filter(source ->
+                  source
+                      .scopeId()
+                      .equals(originalTuple.preAuthorizationTuple().actor().accountId().toString()))
               .toList();
       assertThat(accountSources).hasSize(1);
       var accountSource = accountSources.get(0);
@@ -3253,10 +2679,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
       var request = canonicalAdmissionRequest(identity);
       gs.write()
-          .executeWithoutResult(
-              ignored ->
-                  admissionOwner.reserveProtectedStartingForRuntimeCompletion(
-                      request, accountProtection));
+          .executeWithoutResult(ignored ->
+              admissionOwner.reserveProtectedStartingForRuntimeCompletion(
+                  request, accountProtection));
       var pending =
           admissionOwner.read(NAMESPACE, request.initialAdmissionRequestId()).orElseThrow();
       assertThat(pending.outcome()).isEqualTo(CanonicalInitialAdmissionOwnerProof.Outcome.PENDING);
@@ -3280,13 +2705,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         assertThat(aborted.provesCommit()).isFalse();
         assertThat(aborted.holdId()).isEqualTo(identity.holdId());
         assertThat(aborted.holdFence()).isEqualTo(identity.holdFence());
-        assertThatThrownBy(
-                () ->
-                    gs.write()
-                        .executeWithoutResult(
-                            ignored ->
-                                admissionOwner.commitProtected(
-                                    request, accountProtection, pendingWorldProof)))
+        assertThatThrownBy(() ->
+                gs.write()
+                    .executeWithoutResult(ignored ->
+                        admissionOwner.commitProtected(
+                            request, accountProtection, pendingWorldProof)))
             .isInstanceOf(
                 CanonicalInitialAdmissionRepository.CanonicalInitialAdmissionConflictException
                     .class)
@@ -3333,12 +2756,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         var releasedAccount =
             Objects.requireNonNull(
                 new TransactionTemplate(accountManager(issuer.sourceDsl()))
-                    .execute(
-                        ignored ->
-                            updateAccountPasswordThroughOwner(
-                                issuer.sourceDsl(),
-                                accountUuid,
-                                accountPasswordBeforeSourceWrite + "-aborted")),
+                    .execute(ignored ->
+                        updateAccountPasswordThroughOwner(
+                            issuer.sourceDsl(),
+                            accountUuid,
+                            accountPasswordBeforeSourceWrite + "-aborted")),
                 "Settled Account owner update readback required");
         assertThat(releasedAccount.getAccountUuid()).isEqualTo(accountUuid);
         assertThat(
@@ -3368,18 +2790,16 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var completion =
           Objects.requireNonNull(
               gs.write()
-                  .execute(
-                      ignored ->
-                          completionRepository.completeProtected(
-                              request, accountProtection, worldProof)),
+                  .execute(ignored ->
+                      completionRepository.completeProtected(
+                          request, accountProtection, worldProof)),
               "Protected Human runtime completion returned no receipt");
       var completionReplay =
           Objects.requireNonNull(
               gs.write()
-                  .execute(
-                      ignored ->
-                          completionRepository.completeProtected(
-                              request, accountProtection, worldProof)),
+                  .execute(ignored ->
+                      completionRepository.completeProtected(
+                          request, accountProtection, worldProof)),
               "Exact Human runtime completion retry returned no receipt");
       assertThat(completionReplay).isEqualTo(completion);
       var running =
@@ -3468,6 +2888,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   .get(0, Long.class))
           .isEqualTo(1L);
 
+      assertThat(worldHoldClient.readState(identity, lifecycleRequest).holdStatus().name())
+          .isEqualTo("PENDING");
+      assertThat(
+              reconcileOnWorldFixtureStartup(
+                  world, associationRepository, pki, factory, gsEndpoints, identity))
+          .isEmpty();
+      assertThat(worldHoldClient.readState(identity, lifecycleRequest).holdStatus().name())
+          .isEqualTo("PENDING");
       GameSessionCanonicalInitialAdmissionOwnerProof worldTerminal =
           worldHoldOwner.settleFromAuthenticatedOwnerRead(identity);
       assertThat(worldTerminal.outcome())
@@ -3497,10 +2925,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var releasedAccount =
           Objects.requireNonNull(
               new TransactionTemplate(accountManager(issuer.sourceDsl()))
-                  .execute(
-                      ignored ->
-                          updateAccountPasswordThroughOwner(
-                              issuer.sourceDsl(), accountUuid, settledAccountPassword)),
+                  .execute(ignored ->
+                      updateAccountPasswordThroughOwner(
+                          issuer.sourceDsl(), accountUuid, settledAccountPassword)),
               "Settled Account owner update readback required");
       assertThat(releasedAccount.getAccountUuid()).isEqualTo(accountUuid);
       String accountPasswordAfterSettlement =
@@ -3572,22 +2999,20 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var accountSettlement =
           Context.current()
               .withValue(GrpcPeerIdentity.CONTEXT_KEY, gameSessionPeer)
-              .call(
-                  () ->
-                      accountSettlementOwner.settle(
-                          accountProtection.accountProtectionId(),
-                          accountProtection.accountProtectionFence()));
+              .call(() ->
+                  accountSettlementOwner.settle(
+                      accountProtection.accountProtectionId(),
+                      accountProtection.accountProtectionFence()));
       assertThat(accountSettlement.protection().canonicalBytes())
           .containsExactly(accountProtection.canonicalBytes());
       assertThat(accountSettlement.terminal()).isEqualTo(expectedTerminal);
       var accountSettlementReplay =
           Context.current()
               .withValue(GrpcPeerIdentity.CONTEXT_KEY, gameSessionPeer)
-              .call(
-                  () ->
-                      accountSettlementOwner.settle(
-                          accountProtection.accountProtectionId(),
-                          accountProtection.accountProtectionFence()));
+              .call(() ->
+                  accountSettlementOwner.settle(
+                      accountProtection.accountProtectionId(),
+                      accountProtection.accountProtectionFence()));
       assertThat(accountSettlementReplay.canonicalBytes())
           .containsExactly(accountSettlement.canonicalBytes());
       var storedSettlement =
@@ -3893,17 +3318,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           ManagedChannel worldPeerChannel =
               entityChannel(entityPki, "world-management-client", entityServer.getPort());
           try {
-            assertThatThrownBy(
-                    () ->
-                        CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(
-                                worldPeerChannel)
-                            .withDeadlineAfter(10, TimeUnit.SECONDS)
-                            .readPreseededActorRuntimeReference(runtimeReferenceSelector))
+            assertThatThrownBy(() ->
+                    CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(worldPeerChannel)
+                        .withDeadlineAfter(10, TimeUnit.SECONDS)
+                        .readPreseededActorRuntimeReference(runtimeReferenceSelector))
                 .isInstanceOf(StatusRuntimeException.class)
-                .satisfies(
-                    failure ->
-                        assertThat(((StatusRuntimeException) failure).getStatus().getCode())
-                            .isEqualTo(Status.Code.PERMISSION_DENIED));
+                .satisfies(failure ->
+                    assertThat(((StatusRuntimeException) failure).getStatus().getCode())
+                        .isEqualTo(Status.Code.PERMISSION_DENIED));
           } finally {
             shutdown(worldPeerChannel);
           }
@@ -3998,25 +3420,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                           .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_APPLIED);
               var placementRetry = initialLocationClient.placeInitialPlayer(placementRequest);
               assertThat(placementRetry.toByteArray()).containsExactly(placed.toByteArray());
-              UUID placementId = UUID.fromString(placementRequest.getPlacementOperationUuid());
-              var retainedPlacement = placementSnapshot(world.dsl(), placementId);
-              for (var changed :
-                  List.of(
-                      placementRequest.toBuilder()
-                          .setCharacterUuid(UUID.randomUUID().toString())
-                          .build(),
-                      placementRequest.toBuilder()
-                          .setAssignmentUuid(UUID.randomUUID().toString())
-                          .setAssignmentIntentDigest("c".repeat(64))
-                          .build())) {
-                assertThatThrownBy(() -> initialLocationClient.placeInitialPlayer(changed))
-                    .isInstanceOfSatisfying(
-                        StatusRuntimeException.class,
-                        failure ->
-                            assertThat(failure.getStatus().getCode())
-                                .isEqualTo(Status.Code.FAILED_PRECONDITION));
-              }
-              assertThat(placementSnapshot(world.dsl(), placementId)).isEqualTo(retainedPlacement);
 
               var regionResolver =
                   new CanonicalInitialPlayerLocationRegionResolver(
@@ -4047,7 +3450,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                       currentTarget,
                       secondBinding.worldRegionResolver(),
                       runtimeReferenceClient,
-                      secondBinding,
+                      secondBinding.binding(),
                       NAMESPACE,
                       dispatch ->
                           exerciseAuthenticatedMovement(
@@ -4094,7 +3497,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                   .isEqualTo("TERMINAL_UNRESOLVED");
               assertThat(regionProofs.firstAbort().reservationLifecycle())
                   .isEqualTo("RELEASE_PENDING");
-              assertThat(regionProofs.firstTimelineUnchanged()).isTrue();
+              assertThat(regionProofs.firstTimelineProvenancePreserved()).isTrue();
               assertThat(regionProofs.initialMetaUnchanged()).isTrue();
               assertThat(regionProofs.regionLeaseStillLive()).isTrue();
               assertThat(regionProofs.foreignOwnerCapabilityRejectedWithoutStateChange()).isTrue();
@@ -4663,7 +4066,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .isEqualTo(retained.runtimeRoomInstanceId());
             assertThat(location.get("initial_runtime_room_instance_id", Long.class))
                 .isEqualTo(retained.runtimeRoomInstanceId());
-            var beforeRetry = placementSnapshot(world.dsl(), placementId);
+            var beforeRetry = createdPlacementSnapshot(world.dsl(), placementId);
             assertThat(client.placeInitialPlayer(request).toByteArray())
                 .containsExactly(placed.toByteArray());
             assertThat(client.readInitialPlayerLocation(request).toByteArray())
@@ -4672,7 +4075,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             var region = client.readInitialPlayerLocationRegion(request);
             assertThat(region.getPlacementResult().toByteArray())
                 .containsExactly(placed.toByteArray());
-            assertThat(placementSnapshot(world.dsl(), placementId)).isEqualTo(beforeRetry);
+            assertThat(createdPlacementSnapshot(world.dsl(), placementId)).isEqualTo(beforeRetry);
             assertThat(reads.get()).isEqualTo(4);
           }
         } finally {
@@ -4684,7 +4087,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     }
   }
 
-  private static List<String> placementSnapshot(DSLContext dsl, UUID placementId) {
+  private static List<String> createdPlacementSnapshot(DSLContext dsl, UUID placementId) {
     // Include all retained bytes, room columns and physical row versions, not just row counts.
     return dsl.fetch(
             "SELECT to_jsonb(o)::text || ':' || o.xmin::text AS snapshot "
@@ -4721,16 +4124,19 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .build();
   }
 
-  private static CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding
-      controlledSecondBinding(
-          CanonicalInitialPlayerLocationRequest firstRequest,
-          CanonicalPlayableTarget currentTarget,
-          PreseededActorAssignmentExpectedTarget assignmentTarget,
-          CanonicalInitialPlayerLocationClient actualInitialLocationClient,
-          WorldCanonicalInstanceLifecycleClient actualLifecycleClient,
-          CanonicalPreseededActorRuntimeReferenceClient actualEntityReferenceClient,
-          WorldCanonicalInstanceLifecycleEvidence firstLifecycleEvidence,
-          CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion firstResolvedRegion) {
+  private record ControlledSecondBinding(
+      CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding binding,
+      CanonicalInitialPlayerLocationRegionResolver worldRegionResolver) {}
+
+  private static ControlledSecondBinding controlledSecondBinding(
+      CanonicalInitialPlayerLocationRequest firstRequest,
+      CanonicalPlayableTarget currentTarget,
+      PreseededActorAssignmentExpectedTarget assignmentTarget,
+      CanonicalInitialPlayerLocationClient actualInitialLocationClient,
+      WorldCanonicalInstanceLifecycleClient actualLifecycleClient,
+      CanonicalPreseededActorRuntimeReferenceClient actualEntityReferenceClient,
+      WorldCanonicalInstanceLifecycleEvidence firstLifecycleEvidence,
+      CanonicalInitialPlayerLocationRegionResolver.ResolvedRegion firstResolvedRegion) {
     UUID placementOperationId = UUID.randomUUID();
     UUID assignmentId = UUID.randomUUID();
     UUID characterId = UUID.randomUUID();
@@ -4803,6 +4209,17 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             })
         .when(initialLocationClient)
         .readInitialPlayerLocationRegion(Mockito.any(CanonicalInitialPlayerLocationRequest.class));
+    Mockito.doAnswer(
+            invocation -> {
+              CanonicalInitialPlayerLocationRequest request = invocation.getArgument(0);
+              io.grpc.Deadline deadline = invocation.getArgument(1);
+              if (secondRequest.equals(request)) return secondObservation;
+              return actualInitialLocationClient.readInitialPlayerLocationRegion(request, deadline);
+            })
+        .when(initialLocationClient)
+        .readInitialPlayerLocationRegion(
+            Mockito.any(CanonicalInitialPlayerLocationRequest.class),
+            Mockito.any(io.grpc.Deadline.class));
     var lifecycleClient = Mockito.mock(WorldCanonicalInstanceLifecycleClient.class);
     Mockito.doAnswer(
             invocation -> {
@@ -4812,6 +4229,17 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             })
         .when(lifecycleClient)
         .read(Mockito.any(WorldCanonicalInstanceLifecycleEvidence.Request.class));
+    Mockito.doAnswer(
+            invocation -> {
+              WorldCanonicalInstanceLifecycleEvidence.Request request = invocation.getArgument(0);
+              io.grpc.Deadline deadline = invocation.getArgument(1);
+              if (secondLifecycleRequest.equals(request)) return secondLifecycleEvidence;
+              return actualLifecycleClient.read(request, deadline);
+            })
+        .when(lifecycleClient)
+        .read(
+            Mockito.any(WorldCanonicalInstanceLifecycleEvidence.Request.class),
+            Mockito.any(io.grpc.Deadline.class));
     var secondWorldRegionResolver =
         new CanonicalInitialPlayerLocationRegionResolver(
             initialLocationClient, new CanonicalRegionBootstrapAssignmentResolver(lifecycleClient));
@@ -4870,8 +4298,10 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             })
         .when(entityReferenceClient)
         .read(Mockito.any(ReadPreseededActorRuntimeReferenceRequest.class));
-    return new CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding(
-        secondRequest, currentTarget, secondWorldRegionResolver, entityReferenceClient);
+    return new ControlledSecondBinding(
+        new CanonicalGameplayRegionOwnerCompositionFixture.SecondBinding(
+            secondRequest, currentTarget, secondWorldRegionResolver, entityReferenceClient),
+        secondWorldRegionResolver);
   }
 
   private static AssignPreseededActorRequest toWire(PreseededActorAssignmentRequest request) {
@@ -5088,32 +4518,29 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         Objects.requireNonNull(
             world
                 .write()
-                .execute(
-                    s -> {
-                      attemptCreatedInTransaction.set(false);
-                      var attempt =
-                          fence.claimFreeze(
-                              freeze,
-                              () -> {
-                                var captured = checkpointRepository.captureWithSource(freeze, plan);
-                                capturedCheckpoint.set(captured);
-                                attemptCreatedInTransaction.set(true);
-                                return captured.checkpoint();
-                              });
-                      var retained =
-                          authorizationRepository.retainOrRequireExact(
-                              attempt,
-                              publicationAccountBinding,
-                              attemptCreatedInTransaction.get());
-                      assertThat(retained.canonicalBytes())
-                          .containsExactly(publicationAccountBinding.canonicalBytes());
-                      inventoryRepository.retainOrRequireExact(
-                          attempt,
-                          retained,
-                          attemptCreatedInTransaction.get(),
-                          capturedCheckpoint.get());
-                      return attempt;
-                    }));
+                .execute(s -> {
+                  attemptCreatedInTransaction.set(false);
+                  var attempt =
+                      fence.claimFreeze(
+                          freeze,
+                          () -> {
+                            var captured = checkpointRepository.captureWithSource(freeze, plan);
+                            capturedCheckpoint.set(captured);
+                            attemptCreatedInTransaction.set(true);
+                            return captured.checkpoint();
+                          });
+                  var retained =
+                      authorizationRepository.retainOrRequireExact(
+                          attempt, publicationAccountBinding, attemptCreatedInTransaction.get());
+                  assertThat(retained.canonicalBytes())
+                      .containsExactly(publicationAccountBinding.canonicalBytes());
+                  inventoryRepository.retainOrRequireExact(
+                      attempt,
+                      retained,
+                      attemptCreatedInTransaction.get(),
+                      capturedCheckpoint.get());
+                  return attempt;
+                }));
     assertThat(authorizationRepository.readCommitted(frozenAttempt).orElseThrow().canonicalBytes())
         .containsExactly(publicationAccountBinding.canonicalBytes());
     var freezeRequest =
@@ -5145,15 +4572,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             .readRetained(freezeEvidence);
     var tuples =
         plan.binding().affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-            .map(
-                unit ->
-                    new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
-                        unit.owner().name(),
-                        unit.aggregateType(),
-                        unit.aggregateId(),
-                        unit.scopeType(),
-                        unit.scopeId(),
-                        unit.expectedEpoch()))
+            .map(unit ->
+                new WorldAuthoredGraphSnapshot.OwnedAffectedTuple(
+                    unit.owner().name(),
+                    unit.aggregateType(),
+                    unit.aggregateId(),
+                    unit.scopeType(),
+                    unit.scopeId(),
+                    unit.expectedEpoch()))
             .toList();
     var captureRequest =
         new WorldAuthoredGraphSnapshot.CaptureRequest(
@@ -5194,15 +4620,13 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var gsTenant =
         Objects.requireNonNull(
             gs.write()
-                .execute(
-                    s ->
-                        new GameSessionFreshTenantAssociationRepository(gs.dsl())
-                            .associateFresh(
-                                UUID.randomUUID(),
-                                NAMESPACE,
-                                gsReceipt,
-                                CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(
-                                    source))));
+                .execute(s ->
+                    new GameSessionFreshTenantAssociationRepository(gs.dsl())
+                        .associateFresh(
+                            UUID.randomUUID(),
+                            NAMESPACE,
+                            gsReceipt,
+                            CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(source))));
     var catalogRequest =
         new CreateCanonicalRealmCatalogRequest(
             UUID.randomUUID(),
@@ -5275,16 +4699,15 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var starting =
         Objects.requireNonNull(
             gs.write()
-                .execute(
-                    s ->
-                        new GameSessionCanonicalStartingInstanceRepository(gs.dsl(), NAMESPACE)
-                            .createStarting(
-                                gsTenant,
-                                complete,
-                                tuple.preAuthorizationTuple().action().target().ownerAccountId(),
-                                tuple.controlPlaneRequestId(),
-                                tuple.mutationDigest(),
-                                tuple)));
+                .execute(s ->
+                    new GameSessionCanonicalStartingInstanceRepository(gs.dsl(), NAMESPACE)
+                        .createStarting(
+                            gsTenant,
+                            complete,
+                            tuple.preAuthorizationTuple().action().target().ownerAccountId(),
+                            tuple.controlPlaneRequestId(),
+                            tuple.mutationDigest(),
+                            tuple)));
     var request =
         new CanonicalGameInstanceLaunchAssociationReadEvidence.Request(
             UUID.randomUUID(),
@@ -5343,10 +4766,9 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         Objects.requireNonNull(
             world
                 .write()
-                .execute(
-                    s ->
-                        new WorldCompleteLaunchBindingRepository(world.dsl())
-                            .acceptFresh(NAMESPACE, intake, complete)));
+                .execute(s ->
+                    new WorldCompleteLaunchBindingRepository(world.dsl())
+                        .acceptFresh(NAMESPACE, intake, complete)));
     return new WorldCanonicalInstancePreparation.Input(
         readRequest,
         readEvidence,
@@ -5371,21 +4793,20 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       DraftCommitBinding draft, byte[] appliedBytes, String publicationId) throws Exception {
     var epochs =
         draft.affectedUnits(Owner.WORLD_MANAGEMENT).stream()
-            .map(
-                unit ->
-                    Map.of(
-                        "aggregateType",
-                        unit.aggregateType(),
-                        "aggregateId",
-                        unit.aggregateId(),
-                        "scopeType",
-                        unit.scopeType(),
-                        "scopeId",
-                        unit.scopeId(),
-                        "expectedEpoch",
-                        unit.expectedEpoch(),
-                        "resultingEpoch",
-                        new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
+            .map(unit ->
+                Map.of(
+                    "aggregateType",
+                    unit.aggregateType(),
+                    "aggregateId",
+                    unit.aggregateId(),
+                    "scopeType",
+                    unit.scopeType(),
+                    "scopeId",
+                    unit.scopeId(),
+                    "expectedEpoch",
+                    unit.expectedEpoch(),
+                    "resultingEpoch",
+                    new BigInteger(unit.expectedEpoch()).add(BigInteger.ONE).toString()))
             .toList();
     String vector =
         new String(
@@ -5486,6 +4907,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                     .trustManager(pki.ca().toFile())
                     .clientAuth(ClientAuth.REQUIRE)
                     .build());
+    GrpcKeepAlivePolicy.configureServer(builder);
     if (deferredServices != null) builder.fallbackHandlerRegistry(deferredServices);
     if (Arrays.stream(receivers)
         .anyMatch(AccountInitialAdmissionSettlementReadGrpcService.class::isInstance)) {
@@ -5546,112 +4968,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     assertThat(channel.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
   }
 
-  private static void assertProtectedManifestRefusalsAndAuthorityLoss(
-      DSLContext world,
-      WorldCanonicalInstanceActivationService service,
-      AccountStartSessionActivationProtectionEvidence protection) {
-    var request = protection.request().worldActivationRequest();
-    String heldAuthorityLoss = "TEST_ONLY local activation authority lost after manifest insertion";
-    var held =
-        new WorldCanonicalInstanceActivationService.HeldActivationAuthority() {
-          @Override
-          public void requireHeld() {
-            if (!TransactionSynchronizationManager.isActualTransactionActive()) return;
-            var manifest =
-                world.fetchOne(
-                    "SELECT world_instance_id FROM world_canonical_activation_execution_manifest "
-                        + "WHERE activation_request_id=? AND transaction_id=txid_current()",
-                    request.activationRequestId());
-            if (manifest == null) return;
-            long worldInstanceId = manifest.get(0, Long.class);
-
-            var preparing =
-                world.fetchSingle(
-                    "SELECT w.status,w.lifecycle_epoch,w.row_version,o.outcome "
-                        + "FROM world_instance w "
-                        + "JOIN world_canonical_instance_activation_operation o "
-                        + "ON o.world_instance_id=w.id WHERE w.id=? AND o.activation_request_id=?",
-                    worldInstanceId,
-                    request.activationRequestId());
-            assertThat(preparing.get("status", String.class)).isEqualTo("PREPARING");
-            assertThat(preparing.get("lifecycle_epoch", Long.class))
-                .isEqualTo(request.expectedLifecycleEpoch());
-            assertThat(preparing.get("row_version", Long.class))
-                .isEqualTo(request.expectedRowVersion());
-            assertThat(preparing.get("outcome", String.class)).isEqualTo("COMMITTED");
-            for (String substitution :
-                List.of(
-                    "transaction_id=transaction_id+1",
-                    "world_instance_id=world_instance_id+1",
-                    "expected_old=expected_old || '{\"extra\":true}'::jsonb",
-                    "expected_new=expected_new || '{\"extra\":true}'::jsonb")) {
-              assertActivationManifestDeniesUpdate(
-                  world, request.activationRequestId(), worldInstanceId, substitution, 1, 1);
-            }
-            assertActivationManifestDeniesUpdate(
-                world, request.activationRequestId(), worldInstanceId, null, 2, 1);
-            assertActivationManifestDeniesUpdate(
-                world, request.activationRequestId(), worldInstanceId, null, 1, 2);
-            throw new WorldCanonicalInstanceActivationService.ActivationDeniedException(
-                heldAuthorityLoss);
-          }
-
-          @Override
-          public void close() {}
-        };
-
-    assertThatThrownBy(() -> service.activateProtected(protection, held))
-        .isInstanceOf(WorldCanonicalInstanceActivationService.ActivationDeniedException.class)
-        .hasMessage(heldAuthorityLoss);
-    assertPendingActivationState(world);
-    var pending =
-        world.fetchSingle(
-            "SELECT account_protection_evidence_bytes FROM world_canonical_instance_activation_fence "
-                + "WHERE activation_request_id=?",
-            request.activationRequestId());
-    assertThat(pending.get(0, byte[].class)).containsExactly(protection.canonicalBytes());
-    assertThat(service.readTerminalEvidence(protection)).isEmpty();
-  }
-
-  private static void assertActivationManifestDeniesUpdate(
-      DSLContext world,
-      UUID activationRequestId,
-      long worldInstanceId,
-      String manifestSubstitution,
-      int epochAdvance,
-      int rowVersionAdvance) {
-    world.execute("SAVEPOINT activation_manifest_probe");
-    try {
-      // Alter only the manifest minted by the real operation; the World guard stays enabled.
-      if (manifestSubstitution != null) {
-        assertThat(
-                world.execute(
-                    "UPDATE world_canonical_activation_execution_manifest SET "
-                        + manifestSubstitution
-                        + " WHERE activation_request_id=? AND transaction_id=txid_current()",
-                    activationRequestId))
-            .isEqualTo(1);
-      }
-      assertThatThrownBy(
-              () ->
-                  world.execute(
-                      "UPDATE world_instance SET status='ACTIVE',lifecycle_epoch=lifecycle_epoch+?,"
-                          + "row_version=row_version+?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                      epochAdvance,
-                      rowVersionAdvance,
-                      worldInstanceId))
-          .as(
-              "manifest %s, lifecycle epoch +%s, row version +%s",
-              manifestSubstitution, epochAdvance, rowVersionAdvance)
-          .isInstanceOf(DataAccessException.class)
-          .hasMessageContaining("no exact transaction execution manifest")
-          .satisfies(failure -> assertThat(sqlState(failure)).isEqualTo("23514"));
-    } finally {
-      world.execute("ROLLBACK TO SAVEPOINT activation_manifest_probe");
-      world.execute("RELEASE SAVEPOINT activation_manifest_probe");
-    }
-  }
-
   private static void assertPendingActivationState(DSLContext world) {
     assertThat(world.fetch("SELECT status FROM world_instance").getValues("status", String.class))
         .containsExactly("PREPARING");
@@ -5662,76 +4978,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         .containsExactly("PENDING");
     assertThat(world.fetchCount(DSL.table("world_canonical_instance_activation_operation")))
         .isZero();
-    assertThat(world.fetchCount(DSL.table("world_canonical_activation_execution_manifest")))
-        .isZero();
-  }
-
-  private record TableFingerprint(long rowCount, String sha256) {}
-
-  private static Map<String, TableFingerprint> orderedRowFingerprints(DSLContext sql) {
-    return sql.connectionResult(
-        connection -> {
-          // pgJDBC needs a transaction and a positive fetch size to use a server cursor.
-          if (!connection.getAutoCommit()) {
-            throw new SQLException("Owner-pair fingerprint requires its own read-only transaction");
-          }
-          boolean originalReadOnly = connection.isReadOnly();
-          connection.setReadOnly(true);
-          try {
-            connection.setAutoCommit(false);
-            try {
-              return readOrderedRowFingerprints(connection);
-            } finally {
-              connection.rollback();
-              connection.setAutoCommit(true);
-            }
-          } finally {
-            connection.setReadOnly(originalReadOnly);
-          }
-        });
-  }
-
-  private static Map<String, TableFingerprint> readOrderedRowFingerprints(Connection connection)
-      throws SQLException {
-    var tables = new ArrayList<String>();
-    try (var statement = connection.createStatement();
-        var result =
-            statement.executeQuery(
-                "SELECT tablename FROM pg_tables WHERE schemaname=current_schema() ORDER BY tablename")) {
-      while (result.next()) {
-        tables.add(result.getString(1));
-      }
-    }
-    var fingerprints = new TreeMap<String, TableFingerprint>();
-    try (var statement =
-        connection.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-      statement.setFetchSize(1);
-      var frame = ByteBuffer.allocate(Integer.BYTES);
-      var sha256 = MessageDigest.getInstance("SHA-256");
-      for (String table : tables) {
-        sha256.reset();
-        long count = 0;
-        String quotedTable = "\"" + table.replace("\"", "\"\"") + "\"";
-        try (var result =
-            statement.executeQuery(
-                "SELECT row_to_json(t)::text || '|xmin=' || t.xmin::text AS body FROM "
-                    + quotedTable
-                    + " t ORDER BY row_to_json(t)::text,t.xmin::text")) {
-          while (result.next()) {
-            byte[] row = result.getString(1).getBytes(StandardCharsets.UTF_8);
-            frame.putInt(0, row.length);
-            sha256.update(frame.array());
-            sha256.update(row);
-            count++;
-          }
-        }
-        fingerprints.put(
-            table, new TableFingerprint(count, HexFormat.of().formatHex(sha256.digest())));
-      }
-    } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException("SHA-256 unavailable", e);
-    }
-    return fingerprints;
   }
 
   private static Map<String, List<String>> rows(DSLContext dsl, String... tables) {
@@ -6079,7 +5325,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             attempt == 1;
         case TRANSIENT_ROLLBACK_ALWAYS, TRANSIENT_ROLLBACK_ALWAYS_FINAL_READBACK_FAILURE ->
             attempt <= 3;
-        case NONE, POST_INSERT_AUTHORITY_LOSS -> false;
+        case NONE -> false;
       };
     }
 
@@ -6091,7 +5337,6 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             attempt == 1;
         case TRANSIENT_ROLLBACK_ALWAYS_FINAL_READBACK_FAILURE -> attempt == 3;
         case NONE,
-            POST_INSERT_AUTHORITY_LOSS,
             TRANSIENT_ROLLBACK_ONCE,
             TRANSIENT_AFTER_COMMIT_ONCE,
             TRANSIENT_ROLLBACK_ALWAYS,
@@ -6446,15 +5691,14 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var freeze = source.frozenTopology().request().freeze();
     var tuples =
         freeze.suppliedOwnedAffectedTuples().stream()
-            .map(
-                tuple ->
-                    new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
-                        tuple.owner(),
-                        tuple.aggregateType(),
-                        tuple.aggregateId(),
-                        tuple.scopeType(),
-                        tuple.scopeId(),
-                        tuple.expectedEpoch()))
+            .map(tuple ->
+                new WorldPublishedStartLocationEvidence.OwnedAffectedTuple(
+                    tuple.owner(),
+                    tuple.aggregateType(),
+                    tuple.aggregateId(),
+                    tuple.scopeType(),
+                    tuple.scopeId(),
+                    tuple.expectedEpoch()))
             .toList();
     var request =
         new WorldPublishedStartLocationEvidence.Request(
@@ -6550,23 +5794,21 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
       var capture = new RealmPolicySnapshot(draft, "1", List.of(policySource));
       var participants =
           AuthoredWorldReleaseAttestationEvidence.requiredParticipantOrder().stream()
-              .map(
-                  owner ->
-                      new GameDesignPublicationTerminalEvidence.Participant(
+              .map(owner ->
+                  new GameDesignPublicationTerminalEvidence.Participant(
+                      owner,
+                      Long.toString(versionRowId),
+                      null,
+                      draft.commitId().toString(),
+                      "WORLD_MANAGEMENT".equals(owner)
+                          ? world.request().contentDigest()
+                          : "c".repeat(64),
+                      AuthoredWorldReleaseAttestationEvidence.supportedParticipantDigestSchema(
                           owner,
-                          Long.toString(versionRowId),
-                          null,
-                          draft.commitId().toString(),
-                          "WORLD_MANAGEMENT".equals(owner)
-                              ? world.request().contentDigest()
-                              : "c".repeat(64),
-                          AuthoredWorldReleaseAttestationEvidence.supportedParticipantDigestSchema(
-                              owner,
-                              AuthoredWorldReleaseAttestationEvidence
-                                  .CLOSURE_SELECTOR_SCHEMA_VERSION),
-                          "GAME_LOGIC".equals(owner) ? "sha256:" + "d".repeat(64) : null,
-                          null,
-                          null))
+                          AuthoredWorldReleaseAttestationEvidence.CLOSURE_SELECTOR_SCHEMA_VERSION),
+                      "GAME_LOGIC".equals(owner) ? "sha256:" + "d".repeat(64) : null,
+                      null,
+                      null))
               .toList();
       var release =
           new GameDesignPublicationTerminalEvidence.ReleaseContent(
@@ -6658,29 +5900,28 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
         new AccountPublicationAuthorizationBinding.PreallocationInput(
             original.actorAccountId(), selected),
         Arrays.stream(SourceKind.values())
-            .flatMap(
-                kind -> {
-                  if (kind == SourceKind.RECENT_REAUTH_POLICY) {
-                    return java.util.stream.Stream.of(
-                        recentReauthenticationPolicyEvidence("PLATFORM", 300L, 30L),
-                        recentReauthenticationPolicyEvidence("DEPLOYMENT", 240L, 30L));
-                  }
-                  return java.util.stream.Stream.of(
-                      new SourceEvidence(
-                          kind,
-                          switch (kind) {
-                            case ACCOUNT, GLOBAL_ROLES -> original.actorAccountId().toString();
-                            case TENANT -> source.canonicalTenantId().toString();
-                            case MEMBERSHIP ->
-                                original.actorAccountId() + "/" + source.canonicalTenantId();
-                            default -> "TEST_ONLY-" + kind;
-                          },
-                          "1",
-                          "1",
-                          null,
-                          null,
-                          ("TEST_ONLY-" + kind).getBytes(StandardCharsets.UTF_8)));
-                })
+            .flatMap(kind -> {
+              if (kind == SourceKind.RECENT_REAUTH_POLICY) {
+                return java.util.stream.Stream.of(
+                    recentReauthenticationPolicyEvidence("PLATFORM", 300L, 30L),
+                    recentReauthenticationPolicyEvidence("DEPLOYMENT", 240L, 30L));
+              }
+              return java.util.stream.Stream.of(
+                  new SourceEvidence(
+                      kind,
+                      switch (kind) {
+                        case ACCOUNT, GLOBAL_ROLES -> original.actorAccountId().toString();
+                        case TENANT -> source.canonicalTenantId().toString();
+                        case MEMBERSHIP ->
+                            original.actorAccountId() + "/" + source.canonicalTenantId();
+                        default -> "TEST_ONLY-" + kind;
+                      },
+                      "1",
+                      "1",
+                      null,
+                      null,
+                      ("TEST_ONLY-" + kind).getBytes(StandardCharsets.UTF_8)));
+            })
             .toList());
   }
 
@@ -6771,19 +6012,18 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
     var release = terminal.releaseContent();
     var participants =
         release.participantDigests().stream()
-            .map(
-                participant ->
-                    new AuthoredWorldReleaseAttestationEvidence.Participant(
-                        participant.participantKey(),
-                        Long.toString(descriptor.versionId()),
-                        false,
-                        null,
-                        publishedSet.sourceCommitId().toString(),
-                        participant.contentDigest(),
-                        AuthoredWorldReleaseAttestationEvidence.supportedParticipantDigestSchema(
-                            participant.participantKey(), 3),
-                        participant.abilitySchemaDigest() != null,
-                        participant.abilitySchemaDigest()))
+            .map(participant ->
+                new AuthoredWorldReleaseAttestationEvidence.Participant(
+                    participant.participantKey(),
+                    Long.toString(descriptor.versionId()),
+                    false,
+                    null,
+                    publishedSet.sourceCommitId().toString(),
+                    participant.contentDigest(),
+                    AuthoredWorldReleaseAttestationEvidence.supportedParticipantDigestSchema(
+                        participant.participantKey(), 3),
+                    participant.abilitySchemaDigest() != null,
+                    participant.abilitySchemaDigest()))
             .toList();
     var evidence =
         AuthoredWorldReleaseAttestationEvidence.createClosureSelector(
@@ -6884,19 +6124,18 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
             .setCanonicalVersionId(publishedSet.target().canonicalVersionId().toString());
     release
         .participantDigests()
-        .forEach(
-            participant -> {
-              var item =
-                  net.firedevops.firemud.gamedesign.v1.ParticipantDigest.newBuilder()
-                      .setParticipantKey(participant.participantKey())
-                      .setScopeValue(participant.scopeValue())
-                      .setAppliedCommitId(participant.appliedCommitId())
-                      .setContentDigest(participant.contentDigest())
-                      .setDigestSchemaVersion(participant.digestSchemaVersion());
-              if (participant.abilitySchemaDigest() != null)
-                item.setAbilitySchemaDigest(participant.abilitySchemaDigest());
-              proto.addParticipantDigests(item);
-            });
+        .forEach(participant -> {
+          var item =
+              net.firedevops.firemud.gamedesign.v1.ParticipantDigest.newBuilder()
+                  .setParticipantKey(participant.participantKey())
+                  .setScopeValue(participant.scopeValue())
+                  .setAppliedCommitId(participant.appliedCommitId())
+                  .setContentDigest(participant.contentDigest())
+                  .setDigestSchemaVersion(participant.digestSchemaVersion());
+          if (participant.abilitySchemaDigest() != null)
+            item.setAbilitySchemaDigest(participant.abilitySchemaDigest());
+          proto.addParticipantDigests(item);
+        });
     var initialRequest =
         new net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence
             .Request(

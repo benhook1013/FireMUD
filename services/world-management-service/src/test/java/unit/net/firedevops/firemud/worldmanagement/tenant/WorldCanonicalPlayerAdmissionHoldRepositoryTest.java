@@ -51,13 +51,12 @@ class WorldCanonicalPlayerAdmissionHoldRepositoryTest {
         WorldCanonicalPlayerAdmissionHoldTest.ACCOUNT, java.util.List.of(), java.util.Map.of());
     try {
       account()
-          .run(
-              () -> {
-                assertThatThrownBy(() -> repository.acquire(request()))
-                    .isInstanceOf(SecurityException.class);
-                assertThatThrownBy(() -> repository.read(request()))
-                    .isInstanceOf(SecurityException.class);
-              });
+          .run(() -> {
+            assertThatThrownBy(() -> repository.acquire(request()))
+                .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> repository.read(request()))
+                .isInstanceOf(SecurityException.class);
+          });
       verifyNoInteractions(dsl, manager, associations, lifecycle);
     } finally {
       SessionContext.clear();
@@ -74,15 +73,14 @@ class WorldCanonicalPlayerAdmissionHoldRepositoryTest {
       TransactionSynchronizationManager.setActualTransactionActive(true);
     }
     account()
-        .run(
-            () -> {
-              assertThatThrownBy(() -> repository.acquire(request()))
-                  .isInstanceOf(IllegalStateException.class)
-                  .hasMessageContaining("no ambient");
-              assertThatThrownBy(() -> repository.read(request()))
-                  .isInstanceOf(IllegalStateException.class)
-                  .hasMessageContaining("no ambient");
-            });
+        .run(() -> {
+          assertThatThrownBy(() -> repository.acquire(request()))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining("no ambient");
+          assertThatThrownBy(() -> repository.read(request()))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining("no ambient");
+        });
     verifyNoInteractions(dsl, manager, associations, lifecycle);
   }
 
@@ -98,11 +96,10 @@ class WorldCanonicalPlayerAdmissionHoldRepositoryTest {
             7L,
             8L);
     account()
-        .run(
-            () ->
-                assertThatThrownBy(() -> repository.acquire(changed))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("namespace"));
+        .run(() ->
+            assertThatThrownBy(() -> repository.acquire(changed))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("namespace"));
     verifyNoInteractions(dsl, manager, associations, lifecycle);
   }
 

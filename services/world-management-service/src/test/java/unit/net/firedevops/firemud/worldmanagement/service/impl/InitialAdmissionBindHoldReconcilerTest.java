@@ -55,7 +55,7 @@ class InitialAdmissionBindHoldReconcilerTest {
         Mockito.mock(InitialAdmissionBindHoldRepository.class);
     InitialAdmissionBindHoldService service = Mockito.mock(InitialAdmissionBindHoldService.class);
     ObjectProvider<GameSessionInitialAdmissionBindProofClient> proofClientProvider = mockProvider();
-    when(repository.findNonterminalLegacy(32)).thenReturn(List.of(first, second));
+    when(repository.findNonterminal(32)).thenReturn(List.of(first, second));
     when(proofClientProvider.getIfAvailable()).thenReturn(null);
     doThrow(new IllegalStateException("stale reconciliation CAS"))
         .when(service)
@@ -89,10 +89,9 @@ class InitialAdmissionBindHoldReconcilerTest {
 
     assertThat(counter(meterRegistry, "GS_OWNER_PENDING")).isEqualTo(1.0);
     assertThat(meterRegistry.getMeters())
-        .allSatisfy(
-            meter ->
-                assertThat(meter.getId().getTags())
-                    .containsExactly(Tag.of("error_code", "GS_OWNER_PENDING")));
+        .allSatisfy(meter ->
+            assertThat(meter.getId().getTags())
+                .containsExactly(Tag.of("error_code", "GS_OWNER_PENDING")));
     verify(service).reconcileOwnerProof(hold.holdId(), ownerProof);
   }
 
@@ -167,7 +166,7 @@ class InitialAdmissionBindHoldReconcilerTest {
   private static InitialAdmissionBindHoldRepository repositoryWith(InitialAdmissionBindHold hold) {
     InitialAdmissionBindHoldRepository repository =
         Mockito.mock(InitialAdmissionBindHoldRepository.class);
-    when(repository.findNonterminalLegacy(32)).thenReturn(List.of(hold));
+    when(repository.findNonterminal(32)).thenReturn(List.of(hold));
     return repository;
   }
 

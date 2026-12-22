@@ -54,16 +54,15 @@ public class FriendServiceImpl implements FriendService {
         .findFirstByTenantIdAndAccountIdAndFriendAccountIdAndStatus(
             request.tenantId(), request.accountId(), request.friendAccountId(), "active")
         .map(this::toDto)
-        .orElseGet(
-            () -> {
-              AccountFriendLink link = new AccountFriendLink();
-              link.setTenantId(request.tenantId());
-              link.setAccountId(request.accountId());
-              link.setFriendAccountId(request.friendAccountId());
-              link.setStatus("active");
-              link.setCreatedAt(Instant.now());
-              return toDto(accountFriendLinkRepository.save(link));
-            });
+        .orElseGet(() -> {
+          AccountFriendLink link = new AccountFriendLink();
+          link.setTenantId(request.tenantId());
+          link.setAccountId(request.accountId());
+          link.setFriendAccountId(request.friendAccountId());
+          link.setStatus("active");
+          link.setCreatedAt(Instant.now());
+          return toDto(accountFriendLinkRepository.save(link));
+        });
   }
 
   @Override
@@ -163,9 +162,8 @@ public class FriendServiceImpl implements FriendService {
             .orElseGet(Map::of);
     List<String> presenceAccountIds =
         friendAccountIds.stream()
-            .filter(
-                friendAccountId ->
-                    canQueryPresence(visibilityPolicyFor(friendAccountId, visibilityPolicies)))
+            .filter(friendAccountId ->
+                canQueryPresence(visibilityPolicyFor(friendAccountId, visibilityPolicies)))
             .toList();
     Map<String, FriendPresenceDto> byAccountId =
         loadFriendPresenceByAccountId(tenantId, accountId, presenceAccountIds, visibilityPolicies);

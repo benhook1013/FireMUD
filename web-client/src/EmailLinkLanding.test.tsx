@@ -68,3 +68,58 @@ it('mounts the reset form and sends the typed password only on explicit submissi
     }
   );
 });
+
+it('captures replacement reset links in the same document and resets the form', async () => {
+  const request = await openLanding('/reset-password');
+  screen.getByText(/this link is invalid/i);
+
+  window.location.hash = 'token=00000000-0000-4000-8000-000000000001';
+  const firstInput =
+    await screen.findByLabelText<HTMLInputElement>('New password');
+  expect(window.location.hash).toBe('');
+  fireEvent.change(firstInput, { target: { value: 'unsent-password' } });
+
+  window.location.hash = 'token=00000000-0000-4000-8000-000000000002';
+  const secondInput = await screen.findByDisplayValue<HTMLInputElement>('');
+  expect(secondInput).not.toBe(firstInput);
+  expect(window.location.hash).toBe('');
+  expect(request).not.toHaveBeenCalled();
+
+  fireEvent.change(secondInput, { target: { value: 'test-password' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Update password' }));
+  await screen.findByText('Your password has been updated.');
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    '/api/account/auth/complete-password-reset',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: '00000000-0000-4000-8000-000000000002',
+        newPassword: 'test-password',
+      }),
+    }
+  );
+});
+
+it('does not retain reset form state after Back to a tokenless entry', async () => {
+  const request = await openLanding('/reset-password');
+  screen.getByText(/this link is invalid/i);
+
+  // Apply the destination then deliver the browser's ordered events
+  // synchronously, without loading a page or relying on traversal timers.
+  window.history.pushState(null, '', '/reset-password#token=synthetic-next');
+  fireEvent(window, new PopStateEvent('popstate'));
+  const firstInput = screen.getByLabelText<HTMLInputElement>('New password');
+  expect(window.location.hash).toBe('');
+  fireEvent.change(firstInput, { target: { value: 'unsent-password' } });
+  fireEvent(window, new HashChangeEvent('hashchange'));
+  expect(screen.getByLabelText('New password')).toBe(firstInput);
+  expect(firstInput.value).toBe('unsent-password');
+
+  window.history.replaceState(null, '', '/reset-password');
+  fireEvent(window, new PopStateEvent('popstate'));
+  fireEvent(window, new HashChangeEvent('hashchange'));
+  screen.getByText(/this link is invalid/i);
+  expect(screen.queryByLabelText('New password')).toBeNull();
+  expect(request).not.toHaveBeenCalled();
+});

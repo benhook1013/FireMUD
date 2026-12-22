@@ -7,6 +7,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Predicate;
 import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
@@ -42,18 +43,52 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
 
   private final WorldCanonicalInitialAdmissionHoldOwner owner;
   private final String trustedNamespace;
+  private final Predicate<UUID> retainsEligibleAssociation;
   private final RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources;
 
   public WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       @Value("${firemud.grpc.workload-namespace:}") String trustedNamespace) {
-    this(owner, trustedNamespace, null);
+    this(owner, trustedNamespace, ignored -> true, null);
   }
 
-  public WorldCanonicalInitialAdmissionHoldGrpcService(
+  public static WorldCanonicalInitialAdmissionHoldGrpcService forRunOwnedFixture(
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      WorldCanonicalInstanceAssociationRepository associations,
+      String trustedNamespace) {
+    return forRunOwnedFixture(owner, associations, trustedNamespace, null);
+  }
+
+  public static WorldCanonicalInitialAdmissionHoldGrpcService forRunOwnedFixture(
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      WorldCanonicalInstanceAssociationRepository associations,
+      String trustedNamespace,
+      RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources) {
+    Objects.requireNonNull(associations, "associations");
+    return new WorldCanonicalInitialAdmissionHoldGrpcService(
+        owner,
+        trustedNamespace,
+        id ->
+            associations
+                .readOwnerAssociation(id)
+                .filter(WorldCanonicalInstanceAssociation::isRunOwnedFixture)
+                .isPresent(),
+        fixtureSources);
+  }
+
+  WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       String trustedNamespace,
       RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources) {
+    this(owner, trustedNamespace, ignored -> true, Objects.requireNonNull(fixtureSources));
+  }
+
+  private WorldCanonicalInitialAdmissionHoldGrpcService(
+      WorldCanonicalInitialAdmissionHoldOwner owner,
+      String trustedNamespace,
+      Predicate<UUID> retainsEligibleAssociation,
+      RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources) {
+    this.retainsEligibleAssociation = retainsEligibleAssociation;
     this.owner = Objects.requireNonNull(owner, "owner");
     if (!GrpcPeerIdentity.isValidNamespace(trustedNamespace)) {
       throw new IllegalArgumentException("World workload namespace is invalid");
@@ -94,6 +129,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
 
     try {
+      requireEligibleAssociation(holdRequest);
       HoldIdentity identity = owner.acquire(holdRequest, lifecycleRequest);
       responseObserver.onNext(
           AcquireCanonicalInitialAdmissionHoldResponse.newBuilder()
@@ -171,6 +207,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
 
     try {
+      requireEligibleAssociation(holdRequest);
       HoldIdentity identity = owner.readIdentity(holdRequest).orElse(null);
       if (identity == null) {
         fail(
@@ -258,6 +295,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
 
     try {
+      requireEligibleAssociation(identity.request());
       WorldCanonicalInitialAdmissionHoldState state =
           owner.readState(identity, lifecycleRequest).orElse(null);
       if (state == null) {
@@ -304,6 +342,15 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
   }
 
+  private void requireEligibleAssociation(Request request) {
+    // Classification comes from the immutable World-owned association, not
+    // the caller. The owner still validates all binding and lifecycle evidence.
+    if (!retainsEligibleAssociation.test(request.canonicalGameInstanceId())) {
+      throw new WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException(
+          "An eligible canonical World association is not retained");
+    }
+  }
+
   private boolean requireAuthenticatedGameSessionPeer(StreamObserver<?> responseObserver) {
     GrpcPeerIdentity peer = GrpcPeerIdentity.current();
     if (peer == null) {
@@ -321,7 +368,8 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     fail(
         responseObserver,
         Status.PERMISSION_DENIED,
-        "Only the verified same-namespace Game Session workload without end-user context is allowed");
+        "Only the verified same-namespace Game Session workload without end-user context is"
+            + " allowed");
     return false;
   }
 

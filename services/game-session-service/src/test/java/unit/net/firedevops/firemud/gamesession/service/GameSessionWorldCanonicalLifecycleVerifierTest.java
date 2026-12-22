@@ -119,14 +119,12 @@ class GameSessionWorldCanonicalLifecycleVerifierTest {
             sourceRequest.playableStateNamespaceId(),
             changedLaunch);
     var changedActive = withLifecycle(preparing, changedRead, "ACTIVE", 42L, 4L);
-    assertThatThrownBy(
-            () ->
-                verifier.verifyActiveAfterPreparing(verifiedPreparing, changedRead, changedActive))
+    assertThatThrownBy(() ->
+            verifier.verifyActiveAfterPreparing(verifiedPreparing, changedRead, changedActive))
         .hasMessageContaining("canonical launch request binding");
     var wrongExpectedLaunch = new Expected(activeRead.request(), changedLaunch);
-    assertThatThrownBy(
-            () ->
-                verifier.verifyActiveAfterPreparing(verifiedPreparing, wrongExpectedLaunch, active))
+    assertThatThrownBy(() ->
+            verifier.verifyActiveAfterPreparing(verifiedPreparing, wrongExpectedLaunch, active))
         .hasMessageContaining("complete launch binding");
   }
 
@@ -172,19 +170,14 @@ class GameSessionWorldCanonicalLifecycleVerifierTest {
       var changedActive = withLifecycle(changedCapture, activeRead, "ACTIVE", 42L, 4L);
       var changedCurrentActive =
           withLifecycle(changedCapture, currentActiveRead, "ACTIVE", 42L, 5L);
-      assertThatThrownBy(
-              () ->
-                  verifier.verifyCurrentPreparing(
-                      verifiedPreparing, preparingRead, changedPreparing))
+      assertThatThrownBy(() ->
+              verifier.verifyCurrentPreparing(verifiedPreparing, preparingRead, changedPreparing))
           .hasMessageContaining("original preparation capture");
-      assertThatThrownBy(
-              () ->
-                  verifier.verifyActiveAfterPreparing(verifiedPreparing, activeRead, changedActive))
+      assertThatThrownBy(() ->
+              verifier.verifyActiveAfterPreparing(verifiedPreparing, activeRead, changedActive))
           .hasMessageContaining("original preparation capture");
-      assertThatThrownBy(
-              () ->
-                  verifier.verifyCurrentActive(
-                      verifiedActive, currentActiveRead, changedCurrentActive))
+      assertThatThrownBy(() ->
+              verifier.verifyCurrentActive(verifiedActive, currentActiveRead, changedCurrentActive))
           .hasMessageContaining("original preparation capture");
     }
 
@@ -208,51 +201,45 @@ class GameSessionWorldCanonicalLifecycleVerifierTest {
     var verifiedActive = verifier.verifyActiveAfterPreparing(verifiedPreparing, activeRead, active);
     var currentActiveRead = nextRead(source, CURRENT_ACTIVE_READ);
 
-    assertThatThrownBy(
-            () ->
-                verifier.verifyCurrentPreparing(
-                    verifiedPreparing,
-                    preparingRead,
-                    withLifecycle(source, preparingRead, "PREPARING", 42L, 60L)))
+    assertThatThrownBy(() ->
+            verifier.verifyCurrentPreparing(
+                verifiedPreparing,
+                preparingRead,
+                withLifecycle(source, preparingRead, "PREPARING", 42L, 60L)))
         .hasMessageContaining("PREPARING lifecycle epoch changed");
-    assertThatThrownBy(
-            () ->
-                verifier.verifyCurrentPreparing(
-                    verifiedPreparing,
-                    preparingRead,
-                    withLifecycle(source, preparingRead, "PREPARING", 41L, 59L)))
+    assertThatThrownBy(() ->
+            verifier.verifyCurrentPreparing(
+                verifiedPreparing,
+                preparingRead,
+                withLifecycle(source, preparingRead, "PREPARING", 41L, 59L)))
         .hasMessageContaining("moved backwards");
     for (long wrongEpoch : List.of(41L, 43L)) {
-      assertThatThrownBy(
-              () ->
-                  verifier.verifyActiveAfterPreparing(
-                      verifiedPreparing,
-                      activeRead,
-                      withLifecycle(source, activeRead, "ACTIVE", wrongEpoch, 64L)))
+      assertThatThrownBy(() ->
+              verifier.verifyActiveAfterPreparing(
+                  verifiedPreparing,
+                  activeRead,
+                  withLifecycle(source, activeRead, "ACTIVE", wrongEpoch, 64L)))
           .hasMessageContaining("immediately follow PREPARING");
     }
     for (long staleRow : List.of(59L, 60L)) {
-      assertThatThrownBy(
-              () ->
-                  verifier.verifyActiveAfterPreparing(
-                      verifiedPreparing,
-                      activeRead,
-                      withLifecycle(source, activeRead, "ACTIVE", 42L, staleRow)))
+      assertThatThrownBy(() ->
+              verifier.verifyActiveAfterPreparing(
+                  verifiedPreparing,
+                  activeRead,
+                  withLifecycle(source, activeRead, "ACTIVE", 42L, staleRow)))
           .hasMessageContaining("row version did not advance");
     }
-    assertThatThrownBy(
-            () ->
-                verifier.verifyCurrentActive(
-                    verifiedActive,
-                    currentActiveRead,
-                    withLifecycle(source, currentActiveRead, "ACTIVE", 43L, 65L)))
+    assertThatThrownBy(() ->
+            verifier.verifyCurrentActive(
+                verifiedActive,
+                currentActiveRead,
+                withLifecycle(source, currentActiveRead, "ACTIVE", 43L, 65L)))
         .hasMessageContaining("ACTIVE lifecycle epoch changed");
-    assertThatThrownBy(
-            () ->
-                verifier.verifyCurrentActive(
-                    verifiedActive,
-                    currentActiveRead,
-                    withLifecycle(source, currentActiveRead, "ACTIVE", 42L, 63L)))
+    assertThatThrownBy(() ->
+            verifier.verifyCurrentActive(
+                verifiedActive,
+                currentActiveRead,
+                withLifecycle(source, currentActiveRead, "ACTIVE", 42L, 63L)))
         .hasMessageContaining("moved backwards");
 
     var maxEpoch = withLifecycle(source, expected(source), "PREPARING", Long.MAX_VALUE, 60L);
@@ -267,10 +254,8 @@ class GameSessionWorldCanonicalLifecycleVerifierTest {
     for (String status :
         List.of("PREPARING", "FAILED_PRE_ACTIVATION", "TERMINATING", "TERMINATED")) {
       var response = withLifecycle(source, currentActiveRead, status, 42L, 65L);
-      assertThatThrownBy(
-              () ->
-                  verifier.verifyActiveAfterPreparing(
-                      verifiedPreparing, currentActiveRead, response))
+      assertThatThrownBy(() ->
+              verifier.verifyActiveAfterPreparing(verifiedPreparing, currentActiveRead, response))
           .hasMessageContaining("not ACTIVE");
       assertThatThrownBy(
               () -> verifier.verifyCurrentActive(verifiedActive, currentActiveRead, response))

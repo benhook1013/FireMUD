@@ -64,10 +64,9 @@ class AccountPublicationAuthorizationBindingTest {
     var source =
         new SourceEvidence(
             SourceKind.ACCOUNT, UUID.randomUUID().toString(), "1", "1", null, null, new byte[] {1});
-    assertThatThrownBy(
-            () ->
-                new AccountPublicationAuthorizationBinding(
-                    UUID.randomUUID(), UUID.randomUUID(), input, List.of(source)))
+    assertThatThrownBy(() ->
+            new AccountPublicationAuthorizationBinding(
+                UUID.randomUUID(), UUID.randomUUID(), input, List.of(source)))
         .isInstanceOf(IllegalArgumentException.class);
     var exact =
         new SourceEvidence(
@@ -78,10 +77,9 @@ class AccountPublicationAuthorizationBindingTest {
             null,
             null,
             new byte[] {1});
-    assertThatThrownBy(
-            () ->
-                new AccountPublicationAuthorizationBinding(
-                    UUID.randomUUID(), UUID.randomUUID(), input, List.of(exact, exact)))
+    assertThatThrownBy(() ->
+            new AccountPublicationAuthorizationBinding(
+                UUID.randomUUID(), UUID.randomUUID(), input, List.of(exact, exact)))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(
             () -> AccountPublicationAuthorizationBinding.fromStored(exact.canonicalBytes()))

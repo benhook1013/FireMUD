@@ -45,18 +45,17 @@ public final class AccountCharacterCreateSettlementService {
     }
     var original =
         Objects.requireNonNull(
-            transaction.execute(
-                status -> {
-                  var intent =
-                      repository
-                          .findOperation(namespace, operation)
-                          .orElseThrow(AccountCharacterCreateDelegationBindings::invalid);
-                  if (!mutationDigest.equals(intent.mutationDigest()))
-                    throw AccountCharacterCreateDelegationBindings.invalid();
-                  return repository
-                      .findProtection(intent)
+            transaction.execute(status -> {
+              var intent =
+                  repository
+                      .findOperation(namespace, operation)
                       .orElseThrow(AccountCharacterCreateDelegationBindings::invalid);
-                }));
+              if (!mutationDigest.equals(intent.mutationDigest()))
+                throw AccountCharacterCreateDelegationBindings.invalid();
+              return repository
+                  .findProtection(intent)
+                  .orElseThrow(AccountCharacterCreateDelegationBindings::invalid);
+            }));
     var retained = transaction.execute(status -> repository.findSettlement(original));
     if (retained != null && retained.isPresent()) return retained.orElseThrow();
     var account =

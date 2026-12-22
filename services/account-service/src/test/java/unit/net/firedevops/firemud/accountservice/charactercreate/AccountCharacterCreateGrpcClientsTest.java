@@ -3,6 +3,9 @@ package net.firedevops.firemud.accountservice.charactercreate;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -11,6 +14,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.ByteString;
+import io.grpc.ManagedChannel;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -27,6 +31,7 @@ import net.firedevops.firemud.gamesession.v1.CharacterCreateTargetProtection;
 import net.firedevops.firemud.gamesession.v1.CharacterCreateTargetServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CharacterCreateTargetSnapshot;
 import net.firedevops.firemud.gamesession.v1.ReadOriginalCharacterCreateTargetProtectionRequest;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
@@ -37,26 +42,33 @@ class AccountCharacterCreateGrpcClientsTest {
   private static final String NAMESPACE = "creation-client-proof";
   @TempDir Path directory;
   private final GrpcChannelFactory channels = mock(GrpcChannelFactory.class);
+  private final ManagedChannel inertChannel = mock(ManagedChannel.class);
+  private AccountCharacterCreateGameSessionClient initializedTarget;
+
+  @AfterEach
+  void closeInitializedTarget() throws Exception {
+    if (initializedTarget != null) {
+      initializedTarget.close();
+      verify(inertChannel).shutdown();
+    }
+  }
 
   @Test
   void allClientsRequireFileBackedMutualTlsBeforeChannelConstruction() throws Exception {
     var plaintext = tls();
     plaintext.setPlaintext(true);
     for (var invalid : java.util.Arrays.asList(plaintext, null, new CommonGrpcClientProperties())) {
-      assertThatThrownBy(
-              () ->
-                  new AccountCharacterCreateGameSessionClient(
-                      new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
+      assertThatThrownBy(() ->
+              new AccountCharacterCreateGameSessionClient(
+                  new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  new AccountCharacterCreateWorldClient(
-                      new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
+      assertThatThrownBy(() ->
+              new AccountCharacterCreateWorldClient(
+                  new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
           .isInstanceOf(IllegalArgumentException.class);
-      assertThatThrownBy(
-              () ->
-                  new AccountCharacterCreateEntityClient(
-                      new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
+      assertThatThrownBy(() ->
+              new AccountCharacterCreateEntityClient(
+                  new ServiceEndpointsProperties(), invalid, channels, NAMESPACE))
           .isInstanceOf(IllegalArgumentException.class);
     }
     verifyNoInteractions(channels);
@@ -80,22 +92,20 @@ class AccountCharacterCreateGrpcClientsTest {
     var acquisitions = ArgumentCaptor.forClass(AcquireCharacterCreateTargetProtectionRequest.class);
     verify(stub, times(2)).acquireCharacterCreateTargetProtection(acquisitions.capture());
     assertThat(acquisitions.getAllValues())
-        .allSatisfy(
-            request ->
-                assertThat(request.getAccountProtection())
-                    .isEqualTo(AccountCharacterCreateDelegationBindings.selector(account)));
+        .allSatisfy(request ->
+            assertThat(request.getAccountProtection())
+                .isEqualTo(AccountCharacterCreateDelegationBindings.selector(account)));
     var reads = ArgumentCaptor.forClass(ReadOriginalCharacterCreateTargetProtectionRequest.class);
     verify(stub, times(2)).readOriginalCharacterCreateTargetProtection(reads.capture());
     assertThat(reads.getAllValues())
-        .allSatisfy(
-            request -> {
-              assertThat(request.getAccountProtection())
-                  .isEqualTo(AccountCharacterCreateDelegationBindings.selector(account));
-              assertThat(request.getGameSessionProtectionId())
-                  .isEqualTo(target.getGameSessionProtectionId());
-              assertThat(request.getGameSessionProtectionFence())
-                  .isEqualTo(target.getGameSessionProtectionFence());
-            });
+        .allSatisfy(request -> {
+          assertThat(request.getAccountProtection())
+              .isEqualTo(AccountCharacterCreateDelegationBindings.selector(account));
+          assertThat(request.getGameSessionProtectionId())
+              .isEqualTo(target.getGameSessionProtectionId());
+          assertThat(request.getGameSessionProtectionFence())
+              .isEqualTo(target.getGameSessionProtectionFence());
+        });
     verify(stub, times(4)).withDeadlineAfter(5, TimeUnit.SECONDS);
     verify(stub, times(4))
         .withMaxInboundMessageSize(AccountCharacterCreateDelegationBindings.MAX_PROTECTION_BYTES);
@@ -147,16 +157,17 @@ class AccountCharacterCreateGrpcClientsTest {
   private AccountCharacterCreateGameSessionClient targetClient(
       CharacterCreateTargetServiceGrpc.CharacterCreateTargetServiceBlockingStub stub)
       throws Exception {
+    when(channels.buildChannel(
+            anyString(), anyInt(), any(CommonGrpcClientProperties.class), anyBoolean()))
+        .thenReturn(inertChannel);
     var client =
         new AccountCharacterCreateGameSessionClient(
             new ServiceEndpointsProperties(), tls(), channels, NAMESPACE);
+    initializedTarget = client;
+    client.init();
     Field current = AbstractReloadingBlockingGrpcClient.class.getDeclaredField("stub");
     current.setAccessible(true);
     current.set(client, stub);
-    Field initialized =
-        AbstractReloadingBlockingGrpcClient.class.getDeclaredField("explicitlyInitialized");
-    initialized.setAccessible(true);
-    initialized.set(client, true);
     return client;
   }
 

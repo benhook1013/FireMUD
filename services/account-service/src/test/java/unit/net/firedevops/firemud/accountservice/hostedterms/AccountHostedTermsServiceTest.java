@@ -2,7 +2,11 @@ package unit.net.firedevops.firemud.accountservice.hostedterms;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalMatchers.aryEq;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -23,6 +27,7 @@ import net.firedevops.firemud.accountservice.hostedterms.HostedTermsEncoding;
 import net.firedevops.firemud.accountservice.hostedterms.HostedTermsRepository;
 import net.firedevops.firemud.accountservice.hostedterms.IndividualHostedTermsAcceptance;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
@@ -50,13 +55,14 @@ class AccountHostedTermsServiceTest {
     when(fixture.repository.readCatalog(fixture.scopeId, terms.versionId())).thenReturn(terms);
     when(fixture.repository.readAcceptanceByRequest(action.actionRequestId()))
         .thenReturn(Optional.empty());
+    byte[] actionBytes = HostedTermsEncoding.affirmativeAction(action);
     when(fixture.repository.insertAcceptance(
-            any(UUID.class), any(), any(), any(), any(byte[].class)))
+            any(UUID.class), eq(action), eq(party), eq(terms), aryEq(actionBytes)))
         .thenReturn(expected);
 
     assertThat(fixture.service.accept(action.actionRequestId())).isEqualTo(expected);
     verify(fixture.repository)
-        .insertAcceptance(any(UUID.class), any(), any(), any(), any(byte[].class));
+        .insertAcceptance(any(UUID.class), eq(action), eq(party), eq(terms), aryEq(actionBytes));
   }
 
   @Test
@@ -203,6 +209,7 @@ class AccountHostedTermsServiceTest {
         .isEqualTo(HostedTermsRepository.PublicationStatus.COMMITTED);
     assertThat(materialResult.candidate().sourceVersion()).isEqualTo(2);
     assertThat(materialResult.candidate().materialGeneration()).isEqualTo(2);
+    assertPublicationCompleted(material, materialResult);
 
     Fixture nonmaterial = new Fixture();
     HostedTermsCatalogVersion oldNonmaterial =
@@ -229,6 +236,9 @@ class AccountHostedTermsServiceTest {
         nonmaterial.service.publish(nonmaterial.requestId);
     assertThat(nonmaterialResult.candidate().sourceVersion()).isEqualTo(2);
     assertThat(nonmaterialResult.candidate().materialGeneration()).isEqualTo(1);
+    assertThat(nonmaterialResult.status())
+        .isEqualTo(HostedTermsRepository.PublicationStatus.COMMITTED);
+    assertPublicationCompleted(nonmaterial, nonmaterialResult);
   }
 
   @Test
@@ -352,26 +362,25 @@ class AccountHostedTermsServiceTest {
     assertThat(version.documentDigest()).isEqualTo(HostedTermsEncoding.digest(document));
     assertThat(HostedTermsEncoding.catalog(version))
         .isEqualTo(HostedTermsEncoding.catalog(version));
-    assertThatThrownBy(
-            () ->
-                new HostedTermsCatalogVersion(
-                    UUID.randomUUID(),
-                    fixture.scopeId,
-                    null,
-                    "Test Operator",
-                    1,
-                    document,
-                    HostedTermsEncoding.digest("different".getBytes()),
-                    1,
-                    1,
-                    HostedTermsCatalogVersion.Materiality.INITIAL,
-                    null,
-                    null,
-                    "test-publication",
-                    1,
-                    "test-notice",
-                    1,
-                    NOW))
+    assertThatThrownBy(() ->
+            new HostedTermsCatalogVersion(
+                UUID.randomUUID(),
+                fixture.scopeId,
+                null,
+                "Test Operator",
+                1,
+                document,
+                HostedTermsEncoding.digest("different".getBytes()),
+                1,
+                1,
+                HostedTermsCatalogVersion.Materiality.INITIAL,
+                null,
+                null,
+                "test-publication",
+                1,
+                "test-notice",
+                1,
+                NOW))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("Document digest");
   }
@@ -518,6 +527,22 @@ class AccountHostedTermsServiceTest {
         actionBytes,
         HostedTermsEncoding.digest(actionBytes),
         OffsetDateTime.ofInstant(NOW, ZoneOffset.UTC));
+  }
+
+  private static void assertPublicationCompleted(
+      Fixture fixture, AccountHostedTermsService.PublicationResult result) {
+    var sourceChange =
+        ArgumentCaptor.forClass(DraftAuthorizationFenceRepository.SourceChange.class);
+    verify(fixture.fences).requestSourceChange(sourceChange.capture());
+    var change = sourceChange.getValue();
+    var candidate = result.candidate();
+    var ordered = inOrder(fixture.repository, fixture.fences);
+    ordered
+        .verify(fixture.repository)
+        .completePublication(
+            eq(fixture.requestId), eq(candidate),
+            aryEq(HostedTermsEncoding.catalog(candidate)), aryEq(change.canonicalBytes()));
+    ordered.verify(fixture.fences).markSourceCommitted(same(change));
   }
 
   private static final class Fixture {

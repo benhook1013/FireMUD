@@ -62,6 +62,11 @@ public final class AccountPlayerAdmissionEntitlementGrpcService implements Binda
     return factory.createServer();
   }
 
+  /** Preserves the protected binding used in managed and standalone composition. */
+  public ServerServiceDefinition bindProtectedService() {
+    return bindService();
+  }
+
   /** Every registration path retains the exact TLS workload guard, including Spring discovery. */
   @Override
   public ServerServiceDefinition bindService() {

@@ -68,6 +68,39 @@ public final class AccountCharacterCreateSourceResolver
     return new ResolvedSource(action, response.toByteArray());
   }
 
+  /** The only source difference tolerated for an insert conflict is the echoed read UUID. */
+  static boolean sameSourceExceptCorrelation(byte[] retained, byte[] candidate) {
+    try {
+      var original = ReadCharacterCreatePublicSourceResponse.parseFrom(retained);
+      var attempted = ReadCharacterCreatePublicSourceResponse.parseFrom(candidate);
+      if (!original.hasRequest()
+          || !attempted.hasRequest()
+          || !Arrays.equals(retained, original.toByteArray())
+          || !Arrays.equals(candidate, attempted.toByteArray())
+          || !canonicalCorrelationId(original.getRequest().getReadRequestId())
+          || !canonicalCorrelationId(attempted.getRequest().getReadRequestId())) return false;
+      return Arrays.equals(
+          retained,
+          attempted.toBuilder()
+              .setRequest(
+                  attempted.getRequest().toBuilder()
+                      .setReadRequestId(original.getRequest().getReadRequestId()))
+              .build()
+              .toByteArray());
+    } catch (InvalidProtocolBufferException malformed) {
+      return false;
+    }
+  }
+
+  private static boolean canonicalCorrelationId(String value) {
+    try {
+      UUID uuid = UUID.fromString(value);
+      return uuid.toString().equals(value) && !uuid.equals(new UUID(0, 0));
+    } catch (IllegalArgumentException malformed) {
+      return false;
+    }
+  }
+
   @Override
   public void requireExactOriginalSource(AccountCharacterCreateIntent intent) {
     AccountCharacterCreateDelegationBindings.outsideSql();
@@ -186,11 +219,10 @@ public final class AccountCharacterCreateSourceResolver
     var json = JsonMapper.builder().build();
     var selected =
         authored.projections().stream()
-            .filter(
-                projection ->
-                    RealmEntryPolicy.parseCanonical(projection.policy().canonicalJson(), json)
-                        .realmSlug()
-                        .equals(request.getRealmSlug()))
+            .filter(projection ->
+                RealmEntryPolicy.parseCanonical(projection.policy().canonicalJson(), json)
+                    .realmSlug()
+                    .equals(request.getRealmSlug()))
             .toList();
     if (selected.size() != 1) throw invalid();
     var projection = selected.getFirst();
