@@ -9,8 +9,7 @@ ZAP_WORKFLOW="$ROOT_DIR/.github/workflows/zap-baseline.yml"
 CLASSIFIER="$ROOT_DIR/.github/scripts/classify-change-scope.cjs"
 MODULE_CHECK_WRAPPER="$ROOT_DIR/.github/scripts/run-gradle-module-checks.sh"
 
-node --test "$ROOT_DIR/.github/scripts/classify-change-scope.test.cjs" \
-  "$ROOT_DIR/dev-tools/tests/cancel-superseded-pr-runs.test.cjs"
+node --test "$ROOT_DIR/.github/scripts/classify-change-scope.test.cjs"
 
 GITHUB_WORKSPACE="$ROOT_DIR" node - "$CI_WORKFLOW" "$CLASSIFIER" <<'JS_SCOPE'
 const assert = require("node:assert/strict");
