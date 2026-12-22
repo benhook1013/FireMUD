@@ -39,6 +39,7 @@ import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionResponse;
 import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomResponse;
 import net.firedevops.firemud.entitymanagement.v1.InventoryItem;
 import net.firedevops.firemud.entitymanagement.v1.PickupItemFromRoomResponse;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.entitymanagement.v1.QueryInventoryRequest;
 import net.firedevops.firemud.entitymanagement.v1.QueryInventoryResponse;
 import net.firedevops.firemud.gamelogic.logic.command.DefaultCommandParser;
@@ -66,7 +67,11 @@ import net.firedevops.firemud.gamelogic.v1.MoveResult;
 import net.firedevops.firemud.gamelogic.v1.PickupVisibleRoomItemRequest;
 import net.firedevops.firemud.gamelogic.v1.PingRequest;
 import net.firedevops.firemud.gamelogic.v1.PingResponse;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveResponse;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
+import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc.WorldManagementServiceBlockingStub;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -79,6 +84,137 @@ class GameLogicGrpcServiceTest {
           "spiffe://firemud/ns/test/sa/world-management-service",
           TEST_NAMESPACE,
           "world-management-service");
+
+  @Test
+  void canonicalMovePlansTheExactWorldRouteForGameSession() {
+    var meters = new SimpleMeterRegistry();
+    var world = Mockito.mock(WorldManagementServiceBlockingStub.class);
+    var service = newMovePlanner(new MoveAggregationService(world, meters), meters);
+    var request = canonicalMoveRequest();
+    @SuppressWarnings("unchecked")
+    StreamObserver<PlanCanonicalMoveResponse> observer = Mockito.mock(StreamObserver.class);
+
+    SessionContext.setContext(null, List.of(), Map.of(), true, "game-session-service", "session-1");
+    withPeer(gameSessionPeer(TEST_NAMESPACE), () -> service.planCanonicalMove(request, observer));
+
+    Mockito.verify(observer)
+        .onNext(
+            PlanCanonicalMoveResponse.newBuilder()
+                .setSchemaVersion(1)
+                .setToRoomInstanceId(18)
+                .build());
+    Mockito.verify(observer).onCompleted();
+    Mockito.verifyNoMoreInteractions(observer);
+    Mockito.verifyNoInteractions(world);
+  }
+
+  @Test
+  void canonicalMoveRejectsOtherWorkloadsBeforePlanning() {
+    var planner = Mockito.mock(MoveAggregationService.class);
+    var service = newMovePlanner(planner, new SimpleMeterRegistry());
+    var request = canonicalMoveRequest();
+    SessionContext.setContext(null, List.of(), Map.of(), true, "game-session-service", "session-1");
+
+    assertMovePlanningFailure(service, request, null, Status.Code.UNAUTHENTICATED);
+    assertMovePlanningFailure(service, request, WRONG_PEER, Status.Code.PERMISSION_DENIED);
+    assertMovePlanningFailure(
+        service, request, gameSessionPeer("another"), Status.Code.PERMISSION_DENIED);
+
+    var peer = gameSessionPeer(TEST_NAMESPACE);
+    SessionContext.setContext(null, List.of(), Map.of(), true, "world-management-service", "world");
+    assertMovePlanningFailure(service, request, peer, Status.Code.PERMISSION_DENIED);
+    SessionContext.setContext(TEST_TENANT.toString(), List.of("platformAdmin"), Map.of());
+    assertMovePlanningFailure(service, request, peer, Status.Code.PERMISSION_DENIED);
+    Mockito.verifyNoInteractions(planner);
+  }
+
+  @Test
+  void canonicalMoveRejectsMalformedScopeAndRoute() {
+    var meters = new SimpleMeterRegistry();
+    var world = Mockito.mock(WorldManagementServiceBlockingStub.class);
+    var service = newMovePlanner(new MoveAggregationService(world, meters), meters);
+    var request = canonicalMoveRequest();
+    var peer = gameSessionPeer(TEST_NAMESPACE);
+    SessionContext.setContext(null, List.of(), Map.of(), true, "game-session-service", "session-1");
+
+    for (var malformed :
+        List.of(
+            request.toBuilder().setCanonicalTenantUuid("22").build(),
+            request.toBuilder().setCanonicalGameInstanceUuid("0-0-0-0-0").build(),
+            request.toBuilder().setPlayableStateScopeValue(9).build(),
+            request.toBuilder().clearRoute().build(),
+            request.toBuilder().setDirection("west").build(),
+            request.toBuilder().setCharacterUuid(TEST_TENANT.toString()).build(),
+            request.toBuilder().setOperationalRegionUuid(TEST_TENANT.toString()).build(),
+            request.toBuilder()
+                .setRoute(request.getRoute().toBuilder().setFromLocationVersion(Long.MAX_VALUE))
+                .build(),
+            request.toBuilder()
+                .setRoute(request.getRoute().toBuilder().setToRoomInstanceId(17))
+                .build())) {
+      assertMovePlanningFailure(service, malformed, peer, Status.Code.INVALID_ARGUMENT);
+    }
+    Mockito.verifyNoInteractions(world);
+  }
+
+  private GameLogicGrpcService newMovePlanner(
+      MoveAggregationService planner, SimpleMeterRegistry meters) {
+    return new GameLogicGrpcService(
+        Mockito.mock(PingService.class),
+        Mockito.mock(CommandServiceImpl.class),
+        Mockito.mock(LookAggregationService.class),
+        Mockito.mock(CommunicationAggregationService.class),
+        planner,
+        Mockito.mock(ItemRuntimeService.class),
+        Mockito.mock(GameLogicDraftDesignDigestService.class),
+        mockAttestationService(),
+        meters,
+        TEST_NAMESPACE);
+  }
+
+  private static PlanCanonicalMoveRequest canonicalMoveRequest() {
+    return PlanCanonicalMoveRequest.newBuilder()
+        .setSchemaVersion(1)
+        .setCanonicalTenantUuid(TEST_TENANT.toString())
+        .setCanonicalGameInstanceUuid("00000000-0000-0000-0000-000000000021")
+        .setPlayableStateNamespaceUuid("00000000-0000-0000-0000-000000000022")
+        .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+        .setCharacterUuid("00000000-0000-0000-0000-000000000024")
+        .setOperationalRegionUuid("00000000-0000-0000-0000-000000000025")
+        .setDirection("east")
+        .setRoute(
+            CanonicalWorldMovementRoute.newBuilder()
+                .setSchemaVersion(1)
+                .setPlacementOperationUuid("00000000-0000-0000-0000-000000000023")
+                .setCharacterUuid("00000000-0000-0000-0000-000000000024")
+                .setDirection("east")
+                .setFromRoomInstanceId(17)
+                .setFromLocationVersion(3)
+                .setToRoomInstanceId(18)
+                .setOperationalRegionUuid("00000000-0000-0000-0000-000000000025")
+                .setLifecycleEpoch(1))
+        .build();
+  }
+
+  private static GrpcPeerIdentity gameSessionPeer(String namespace) {
+    return new GrpcPeerIdentity(
+        "spiffe://firemud/ns/" + namespace + "/sa/game-session-service",
+        namespace,
+        "game-session-service");
+  }
+
+  private static void assertMovePlanningFailure(
+      GameLogicGrpcService service,
+      PlanCanonicalMoveRequest request,
+      GrpcPeerIdentity peer,
+      Status.Code expectedCode) {
+    @SuppressWarnings("unchecked")
+    StreamObserver<PlanCanonicalMoveResponse> observer = Mockito.mock(StreamObserver.class);
+    withPeer(peer, () -> service.planCanonicalMove(request, observer));
+    Mockito.verify(observer)
+        .onError(Mockito.argThat(error -> Status.fromThrowable(error).getCode() == expectedCode));
+    Mockito.verifyNoMoreInteractions(observer);
+  }
 
   private static PublicationReadGuard publicationReadGuard() {
     return new PublicationReadGuard(TEST_NAMESPACE);

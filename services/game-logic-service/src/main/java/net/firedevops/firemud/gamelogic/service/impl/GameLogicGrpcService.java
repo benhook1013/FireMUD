@@ -8,10 +8,12 @@ import io.micrometer.core.annotation.Timed;
 import io.micrometer.core.instrument.MeterRegistry;
 import net.firedevops.firemud.common.gamelogic.GameLogicPublicationSourceReadGrpcCodec;
 import net.firedevops.firemud.common.grpc.GrpcAppErrors;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.AdminAuthorizationException;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationException;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
 import net.firedevops.firemud.common.security.PublicationReadGuard;
+import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionRequest;
 import net.firedevops.firemud.entitymanagement.v1.ApplyActorConditionResponse;
 import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomRequest;
@@ -57,6 +59,8 @@ import net.firedevops.firemud.gamelogic.v1.MoveResult;
 import net.firedevops.firemud.gamelogic.v1.PickupVisibleRoomItemRequest;
 import net.firedevops.firemud.gamelogic.v1.PingRequest;
 import net.firedevops.firemud.gamelogic.v1.PingResponse;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveResponse;
 import net.firedevops.firemud.gamelogic.v1.SendCommunicationRequest;
 import net.firedevops.firemud.gamelogic.v1.SendCommunicationResponse;
 import net.firedevops.firemud.shared.v1.ErrorDetail;
@@ -70,6 +74,7 @@ import org.springframework.grpc.server.service.GrpcService;
 @GrpcService
 public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceImplBase {
   private static final Logger logger = LoggerFactory.getLogger(GameLogicGrpcService.class);
+  private static final String GAME_SESSION = "game-session-service";
   private static final String PUBLICATION_READ_FAILURE_DESCRIPTION =
       "Exact retained publication source read failed";
   private final PingService pingService;
@@ -92,6 +97,7 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
   private final MeterRegistry meterRegistry;
 
   private final PublicationReadGuard publicationReadGuard;
+  private final String workloadNamespace;
 
   @Autowired
   public GameLogicGrpcService(
@@ -115,7 +121,8 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
         gameLogicDraftDesignDigestService,
         gameplaySessionAttestationService,
         meterRegistry,
-        PublicationReadGuard.configured(workloadNamespace));
+        PublicationReadGuard.configured(workloadNamespace),
+        workloadNamespace);
   }
 
   GameLogicGrpcService(
@@ -152,6 +159,32 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
       GameplaySessionAttestationService gameplaySessionAttestationService,
       MeterRegistry meterRegistry,
       PublicationReadGuard publicationReadGuard) {
+    this(
+        pingService,
+        commandService,
+        lookAggregationService,
+        communicationAggregationService,
+        moveAggregationService,
+        itemRuntimeService,
+        gameLogicDraftDesignDigestService,
+        gameplaySessionAttestationService,
+        meterRegistry,
+        publicationReadGuard,
+        null);
+  }
+
+  private GameLogicGrpcService(
+      PingService pingService,
+      CommandService commandService,
+      LookAggregationService lookAggregationService,
+      CommunicationAggregationService communicationAggregationService,
+      MoveAggregationService moveAggregationService,
+      ItemRuntimeService itemRuntimeService,
+      GameLogicDraftDesignDigestService gameLogicDraftDesignDigestService,
+      GameplaySessionAttestationService gameplaySessionAttestationService,
+      MeterRegistry meterRegistry,
+      PublicationReadGuard publicationReadGuard,
+      String workloadNamespace) {
     this.pingService = pingService;
     this.commandService = commandService;
     this.lookAggregationService = lookAggregationService;
@@ -162,6 +195,7 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
     this.gameplaySessionAttestationService = gameplaySessionAttestationService;
     this.meterRegistry = meterRegistry;
     this.publicationReadGuard = publicationReadGuard;
+    this.workloadNamespace = workloadNamespace;
   }
 
   @Override
@@ -369,6 +403,34 @@ public class GameLogicGrpcService extends GameLogicServiceGrpc.GameLogicServiceI
               .build());
       responseObserver.onCompleted();
     }
+  }
+
+  @Override
+  @Timed(value = "gamelogicGrpc.planCanonicalMove")
+  public void planCanonicalMove(
+      PlanCanonicalMoveRequest request, StreamObserver<PlanCanonicalMoveResponse> observer) {
+    var peer = GrpcPeerIdentity.current();
+    if (peer == null) {
+      observer.onError(Status.UNAUTHENTICATED.asRuntimeException());
+      return;
+    }
+    if (!peer.isService(GAME_SESSION)
+        || !peer.isInNamespace(workloadNamespace)
+        || !SessionContext.isInternalService()
+        || !GAME_SESSION.equals(SessionContext.getServiceName())
+        || SessionContext.hasAuthenticatedCallerContext()) {
+      observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+      return;
+    }
+    final PlanCanonicalMoveResponse plan;
+    try {
+      plan = moveAggregationService.planCanonical(request);
+    } catch (IllegalArgumentException malformed) {
+      observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      return;
+    }
+    observer.onNext(plan);
+    observer.onCompleted();
   }
 
   @Override

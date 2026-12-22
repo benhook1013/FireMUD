@@ -5,6 +5,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
+import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.CommandActor;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
@@ -17,6 +20,44 @@ final class CanonicalMovementExecutor {
 
   CanonicalMovementExecutor(CanonicalMovementRootRepository roots) {
     this.roots = Objects.requireNonNull(roots, "roots");
+  }
+
+  WorldReceipt executeAdmitted(
+      MovementBinding binding,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      String commandId,
+      String direction,
+      String workloadNamespace,
+      GameLogicClient planner,
+      CanonicalWorldMovementClient world) {
+    var identity = binding.identity();
+    var scope =
+        switch (identity.playableStateScope()) {
+          case "SHARED" -> PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED;
+          case "ISOLATED" -> PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED;
+          default ->
+              throw new IllegalArgumentException("Expected a canonical playable state scope");
+        };
+    var request =
+        PlanCanonicalMoveRequest.newBuilder()
+            .setSchemaVersion(1)
+            .setCanonicalTenantUuid(identity.tenantId().toString())
+            .setCanonicalGameInstanceUuid(identity.gameInstanceId().toString())
+            .setPlayableStateNamespaceUuid(identity.playableStateNamespaceId().toString())
+            .setPlayableStateScope(scope)
+            .setCharacterUuid(identity.characterId().toString())
+            .setOperationalRegionUuid(identity.regionId().toString())
+            .setDirection(direction)
+            .build();
+    return executeAdmitted(
+        binding,
+        installation,
+        commandId,
+        direction,
+        route ->
+            planner.planCanonicalMove(
+                workloadNamespace, request.toBuilder().setRoute(route).build()),
+        world);
   }
 
   WorldReceipt executeAdmitted(

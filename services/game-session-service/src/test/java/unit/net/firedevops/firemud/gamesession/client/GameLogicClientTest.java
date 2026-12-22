@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.client;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_SELF;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -14,6 +15,8 @@ import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
 import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomRequest;
 import net.firedevops.firemud.entitymanagement.v1.DropItemToRoomResponse;
@@ -35,10 +38,13 @@ import net.firedevops.firemud.gamelogic.v1.LookRequest;
 import net.firedevops.firemud.gamelogic.v1.LookResult;
 import net.firedevops.firemud.gamelogic.v1.MoveResult;
 import net.firedevops.firemud.gamelogic.v1.PickupVisibleRoomItemRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveResponse;
 import net.firedevops.firemud.gamelogic.v1.SendCommunicationRequest;
 import net.firedevops.firemud.gamelogic.v1.SendCommunicationResponse;
 import net.firedevops.firemud.gamesession.service.SessionContext;
 import net.firedevops.firemud.shared.v1.RoomInstanceRef;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalWorldMovementRoute;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -205,6 +211,49 @@ class GameLogicClientTest {
     MoveResult result = client.resolveMove(SESSION_CONTEXT, "R-1021", "north", "");
 
     assertThat(result.getSuccess()).isTrue();
+  }
+
+  @Test
+  void canonicalMoveUsesThePeerQualifiedPlannerAndRejectsAChangedDestination() throws Exception {
+    var client = newClient();
+    var stub = mock(GameLogicServiceGrpc.GameLogicServiceBlockingStub.class, RETURNS_SELF);
+    var request =
+        PlanCanonicalMoveRequest.newBuilder()
+            .setSchemaVersion(1)
+            .setCanonicalTenantUuid("00000000-0000-0000-0000-000000000021")
+            .setCanonicalGameInstanceUuid("00000000-0000-0000-0000-000000000022")
+            .setPlayableStateNamespaceUuid("00000000-0000-0000-0000-000000000023")
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+            .setCharacterUuid("00000000-0000-0000-0000-000000000025")
+            .setOperationalRegionUuid("00000000-0000-0000-0000-000000000026")
+            .setDirection("EAST")
+            .setRoute(
+                CanonicalWorldMovementRoute.newBuilder()
+                    .setSchemaVersion(1)
+                    .setPlacementOperationUuid("00000000-0000-0000-0000-000000000024")
+                    .setCharacterUuid("00000000-0000-0000-0000-000000000025")
+                    .setDirection("EAST")
+                    .setFromRoomInstanceId(17)
+                    .setFromLocationVersion(3)
+                    .setToRoomInstanceId(18)
+                    .setOperationalRegionUuid("00000000-0000-0000-0000-000000000026")
+                    .setLifecycleEpoch(1))
+            .build();
+    var plan = PlanCanonicalMoveResponse.newBuilder().setSchemaVersion(1).setToRoomInstanceId(18);
+    when(stub.planCanonicalMove(request))
+        .thenReturn(plan.build(), plan.setToRoomInstanceId(19).build());
+    setStub(client, stub);
+
+    assertThat(client.planCanonicalMove("test", request)).isEqualTo(18);
+    verify(stub).withDeadlineAfter(5L, TimeUnit.SECONDS);
+    verify(stub).withCallCredentials(any(GrpcServerPeerIdentityCallCredentials.class));
+    verify(stub).withInterceptors(any(GrpcServerPeerIdentityClientInterceptor.class));
+    verify(stub).withMaxOutboundMessageSize(2048);
+    verify(stub).withMaxInboundMessageSize(128);
+    verify(stub).planCanonicalMove(request);
+    assertThatThrownBy(() -> client.planCanonicalMove("test", request))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Game Logic changed the exact World movement destination");
   }
 
   @Test

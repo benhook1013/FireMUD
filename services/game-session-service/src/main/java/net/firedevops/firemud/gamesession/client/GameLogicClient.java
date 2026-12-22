@@ -49,6 +49,7 @@ import net.firedevops.firemud.gamelogic.v1.MoveResult;
 import net.firedevops.firemud.gamelogic.v1.PickupVisibleRoomItemRequest;
 import net.firedevops.firemud.gamelogic.v1.PingRequest;
 import net.firedevops.firemud.gamelogic.v1.PingResponse;
+import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRunOwnedFixtureLookRequest;
 import net.firedevops.firemud.gamelogic.v1.ResolveRunOwnedFixtureLookResponse;
 import net.firedevops.firemud.gamelogic.v1.RunOwnedFixtureLookServiceGrpc;
@@ -232,6 +233,25 @@ public class GameLogicClient
             .setSessionAttestation(sessionAttestation(context, canonicalRoomId))
             .build();
     return callStub().resolveMove(request);
+  }
+
+  /** Sends an admitted movement route to the authenticated Game Logic planner. */
+  public long planCanonicalMove(String workloadNamespace, PlanCanonicalMoveRequest request) {
+    String peer = "spiffe://firemud/ns/" + workloadNamespace + "/sa/game-logic-service";
+    var response =
+        callStub()
+            .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
+            .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer))
+            .withMaxOutboundMessageSize(2048)
+            .withMaxInboundMessageSize(128)
+            .planCanonicalMove(request);
+    if (response.getSchemaVersion() != 1
+        || !response.getUnknownFields().asMap().isEmpty()
+        || response.getToRoomInstanceId() <= 0
+        || response.getToRoomInstanceId() != request.getRoute().getToRoomInstanceId()) {
+      throw new IllegalStateException("Game Logic changed the exact World movement destination");
+    }
+    return response.getToRoomInstanceId();
   }
 
   public QueryInventoryResponse queryInventory(SessionContext context) {
