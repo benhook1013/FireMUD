@@ -30,7 +30,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NoReturn
 
 DEFAULT_USERNAME = "demo@example.com"
 DEFAULT_PASSWORD = "swordfish"
@@ -979,6 +979,7 @@ def run_smoke(
     *,
     http_request: HttpRequest = _default_http_request,
     websocket_factory: WebSocketFactory | None = None,
+    _report_phase: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run the diagnostic flow; injected transports keep tests offline."""
     if not math.isfinite(config.timeout_seconds) or config.timeout_seconds <= 0:
@@ -1009,14 +1010,20 @@ def run_smoke(
                 origin=config.origin,
             )
 
+    if _report_phase:
+        _report_phase("bootstrap")
     bootstrap_token = _bootstrap(config, http_request)
     sessions: list[dict[str, str]] = []
+    if _report_phase:
+        _report_phase("context")
     cookie, target = _connect_context(
         config,
         http_request,
         bootstrap_token,
         f"hosted-websocket-playable-smoke-{uuid.uuid4()}",
     )
+    if _report_phase:
+        _report_phase("gameplay upgrade/session")
     sessions.append(
         _run_gameplay_session(
             config,
@@ -1027,6 +1034,8 @@ def run_smoke(
         )
     )
     if config.exercise_reconnect:
+        if _report_phase:
+            _report_phase("reconnect")
         _require_replayed_cookie_rejected(config, websocket_factory, cookie)
         second_bootstrap = _bootstrap(config, http_request)
         cookie, second_target = _connect_context(
@@ -1046,6 +1055,8 @@ def run_smoke(
             )
         )
     if config.revoke_url:
+        if _report_phase:
+            _report_phase("revoke")
         response = _request(
             http_request,
             config,
@@ -1096,7 +1107,67 @@ def _config_from_args(args: argparse.Namespace) -> SmokeConfig:
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+CLI_WATCHDOG_EXIT = 124
+_CLI_PHASES = frozenset(
+    ("initial setup/readiness", "bootstrap", "context", "gameplay upgrade/session", "reconnect", "revoke")
+)
+
+
+def _write_cli_watchdog_message(message: bytes) -> None:
+    try:
+        os.write(sys.stderr.fileno(), message)
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+
+def _exit_cli_watchdog(phase: str) -> NoReturn:
+    # Never let a blocked stderr pipe or a non-fd stream keep the CLI alive.
+    # Do not toggle inherited file flags, which may also affect the launcher.
+    try:
+        writer = threading.Thread(
+            target=_write_cli_watchdog_message,
+            args=(f"Hosted first-party WSS smoke timed out during {phase}.\n".encode("ascii"),),
+            daemon=True,
+        )
+        writer.start()
+        writer.join(0.02)
+    finally:
+        os._exit(CLI_WATCHDOG_EXIT)
+
+
+def _run_with_cli_watchdog(config: SmokeConfig, timeout: int) -> dict[str, Any]:
+    """Cap this dedicated CLI process without changing its transport adapters."""
+    deadline = time.monotonic() + timeout
+    decision = threading.Lock()
+    finished = False
+    phase = "initial setup/readiness"
+
+    def report_phase(value: str) -> None:
+        nonlocal phase
+        if value in _CLI_PHASES:
+            phase = value
+
+    def expire() -> None:
+        with decision:
+            if not finished:
+                # Exit only this process. The OS closes its sockets; server-side
+                # logout or revocation cannot be guaranteed at this deadline.
+                _exit_cli_watchdog(phase)
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        return run_smoke(config, _report_phase=report_phase)
+    finally:
+        with decision:
+            if time.monotonic() >= deadline:
+                _exit_cli_watchdog(phase)
+            finished = True
+        timer.cancel()
+
+
+def main(argv: Sequence[str] | None = None, *, cli_watchdog: bool = False) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gateway-base", default=os.environ.get("SMOKE_GATEWAY_API_BASE", DEFAULT_GATEWAY_BASE))
     parser.add_argument("--auth-base", default=os.environ.get("PLAYER_EXPERIENCE_AUTH_API_BASE"))
@@ -1126,15 +1197,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--timeout", type=float, default=float(os.environ.get("SMOKE_TIMEOUT_SECONDS", "10")))
     parser.add_argument(
+        "--overall-timeout",
+        type=int,
+        default=300,
+        help="CLI-only overall seconds (1–1800; defaults to 300). On expiry the process exits 124 "
+        "and closes its sockets; logout or token revocation may not finish.",
+    )
+    parser.add_argument(
         "--logout",
         action="store_true",
         help="Opt into LOGOUT diagnostics (currently expected to fail with LOGOUT_UNAVAILABLE)",
     )
     parser.add_argument("--reconnect", action="store_true")
     args = parser.parse_args(argv)
+    if not 1 <= args.overall_timeout <= 1800:
+        parser.error("--overall-timeout must be between 1 and 1800 seconds")
     config = _config_from_args(args)
     try:
-        result = run_smoke(config)
+        result = _run_with_cli_watchdog(config, args.overall_timeout) if cli_watchdog else run_smoke(config)
     except HostedWebSocketPlayableSmokeError as exc:
         print(
             f"Hosted first-party WSS smoke failed: {redact_credentials(exc, config.username, config.password)}",
@@ -1146,4 +1226,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(cli_watchdog=True))
