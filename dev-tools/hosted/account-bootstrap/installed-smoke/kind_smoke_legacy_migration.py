@@ -18,6 +18,8 @@ from kind_smoke_migration_driver import run_fenced_migration
 DB = "game_session_service"
 STORAGE_USER = "gs_storage_owner"
 _CREDENTIALS = "game-session-legacy-migration"
+# Match the Game Session and shared Saga scripts in the migration driver's exact inventory.
+_EXPECTED_SQL_MIGRATIONS = 133
 _PG_OBSERVATION = """
 BEGIN READ ONLY;
 SELECT json_build_object(
@@ -337,7 +339,7 @@ def migrate_game_session(scope, backing, redis, observer_password, postgres_volu
         observe_redis=lambda: _redis_observation(backing, redis, observer_password),
     )
     receipt = postgres_read(backing, _DATABASE_DISPOSITION)
-    expected = f"{pg['systemIdentifier']}|{pg['databaseOid']}|VERIFIED|132"
+    expected = f"{pg['systemIdentifier']}|{pg['databaseOid']}|VERIFIED|{_EXPECTED_SQL_MIGRATIONS}"
     require(
         receipt == expected and _redis_observation(backing, redis, observer_password) == cache,
         "Installed migration did not retain the exact VERIFIED database and Redis",
@@ -470,7 +472,10 @@ def stage_game_session_migration(scope, backing, redis, observer_password, image
 
 
 def verify_runtime_migration(kube, migration, volume):
-    expected = f"{migration['postgresSystemIdentifier']}|{migration['postgresDatabaseOid']}|VERIFIED|132"
+    expected = (
+        f"{migration['postgresSystemIdentifier']}|{migration['postgresDatabaseOid']}"
+        f"|VERIFIED|{_EXPECTED_SQL_MIGRATIONS}"
+    )
     state = run(
         kube + ["exec", "-i", "postgres", "--", "psql", "-XqAt", "-U", "postgres", "-d", DB, "-v", "ON_ERROR_STOP=1"],
         _DATABASE_DISPOSITION + "\n",
