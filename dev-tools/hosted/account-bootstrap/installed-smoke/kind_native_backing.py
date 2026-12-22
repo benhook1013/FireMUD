@@ -364,7 +364,7 @@ def _postgres_image(scope, tag, image_id):
     return image, original, platform
 
 
-def install_postgres(scope, *, image_tag, image_id, game_session_migration=None):
+def install_postgres(scope, *, image_tag, image_id, game_session_migration=None, include_game_logic=False):
     scope.check_scope()
     image, image_index, manifest_digest = _postgres_image(scope, image_tag, image_id)
     uid_pg, gid_pg = (
@@ -403,6 +403,8 @@ def install_postgres(scope, *, image_tag, image_id, game_session_migration=None)
             "world_management_service",
         )
     }
+    if include_game_logic:
+        owners["game_logic_service"] = secrets.token_hex(24)
     write_private(
         scope.artifacts / "database-credentials.json", json.dumps({"postgres": password, "owners": owners}) + "\n"
     )
@@ -498,6 +500,8 @@ def install_postgres(scope, *, image_tag, image_id, game_session_migration=None)
            else f"CREATE DATABASE {name} OWNER {name};")
         for name, token in owners.items()
     )
+    if include_game_logic:
+        sql += "\nREVOKE CONNECT, TEMPORARY ON DATABASE game_logic_service FROM PUBLIC;"
     run(
         scope.kube
         + ["exec", "-i", "postgres", "--", "psql", "-XqAt", "-U", "postgres", "-d", "firemud", "-v", "ON_ERROR_STOP=1"],

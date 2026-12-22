@@ -15,6 +15,10 @@ GRADLE_RUN_SECONDS = 230
 GRADLE_CANCEL_SECONDS = 30
 GRADLE_TOTAL_SECONDS = 300
 
+GAME_LOGIC_SCHEMA = "game_logic_service"
+GAME_LOGIC_MIGRATION = "1003"
+GAME_LOGIC_MIGRATION_RECEIPT = "game-logic-migration-receipt.json"
+
 
 _FIRST_OPEN_OWNER_TARGETS = {
     "game-session-service": ("game_session_service", "1074"),
@@ -173,4 +177,13 @@ def migrate_observer_owners(repo, root):
             "entity-management-service": ("entity_management_service", "1027"),
         },
         "observer-migrations-receipt.json",
+    )
+
+
+def migrate_game_logic_owner(repo, root):
+    return migrate_owners(
+        repo,
+        root,
+        {"game-logic-service": (GAME_LOGIC_SCHEMA, GAME_LOGIC_MIGRATION)},
+        GAME_LOGIC_MIGRATION_RECEIPT,
     )

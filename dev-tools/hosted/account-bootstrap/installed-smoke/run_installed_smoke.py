@@ -474,7 +474,7 @@ def stage_installed_postgres(repo, scope, backing, install_postgres):
         raise
 
 
-def install_smoke_storage(scope, backing, head, *, image_tag, image_id):
+def install_smoke_storage(scope, backing, head, *, image_tag, image_id, include_game_logic=False):
     from kind_coordination_tls import REDIS_IMAGE
     from kind_native_backing import install_coordination, install_postgres
     from kind_smoke_images import install_smoke_image
@@ -502,7 +502,10 @@ def install_smoke_storage(scope, backing, head, *, image_tag, image_id):
     redis_installation = install_coordination(backing, migration_observer_password=observer_password)
     driver = install_smoke_image(scope, f"firemud-game-session-migration-driver:{head}", head)
     stage_migration = partial(stage_game_session_migration, scope, backing, redis_installation, observer_password, driver)
-    install_postgres(backing, image_tag=image_tag, image_id=image_id, game_session_migration=stage_migration)
+    install_postgres(
+        backing, image_tag=image_tag, image_id=image_id, game_session_migration=stage_migration,
+        include_game_logic=include_game_logic,
+    )
     install_cache(scope, backing, coordination_ref)
     return redis_installation
 
@@ -518,11 +521,12 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     from kind_smoke_images import install_smoke_image
     from kind_smoke_ingress import initial_receiver_observation, install_held_ingress
     from kind_smoke_scope import create_installed_smoke_scope
-    from native_owner_migrations import migrate_first_open_owners, migrate_observer_owners
+    from native_owner_migrations import migrate_first_open_owners, migrate_game_logic_owner, migrate_observer_owners
     from stage_catalog_observers import stage_catalog_observers
     from stage_game_design import stage_game_design
     from stage_world import stage_world
 
+    include_game_logic = os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true"
     scope = create_installed_smoke_scope(root, kind, node_image)
     anchor = subprocess.check_output(scope.kubectl("get", "namespace", "kube-system", "-o", "json"), timeout=12)
     backing = KindBacking(
@@ -535,10 +539,13 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
         docker_node_id=scope.container_id,
     )
     install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
-    redis_installation = stage_installed_postgres(repo, scope, backing, partial(install_smoke_storage, scope, head=head))
+    storage = partial(install_smoke_storage, scope, head=head, include_game_logic=include_game_logic)
+    redis_installation = stage_installed_postgres(repo, scope, backing, storage)
 
     migrate_first_open_owners(repo, root)
     migrate_observer_owners(repo, root)
+    if include_game_logic:
+        migrate_game_logic_owner(repo, root)
     provision_restricted_first_open_role(backing)
     enable_held_login_storage(backing)
     if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
@@ -548,7 +555,8 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     stage_script(repo, root, "kind_smoke_owner_inputs.py", receipt="owner-inputs-receipt.json")
     (root / "catalog-request").write_text(__import__("uuid").uuid4().hex + "\n")
     images = {}
-    for service in WORKLOADS:
+    workloads = (*WORKLOADS, "game-logic-service") if include_game_logic else WORKLOADS
+    for service in workloads:
         pin = install_smoke_image(scope, runtime_image_tag(tag, service), head)
         key = {"world-management-service": "world", "game-session-service": "game-session"}.get(service, service)
         (root / key).mkdir(mode=0o700, exist_ok=True)
@@ -574,6 +582,10 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
     )
     world = stage_world(repo, root, head)
     stage_catalog_observers(repo, root, head)
+    if include_game_logic:
+        from stage_game_logic import stage_game_logic
+
+        stage_game_logic(backing, head)
     require_installed_world_ready(scope, world)
     install_held_ingress(repo, scope, backing, images)
     stage_script(repo, root, "kind_smoke_receivers.py", "apply")
@@ -614,10 +626,10 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
 
     wait_for(matured_plan, 410, "Account's exact readiness plan and its cache-age interval")
     stage_script(repo, root, "kind_smoke_receivers.py", "deliver", seconds=150)
-    finish_installed_smoke(repo, scope, backing, redis_installation)
+    finish_installed_smoke(repo, scope, backing, redis_installation, include_game_logic=include_game_logic)
 
 
-def finish_installed_smoke(repo, scope, backing, redis_installation):
+def finish_installed_smoke(repo, scope, backing, redis_installation, *, include_game_logic=False):
     from kind_coordination_tls import REDIS_PORT
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
@@ -688,6 +700,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 held_login_storage=True,
                 issuer_backing=backing,
                 include_actor_placement=os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true",
+                include_game_logic=include_game_logic,
                 after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
             )
     finally:

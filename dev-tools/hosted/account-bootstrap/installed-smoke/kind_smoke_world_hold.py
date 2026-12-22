@@ -37,7 +37,8 @@ from kind_world_socket_backing import (
     OwnerSocketWitness,
     verify_world_socket_backing,
 )
-from native_owner_migrations import first_open_migration_bindings
+from native_owner_migrations import GAME_LOGIC_MIGRATION_RECEIPT, first_open_migration_bindings
+from stage_game_logic import GAME_LOGIC, GAME_LOGIC_STAGE_RECEIPT
 
 _HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
 
@@ -63,11 +64,11 @@ def _read_owned_content(command):
     return subprocess.check_output(command, timeout=current_read_seconds(15))
 
 
-def application_endpoint_witness(resource, services, pods, node):
+def application_endpoint_witness(resource, services, pods, node, *, workloads=_HELD_GRPC_SERVICES):
     """Pin the ready application endpoints used by first OPEN behind the fence."""
     slices = _complete_items(resource, "discovery.k8s.io/v1", "EndpointSliceList")
     witness = {}
-    for name in _HELD_GRPC_SERVICES:
+    for name in workloads:
         service = services[name]
         pod = pods[name]
         service_uid = service["metadata"]["uid"]
@@ -161,7 +162,7 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
-    issuer_backing=None, include_actor_placement=False,
+    issuer_backing=None, include_actor_placement=False, include_game_logic=False,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -195,6 +196,10 @@ def hold_installed_world(
         "spring-cloud-gateway",
         "tcp-proxy-service",
     }
+    held_grpc_services = _HELD_GRPC_SERVICES
+    if include_game_logic:
+        nonowners.add(GAME_LOGIC)
+        held_grpc_services = (*held_grpc_services, GAME_LOGIC)
     stage_paths = sorted(
         (*root.glob("authored-*.yaml"), *((root / "coordination").glob("authored-stage-*.yaml"))),
         key=lambda p: (p.stat().st_mtime_ns, str(p)),
@@ -499,10 +504,10 @@ def hold_installed_world(
 
     def observe_application_endpoints(items, lineage):
         by_uid = {obj["metadata"]["uid"]: obj for key, obj in items.items() if key[:2] == ("Pod", "dev")}
-        service_objects = {name: items[("Service", "dev", name)] for name in _HELD_GRPC_SERVICES}
-        selected_pods = {name: by_uid[lineage[("active", name)][0]] for name in _HELD_GRPC_SERVICES}
+        service_objects = {name: items[("Service", "dev", name)] for name in held_grpc_services}
+        selected_pods = {name: by_uid[lineage[("active", name)][0]] for name in held_grpc_services}
         slices = _read_current_kube_json(kube, "--raw", "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices")
-        return application_endpoint_witness(slices, service_objects, selected_pods, node)
+        return application_endpoint_witness(slices, service_objects, selected_pods, node, workloads=held_grpc_services)
 
     def catalog_backing(items, call=run):
         [pod] = [
@@ -680,6 +685,18 @@ def hold_installed_world(
     operation = UUID(json.loads((root / "capability.json").read_bytes())["operationId"])
     live = actual_objects()
     lineage = installed_identity(live)
+    if include_game_logic:
+        game_logic_stage = json.loads((root / GAME_LOGIC_STAGE_RECEIPT).read_bytes())
+        migration = live[("ConfigMap", "dev", GAME_LOGIC + "-migration")]
+        assert (
+            lineage["active", GAME_LOGIC][:2] == (game_logic_stage["podUid"], game_logic_stage["containerId"])
+            and live["Pod", "dev", "postgres"]["metadata"]["uid"] == game_logic_stage["postgresPodUid"]
+            and migration["metadata"]["uid"] == game_logic_stage["migrationConfigMapUid"]
+            and migration["immutable"] is True
+            and migration["data"] == {
+                GAME_LOGIC_MIGRATION_RECEIPT: (root / GAME_LOGIC_MIGRATION_RECEIPT).read_text(),
+            }
+        ), "Game Logic startup evidence differs from the held roster"
     mounted_inputs = observe_materialized_inputs(live, lineage)
     ready_catalog, retained_catalog_backing = initial_catalog_readiness(live)
     live = actual_objects()
