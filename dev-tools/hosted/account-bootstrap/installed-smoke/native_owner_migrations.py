@@ -18,8 +18,8 @@ TUNNEL_START_SECONDS = 15
 
 
 _FIRST_OPEN_OWNER_TARGETS = {
-    "game-session-service": ("game_session_service", "1074.1"),
-    "world-management-service": ("world_management_service", "1077"),
+    "game-session-service": ("game_session_service", "1078"),
+    "world-management-service": ("world_management_service", "1078"),
 }
 
 
