@@ -60,7 +60,8 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
         new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, source)
             .completeInitialBootstrap(operation.operationId(), operation.requestId());
     var control =
-        new CanonicalGameplayIssuerAdmissionControlRepository(dsl).installInitialOpen(anchor, source);
+        new CanonicalGameplayIssuerAdmissionControlRepository(dsl)
+            .installInitialOpen(anchor, source);
     return new InitialOpenInstallation(anchor, control);
   }
 

@@ -250,12 +250,14 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
 
         var current = source.readFreshCurrentState();
         var persistedControl =
-            schema.dsl().transactionResult(configuration -> {
-              DSLContext transaction = DSL.using(configuration);
-              CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
-              return CanonicalGameplayIssuerAdmissionControlRepository.requireOpenInTransaction(
-                  transaction, anchor, current);
-            });
+            schema
+                .dsl()
+                .transactionResult(configuration -> {
+                  DSLContext transaction = DSL.using(configuration);
+                  CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+                  return CanonicalGameplayIssuerAdmissionControlRepository.requireOpenInTransaction(
+                      transaction, anchor, current);
+                });
         assertThat(persistedControl.state())
             .isEqualTo(CanonicalGameplayIssuerAdmissionControlValue.State.OPEN);
         assertThat(persistedControl.liveBarrierEpoch()).isEqualTo(BigInteger.ONE);
