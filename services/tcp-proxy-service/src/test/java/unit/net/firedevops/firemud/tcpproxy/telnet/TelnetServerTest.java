@@ -30,10 +30,10 @@ import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
-import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.tcpproxy.health.GatewayGameplayReadinessProbe;
 import net.firedevops.firemud.tcpproxy.service.TcpProxyEventService;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -473,7 +473,8 @@ class TelnetServerTest {
     activateProjectedGeneration(mount, generation);
   }
 
-  private static void activateProjectedGeneration(Path mount, String generation) throws IOException {
+  private static void activateProjectedGeneration(Path mount, String generation)
+      throws IOException {
     Path nextPointer = mount.resolve("..data-next");
     Files.createSymbolicLink(nextPointer, Path.of(generation));
     Files.move(
@@ -509,7 +510,8 @@ class TelnetServerTest {
   private static SSLContext tlsClientContext(X509Certificate rotatedCa) throws Exception {
     KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
     trustStore.load(null, null);
-    try (InputStream certificate = TelnetServerTest.class.getResourceAsStream("/certs/dev-cert.pem")) {
+    try (InputStream certificate =
+        TelnetServerTest.class.getResourceAsStream("/certs/dev-cert.pem")) {
       assertNotNull(certificate);
       trustStore.setCertificateEntry(
           "initial-telnet-server",
