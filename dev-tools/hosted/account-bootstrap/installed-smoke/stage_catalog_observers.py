@@ -1,9 +1,11 @@
 """Install all three native catalog-only observers with their scoped SQL grants."""
 
+import hashlib
 import json
 import os
 import re
 import secrets
+import ssl
 import subprocess
 import sys
 from uuid import UUID, uuid4
@@ -77,6 +79,40 @@ def stage_entity_actor_writer(pod):
         "FIREMUD_SERVICES_GAME_SESSION_SERVICE": "game-session-service:6565",
     }
     container["env"].extend({"name": key, "value": value} for key, value in actor_env.items())
+
+
+def installed_entity_look_inputs(root, pod):
+    identity = "entity-installed-look-source"
+    mount = "/etc/firemud/installed-look"
+    capability = "initial-admission-capability.json"
+    receipt = "source-receipt.json"
+    spec = pod["spec"]
+    (container,) = spec["containers"]
+    spec["volumes"].append({"name": identity, "configMap": {"name": identity, "defaultMode": 0o444}})
+    container["volumeMounts"].extend(
+        {"name": identity, "mountPath": f"{mount}/{file}", "subPath": file, "readOnly": True}
+        for file in (capability, receipt)
+    )
+    leaf = ssl.PEM_cert_to_DER_cert((root / "keys/game-logic-service.crt").read_text())
+    environment = {
+        "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK": "true",
+        "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED": "false",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH": f"{mount}/{capability}",
+        "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH": f"{mount}/{receipt}",
+        "FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256": hashlib.sha256(leaf).hexdigest(),
+    }
+    container["env"].extend({"name": name, "value": value} for name, value in environment.items())
+    # stage_world retained the exact receipt observed on the run-owned Game Design volume.
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": identity, "namespace": "dev"},
+        "immutable": True,
+        "data": {
+            capability: (root / "capability.json").read_bytes().decode("utf-8"),
+            receipt: (root / "authored-source-owner-receipt.json").read_bytes().decode("utf-8"),
+        },
+    }
 
 
 def stage_catalog_observers(repo, root, head):
@@ -291,6 +327,8 @@ def stage_catalog_observers(repo, root, head):
     stage = stage_fixed_demo_observers(pods, services, inputs, node, request, include_entity=True)
     if actor_writer_enabled:
         stage_entity_actor_writer(pods["entity-management-service"])
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true":
+        stage = (*stage, installed_entity_look_inputs(root, pods["entity-management-service"]))
     objects = [*stage, *services.values(), *pods.values()]
 
     create(kube, objects, root / "authored-observer-stage.yaml")
