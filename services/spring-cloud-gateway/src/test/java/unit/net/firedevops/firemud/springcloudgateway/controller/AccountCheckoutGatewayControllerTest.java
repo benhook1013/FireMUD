@@ -97,6 +97,26 @@ class AccountCheckoutGatewayControllerTest {
   }
 
   @Test
+  void unavailableWithoutRetryDelayIsNoStoreAndOmitsRetryHeader() {
+    var auth = mock(AccountControlUiAuthenticationClient.class);
+    var controller =
+        new AccountCheckoutGatewayController(
+            auth, mock(AccountCheckoutHttpClient.class), properties());
+    when(auth.login(any(), any()))
+        .thenReturn(
+            new AccountControlUiAuthenticationGrpcCodec.Result(
+                AccountControlUiAuthenticationGrpcCodec.Outcome.ABUSE_UNAVAILABLE, null, null));
+    var response = controller.login(secureExchange("/api/account/auth/login", loginJson())).block();
+    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+    assertThat(response.getHeaders().getFirst(HttpHeaders.RETRY_AFTER)).isNull();
+    assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+    assertThat(new String(response.getBody(), StandardCharsets.UTF_8))
+        .contains("\"status\":\"AUTH_ABUSE_CONTROL_UNAVAILABLE\"")
+        .doesNotContain(SECRET, TOKEN, ACCOUNT_ID.toString());
+    verify(auth).login(any(), any());
+  }
+
+  @Test
   void loginRequiresActualTlsAndReturnsNoStoreSuccessWithoutEchoingSecret() {
     var authClient = mock(AccountControlUiAuthenticationClient.class);
     var checkoutClient = mock(AccountCheckoutHttpClient.class);

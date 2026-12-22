@@ -1,0 +1,12 @@
+# This image takes only the built driver distribution from the repository root.
+*
+!services/
+services/*
+!services/game-session-service/
+services/game-session-service/*
+!services/game-session-service/build/
+services/game-session-service/build/*
+!services/game-session-service/build/distributions/
+services/game-session-service/build/distributions/*
+!services/game-session-service/build/distributions/game-session-migration-driver/
+!services/game-session-service/build/distributions/game-session-migration-driver/**

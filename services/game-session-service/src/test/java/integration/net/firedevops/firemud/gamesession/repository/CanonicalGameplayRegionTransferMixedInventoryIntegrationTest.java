@@ -4,6 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.lettuce.core.codec.ByteArrayCodec;
+import io.lettuce.core.event.command.CommandListener;
+import io.lettuce.core.event.command.CommandSucceededEvent;
+import io.lettuce.core.protocol.CommandType;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -11,6 +15,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
@@ -18,11 +25,14 @@ import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.Sen
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionOwnerTransferRepository.VerificationObservationExpiredException;
 import net.firedevops.firemud.test.TestContainerImages;
+import org.jooq.ExecuteContext;
 import org.jooq.exception.DataAccessException;
+import org.jooq.impl.DefaultExecuteListener;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PSQLException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.GenericContainer;
@@ -789,10 +799,33 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         long installStart = System.nanoTime();
         CanonicalGameplayRegionRuntimeStatus installed = null;
         if (loseLastMarker) {
-          assertThatThrownBy(() ->
-                  proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline))
-              .isInstanceOf(IllegalStateException.class)
-              .hasMessage("Original NEW capacity execution is indeterminate");
+          var missingKey =
+              ByteBuffer.wrap(
+                  proof.physicalExecutionKey(
+                      last.execution(), last.assignment().tenantGameplayTag()));
+          var missingMarkerReads = new AtomicInteger();
+          var readback =
+              new CommandListener() {
+                @Override
+                public void commandSucceeded(CommandSucceededEvent event) {
+                  var command = event.getCommand();
+                  if (command.getType() == CommandType.TYPE
+                      && missingKey.equals(command.getArgs().getFirstEncodedKey())
+                      && "none".equals(command.getOutput().get())) {
+                    missingMarkerReads.incrementAndGet();
+                  }
+                }
+              };
+          proof.redis.addListener(readback);
+          try {
+            assertThatThrownBy(() ->
+                    proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Original NEW capacity execution is indeterminate");
+          } finally {
+            proof.redis.removeListener(readback);
+          }
+          assertThat(missingMarkerReads.get()).isEqualTo(1);
         } else {
           installed =
               proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline);
@@ -852,7 +885,24 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       throws Exception {
     // Leave issuer partition space for one more origin after the evidence budget is full.
     int maximumRecords = 96;
-    try (var proof = new TransferSqlProof(maximumRecords, maximumRecords * 1_048_576L)) {
+    var observeOverflow = new AtomicBoolean();
+    var refusal = new AtomicReference<PSQLException>();
+    var listener =
+        new DefaultExecuteListener() {
+          @Override
+          public void exception(ExecuteContext context) {
+            if (!observeOverflow.get()) {
+              return;
+            }
+            String sql = context.sql();
+            if (sql != null
+                && sql.contains("INSERT INTO game_session_capacity_evidence_charge")
+                && context.sqlException() instanceof PSQLException failure) {
+              assertThat(refusal.compareAndSet(null, failure)).isTrue();
+            }
+          }
+        };
+    try (var proof = new TransferSqlProof(listener, maximumRecords, maximumRecords * 1_048_576L)) {
       var limits =
           proof.sql.fetchSingle(
               "SELECT maximum_records, maximum_binding_bytes, maximum_retained_records"
@@ -870,9 +920,20 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
       }
       String originalReceipts = proof.originalImage();
       var overflow = proof.newIndependentControlledOriginExecution();
-      assertThatThrownBy(() -> proof.seedUndeliveredDispatch(overflow))
-          .isInstanceOf(IllegalStateException.class)
-          .hasMessage("Original NEW capacity evidence budget is unavailable");
+      observeOverflow.set(true);
+      try {
+        assertThatThrownBy(() -> proof.seedUndeliveredDispatch(overflow))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessage("Original NEW capacity evidence budget is unavailable");
+      } finally {
+        observeOverflow.set(false);
+      }
+      var postgresFailure = refusal.get();
+      assertThat((Throwable) postgresFailure).isNotNull();
+      assertThat(postgresFailure.getSQLState()).isEqualTo("23514");
+      var serverError = postgresFailure.getServerErrorMessage();
+      assertThat(serverError).isNotNull();
+      assertThat(serverError.getMessage()).isEqualTo("Capacity evidence budget is exhausted");
       assertThat(proof.executionState(overflow)).isNull();
       assertThat(proof.physicalExecutionExists(overflow)).isFalse();
       assertThat(proof.originalImage()).isEqualTo(originalReceipts);

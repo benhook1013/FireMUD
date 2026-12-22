@@ -58,6 +58,16 @@ public final class RunOwnedInitialAdmissionFixtureWireTestData {
         sourceEvidence(), bundle(), artifactState(), versionState(), launchDescriptor());
   }
 
+  /** A second valid observation of the same disposable fixture, with a different policy seal. */
+  public static String changedVersionObservationSourceReceiptJson() {
+    return sourceReceiptJson(
+        sourceEvidence(),
+        bundle(),
+        artifactState(),
+        versionState().toBuilder().setUpdatedAt("2026-04-15T10:00:01").build(),
+        launchDescriptor());
+  }
+
   static String sourceReceiptJson(
       AuthoredWorldSourceEvidence source,
       PublishedReleaseBundle bundle,

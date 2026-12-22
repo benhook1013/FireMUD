@@ -1,11 +1,15 @@
 package net.firedevops.firemud.tcpproxy.telnet;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Field;
@@ -21,15 +25,18 @@ import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.grpc.TlsCertificateWatcher;
+import net.firedevops.firemud.common.grpc.TlsServerCredentialCheck;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.tcpproxy.health.GatewayGameplayReadinessProbe;
 import net.firedevops.firemud.tcpproxy.service.TcpProxyEventService;
@@ -280,6 +287,43 @@ class TelnetServerTest {
     assertEquals("FAILED", invokeWatcherReload(server));
     assertFalse(server.isTlsMaterialHealthy());
     assertEquals(workingContext, contextField.get(server));
+  }
+
+  @Test
+  void tlsContextUsesValidatedCredentialsDespiteSamePathOverwrite(@TempDir Path tempDir)
+      throws Exception {
+    var credentials =
+        LoopbackMtlsTestPki.serverChainProperties(
+            tempDir, Duration.ofDays(-1), Duration.ofDays(1), Duration.ofDays(3));
+    Path certificatePath = Path.of(credentials.getCertChain());
+    Path keyPath = Path.of(credentials.getPrivateKey());
+    X509Certificate[] expectedChain;
+    try (InputStream input = Files.newInputStream(certificatePath)) {
+      expectedChain =
+          CertificateFactory.getInstance("X.509")
+              .generateCertificates(input)
+              .toArray(X509Certificate[]::new);
+    }
+
+    var context =
+        TlsServerCredentialCheck.withUsableServerCredentials(
+            certificatePath,
+            keyPath,
+            (key, chain) -> {
+              assertArrayEquals(expectedChain, chain);
+              // Truncate the same ordinary files after validation, before Netty consumes them.
+              assertDoesNotThrow(() -> Files.writeString(certificatePath, "invalid certificate"));
+              assertDoesNotThrow(() -> Files.writeString(keyPath, "invalid private key"));
+              return SslContextBuilder.forServer(key, chain).build();
+            });
+    try {
+      assertNotNull(context);
+      assertThrows(
+          SSLException.class,
+          () -> TlsServerCredentialCheck.requireUsable(certificatePath, keyPath));
+    } finally {
+      ReferenceCountUtil.release(context);
+    }
   }
 
   @Test

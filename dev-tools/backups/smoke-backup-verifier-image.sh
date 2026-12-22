@@ -13,6 +13,10 @@ expected_velero_version="$2"
   exit 1
 }
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "$ROOT_DIR/dev-tools/validation/heavy-job-runner.sh"
+firemud_maybe_queue_heavy_job bash "$ROOT_DIR/dev-tools/backups/smoke-backup-verifier-image.sh" "$@"
+
 docker run --rm --read-only --entrypoint /bin/bash \
   --env "EXPECTED_VELERO_VERSION=$expected_velero_version" \
   "$image" -ceu '

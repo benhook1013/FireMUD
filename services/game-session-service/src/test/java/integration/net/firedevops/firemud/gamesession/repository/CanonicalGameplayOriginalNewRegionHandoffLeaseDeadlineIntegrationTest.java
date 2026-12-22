@@ -206,11 +206,43 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
             .fetchSingle("SELECT last_value FROM game_session_region_executor_fence_seq")
             .get(0, Long.class);
     admin.pexpire(ascii(original.grant.key()), 0);
+    String renewalSha;
+    try (var script =
+        getClass()
+            .getClassLoader()
+            .getResourceAsStream(CanonicalGameplayRegionLeaseRedisScriptContribution.RENEW_PATH)) {
+      renewalSha =
+          java.util.HexFormat.of()
+              .formatHex(
+                  java.security.MessageDigest.getInstance("SHA-1")
+                      .digest(java.util.Objects.requireNonNull(script).readAllBytes()));
+    }
+    var renewalObserved = new AtomicInteger();
+    var cutoffAtRenewal = new java.util.concurrent.atomic.AtomicReference<OperationDeadline>();
+    var renewalListener =
+        new CommandListener() {
+          @Override
+          public void commandStarted(CommandStartedEvent event) {
+            if (event.getCommand().getType() == CommandType.EVALSHA
+                && event.getCommand().getArgs().toCommandString().contains(renewalSha)
+                && renewalObserved.incrementAndGet() == 1) {
+              cutoffAtRenewal.set(sampledCutoff.get());
+              long delayedUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100);
+              long remaining;
+              while ((remaining = delayedUntil - System.nanoTime()) > 0L
+                  && !Thread.currentThread().isInterrupted()) {
+                java.util.concurrent.locks.LockSupport.parkNanos(remaining);
+              }
+            }
+          }
+        };
+    ownerClient.addListener(renewalListener);
     try (AutoCloseable drain =
-        () -> {
-          var released = finalInstallReleased.get();
-          if (released != null) released.get(5, TimeUnit.SECONDS);
-        }) {
+            () -> {
+              var released = finalInstallReleased.get();
+              if (released != null) released.get(5, TimeUnit.SECONDS);
+            };
+        AutoCloseable removeListener = () -> ownerClient.removeListener(renewalListener)) {
       assertThatThrownBy(() ->
               owner.installForTransition(
                   null, original.transitionId, original.worldRequest, transfer, handoffDeadline))
@@ -218,6 +250,10 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
           .hasRootCauseInstanceOf(
               CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class);
       assertThat(finalLockReached).isTrue();
+      assertThat(renewalObserved.get()).isPositive();
+      assertThat(cutoffAtRenewal.get())
+          .as("the same cutoff already existed when the delayed Redis renewal began")
+          .isSameAs(sampledCutoff.get());
       assertThat(installBudget).hasValue(sampledCutoff.get());
       assertThat(sampledCutoff.get().isExpired()).isTrue();
       assertThat(enclosingCutoff.get().isExpired()).isFalse();
@@ -336,7 +372,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               fixture
                   .dsl()
                   .fetchSingle(
-                      "SELECT status FROM game_session_original_new_capacity_execution WHERE execution_digest=?",
+                      "SELECT status FROM game_session_original_new_capacity_execution WHERE"
+                          + " execution_digest=?",
                       controlledCapacity.digest())
                   .get(0, String.class))
           .isEqualTo("INSTALL_DISPATCHED");
@@ -353,7 +390,8 @@ class CanonicalGameplayOriginalNewRegionHandoffLeaseDeadlineIntegrationTest
               fixture
                   .dsl()
                   .fetchSingle(
-                      "SELECT status FROM game_session_original_new_capacity_execution WHERE execution_digest=?",
+                      "SELECT status FROM game_session_original_new_capacity_execution WHERE"
+                          + " execution_digest=?",
                       controlledCapacity.digest())
                   .get(0, String.class))
           .isEqualTo("INSTALL_DISPATCHED");
