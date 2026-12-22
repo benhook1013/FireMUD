@@ -392,6 +392,58 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
       assertThatThrownBy(() ->
               dsl.execute("UPDATE account_run_owned_fixture_capacity_birth SET run_id = run_id"))
           .hasRootCauseInstanceOf(SQLException.class);
+
+      configureFlyway(data, schema, "1052").migrate();
+      var installed = source("dev");
+      String run = "firemud-play-0123abcd";
+      String digest = "sha256:" + "2".repeat(64);
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status ->
+                  insertFixtureBirth(
+                      dsl, retained, retained.creationRequestId(), run, run, digest)))
+          .hasRootCauseInstanceOf(SQLException.class);
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status -> {
+                fixtures.importVerified(installed);
+                insertFixtureBirth(dsl, installed, installed.creationRequestId(), run, run, null);
+              }))
+          .hasRootCauseInstanceOf(SQLException.class);
+      assertThatThrownBy(() ->
+              transaction.executeWithoutResult(status -> {
+                fixtures.importVerified(installed);
+                insertFixtureBirth(
+                    dsl,
+                    installed,
+                    installed.creationRequestId(),
+                    run,
+                    "firemud-play-0123abce",
+                    digest);
+              }))
+          .hasRootCauseInstanceOf(SQLException.class);
+      var installedBeforeBirth =
+          transaction.execute(status -> fixtures.read(installed.canonicalTenantId()));
+      assertThat(installedBeforeBirth).isEmpty();
+      for (int attempt = 0; attempt < 2; attempt++) {
+        transaction.executeWithoutResult(status -> {
+          fixtures.importVerified(installed);
+          insertFixtureBirth(dsl, installed, installed.creationRequestId(), run, run, digest);
+        });
+      }
+      assertThat(
+              dsl.fetch(
+                      "SELECT birth.installed_capability_digest, usage.owner_service,"
+                          + " usage.held_units, usage.used_units, usage.usage_revision,"
+                          + " conservation.held_units, conservation.used_units"
+                          + " FROM account_run_owned_fixture_capacity_birth birth"
+                          + " JOIN account_tenant_capacity_usage usage"
+                          + " ON usage.fixture_birth_tenant_uuid = birth.tenant_uuid"
+                          + " JOIN account_tenant_capacity_conservation conservation"
+                          + " ON conservation.tenant_uuid = usage.tenant_uuid"
+                          + " AND conservation.owner_service = usage.owner_service"
+                          + " WHERE birth.tenant_uuid = ?",
+                      installed.canonicalTenantId())
+                  .map(Record::intoList))
+          .containsExactly(List.of(digest, "game-session-service", 0L, 0L, 1L, 0L, 0L));
     } finally {
       admin.execute("DROP SCHEMA " + schema + " CASCADE");
     }
@@ -411,6 +463,27 @@ class AccountTenantCapacityMigrationPostgresIntegrationTest {
         "firemud-smoke-" + run,
         source.evidenceDigest(),
         "sha256:" + "1".repeat(64));
+  }
+
+  private static void insertFixtureBirth(
+      DSLContext dsl,
+      FreshTenantCreationEvidence source,
+      UUID fixtureOperationId,
+      String run,
+      String project,
+      String capabilityDigest) {
+    dsl.execute(
+        "INSERT INTO account_run_owned_fixture_capacity_birth"
+            + " (tenant_uuid, fixture_operation_id, run_id, compose_project, creation_evidence_digest,"
+            + " fixture_policy_evidence_digest, installed_capability_digest) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            + " ON CONFLICT (tenant_uuid) DO NOTHING",
+        source.canonicalTenantId(),
+        fixtureOperationId,
+        run,
+        project,
+        source.evidenceDigest(),
+        "sha256:" + "1".repeat(64),
+        capabilityDigest);
   }
 
   @Test

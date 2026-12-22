@@ -8,11 +8,13 @@ import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerati
 import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
 import net.firedevops.firemud.accountservice.service.FreshTenantIdentityEnrollmentService;
+import net.firedevops.firemud.accountservice.service.session.AccountInstalledFixtureScope;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -23,7 +25,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Enrolls the run-owned Compose fixture tenant and its demo entitlement into Account. */
+/** Enrolls the run-owned fixture tenant and its demo entitlement into Account. */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(
     name = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
@@ -50,11 +52,30 @@ public class RunOwnedFixtureDemoTenantConfiguration {
       AccountDemoTenantEntitlementRepository demos,
       DSLContext dsl,
       Environment environment,
+      ObjectProvider<AccountInstalledFixtureScope> installedFixture,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,
       @Value("${FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH:}") String capabilityPath,
       @Value("${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH:}") String receiptPath,
+      @Value("${FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_SHA256:}") String capabilitySha256,
+      @Value("${FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED:false}")
+          boolean installedCapacityBirth,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
       @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId,
       @Value("${FIREMUD_SMOKE_COMPOSE_PROJECT_NAME:}") String composeProjectName) {
+    boolean preV1Waivers = PreV1GateWaivers.from(environment).enabled();
+    AccountInstalledFixtureScope installedScope = null;
+    if (installedCapacityBirth) {
+      installedScope = installedFixture.getIfAvailable();
+      if (installedScope == null
+          || preV1Waivers
+          || !"dev".equals(namespace)
+          || !runId.matches("firemud-play-[a-f0-9]{8}")
+          || !runId.equals(composeProjectName)
+          || !capabilitySha256.matches("[a-f0-9]{64}")) {
+        throw new IllegalStateException(
+            "Installed Account capacity birth requires an exact dev run");
+      }
+    }
     var importTransaction = new TransactionTemplate(transactions);
     importTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     importTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_SERIALIZABLE);
@@ -62,7 +83,9 @@ public class RunOwnedFixtureDemoTenantConfiguration {
         new FreshTenantIdentityEnrollmentService(gameDesign, fresh, generations, importTransaction),
         demos,
         dsl,
-        PreV1GateWaivers.from(environment).enabled(),
+        preV1Waivers,
+        installedScope,
+        capabilitySha256,
         Path.of(capabilityPath),
         Path.of(receiptPath),
         runId,
