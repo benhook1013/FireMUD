@@ -2572,8 +2572,10 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
       throw new AdminAuthorizationException(
           "Exact same-namespace candidate workload identity is required");
     }
-    throw new AdminAuthorizationException(
-        "Game Design launch read RPCs are denied until owner read permissions are defined");
+    if (VersionServiceImpl.CANDIDATE_RELEASE_READ_HOLD) {
+      throw new AdminAuthorizationException(
+          "Game Design launch read RPCs are denied until owner read permissions are defined");
+    }
   }
 
   private void requireSettingsAuthorityReadAccess() {
