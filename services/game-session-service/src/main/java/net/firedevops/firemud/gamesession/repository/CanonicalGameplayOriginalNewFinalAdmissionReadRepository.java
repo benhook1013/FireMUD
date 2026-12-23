@@ -99,12 +99,28 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
    */
   public FinalResult readActualOriginalFinalAdmission(
       Selector selector, String requestedNamespace) {
+    return readExactAdmission(selector, requestedNamespace, false).result();
+  }
+
+  /** Private serving identity, never derived from a command, transport ID or fixture source. */
+  OrdinaryAdmissionRead readOrdinaryAdmission(Selector selector, String requestedNamespace) {
+    return readExactAdmission(selector, requestedNamespace, true);
+  }
+
+  record OrdinaryAdmissionRead(
+      FinalResult result, CanonicalGameplayBindingIdentity identity) {}
+
+  private OrdinaryAdmissionRead readExactAdmission(
+      Selector selector, String requestedNamespace, boolean ordinaryOnly) {
     Objects.requireNonNull(selector, "Account selector required");
     if (!workloadNamespace.equals(requestedNamespace)) {
       throw conflict("Original NEW read namespace differs from the configured workload");
     }
     requireNoAmbientTransaction();
     SourceSnapshot before = readCurrentSource(selector);
+    if (ordinaryOnly && !before.ordinaryWorldSource()) {
+      throw conflict("An ordinary admission requires the retained authored World source");
+    }
 
     CanonicalGameplayTenantGameplayTagRepository.Assignment assignment;
     try {
@@ -121,10 +137,11 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       FinalResult result = parseAndMatchFinalSession(selector, before, physical);
       SourceSnapshot after = readCurrentSource(selector);
       if (!before.fingerprint().equals(after.fingerprint())
-          || !before.candidate().equals(after.candidate())) {
+          || !before.candidate().equals(after.candidate())
+          || (ordinaryOnly && !after.ordinaryWorldSource())) {
         throw unavailable("Original NEW retained SQL source changed during Redis readback");
       }
-      return result;
+      return new OrdinaryAdmissionRead(result, before.candidate().bindingIdentity());
     } finally {
       wipe(physical);
     }
@@ -229,6 +246,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
               candidate,
               issuerAckOperationId,
               sourceFingerprint,
+              CanonicalGameplayRegionRuntimeStatusRepository.HUMAN_CAPTURE_SOURCE_KIND.equals(
+                  requiredText(regionRow, "world_source_kind")),
               new FinalReceipt(
                   requiredText(transition, "original_new_final_session_sha256"),
                   requiredLong(transition, "original_new_admission_at_ms"),
@@ -249,7 +268,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
             Map.of(
                 "sqlSource", rows.fingerprint(),
                 "issuerAcknowledgementSha256", issuerAck.digest()));
-    return new SourceSnapshot(rows.candidate(), fingerprint, rows.finalReceipt());
+    return new SourceSnapshot(
+        rows.candidate(), fingerprint, rows.ordinaryWorldSource(), rows.finalReceipt());
   }
 
   private static AccountGameplayAdmissionLeaseEvidence requireOriginalSources(
@@ -1176,6 +1196,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       CanonicalGameplayOriginalNewCandidate candidate,
       UUID issuerAckOperationId,
       String fingerprint,
+      boolean ordinaryWorldSource,
       FinalReceipt finalReceipt) {}
 
   private record FinalReceipt(
@@ -1187,5 +1208,6 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
   private record SourceSnapshot(
       CanonicalGameplayOriginalNewCandidate candidate,
       String fingerprint,
+      boolean ordinaryWorldSource,
       FinalReceipt finalReceipt) {}
 }

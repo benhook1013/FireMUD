@@ -107,6 +107,20 @@ public final class DirectTextAuthenticatedLobbyRepository {
     return scope;
   }
 
+  /** Read an existing completed JOIN under the same original/current-scope lock. Never dispatch. */
+  public DirectTextAuthenticatedLobbyJoin readCurrentCompletedJoin(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult verified,
+      ObservedDirectTextTransport transport,
+      Clock clock) {
+    var scope = current(original, verified, transport, clock);
+    Record row = joinRow(dsl, scope.recordId());
+    if (row == null) throw unavailable();
+    var retained = decodeJoin(scope, row);
+    if (retained.state() != State.COMPLETED || retained.reply().isEmpty()) throw unavailable();
+    return retained;
+  }
+
   /** Exactly one attempt per retained scope; concurrent continuations read the winner's request. */
   public DirectTextAuthenticatedLobbyJoin freezeCurrentJoin(
       InitialGameplayLoginAttemptCoordinates original,

@@ -1,0 +1,355 @@
+package net.firedevops.firemud.gamesession.repository;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
+import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
+import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
+import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
+import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
+import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
+import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
+
+/**
+ * Explicit ordinary authored-world composition. No default registration exists: the preparation
+ * owner must provide the real current Account, Entity, World, issuer and provisional custody.
+ */
+public final class OrdinaryGameplayAdmissionOwner {
+  private final PreparationOwner preparation;
+  private final CanonicalGameplayRegionBindingBridgeOwner bridge;
+  private final AccountGameplayAdmissionLeaseClient leases;
+  private final CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission;
+  private final CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader;
+  private final Clock clock;
+  private final long sessionDurationMillis;
+
+  OrdinaryGameplayAdmissionOwner(
+      PreparationOwner preparation,
+      CanonicalGameplayRegionBindingBridgeOwner bridge,
+      AccountGameplayAdmissionLeaseClient leases,
+      CanonicalGameplayOriginalNewFinalAdmissionCoordinator finalAdmission,
+      CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader,
+      Clock clock,
+      long sessionDurationMillis) {
+    this.preparation = Objects.requireNonNull(preparation);
+    this.bridge = Objects.requireNonNull(bridge);
+    this.leases = Objects.requireNonNull(leases);
+    this.finalAdmission = Objects.requireNonNull(finalAdmission);
+    this.reader = Objects.requireNonNull(reader);
+    this.clock = Objects.requireNonNull(clock);
+    if (sessionDurationMillis <= 0
+        || sessionDurationMillis
+            > CanonicalGameplayOriginalNewAuthenticatedSession.MAX_CANONICAL_SESSION_DURATION_MILLIS) {
+      throw new IllegalArgumentException("Canonical session duration is outside its bound");
+    }
+    this.sessionDurationMillis = sessionDurationMillis;
+  }
+
+  /**
+   * The real ordinary preparation owns all upstream effects and exact retry. In particular it
+   * must never use run-owned fixture placement, issuer bootstrap or the first-admission waiver.
+   */
+  @FunctionalInterface
+  interface PreparationOwner {
+    PreparedOriginal prepare(
+        Attempt attempt, CurrentJoin join, CanonicalGameplayLoginResult login,
+        BooleanSupplier current);
+  }
+
+  record PreparedOriginal(
+      CanonicalGameplayAdmissionDecision decision,
+      CanonicalInitialPlayerLocationRequest placement,
+      CanonicalGameplayRegionLeaseOwner.Installation regionInstallation,
+      Supplier<TenantCapacityAdmission.Request> capacityRequest) {}
+
+  public Attempt begin(CurrentJoin join) {
+    return new Attempt(join);
+  }
+
+  public Admitted admit(
+      Attempt attempt, CurrentJoin join, CanonicalGameplayLoginResult login,
+      BooleanSupplier current) {
+    synchronized (attempt) {
+      requireBound(attempt, join.scope(), join.requestId(), login, current);
+      attempt.requireNoUnknownFinalDispatch();
+      requireCurrent(attempt, join, login, current);
+      if (attempt.result != null) {
+        var retained = new Admitted(attempt, attempt.result);
+        requireAdmitted(retained, join.scope(), join.requestId(), login, current);
+        return retained;
+      }
+      if (attempt.prepared == null) {
+        var prepared = preparation.prepare(attempt, join, login, current);
+        requirePrepared(attempt, prepared);
+        attempt.prepared = prepared;
+      }
+      var prepared = attempt.prepared;
+      requirePrepared(attempt, prepared);
+      requireCurrent(attempt, join, login, current);
+      if (!attempt.bridgeObserved) {
+        bridge.bridge(prepared.regionInstallation());
+        attempt.bridgeObserved = true;
+      }
+      requireCurrent(attempt, join, login, current);
+      byte[] credential = login.compactJwtBytes();
+      byte[] originalLease = prepared.decision().leaseEvidenceJson().getBytes(StandardCharsets.UTF_8);
+      try {
+        String jwt = new String(credential, StandardCharsets.US_ASCII);
+        var decision = prepared.decision();
+        if (!attempt.leaseObserved) {
+          var committed = leases.finalizeLease(jwt, originalLease, decision.bindingDecisionId());
+          if (committed.state() != State.COMMITTED
+              || !committed
+                  .originalLeaseEvidence()
+                  .canonicalJson()
+                  .equals(decision.leaseEvidenceJson())) {
+            throw unavailable();
+          }
+          attempt.leaseObserved = true;
+        }
+        requireCurrent(attempt, join, login, current);
+        if (attempt.capacity == null) {
+          var capacity = Objects.requireNonNull(prepared.capacityRequest().get());
+          requireCapacity(attempt, capacity);
+          attempt.capacity = capacity;
+        }
+        requireCurrent(attempt, join, login, current);
+        var result =
+            attempt.completeOnce(
+                () ->
+                    finalAdmission.completeOriginalNew(
+                        decision, jwt, prepared.regionInstallation(), sessionDurationMillis,
+                        decision.leaseExpiresAtEpochMillis().longValueExact(), attempt.capacity));
+        // completeOnce retained the exact owner result before a possibly failed transport read.
+        var admitted = new Admitted(attempt, result);
+        requireAdmitted(admitted, join.scope(), join.requestId(), login, current);
+        return admitted;
+      } finally {
+        Arrays.fill(credential, (byte) 0);
+        Arrays.fill(originalLease, (byte) 0);
+      }
+    }
+  }
+
+  /** Recover only an already returned final result under the same live receiving connection. */
+  public Optional<Admitted> recoverAdmitted(
+      Attempt attempt,
+      DirectTextAuthenticatedLobbyScope scope,
+      UUID joinRequestId,
+      CanonicalGameplayLoginResult login,
+      BooleanSupplier current) {
+    synchronized (attempt) {
+      requireBound(attempt, scope, joinRequestId, login, current);
+      attempt.requireNoUnknownFinalDispatch();
+      if (attempt.result == null) return Optional.empty();
+      var admitted = new Admitted(attempt, attempt.result);
+      requireAdmitted(admitted, scope, joinRequestId, login, current);
+      return Optional.of(admitted);
+    }
+  }
+
+  /**
+   * A fresh final owner read is required on every use. Once admitted, final canonical-session
+   * continuity (not the initial LOGIN or short JOIN scope expiry) is the authority.
+   */
+  public VerifiedAdmission requireAdmitted(
+      Admitted admitted,
+      DirectTextAuthenticatedLobbyScope scope,
+      UUID joinRequestId,
+      CanonicalGameplayLoginResult login,
+      BooleanSupplier current) {
+    Objects.requireNonNull(admitted);
+    var attempt = admitted.attempt;
+    requireBound(attempt, scope, joinRequestId, login, current);
+    var original = admitted.result;
+    var actual =
+        reader.readOrdinaryAdmission(
+            original.finalReadSelector(), attempt.target.targetNamespace());
+    if (!original.transitionId().equals(attempt.transitionId)
+        || !original.finalSessionSha256().equals(actual.result().canonicalSessionSha256())
+        || original.continuityExpiresAtMillis() != actual.result().continuityExpiresAtMillis()
+        || clock.millis() >= original.continuityExpiresAtMillis()
+        || !actual.identity().equals(attempt.prepared.decision().candidate())) {
+      throw unavailable();
+    }
+    requireBound(attempt, scope, joinRequestId, login, current);
+    return new VerifiedAdmission(actual.identity(), original);
+  }
+
+  private void requireCurrent(
+      Attempt attempt, CurrentJoin join, CanonicalGameplayLoginResult login, BooleanSupplier current) {
+    requireBound(attempt, join.scope(), join.requestId(), login, current);
+    join.scope().requireCurrent(join.scope().original(), login, join.scope().transport(), clock);
+  }
+
+  private static void requireBound(
+      Attempt attempt,
+      DirectTextAuthenticatedLobbyScope scope,
+      UUID joinRequestId,
+      CanonicalGameplayLoginResult login,
+      BooleanSupplier current) {
+    if (!current.getAsBoolean()
+        || !attempt.scopeRecordId.equals(scope.recordId())
+        || !attempt.joinRequestId.equals(joinRequestId)
+        || !attempt.target.equals(scope.publicTarget())
+        || !attempt.accountId.equals(login.evidence().accountId())
+        || !scope.evidence().equals(login.evidence())) throw unavailable();
+  }
+
+  private static void requirePrepared(Attempt attempt, PreparedOriginal prepared) {
+    Objects.requireNonNull(prepared);
+    var decision = Objects.requireNonNull(prepared.decision());
+    var candidate = decision.candidate();
+    var placement = Objects.requireNonNull(prepared.placement());
+    var installation = Objects.requireNonNull(prepared.regionInstallation());
+    Objects.requireNonNull(prepared.capacityRequest());
+    if (!attempt.requestId.equals(decision.requestId())
+        || !attempt.transitionId.equals(decision.bindingDecisionId())
+        || !attempt.sessionId.toString().equals(candidate.sessionId())
+        || !attempt.accountId.equals(candidate.accountId())
+        || !attempt.target.equals(decision.targetEvidence())
+        || decision.expectedOldBindingGeneration() != null
+        || !candidate.accountId().toString().equals(placement.getCanonicalAccountUuid())
+        || !candidate.characterId().toString().equals(placement.getCharacterUuid())
+        || placement.getSchemaVersion() != 2
+        || !placement.hasPlayerCreatedOrigin()
+        || placement.getExpectedTarget().hasFixturePolicySeal()
+        || placement.getExpectedTarget().getPublishedReleaseBundleRef().isBlank()
+        || !installation.transitionId.equals(attempt.transitionId)
+        || !installation.worldRequest.equals(placement)
+        || installation.source.runOwnedFixture()
+        || !installation.source.tenantId().equals(candidate.tenantId())
+        || !installation.source.gameInstanceId().equals(candidate.gameInstanceId())
+        || !installation.source.regionId().equals(candidate.regionId())
+        || installation.status.regionEpoch() != candidate.regionEpoch().longValueExact()) {
+      throw unavailable();
+    }
+  }
+
+  private static void requireCapacity(Attempt attempt, TenantCapacityAdmission.Request capacity) {
+    if (!attempt.capacityAttemptId.equals(capacity.admissionAttemptId())
+        || RuntimePlayerAdmissionEntitlementEvidence.parseCanonical(capacity.evidence().canonicalBytes())
+            .isRunOwnedFixtureSource()) throw unavailable();
+    OriginalNewCapacityExecution.requireOriginalNewRequest(capacity);
+  }
+
+  /** One in-flight original, retained by the exact connection; identifiers are not authority. */
+  public static final class Attempt {
+    private final UUID requestId = UUID.randomUUID();
+    private final UUID transitionId = UUID.randomUUID();
+    private final UUID sessionId = UUID.randomUUID();
+    private final UUID capacityAttemptId = UUID.randomUUID();
+    private final UUID scopeRecordId;
+    private final UUID joinRequestId;
+    private final UUID accountId;
+    private final CanonicalPlayableTarget target;
+    private PreparedOriginal prepared;
+    private TenantCapacityAdmission.Request capacity;
+    // These avoid reissuing an already observed step, never authorize final admission. The
+    // coordinator independently rechecks the actual Account/issuer/region owners.
+    private boolean bridgeObserved;
+    private boolean leaseObserved;
+    private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
+    private boolean finalDispatchStarted;
+
+    // A SQL/Redis FINAL receipt may precede Account confirmation. Until the actual
+    // coordinator returns, this connection cannot independently prove the latter.
+    // Do not start another final operation or infer success from that partial receipt.
+    void requireNoUnknownFinalDispatch() {
+      if (finalDispatchStarted && result == null) throw new RecoveryRequiredException();
+    }
+
+    CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult completeOnce(
+        Supplier<CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult> operation) {
+      requireNoUnknownFinalDispatch();
+      if (result != null) return result;
+      finalDispatchStarted = true;
+      try {
+        result = Objects.requireNonNull(operation.get());
+        return result;
+      } catch (RuntimeException uncertain) {
+        throw new RecoveryRequiredException(uncertain);
+      }
+    }
+
+    private Attempt(CurrentJoin join) {
+      scopeRecordId = join.scope().recordId();
+      joinRequestId = join.requestId();
+      accountId = join.scope().evidence().accountId();
+      target = join.scope().publicTarget();
+    }
+
+    UUID requestId() { return requestId; }
+    UUID transitionId() { return transitionId; }
+    UUID sessionId() { return sessionId; }
+    UUID capacityAttemptId() { return capacityAttemptId; }
+  }
+
+  public static final class Admitted {
+    private final Attempt attempt;
+    private final CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
+
+    private Admitted(
+        Attempt attempt,
+        CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result) {
+      this.attempt = attempt;
+      this.result = result;
+    }
+  }
+
+  /** Canonical typed identity from the actual final owner read. It exposes no credential material. */
+  public static final class VerifiedAdmission {
+    private final CanonicalGameplayBindingIdentity identity;
+    private final UUID originalTransitionId;
+    private final String finalSessionSha256;
+    private final long continuityExpiresAtMillis;
+
+    private VerifiedAdmission(
+        CanonicalGameplayBindingIdentity identity,
+        CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result) {
+      this.identity = identity;
+      originalTransitionId = result.transitionId();
+      finalSessionSha256 = result.finalSessionSha256();
+      continuityExpiresAtMillis = result.continuityExpiresAtMillis();
+    }
+
+    public UUID accountId() { return identity.accountId(); }
+    public UUID tenantId() { return identity.tenantId(); }
+    public UUID sessionId() { return UUID.fromString(identity.sessionId()); }
+    public UUID characterId() { return identity.characterId(); }
+    public UUID gameInstanceId() { return identity.gameInstanceId(); }
+    public UUID playableStateNamespaceId() { return identity.playableStateNamespaceId(); }
+    public String playableStateScope() { return identity.playableStateScope(); }
+    public UUID regionId() { return identity.regionId(); }
+    public long regionEpoch() { return identity.regionEpoch().longValueExact(); }
+    public UUID originalTransitionId() { return originalTransitionId; }
+    public String finalSessionSha256() { return finalSessionSha256; }
+    public long continuityExpiresAtMillis() { return continuityExpiresAtMillis; }
+  }
+
+  /** Exact original unresolved; only its actual owner may reconcile the durable effect. */
+  public static final class RecoveryRequiredException extends IllegalStateException {
+    private RecoveryRequiredException() {
+      super("Original ordinary admission requires owner recovery");
+    }
+
+    private RecoveryRequiredException(RuntimeException cause) {
+      super("Original ordinary admission requires owner recovery", cause);
+    }
+  }
+
+  private static IllegalStateException unavailable() {
+    return new IllegalStateException("Current ordinary gameplay admission is unavailable");
+  }
+}

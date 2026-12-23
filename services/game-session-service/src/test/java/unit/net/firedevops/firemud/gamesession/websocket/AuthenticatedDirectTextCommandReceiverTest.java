@@ -262,6 +262,36 @@ class AuthenticatedDirectTextCommandReceiverTest {
     verifyNoInteractions(fixture.lobby, fixture.selections);
   }
 
+  @Test
+  void ordinaryOwnerNeverUsesFixtureWebSocketOrUnjoinedPlay() {
+    var socket = mock(WebSocketSession.class);
+    var sessions = mock(AuthenticatedDirectTextSessions.class);
+    var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
+    when(sessions.require(socket)).thenReturn(connection);
+    var ordinary = mock(net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner.class);
+    var beans = new StaticListableBeanFactory(Map.of("ordinary", ordinary));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class),
+            null, null, null, null, null, null,
+            beans.getBeanProvider(net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner.class));
+    var command = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
+    when(connection.isOrdinaryTransport()).thenReturn(false);
+    assertThat(receiver.receive(socket, command).commandResult().errorCode())
+        .isEqualTo("ADMISSION_UNAVAILABLE");
+    verify(connection, never()).beginCommand();
+    verifyNoInteractions(ordinary);
+
+    when(connection.isOrdinaryTransport()).thenReturn(true);
+    when(connection.beginCommand()).thenReturn(false);
+    assertThat(receiver.receive(socket, command).commandResult().errorCode())
+        .isEqualTo("UNAVAILABLE");
+    verifyNoInteractions(ordinary);
+  }
+
   @ParameterizedTest
   @MethodSource("malformedCommands")
   void malformedCommandsReturnUsageBeforeOwnerOrLoginDispatch(TextCommand command) {

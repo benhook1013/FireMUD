@@ -1544,6 +1544,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
               () -> expiredReader.readActualOriginalFinalAdmission(credential.selector(), "test"))
           .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
           .hasMessage("Finalized original admission is outside its retained current time bounds");
+      assertThatThrownBy(
+              () -> expiredReader.readOrdinaryAdmission(credential.selector(), "test"))
+          .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessage("Finalized original admission is outside its retained current time bounds");
       assertThat(
               fixture
                   .dsl()
@@ -1901,6 +1905,14 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       assertThat(first.actualAnchors().rebindHandleSha256())
           .isEqualTo(credential.selector().rebindHandleSha256());
       String rows = sqlImage();
+      Map<String, String> physicalBeforeOrdinaryRead = physicalImage();
+      var ordinary = reader().readOrdinaryAdmission(credential.selector(), "test");
+      assertThat(ordinary.result()).isEqualTo(first);
+      assertThat(ordinary.identity()).isEqualTo(source.candidate().bindingIdentity());
+      assertThat(ordinary.identity().sessionId())
+          .isEqualTo(first.actualAnchors().sessionId().toString());
+      assertThat(sqlImage()).isEqualTo(rows);
+      assertThat(physicalImage()).isEqualTo(physicalBeforeOrdinaryRead);
       assertThat(
               fixture
                   .dsl()
@@ -1991,6 +2003,11 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
           .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
           .hasMessage(
               "Finalized session authentication values differ from Account's original anchors");
+      assertThatThrownBy(() ->
+              reader().readOrdinaryAdmission(credential.wrongTokenSelector(), "test"))
+          .isExactlyInstanceOf(CanonicalGameplayBindingInventoryConflictException.class)
+          .hasMessage(
+              "Finalized session authentication values differ from Account's original anchors");
       assertThat(sqlImage()).isEqualTo(rows);
       assertThat(physicalImage()).isEqualTo(physical);
       var recoveredInventory = new CanonicalGameplayBindingInventoryRepository(fixture.dsl());
@@ -2015,6 +2032,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
       }
       assertThat(reader().readActualOriginalFinalAdmission(credential.selector(), "test"))
           .isEqualTo(first);
+      assertThat(reader().readOrdinaryAdmission(credential.selector(), "test"))
+          .isEqualTo(ordinary);
       assertThat(sqlImage()).isEqualTo(rows);
       assertThat(physicalImage()).isEqualTo(physical);
     }
@@ -2229,8 +2248,10 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     }
   }
 
-  @Test
-  void retainedRevisionAdvanceAcrossPhysicalReadIsUnavailableAndRetryCanRead() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void retainedRevisionAdvanceAcrossPhysicalReadIsUnavailableAndRetryCanRead(boolean ordinaryRead)
+      throws Exception {
     repairAccountMember();
     bridge();
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -2282,8 +2303,13 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
           new CanonicalGameplayOriginalNewFinalAdmissionReadRepository(
               fixture.dsl(), ownerClient, racingTags, "test", CLOCK);
       Map<String, String> physical = physicalImage();
-      assertThatThrownBy(
-              () -> racingReader.readActualOriginalFinalAdmission(credential.selector(), "test"))
+      assertThatThrownBy(() -> {
+            if (ordinaryRead) {
+              racingReader.readOrdinaryAdmission(credential.selector(), "test");
+            } else {
+              racingReader.readActualOriginalFinalAdmission(credential.selector(), "test");
+            }
+          })
           .isExactlyInstanceOf(IllegalStateException.class)
           .hasMessage("Original NEW retained SQL source changed during Redis readback");
       String retainedRows = sqlImage();
@@ -2292,6 +2318,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                   .readActualOriginalFinalAdmission(credential.selector(), "test")
                   .canonicalSessionSha256())
           .isEqualTo(actual.finalSessionSha256());
+      var ordinary = reader().readOrdinaryAdmission(credential.selector(), "test");
+      assertThat(ordinary.result().canonicalSessionSha256()).isEqualTo(actual.finalSessionSha256());
+      assertThat(ordinary.identity()).isEqualTo(source.candidate().bindingIdentity());
       assertThat(sqlImage()).isEqualTo(retainedRows);
       assertThat(physicalImage()).isEqualTo(physical);
     }
