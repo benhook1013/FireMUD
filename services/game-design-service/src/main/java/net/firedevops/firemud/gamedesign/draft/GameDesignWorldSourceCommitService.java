@@ -66,6 +66,14 @@ public final class GameDesignWorldSourceCommitService {
     read.setReadOnly(true);
   }
 
+  /** Independent read-only terminal; never acquires original authority or dispatches owner work. */
+  public Optional<GameDesignDraftTerminalOutcome> readOriginalTerminal(
+      DraftAuthorizationFenceBinding original) {
+    outsideSql();
+    var operation = new GameDesignDraftTerminalOperation(original);
+    return Objects.requireNonNull(read.execute(ignored -> terminal(operation)));
+  }
+
   /** Internal exact retry uses retained terminal evidence before mutable creator authority. */
   public GameDesignDraftTerminalOutcome commit(
       DraftAuthorizationFenceBinding original, String originalCreatorCredential) {

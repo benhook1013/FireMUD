@@ -18,6 +18,7 @@ import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence;
 import net.firedevops.firemud.common.world.PreseededActorAssignmentOwnerReadEvidence;
+import net.firedevops.firemud.common.world.PreseededActorAssignmentOwnerReadEvidence.FixtureRequest;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
@@ -138,6 +139,49 @@ class CanonicalPublishedPlayerRouteReadServiceTest {
 
     verify(f.routeReader()).readCurrentTarget(TENANT);
     verify(f.policyClient(), never()).listPublishedRealmEntryPolicies(TENANT, VERSION);
+  }
+
+  @Test
+  void fixtureAssignmentRejectsHumanLaunchBeforeReadingPublishedPolicy() {
+    var f = fixture();
+    when(f.routeReader().readCurrentTarget(TENANT)).thenReturn(f.route());
+
+    assertThatThrownBy(
+            () -> f.service().readCurrentForFixtureAssignment(fixtureAssignmentRequest(REALM)))
+        .isInstanceOf(CanonicalPublishedPlayerRouteReadService.InvalidAuthorityException.class)
+        .hasMessage("Fixture assignment requires a run-owned fixture launch");
+    verify(f.policyClient(), never()).listPublishedRealmEntryPolicies(TENANT, VERSION);
+  }
+
+  @Test
+  void fixtureAssignmentRejectsChangedRealmBeforeReadingCatalog() {
+    var f = fixture();
+    when(f.routeReader().readCurrentTarget(TENANT)).thenReturn(f.route());
+
+    assertThatThrownBy(() ->
+            f.service()
+                .readCurrentForFixtureAssignment(
+                    fixtureAssignmentRequest(uuid("99999999-9999-4999-8999-999999999999"))))
+        .isInstanceOf(CanonicalPublishedPlayerRouteReadService.StaleAuthorityException.class);
+    verify(f.catalogRepository(), never()).readUniqueVisiblePublicProduction(NAMESPACE, TENANT);
+  }
+
+  private static FixtureRequest fixtureAssignmentRequest(UUID realmUuid) {
+    var selector = assignmentRequest(realmUuid);
+    return new FixtureRequest(
+        selector.assignmentUuid(),
+        selector.canonicalAccountUuid(),
+        selector.targetNamespace(),
+        selector.canonicalTenantUuid(),
+        selector.worldSlug(),
+        selector.realmUuid(),
+        selector.realmSlug(),
+        selector.playableStateNamespaceUuid(),
+        selector.canonicalGameInstanceUuid(),
+        selector.canonicalVersionUuid(),
+        selector.expectedCatalogRevision(),
+        SOURCE_OPERATION,
+        "sha256:" + "b".repeat(64));
   }
 
   @Test

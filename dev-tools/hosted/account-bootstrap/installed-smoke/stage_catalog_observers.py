@@ -1,12 +1,16 @@
 """Install all three native catalog-only observers with their scoped SQL grants."""
 
+import hashlib
 import json
+import os
 import re
 import secrets
+import ssl
 import subprocess
 import sys
 from uuid import UUID, uuid4
 
+from kind_smoke_scope import ACTOR_OWNER_PATH, ENTITY_WRITER_PATH
 from native_catalog_support import (
     commands,
     create,
@@ -18,6 +22,111 @@ from native_catalog_support import (
     runtime_ref,
     save_receipt,
 )
+
+_ACTOR_WRITER_ROLE = "entity_fixture_actor_writer"
+_ENTITY_SCHEMA = "entity_management_service"
+
+
+def provision_entity_actor_writer(psql, directory):
+    password = secrets.token_hex(32)
+    role = _ACTOR_WRITER_ROLE
+    db = _ENTITY_SCHEMA
+    assignment = f"{db}.entity_preseeded_actor_assignment_operations"
+    namespace = f"{db}.entity_playable_state_namespace_scopes"
+    tenant = f"{db}.entity_tenant_identities"
+    characters = f"{db}.characters"
+    # PostgreSQL needs one column UPDATE privilege even for a read-only assignment slot lock.
+    psql(db, f"""BEGIN;
+        CREATE ROLE {role} LOGIN PASSWORD '{password}' NOSUPERUSER NOCREATEROLE
+            NOCREATEDB NOINHERIT NOREPLICATION NOBYPASSRLS;
+        GRANT CONNECT ON DATABASE {db} TO {role};
+        GRANT USAGE ON SCHEMA {db} TO {role};
+        GRANT SELECT, INSERT ON {assignment}, {namespace}, {tenant}, {characters} TO {role};
+        GRANT UPDATE (last_login_at) ON {characters} TO {role};
+        GRANT UPDATE (status,character_uuid,completed_at) ON {assignment} TO {role};
+        GRANT UPDATE (playable_state_namespace_id) ON {namespace} TO {role};
+        GRANT UPDATE (entity_tenant_row_id) ON {tenant} TO {role};
+        GRANT INSERT ON {db}.entity_preseeded_actor_runtime_projections TO {role};
+        GRANT USAGE ON SEQUENCE {db}.entity_runtime_entity_id_sequence, {db}.characters_id_seq,
+            {db}.entity_tenant_identities_entity_tenant_row_id_seq TO {role};
+        COMMIT;""")
+    require(psql(db, f"""
+        SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls OR rolinherit)
+        AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = pg_roles.oid)
+        AND NOT has_schema_privilege(rolname,'{db}','CREATE')
+        AND NOT has_table_privilege(rolname,'{assignment}','DELETE,TRUNCATE,TRIGGER')
+        AND NOT has_table_privilege(rolname,'{characters}','UPDATE,DELETE,TRUNCATE,TRIGGER')
+        AND has_column_privilege(rolname,'{characters}','last_login_at','UPDATE')
+        AND NOT EXISTS (
+            SELECT FROM pg_attribute
+            WHERE attrelid = '{characters}'::regclass AND attnum > 0 AND NOT attisdropped
+              AND attname <> 'last_login_at'
+              AND has_column_privilege(rolname,attrelid,attnum,'UPDATE'))
+        AND NOT has_table_privilege(rolname,'{db}.entity_preseeded_actor_runtime_projections','UPDATE,DELETE,TRUNCATE')
+        AND NOT has_column_privilege(rolname,'{assignment}','fixture_source_bytes','UPDATE')
+        FROM pg_roles WHERE rolname='{role}';
+        """) == "t", "Installed Entity writer exceeds the fixture SQL boundary")
+    require(psql(db, f"""BEGIN;
+        SET LOCAL ROLE {role};
+        SELECT count(*) FROM (SELECT character_uuid FROM {characters} WHERE false FOR UPDATE) AS slot;
+        ROLLBACK;""") == "0", "Installed Entity writer cannot lock the character assignment slot")
+    with os.fdopen(os.open(directory / "writer.password",
+                           os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o400), "w") as secret:
+        secret.write(password)
+
+
+def stage_entity_actor_writer(pod):
+    from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM
+
+    spec = pod["spec"]
+    (container,) = spec["containers"]
+    container["securityContext"]["runAsUser"] = os.getuid()
+    for claim, path in ((ACTOR_CAPABILITY_CLAIM, ACTOR_OWNER_PATH), (ENTITY_WRITER_CLAIM, ENTITY_WRITER_PATH)):
+        spec["volumes"].append({"name": claim, "persistentVolumeClaim": {"claimName": claim, "readOnly": True}})
+        container["volumeMounts"].append({"name": claim, "mountPath": path, "readOnly": True})
+    actor_env = {
+        "FIREMUD_SMOKE_PRESEEDED_ACTOR_WRITER_ENABLED": "true",
+        "FIREMUD_SMOKE_PRESEEDED_ACTOR_WRITER_LOGIN": _ACTOR_WRITER_ROLE,
+        "FIREMUD_SMOKE_PRESEEDED_ACTOR_WRITER_PASSWORD_PATH": ENTITY_WRITER_PATH + "/writer.password",
+        "FIREMUD_SMOKE_PRESEEDED_ACTOR_ASSIGNMENT_CAPABILITY_PATH": ACTOR_OWNER_PATH + "/capability.json",
+        "FIREMUD_SERVICES_ACCOUNT_SERVICE": "account-service:6565",
+        "FIREMUD_SERVICES_GAME_SESSION_SERVICE": "game-session-service:6565",
+    }
+    container["env"].extend({"name": key, "value": value} for key, value in actor_env.items())
+
+
+def installed_entity_look_inputs(root, pod):
+    identity = "entity-installed-look-source"
+    mount = "/etc/firemud/installed-look"
+    capability = "initial-admission-capability.json"
+    receipt = "source-receipt.json"
+    spec = pod["spec"]
+    (container,) = spec["containers"]
+    spec["volumes"].append({"name": identity, "configMap": {"name": identity, "defaultMode": 0o444}})
+    container["volumeMounts"].extend(
+        {"name": identity, "mountPath": f"{mount}/{file}", "subPath": file, "readOnly": True}
+        for file in (capability, receipt)
+    )
+    leaf = ssl.PEM_cert_to_DER_cert((root / "keys/game-logic-service.crt").read_text())
+    environment = {
+        "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK": "true",
+        "FIREMUD_PRE_V1_GATE_WAIVERS_ENABLED": "false",
+        "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH": f"{mount}/{capability}",
+        "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH": f"{mount}/{receipt}",
+        "FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256": hashlib.sha256(leaf).hexdigest(),
+    }
+    container["env"].extend({"name": name, "value": value} for name, value in environment.items())
+    # stage_world retained the exact receipt observed on the run-owned Game Design volume.
+    return {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": identity, "namespace": "dev"},
+        "immutable": True,
+        "data": {
+            capability: (root / "capability.json").read_bytes().decode("utf-8"),
+            receipt: (root / "authored-source-owner-receipt.json").read_bytes().decode("utf-8"),
+        },
+    }
 
 
 def stage_catalog_observers(repo, root, head):
@@ -77,6 +186,7 @@ def stage_catalog_observers(repo, root, head):
             raise RuntimeError(f"{db} PostgreSQL rejected the scoped owner operation")
         return result.stdout.strip()
 
+    actor_writer_enabled = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true"
     for label, (service, package, entry, db) in owners.items():
         folder = root / label
         folder.mkdir(mode=0o700, exist_ok=True)
@@ -107,7 +217,7 @@ def stage_catalog_observers(repo, root, head):
             "published_release_bundle_ref,tenant_uuid,realm_uuid,world_slug,realm_slug,game_instance_id,"
             "catalog_revision,canonical_version_uuid,publication_evidence_format,frozen_policy_digest,"
             "playable_state_namespace_id,playable_state_scope,entry_policy,actor_kind,status,character_uuid,"
-            "display_name,completed_at"
+            "display_name,completed_at,fixture_source_bytes,fixture_owner_proof_digest"
         )
         receipt_grant = (
             f"GRANT SELECT ({assignment_receipt_columns}) ON {db}.entity_preseeded_actor_assignment_operations TO {role};"
@@ -225,8 +335,18 @@ def stage_catalog_observers(repo, root, head):
             "metadata": metadata,
             "spec": {"selector": metadata["labels"], "ports": [{"name": "grpc", "port": 6565, "targetPort": "grpc"}]},
         }
-        receipts[service] = {"readOnlyRuntimeRoles": True, "soleWrite": effective, "pinnedRelations": len(relations)}
+        receipt = {"readOnlyRuntimeRoles": True, "soleWrite": effective, "pinnedRelations": len(relations)}
+        if label == "entity" and actor_writer_enabled:
+            provision_entity_actor_writer(psql, root / "actor-writer")
+            receipt["readOnlyRuntimeRoles"] = False
+            receipt["observerSoleWrite"] = receipt.pop("soleWrite")
+            receipt["actorWriterRole"] = _ACTOR_WRITER_ROLE
+        receipts[service] = receipt
     stage = stage_fixed_demo_observers(pods, services, inputs, node, request, include_entity=True)
+    if actor_writer_enabled:
+        stage_entity_actor_writer(pods["entity-management-service"])
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true":
+        stage = (*stage, installed_entity_look_inputs(root, pods["entity-management-service"]))
     objects = [*stage, *services.values(), *pods.values()]
 
     create(kube, objects, root / "authored-observer-stage.yaml")

@@ -5,6 +5,7 @@ import io.grpc.Deadline;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRegionResponse;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
@@ -41,6 +42,9 @@ public final class CanonicalInitialPlayerLocationRegionResolver {
         operationDeadline == null
             ? initialLocationClient.readInitialPlayerLocationRegion(request)
             : initialLocationClient.readInitialPlayerLocationRegion(request, operationDeadline);
+    if (request.getSchemaVersion() == 3) {
+      return resolveFixture(request, observed, operationDeadline);
+    }
     var lifecycle = observed.getLifecycle();
     WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest =
         WorldCanonicalInstanceLifecycleEvidence.Request.fromStored(
@@ -75,12 +79,40 @@ public final class CanonicalInitialPlayerLocationRegionResolver {
         request, canonicalRegionId, Objects.requireNonNull(operationDeadline, "operationDeadline"));
   }
 
+  private ResolvedRegion resolveFixture(
+      CanonicalInitialPlayerLocationRequest request,
+      CanonicalInitialPlayerLocationRegionResponse observed,
+      Deadline operationDeadline) {
+    var evidence =
+        WorldRunOwnedFixtureLifecycleEvidence.fromStored(
+            observed.getFixtureLifecycleEvidence().toByteArray());
+    var assignment =
+        lifecycleResolver.resolveFixture(
+            evidence.request(), request.getActiveLifecycleEpoch(), operationDeadline);
+    var current = assignment.fixtureRegion();
+    if (current == null
+        || !request.getExpectedTarget().equals(observed.getExpectedTarget())
+        || !evidence.equals(current.lifecycle())
+        || observed.getPrivateWorldInstanceKey() != current.worldInstanceId()
+        || observed.getObservedRuntimeRoomKey() != current.runtimeRoomInstanceId()
+        || !observed
+            .getPlacementResult()
+            .getStartLocation()
+            .getRoomTemplateUuid()
+            .equals(current.roomTemplateId().toString())
+        || !observed.getCanonicalRegionInstanceUuid().equals(current.canonicalRegionId().toString())
+        || !observed.getOperationalRegionUuid().equals(current.operationalRegionId().toString())) {
+      throw new IllegalStateException(
+          "World fixture initial-location region changed during independent topology revalidation");
+    }
+    return new ResolvedRegion(observed, assignment);
+  }
+
   /** Immutable resolved observation; consumers must still revalidate at their binding gate. */
   public static final class ResolvedRegion {
     /**
-     * Pre-v1 gate waiver (ADR 0185) stand-in for the run-owned fixture: a Game Session-built
-     * observation over a fixture assignment. World places no fixture actor, so this is not a World
-     * placement read; the observation and assignment must name the same exact regions.
+     * Pre-v1 gate waiver (ADR 0185) stand-in for legacy Game Session-built fixture observations.
+     * The observation and assignment must name the same exact regions.
      */
     public static ResolvedRegion preV1RunOwnedFixture(
         CanonicalInitialPlayerLocationRegionResponse observation,
@@ -97,28 +129,15 @@ public final class CanonicalInitialPlayerLocationRegionResolver {
         throw new IllegalArgumentException(
             "Run-owned fixture observation must name its exact fixture assignment");
       }
-      return new ResolvedRegion(observation, fixtureAssignment, true);
+      return new ResolvedRegion(observation, fixtureAssignment);
     }
 
     private final CanonicalInitialPlayerLocationRegionResponse observation;
     private final CanonicalRegionBootstrapAssignmentResolver.Assignment lifecycleAssignment;
-    private final boolean runOwnedFixture;
 
     private ResolvedRegion(
         CanonicalInitialPlayerLocationRegionResponse observation,
         CanonicalRegionBootstrapAssignmentResolver.Assignment lifecycleAssignment) {
-      this(observation, lifecycleAssignment, false);
-    }
-
-    private ResolvedRegion(
-        CanonicalInitialPlayerLocationRegionResponse observation,
-        CanonicalRegionBootstrapAssignmentResolver.Assignment lifecycleAssignment,
-        boolean runOwnedFixture) {
-      if (Objects.requireNonNull(lifecycleAssignment, "lifecycleAssignment").runOwnedFixture()
-          != runOwnedFixture) {
-        throw new IllegalArgumentException("World placement provenance mismatch");
-      }
-      this.runOwnedFixture = runOwnedFixture;
       this.observation = Objects.requireNonNull(observation, "observation");
       this.lifecycleAssignment = Objects.requireNonNull(lifecycleAssignment, "lifecycleAssignment");
     }
@@ -136,7 +155,7 @@ public final class CanonicalInitialPlayerLocationRegionResolver {
     }
 
     public boolean runOwnedFixture() {
-      return runOwnedFixture;
+      return lifecycleAssignment.runOwnedFixture();
     }
 
     public UUID canonicalRegionInstanceId() {

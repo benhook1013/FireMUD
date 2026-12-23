@@ -1,7 +1,11 @@
-"""In-memory tests for PostgreSQL staging cleanup before the World owner starts."""
+"""In-memory tests for runner-owned cleanup before the World hold can publish."""
 
+import os
 import sys
+import tempfile
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -11,6 +15,29 @@ import run_installed_smoke
 class SyntheticRepo:
     def __truediv__(self, _path):
         return SimpleNamespace(read_text=lambda: "image: postgres:18@sha256:" + "a" * 64)
+
+
+class PreOpenLogRetentionTest(unittest.TestCase):
+    def test_private_file_keeps_current_and_previous_logs_without_printing(self):
+        def run(command, **_options):
+            if command[:4] == ("get", "pods", "-o", "name"):
+                return SimpleNamespace(stdout=b"pod/world\npod/account\n")
+            return SimpleNamespace(stdout=" ".join(command).encode())
+
+        with tempfile.TemporaryDirectory() as directory:
+            scope = SimpleNamespace(root=Path(directory), kubectl=lambda *command: command)
+            with (
+                patch.object(run_installed_smoke.subprocess, "run", side_effect=run),
+                patch("builtins.print") as printed,
+            ):
+                run_installed_smoke.retain_pre_open_logs(scope)
+            retained = scope.root / "pre-open-pod-logs.txt"
+            self.assertEqual(0o600, retained.stat().st_mode & 0o777)
+            text = retained.read_text()
+        printed.assert_not_called()
+        for pod in ("pod/world", "pod/account"):
+            self.assertIn(f"logs {pod} --all-containers", text)
+            self.assertIn(f"== {pod} --previous", text)
 
 
 class PreOpenPostgresCleanupTest(unittest.TestCase):
@@ -35,6 +62,7 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
         cleanup.verify_smoke_scope_disposed = self.steps.verify
         self.enterContext(patch.dict(sys.modules, {cleanup.__name__: cleanup}))
         self.enterContext(patch.object(run_installed_smoke, "local_backing_image", return_value="synthetic-image"))
+        self.retain_logs = self.enterContext(patch.object(run_installed_smoke, "retain_pre_open_logs"))
         self.expected_cleanup = [
             call.check(),
             call.capture(self.owner),
@@ -42,8 +70,138 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
             call.verify(self.owner, self.volume),
         ]
 
+    def qualify_failure(self, phase):
+        original = ValueError("synthetic pre-hold failure")
+        self.scope.namespace_uid = "namespace"
+        self.scope.node_uid = "node"
+        self.scope.kubectl = Mock(return_value=("inert",))
+        sys.modules["kind_smoke_scope"].create_installed_smoke_scope = Mock(return_value=self.scope)
+        modules = {
+            "kind_first_open_storage": ("provision_first_open_lifecycle_role",),
+            "kind_native_backing": ("KindBacking", "enable_held_login_storage", "install_world_backing",
+                                    "provision_restricted_first_open_role"),
+            "kind_receiver_staging": ("InitialReceiverStage", "receiver_staging_pin"),
+            "kind_smoke_images": ("install_smoke_image",),
+            "kind_smoke_ingress": ("initial_receiver_observation", "install_held_ingress"),
+            "native_owner_migrations": ("migrate_first_open_owners", "migrate_game_logic_owner",
+                                        "migrate_observer_owners"),
+            "stage_catalog_observers": ("stage_catalog_observers",),
+            "stage_game_design": ("stage_game_design",),
+            "stage_game_logic": ("stage_game_logic",),
+            "stage_world": ("stage_world",),
+        }
+        mocks = {}
+        for name, functions in modules.items():
+            module = ModuleType(name)
+            for function in functions:
+                mock = Mock()
+                mocks[function] = mock
+                setattr(module, function, mock)
+            modules[name] = module
+        mocks["KindBacking"].return_value = self.backing
+        if phase != "anchor":
+            mocks[phase].side_effect = original
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(run_installed_smoke.subprocess, "check_output",
+                         side_effect=original if phase == "anchor" else None,
+                         return_value=b'{"metadata":{"uid":"cluster"}}'),
+            patch.object(run_installed_smoke, "stage_installed_postgres"),
+            self.assertRaises(ValueError) as caught,
+        ):
+            run_installed_smoke.qualify_installed_smoke(
+                Path("/inert-repo"), Path("/inert-root"), "kind", "node-image", "tag", "head",
+            )
+        self.assertIs(original, caught.exception)
+        expected = self.expected_cleanup[1:] if phase in ("anchor", "KindBacking") else self.expected_cleanup
+        self.assertEqual(expected, self.steps.mock_calls)
+        self.assertIn("disposed", original.__notes__[0])
+
+    def test_anchor_failure_disposes_exact_scope(self):
+        self.qualify_failure("anchor")
+
+    def test_backing_construction_failure_disposes_exact_scope(self):
+        self.qualify_failure("KindBacking")
+
+    def test_world_backing_failure_disposes_exact_scope(self):
+        self.qualify_failure("install_world_backing")
+
+    def test_post_staging_migration_failure_disposes_exact_scope(self):
+        self.qualify_failure("migrate_first_open_owners")
+
+    def finish_failure(self, phase):
+        original = ValueError("synthetic finish failure")
+        self.scope.root = Path("/inert-root")
+        modules = {}
+        imports = {
+            "kind_coordination_tls": {"REDIS_PORT": 6380},
+            "kind_live_coordination_owner": {"build_coordination_owner": Mock()},
+            "kind_login_coordination_hold": {"private_coordination_socket": Mock(return_value=nullcontext(Mock()))},
+            "kind_serial_hold": {"parallel_current_reads": Mock(), "post_open_read_seconds": Mock()},
+            "kind_smoke_ingress": {"selected_pod": Mock()},
+            "kind_smoke_world_hold": {"hold_installed_world": Mock()},
+        }
+        for name, attributes in imports.items():
+            module = ModuleType(name)
+            for key, value in attributes.items():
+                setattr(module, key, value)
+            modules[name] = module
+        held = modules["kind_smoke_world_hold"].hold_installed_world
+        if phase == "hold":
+            held.side_effect = original
+        scope_module = sys.modules["kind_smoke_scope"]
+        scope_module.RetainedPod = SimpleNamespace(read=Mock())
+        scope_module.port_forward = Mock(
+            side_effect=original if phase == "transport" else None,
+            return_value=nullcontext(Mock()),
+        )
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(run_installed_smoke, "pods_ready", side_effect=original if phase == "pods" else None),
+            patch.object(run_installed_smoke, "diagnose_before_first_open"),
+            patch.object(run_installed_smoke, "complete_cleanup") as authenticated,
+            self.assertRaises(ValueError) as caught,
+            run_installed_smoke.PreOpenCleanup(self.scope) as cleanup,
+        ):
+            cleanup.backing = self.backing
+            run_installed_smoke.finish_installed_smoke(
+                Path("/inert-repo"), self.scope, self.backing, Mock(), cleanup=cleanup,
+            )
+        self.assertIs(original, caught.exception)
+        authenticated.assert_not_called()
+        if phase == "hold":
+            held.assert_called_once()
+            self.assertEqual([], self.steps.mock_calls)
+            self.assertFalse(hasattr(original, "__notes__"))
+        else:
+            held.assert_not_called()
+            self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
+
+    def test_pre_hold_pod_failure_disposes_exact_scope(self):
+        self.finish_failure("pods")
+
+    def test_pre_hold_transport_failure_disposes_exact_scope(self):
+        self.finish_failure("transport")
+
+    def test_uncertain_hold_publication_retains_custody(self):
+        self.finish_failure("hold")
+
     def stage(self, install):
-        run_installed_smoke.stage_installed_postgres(SyntheticRepo(), self.scope, self.backing, install)
+        with run_installed_smoke.PreOpenCleanup(self.scope) as cleanup:
+            cleanup.backing = self.backing
+            run_installed_smoke.stage_installed_postgres(SyntheticRepo(), self.scope, self.backing, install)
+
+    def test_unavailable_logs_do_not_prevent_disposal(self):
+        original = ValueError("synthetic staging failure")
+        self.retain_logs.side_effect = TimeoutError
+        with self.assertRaises(ValueError) as caught:
+            self.stage(Mock(side_effect=original))
+        self.assertIs(original, caught.exception)
+        self.retain_logs.assert_called_once_with(self.scope)
+        self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
+        self.assertIn("logs could not be fully retained", original.__notes__[0])
 
     def test_successful_staging_does_not_touch_cleanup(self):
         install = Mock()
@@ -59,7 +217,7 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
             self.stage(Mock(side_effect=original))
         self.assertIs(original, caught.exception)
         self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
-        self.assertIn("disposed before World startup", original.__notes__[0])
+        self.assertIn("disposed before World owner hold", original.__notes__[0])
 
     def test_disposal_stops_on_each_refusal_and_retains_the_staging_error(self):
         for count, step in enumerate(("check", "capture", "remove", "verify"), 1):

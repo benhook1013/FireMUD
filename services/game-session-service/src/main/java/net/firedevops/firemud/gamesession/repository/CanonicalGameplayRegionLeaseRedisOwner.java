@@ -146,9 +146,10 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   private final Clock handoffClock;
   private final OperationDeadline handoffDeadline;
   private final CanonicalGameplayOriginalNewCapacityExecutionBudget installationBudget;
+  private final HeldConnection heldConnection;
 
   CanonicalGameplayRegionLeaseRedisOwner(RedisClient redisClient, RedisScriptCatalog catalog) {
-    this(redisClient, null, catalog, null, null, null, null);
+    this(redisClient, null, catalog, null, null, null, null, null);
   }
 
   CanonicalGameplayRegionLeaseRedisOwner(
@@ -168,7 +169,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         null,
         null,
         null,
-        handoffDialer);
+        handoffDialer,
+        null);
   }
 
   private CanonicalGameplayRegionLeaseRedisOwner(
@@ -178,7 +180,9 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       Clock handoffClock,
       OperationDeadline deadline,
       CanonicalGameplayOriginalNewCapacityExecutionBudget installationBudget,
-      HandoffRedisDialer handoffDialer) {
+      HandoffRedisDialer handoffDialer,
+      HeldConnection heldConnection) {
+    this.heldConnection = heldConnection;
     this.handoffDialer = handoffDialer;
     this.installationBudget = installationBudget;
     this.redisClient = Objects.requireNonNull(redisClient, "Configured Coordination Redis client");
@@ -211,7 +215,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         Objects.requireNonNull(clock),
         Objects.requireNonNull(deadline),
         null,
-        handoffDialer);
+        handoffDialer,
+        null);
   }
 
   /** Borrow the composed installation's admission and frozen deadline; never reserve again. */
@@ -221,7 +226,39 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     OperationDeadline deadline = budget.deadline();
     if (handoffDeadline != null) deadline = deadline.withLimit(handoffDeadline);
     return new CanonicalGameplayRegionLeaseRedisOwner(
-        redisClient, coordinationUri, catalog, clock, deadline, budget, handoffDialer);
+        redisClient, coordinationUri, catalog, clock, deadline, budget, handoffDialer, null);
+  }
+
+  /**
+   * Runs one check's commands in order on a single connection, opened by its first command and
+   * closed before the result is returned. Each command still verifies its principal and script. A
+   * lost connection fails the check, because the client never reconnects.
+   */
+  <T> T onOneConnection(
+      Clock clock,
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      Function<CanonicalGameplayRegionLeaseRedisOwner, T> check) {
+    var scoped = forInstallation(clock, budget);
+    if (scoped.installationBudget == null) return check.apply(scoped);
+    var held = new HeldConnection();
+    RuntimeException primary = null;
+    try {
+      return check.apply(
+          new CanonicalGameplayRegionLeaseRedisOwner(
+              redisClient,
+              coordinationUri,
+              catalog,
+              clock,
+              scoped.handoffDeadline,
+              budget,
+              handoffDialer,
+              held));
+    } catch (RuntimeException failure) {
+      primary = failure;
+      throw failure;
+    } finally {
+      if (held.connection != null) scoped.closeAfter(held.connection, budget, primary);
+    }
   }
 
   CanonicalGameplayRegionLeaseRedisOwner forInstallation(Clock clock) {
@@ -570,7 +607,14 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     if (coordinationUri == null || freshness.isExpired()) throw unavailable();
     var cutoff = handoffDeadline == null ? freshness : freshness.withLimit(handoffDeadline);
     return new CanonicalGameplayRegionLeaseRedisOwner(
-        redisClient, coordinationUri, catalog, clock, cutoff, installationBudget, handoffDialer);
+        redisClient,
+        coordinationUri,
+        catalog,
+        clock,
+        cutoff,
+        installationBudget,
+        handoffDialer,
+        null);
   }
 
   void requireCurrent(LeaseGrant grant) {
@@ -1490,7 +1534,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       long boundedAcquireTtlMillis,
       boolean sampleRedisTime) {
     if (budget != null) budget.check();
-    OwnedConnection connection = openConnection(budget);
+    OwnedConnection connection =
+        heldConnection == null || heldConnection.connection == null
+            ? openConnection(budget)
+            : heldConnection.connection;
+    if (heldConnection != null) heldConnection.connection = connection;
     RuntimeException primary = null;
     try {
       if (hasDeadlineArgument) requireStableConnection(connection.connection());
@@ -1545,7 +1593,7 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       primary = unavailable(failure);
       throw primary;
     } finally {
-      closeAfter(connection, budget, primary);
+      if (heldConnection == null) closeAfter(connection, budget, primary);
     }
   }
 
@@ -1570,6 +1618,11 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       if (primary == null) throw disposalFailure;
       if (primary != disposalFailure) primary.addSuppressed(disposalFailure);
     }
+  }
+
+  /** One check's connection. Only that check's worker uses it, one command at a time. */
+  private static final class HeldConnection {
+    private OwnedConnection connection;
   }
 
   private record OwnedConnection(

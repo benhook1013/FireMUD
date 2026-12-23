@@ -80,7 +80,7 @@ public class PluginVersionStatusEventRepository {
 
   public PluginVersionStatusEvent save(PluginVersionStatusEvent event) {
     if (event.getId() == null) {
-      Record record =
+      Long id =
           dsl.insertInto(TABLE_REF)
               .set(EVENT_ID, event.getEventId())
               .set(TENANT_ID, event.getTenantId())
@@ -91,9 +91,9 @@ public class PluginVersionStatusEventRepository {
               .set(STATUS_REASON, event.getStatusReason())
               .set(OBSERVED_AT, event.getObservedAt())
               .set(ROW_VERSION, event.getRowVersion())
-              .returning()
-              .fetchOne();
-      return toEntity(record);
+              .returningResult(ID)
+              .fetchSingle(ID);
+      return dsl.selectFrom(TABLE_REF).where(ID.eq(id)).fetchOne(this::toEntity);
     }
     dsl.update(TABLE_REF)
         .set(EVENT_ID, event.getEventId())

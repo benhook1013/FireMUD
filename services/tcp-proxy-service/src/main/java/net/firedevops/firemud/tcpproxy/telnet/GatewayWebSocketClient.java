@@ -57,6 +57,8 @@ public final class GatewayWebSocketClient implements AutoCloseable {
   private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(1);
   private static final Duration WEBSOCKET_HANDSHAKE_TIMEOUT = Duration.ofSeconds(5);
   private static final Duration READINESS_TIMEOUT = Duration.ofSeconds(2);
+  // Leave time for the Gateway's bounded authenticated readiness exchange to return.
+  private static final Duration PROTECTED_READINESS_TIMEOUT = Duration.ofSeconds(24);
   private static final Duration RETIREMENT_EXECUTOR_SHUTDOWN_TIMEOUT = Duration.ofSeconds(1);
   // Publication precedes retirement, so one fresh-state retry covers a raced rotation.
   private static final int GENERATION_ACQUIRE_ATTEMPTS = 2;
@@ -71,6 +73,7 @@ public final class GatewayWebSocketClient implements AutoCloseable {
 
   private final URI gatewayUri;
   private final URI readinessUri;
+  private final boolean protectedReadiness;
   private final Path clientCertPath;
   private final Path clientKeyPath;
   private final Path caCertPath;
@@ -94,6 +97,7 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       @Value("${FIREMUD_GRPC_CERT_CHAIN_PATH:certs/client.crt}") String grpcCertPath,
       @Value("${TCP_PROXY_TLS_ENABLED:false}") boolean telnetTlsEnabled,
       @Value("${TCP_PROXY_TLS_CERT:}") String telnetCertPath,
+      @Value("${firemud.tcp-proxy.protected-gameplay-readiness:false}") boolean protectedReadiness,
       Environment environment,
       MeterRegistry meterRegistry) {
     this(
@@ -106,7 +110,9 @@ public final class GatewayWebSocketClient implements AutoCloseable {
         telnetCertPath,
         environment.getActiveProfiles(),
         meterRegistry,
-        true);
+        true,
+        newRetirementExecutor(),
+        protectedReadiness);
   }
 
   GatewayWebSocketClient(
@@ -146,6 +152,34 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       MeterRegistry meterRegistry,
       boolean watchForRotation,
       ExecutorService retirementExecutor) {
+    this(
+        gatewayWsUrl,
+        clientCertPath,
+        clientKeyPath,
+        caCertPath,
+        grpcCertPath,
+        telnetTlsEnabled,
+        telnetCertPath,
+        activeProfiles,
+        meterRegistry,
+        watchForRotation,
+        retirementExecutor,
+        false);
+  }
+
+  private GatewayWebSocketClient(
+      String gatewayWsUrl,
+      String clientCertPath,
+      String clientKeyPath,
+      String caCertPath,
+      String grpcCertPath,
+      boolean telnetTlsEnabled,
+      String telnetCertPath,
+      String[] activeProfiles,
+      MeterRegistry meterRegistry,
+      boolean watchForRotation,
+      ExecutorService retirementExecutor,
+      boolean protectedReadiness) {
     this.meterRegistry = Objects.requireNonNull(meterRegistry, "meterRegistry");
     this.retirementExecutor = Objects.requireNonNull(retirementExecutor, "retirementExecutor");
     try {
@@ -154,7 +188,11 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       recordConfigurationFailure("bad_url");
       throw e;
     }
-    this.readinessUri = readinessUri(gatewayUri);
+    if (protectedReadiness && !"wss".equals(gatewayUri.getScheme())) {
+      throw configurationFailure("bad_url", "Protected gameplay readiness requires a WSS Gateway");
+    }
+    this.protectedReadiness = protectedReadiness;
+    this.readinessUri = readinessUri(gatewayUri, protectedReadiness);
     this.clientCertPath =
         pathOf(clientCertPath, CLIENT_CERT_MISSING_REASON, "client certificate chain");
     this.clientKeyPath = pathOf(clientKeyPath, CLIENT_CERT_MISSING_REASON, "client private key");
@@ -276,7 +314,7 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       return CompletableFuture.completedFuture(false);
     }
     HttpRequest request =
-        HttpRequest.newBuilder(readinessUri).GET().timeout(READINESS_TIMEOUT).build();
+        HttpRequest.newBuilder(readinessUri).GET().timeout(readinessTimeout()).build();
     CompletableFuture<HttpResponse<Void>> responseFuture;
     try {
       responseFuture =
@@ -293,8 +331,9 @@ public final class GatewayWebSocketClient implements AutoCloseable {
         try {
           if (error == null) {
             ready =
-                response.statusCode() >= 200
-                    && response.statusCode() < 300
+                (protectedReadiness
+                        ? response.statusCode() == 204
+                        : response.statusCode() >= 200 && response.statusCode() < 300)
                     && hasUsableCertificateWatcher();
           } else if (!readiness.isCancelled()) {
             recordFailure(classifyFailure(error));
@@ -312,6 +351,10 @@ public final class GatewayWebSocketClient implements AutoCloseable {
       }
     });
     return readiness;
+  }
+
+  public Duration readinessTimeout() {
+    return protectedReadiness ? PROTECTED_READINESS_TIMEOUT : READINESS_TIMEOUT;
   }
 
   public URI readinessUri() {
@@ -633,14 +676,14 @@ public final class GatewayWebSocketClient implements AutoCloseable {
     }
   }
 
-  private static URI readinessUri(URI websocketUri) {
+  private static URI readinessUri(URI websocketUri, boolean protectedReadiness) {
     try {
       return new URI(
           "wss".equals(websocketUri.getScheme()) ? "https" : "http",
           null,
           websocketUri.getHost(),
           websocketUri.getPort(),
-          "/actuator/health/readiness",
+          protectedReadiness ? "/internal/gameplay/tcp/readiness" : "/actuator/health/readiness",
           null,
           null);
     } catch (URISyntaxException e) {

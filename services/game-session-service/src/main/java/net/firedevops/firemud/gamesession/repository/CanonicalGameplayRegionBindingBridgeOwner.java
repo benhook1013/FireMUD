@@ -316,7 +316,9 @@ final class CanonicalGameplayRegionBindingBridgeOwner {
   private static ReadPreseededActorRuntimeReferenceRequest entityRequest(
       net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest request) {
     return ReadPreseededActorRuntimeReferenceRequest.newBuilder()
-        .setSchemaVersion(1)
+        .setSchemaVersion(
+            CanonicalPreseededActorRuntimeReferenceClient.schemaVersion(
+                request.getExpectedTarget()))
         .setAssignmentUuid(request.getAssignmentUuid())
         .setCanonicalAccountUuid(request.getCanonicalAccountUuid())
         .setExpectedTarget(request.getExpectedTarget())

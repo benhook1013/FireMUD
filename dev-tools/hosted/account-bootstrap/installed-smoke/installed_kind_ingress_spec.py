@@ -166,8 +166,9 @@ def render_ingress(
     tcp_proxy_telnet_server: TlsSecret,
     cache_host: str,
     cache_port: int,
+    installed_tcp_readiness: bool = False,
 ) -> list[dict]:
-    """Return the held ingress resources. Secret references carry no private values.
+    """Return the scoped ingress resources. Secret references carry no private values.
 
     The Gateway WS server leaf needs DNS SAN spring-cloud-gateway-mtls.dev.svc.cluster.local.
     Game Session needs a matching server DNS SAN at game-session-service.dev.svc.cluster.local.
@@ -214,6 +215,8 @@ def render_ingress(
             "FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_CERT_CHAIN_PATH": ("/tls/gameplay-client/tls.crt"),
             "FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_PRIVATE_KEY_PATH": ("/tls/gameplay-client/tls.key"),
             "FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_TLS_CA_CERT_PATH": "/tls/gameplay-client/ca.crt",
+            **({"FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_INSTALLED_TCP_READINESS_ENABLED": "true"}
+               if installed_tcp_readiness else {}),
             "FIREMUD_GATEWAY_TCP_PROXY_TLS_ENABLED": "true",
             "FIREMUD_GATEWAY_TCP_PROXY_TLS_BIND_ADDRESS": "0.0.0.0",
             "FIREMUD_GATEWAY_TCP_PROXY_TLS_PORT": str(GATEWAY_MTLS_PORT),
@@ -245,6 +248,7 @@ def render_ingress(
             "FIREMUD_GATEWAY_WS_CLIENT_CERT_CHAIN_PATH": "/tls/ws-client/tls.crt",
             "FIREMUD_GATEWAY_WS_CLIENT_PRIVATE_KEY_PATH": "/tls/ws-client/tls.key",
             "FIREMUD_GATEWAY_WS_CA_CERT_PATH": "/tls/ws-client/ca.crt",
+            **({"FIREMUD_TCP_PROXY_PROTECTED_GAMEPLAY_READINESS": "true"} if installed_tcp_readiness else {}),
             "TCP_PROXY_PORT": str(TELNET_PORT),
             "TCP_PROXY_TLS_ENABLED": "true",
             "TCP_PROXY_TLS_CERT": "/tls/telnet-server/tls.crt",
@@ -257,10 +261,15 @@ def render_ingress(
             "telnet-server": tcp_proxy_telnet_server,
         },
     )
+    gateway_mtls = _service(GATEWAY_MTLS, GATEWAY, {"gateway-ws-mtls": 443})
+    if installed_tcp_readiness:
+        # The authenticated private listener supplies its own readiness decision.
+        # Gateway's separate first-party readiness remains held in this fixture.
+        gateway_mtls["spec"]["publishNotReadyAddresses"] = True
     return [
         gateway,
         tcp_proxy,
         _service(GATEWAY, GATEWAY, {"http": 80, "grpc": 6565}),
-        _service(GATEWAY_MTLS, GATEWAY, {"gateway-ws-mtls": 443}),
+        gateway_mtls,
         _service(TCP_PROXY, TCP_PROXY, {"telnet": TELNET_PORT}),
     ]

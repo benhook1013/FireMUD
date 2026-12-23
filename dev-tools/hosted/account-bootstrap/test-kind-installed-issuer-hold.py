@@ -204,7 +204,7 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                 digest = "sha256:" + "b" * 64
                 fields = [hold.request, _uid(50), "1", digest, hold.layout_digest, digest, digest, digest, "-"]
 
-                def exchange(challenge, command=None):
+                def exchange(challenge, command=None, *, drop_reply=False):
                     def serve():
                         with owner.listener.accept()[0] as remote:
                             hold.serve(remote, idle_seconds=2)
@@ -224,7 +224,7 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                             else:
                                 client.sendall(("ISSUER-COMPLETE " + challenge + " "
                                                 + " ".join(command) + "\n").encode("ascii"))
-                                result = response.readline()
+                                result = None if drop_reply else response.readline()
                     thread.join(3)
                     self.assertFalse(thread.is_alive())
                     return result
@@ -245,12 +245,15 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                 current = _observation()
                 self.assertEqual(exchange("4" * 32, fields), b"UNAVAILABLE\n")
                 self.assertEqual(exchange("5" * 32), b"OK CLOSE " + b"5" * 32 + b"\n")
-                self.assertEqual(exchange("5" * 32, fields), b"OK ISSUER-COMPLETE\n")
+                self.assertIsNone(exchange("5" * 32, fields, drop_reply=True))
                 expected = issuer_completion_digest(hashlib.sha256(capability).hexdigest(), fields)
                 self.assertEqual(read_issuer_completion(witness), expected)
+                self.assertEqual(exchange("5" * 32, fields), b"OK ISSUER-COMPLETE\n")
                 self.assertEqual(exchange("3" * 32), b"OK CLOSE " + b"3" * 32 + b"\n")
                 different = [*fields]
                 different[3] = "sha256:" + "c" * 64
+                self.assertEqual(exchange("5" * 32, different), b"UNAVAILABLE\n")
+                self.assertEqual(exchange("5" * 32, fields), b"OK ISSUER-COMPLETE\n")
                 self.assertEqual(exchange("3" * 32, different), b"UNAVAILABLE\n")
                 self.assertEqual(read_issuer_completion(witness), expected)
                 self.assertEqual(exchange("3" * 32, fields), b"UNAVAILABLE\n")

@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package gamedesign.v1;
+
+option java_package = "net.firedevops.firemud.gamedesign.v1";
+option java_multiple_files = true;
+
+// Explicit unregistered same-namespace Account-only ordinary dev owner receiver.
+// No creator bearer, fixture token, generic authorization or public operation.
+service DevInitialDraftCreationService {
+  rpc CreateInitialDraft(DevInitialDraftCreationRpcRequest)
+      returns (DevInitialDraftCreationRpcResponse);
+  // Absent exact receipt is unresolved (NOT_FOUND), not a definitive negative terminal.
+  rpc ReadInitialDraftReceipt(DevInitialDraftCreationRpcRequest)
+      returns (DevInitialDraftCreationRpcResponse);
+}
+
+message DevInitialDraftCreationRpcRequest {
+  int32 schema_version = 1;
+  string rpc_request_id = 2;
+  bytes canonical_request = 3;
+}
+
+message DevInitialDraftCreationRpcResponse {
+  int32 schema_version = 1;
+  string rpc_request_id = 2;
+  bytes canonical_receipt = 3;
+}
+
+// Separate explicitly enabled Account-workload source delivery. No new Draft or grant is created.
+service DevInitialDraftSourceDeliveryService {
+  rpc DeliverInitialDraftSource(DevInitialDraftSourceDeliveryRequest)
+      returns (DevInitialDraftSourceDeliveryResponse);
+}
+message DevInitialDraftSourceDeliveryRequest {
+  int32 schema_version = 1;
+  bytes canonical_initial_receipt = 2;
+}
+message DevInitialDraftSourceDeliveryResponse {
+  int32 schema_version = 1;
+  string initial_receipt_digest = 2;
+  bytes world_association = 3;
+}

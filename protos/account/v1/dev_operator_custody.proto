@@ -1,0 +1,33 @@
+syntax = "proto3";
+package account.v1;
+option java_package = "net.firedevops.firemud.account.v1";
+option java_multiple_files = true;
+option java_outer_classname = "DevOperatorCustodyProto";
+
+// Private target-owner custody only. Claim remains in the authenticated Account creator path.
+service DevOperatorCustodyService {
+  rpc ReadDraft(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
+  rpc CurrentDraft(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
+  rpc SettleDraft(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
+  rpc ReadPreseeded(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
+  rpc CurrentPreseeded(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
+  rpc SettlePreseeded(DevOperatorCustodyRequest) returns (DevOperatorCustodyResponse);
+}
+message DevOperatorCustodyRequest {
+  uint32 schema_version = 1;
+  string rpc_request_id = 2;
+  string target_operation_id = 3;
+  string request_digest = 4;
+  bytes action = 5;
+}
+message DevOperatorCustodyResponse {
+  uint32 schema_version = 1;
+  string rpc_request_id = 2;
+  bytes action = 3;
+  string token_jti = 4;
+  string authority_digest = 5;
+  uint64 valid_before_epoch_millis = 6;
+  string grant_digest = 7;
+  string outcome = 8;
+  string receipt_digest = 9;
+}

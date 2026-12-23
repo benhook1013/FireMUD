@@ -49,7 +49,9 @@ class RunOwnedFixtureLookGrpcServiceTest {
           entity,
           look,
           new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "true"),
-          "test");
+          "test",
+          false,
+          "");
 
   private enum Outcome {
     SUCCESS,

@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import runpy
 import secrets
 import subprocess
@@ -90,6 +91,10 @@ def install_held_ingress(repo, scope, backing, images):
             tcp_proxy_jwt=SecretKey(jwt, "secret"),
             cache_host="redis-cache",
             cache_port=6379,
+            installed_tcp_readiness=(
+                os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true"
+                and os.environ.get("FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT") == "telnet"
+            ),
             **{role: TlsSecret(name) for role, name in tls_names.items()},
         )
     )

@@ -4,6 +4,7 @@ import java.util.Objects;
 import net.firedevops.firemud.common.account.AccountActorStagingEligibilityEvidence;
 import net.firedevops.firemud.common.account.RuntimeAccountIdentityEvidence;
 import net.firedevops.firemud.entitymanagement.repository.CharacterRepository;
+import org.springframework.transaction.support.TransactionOperations;
 
 /**
  * Entity-owned persistence boundary behind a dedicated run-owned bootstrap action. Successful
@@ -25,6 +26,7 @@ public final class PreseededActorAssignmentService {
   private final PreseededActorStagingEligibilityPort stagingEligibilityPort;
   private final PreseededActorAssignmentOwnerEvidencePort ownerEvidencePort;
   private final CharacterRepository characterRepository;
+  private final TransactionOperations ownerTransaction;
 
   public PreseededActorAssignmentService(
       RunOwnedPreseededAssignmentAuthority runAuthority,
@@ -32,18 +34,39 @@ public final class PreseededActorAssignmentService {
       PreseededActorStagingEligibilityPort stagingEligibilityPort,
       PreseededActorAssignmentOwnerEvidencePort ownerEvidencePort,
       CharacterRepository characterRepository) {
+    this(
+        runAuthority,
+        accountIdentityPort,
+        stagingEligibilityPort,
+        ownerEvidencePort,
+        characterRepository,
+        null);
+  }
+
+  public PreseededActorAssignmentService(
+      RunOwnedPreseededAssignmentAuthority runAuthority,
+      PreseededActorAccountIdentityPort accountIdentityPort,
+      PreseededActorStagingEligibilityPort stagingEligibilityPort,
+      PreseededActorAssignmentOwnerEvidencePort ownerEvidencePort,
+      CharacterRepository characterRepository,
+      TransactionOperations ownerTransaction) {
     this.runAuthority = Objects.requireNonNull(runAuthority, "runAuthority");
     this.accountIdentityPort = Objects.requireNonNull(accountIdentityPort, "accountIdentityPort");
     this.stagingEligibilityPort =
         Objects.requireNonNull(stagingEligibilityPort, "stagingEligibilityPort");
     this.ownerEvidencePort = Objects.requireNonNull(ownerEvidencePort, "ownerEvidencePort");
     this.characterRepository = Objects.requireNonNull(characterRepository, "characterRepository");
+    this.ownerTransaction = ownerTransaction;
   }
 
   public PreseededActorAssignmentResult assign(PreseededActorAssignmentRequest request) {
     Objects.requireNonNull(request, "request");
-    runAuthority.requireAuthorized(
-        request, RunOwnedPreseededAssignmentAuthority.Action.PRESEEDED_ACTOR_ASSIGNMENT);
+    var action =
+        request.expectedTarget().fixturePolicySeal() == null
+            ? RunOwnedPreseededAssignmentAuthority.Action.PRESEEDED_ACTOR_ASSIGNMENT
+            : RunOwnedPreseededAssignmentAuthority.Action
+                .INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT;
+    runAuthority.requireAuthorized(request, action);
 
     RuntimeAccountIdentityEvidence accountIdentity =
         accountIdentityPort.resolveRuntimeAccountIdentity(
@@ -69,8 +92,13 @@ public final class PreseededActorAssignmentService {
     }
     // Re-read the run-owned capability against the independently resolved target immediately
     // before entering the atomic owner repository operation.
-    runAuthority.requireTargetBoundAuthorized(
-        request, target, RunOwnedPreseededAssignmentAuthority.Action.PRESEEDED_ACTOR_ASSIGNMENT);
+    runAuthority.requireTargetBoundAuthorized(request, target, action);
+    if (ownerTransaction != null) {
+      return Objects.requireNonNull(
+          ownerTransaction.execute(status ->
+              characterRepository.assignPreseededActor(
+                  request, target, accountIdentity, intentDigest)));
+    }
     return characterRepository.assignPreseededActor(request, target, accountIdentity, intentDigest);
   }
 

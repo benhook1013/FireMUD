@@ -20,6 +20,7 @@ import java.util.UUID;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.testing.AuthoringFixtures;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.test.TestContainerImages;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository;
@@ -188,6 +189,8 @@ class WorldCanonicalInitialPlayerLocationRepositoryPostgresIntegrationTest {
           .isEqualTo(operationsBefore);
       assertThat(rowCount(dsl, "character_location")).isEqualTo(locationsBefore);
 
+      assertUnregisteredFixtureOperationRefused(dsl, request, lifecycle);
+
       var wrongOrigin = withOrigin(request, "PRIOR_POINTER");
       assertThatThrownBy(() -> repository.store(wrongOrigin))
           .isInstanceOf(
@@ -263,6 +266,68 @@ class WorldCanonicalInitialPlayerLocationRepositoryPostgresIntegrationTest {
                 assertThat(failure).hasMessageContaining(expected);
               });
     }
+  }
+
+  private static void assertUnregisteredFixtureOperationRefused(
+      DSLContext dsl,
+      WorldCanonicalInitialPlayerLocationRepository.Request request,
+      WorldCanonicalInstanceLifecycleEvidence lifecycle)
+      throws Exception {
+    String provenance = lifecycle.request().expectedReleaseAttestationDigest();
+    byte[] fixtureLifecycle =
+        new WorldRunOwnedFixtureLifecycleEvidence(
+                lifecycle.request(), provenance, "sha256:" + "d".repeat(64), "ACTIVE", 2, 1)
+            .canonicalBytes();
+    var fixtureRequest =
+        (tools.jackson.databind.node.ObjectNode) JSON.readTree(request.requestBytes());
+    fixtureRequest.put("schema", "world-canonical-initial-player-location-request/v3");
+    fixtureRequest.set("activeLifecycleEvidence", JSON.readTree(fixtureLifecycle));
+    var policySeal = fixtureRequest.putObject("fixturePolicySeal");
+    policySeal.put("operationUuid", UUID.randomUUID().toString());
+    policySeal.put("evidenceDigest", provenance);
+    var room = fixtureRequest.putObject("fixtureInitialRoom");
+    room.put("worldInstanceId", "1");
+    room.put("roomTemplateId", "c6058518-f9e0-3f26-9b05-2bc786095089");
+    room.put("roomRowId", "1");
+    room.put("runtimeRoomInstanceId", "1");
+    room.put("canonicalRegionId", UUID.randomUUID().toString());
+    room.put("operationalRegionId", UUID.randomUUID().toString());
+    byte[] fixtureRequestBytes =
+        Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(fixtureRequest));
+    String requestDigest = prefixedDigest(fixtureRequestBytes);
+    var result = JSON.createObjectNode();
+    result.put("schema", "world-canonical-initial-player-location-result/v1");
+    result.put("operationId", request.operationId().toString());
+    result.put("requestDigest", requestDigest);
+    result.put("requestBytesBase64", Base64.getEncoder().encodeToString(fixtureRequestBytes));
+    result.put("outcome", "CONFLICT");
+    result.put("conflictCode", "TEST_UNREGISTERED");
+    result.putNull("runtimeRoomInstanceId");
+    result.putNull("startLocation");
+    byte[] resultBytes = Rfc8785CanonicalJson.canonicalizeUtf8(JSON.writeValueAsString(result));
+    String resultDigest = prefixedDigest(resultBytes);
+
+    // Submit the exact purpose and valid byte digests directly to the current physical guard.
+    // The operation cannot survive or substitute test data for the required World association.
+    assertThatThrownBy(() ->
+            dsl.execute(
+                """
+                INSERT INTO world_canonical_initial_player_location_operation (
+                    canonical_tenant_id, playable_state_namespace_id, canonical_game_instance_id,
+                    operation_id, world_instance_id, request_digest, request_bytes,
+                    original_lifecycle_evidence_bytes, outcome, conflict_code, result_bytes, result_digest
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 'CONFLICT', 'TEST_UNREGISTERED', ?, ?)
+                """,
+                lifecycle.request().canonicalTenantId(),
+                lifecycle.request().playableStateNamespaceId(),
+                lifecycle.request().canonicalGameInstanceId(),
+                request.operationId(),
+                requestDigest,
+                fixtureRequestBytes,
+                fixtureLifecycle,
+                resultBytes,
+                resultDigest))
+        .hasMessageContaining("Fixture placement requires its exact retained World association");
   }
 
   private static WorldCanonicalInitialPlayerLocationRepository.Request withOrigin(

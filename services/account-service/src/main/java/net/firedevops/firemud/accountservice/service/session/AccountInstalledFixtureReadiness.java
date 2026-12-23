@@ -241,6 +241,7 @@ public final class AccountInstalledFixtureReadiness {
 
   private void deliver(StringValue request, StreamObserver<Empty> response) {
     boolean claimTransactionStarted = false;
+    String phase = "current-operation";
     try {
       if (!request.getUnknownFields().asMap().isEmpty()
           || !request
@@ -251,7 +252,9 @@ public final class AccountInstalledFixtureReadiness {
         return;
       }
       var state = currentOperation();
+      phase = "current-validator-inventory";
       var local = observeLocal(state);
+      phase = "delivery-preconditions";
       var plan = local.plan();
       if (!request.getValue().equals(plan.operationId() + ":" + plan.planDigest())) {
         throw unavailable();
@@ -259,6 +262,7 @@ public final class AccountInstalledFixtureReadiness {
       router.requireAvailable();
       var peer = HARNESS.get();
       var harness = requireHarness(peer);
+      phase = "claim-delivery";
       claimTransactionStarted = true;
       var claim =
           transaction.execute(ignored ->
@@ -269,6 +273,7 @@ public final class AccountInstalledFixtureReadiness {
                   harness,
                   peer,
                   Instant.ofEpochSecond(clock.instant().getEpochSecond())));
+      phase = "issue-and-observe-delivery";
       var entries =
           probes.issueProtectedFixturePlan(
               state.binding(), state.fence(), state.operationId(), claim, router);
@@ -280,7 +285,10 @@ public final class AccountInstalledFixtureReadiness {
       response.onCompleted();
     } catch (RuntimeException unavailable) {
       org.slf4j.LoggerFactory.getLogger(AccountInstalledFixtureReadiness.class)
-          .warn("Installed readiness delivery failed: {}", unavailable.getClass().getName());
+          .warn(
+              "Installed readiness delivery failed phase={} error={}",
+              phase,
+              unavailable.getClass().getName());
       response.onError(
           deliveryFailureStatus(claimTransactionStarted, unavailable).asRuntimeException());
     }

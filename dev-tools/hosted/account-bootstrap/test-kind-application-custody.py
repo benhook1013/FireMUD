@@ -1,5 +1,8 @@
 import hashlib
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from unittest.mock import Mock, patch
 
@@ -165,6 +168,42 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "operation failed"):
             custody.mutate_installation(fail)
         custody.seal("operation", ARTIFACT, lambda: None)
+
+    def test_queued_callers_share_only_a_complete_check_that_began_after_they_asked(self):
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                custody = FixtureInstallationCustody("run", PIN)
+                running, release, checks = threading.Event(), threading.Event(), []
+
+                def verify(*, events=(running, release), seen=checks, refuse=fails):
+                    seen.append(len(seen))
+                    if len(seen) == 2:
+                        events[0].set()
+                        self.assertTrue(events[1].wait(5))
+                    elif len(seen) == 3 and refuse:
+                        raise FixtureCustodyUnavailable("changed")
+
+                custody.seal("operation", ARTIFACT, verify)
+                with ThreadPoolExecutor(max_workers=4) as callers:
+                    first = callers.submit(custody.require_current)
+                    self.assertTrue(running.wait(5))
+                    asked = threading.Barrier(4)
+
+                    def ask(*, together=asked, owner=custody):
+                        together.wait(5)
+                        owner.require_current()
+
+                    queued = [callers.submit(ask) for _ in range(3)]
+                    asked.wait(5)
+                    time.sleep(0.1)
+                    release.set()
+                    first.result(5)
+                    refused = [type(call.exception(5)) for call in queued]
+                self.assertEqual(len(checks), 3)
+                self.assertEqual(refused, [FixtureCustodyUnavailable if fails else type(None)] * 3)
+                if not fails:
+                    custody.require_current()
+                    self.assertEqual(len(checks), 4)
 
     def test_currentness_loss_quarantines_but_retains_exact_terminal_cleanup(self):
         custody = FixtureInstallationCustody("run", PIN)

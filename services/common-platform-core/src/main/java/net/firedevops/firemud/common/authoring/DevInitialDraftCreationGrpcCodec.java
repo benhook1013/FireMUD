@@ -1,0 +1,199 @@
+package net.firedevops.firemud.common.authoring;
+
+import com.google.protobuf.ByteString;
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.UUID;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.FrameReader;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
+import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
+import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
+import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcRequest;
+import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcResponse;
+
+/**
+ * Strict bounded canonical owner wire codec. Authentication is the caller's transport obligation.
+ */
+public final class DevInitialDraftCreationGrpcCodec {
+  public static final int MAX_REQUEST_BYTES = 8192;
+  public static final int MAX_RECEIPT_BYTES = 16384;
+  public static final int MAX_REQUEST_WIRE_BYTES = MAX_REQUEST_BYTES + 512;
+  public static final int MAX_RESPONSE_WIRE_BYTES = MAX_RECEIPT_BYTES + 512;
+
+  private DevInitialDraftCreationGrpcCodec() {}
+
+  public record RpcRequest(UUID rpcRequestId, DevInitialDraftCreationRequest original) {
+    public RpcRequest {
+      DraftAuthorizationFenceBinding.requireUuid(rpcRequestId);
+      Objects.requireNonNull(original);
+    }
+  }
+
+  public static DevInitialDraftCreationRpcRequest request(
+      UUID rpcRequestId, DevInitialDraftCreationRequest original) {
+    var request = new RpcRequest(rpcRequestId, original);
+    byte[] canonical = original.canonicalBytes();
+    requireBound(canonical, MAX_REQUEST_BYTES);
+    return DevInitialDraftCreationRpcRequest.newBuilder()
+        .setSchemaVersion(1)
+        .setRpcRequestId(request.rpcRequestId().toString())
+        .setCanonicalRequest(ByteString.copyFrom(canonical))
+        .build();
+  }
+
+  public static RpcRequest fromRequest(DevInitialDraftCreationRpcRequest message) {
+    if (message == null
+        || message.getSchemaVersion() != 1
+        || !message.getUnknownFields().asMap().isEmpty()
+        || message.getSerializedSize() > MAX_REQUEST_WIRE_BYTES) throw invalid();
+    return new RpcRequest(
+        uuid(message.getRpcRequestId()),
+        decodeRequest(message.getCanonicalRequest().toByteArray()));
+  }
+
+  public static DevInitialDraftCreationRpcResponse response(
+      RpcRequest request, DevInitialDraftCreationReceipt receipt) {
+    if (!request.original().equals(receipt.request())) throw invalid();
+    byte[] canonical = receipt.canonicalBytes();
+    requireBound(canonical, MAX_RECEIPT_BYTES);
+    return DevInitialDraftCreationRpcResponse.newBuilder()
+        .setSchemaVersion(1)
+        .setRpcRequestId(request.rpcRequestId().toString())
+        .setCanonicalReceipt(ByteString.copyFrom(canonical))
+        .build();
+  }
+
+  public static DevInitialDraftCreationReceipt verifyResponse(
+      UUID rpcRequestId,
+      DevInitialDraftCreationRequest original,
+      DevInitialDraftCreationRpcResponse response) {
+    DraftAuthorizationFenceBinding.requireUuid(rpcRequestId);
+    if (response == null
+        || response.getSchemaVersion() != 1
+        || !response.getUnknownFields().asMap().isEmpty()
+        || response.getSerializedSize() > MAX_RESPONSE_WIRE_BYTES
+        || !rpcRequestId.toString().equals(response.getRpcRequestId())) throw invalid();
+    var receipt = decodeReceipt(response.getCanonicalReceipt().toByteArray());
+    if (!original.equals(receipt.request())) throw invalid();
+    return receipt;
+  }
+
+  public static DevInitialDraftCreationRequest decodeRequest(byte[] canonical) {
+    requireBound(canonical, MAX_REQUEST_BYTES);
+    var reader = new FrameReader(canonical);
+    int version = version(reader.text(), "dev-initial-draft-creation-request/v");
+    var operatorId = uuid(reader.text());
+    var targetId = uuid(reader.text());
+    var binding =
+        new Binding(
+            reader.text(),
+            uuid(reader.text()),
+            uuid(reader.text()),
+            uuid(reader.text()),
+            reader.text(),
+            reader.text());
+    reader.expect("1");
+    var tenant =
+        new FreshTenantCreationEvidence(
+            1,
+            reader.text(),
+            uuid(reader.text()),
+            uuid(reader.text()),
+            reader.text(),
+            uuid(reader.text()),
+            positive(reader.text()),
+            reader.text(),
+            reader.text(),
+            reader.text());
+    String digest = reader.text(), notes = reader.text();
+    var request =
+        version == 1
+            ? new DevInitialDraftCreationRequest(
+                operatorId, targetId, binding, tenant, digest, notes)
+            : new DevInitialDraftCreationRequest(
+                operatorId,
+                targetId,
+                binding,
+                tenant,
+                digest,
+                notes,
+                uuid(reader.text()),
+                reader.text(),
+                reader.text(),
+                reader.text());
+    reader.requireEnd();
+    if (!Arrays.equals(canonical, request.canonicalBytes())) throw invalid();
+    return request;
+  }
+
+  public static DevInitialDraftCreationReceipt decodeReceipt(byte[] canonical) {
+    requireBound(canonical, MAX_RECEIPT_BYTES);
+    var reader = new FrameReader(canonical);
+    int version = version(reader.text(), "dev-initial-draft-creation-receipt/v");
+    var request = decodeRequest(reader.bytes());
+    if (request.schemaVersion() != version) throw invalid();
+    var target =
+        new TargetProof(
+            uuid(reader.text()),
+            uuid(reader.text()),
+            positive(reader.text()),
+            reader.text(),
+            positive(reader.text()),
+            reader.text(),
+            reader.text());
+    UUID genesis = uuid(reader.text());
+    String reviewed = reader.text(), grant = reader.text();
+    DevInitialDraftCreationReceipt receipt;
+    if (version == 1) {
+      receipt = new DevInitialDraftCreationReceipt(request, target, genesis, reviewed, grant);
+    } else {
+      reader.expect("1");
+      var source =
+          new AuthoredWorldSourceEvidence(
+              1,
+              reader.text(),
+              uuid(reader.text()),
+              uuid(reader.text()),
+              reader.text(),
+              uuid(reader.text()),
+              reader.text(),
+              reader.text(),
+              reader.text(),
+              positive(reader.text()),
+              reader.text(),
+              reader.text(),
+              reader.text());
+      receipt =
+          new DevInitialDraftCreationReceipt(
+              request, target, genesis, reviewed, grant, source, uuid(reader.text()));
+    }
+    reader.requireEnd();
+    if (!Arrays.equals(canonical, receipt.canonicalBytes())) throw invalid();
+    return receipt;
+  }
+
+  private static int version(String domain, String prefix) {
+    if ((prefix + "1").equals(domain)) return 1;
+    if ((prefix + "2").equals(domain)) return 2;
+    throw invalid();
+  }
+
+  private static UUID uuid(String value) {
+    DraftAuthorizationFenceBinding.canonicalUuid(value);
+    return UUID.fromString(value);
+  }
+
+  private static long positive(String value) {
+    DraftAuthorizationFenceBinding.decimal(value, false);
+    return Long.parseLong(value);
+  }
+
+  private static void requireBound(byte[] value, int maximum) {
+    if (value == null || value.length == 0 || value.length > maximum) throw invalid();
+  }
+
+  private static IllegalArgumentException invalid() {
+    return new IllegalArgumentException("Exact bounded dev initial Draft owner wire required");
+  }
+}

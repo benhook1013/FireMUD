@@ -2,6 +2,7 @@
 
 import json
 import re
+import subprocess
 from hashlib import sha256
 from uuid import UUID
 
@@ -164,6 +165,41 @@ _WORLD_CLEANUP = f"""
 SELECT evidence_digest FROM world_management_service.world_cleanup_run_owned_fixed_preset(
     {_WORLD_OWNER_ARGUMENTS},:'world_id'::bigint,:'private_instance'::bigint);
 """
+_WORLD_PLACEMENT_CLEANUP = f"""
+SELECT encode(evidence_bytes,'hex') FROM world_management_service.world_cleanup_run_owned_fixed_preset(
+    {_WORLD_OWNER_ARGUMENTS},:'world_id'::bigint,:'private_instance'::bigint);
+"""
+_READ_WORLD_PLACEMENT_CLEANUP = """
+SET LOCAL TIME ZONE 'UTC';
+SELECT jsonb_build_object(
+    'ack', encode(a.evidence_bytes,'hex'), 'digest', a.evidence_digest,
+    'locations', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'operationId', l.initial_location_operation_id,
+        'locationRowDigest', 'sha256:' || encode(sha256(convert_to(to_jsonb(l)::text,'UTF8')),'hex')
+    )), '[]'::jsonb) FROM world_management_service.character_location l
+        WHERE l.world_instance_id=w.id OR l.canonical_game_instance_id=a.canonical_game_instance_id),
+    'operations', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'operationId', o.operation_id, 'requestDigest', o.request_digest, 'resultDigest', o.result_digest,
+        'outcome', o.outcome
+    )), '[]'::jsonb) FROM world_management_service.world_canonical_initial_player_location_operation o
+        WHERE o.world_instance_id=w.id OR o.canonical_game_instance_id=a.canonical_game_instance_id))
+FROM world_management_service.world_runtime_termination_owner_ack a
+JOIN world_management_service.world_instance w
+    ON w.id=:'world_id'::bigint AND w.canonical_game_instance_id=a.canonical_game_instance_id
+WHERE a.owner_id='world-management-service' AND a.target_namespace='dev'
+    AND a.canonical_game_instance_id=:'instance'::uuid AND a.canonical_tenant_id=:'tenant'::uuid
+    AND a.playable_state_namespace_id=:'playable_namespace'::uuid AND a.playable_state_scope=:'scope'
+    AND a.lifecycle_epoch=:'terminating_epoch'::bigint AND a.termination_request_id=:'request'
+    AND a.registry_revision=:'revision'::bigint AND a.artifact_digest=:'digest'
+    AND NOT EXISTS (SELECT 1 FROM world_management_service.region_instance r
+        WHERE r.tenant_id=w.tenant_id AND r.game_instance_id=w.game_instance_id)
+    AND NOT EXISTS (SELECT 1 FROM world_management_service.zone_instance z
+        WHERE z.tenant_id=w.tenant_id AND z.game_instance_id=w.game_instance_id)
+    AND NOT EXISTS (SELECT 1 FROM world_management_service.room_instance r
+        WHERE r.tenant_id=w.tenant_id AND r.game_instance_id=w.game_instance_id)
+    AND NOT EXISTS (SELECT 1 FROM world_management_service.room_instance_exit e
+        WHERE e.tenant_id=w.tenant_id AND e.game_instance_id=w.game_instance_id);
+"""
 _FINISH_WORLD = """
 SELECT status FROM world_management_service.world_finish_run_owned_fixture_termination(
     :'instance'::uuid, :'terminating_epoch'::bigint, :'request'::varchar, :'revision'::bigint, :'digest'::varchar);
@@ -230,9 +266,15 @@ def read_committed_first_open(read_sql, operation_id: UUID, installation_digest:
     return operation, installation_digest, "committed"
 
 
-def first_open_owner_families(owner, source_id):
+def first_open_owner_families(owner, source_id, *, include_actor_placement=False):
     """Declare only the families covered by the restricted first-OPEN cleanup operations."""
+    families = _FAMILIES[owner]
     operation, acknowledgement, retention = _CLEANUP[owner]
+    if owner == _WORLD and include_actor_placement:
+        families = {**families, "character_location": "S3"}
+        operation = "world-cleanup-run-owned-fixed-preset/v2"
+        acknowledgement = "world-run-owned-fixed-preset-cleanup-ack/v2"
+        retention = "world-run-owned-fixed-preset-retain-fenced-placement/v2"
     return [
         {
             "familyId": family, "catalogSourceId": source_id, "replacementClass": replacement,
@@ -241,12 +283,45 @@ def first_open_owner_families(owner, source_id):
                 "acknowledgement": acknowledgement, "retention": retention,
             },
         }
-        for family, replacement in sorted(_FAMILIES[owner].items())
+        for family, replacement in sorted(families.items())
     ]
+
+
+def _verified_placement_cleanup(raw, expected_ack):
+    current = json.loads(raw)
+    ack = current["ack"]
+    if (
+        not _HEX.fullmatch(ack)
+        or (expected_ack is not None and ack != expected_ack)
+        or current["digest"] != "sha256:" + sha256(bytes.fromhex(ack)).hexdigest()
+    ):
+        raise ValueError("World placement cleanup acknowledgement bytes changed")
+    evidence = json.loads(bytes.fromhex(ack))
+    locations, operations = current["locations"], current["operations"]
+    if not locations and not operations:
+        expected = {"disposition": "ABSENT"}
+    elif len(locations) == len(operations) == 1:
+        location, operation = locations[0], operations[0]
+        if operation["outcome"] != "APPLIED" or operation["operationId"] != location["operationId"]:
+            raise ValueError("World placement cleanup retained a different original placement")
+        expected = {
+            "disposition": "RETAINED_FENCED_INITIAL_LOCATION",
+            **location,
+            "requestDigest": operation["requestDigest"], "resultDigest": operation["resultDigest"],
+        }
+    else:
+        raise ValueError("World placement cleanup retained unexpected location history")
+    if (
+        evidence["schema"] != "world-run-owned-fixed-preset-cleanup-ack/v2"
+        or evidence["characterLocation"] != expected
+    ):
+        raise ValueError("World placement cleanup acknowledgement differs from retained owner state")
+    return expected["disposition"]
 
 
 def terminate_installed_first_open(
     read_sql, execute_owner_sql, require_current, *, operation_id, digest, termination_request_id,
+    placement_cleanup_result=None,
 ):
     """Terminate only the first-OPEN-only installation as its trusted run owner.
 
@@ -286,6 +361,8 @@ def terminate_installed_first_open(
     write(_GAME_SESSION, _START_DRAIN, lambda value: value in {"t", "f"})
     params["drain"] = read(_GAME_SESSION, _READ_DRAIN)
     status = write(_WORLD, _START_TERMINATION, lambda value: value in {"TERMINATING", "TERMINATED"})
+    world_ack = None
+    proof_failure = None
     if status == "TERMINATING":
         params["world_snapshot"] = read(_WORLD, _READ_WORLD_SNAPSHOT)
         write(_GAME_SESSION, _ACK_GAME_SESSION, lambda value: value in {"t", "f"})
@@ -294,8 +371,23 @@ def terminate_installed_first_open(
             raise ValueError("Game Session did not return the original committed acknowledgement bytes")
         params["gs_ack_digest"] = "sha256:" + sha256(bytes.fromhex(params["gs_ack"])).hexdigest()
         write(_WORLD, _RECORD_GAME_SESSION_ACK, lambda value: value == params["gs_ack_digest"])
-        write(_WORLD, _WORLD_CLEANUP, _DIGEST.fullmatch)
+        if placement_cleanup_result is not None:
+            world_ack = write(_WORLD, _WORLD_PLACEMENT_CLEANUP, _HEX.fullmatch)
+            try:
+                write(_WORLD, _WORLD_PLACEMENT_CLEANUP, lambda value: value == world_ack)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as failure:
+                proof_failure = failure
+        else:
+            write(_WORLD, _WORLD_CLEANUP, _DIGEST.fullmatch)
         write(_WORLD, _FINISH_WORLD, lambda value: value == "TERMINATED")
     if read(_WORLD, _READ_TERMINAL) != str(params["terminating_epoch"] + 1):
         raise ValueError("The final World lifecycle epoch does not match the frozen termination")
+    if placement_cleanup_result is not None:
+        if proof_failure is None:
+            try:
+                disposition = _verified_placement_cleanup(read(_WORLD, _READ_WORLD_PLACEMENT_CLEANUP), world_ack)
+                print(f"Installed World placement cleanup verified disposition={disposition} replay={world_ack is not None}")
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError) as failure:
+                proof_failure = failure
+        placement_cleanup_result(proof_failure)
     return str(termination_request_id), digest, "terminated"

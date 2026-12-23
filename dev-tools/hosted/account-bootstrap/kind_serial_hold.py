@@ -5,7 +5,7 @@ import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from threading import Event, Timer
 
 from kind_application_owner import is_exact_terminal_evidence
@@ -34,6 +34,20 @@ def current_read_seconds(cap):
     if remaining <= 0:
         raise TerminalHoldUnavailable("native CURRENT read exceeded the fixture hold deadline")
     return min(cap, remaining)
+
+
+def parallel_current_reads(**reads):
+    """Collect independent owner facts under the caller's existing observation deadlines."""
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="fixture-owner-read") as workers:
+        pending = {
+            name: workers.submit(copy_context().run, read)
+            for name, read in reads.items()
+        }
+        try:
+            return {name: future.result() for name, future in pending.items()}
+        finally:
+            for future in pending.values():
+                future.cancel()
 
 
 def _serve_current(hold, connection, idle_seconds, deadline, **admission):
@@ -155,9 +169,12 @@ def serve_bound_until_terminal(
 def serve_late_pinned_installation(
     path, custody, artifact, *, operation_id, digest, verify_installation, verify_terminal,
     total_seconds=120, idle_seconds=5, after_terminal=None, after_receiver=None, terminal_deadline=False,
+    post_open_seconds=None,
 ):
     """Release World only after the independent installer seals the bound listener."""
     _require_bounds(operation_id, digest, total_seconds, idle_seconds)
+    post_open_seconds = total_seconds if post_open_seconds is None else post_open_seconds
+    _require_bounds(operation_id, digest, post_open_seconds, idle_seconds)
     if after_receiver is not None and after_terminal is None:
         raise ValueError("Post-receiver work requires a bounded post-OPEN continuation")
     pin = path.with_name("expected-digest")
@@ -197,14 +214,14 @@ def serve_late_pinned_installation(
             # First OPEN is not the end of the owner's protected World operations.
             with custody.track_post_open_world_hold(hold):
                 finished = Event()
-                post_open_deadline = time.monotonic() + total_seconds
+                post_open_deadline = time.monotonic() + post_open_seconds
                 with ThreadPoolExecutor(max_workers=1, thread_name_prefix="kind-world-hold") as executor:
                     receiver = executor.submit(
                         serve_bound_until_terminal,
                         listener, hold, operation_id=operation_id, digest=digest,
                         verify_terminal=lambda: terminal if finished.is_set() else None,
                         current_deadline=True, stop_admission=finished,
-                        total_seconds=total_seconds, idle_seconds=idle_seconds, _end_by=post_open_deadline,
+                        total_seconds=post_open_seconds, idle_seconds=idle_seconds, _end_by=post_open_deadline,
                     )
                     try:
                         _check_post_open_clients(after_terminal, terminal, post_open_deadline, receiver, finished)

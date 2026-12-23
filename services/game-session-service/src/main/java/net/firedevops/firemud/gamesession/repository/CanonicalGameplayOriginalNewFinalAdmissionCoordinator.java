@@ -6,11 +6,13 @@ import java.time.Clock;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Consumer;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalFinalAdmissionConfirmation;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OriginalNewCredential;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmissionGrpcCodec.Refusal;
+import net.firedevops.firemud.common.gamesession.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcCodec.Selector;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
@@ -47,6 +49,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
   private final AccountTenantCapacityClient capacityClient;
   private final CanonicalGameplayOriginalNewCapacityExecutionOwner capacityExecution;
   private final boolean originReceiving;
+  private Consumer<String> steps = step -> {};
 
   CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
       CanonicalGameplayBindingInventoryRepository inventory,
@@ -102,6 +105,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         Objects.requireNonNull(credentialVerifier, "Bound credential verifier is required");
     this.finalRedis = Objects.requireNonNull(finalRedis, "Final admission Redis owner is required");
     this.clock = Objects.requireNonNull(clock, "Clock is required");
+  }
+
+  /** Reports the name of each completed step; it carries no admission evidence. */
+  CanonicalGameplayOriginalNewFinalAdmissionCoordinator reportingSteps(Consumer<String> observer) {
+    steps = Objects.requireNonNull(observer, "Step observer is required");
+    return this;
   }
 
   /**
@@ -171,6 +180,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
             operation,
             staleSourceOrOwner);
       }
+      steps.accept("original_source");
       CanonicalGameplayCapacityEvidenceBudget.RetainedCharge priorCharge = null;
       TenantCapacityAdmission.Result retainedReservation = null;
       if (source.transitionStatus() == CanonicalGameplayBindingTransitionSnapshot.Status.PROVISIONAL
@@ -224,6 +234,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         }
         requireDeadline(operation);
       }
+      steps.accept("prior_charge");
       Currentness beforeEffects;
       try {
         var accountOpen = readAccountOpen(source, operation);
@@ -253,6 +264,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 committedCapacity.selector());
         requireDeadline(operation);
         requireConfirmation(source, recoveredConfirmation, null, originalDecision);
+        steps.accept("recovered_confirmation");
         Currentness afterRecovery = currentness(source, privateRegionInstallation, operation);
         requireSameCurrentness(beforeEffects, afterRecovery);
         source = readSameSource(source, originalDecision, false, operation);
@@ -264,6 +276,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               originalLoginJwt, originalLeaseBytes, accountWriteDeadline(operation))) {
         requireDeadline(operation);
         requireCredentialLease(source, originalDecision, credential);
+        steps.accept("credential");
         try (CanonicalGameplayOriginalNewAuthenticatedSession.Template template =
             CanonicalGameplayOriginalNewAuthenticatedSession.template(
                 source.candidate(),
@@ -307,6 +320,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 operation,
                 staleSourceOrCharge);
           }
+          steps.accept("precharge");
           if (retainedCharge != null && retainedCharge.accountDenial() != null)
             throw CapacityRefusedException.retainedAdmissionDenial(retainedCharge.accountDenial());
           var origin =
@@ -363,6 +377,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 operation,
                 sendFailure);
           }
+          steps.accept("capacity_commit");
           var execution =
               capacityExecution.bind(
                   source, capacityRequest, reservation, operation, selectedOwner);
@@ -379,6 +394,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                 execution,
                 operation,
                 origin);
+            steps.accept("capacity_authorize");
             // Account commitment and capacity installation may outlive the prior grant check.
             // Revalidate immediately before dispatch; durable execution custody excludes owner
             // replacement throughout the residual lease-loss race and result reconciliation.
@@ -400,6 +416,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                     atDispatch.regionCurrent)) {
               requireFinalReadback(
                   source, finalReadback, credential, canonicalSessionDurationMillis);
+              steps.accept("final_write");
               // Retain the verified effect within this operation before checking currentness.
               // An interrupted retention leaves the exact effect for the separate recovery path.
               boolean committedByThisAttempt =
@@ -426,6 +443,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
               if (!committedByThisAttempt) {
                 capacityExecution.retainCommitted(finalReadback, operation);
               }
+              steps.accept("final_receipt");
               Currentness beforeConfirmation =
                   currentness(source, privateRegionInstallation, operation);
               requireSameCurrentness(atDispatch, beforeConfirmation, committedByThisAttempt);
@@ -439,6 +457,7 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                       committedCapacity == null ? null : committedCapacity.selector());
               requireDeadline(operation);
               requireConfirmation(source, confirmation, credential, originalDecision);
+              steps.accept("confirmation");
 
               CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
                   afterConfirmation = readSameSource(source, originalDecision, false, operation);
@@ -464,7 +483,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
                   finalReadback.admissionAtMillis(),
                   finalReadback.continuityExpiresAtMillis(),
                   finalReadback.canonicalSessionDurationMillis(),
-                  finalReadback.finalSessionSha256());
+                  finalReadback.finalSessionSha256(),
+                  finalReadback.finalAdmissionReadSelector());
             }
           }
         }
@@ -622,7 +642,8 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
         receipt.admissionAtMillis(),
         receipt.continuityExpiresAtMillis(),
         receipt.sessionDurationMillis(),
-        receipt.finalSessionSha256());
+        receipt.finalSessionSha256(),
+        null);
   }
 
   private Currentness currentness(
@@ -638,11 +659,14 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
       CanonicalGameplayRegionLeaseOwner.Installation privateRegionInstallation,
       CanonicalGameplayAccountInitialOpenProof.CurrentOpen accountOpen,
       OperationDeadline operation) {
+    steps.accept("current_account");
     var currentOpen = openDeadline(accountOpen, operation);
     var issuerOpen = readIssuerOpen(source, currentOpen);
+    steps.accept("current_issuer");
     var regionCurrent =
         regionBridge.revalidateOriginalNewFinalBinding(
             privateRegionInstallation, source, currentOpen, clock);
+    steps.accept("current_region");
     return new Currentness(accountOpen, issuerOpen, regionCurrent);
   }
 
@@ -1047,18 +1071,21 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
     private final long continuityExpiresAtMillis;
     private final long canonicalSessionDurationMillis;
     private final String finalSessionSha256;
+    private final Selector finalReadSelector;
 
     private FinalAdmissionResult(
         UUID transitionId,
         long admissionAtMillis,
         long continuityExpiresAtMillis,
         long canonicalSessionDurationMillis,
-        String finalSessionSha256) {
+        String finalSessionSha256,
+        Selector finalReadSelector) {
       this.transitionId = Objects.requireNonNull(transitionId, "transitionId");
       this.admissionAtMillis = admissionAtMillis;
       this.continuityExpiresAtMillis = continuityExpiresAtMillis;
       this.canonicalSessionDurationMillis = canonicalSessionDurationMillis;
       this.finalSessionSha256 = Objects.requireNonNull(finalSessionSha256, "finalSessionSha256");
+      this.finalReadSelector = finalReadSelector;
     }
 
     UUID transitionId() {
@@ -1079,6 +1106,12 @@ final class CanonicalGameplayOriginalNewFinalAdmissionCoordinator {
 
     String finalSessionSha256() {
       return finalSessionSha256;
+    }
+
+    Selector finalReadSelector() {
+      // Transferred confirmation proves the original receipt without the local session readback.
+      if (finalReadSelector == null) throw unavailable();
+      return finalReadSelector;
     }
 
     @Override

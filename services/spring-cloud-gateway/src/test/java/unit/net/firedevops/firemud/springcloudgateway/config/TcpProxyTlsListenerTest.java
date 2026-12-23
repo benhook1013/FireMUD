@@ -454,6 +454,15 @@ class TcpProxyTlsListenerTest {
     assertThat(delegated).isFalse();
     assertThat(publicResponse.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
 
+    delegated.set(false);
+    MockServerHttpResponse defaultReadiness = new MockServerHttpResponse();
+    handler
+        .handle(
+            MockServerHttpRequest.get("/internal/gameplay/tcp/readiness").build(), defaultReadiness)
+        .block();
+    assertThat(delegated).isFalse();
+    assertThat(defaultReadiness.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+
     ServerHttpRequest requestWithoutPath = mock(ServerHttpRequest.class);
     when(requestWithoutPath.getURI()).thenReturn(URI.create("mailto:tcp-proxy@example.com"));
     MockServerHttpResponse pathlessResponse = new MockServerHttpResponse();
@@ -473,9 +482,12 @@ class TcpProxyTlsListenerTest {
           return response.setComplete();
         };
     TcpProxyTlsListener.InternalOnlyHttpHandler handler =
-        new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate, tlsHealthy::get);
+        new TcpProxyTlsListener.InternalOnlyHttpHandler(delegate, tlsHealthy::get, true);
 
-    for (String path : new String[] {"/ws/game/demo", "/actuator/health/readiness"}) {
+    for (String path :
+        new String[] {
+          "/ws/game/demo", "/actuator/health/readiness", "/internal/gameplay/tcp/readiness"
+        }) {
       delegated.set(false);
       MockServerHttpResponse healthyResponse = new MockServerHttpResponse();
       handler.handle(MockServerHttpRequest.get(path).build(), healthyResponse).block();
@@ -484,7 +496,10 @@ class TcpProxyTlsListenerTest {
     }
 
     tlsHealthy.set(false);
-    for (String path : new String[] {"/ws/game/demo", "/actuator/health/readiness"}) {
+    for (String path :
+        new String[] {
+          "/ws/game/demo", "/actuator/health/readiness", "/internal/gameplay/tcp/readiness"
+        }) {
       delegated.set(false);
       MockServerHttpResponse unhealthyResponse = new MockServerHttpResponse();
       handler.handle(MockServerHttpRequest.get(path).build(), unhealthyResponse).block();

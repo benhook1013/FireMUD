@@ -7,6 +7,39 @@ from base64 import b64encode
 from kind_receiver_deployments import _STAGED_READINESS_PREFIX, _has_authored_readiness_probe
 
 FIRST_OPEN_DATABASE_ROLE = "game_session_first_open"
+_LOBBY_JOIN = "game_session_direct_text_authenticated_lobby_join"
+_LOBBY_JOIN_COLUMNS = {
+    "INSERT": ("scope_record_id", "join_request_id", "request_bytes", "state"),
+    "UPDATE": ("state", "reply_bytes"),
+}
+POSITIVE_JOIN_ROLE_GRANTS = "\n".join(
+    f"GRANT {mode} ({', '.join(columns)}) ON game_session_service.{_LOBBY_JOIN}"
+    f" TO {FIRST_OPEN_DATABASE_ROLE};"
+    for mode, columns in _LOBBY_JOIN_COLUMNS.items()
+)
+
+
+def _positive_join_column_readback():
+    return "\n".join(
+        f"""AND ARRAY(
+            SELECT a.attname::text FROM pg_attribute a
+            WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                AND has_column_privilege('{FIRST_OPEN_DATABASE_ROLE}', c.oid, a.attnum, '{mode}')
+            ORDER BY a.attname COLLATE "C"
+        ) = ARRAY[{", ".join("'" + name + "'" for name in sorted(columns))}]"""
+        for mode, columns in _LOBBY_JOIN_COLUMNS.items()
+    )
+
+
+POSITIVE_JOIN_ROLE_READBACK = f"""EXISTS (
+    SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'game_session_service' AND c.relname = '{_LOBBY_JOIN}' AND c.relkind = 'r'
+        AND has_table_privilege('{FIRST_OPEN_DATABASE_ROLE}', c.oid, 'SELECT')
+        AND NOT has_table_privilege('{FIRST_OPEN_DATABASE_ROLE}', c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+        AND NOT has_any_column_privilege('{FIRST_OPEN_DATABASE_ROLE}', c.oid,
+            'INSERT WITH GRANT OPTION,UPDATE WITH GRANT OPTION,SELECT WITH GRANT OPTION,REFERENCES')
+        {_positive_join_column_readback()}
+)"""
 FIRST_OPEN_LIFECYCLE_ROLE = "game_session_fixture_lifecycle"
 FIRST_OPEN_LIFECYCLE_PASSWORD = "game-session/first-open-lifecycle.password"
 _FIXTURE_SCHEMA = "game_session_first_open_fixture"
@@ -144,7 +177,7 @@ FROM pg_class WHERE oid = 'game_session_service.gameplay_admission_pointer'::reg
 COMMIT;
 """
 
-def _role_readback(*, held_login=False):
+def _role_readback(*, held_login=False, positive_join=False):
     writable_values = _FIRST_OPEN_WRITABLE_VALUES
     unexpected_write = """                OR (
                     NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname)
@@ -156,6 +189,7 @@ def _role_readback(*, held_login=False):
     missing_write = """            OR NOT has_table_privilege(c.oid, 'INSERT')
             OR NOT has_table_privilege(c.oid, 'UPDATE')"""
     if held_login:
+        join_exception = f"AND c.relname <> '{_LOBBY_JOIN}'" if positive_join else ""
         writable_values = ", ".join(
             f"('{name}', {operation})"
             for name, operation in (
@@ -165,8 +199,9 @@ def _role_readback(*, held_login=False):
                 ("game_session_direct_text_authenticated_lobby_scope", "FALSE"),
             )
         )
-        unexpected_write = """                OR (
+        unexpected_write = f"""                OR (
                     NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname)
+                    {join_exception}
                     AND (
                         has_table_privilege(c.oid, 'INSERT')
                         OR has_any_column_privilege(c.oid, 'INSERT')
@@ -174,6 +209,7 @@ def _role_readback(*, held_login=False):
                 )
                 OR (
                     NOT EXISTS (SELECT FROM writable w WHERE w.name = c.relname AND w.can_update)
+                    {join_exception}
                     AND (
                         has_table_privilege(c.oid, 'UPDATE')
                         OR has_any_column_privilege(c.oid, 'UPDATE')
@@ -182,6 +218,7 @@ def _role_readback(*, held_login=False):
         missing_write = """            OR NOT has_table_privilege(c.oid, 'INSERT')
             OR (w.can_update AND NOT has_table_privilege(c.oid, 'UPDATE'))"""
     writable_columns = "name, can_update" if held_login else "name"
+    exact_join_readback = f"\n    AND {POSITIVE_JOIN_ROLE_READBACK}" if positive_join else ""
     return f"""
 WITH excluded(name) AS (VALUES
     ('gameplay_command'), ('player_command_history'), ('player_command_history_retention_sweep_state'),
@@ -255,7 +292,7 @@ SELECT current_user = :'role' AND session_user = current_user
         LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = w.name
         WHERE c.oid IS NULL
 {missing_write}
-    )
+    ){exact_join_readback}
     AND NOT EXISTS (
         SELECT FROM allowed_sequence a
         WHERE NOT EXISTS (
@@ -275,13 +312,19 @@ FROM pg_roles r WHERE r.rolname = current_user;
 
 _ROLE_READBACK = _role_readback()
 _HELD_LOGIN_ROLE_READBACK = _role_readback(held_login=True)
+_POSITIVE_JOIN_ROLE_READBACK = _role_readback(held_login=True, positive_join=True)
 
 
-def require_first_open_game_session_storage(read_sql, *, held_login=False):
+def require_first_open_game_session_storage(read_sql, *, held_login=False, positive_join=False):
     """Use the installed workload's own authenticated connection, under the owner's hold."""
+    if positive_join and not held_login:
+        raise ValueError("Positive JOIN storage requires the installed LOGIN storage boundary")
+    readback = _ROLE_READBACK
+    if held_login:
+        readback = _POSITIVE_JOIN_ROLE_READBACK if positive_join else _HELD_LOGIN_ROLE_READBACK
     result = read_sql(
         "game-session-service",
-        _HELD_LOGIN_ROLE_READBACK if held_login else _ROLE_READBACK,
+        readback,
         {"role": FIRST_OPEN_DATABASE_ROLE, "lock_body": _ADMISSION_LOCK_BODY},
     )
     if result != "t":

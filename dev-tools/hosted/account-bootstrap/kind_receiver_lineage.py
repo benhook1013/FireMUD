@@ -15,7 +15,11 @@ from kind_first_open_storage import (
     first_open_database_reference,
     first_open_storage_environment,
 )
-from kind_installed_issuer_layout import issuer_database_reference
+from kind_installed_issuer_layout import (
+    ADMISSION_DATABASE_CREDENTIALS,
+    admission_database_reference,
+    issuer_database_reference,
+)
 from kind_receiver_deployments import (
     _STAGED_READINESS_PREFIX,
     FIRST_OPEN_CAPTURE_SELECTOR,
@@ -28,6 +32,14 @@ from kind_receiver_deployments import (
 
 _RECEIVERS = frozenset(("account-service", "game-session-service"))
 _OCI = re.compile(r"[^@]+@sha256:[0-9a-f]{64}\Z")
+ACCOUNT_DATABASE_SECRET = "installed-account-postgres"
+
+
+def account_database_reference():
+    return {
+        "name": "FIREMUD_POSTGRES_PASSWORD",
+        "valueFrom": {"secretKeyRef": {"name": ACCOUNT_DATABASE_SECRET, "key": "password"}},
+    }
 
 
 @dataclass(frozen=True)
@@ -45,6 +57,10 @@ class ReceiverPin:
     coordination_credential: bool = False
     first_open_credential: bool = False
     issuer_credential: bool = False
+    initial_account_credential: bool = False
+    original_new_credential: bool = False
+    final_admission_credential: bool = False
+    account_database_credential: bool = False
 
 
 @dataclass(frozen=True)
@@ -214,13 +230,27 @@ def _verify_container(spec, workload, pin):
     ca_prefix = receiver_coordination_prefix(workload) + "INSTALLED_CA_"
     _require(all(type(value) is bool for value in (
         pin.coordination_credential, pin.first_open_credential, pin.issuer_credential,
+        pin.initial_account_credential, pin.original_new_credential, pin.final_admission_credential,
+        pin.account_database_credential,
     )))
+    _require(not pin.final_admission_credential or pin.original_new_credential)
+    _require(not pin.original_new_credential or pin.initial_account_credential)
+    _require(not pin.initial_account_credential or pin.issuer_credential)
     expected_references = []
     if pin.coordination_credential:
         expected_references.append(receiver_coordination_reference(workload))
+    if pin.account_database_credential:
+        _require(workload == "account-service")
+        expected_references.append(account_database_reference())
     if pin.issuer_credential:
         _require(workload == "game-session-service" and staged and pin.first_open_credential)
         expected_references.append(issuer_database_reference())
+    admission_credentials = (
+        pin.initial_account_credential, pin.original_new_credential, pin.final_admission_credential,
+    )
+    for enabled, (_, variable, role) in zip(admission_credentials, ADMISSION_DATABASE_CREDENTIALS, strict=True):
+        if enabled:
+            expected_references.append(admission_database_reference(variable, role))
     if pin.first_open_credential:
         _require(staged and _readiness_command(container) == FIRST_OPEN_READINESS_COMMAND)
         expected_references.append(first_open_database_reference())
@@ -248,6 +278,13 @@ def _verify_container(spec, workload, pin):
         _require(environment.get("FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED") == "true")
     else:
         _require("FIREMUD_SMOKE_ISSUER_BOOTSTRAP_ENABLED" not in environment)
+    for enabled, (selector, _, _) in zip(admission_credentials, ADMISSION_DATABASE_CREDENTIALS, strict=True):
+        _require(environment.get(selector) == "true" if enabled else selector not in environment)
+    _require(
+        environment.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true"
+        if pin.final_admission_credential
+        else "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK" not in environment
+    )
     first_open_selectors = [entry for entry in literals if selects_first_open_profile(entry)]
     expected_selector = {"name": "SPRING_PROFILES_INCLUDE", "value": FIRST_OPEN_CAPTURE_SELECTOR}
     _require(first_open_selectors == ([expected_selector] if pin.first_open_credential else []))

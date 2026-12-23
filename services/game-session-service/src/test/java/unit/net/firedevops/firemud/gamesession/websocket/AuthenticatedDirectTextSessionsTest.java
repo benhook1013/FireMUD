@@ -24,6 +24,7 @@ import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
@@ -175,6 +176,74 @@ class AuthenticatedDirectTextSessionsTest {
     verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     assertThatThrownBy(fixture.result()::compactJwtBytes).isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> sessions.require(socket)).isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void ordinaryPendingBlocksSameConnectionLoginUntilOwnerProvesLocalExpiry() throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var previous = fixture();
+    var fresh = fixture();
+    var connection = sessions.require(socket);
+    connection.login(previous.owner(), "player@example.test", "old-secret".toCharArray());
+    var pending = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
+    connection.ordinaryAttempt = pending;
+    assertThat(connection.beginCommand()).isTrue();
+    try {
+      char[] denied = "fresh-secret".toCharArray();
+      assertThatThrownBy(
+              () -> connection.login(fresh.owner(), ordinary, "player@example.test", denied))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(denied).containsOnly('\0');
+      assertThat(connection.ordinaryAttempt).isSameAs(pending);
+      verify(fresh.owner(), never()).receive(any());
+      verify(previous.cleanup(), never()).abandonAndRetire(previous.original());
+
+      when(ordinary.mayReplaceExpiredLocalAttempt(pending)).thenReturn(true);
+      connection.login(
+          fresh.owner(), ordinary, "player@example.test", "fresh-secret".toCharArray());
+      assertThat(connection.ordinaryAttempt).isNull();
+      assertThat(connection.admittedOrdinary).isNull();
+      assertThat(connection.<Boolean>withLogin((original, result) -> result == fresh.result()))
+          .isTrue();
+      verify(fresh.owner()).receive(any());
+      verify(previous.cleanup()).abandonAndRetire(previous.original());
+    } finally {
+      connection.endCommand();
+      sessions.close(socket, CloseStatus.NORMAL);
+    }
+  }
+
+  @Test
+  void freshTransportDoesNotInheritLocalAttemptOrGameplayAuthority() throws Exception {
+    var first = socket("42");
+    var second = socket("43");
+    sessions.open(first);
+    sessions.open(second);
+    var previous = fixture();
+    var fresh = fixture();
+    var oldConnection = sessions.require(first);
+    oldConnection.login(previous.owner(), "player@example.test", "secret".toCharArray());
+    var pending = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    oldConnection.ordinaryAttempt = pending;
+    var newConnection = sessions.require(second);
+    var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
+    assertThat(newConnection.beginCommand()).isTrue();
+    try {
+      newConnection.login(
+          fresh.owner(), ordinary, "player@example.test", "fresh-secret".toCharArray());
+      assertThat(oldConnection.ordinaryAttempt).isSameAs(pending);
+      assertThat(newConnection.ordinaryAttempt).isNull();
+      assertThat(newConnection.admittedOrdinary).isNull();
+      assertThatThrownBy(() -> newConnection.requireOrdinaryAdmission(ordinary))
+          .isInstanceOf(IllegalStateException.class);
+      verify(ordinary, never()).mayReplaceExpiredLocalAttempt(any());
+    } finally {
+      newConnection.endCommand();
+      sessions.close(first, CloseStatus.NORMAL);
+      sessions.close(second, CloseStatus.NORMAL);
+    }
   }
 
   @Test

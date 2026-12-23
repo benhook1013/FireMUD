@@ -1,0 +1,248 @@
+"""Exercise the complete owner checks that bracket one installed fixture PLAY."""
+
+import hashlib
+import json
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Event, Thread
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
+
+import kind_initial_account_barrier_attestor as attestation
+import kind_installed_region_hold as region
+from kind_initial_account_barrier_owner import OpenSqlSession
+from kind_installation_hold import KindInstallationHold
+from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
+from kind_play_check_window import RECEIPT, PlayCheckWindow, read_passed_play_window
+
+ARTIFACT = b"controlled issuer"
+PIN = "sha256:" + hashlib.sha256(ARTIFACT).hexdigest()
+
+
+class PlayCheckWindowTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.root.chmod(0o700)
+        self.window = PlayCheckWindow(self.root)
+        self.complete, self.local = Mock(), Mock()
+        self.hold = KindInstallationHold(
+            ARTIFACT, PIN, self.complete, window=self.window, require_local_current=self.local,
+        )
+
+    @contextmanager
+    def issued_scope(self):
+        client, owner = socket.socketpair()
+        client.settimeout(5)
+        worker = Thread(target=self.hold.serve, args=(owner,), kwargs={"idle_seconds": 5}, daemon=True)
+        worker.start()
+        with client, client.makefile("rb") as replies:
+            def send(command):
+                client.sendall(command.encode() + b" " + b"1" * 32 + b"\n")
+                return replies.readline()
+
+            client.sendall(b"ACQUIRE\n")
+            self.assertEqual(replies.readline(), f"OK {len(ARTIFACT)}\n".encode())
+            replies.read(len(ARTIFACT))
+            yield send
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+
+    def receipt(self):
+        return json.loads((self.root / RECEIPT).read_bytes())
+
+    def test_complete_checks_bracket_the_scope_and_the_receipt_says_so(self):
+        owners = {"region": Mock(), "initial-account": Mock()}
+        for owner, check in owners.items():
+            self.assertFalse(self.window.join(owner, check))
+        with self.issued_scope() as send:
+            for owner, check in owners.items():
+                self.assertTrue(self.window.join(owner, check))
+            for _ in range(3):
+                self.assertTrue(send("CURRENT").startswith(b"OK CURRENT"))
+            self.assertEqual(self.complete.call_count, 1)
+            self.assertEqual(self.local.call_count, 3)
+            for check in owners.values():
+                check.assert_not_called()
+            self.assertTrue(send("CLOSE").startswith(b"OK CLOSE"))
+        self.assertEqual(self.complete.call_count, 2)
+        for check in owners.values():
+            check.assert_called_once_with()
+        self.assertFalse(self.hold.uncertain)
+        self.assertFalse(self.window.join("region", Mock()))
+        receipt = read_passed_play_window(self.root)
+        self.assertEqual((receipt["checkedAt"], receipt["continuous"]), (["OPEN", "CLOSE"], False))
+        self.assertEqual((self.root / RECEIPT).stat().st_mode & 0o777, 0o600)
+
+    def test_any_failed_closing_check_refuses_close_and_the_rest_of_the_run(self):
+        for owner in ("issuer", "region", "initial-account"):
+            with self.subTest(owner=owner):
+                self.setUp()
+                with self.issued_scope() as send:
+                    changed = Mock(side_effect=RuntimeError("replaced"))
+                    if owner == "issuer":
+                        self.complete.side_effect = changed
+                    else:
+                        self.window.join(owner, changed)
+                    self.assertEqual(send("CLOSE"), b"UNAVAILABLE\n")
+                self.assertTrue(self.hold.uncertain)
+                self.assertEqual(self.receipt()["windows"][0]["outcome"], "CLOSING_CHECK_FAILED")
+                self.assertFalse(self.window.join("region", Mock()))
+                with self.assertRaises(RuntimeError):
+                    self.window.open()
+                with self.assertRaisesRegex(RuntimeError, "complete closing owner checks"):
+                    read_passed_play_window(self.root)
+
+    def test_failed_close_fails_the_serving_run(self):
+        path = self.root / "issuer.sock"
+        with (
+            self.assertRaisesRegex(RuntimeError, "did not confirm release"),
+            private_coordination_socket(path) as endpoint,
+            serve_coordination_during_play(endpoint, self.hold),
+            socket.socket(socket.AF_UNIX) as client,
+            client.makefile("rb") as replies,
+        ):
+            client.settimeout(5)
+            client.connect(str(path))
+            client.sendall(b"ACQUIRE\n")
+            replies.readline()
+            replies.read(len(ARTIFACT))
+            self.window.join("region", Mock(side_effect=RuntimeError("replaced")))
+            client.sendall(b"CLOSE " + b"1" * 32 + b"\n")
+            self.assertEqual(replies.readline(), b"UNAVAILABLE\n")
+
+    def test_dropped_scope_is_recorded_as_unchecked(self):
+        with self.issued_scope():
+            pass
+        self.assertTrue(self.hold.uncertain)
+        self.assertEqual(self.receipt()["windows"][0]["outcome"], "NOT_CLOSED")
+        with self.assertRaises(RuntimeError):
+            read_passed_play_window(self.root)
+
+    def test_a_scope_without_every_play_owner_is_not_a_checked_play(self):
+        with self.issued_scope() as send:
+            send("CLOSE")
+        with self.assertRaises(RuntimeError):
+            read_passed_play_window(self.root)
+
+    def test_open_sql_session_repeats_whole_statements_and_ends_after_any_failure(self):
+        answer = (
+            "import os, sys\n"
+            "for line in sys.stdin:\n"
+            "    if line.startswith('EXIT'): sys.exit(1)\n"
+            "    if line.startswith('SELECT'): print(line.split(\"'\")[1], flush=True)\n"
+            "    if line.startswith('PID'): print(os.getpid(), flush=True)\n"
+        )
+        command = [sys.executable, "-c", answer]
+        with OpenSqlSession() as sql:
+            first = sql(command, "PID\n", timeout=10)
+            self.assertEqual(sql(command, "PID\n", timeout=10), first)
+            self.assertEqual(sql(command, "\n", timeout=10), "")
+            with self.assertRaisesRegex(RuntimeError, "session ended"):
+                sql(command, "EXIT\n", timeout=10)
+            self.assertNotEqual(sql(command, "PID\n", timeout=10), first)
+            with self.assertRaisesRegex(RuntimeError, "another read"):
+                sql([*command, "other"], "PID\n", timeout=10)
+            silent = [sys.executable, "-c", "import time; time.sleep(30)"]
+            with self.assertRaisesRegex(RuntimeError, "did not arrive"):
+                sql(silent, "PID\n", timeout=0.2)
+            sql(command, "PID\n", timeout=10)
+            process = sql._process
+        self.assertIsNotNone(process.poll())
+
+    def test_account_reply_uses_the_window_only_after_a_complete_reply(self):
+        binding = {name: name for name in attestation._BINDING_FIELDS}
+        key = Mock()
+        key.sign.return_value = b"signature"
+        read_binding, custody, access, local = Mock(return_value=binding), Mock(), Mock(), Mock()
+        attestor = attestation.InstalledInitialAccountAttestor(
+            Mock(), {}, key, "key", read_binding, custody, access,
+            window=self.window, require_local_current=local,
+        )
+        context = (
+            {"originalRequestId": "request", "accountId": "account"},
+            {"tenantGameplayTag": "tenant", "playableStateNamespaceId": "namespace"},
+        )
+        now = attestation._now_millis()
+        challenge = {
+            **binding, "schema": attestation._REQUEST, "owner": context[0], "target": context[1],
+            "observationNonce": "a" * 43, "observationIssuedAtEpochMillis": now,
+            "observationExpiresAtEpochMillis": now + 10_000,
+        }
+
+        def reply():
+            for check in (read_binding, custody, access, local):
+                check.reset_mock()
+            attestor._reply(challenge, Event(), lambda phase: None)
+
+        with patch.object(attestation, "read_original_initial_account_context", return_value=context) as sql:
+            self.window.open()
+            reply()
+            self.assertEqual((read_binding.call_count, access.call_count, local.call_count), (1, 1, 0))
+            reply()
+            self.assertEqual((read_binding.call_count, custody.call_count, access.call_count), (0, 0, 0))
+            local.assert_called_once_with()
+            sql.return_value = (context[0], {**context[1], "tenantGameplayTag": "other"})
+            with self.assertRaises(RuntimeError):
+                attestor._reply(challenge, Event(), lambda phase: None)
+            self.window.close(Mock())
+            access.assert_called_once_with("tenant", "account", "namespace")
+            read_binding.assert_called_once_with()
+            self.window.open()
+            sql.return_value = context
+            reply()
+            read_binding.return_value = {**binding, "attestorBinding": "replaced"}
+            with self.assertRaisesRegex(RuntimeError, "deployment changed"):
+                self.window.close(Mock())
+
+    def test_region_is_read_in_full_before_play_and_again_at_close(self):
+        (self.root / "coordination-hold").mkdir()
+        actor, provisional = {"actor": "exact"}, Event()
+        observed = Mock()
+
+        def receipt(*_):
+            if not provisional.is_set():
+                raise RuntimeError("not provisional")
+            return {"transitionId": "one"}
+
+        directory = self.root / "coordination-hold/region"
+
+        def wait_for(path):
+            deadline = time.monotonic() + 5
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(path.exists(), path)
+
+        scope = Mock(root=self.root)
+        with (
+            patch.object(region.RetainedPod, "read"),
+            patch.object(region, "read_installed_fixture_actor", return_value=actor),
+            patch.object(region, "read_installed_original_new_receipt", side_effect=receipt),
+            patch.object(region, "_requested_region"),
+            patch.object(region, "_require_recovery_workers_absent"),
+            patch.object(region, "_record", return_value=b"region record"),
+            patch.object(region, "read_installed_region_observation", return_value=observed) as complete,
+            patch.object(region, "provision_installed_capacity_evidence_budget") as budget,
+            region.serve_installed_region_hold(scope, {}, Mock(), Mock(), Mock(), Mock(), window=self.window),
+        ):
+            wait_for(directory / "prepared")
+            self.assertEqual(complete.call_count, 1)
+            self.assertFalse((directory / "expected-digest").exists())
+            self.window.open()
+            provisional.set()
+            wait_for(directory / "expected-digest")
+            budget.assert_called_once()
+            self.assertEqual(complete.call_count, 1)
+            self.window.close(Mock())
+            self.assertEqual(complete.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

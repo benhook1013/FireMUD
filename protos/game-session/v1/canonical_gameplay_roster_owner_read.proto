@@ -79,6 +79,13 @@ message GetPreseededActorAssignmentOwnerReadRequest {
   int64 expected_catalog_revision = 13;
   string expected_policy_digest = 14;
   string expected_published_release_bundle_ref = 15;
+  // Required only in schema 2. Human publication selectors must then be absent.
+  FixtureActorAssignmentPolicySeal fixture_policy_seal = 16;
+}
+
+message FixtureActorAssignmentPolicySeal {
+  string operation_uuid = 1;
+  string evidence_digest = 2;
 }
 
 // Successful responses echo the selector request and carry the complete canonical bytes of the
@@ -89,6 +96,9 @@ message GetPreseededActorAssignmentOwnerReadResponse {
   bytes game_session_owner_proof = 2;
   bytes published_policy_set_evidence = 3;
   string admission_pointer_snapshot_digest = 4;
+  // Schema 2 carries the committed proof and pointer inside this distinct closed artifact.
+  // Fields 2-4 must be absent for that reply.
+  bytes run_owned_fixture_source_evidence = 5;
 }
 
 // Purpose-bound original selection identity. canonical_target is the closed canonical wire bytes

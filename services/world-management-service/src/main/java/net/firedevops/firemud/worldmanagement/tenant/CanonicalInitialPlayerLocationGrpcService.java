@@ -21,15 +21,22 @@ public final class CanonicalInitialPlayerLocationGrpcService
         .CanonicalInitialPlayerLocationServiceImplBase {
   private final String trustedNamespace;
   private final CanonicalInitialPlayerLocationService service;
+  private final boolean fixtureOnly;
 
   public CanonicalInitialPlayerLocationGrpcService(
       String trustedNamespace, CanonicalInitialPlayerLocationService service) {
+    this(trustedNamespace, service, false);
+  }
+
+  CanonicalInitialPlayerLocationGrpcService(
+      String trustedNamespace, CanonicalInitialPlayerLocationService service, boolean fixtureOnly) {
     if (!GrpcPeerIdentity.isValidNamespace(trustedNamespace)) {
       throw new IllegalArgumentException(
           "World workload namespace must be one canonical DNS label");
     }
     this.trustedNamespace = trustedNamespace;
     this.service = Objects.requireNonNull(service, "service");
+    this.fixtureOnly = fixtureOnly;
   }
 
   @Override
@@ -39,7 +46,7 @@ public final class CanonicalInitialPlayerLocationGrpcService
     if (!requirePeer(responseObserver)) return;
     CanonicalInitialPlayerLocationGrpcCodec.Selection selection;
     try {
-      selection = CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request);
+      selection = requireSource(CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request));
     } catch (IllegalArgumentException invalid) {
       fail(
           responseObserver,
@@ -85,7 +92,7 @@ public final class CanonicalInitialPlayerLocationGrpcService
     if (!requirePeer(responseObserver)) return;
     CanonicalInitialPlayerLocationGrpcCodec.Selection selection;
     try {
-      selection = CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request);
+      selection = requireSource(CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request));
     } catch (IllegalArgumentException invalid) {
       fail(
           responseObserver,
@@ -145,7 +152,7 @@ public final class CanonicalInitialPlayerLocationGrpcService
     if (!requirePeer(responseObserver)) return;
     CanonicalInitialPlayerLocationGrpcCodec.Selection selection;
     try {
-      selection = CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(request);
+      selection = requireSource(CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(request));
     } catch (IllegalArgumentException invalid) {
       fail(
           responseObserver,
@@ -222,7 +229,7 @@ public final class CanonicalInitialPlayerLocationGrpcService
     if (!requirePeer(responseObserver)) return;
     CanonicalInitialPlayerLocationGrpcCodec.Selection selection;
     try {
-      selection = CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(request);
+      selection = requireSource(CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(request));
     } catch (IllegalArgumentException invalid) {
       fail(responseObserver, Status.INVALID_ARGUMENT, "A complete placement selector is required");
       return;
@@ -270,6 +277,15 @@ public final class CanonicalInitialPlayerLocationGrpcService
       return;
     }
     responseObserver.onCompleted();
+  }
+
+  private CanonicalInitialPlayerLocationGrpcCodec.Selection requireSource(
+      CanonicalInitialPlayerLocationGrpcCodec.Selection selection) {
+    if (fixtureOnly != selection.runOwnedFixture()) {
+      throw new IllegalArgumentException(
+          "Placement source differs from the registered World receiver");
+    }
+    return selection;
   }
 
   private boolean requirePeer(StreamObserver<?> responseObserver) {

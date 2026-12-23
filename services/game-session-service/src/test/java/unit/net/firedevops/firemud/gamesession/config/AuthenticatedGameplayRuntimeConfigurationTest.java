@@ -10,6 +10,7 @@ import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.zaxxer.hikari.HikariDataSource;
 import io.grpc.ManagedChannel;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -27,6 +28,7 @@ import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginRedisBinding;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import org.jooq.DSLContext;
+import org.jooq.impl.DataSourceConnectionProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -42,6 +44,24 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 class AuthenticatedGameplayRuntimeConfigurationTest {
   private static final String ENABLED = "firemud.game-session.authenticated-gameplay.enabled=true";
+
+  @Test
+  void installedFinalAdmissionOwnsARetireableRestrictedPool() {
+    var config =
+        new AuthenticatedGameplayRuntimeConfiguration.InstalledIssuerBootstrapConfiguration
+            .InstalledFinalAdmissionConfiguration();
+    HikariDataSource pool;
+    try (var sql = config.installedFixtureFinalAdmissionSql("a".repeat(64))) {
+      var provider =
+          (DataSourceConnectionProvider) sql.context().configuration().connectionProvider();
+      pool = (HikariDataSource) provider.dataSource();
+      assertThat(pool.getUsername()).isEqualTo("game_session_fixture_final_admission");
+      assertThat(pool.getMaximumPoolSize()).isEqualTo(4);
+      assertThat(pool.getConnectionTimeout()).isEqualTo(5_000);
+      assertThat(pool.getJdbcUrl()).contains("currentSchema=game_session_service");
+    }
+    assertThat(pool.isClosed()).isTrue();
+  }
 
   @Test
   void installedIssuerUsesFiniteDedicatedPostgresBudgets() {

@@ -114,7 +114,7 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
         function("world_consume_region_execution_manifest(text,text,jsonb,jsonb)");
     freshGuardBeforeUpgrade = function("world_guard_graph_application()");
     migration(source, SCHEMA, "1071").migrate();
-    assertCatalogSeal(dsl, 14);
+    assertCatalogSeal(dsl, 17);
     retainedV1Input = stageDefaults(retained, retained.region(), "Retained v1", 1, 1);
     assertOmittedRegionDefaults(retainedV1Input);
     retainedV1 = storeV1(retainedV1Input);
@@ -122,11 +122,11 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertEpochs(retained, retained.region(), 2, 2);
     retainedV1History = history(retainedV1Input);
     migration(source, SCHEMA, "1072").migrate();
-    assertCatalogSeal(dsl, 15);
+    assertCatalogSeal(dsl, 18);
     migration(source, SCHEMA, "1074").migrate();
-    assertCatalogSeal(dsl, 17);
+    assertCatalogSeal(dsl, 20);
     migration(source, SCHEMA, "1076").migrate();
-    assertCatalogSeal(dsl, 19);
+    assertCatalogSeal(dsl, 22);
     var beforeMovement = catalogFacts();
     migration(source, SCHEMA, "1078").migrate();
     assertThat(catalogFacts()).startsWith(beforeMovement.substring(0, beforeMovement.length() - 1));
@@ -141,12 +141,12 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     assertThat(function("world_guard_graph_application()")).isEqualTo(freshGuardBeforeUpgrade);
     assertThat(catalogFacts())
         .startsWith(catalogBeforeUpgrade.substring(0, catalogBeforeUpgrade.length() - 1));
-    assertCatalogSeal(dsl, 21);
+    assertCatalogSeal(dsl, 24);
     String freshSchema =
         "world_existing_region_fresh_" + UUID.randomUUID().toString().replace("-", "");
     var fresh = source(freshSchema);
     migration(fresh, freshSchema, null).migrate();
-    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 21);
+    assertCatalogSeal(DSL.using(fresh, SQLDialect.POSTGRES), 24);
   }
 
   @Test
@@ -157,10 +157,11 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var context = DSL.using(new TransactionAwareDataSourceProxy(isolated), SQLDialect.POSTGRES);
     var transaction = new TransactionTemplate(new DataSourceTransactionManager(isolated));
     List<String> inherited =
-        List.of("1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6", "1070.7");
+        List.of("1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6", "1070.7",
+            "1070.8", "1070.9", "1070.10");
 
     for (String frontier :
-        List.of("1070.7", "1071", "1072", "1073", "1074", "1076", "1077", "1078")) {
+        List.of("1070.10", "1071", "1072", "1073", "1074", "1076", "1077", "1078")) {
       migration(isolated, schema, frontier).migrate();
       assertThat(
               one(context, "SELECT world_runtime_family_catalog_installed()").get(0, Boolean.class))

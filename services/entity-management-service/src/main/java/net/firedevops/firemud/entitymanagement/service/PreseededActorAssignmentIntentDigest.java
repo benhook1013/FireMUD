@@ -30,6 +30,7 @@ final class PreseededActorAssignmentIntentDigest {
         target.frozenPolicyDigest(),
         target.playableStateNamespaceId(),
         target.publishedReleaseBundleRef(),
+        target.fixturePolicySeal(),
         target.playableStateScope(),
         PreseededActorAssignmentOwnerEvidence.PublishedEntryPolicy.PRESEEDED_ONLY);
   }
@@ -48,6 +49,7 @@ final class PreseededActorAssignmentIntentDigest {
         evidence.frozenPolicyDigest(),
         evidence.playableStateNamespaceId(),
         evidence.publishedReleaseBundleRef(),
+        evidence.fixturePolicySeal(),
         evidence.playableStateScope(),
         evidence.entryPolicy());
   }
@@ -64,12 +66,13 @@ final class PreseededActorAssignmentIntentDigest {
       String frozenPolicyDigest,
       UUID playableStateNamespaceId,
       String publishedReleaseBundleRef,
+      PreseededActorAssignmentExpectedTarget.FixturePolicySeal fixturePolicySeal,
       PlayableStateScope playableStateScope,
       PreseededActorAssignmentOwnerEvidence.PublishedEntryPolicy entryPolicy) {
     try {
       ByteArrayOutputStream bytes = new ByteArrayOutputStream();
       try (DataOutputStream output = new DataOutputStream(bytes)) {
-        write(output, DOMAIN);
+        write(output, fixturePolicySeal == null ? DOMAIN : DOMAIN + ".fixture");
         write(output, request.assignmentUuid().toString());
         write(output, request.canonicalAccountUuid().toString());
         write(output, request.corePayload().actorKind().name());
@@ -83,7 +86,12 @@ final class PreseededActorAssignmentIntentDigest {
         write(output, canonicalVersionUuid.toString());
         write(output, frozenPolicyDigest);
         write(output, playableStateNamespaceId.toString());
-        write(output, publishedReleaseBundleRef);
+        if (fixturePolicySeal == null) {
+          write(output, publishedReleaseBundleRef);
+        } else {
+          write(output, fixturePolicySeal.operationUuid().toString());
+          write(output, fixturePolicySeal.evidenceDigest());
+        }
         write(output, scopeText(playableStateScope));
         write(output, entryPolicy.name());
       }

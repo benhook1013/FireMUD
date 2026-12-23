@@ -409,6 +409,8 @@ class CatalogMarkerOrderingTest(unittest.TestCase):
             "docker": ["docker"], "kube": ["kubectl"], "get": get, "run": run, "json": json,
             "hashlib": hashlib, "os": SimpleNamespace(getuid=lambda: 1000, environ={}),
             "issuer_bootstrap_enabled": False,
+            "initial_account_barrier_enabled": False, "original_new_enabled": False,
+            "final_admission_enabled": False,
             "time": SimpleNamespace(monotonic=lambda: 0), "sys": SimpleNamespace(stderr=None),
             "print": Mock(), "fixture": {"api_binding_digest": lambda _api: "fixture-binding"},
             "stage": object(), "jwks_uri": "fixture-jwks", "leaf_inputs": lambda _work: "fixture-leaf",

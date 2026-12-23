@@ -19,6 +19,7 @@ class PostOpenBudgetTest(unittest.TestCase):
     def test_same_deadline_caps_commands_and_refuses_next_phase(self):
         now = [100.0]
         observed = []
+        steps = []
         finished = Event()
         receiver = Future()
 
@@ -36,10 +37,14 @@ class PostOpenBudgetTest(unittest.TestCase):
                     object(),
                     [("first", [], "first", 5), ("second", [], "second", 100), ("third", [], "third")],
                     20, cap_timeout=hold.post_open_read_seconds,
+                    step_observer=lambda *result: steps.append(result),
                 ),
                 object(), 106.0, receiver, finished,
             )
         self.assertEqual(observed, [("first", 5), ("second", 3.0)])
+        self.assertEqual(steps, [
+            ("first", "passed", 3000), ("second", "passed", 3000), ("third", "failed", 0),
+        ])
         self.assertTrue(finished.is_set())
         self.assertEqual(hold.post_open_read_seconds(17), 17)
 

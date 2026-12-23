@@ -104,12 +104,32 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
    */
   public FinalResult readActualOriginalFinalAdmission(
       Selector selector, String requestedNamespace) {
+    return readExactAdmission(selector, requestedNamespace, false).result();
+  }
+
+  /** Private serving identity, never derived from a command, transport ID or fixture source. */
+  OrdinaryAdmissionRead readOrdinaryAdmission(Selector selector, String requestedNamespace) {
+    return readExactAdmission(selector, requestedNamespace, true);
+  }
+
+  record OrdinaryAdmissionRead(FinalResult result, CanonicalGameplayBindingIdentity identity) {}
+
+  private OrdinaryAdmissionRead readExactAdmission(
+      Selector selector, String requestedNamespace, boolean ordinaryOnly) {
     Objects.requireNonNull(selector, "Account selector required");
     return readVerifiedFinalAdmission(
         selector.bindingDecisionId(),
         requestedNamespace,
-        source -> requireAccountSelector(selector, source.candidate()),
-        (source, physical) -> parseAndMatchFinalSession(selector, source, physical));
+        source -> {
+          requireAccountSelector(selector, source.candidate());
+          if (ordinaryOnly && !source.ordinaryWorldSource()) {
+            throw conflict("An ordinary admission requires the retained authored World source");
+          }
+        },
+        (source, physical) ->
+            new OrdinaryAdmissionRead(
+                parseAndMatchFinalSession(selector, source, physical),
+                source.candidate().bindingIdentity()));
   }
 
   /** Reads the exact original admission that Game Session retained with the durable command. */
@@ -163,7 +183,8 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
       T result = readback.apply(before, physical);
       SourceSnapshot after = readCurrentSource(transitionId);
       if (!before.fingerprint().equals(after.fingerprint())
-          || !before.candidate().equals(after.candidate())) {
+          || !before.candidate().equals(after.candidate())
+          || before.ordinaryWorldSource() != after.ordinaryWorldSource()) {
         throw unavailable("Original NEW retained SQL source changed during Redis readback");
       }
       return result;

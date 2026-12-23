@@ -1,13 +1,16 @@
 package net.firedevops.firemud.worldmanagement.service.impl;
 
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
+import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
 import net.firedevops.firemud.worldmanagement.service.RoomService;
+import net.firedevops.firemud.worldmanagement.tenant.CanonicalInitialPlayerLocationService;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldPreparationStorageFailureStatus;
 import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureLookRoomRequest;
@@ -23,17 +26,43 @@ public final class RunOwnedFixtureLookWorldGrpcService
   private final WorldCanonicalInstanceLifecycleReadRepository lifecycle;
   private final RoomService rooms;
   private final String namespace;
+  private final CanonicalInitialPlayerLocationService placements;
+  private final String gameLogicLeaf;
 
   public RunOwnedFixtureLookWorldGrpcService(
       WorldCanonicalInstanceLifecycleReadRepository lifecycle,
       RoomService rooms,
       String namespace) {
+    this(lifecycle, rooms, namespace, null, null);
+  }
+
+  private RunOwnedFixtureLookWorldGrpcService(
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle,
+      RoomService rooms,
+      String namespace,
+      CanonicalInitialPlayerLocationService placements,
+      String gameLogicLeaf) {
     this.lifecycle = Objects.requireNonNull(lifecycle);
     this.rooms = Objects.requireNonNull(rooms);
     if (!GrpcPeerIdentity.isValidNamespace(namespace)) {
       throw new IllegalArgumentException("A World workload namespace is required");
     }
     this.namespace = namespace;
+    this.placements = placements;
+    this.gameLogicLeaf = gameLogicLeaf;
+  }
+
+  public static RunOwnedFixtureLookWorldGrpcService installed(
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle,
+      RoomService rooms,
+      String namespace,
+      CanonicalInitialPlayerLocationService placements,
+      String gameLogicLeaf) {
+    if (!"dev".equals(namespace) || !gameLogicLeaf.matches("[0-9a-f]{64}")) {
+      throw new IllegalArgumentException("Installed World LOOK requires the exact dev peer");
+    }
+    return new RunOwnedFixtureLookWorldGrpcService(
+        lifecycle, rooms, namespace, Objects.requireNonNull(placements), gameLogicLeaf);
   }
 
   @Override
@@ -52,10 +81,17 @@ public final class RunOwnedFixtureLookWorldGrpcService
       observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
       return;
     }
+    var certificate = GrpcPeerCertificateEvidence.current();
+    if (gameLogicLeaf != null
+        && (certificate == null || !gameLogicLeaf.equals(certificate.leafSha256()))) {
+      observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+      return;
+    }
 
     WorldCanonicalInstanceLifecycleEvidence.Request request;
     try {
       if (!wire.hasLifecycle()
+          || wire.hasActorPlacement() != (placements != null)
           || !wire.getUnknownFields().asMap().isEmpty()
           || !wire.getExpectedRoomInstanceKey().matches("R-[1-9][0-9]{0,18}")
           || wire.getPreferredLocale().length() > 128) {
@@ -74,8 +110,16 @@ public final class RunOwnedFixtureLookWorldGrpcService
     ReadRunOwnedFixtureLookRoomResponse response;
     try {
       var view =
-          lifecycle.readRunOwnedFixtureStartRoomView(
-              request, wire.getExpectedRoomInstanceKey(), wire.getPreferredLocale(), rooms);
+          placements == null
+              ? lifecycle.readRunOwnedFixtureStartRoomView(
+                  request, wire.getExpectedRoomInstanceKey(), wire.getPreferredLocale(), rooms)
+              : placements.readInstalledFixtureLookRoom(
+                  request,
+                  wire.getActorPlacement(),
+                  wire.getExpectedRoomInstanceKey(),
+                  wire.getPreferredLocale(),
+                  lifecycle,
+                  rooms);
       if (view.isEmpty()) {
         observer.onError(Status.NOT_FOUND.asRuntimeException());
         return;
@@ -93,6 +137,12 @@ public final class RunOwnedFixtureLookWorldGrpcService
                   WorldManagementGrpcService.projectRoomSnapshot(
                       starter.snapshot(), tenant, game, tenant + ":" + game + ":" + room))
               .build();
+    } catch (IllegalArgumentException invalid) {
+      observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+      return;
+    } catch (StatusRuntimeException sourceFailure) {
+      observer.onError(Status.fromCode(sourceFailure.getStatus().getCode()).asRuntimeException());
+      return;
     } catch (WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
         | TooManyRowsException invalidEvidence) {
       observer.onError(

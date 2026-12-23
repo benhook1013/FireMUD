@@ -294,14 +294,17 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     try {
       if (budget == null) requireNoAmbientTransaction();
       checkBudget(budget);
-      snapshot =
+      var target =
           initializer(budget)
               .readInstalledOpenForTarget(accountId, tenantId, playableStateNamespaceId);
+      if (target.isEmpty()) {
+        return refused(CanonicalGameplayAccountInitialOpenProof.Reason.INITIAL_TARGET_ABSENT);
+      }
+      snapshot = target.orElseThrow();
     } catch (RuntimeException unavailable) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
     }
-    if (snapshot == null
-        || !accountId.equals(snapshot.accountId())
+    if (!accountId.equals(snapshot.accountId())
         || !tenantId.equals(snapshot.tenantId())
         || !playableStateNamespaceId.equals(snapshot.playableStateNamespaceId())) {
       return refused(CanonicalGameplayAccountInitialOpenProof.Reason.ORIGINAL_ATTEMPT_MISMATCH);

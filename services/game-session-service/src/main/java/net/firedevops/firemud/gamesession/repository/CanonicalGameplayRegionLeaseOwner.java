@@ -1772,7 +1772,8 @@ final class CanonicalGameplayRegionLeaseOwner {
 
     if (deadline == null) {
       var proof =
-          readOriginalNewFinalBindingProof(installation, finalAdmissionSource, reference, null);
+          readOriginalNewFinalBindingProof(
+              installation, finalAdmissionSource, reference, null, redisOwner);
       var transferFreshness = requireCurrentCompletedTransfer(installation, proof.status);
       var grantDeadline =
           renewQualifiedFinalGrant(installation, proof, transferFreshness, redisOwner);
@@ -1783,8 +1784,12 @@ final class CanonicalGameplayRegionLeaseOwner {
         deadline,
         budget -> {
           var proof =
-              readOriginalNewFinalBindingProof(
-                  installation, finalAdmissionSource, reference, budget);
+              redisOwner.onOneConnection(
+                  clock,
+                  budget,
+                  scoped ->
+                      readOriginalNewFinalBindingProof(
+                          installation, finalAdmissionSource, reference, budget, scoped));
           var transferFreshness = requireCurrentFinalTransfer(installation, proof.status, budget);
           var grantDeadline =
               renewQualifiedFinalGrant(
@@ -1856,10 +1861,10 @@ final class CanonicalGameplayRegionLeaseOwner {
       CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
           finalAdmissionSource,
       CanonicalGameplayRuntimeActorReference reference,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
+      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
+      CanonicalGameplayRegionLeaseRedisOwner scopedRedisOwner) {
     var scopedStatusRepository =
         budget == null ? statusRepository : statusRepository.forBudget(budget);
-    var scopedRedisOwner = budget == null ? redisOwner : redisOwner.forInstallation(clock, budget);
     CanonicalGameplayOriginalNewCandidate candidate = finalAdmissionSource.candidate();
     CanonicalGameplayBindingRegionBridgeObligation acknowledgement =
         finalAdmissionSource.regionAcknowledgement();
