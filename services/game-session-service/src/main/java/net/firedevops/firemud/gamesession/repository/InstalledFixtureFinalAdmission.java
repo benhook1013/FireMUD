@@ -225,7 +225,8 @@ public final class InstalledFixtureFinalAdmission {
                       scripts,
                       new CanonicalGameplayIssuerAdmissionBarrierRepository(sql, tags, issuer),
                       issuer);
-              return new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
+              var coordinator =
+                  new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
                       inventory,
                       leases,
                       initialAccount.currentOwner(),
@@ -237,14 +238,21 @@ public final class InstalledFixtureFinalAdmission {
                       clock,
                       capacity,
                       new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-                          sql, redis, scripts, clock, tags))
-                  .completeOriginalNew(
-                      decision,
-                      jwt,
-                      installation,
-                      SESSION_DURATION.toMillis(),
-                      decision.leaseExpiresAtEpochMillis().longValueExact(),
-                      attempt.retainCapacityRequest(decision, currentEntitlement));
+                          sql, redis, scripts, clock, tags));
+              long leaseExpiresAt = decision.leaseExpiresAtEpochMillis().longValueExact();
+              var request = attempt.retainCapacityRequest(decision, currentEntitlement);
+              return InstalledFixtureFinalAttempt.run(
+                  () -> transportIsCurrent.getAsBoolean() && clock.millis() < leaseExpiresAt,
+                  steps ->
+                      coordinator
+                          .reportingSteps(steps)
+                          .completeOriginalNew(
+                              decision,
+                              jwt,
+                              installation,
+                              SESSION_DURATION.toMillis(),
+                              leaseExpiresAt,
+                              request));
             });
         LOG.info(
             "Installed fixture original NEW final admission verified elapsed_ms={}"
