@@ -14,28 +14,28 @@ require_cmd grpcurl
 
 echo "Checking REST /ping"
 resp=$(curl -fsSL "$HTTP_URL/ping")
-if ! echo "$resp" | grep -q '"SUCCESS"'; then
+if ! grep -q '"SUCCESS"' <<<"$resp"; then
   echo "REST ping failed" >&2
   exit 1
 fi
 
 echo "Checking REST /command"
 resp=$(curl -fsSL -X POST "$HTTP_URL/command" -d "say hello")
-if ! echo "$resp" | grep -q 'hello'; then
+if ! grep -q 'hello' <<<"$resp"; then
   echo "REST command failed" >&2
   exit 1
 fi
 
 echo "Checking gRPC Ping"
 resp=$(grpcurl -plaintext "$GRPC_ADDR" game_logic.v1.GameLogicService/Ping)
-if ! echo "$resp" | grep -q 'pong'; then
+if ! grep -q 'pong' <<<"$resp"; then
   echo "gRPC ping failed" >&2
   exit 1
 fi
 
 echo "Checking gRPC ExecuteCommand"
 resp=$(grpcurl -plaintext -d '{"tenant_id":"demo","session_id":"demo","command":"north"}' "$GRPC_ADDR" game_logic.v1.GameLogicService/ExecuteCommand)
-if ! echo "$resp" | grep -q 'You move'; then
+if ! grep -q 'You move' <<<"$resp"; then
   echo "gRPC command failed" >&2
   exit 1
 fi

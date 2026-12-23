@@ -3,9 +3,12 @@ package net.firedevops.firemud.common.publication;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.ByteArrayOutputStream;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.FrameReader;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceKind;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
@@ -84,6 +87,22 @@ class AccountPublicationAuthorizationBindingTest {
     assertThatThrownBy(
             () -> AccountPublicationAuthorizationBinding.fromStored(exact.canonicalBytes()))
         .isInstanceOf(IllegalArgumentException.class);
+
+    var original =
+        new AccountPublicationAuthorizationBinding(
+            UUID.randomUUID(), UUID.randomUUID(), input, List.of(exact));
+    byte[] originalBytes = original.canonicalBytes();
+    assertThat(AccountPublicationAuthorizationBinding.fromStored(originalBytes).canonicalBytes())
+        .isEqualTo(originalBytes);
+    var reader = new FrameReader(originalBytes);
+    reader.expect(AccountPublicationAuthorizationBinding.SCHEMA);
+    var wrongDomain = new ByteArrayOutputStream();
+    DraftAuthorizationFenceBinding.frame(wrongDomain, DraftAuthorizationFenceBinding.SCHEMA);
+    wrongDomain.write(originalBytes, originalBytes.length - reader.remaining(), reader.remaining());
+    assertThatThrownBy(
+            () -> AccountPublicationAuthorizationBinding.fromStored(wrongDomain.toByteArray()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Unsupported immutable source schema");
   }
 
   private static AuthoredDraftPublishSelectionBinding selection(String notes) {

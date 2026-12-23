@@ -219,11 +219,11 @@ class LicenseWorkflowEnforcementTest(unittest.TestCase):
                 "Maven:io.gatling.highcharts:gatling-charts-highcharts:"
             )
         ]
-        self.assertEqual(2, len(gatling))
+        self.assertEqual(3, len(gatling))
         self.assertEqual(
             {
                 f"Maven:io.gatling.highcharts:gatling-charts-highcharts:{version}"
-                for version in ("3.16.0", "3.16.1")
+                for version in ("3.16.0", "3.16.1", "3.17.0")
             },
             {entry["id"] for entry in gatling},
         )
@@ -248,10 +248,10 @@ class LicenseWorkflowEnforcementTest(unittest.TestCase):
         expected = {
             f"Maven:io.javaoperatorsdk:{module}:{version}"
             for module in ("operator-framework", "operator-framework-core")
-            for version in ("5.6.3", "5.6.4", "5.7.0")
+            for version in ("5.6.3", "5.6.4", "5.7.0", "5.7.1")
         } | {
             f"Maven:io.javaoperatorsdk:operator-framework-spring-boot-starter:{version}"
-            for version in ("6.7.3", "6.7.4", "6.8.0")
+            for version in ("6.7.3", "6.7.4", "6.8.0", "6.8.1")
         }
         self.assertEqual(len(expected), len(java_operator))
         self.assertEqual(expected, {entry["id"] for entry in java_operator})
@@ -295,8 +295,8 @@ class LicenseWorkflowEnforcementTest(unittest.TestCase):
             config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
             resolutions = config["resolutions"]["rule_violations"]
             with self.subTest(config=config_path.name):
-                self.assertEqual(2, len(resolutions))
-                for version, resolution in zip(("3.16.0", "3.16.1"), resolutions, strict=True):
+                self.assertEqual(3, len(resolutions))
+                for version, resolution in zip(("3.16.0", "3.16.1", "3.17.0"), resolutions, strict=True):
                     with self.subTest(version=version):
                         self.assertEqual("NOT_MODIFIED_EXCEPTION", resolution["reason"])
                         pattern = resolution["message"]
@@ -318,7 +318,7 @@ class LicenseWorkflowEnforcementTest(unittest.TestCase):
                                 )
                             with self.subTest(rejected=case):
                                 self.assertIsNone(re.fullmatch(pattern, message, re.DOTALL))
-                        if version == "3.16.1":
+                        if version != "3.16.0":
                             self.assertIn("limited to internal use", resolution["comment"])
                             self.assertIn("No distributing, copying,", resolution["comment"])
 
