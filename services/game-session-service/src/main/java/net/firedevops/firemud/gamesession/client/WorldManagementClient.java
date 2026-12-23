@@ -11,6 +11,7 @@ import net.firedevops.firemud.common.grpc.AbstractBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
@@ -32,6 +33,7 @@ import net.firedevops.firemud.worldmanagement.v1.ValidateWorldUpgradeMappingsReq
 import net.firedevops.firemud.worldmanagement.v1.ValidateWorldUpgradeMappingsResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Component;
 
@@ -45,14 +47,25 @@ public final class WorldManagementClient
   private static final long INSTALLED_FIXTURE_DEADLINE_SECONDS = 60L;
 
   private final long callDeadlineSeconds;
+  private final String lifecyclePeer;
+  private WorldManagementServiceGrpc.WorldManagementServiceBlockingStub lifecycleStub;
 
   @Autowired
   public WorldManagementClient(
       ServiceEndpointsProperties endpoints,
       CommonGrpcClientProperties tlsProps,
       GrpcChannelFactory channelFactory,
+      BlockingGrpcStubCustomizer stubCustomizer,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace) {
+    this(endpoints, tlsProps, channelFactory, stubCustomizer, CALL_DEADLINE_SECONDS, namespace);
+  }
+
+  public WorldManagementClient(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProps,
+      GrpcChannelFactory channelFactory,
       BlockingGrpcStubCustomizer stubCustomizer) {
-    this(endpoints, tlsProps, channelFactory, stubCustomizer, CALL_DEADLINE_SECONDS);
+    this(endpoints, tlsProps, channelFactory, stubCustomizer, "");
   }
 
   private WorldManagementClient(
@@ -60,9 +73,18 @@ public final class WorldManagementClient
       CommonGrpcClientProperties tlsProps,
       GrpcChannelFactory channelFactory,
       BlockingGrpcStubCustomizer stubCustomizer,
-      long callDeadlineSeconds) {
+      long callDeadlineSeconds,
+      String namespace) {
     super(endpoints, tlsProps, channelFactory, stubCustomizer);
     this.callDeadlineSeconds = callDeadlineSeconds;
+    this.lifecyclePeer =
+        GrpcPeerIdentity.isValidNamespace(namespace)
+                && !tlsProps.isPlaintext()
+                && Stream.of(
+                        tlsProps.getCertChain(), tlsProps.getPrivateKey(), tlsProps.getCaCert())
+                    .noneMatch(value -> value == null || value.isBlank())
+            ? "spiffe://firemud/ns/" + namespace + "/sa/world-management-service"
+            : null;
   }
 
   /** Calls the protected World fixture lifecycle without sending a legacy application bearer. */
@@ -92,7 +114,8 @@ public final class WorldManagementClient
         },
         // A fixture lifecycle call covers multiple independently verified hold exchanges and owner
         // reads.
-        INSTALLED_FIXTURE_DEADLINE_SECONDS);
+        INSTALLED_FIXTURE_DEADLINE_SECONDS,
+        namespace);
   }
 
   @PostConstruct
@@ -113,8 +136,13 @@ public final class WorldManagementClient
   @Override
   protected WorldManagementServiceGrpc.WorldManagementServiceBlockingStub buildStub(
       io.grpc.ManagedChannel channel) {
-    return applyStubCustomizer(
-        WorldManagementServiceGrpc.newBlockingStub(channel).withCompression("gzip"));
+    var raw = WorldManagementServiceGrpc.newBlockingStub(channel).withCompression("gzip");
+    lifecycleStub =
+        lifecyclePeer == null
+            ? null
+            : raw.withCallCredentials(new GrpcServerPeerIdentityCallCredentials(lifecyclePeer))
+                .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(lifecyclePeer));
+    return applyStubCustomizer(raw);
   }
 
   /** Simple ping to verify connectivity. */
@@ -184,12 +212,12 @@ public final class WorldManagementClient
     if (remapSetId != null && !remapSetId.isBlank()) {
       builder.setRemapSetId(remapSetId);
     }
-    return callStub().prepareWorldInstance(builder.build());
+    return lifecycleCallStub().prepareWorldInstance(builder.build());
   }
 
   public ActivatePreparedWorldInstanceResponse activatePreparedWorldInstance(
       long tenantId, long gameInstanceId, long expectedLifecycleEpoch) {
-    return callStub()
+    return lifecycleCallStub()
         .activatePreparedWorldInstance(
             ActivatePreparedWorldInstanceRequest.newBuilder()
                 .setTenantId(Long.toString(tenantId))
@@ -208,7 +236,7 @@ public final class WorldManagementClient
     if (reason != null && !reason.isBlank()) {
       builder.setReason(reason);
     }
-    return callStub().failPreparedWorldInstance(builder.build());
+    return lifecycleCallStub().failPreparedWorldInstance(builder.build());
   }
 
   public GetWorldInstanceLifecycleResponse getWorldInstanceLifecycle(
@@ -304,7 +332,7 @@ public final class WorldManagementClient
     if (reason != null && !reason.isBlank()) {
       builder.setReason(reason);
     }
-    return callStub().terminateWorldInstance(builder.build());
+    return lifecycleCallStub().terminateWorldInstance(builder.build());
   }
 
   public ValidateWorldUpgradeMappingsResponse validateWorldUpgradeMappings(
@@ -318,6 +346,18 @@ public final class WorldManagementClient
       builder.setRemapSetId(remapSetId);
     }
     return callStub().validateWorldUpgradeMappings(builder.build());
+  }
+
+  /** Reject missing workload transport before the ordinary owner stages lifecycle state. */
+  public void requireLifecycleTransport() {
+    if (lifecycleStub == null) {
+      throw new IllegalStateException("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE");
+    }
+  }
+
+  private WorldManagementServiceGrpc.WorldManagementServiceBlockingStub lifecycleCallStub() {
+    requireLifecycleTransport();
+    return lifecycleStub.withDeadlineAfter(callDeadlineSeconds, TimeUnit.SECONDS);
   }
 
   private WorldManagementServiceGrpc.WorldManagementServiceBlockingStub callStub() {

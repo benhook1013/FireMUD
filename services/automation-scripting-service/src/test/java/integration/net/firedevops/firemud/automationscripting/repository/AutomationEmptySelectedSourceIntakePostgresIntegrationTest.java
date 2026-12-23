@@ -97,7 +97,7 @@ class AutomationEmptySelectedSourceIntakePostgresIntegrationTest {
             dsl.fetchSingle(
                     "SELECT version FROM flyway_schema_history ORDER BY installed_rank DESC LIMIT 1")
                 .get(0, String.class))
-        .isEqualTo("1007");
+        .isEqualTo("1008");
   }
 
   /** Synthetic retained SQL state only; no genuine script or runtime admission authority. */

@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.grpc.Context;
+import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -14,6 +15,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.publication.PublicationDigestRequestBinding;
 import net.firedevops.firemud.common.security.GameplaySessionAttestationService;
@@ -40,6 +42,8 @@ import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceRe
 import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.ApplyWorldDesignMutationRequest;
 import net.firedevops.firemud.worldmanagement.v1.ApplyWorldDesignMutationResponse;
+import net.firedevops.firemud.worldmanagement.v1.FailPreparedWorldInstanceRequest;
+import net.firedevops.firemud.worldmanagement.v1.FailPreparedWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestRequest;
 import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestResponse;
 import net.firedevops.firemud.worldmanagement.v1.GetRoomSnapshotRequest;
@@ -49,13 +53,17 @@ import net.firedevops.firemud.worldmanagement.v1.PingResponse;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceRequest;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.RegionDesignMutation;
+import net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceRequest;
+import net.firedevops.firemud.worldmanagement.v1.TerminateWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.ValidateWorldUpgradeMappingsRequest;
 import net.firedevops.firemud.worldmanagement.v1.ValidateWorldUpgradeMappingsResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldDesignAggregateType;
 import net.firedevops.firemud.worldmanagement.v1.WorldDesignMutationOperation;
 import net.firedevops.firemud.worldmanagement.v1.WorldDesignScopeType;
+import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
@@ -80,12 +88,33 @@ class WorldManagementGrpcServiceTest {
   }
 
   private static GrpcPeerIdentity peer(String service) {
+    return peer(TEST_NAMESPACE, service);
+  }
+
+  private static GrpcPeerIdentity peer(String namespace, String service) {
     return new GrpcPeerIdentity(
-        "spiffe://firemud/ns/" + TEST_NAMESPACE + "/sa/" + service, TEST_NAMESPACE, service);
+        "spiffe://firemud/ns/" + namespace + "/sa/" + service, namespace, service);
   }
 
   private static void runWithPeer(GrpcPeerIdentity peer, Runnable action) {
     Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, peer).run(action);
+  }
+
+  private static <T> StreamObserver<T> responseObserver(AtomicReference<T> ref) {
+    return new StreamObserver<>() {
+      @Override
+      public void onNext(T value) {
+        ref.set(value);
+      }
+
+      @Override
+      public void onError(Throwable t) {
+        throw new AssertionError("Lifecycle RPC failed", t);
+      }
+
+      @Override
+      public void onCompleted() {}
+    };
   }
 
   private static GetDraftDesignDigestResponse invokeDigest(
@@ -692,8 +721,7 @@ class WorldManagementGrpcServiceTest {
     WorldInstanceActivationService activationService =
         Mockito.mock(WorldInstanceActivationService.class);
     MeterRegistry meterRegistry = new SimpleMeterRegistry();
-    SessionContext.setContext(
-        "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
+    SessionContext.clear();
     Mockito.when(
             activationService.prepareWorldInstance(
                 Mockito.argThat(
@@ -723,35 +751,27 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(GameplaySessionAttestationService.class),
             meterRegistry,
             new ObjectMapper(),
-            (PublicationReadGuard) null);
+            publicationReadGuard());
 
     AtomicReference<PrepareWorldInstanceResponse> ref = new AtomicReference<>();
-    service.prepareWorldInstance(
-        PrepareWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setGameTemplateId("7")
-            .setControlPlaneRequestId("cp-1")
-            .setLaunchDescriptorId("ld-1")
-            .setVersionId("11")
-            .setRuntimeFlagsJson("{}")
-            .setGenerationConfigRevision("genrev-11")
-            .setReleaseBundleId("77")
-            .setPublishedReleaseBundleRef("prb:1:11:77")
-            .setVersionStateEpoch(4L)
-            .build(),
-        new StreamObserver<>() {
-          @Override
-          public void onNext(PrepareWorldInstanceResponse value) {
-            ref.set(value);
-          }
-
-          @Override
-          public void onError(Throwable t) {}
-
-          @Override
-          public void onCompleted() {}
-        });
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.prepareWorldInstance(
+                PrepareWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setGameTemplateId("7")
+                    .setControlPlaneRequestId("cp-1")
+                    .setLaunchDescriptorId("ld-1")
+                    .setVersionId("11")
+                    .setRuntimeFlagsJson("{}")
+                    .setGenerationConfigRevision("genrev-11")
+                    .setReleaseBundleId("77")
+                    .setPublishedReleaseBundleRef("prb:1:11:77")
+                    .setVersionStateEpoch(4L)
+                    .build(),
+                responseObserver(ref)));
 
     assertEquals("55", ref.get().getWorldInstance().getGameInstanceId());
     assertEquals(1L, ref.get().getWorldInstance().getLifecycleEpoch());
@@ -759,6 +779,7 @@ class WorldManagementGrpcServiceTest {
 
   @Test
   void fixtureInstallationDependencyFailuresUseTransportUnavailable() {
+    SessionContext.clear();
     var activation = Mockito.mock(WorldInstanceActivationService.class);
     var meterRegistry = new SimpleMeterRegistry();
     var service =
@@ -772,45 +793,52 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(GameplaySessionAttestationService.class),
             meterRegistry,
             new ObjectMapper(),
-            (PublicationReadGuard) null);
+            publicationReadGuard());
     Mockito.when(activation.prepareWorldInstance(Mockito.any()))
         .thenThrow(new RegistryUnavailableException("unavailable fixture owner"));
     Mockito.when(activation.activatePreparedWorldInstance(1L, 55L, 1L))
         .thenThrow(new WorldLifecycleCommandServiceImpl.FixtureStorageUnavailableException());
 
     var prepare = unavailableObserver(PrepareWorldInstanceResponse.class);
-    service.prepareWorldInstance(
-        PrepareWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setGameTemplateId("7")
-            .setControlPlaneRequestId("cp-1")
-            .setLaunchDescriptorId("ld-1")
-            .setVersionId("11")
-            .setRuntimeFlagsJson("{}")
-            .setGenerationConfigRevision("genrev-11")
-            .setReleaseBundleId("77")
-            .setPublishedReleaseBundleRef("prb:1:11:77")
-            .setVersionStateEpoch(4L)
-            .build(),
-        prepare);
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.prepareWorldInstance(
+                PrepareWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setGameTemplateId("7")
+                    .setControlPlaneRequestId("cp-1")
+                    .setLaunchDescriptorId("ld-1")
+                    .setVersionId("11")
+                    .setRuntimeFlagsJson("{}")
+                    .setGenerationConfigRevision("genrev-11")
+                    .setReleaseBundleId("77")
+                    .setPublishedReleaseBundleRef("prb:1:11:77")
+                    .setVersionStateEpoch(4L)
+                    .build(),
+                prepare));
     assertOnlyTransportUnavailable(prepare);
     assertFixtureTransportCounts(meterRegistry, 1, 0);
 
     var activate = unavailableObserver(ActivatePreparedWorldInstanceResponse.class);
-    service.activatePreparedWorldInstance(
-        ActivatePreparedWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setExpectedLifecycleEpoch(1L)
-            .build(),
-        activate);
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.activatePreparedWorldInstance(
+                ActivatePreparedWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setExpectedLifecycleEpoch(1L)
+                    .build(),
+                activate));
     assertOnlyTransportUnavailable(activate);
     assertFixtureTransportCounts(meterRegistry, 2, 0);
   }
 
   @Test
   void fixtureOwnerReadDependencyFailuresPreserveTransportStatus() {
+    SessionContext.clear();
     var activation = Mockito.mock(WorldInstanceActivationService.class);
     var meterRegistry = new SimpleMeterRegistry();
     var service =
@@ -824,7 +852,7 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(GameplaySessionAttestationService.class),
             meterRegistry,
             new ObjectMapper(),
-            (PublicationReadGuard) null);
+            publicationReadGuard());
     var unavailable = Mockito.mock(RetryableFixtureOwnerReadException.class);
     var deadline = Mockito.mock(RetryableFixtureOwnerReadException.class);
     Mockito.when(unavailable.code()).thenReturn(io.grpc.Status.Code.UNAVAILABLE);
@@ -833,32 +861,38 @@ class WorldManagementGrpcServiceTest {
     Mockito.when(activation.activatePreparedWorldInstance(1L, 55L, 1L)).thenThrow(deadline);
 
     var prepare = unavailableObserver(PrepareWorldInstanceResponse.class);
-    service.prepareWorldInstance(
-        PrepareWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setGameTemplateId("7")
-            .setControlPlaneRequestId("cp-1")
-            .setLaunchDescriptorId("ld-1")
-            .setVersionId("11")
-            .setRuntimeFlagsJson("{}")
-            .setGenerationConfigRevision("genrev-11")
-            .setReleaseBundleId("77")
-            .setPublishedReleaseBundleRef("prb:1:11:77")
-            .setVersionStateEpoch(4L)
-            .build(),
-        prepare);
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.prepareWorldInstance(
+                PrepareWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setGameTemplateId("7")
+                    .setControlPlaneRequestId("cp-1")
+                    .setLaunchDescriptorId("ld-1")
+                    .setVersionId("11")
+                    .setRuntimeFlagsJson("{}")
+                    .setGenerationConfigRevision("genrev-11")
+                    .setReleaseBundleId("77")
+                    .setPublishedReleaseBundleRef("prb:1:11:77")
+                    .setVersionStateEpoch(4L)
+                    .build(),
+                prepare));
     assertOnlyTransportUnavailable(prepare);
     assertFixtureTransportCounts(meterRegistry, 1, 0);
 
     var activate = unavailableObserver(ActivatePreparedWorldInstanceResponse.class);
-    service.activatePreparedWorldInstance(
-        ActivatePreparedWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("55")
-            .setExpectedLifecycleEpoch(1L)
-            .build(),
-        activate);
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.activatePreparedWorldInstance(
+                ActivatePreparedWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("55")
+                    .setExpectedLifecycleEpoch(1L)
+                    .build(),
+                activate));
     var error = org.mockito.ArgumentCaptor.forClass(Throwable.class);
     Mockito.verify(activate).onError(error.capture());
     var status = io.grpc.Status.fromThrowable(error.getValue());
@@ -901,8 +935,7 @@ class WorldManagementGrpcServiceTest {
     WorldInstanceActivationService activationService =
         Mockito.mock(WorldInstanceActivationService.class);
     MeterRegistry meterRegistry = new SimpleMeterRegistry();
-    SessionContext.setContext(
-        "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
+    SessionContext.clear();
     WorldManagementGrpcService service =
         new WorldManagementGrpcService(
             pingService,
@@ -914,35 +947,27 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(GameplaySessionAttestationService.class),
             meterRegistry,
             new ObjectMapper(),
-            (PublicationReadGuard) null);
+            publicationReadGuard());
 
     AtomicReference<PrepareWorldInstanceResponse> ref = new AtomicReference<>();
-    service.prepareWorldInstance(
-        PrepareWorldInstanceRequest.newBuilder()
-            .setTenantId("0")
-            .setGameInstanceId("55")
-            .setGameTemplateId("7")
-            .setControlPlaneRequestId("cp-1")
-            .setLaunchDescriptorId("ld-1")
-            .setVersionId("11")
-            .setRuntimeFlagsJson("{}")
-            .setGenerationConfigRevision("genrev-11")
-            .setReleaseBundleId("77")
-            .setPublishedReleaseBundleRef("prb:1:11:77")
-            .setVersionStateEpoch(4L)
-            .build(),
-        new StreamObserver<>() {
-          @Override
-          public void onNext(PrepareWorldInstanceResponse value) {
-            ref.set(value);
-          }
-
-          @Override
-          public void onError(Throwable t) {}
-
-          @Override
-          public void onCompleted() {}
-        });
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.prepareWorldInstance(
+                PrepareWorldInstanceRequest.newBuilder()
+                    .setTenantId("0")
+                    .setGameInstanceId("55")
+                    .setGameTemplateId("7")
+                    .setControlPlaneRequestId("cp-1")
+                    .setLaunchDescriptorId("ld-1")
+                    .setVersionId("11")
+                    .setRuntimeFlagsJson("{}")
+                    .setGenerationConfigRevision("genrev-11")
+                    .setReleaseBundleId("77")
+                    .setPublishedReleaseBundleRef("prb:1:11:77")
+                    .setVersionStateEpoch(4L)
+                    .build(),
+                responseObserver(ref)));
 
     assertEquals("INVALID_ARGUMENT", ref.get().getError().getCode());
     assertEquals("tenantId must be positive", ref.get().getError().getMessage());
@@ -956,8 +981,7 @@ class WorldManagementGrpcServiceTest {
     WorldInstanceActivationService activationService =
         Mockito.mock(WorldInstanceActivationService.class);
     MeterRegistry meterRegistry = new SimpleMeterRegistry();
-    SessionContext.setContext(
-        "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
+    SessionContext.clear();
     WorldManagementGrpcService service =
         new WorldManagementGrpcService(
             pingService,
@@ -969,31 +993,165 @@ class WorldManagementGrpcServiceTest {
             Mockito.mock(GameplaySessionAttestationService.class),
             meterRegistry,
             new ObjectMapper(),
-            (PublicationReadGuard) null);
+            publicationReadGuard());
 
     AtomicReference<ActivatePreparedWorldInstanceResponse> ref = new AtomicReference<>();
-    service.activatePreparedWorldInstance(
-        ActivatePreparedWorldInstanceRequest.newBuilder()
-            .setTenantId("1")
-            .setGameInstanceId("abc")
-            .setExpectedLifecycleEpoch(3L)
-            .build(),
-        new StreamObserver<>() {
-          @Override
-          public void onNext(ActivatePreparedWorldInstanceResponse value) {
-            ref.set(value);
-          }
-
-          @Override
-          public void onError(Throwable t) {}
-
-          @Override
-          public void onCompleted() {}
-        });
+    runWithPeer(
+        peer("game-session-service"),
+        () ->
+            service.activatePreparedWorldInstance(
+                ActivatePreparedWorldInstanceRequest.newBuilder()
+                    .setTenantId("1")
+                    .setGameInstanceId("abc")
+                    .setExpectedLifecycleEpoch(3L)
+                    .build(),
+                responseObserver(ref)));
 
     assertEquals("INVALID_ARGUMENT", ref.get().getError().getCode());
     assertEquals("gameInstanceId must be numeric", ref.get().getError().getMessage());
     Mockito.verifyNoInteractions(activationService);
+  }
+
+  @Test
+  void lifecycleMutationsRequireSameNamespaceGameSessionPeerBeforeParsingOrOwnerCalls() {
+    SessionContext.clear();
+    WorldInstanceActivationService activationService =
+        Mockito.mock(WorldInstanceActivationService.class);
+    WorldManagementGrpcService configuredService =
+        lifecycleService(activationService, publicationReadGuard());
+
+    assertLifecycleEndpointsDenied(configuredService, null);
+    assertLifecycleEndpointsDenied(configuredService, peer("account-service"));
+    assertLifecycleEndpointsDenied(configuredService, peer("other-test", "game-session-service"));
+
+    SessionContext.setContext(
+        "test-account", List.of(), Map.of(), true, "game-session-service", "test-instance");
+    assertLifecycleEndpointsDenied(configuredService, peer("game-session-service"));
+    SessionContext.clear();
+
+    SessionContext.setContext(null, List.of("tenantAdmin"), Map.of());
+    assertLifecycleEndpointsDenied(configuredService, peer("game-session-service"));
+    SessionContext.clear();
+
+    WorldManagementGrpcService missingNamespaceService = lifecycleService(activationService, null);
+    assertLifecycleEndpointsDenied(missingNamespaceService, peer("game-session-service"));
+
+    Mockito.verifyNoInteractions(activationService);
+    SessionContext.clear();
+  }
+
+  @Test
+  void authorizedGameSessionPeerReachesAllLifecycleOwners() {
+    SessionContext.setContext(
+        null, List.of(), Map.of(), true, "game-session-service", "test-instance");
+    WorldInstanceActivationService activationService =
+        Mockito.mock(WorldInstanceActivationService.class);
+    WorldInstanceLifecycleSnapshotDto snapshot =
+        new WorldInstanceLifecycleSnapshotDto(
+            1L, 55L, 7L, "cp-1", "ld-1", 11L, 77L, "genrev-11", "prb:1:11:77", 4L, 2L, "ACTIVE");
+    Mockito.when(activationService.activatePreparedWorldInstance(1L, 55L, 2L)).thenReturn(snapshot);
+    Mockito.when(activationService.failPreparedWorldInstance(1L, 55L, 2L, "reason"))
+        .thenReturn(snapshot);
+    Mockito.when(activationService.terminateWorldInstance(1L, 55L, 2L, "termination-1", "reason"))
+        .thenReturn(snapshot);
+    WorldManagementGrpcService service =
+        lifecycleService(activationService, publicationReadGuard());
+
+    AtomicReference<ActivatePreparedWorldInstanceResponse> activateResponse =
+        new AtomicReference<>();
+    AtomicReference<FailPreparedWorldInstanceResponse> failResponse = new AtomicReference<>();
+    AtomicReference<TerminateWorldInstanceResponse> terminateResponse = new AtomicReference<>();
+    runWithPeer(
+        peer("game-session-service"),
+        () -> {
+          service.activatePreparedWorldInstance(
+              ActivatePreparedWorldInstanceRequest.newBuilder()
+                  .setTenantId("1")
+                  .setGameInstanceId("55")
+                  .setExpectedLifecycleEpoch(2L)
+                  .build(),
+              responseObserver(activateResponse));
+          service.failPreparedWorldInstance(
+              FailPreparedWorldInstanceRequest.newBuilder()
+                  .setTenantId("1")
+                  .setGameInstanceId("55")
+                  .setExpectedLifecycleEpoch(2L)
+                  .setReason("reason")
+                  .build(),
+              responseObserver(failResponse));
+          service.terminateWorldInstance(
+              TerminateWorldInstanceRequest.newBuilder()
+                  .setTenantId("1")
+                  .setGameInstanceId("55")
+                  .setExpectedLifecycleEpoch(2L)
+                  .setTerminationRequestId("termination-1")
+                  .setReason("reason")
+                  .build(),
+              responseObserver(terminateResponse));
+        });
+
+    assertEquals(
+        WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE,
+        activateResponse.get().getWorldInstance().getStatus());
+    assertEquals(
+        WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE,
+        failResponse.get().getWorldInstance().getStatus());
+    assertEquals(
+        WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE,
+        terminateResponse.get().getWorldInstance().getStatus());
+    Mockito.verify(activationService).activatePreparedWorldInstance(1L, 55L, 2L);
+    Mockito.verify(activationService).failPreparedWorldInstance(1L, 55L, 2L, "reason");
+    Mockito.verify(activationService)
+        .terminateWorldInstance(1L, 55L, 2L, "termination-1", "reason");
+    SessionContext.clear();
+  }
+
+  private static WorldManagementGrpcService lifecycleService(
+      WorldInstanceActivationService activationService, PublicationReadGuard readGuard) {
+    return new WorldManagementGrpcService(
+        Mockito.mock(PingService.class),
+        Mockito.mock(RoomService.class),
+        activationService,
+        Mockito.mock(WorldDraftDesignDigestService.class),
+        Mockito.mock(WorldDesignMutationService.class),
+        Mockito.mock(WorldUpgradeValidationService.class),
+        Mockito.mock(GameplaySessionAttestationService.class),
+        new SimpleMeterRegistry(),
+        new ObjectMapper(),
+        readGuard);
+  }
+
+  private static <Q, T> void assertTransportDenied(
+      BiConsumer<Q, StreamObserver<T>> method, Q request) {
+    @SuppressWarnings("unchecked")
+    StreamObserver<T> observer = Mockito.mock(StreamObserver.class);
+    method.accept(request, observer);
+    ArgumentCaptor<Throwable> failure = ArgumentCaptor.forClass(Throwable.class);
+    Mockito.verify(observer).onError(failure.capture());
+    assertEquals(Status.Code.PERMISSION_DENIED, Status.fromThrowable(failure.getValue()).getCode());
+    Mockito.verifyNoMoreInteractions(observer);
+  }
+
+  private static void assertLifecycleEndpointsDenied(
+      WorldManagementGrpcService service, GrpcPeerIdentity caller) {
+    Runnable assertDenied =
+        () -> {
+          assertTransportDenied(
+              service::prepareWorldInstance, PrepareWorldInstanceRequest.getDefaultInstance());
+          assertTransportDenied(
+              service::activatePreparedWorldInstance,
+              ActivatePreparedWorldInstanceRequest.getDefaultInstance());
+          assertTransportDenied(
+              service::failPreparedWorldInstance,
+              FailPreparedWorldInstanceRequest.getDefaultInstance());
+          assertTransportDenied(
+              service::terminateWorldInstance, TerminateWorldInstanceRequest.getDefaultInstance());
+        };
+    if (caller == null) {
+      assertDenied.run();
+    } else {
+      runWithPeer(caller, assertDenied);
+    }
   }
 
   @Test

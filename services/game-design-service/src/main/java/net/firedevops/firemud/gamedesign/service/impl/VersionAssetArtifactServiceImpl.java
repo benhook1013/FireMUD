@@ -371,24 +371,9 @@ public class VersionAssetArtifactServiceImpl implements VersionAssetArtifactServ
     if (!eligibility.deletable()) {
       throw new IllegalStateException(eligibility.failureCode());
     }
-    String purgeWorkflowId = UUID.randomUUID().toString();
-    artifact.setArtifactState(VersionAssetArtifactState.PURGE_IN_PROGRESS);
-    artifact.setStateEpoch(Math.addExact(artifact.getStateEpoch(), 1L));
-    artifact.setLastWorkflowId(purgeWorkflowId);
-    artifact.setLastErrorCode(null);
-    artifact.setLastErrorMessage(null);
-    artifact.setUpdatedAt(LocalDateTime.now());
-    repository.save(artifact);
-
-    VersionAssetPurgeWorkflow workflow = new VersionAssetPurgeWorkflow();
-    workflow.setTenantId(tenantId);
-    workflow.setVersionId(versionId);
-    workflow.setPurgeWorkflowId(purgeWorkflowId);
-    workflow.setWorkflowStatus(VersionAssetPurgeWorkflowStatus.IN_PROGRESS);
-    workflow.setStartedFromStateEpoch(expectedStateEpoch);
-    workflow.setRequestedAt(LocalDateTime.now());
-    workflow.setUpdatedAt(LocalDateTime.now());
-    return toWorkflowDto(purgeWorkflowRepository.save(workflow));
+    // Eligibility alone cannot authorize deletion of shared immutable objects.
+    // Keep fresh workflows unstarted until content-addressed purge proof exists.
+    throw new IllegalStateException("CONTENT_ADDRESSED_PURGE_PROOF_REQUIRED");
   }
 
   @Override

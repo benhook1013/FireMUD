@@ -653,6 +653,34 @@ class WorldPublishedSpawnRequirementsReadOwnerTest {
                 uuid(51),
                 "authored-name",
                 "unchanged-value"));
+
+    var missingDeclaration = new WorldDraftTopologyInputGraph(TENANT, VERSION, graph.nodes(), null);
+    assertThatThrownBy(() ->
+            WorldPublishedSpawnRequirementsReadOwner.projectRequirements(
+                missingDeclaration, frozenGraph))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Published World source lacks its original complete family declaration");
+
+    var changedCounts = new ArrayList<>(declaration.familyCounts());
+    var firstCount = changedCounts.getFirst();
+    changedCounts.set(
+        0,
+        new WorldDraftTopologyInputGraph.FamilyCount(firstCount.family(), firstCount.count() + 1));
+    var changedDeclaration =
+        new FreshGraphDeclaration(
+            declaration.tenantId(),
+            declaration.versionId(),
+            declaration.startLocation(),
+            changedCounts,
+            declaration.inboundSourceClosure());
+    var changedGraph =
+        new WorldDraftTopologyInputGraph(TENANT, VERSION, graph.nodes(), changedDeclaration);
+    assertThatThrownBy(() ->
+            WorldPublishedSpawnRequirementsReadOwner.projectRequirements(changedGraph, frozenGraph))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Frozen World family count differs from its complete original declaration");
+    assertThat(WorldPublishedSpawnRequirementsReadOwner.projectRequirements(graph, frozenGraph))
+        .isEqualTo(projection);
   }
 
   private static PublishedReadFixture publishedReadFixture() throws Exception {

@@ -23,7 +23,7 @@ GAME_LOGIC_MIGRATION_RECEIPT = "game-logic-migration-receipt.json"
 
 _FIRST_OPEN_OWNER_TARGETS = {
     "game-session-service": ("game_session_service", "1074.1"),
-    "world-management-service": ("world_management_service", "1070.10"),
+    "world-management-service": ("world_management_service", "1077"),
 }
 
 
@@ -194,7 +194,7 @@ def migrate_observer_owners(repo, root):
         repo,
         root,
         {
-            "automation-scripting-service": ("automation_scripting_service", "1007"),
+            "automation-scripting-service": ("automation_scripting_service", "1008"),
             "social-groups-service": ("social_groups_service", "1007"),
             "entity-management-service": ("entity_management_service", "1027"),
         },
