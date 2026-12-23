@@ -9,6 +9,7 @@ import org.springframework.boot.ssl.SslBundles;
 /** Reads the separately provisioned run-owned action grant at both protected service boundaries. */
 public final class RunOwnedPreseededActorAssignmentAuthorityAdapter
     implements RunOwnedPreseededAssignmentAuthority {
+  private final boolean installedFixtureOnly;
   private final String capabilityPath;
   private final String runId;
   private final String composeProjectName;
@@ -21,6 +22,23 @@ public final class RunOwnedPreseededActorAssignmentAuthorityAdapter
       String composeProjectName,
       String trustedGameSessionNamespace,
       Supplier<String> entityServerTrustRootFingerprint) {
+    this(
+        capabilityPath,
+        runId,
+        composeProjectName,
+        trustedGameSessionNamespace,
+        entityServerTrustRootFingerprint,
+        false);
+  }
+
+  private RunOwnedPreseededActorAssignmentAuthorityAdapter(
+      String capabilityPath,
+      String runId,
+      String composeProjectName,
+      String trustedGameSessionNamespace,
+      Supplier<String> entityServerTrustRootFingerprint,
+      boolean installedFixtureOnly) {
+    this.installedFixtureOnly = installedFixtureOnly;
     this.capabilityPath = capabilityPath;
     this.runId = runId;
     this.composeProjectName = composeProjectName;
@@ -46,10 +64,26 @@ public final class RunOwnedPreseededActorAssignmentAuthorityAdapter
                 sslBundles, activeServerBundleName, entityServerTrustRootPath));
   }
 
+  public static RunOwnedPreseededActorAssignmentAuthorityAdapter forInstalledFixture(
+      String capabilityPath,
+      String runId,
+      String workloadNamespace,
+      String activeTrustRootFingerprint) {
+    if (activeTrustRootFingerprint == null || !activeTrustRootFingerprint.matches("[0-9a-f]{64}")) {
+      throw denied();
+    }
+    return new RunOwnedPreseededActorAssignmentAuthorityAdapter(
+        capabilityPath, runId, runId, workloadNamespace, () -> activeTrustRootFingerprint, true);
+  }
+
   @Override
   public void requireAuthorized(PreseededActorAssignmentRequest request, Action dedicatedAction) {
     requireExactPeer();
     requireAction(dedicatedAction);
+    if (request == null
+        || installedFixtureOnly != (request.expectedTarget().fixturePolicySeal() != null)) {
+      throw denied();
+    }
     RunOwnedPreseededActorAssignmentCapability capability = readCapability();
     if (!capability.matchesRequest(request)) {
       throw denied();
@@ -63,6 +97,10 @@ public final class RunOwnedPreseededActorAssignmentAuthorityAdapter
       Action dedicatedAction) {
     requireExactPeer();
     requireAction(dedicatedAction);
+    if (request == null
+        || installedFixtureOnly != (request.expectedTarget().fixturePolicySeal() != null)) {
+      throw denied();
+    }
     RunOwnedPreseededActorAssignmentCapability capability = readCapability();
     if (!capability.matchesOwnerTarget(request, exactTarget)) {
       throw denied();
@@ -98,8 +136,12 @@ public final class RunOwnedPreseededActorAssignmentAuthorityAdapter
     }
   }
 
-  private static void requireAction(Action action) {
-    if (action != Action.PRESEEDED_ACTOR_ASSIGNMENT) {
+  private void requireAction(Action action) {
+    Action expected =
+        installedFixtureOnly
+            ? Action.INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT
+            : Action.PRESEEDED_ACTOR_ASSIGNMENT;
+    if (action != expected) {
       throw denied();
     }
   }

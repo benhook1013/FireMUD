@@ -21,7 +21,7 @@ import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeRefer
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
 import net.firedevops.firemud.entitymanagement.validation.CanonicalEntitySourceValues;
 
-/** Closed schema-1 codecs for the run-owned assignment and World-owned receipt read. */
+/** Closed codecs for published and installed-fixture assignments and their receipts. */
 final class PreseededActorAssignmentGrpcCodec {
   static final int SCHEMA_VERSION = 1;
   private static final UUID NIL_UUID = new UUID(0L, 0L);
@@ -32,7 +32,7 @@ final class PreseededActorAssignmentGrpcCodec {
     if (request == null) {
       throw invalid("request is required");
     }
-    if (request.getSchemaVersion() != SCHEMA_VERSION) {
+    if (request.getSchemaVersion() != targetVersion(request.getExpectedTarget())) {
       throw invalid("unsupported schema_version");
     }
     if (!request.getUnknownFields().asMap().isEmpty()) {
@@ -69,7 +69,7 @@ final class PreseededActorAssignmentGrpcCodec {
 
     var response =
         AssignPreseededActorResponse.newBuilder()
-            .setSchemaVersion(SCHEMA_VERSION)
+            .setSchemaVersion(request.expectedTarget().fixturePolicySeal() == null ? 1 : 2)
             .setAssignmentUuid(result.assignmentUuid().toString())
             .setIntentDigest(result.intentDigest());
     if (result.outcome() == PreseededActorAssignmentResult.Outcome.ASSIGNED) {
@@ -92,10 +92,10 @@ final class PreseededActorAssignmentGrpcCodec {
   static PreseededActorAssignmentReceiptRequest fromRuntimeReferenceRequest(
       ReadPreseededActorRuntimeReferenceRequest request) {
     if (request == null
-        || request.getSchemaVersion() != SCHEMA_VERSION
+        || request.getSchemaVersion() != targetVersion(request.getExpectedTarget())
         || !request.getUnknownFields().asMap().isEmpty()
         || !request.hasExpectedTarget()) {
-      throw invalid("complete schema-1 runtime reference selector is required");
+      throw invalid("complete runtime reference selector is required");
     }
     return new PreseededActorAssignmentReceiptRequest(
         parseUuid(request.getAssignmentUuid(), "assignment_uuid"),
@@ -110,19 +110,24 @@ final class PreseededActorAssignmentGrpcCodec {
     var receipt = reference.assignmentReceipt();
     // Reuse the original exact receipt validation without changing its schema or bytes.
     toReceiptReadResponse(new ReceiptReadRequest(selector.assignmentUuid(), selector), receipt);
-    return ReadPreseededActorRuntimeReferenceResponse.newBuilder()
-        .setSchemaVersion(SCHEMA_VERSION)
-        .setRuntimeEntityId(reference.runtimeEntityId().value())
-        .setProjectionGeneration(reference.projectionGeneration())
-        .setProjectionFence(reference.projectionFence())
-        .setAssignmentUuid(receipt.assignmentUuid().toString())
-        .setCanonicalAccountUuid(receipt.canonicalAccountUuid().toString())
-        .setCharacterUuid(receipt.characterUuid().toString())
-        .setIntentDigest(receipt.intentDigest())
-        .setExpectedTarget(toWireExpectedTarget(receipt.target()))
-        .setPublishedOwnerProofDigest(receipt.publishedOwnerProofDigest())
-        .setCorePayload(toWireCorePayload(receipt.corePayload()))
-        .build();
+    var response =
+        ReadPreseededActorRuntimeReferenceResponse.newBuilder()
+            .setSchemaVersion(receipt.target().fixturePolicySeal() == null ? 1 : 2)
+            .setRuntimeEntityId(reference.runtimeEntityId().value())
+            .setProjectionGeneration(reference.projectionGeneration())
+            .setProjectionFence(reference.projectionFence())
+            .setAssignmentUuid(receipt.assignmentUuid().toString())
+            .setCanonicalAccountUuid(receipt.canonicalAccountUuid().toString())
+            .setCharacterUuid(receipt.characterUuid().toString())
+            .setIntentDigest(receipt.intentDigest())
+            .setExpectedTarget(toWireExpectedTarget(receipt.target()))
+            .setCorePayload(toWireCorePayload(receipt.corePayload()));
+    if (receipt.fixtureSource() == null) {
+      response.setPublishedOwnerProofDigest(receipt.publishedOwnerProofDigest());
+    } else {
+      response.setFixtureGameSessionOwnerProofDigest(receipt.fixtureGameSessionOwnerProofDigest());
+    }
+    return response.build();
   }
 
   static ReceiptReadRequest fromReceiptReadRequest(
@@ -130,7 +135,7 @@ final class PreseededActorAssignmentGrpcCodec {
     if (request == null) {
       throw invalid("request is required");
     }
-    if (request.getSchemaVersion() != SCHEMA_VERSION) {
+    if (request.getSchemaVersion() != targetVersion(request.getExpectedTarget())) {
       throw invalid("unsupported schema_version");
     }
     if (!request.getUnknownFields().asMap().isEmpty()) {
@@ -175,19 +180,23 @@ final class PreseededActorAssignmentGrpcCodec {
       throw new IllegalStateException("Persisted assignment receipt has an invalid intent digest");
     }
 
-    return ReadPreseededActorAssignmentReceiptResponse.newBuilder()
-        .setSchemaVersion(SCHEMA_VERSION)
-        .setPlacementOperationUuid(request.placementOperationUuid().toString())
-        .setAssignmentUuid(assignmentUuid.toString())
-        .setCanonicalAccountUuid(accountUuid.toString())
-        .setCharacterUuid(characterUuid.toString())
-        .setIntentDigest(receipt.intentDigest())
-        .setExpectedTarget(toWireExpectedTarget(receipt.target()))
-        .setCorePayload(toWireCorePayload(receipt.corePayload()))
-        .setStatus(
-            PreseededActorAssignmentReceiptStatus
-                .PRESEEDED_ACTOR_ASSIGNMENT_RECEIPT_STATUS_ASSIGNED)
-        .build();
+    var response =
+        ReadPreseededActorAssignmentReceiptResponse.newBuilder()
+            .setSchemaVersion(receipt.target().fixturePolicySeal() == null ? 1 : 2)
+            .setPlacementOperationUuid(request.placementOperationUuid().toString())
+            .setAssignmentUuid(assignmentUuid.toString())
+            .setCanonicalAccountUuid(accountUuid.toString())
+            .setCharacterUuid(characterUuid.toString())
+            .setIntentDigest(receipt.intentDigest())
+            .setExpectedTarget(toWireExpectedTarget(receipt.target()))
+            .setCorePayload(toWireCorePayload(receipt.corePayload()))
+            .setStatus(
+                PreseededActorAssignmentReceiptStatus
+                    .PRESEEDED_ACTOR_ASSIGNMENT_RECEIPT_STATUS_ASSIGNED);
+    if (receipt.fixtureSource() != null) {
+      response.setFixtureGameSessionOwnerProofDigest(receipt.fixtureGameSessionOwnerProofDigest());
+    }
+    return response.build();
   }
 
   private static PreseededActorAssignmentExpectedTarget fromExpectedTarget(
@@ -196,6 +205,12 @@ final class PreseededActorAssignmentGrpcCodec {
       throw invalid("expected_target contains unknown fields");
     }
     PlayableStateScope scope = parseScope(target.getPlayableStateScope());
+    var seal = target.getFixturePolicySeal();
+    if (target.hasFixturePolicySeal()
+        && (!target.getPublishedReleaseBundleRef().isEmpty()
+            || !seal.getUnknownFields().asMap().isEmpty())) {
+      throw invalid("fixture policy seal cannot carry publication fields");
+    }
     return new PreseededActorAssignmentExpectedTarget(
         parseUuid(target.getCanonicalTenantUuid(), "canonical_tenant_uuid"),
         parseUuid(target.getRealmUuid(), "realm_uuid"),
@@ -206,8 +221,18 @@ final class PreseededActorAssignmentGrpcCodec {
         parseUuid(target.getCanonicalVersionUuid(), "canonical_version_uuid"),
         target.getFrozenPolicyDigest(),
         parseUuid(target.getPlayableStateNamespaceUuid(), "playable_state_namespace_uuid"),
-        target.getPublishedReleaseBundleRef(),
-        scope);
+        target.hasFixturePolicySeal() ? null : target.getPublishedReleaseBundleRef(),
+        scope,
+        target.hasFixturePolicySeal()
+            ? new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+                parseUuid(seal.getOperationUuid(), "fixture_policy_seal.operation_uuid"),
+                seal.getEvidenceDigest())
+            : null);
+  }
+
+  private static int targetVersion(
+      net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget target) {
+    return target.hasFixturePolicySeal() ? 2 : SCHEMA_VERSION;
   }
 
   private static PreseededActorCorePayload fromCorePayload(
@@ -225,20 +250,30 @@ final class PreseededActorAssignmentGrpcCodec {
 
   private static net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget
       toWireExpectedTarget(PreseededActorAssignmentExpectedTarget target) {
-    return net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget
-        .newBuilder()
-        .setCanonicalTenantUuid(target.canonicalTenantUuid().toString())
-        .setRealmUuid(target.realmUuid().toString())
-        .setWorldSlug(target.worldSlug())
-        .setRealmSlug(target.realmSlug())
-        .setGameInstanceId(target.gameInstanceId())
-        .setCatalogRevision(target.catalogRevision())
-        .setCanonicalVersionUuid(target.canonicalVersionUuid().toString())
-        .setFrozenPolicyDigest(target.frozenPolicyDigest())
-        .setPlayableStateNamespaceUuid(target.playableStateNamespaceId().toString())
-        .setPublishedReleaseBundleRef(target.publishedReleaseBundleRef())
-        .setPlayableStateScope(target.playableStateScope())
-        .build();
+    var builder =
+        net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget
+            .newBuilder()
+            .setCanonicalTenantUuid(target.canonicalTenantUuid().toString())
+            .setRealmUuid(target.realmUuid().toString())
+            .setWorldSlug(target.worldSlug())
+            .setRealmSlug(target.realmSlug())
+            .setGameInstanceId(target.gameInstanceId())
+            .setCatalogRevision(target.catalogRevision())
+            .setCanonicalVersionUuid(target.canonicalVersionUuid().toString())
+            .setFrozenPolicyDigest(target.frozenPolicyDigest())
+            .setPlayableStateNamespaceUuid(target.playableStateNamespaceId().toString())
+            .setPlayableStateScope(target.playableStateScope());
+    var seal = target.fixturePolicySeal();
+    if (seal == null) {
+      builder.setPublishedReleaseBundleRef(target.publishedReleaseBundleRef());
+    } else {
+      builder.setFixturePolicySeal(
+          net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal
+              .newBuilder()
+              .setOperationUuid(seal.operationUuid().toString())
+              .setEvidenceDigest(seal.evidenceDigest()));
+    }
+    return builder.build();
   }
 
   private static net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload

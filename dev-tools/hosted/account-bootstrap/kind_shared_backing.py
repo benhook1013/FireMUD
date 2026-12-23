@@ -8,9 +8,12 @@ ACCOUNT_SIGNER_READER_GID = 27001
 CATALOG_OUTPUT_CLAIM = "runtime-catalog-output"
 COORDINATION_HOLD_CLAIM = "initial-login-coordination-hold"
 COORDINATION_DATA_CLAIMS = ("redis-coord-data", "redis-coord-replica-data")
+ACTOR_CAPABILITY_CLAIM = "fixture-actor-owner"
+ENTITY_WRITER_CLAIM = "fixture-entity-writer"
 
 
-def declarations(namespace, node, *, catalog_output=False, coordination_hold=False, coordination_data=False):
+def declarations(namespace, node, *, catalog_output=False, coordination_hold=False, coordination_data=False,
+                 actor_assignment=False):
     """The installer, not any Pod, owns provisioning of these node-local paths."""
     if not valid_kind_namespace(namespace) or not valid_kind_node_name(node):
         raise ValueError("exact fixture namespace and node required")
@@ -20,12 +23,16 @@ def declarations(namespace, node, *, catalog_output=False, coordination_hold=Fal
         raise ValueError("Coordination hold backing requires the exact disposable dev namespace")
     if type(coordination_data) is not bool or (coordination_data and namespace != "dev"):
         raise ValueError("Coordination data backing requires the exact disposable dev namespace")
+    if type(actor_assignment) is not bool or (actor_assignment and namespace != "dev"):
+        raise ValueError("Actor assignment backing requires the exact disposable dev namespace")
     result = []
     names = (*NAMES, CATALOG_OUTPUT_CLAIM) if catalog_output else NAMES
     if coordination_hold:
         names = (*names, COORDINATION_HOLD_CLAIM)
     if coordination_data:
         names = (*names, *COORDINATION_DATA_CLAIMS)
+    if actor_assignment:
+        names = (*names, ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM)
     for name in names:
         pv = f"{namespace}-{name}"
         path = f"/var/lib/firemud-fixture/{namespace}/{name}"

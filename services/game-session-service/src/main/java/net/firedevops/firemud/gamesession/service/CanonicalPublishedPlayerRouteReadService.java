@@ -17,6 +17,7 @@ import net.firedevops.firemud.common.world.CanonicalGameplayRunOwnedFixtureSourc
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProofCodec;
 import net.firedevops.firemud.common.world.PreseededActorAssignmentOwnerReadEvidence;
+import net.firedevops.firemud.common.world.PreseededActorAssignmentOwnerReadEvidence.FixtureRequest;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
@@ -66,7 +67,7 @@ public final class CanonicalPublishedPlayerRouteReadService {
    */
   public CanonicalPublishedPlayerRoute readCurrent(CanonicalPlayableTarget expected) {
     Objects.requireNonNull(expected, "expected");
-    return requirePublished(readCurrent(expected, null, false));
+    return requirePublished(readCurrent(expected, null, SourceMode.PUBLISHED_ONLY));
   }
 
   /**
@@ -77,7 +78,8 @@ public final class CanonicalPublishedPlayerRouteReadService {
   public CanonicalGameplayRosterOwnerReadEvidence readCurrent(
       CanonicalGameplayRosterOwnerReadEvidence.Request request) {
     Objects.requireNonNull(request, "request");
-    CanonicalPublishedPlayerRoute route = requirePublished(readCurrent(null, request, false));
+    CanonicalPublishedPlayerRoute route =
+        requirePublished(readCurrent(null, request, SourceMode.PUBLISHED_ONLY));
     return new CanonicalGameplayRosterOwnerReadEvidence(
         request,
         route.route().admissionPointerSnapshotDigest(),
@@ -93,7 +95,7 @@ public final class CanonicalPublishedPlayerRouteReadService {
   public AdmissionSource readCurrentAdmissionSource(
       CanonicalGameplayRosterOwnerReadEvidence.Request request) {
     Objects.requireNonNull(request, "request");
-    CurrentSource current = readCurrent(null, request, true);
+    CurrentSource current = readCurrent(null, request, SourceMode.ADMISSION);
     if (current.published() != null) {
       CanonicalPublishedPlayerRoute route = current.published();
       return new AdmissionSource(
@@ -104,18 +106,21 @@ public final class CanonicalPublishedPlayerRouteReadService {
               route.policySetEvidence()),
           null);
     }
+    return new AdmissionSource(null, fixtureEvidence(request, current));
+  }
+
+  private CanonicalGameplayRunOwnedFixtureSourceEvidence fixtureEvidence(
+      CanonicalGameplayRosterOwnerReadEvidence.Request request, CurrentSource current) {
     var fixture = current.fixturePolicy();
     try {
-      return new AdmissionSource(
-          null,
-          new CanonicalGameplayRunOwnedFixtureSourceEvidence(
-              request,
-              current.route().admissionPointerSnapshotDigest(),
-              ownerProof(current.route()),
-              fixture.requestBytes(),
-              fixture.sealOperationId(),
-              fixture.sealRequestDigest(),
-              fixture.sealEvidenceDigest()));
+      return new CanonicalGameplayRunOwnedFixtureSourceEvidence(
+          request,
+          current.route().admissionPointerSnapshotDigest(),
+          ownerProof(current.route()),
+          fixture.requestBytes(),
+          fixture.sealOperationId(),
+          fixture.sealRequestDigest(),
+          fixture.sealEvidenceDigest());
     } catch (IllegalArgumentException invalid) {
       throw new InvalidAuthorityException(
           "Run-owned fixture source is not the exact current route", invalid);
@@ -180,10 +185,48 @@ public final class CanonicalPublishedPlayerRouteReadService {
     return new PreseededActorAssignmentOwnerReadEvidence(request, sourceEvidence);
   }
 
+  /**
+   * Reads the exact committed run-owned fixture target for a non-admitting assignment. The
+   * assignment and Account identifiers are correlation selectors.
+   */
+  public CanonicalGameplayRunOwnedFixtureSourceEvidence readCurrentForFixtureAssignment(
+      FixtureRequest request) {
+    Objects.requireNonNull(request, "request");
+    requireConfigured();
+    if (!targetNamespace.equals(request.targetNamespace())) {
+      throw new InvalidAuthorityException("Selected route belongs to another owner namespace");
+    }
+
+    CanonicalPlayableTarget route = readRoute(request.canonicalTenantUuid());
+    if (route == null || route.positiveDurableAbort()) {
+      throw new StaleAuthorityException("Current fixture assignment route is unavailable");
+    }
+    var selector = request.sourceSelector(ownerProof(route));
+    requireExpectedRequest(selector, route);
+    var current = readCurrent(null, selector, SourceMode.FIXTURE_ONLY);
+    if (!route.equals(current.route())) {
+      throw new StaleAuthorityException(
+          "Canonical player route changed during fixture assignment read");
+    }
+    var fixture = current.fixturePolicy();
+    if (!request.expectedFixturePolicyOperationId().equals(fixture.sealOperationId())
+        || !request.expectedFixturePolicyEvidenceDigest().equals(fixture.sealEvidenceDigest())) {
+      throw new StaleAuthorityException(
+          "Canonical fixture policy differs from the assignment selector");
+    }
+    return fixtureEvidence(selector, current);
+  }
+
+  private enum SourceMode {
+    PUBLISHED_ONLY,
+    ADMISSION,
+    FIXTURE_ONLY
+  }
+
   private CurrentSource readCurrent(
       CanonicalPlayableTarget expected,
       CanonicalGameplayRosterOwnerReadEvidence.Request request,
-      boolean allowFixtureSource) {
+      SourceMode sourceMode) {
     if ((expected == null) == (request == null)) {
       throw new IllegalArgumentException("Exactly one canonical route selector is required");
     }
@@ -204,9 +247,12 @@ public final class CanonicalPublishedPlayerRouteReadService {
     }
     CanonicalRealmCatalogSnapshot catalogBefore = readCatalog(before);
     CanonicalInitialAdmissionLaunchTarget launchBefore = readLaunch(before);
-    if (launchBefore.association().isRunOwnedFixture() && !allowFixtureSource) {
+    if (launchBefore.association().isRunOwnedFixture() && sourceMode == SourceMode.PUBLISHED_ONLY) {
       throw new InvalidAuthorityException(
           "Run-owned fixture launch has no canonical publication evidence");
+    }
+    if (!launchBefore.association().isRunOwnedFixture() && sourceMode == SourceMode.FIXTURE_ONLY) {
+      throw new InvalidAuthorityException("Fixture assignment requires a run-owned fixture launch");
     }
     requireCurrentRouteBinding(before, catalogBefore, launchBefore);
     if (launchBefore.association().isRunOwnedFixture()) {

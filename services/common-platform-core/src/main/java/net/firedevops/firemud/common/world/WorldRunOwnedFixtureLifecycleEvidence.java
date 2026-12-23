@@ -34,7 +34,7 @@ public record WorldRunOwnedFixtureLifecycleEvidence(
     long lifecycleEpoch,
     long rowVersion) {
   public static final String SCHEMA = "world-run-owned-fixture-lifecycle-evidence/v1";
-  private static final int MAX_CANONICAL_BYTES = 64 * 1024;
+  public static final int MAX_CANONICAL_BYTES = 64 * 1024;
   private static final Pattern PREFIXED_SHA256 = Pattern.compile("sha256:[0-9a-f]{64}");
   private static final Set<String> LIFECYCLE_STATUSES =
       Set.of("PREPARING", "ACTIVE", "FAILED_PRE_ACTIVATION", "TERMINATING", "TERMINATED");

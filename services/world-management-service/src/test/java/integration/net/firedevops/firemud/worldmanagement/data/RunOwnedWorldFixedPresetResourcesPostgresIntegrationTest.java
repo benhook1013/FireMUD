@@ -46,6 +46,7 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidenc
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
@@ -82,6 +83,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentit
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldOwner;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociation;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociationRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
@@ -100,6 +102,8 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -124,6 +128,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Native PostgreSQL PREPARING-only World owner proof with controlled upstream wire inputs.
@@ -352,7 +357,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                     "game-session-service"))
             .withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, certificate);
     previousPeerContext = controlledPeerContext.attach();
-    controlledInstallation = registerControlledInstallation();
+    controlledInstallation = registerControlledInstallation(false);
   }
 
   @AfterEach
@@ -1392,8 +1397,13 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(6);
   }
 
-  @Test
-  void committedFixtureTerminationIntentAllowsNormalWorldCleanupAndExactReplay() throws Exception {
+  @ParameterizedTest(name = "placement-aware cleanup = {0}")
+  @ValueSource(booleans = {false, true})
+  void committedFixtureTerminationReplaysCleanupOrRefusesMissingInstalledEvidence(
+      boolean placementAwareCleanup) throws Exception {
+    if (placementAwareCleanup) {
+      controlledInstallation = registerControlledInstallation(true);
+    }
     var evidence = controlledEvidence();
     var service = nativeService(evidence);
     prepareWithInstallation(service, evidence);
@@ -1460,7 +1470,36 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       association.worldInstanceId(),
       keys.gameInstanceId()
     };
+    if (placementAwareCleanup) {
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT world_fixture_placement_cleanup_launch_authorized(?::uuid, ?::varchar)",
+                      instance,
+                      identity.targetNamespace())
+                  .get(0, Boolean.class))
+          .isTrue();
+      var before = allRows(dsl);
+      // A frozen v2 declaration alone cannot authorize a placement disposition.
+      for (int attempt = 0; attempt < 2; attempt++) {
+        assertSqlState(
+            () -> dsl.fetchSingle(cleanup, parameters),
+            "23514",
+            "Placement cleanup requires the exact installed Kind runtime artifact");
+        assertThat(allRows(dsl)).isEqualTo(before);
+      }
+      return;
+    }
+
     var acknowledgement = dsl.fetchSingle(cleanup, parameters);
+    var committed =
+        dsl.fetchSingle(
+            "SELECT evidence_digest, evidence_bytes FROM world_runtime_termination_owner_ack "
+                + "WHERE canonical_game_instance_id=? AND owner_id='world-management-service'",
+            instance);
+    assertThat(committed.get("evidence_digest", String.class))
+        .isEqualTo(acknowledgement.get("evidence_digest", String.class));
+    assertThat(committed.get("evidence_bytes", byte[].class))
+        .containsExactly(acknowledgement.get("evidence_bytes", byte[].class));
     var replay = dsl.fetchSingle(cleanup, parameters);
     assertThat(replay.get("evidence_digest", String.class))
         .isEqualTo(acknowledgement.get("evidence_digest", String.class));
@@ -1482,6 +1521,266 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id = ?",
                 instance))
         .isEqualTo(1);
+  }
+
+  @ParameterizedTest(name = "controlled installed placement present = {0}")
+  @ValueSource(booleans = {false, true})
+  void committedPlacementAwareCleanupRetainsExactDispositionAcrossTimeZones(boolean placed)
+      throws Exception {
+    // Controlled owner evidence uses the installed-Kind contract shape. This is
+    // a native World storage test, not a live Kind or authenticated GS proof.
+    controlledInstallation = registerControlledInstallation(true, true);
+    var fixture = prepareActiveFixtureHold(true);
+    var hold = fixture.holds().acquire(fixture.holdRequest(), fixture.lifecycleRequest());
+    var terminal =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            hold,
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            1L,
+            91L,
+            "sha256:" + "d".repeat(64),
+            false,
+            Instant.parse("2026-10-24T01:02:03Z"));
+    var holdOwner =
+        new WorldCanonicalInitialAdmissionHoldOwner(fixture.holds(), ignored -> terminal);
+    assertThat(holdOwner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
+    var placement = placed ? applyFixturePlacement(fixture, hold, terminal) : null;
+    var association = fixture.association();
+    var identity = association.identity();
+    var instance = identity.canonicalGameInstanceId();
+    var keys = association.worldPrivateKeys();
+    var beforeLocation = retainedPlacementRows(instance, "character_location");
+    var beforeOperation =
+        retainedPlacementRows(instance, "world_canonical_initial_player_location_operation");
+    assertThat(beforeLocation).hasSize(placed ? 1 : 0);
+    assertThat(beforeOperation).hasSize(placed ? 1 : 0);
+    String locationDigest = placed ? retainedLocationDigest(instance, "UTC") : null;
+    if (placed) {
+      // The actual row includes created_at TIMESTAMPTZ, so this must distinguish
+      // an accidental caller-zone digest from the required UTC digest.
+      assertThat(retainedLocationDigest(instance, "Pacific/Auckland")).isNotEqualTo(locationDigest);
+    }
+    String request = UUID.randomUUID().toString();
+    byte[] draining =
+        dsl.fetchSingle(
+                """
+                SELECT convert_to(jsonb_build_object(
+                    'schema','firemud.game-session-run-owned-fixture-draining/v1','namespace',?::text,
+                    'canonicalTenantId',?::uuid,'canonicalGameInstanceId',?::uuid,
+                    'gameSessionTenantId',?::bigint,'gameSessionGameInstanceId',?::bigint,
+                    'terminationRequestId',?::text,'status','STOPPING','worldLifecycleEpoch',2,
+                    'fixtureProvenanceDigest',?::text)::text,'UTF8')
+                """,
+                identity.targetNamespace(),
+                identity.canonicalTenantId(),
+                instance,
+                association.runOwnedFixture().gameSessionTenantId(),
+                association.runOwnedFixture().gameSessionGameInstanceId(),
+                request,
+                association.runOwnedFixture().fixtureProvenanceDigest())
+            .get(0, byte[].class);
+    assertThat(
+            withCleanupTimeZone(
+                "Pacific/Auckland",
+                () ->
+                    dsl.fetchSingle(
+                            "SELECT status FROM world_begin_run_owned_fixture_termination(?,?::bigint,?::varchar,?)",
+                            instance,
+                            2L,
+                            request,
+                            draining)
+                        .get(0, String.class)))
+        .isEqualTo("TERMINATING");
+    var snapshot =
+        dsl.fetchSingle(
+            """
+            SELECT lifecycle_epoch, registry_revision, artifact_digest,
+              convert_to(jsonb_build_object(
+                'schema','firemud.world-fixture-termination-owner-snapshot/v1',
+                'namespace',target_namespace,'canonicalTenantId',canonical_tenant_id,
+                'canonicalGameInstanceId',canonical_game_instance_id,
+                'playableStateNamespaceId',playable_state_namespace_id,
+                'playableStateScope',playable_state_scope,'lifecycleEpoch',lifecycle_epoch,
+                'terminationRequestId',termination_request_id,'registryRevision',registry_revision,
+                'artifactDigest',artifact_digest,'requiredOwners',required_owners)::text,'UTF8') AS bytes
+            FROM world_runtime_termination_owner_snapshot WHERE canonical_game_instance_id=?
+            """,
+            instance);
+    assertThat(snapshot.get("lifecycle_epoch", Long.class)).isEqualTo(3L);
+    var snapshotDigest =
+        "sha256:"
+            + HexFormat.of()
+                .formatHex(
+                    MessageDigest.getInstance("SHA-256")
+                        .digest(snapshot.get("bytes", byte[].class)));
+    // Substitute the authenticated external Game Session read, then call the actual World
+    // owner-local acknowledgement writer. The committed row is required in a separate tx.
+    byte[] gsAcknowledgement =
+        dsl.fetchSingle(
+                """
+                SELECT convert_to(jsonb_build_object('schema','gs-run-owned-first-open-cleanup-ack/v1',
+                    'namespace',?::text,'canonicalGameInstanceId',?::uuid,'terminationRequestId',?::text,
+                    'worldSnapshotDigest',?::text,'closedPointerId',101,'closedPointerVersion',2,
+                    'drainedRuntimeVersion',3,'fixtureProvenanceDigest',?::text)::text,'UTF8')
+                """,
+                identity.targetNamespace(),
+                instance,
+                request,
+                snapshotDigest,
+                association.runOwnedFixture().fixtureProvenanceDigest())
+            .get(0, byte[].class);
+    String gsDigest =
+        "sha256:"
+            + HexFormat.of()
+                .formatHex(MessageDigest.getInstance("SHA-256").digest(gsAcknowledgement));
+    var revision = snapshot.get("registry_revision", Long.class);
+    var artifact = snapshot.get("artifact_digest", String.class);
+    assertThat(
+            withCleanupTimeZone(
+                "Pacific/Auckland",
+                () ->
+                    dsl.fetchSingle(
+                            """
+                            SELECT evidence_digest FROM world_runtime_record_termination_owner_ack(
+                                ?,?::varchar,?,?,?::varchar,?,?::varchar,?,?::varchar,?::varchar,?,?::varchar)
+                            """,
+                            instance,
+                            identity.targetNamespace(),
+                            identity.canonicalTenantId(),
+                            identity.playableStateNamespaceId(),
+                            identity.playableStateScope(),
+                            3L,
+                            request,
+                            revision,
+                            artifact,
+                            "game-session-service",
+                            gsAcknowledgement,
+                            gsDigest)
+                        .get(0, String.class)))
+        .isEqualTo(gsDigest);
+    String cleanup =
+        """
+        SELECT evidence_digest,evidence_bytes FROM world_cleanup_run_owned_fixed_preset(
+            ?,?::varchar,?,?,?::varchar,?,?::varchar,?,?::varchar,?,?)
+        """;
+    Object[] parameters = {
+      instance,
+      identity.targetNamespace(),
+      identity.canonicalTenantId(),
+      identity.playableStateNamespaceId(),
+      identity.playableStateScope(),
+      3L,
+      request,
+      revision,
+      artifact,
+      association.worldInstanceId(),
+      keys.gameInstanceId()
+    };
+    var acknowledgement =
+        withCleanupTimeZone("Pacific/Auckland", () -> dsl.fetchSingle(cleanup, parameters));
+    byte[] exact = acknowledgement.get("evidence_bytes", byte[].class);
+    String digest = acknowledgement.get("evidence_digest", String.class);
+    assertThat(digest)
+        .isEqualTo(
+            "sha256:"
+                + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(exact)));
+    var body = objectMapper.readTree(exact);
+    assertThat(body.path("schema").asText())
+        .isEqualTo("world-run-owned-fixed-preset-cleanup-ack/v2");
+    var disposition = body.path("characterLocation");
+    if (placed) {
+      assertThat(disposition.path("disposition").asText())
+          .isEqualTo("RETAINED_FENCED_INITIAL_LOCATION");
+      assertThat(disposition.path("operationId").asText())
+          .isEqualTo(placement.request().operationId().toString());
+      assertThat(disposition.path("requestDigest").asText())
+          .isEqualTo(placement.request().requestDigest());
+      assertThat(disposition.path("resultDigest").asText())
+          .isEqualTo(
+              "sha256:"
+                  + HexFormat.of()
+                      .formatHex(
+                          MessageDigest.getInstance("SHA-256")
+                              .digest(placement.applied().resultBytes())));
+      assertThat(disposition.path("locationRowDigest").asText()).isEqualTo(locationDigest);
+      assertThat(disposition.size()).isEqualTo(5);
+    } else {
+      assertThat(disposition.path("disposition").asText()).isEqualTo("ABSENT");
+      assertThat(disposition.size()).isEqualTo(1);
+    }
+    var committed =
+        dsl.fetchSingle(
+            """
+            SELECT evidence_digest,evidence_bytes FROM world_runtime_termination_owner_ack
+            WHERE canonical_game_instance_id=? AND owner_id='world-management-service'
+            """,
+            instance);
+    assertThat(committed.get("evidence_digest", String.class)).isEqualTo(digest);
+    assertThat(committed.get("evidence_bytes", byte[].class)).containsExactly(exact);
+    var replay =
+        withCleanupTimeZone("America/New_York", () -> dsl.fetchSingle(cleanup, parameters));
+    assertThat(replay.get("evidence_digest", String.class)).isEqualTo(digest);
+    assertThat(replay.get("evidence_bytes", byte[].class)).containsExactly(exact);
+    for (String relation :
+        List.of("region_instance", "zone_instance", "room_instance", "room_instance_exit")) {
+      assertThat(
+              scalarLong(
+                  "SELECT count(*) FROM " + relation + " WHERE tenant_id=? AND game_instance_id=?",
+                  keys.tenantId(),
+                  keys.gameInstanceId()))
+          .as(relation)
+          .isZero();
+    }
+    assertThat(retainedPlacementRows(instance, "character_location")).isEqualTo(beforeLocation);
+    assertThat(retainedPlacementRows(instance, "world_canonical_initial_player_location_operation"))
+        .isEqualTo(beforeOperation);
+    assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id=?",
+                instance))
+        .isEqualTo(2);
+  }
+
+  private <T> T withCleanupTimeZone(String zone, Supplier<T> action) {
+    var transaction = new TransactionTemplate(transactionManager);
+    transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    return transaction.execute(ignored -> {
+      dsl.fetchSingle("SELECT set_config('TimeZone',?,true)", zone);
+      assertThat(dsl.fetchSingle("SELECT current_setting('TimeZone')").get(0, String.class))
+          .isEqualTo(zone);
+      T result = action.get();
+      assertThat(dsl.fetchSingle("SELECT current_setting('TimeZone')").get(0, String.class))
+          .isEqualTo(zone);
+      return result;
+    });
+  }
+
+  private String retainedLocationDigest(UUID instance, String zone) {
+    return withCleanupTimeZone(
+        zone,
+        () ->
+            dsl.fetchSingle(
+                    """
+                    SELECT 'sha256:' || encode(sha256(convert_to(to_jsonb(l)::text,'UTF8')),'hex')
+                    FROM character_location l WHERE canonical_game_instance_id=?
+                    """,
+                    instance)
+                .get(0, String.class));
+  }
+
+  private List<String> retainedPlacementRows(UUID instance, String relation) {
+    assertThat(List.of("character_location", "world_canonical_initial_player_location_operation"))
+        .contains(relation);
+    return withCleanupTimeZone(
+        "UTC",
+        () ->
+            dsl.fetch(
+                    "SELECT to_jsonb(r)::text FROM "
+                        + relation
+                        + " r WHERE canonical_game_instance_id=? ORDER BY 1",
+                    instance)
+                .getValues(0, String.class));
   }
 
   @Test
@@ -1588,6 +1887,50 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             RunOwnedWorldFixtureLifecycleTestFactory.activate(
                 service, evidence, controlledInstallation, 1L))
         .isEqualTo(exact);
+  }
+
+  @Test
+  void activeFixturePlacementReadsLockedStarterRoomAndOperationalRegion() throws Exception {
+    var fixture = prepareActiveFixtureHold();
+    var association = fixture.association();
+    var repository = fixture.lifecycleRepository();
+    var request = fixture.lifecycleRequest();
+    var startupRoom = repository.readRunOwnedFixtureStartRoom(request).orElseThrow();
+    long epoch = startupRoom.lifecycle().lifecycleEpoch();
+    var stored =
+        dsl.fetchSingle(
+            "SELECT r.id,r.room_instance_row_id,ri.canonical_region_instance_id,ri.operational_region_id "
+                + "FROM room_instance r JOIN zone_instance z ON z.id=r.zone_instance_id "
+                + "JOIN region_instance ri ON ri.id=z.region_instance_id "
+                + "WHERE ri.world_instance_id=? AND r.name='Candle-lit Antechamber'",
+            association.worldInstanceId());
+
+    var topology =
+        ownerTransaction()
+            .execute(
+                status -> repository.readFixturePlacementTopologyInOwnerTransaction(request, epoch))
+            .orElseThrow();
+    assertThat(topology.lifecycle()).isEqualTo(startupRoom.lifecycle());
+    assertThat(topology.worldInstanceId()).isEqualTo(association.worldInstanceId());
+    assertThat(topology.roomTemplateId())
+        .isEqualTo(RunOwnedWorldFixedPresetResources.starterRoomTemplateId());
+    assertThat(topology.roomRowId()).isEqualTo(stored.get("id", Long.class));
+    assertThat(topology.runtimeRoomInstanceId())
+        .isEqualTo(stored.get("room_instance_row_id", Long.class));
+    assertThat(topology.canonicalRegionId())
+        .isEqualTo(stored.get("canonical_region_instance_id", UUID.class));
+    assertThat(topology.operationalRegionId())
+        .isEqualTo(stored.get("operational_region_id", UUID.class))
+        .isNotEqualTo(topology.canonicalRegionId());
+
+    var stale =
+        ownerTransaction()
+            .execute(status ->
+                repository.readFixturePlacementTopologyInOwnerTransaction(request, epoch + 1));
+    assertThat(stale).isEmpty();
+    assertThatThrownBy(
+            () -> repository.readFixturePlacementTopologyInOwnerTransaction(request, epoch))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @Test
@@ -1836,6 +2179,122 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   @Test
+  void fixturePlacementRejectsAnotherOperationAndRetainsOriginalLocation() throws Exception {
+    controlledInstallation = registerControlledInstallation(true);
+    var fixture = prepareActiveFixtureHold();
+    var request = fixture.holdRequest();
+    var hold = fixture.holds().acquire(request, fixture.lifecycleRequest());
+    var terminal =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            hold,
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            1L,
+            91L,
+            "sha256:" + "d".repeat(64),
+            false,
+            Instant.parse("2026-10-24T01:02:03Z"));
+    // Substitute only Game Session's read. World settles the hold and writes actual native rows.
+    var holdOwner =
+        new WorldCanonicalInitialAdmissionHoldOwner(fixture.holds(), ignored -> terminal);
+    assertThat(holdOwner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
+    var placement = applyFixturePlacement(fixture, hold, terminal);
+    var placements = placement.repository();
+    var json = placement.requestJson();
+    var lifecycle = placement.lifecycle();
+    var original = placement.request();
+    var applied = placement.applied();
+    var retainedRows = allRows(dsl);
+
+    var other = fixturePlacementRequest(json, UUID.randomUUID(), lifecycle);
+    assertThatThrownBy(() -> placements.store(other))
+        .isInstanceOf(
+            WorldCanonicalInitialPlayerLocationRepository.OperationBindingConflictException.class)
+        .hasMessage("Installed fixture already owns a different initial-location operation");
+    assertThat(placements.read(other)).isEmpty();
+    assertThat(placements.store(original).resultBytes()).containsExactly(applied.resultBytes());
+    assertThat(allRows(dsl)).isEqualTo(retainedRows);
+  }
+
+  private record FixturePlacement(
+      WorldCanonicalInitialPlayerLocationRepository repository,
+      ObjectNode requestJson,
+      byte[] lifecycle,
+      WorldCanonicalInitialPlayerLocationRepository.Request request,
+      WorldCanonicalInitialPlayerLocationRepository.Result applied) {}
+
+  private FixturePlacement applyFixturePlacement(
+      PreparedFixtureHold fixture,
+      WorldCanonicalInitialAdmissionHold.HoldIdentity hold,
+      GameSessionCanonicalInitialAdmissionOwnerProof terminal)
+      throws Exception {
+    var request = fixture.holdRequest();
+    var topology =
+        ownerTransaction()
+            .execute(status ->
+                fixture
+                    .lifecycleRepository()
+                    .readFixturePlacementTopologyInOwnerTransaction(
+                        fixture.lifecycleRequest(), request.activeLifecycleEpoch()))
+            .orElseThrow();
+    byte[] lifecycle = topology.lifecycle().canonicalBytes();
+    var json = objectMapper.createObjectNode();
+    json.put("schema", "world-canonical-initial-player-location-request/v3");
+    json.put("canonicalTenantId", request.canonicalTenantId().toString());
+    json.put("playableStateNamespaceId", request.playableStateNamespaceId().toString());
+    json.put("canonicalGameInstanceId", request.canonicalGameInstanceId().toString());
+    json.put("canonicalAccountId", UUID.randomUUID().toString());
+    json.put("characterId", UUID.randomUUID().toString());
+    json.put("entityAssignmentOperationId", UUID.randomUUID().toString());
+    json.put("entityAssignmentDigest", "b".repeat(64));
+    json.put("realmId", request.realmId().toString());
+    json.put("worldSlug", request.worldSlug());
+    json.put("playableStateScope", request.playableStateScope());
+    json.put("initialAdmissionHoldId", hold.holdId().toString());
+    json.put("initialAdmissionHoldFence", hold.holdFence().toString());
+    json.put("initialAdmissionOrigin", request.initialAdmissionOrigin().name());
+    json.put("initialAdmissionRequestId", request.initialAdmissionRequestId());
+    json.put("initialAdmissionRequestDigest", request.initialAdmissionRequestDigest());
+    json.put("catalogRevision", Long.toString(request.expectedCatalogRevision()));
+    json.put("initialAdmissionOwnerProofId", request.initialAdmissionRequestId());
+    json.put(
+        "initialAdmissionOwnerProofDigest", terminal.proofDigest().substring("sha256:".length()));
+    json.put("pointerAuditId", Long.toString(terminal.auditEventId()));
+    json.put("pointerVersion", Long.toString(terminal.committedPointerVersion()));
+    var seal = json.putObject("fixturePolicySeal");
+    seal.put(
+        "operationUuid", fixture.association().runOwnedFixture().fixtureOperationId().toString());
+    seal.put("evidenceDigest", fixture.association().runOwnedFixture().fixtureProvenanceDigest());
+    var room = json.putObject("fixtureInitialRoom");
+    room.put("worldInstanceId", Long.toString(topology.worldInstanceId()));
+    room.put("roomTemplateId", topology.roomTemplateId().toString());
+    room.put("roomRowId", Long.toString(topology.roomRowId()));
+    room.put("runtimeRoomInstanceId", Long.toString(topology.runtimeRoomInstanceId()));
+    room.put("canonicalRegionId", topology.canonicalRegionId().toString());
+    room.put("operationalRegionId", topology.operationalRegionId().toString());
+    json.set("activeLifecycleEvidence", objectMapper.readTree(lifecycle));
+
+    var placements =
+        new WorldCanonicalInitialPlayerLocationRepository(
+            dsl, transactionManager, fixture.lifecycleRepository());
+    var original = fixturePlacementRequest(json, UUID.randomUUID(), lifecycle);
+    var applied = placements.store(original);
+    assertThat(applied.outcome())
+        .isEqualTo(WorldCanonicalInitialPlayerLocationRepository.Outcome.APPLIED);
+    return new FixturePlacement(placements, json, lifecycle, original, applied);
+  }
+
+  private WorldCanonicalInitialPlayerLocationRepository.Request fixturePlacementRequest(
+      ObjectNode json, UUID operation, byte[] lifecycle) throws Exception {
+    json.put("operationId", operation.toString());
+    byte[] canonical = Rfc8785CanonicalJson.canonicalizeUtf8(objectMapper.writeValueAsString(json));
+    String digest =
+        "sha256:"
+            + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(canonical));
+    return new WorldCanonicalInitialPlayerLocationRepository.Request(
+        operation, digest, canonical, lifecycle);
+  }
+
+  @Test
   void scheduledFixtureReconcilerReachesRetainedPendingHoldsBeyondTheFirstPage() throws Exception {
     // The actual repository's bounded scan has eight rows per page. Retain nine independently
     // prepared, ACTIVE fixture instances and their own exact holds, without forged SQL rows.
@@ -1944,6 +2403,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   }
 
   private PreparedFixtureHold prepareActiveFixtureHold() throws Exception {
+    return prepareActiveFixtureHold(false);
+  }
+
+  private PreparedFixtureHold prepareActiveFixtureHold(boolean installedFirstOpen)
+      throws Exception {
     var evidence = controlledEvidence();
     var service = nativeService(evidence);
     assertThat(prepareWithInstallation(service, evidence).status()).isEqualTo("PREPARING");
@@ -1963,7 +2427,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             identity.canonicalGameInstanceId(),
             association.canonicalVersionId(),
             2L,
-            "fixture-initial-admission-1",
+            installedFirstOpen
+                ? "run-owned-fixture-" + identity.controlPlaneRequestId()
+                : "fixture-initial-admission-1",
             "a".repeat(64),
             WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER,
             identity.catalogRevision(),
@@ -2067,11 +2533,18 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                             association.worldPrivateKeys().versionId())
                         .get(0, Boolean.class)))
         .isFalse();
-    for (String table :
+    record RawInsertRefusal(String table, String sqlState, String reason) {}
+    for (var refusal :
         List.of(
-            "world_canonical_initial_player_location_operation",
-            "character_location",
-            "world_canonical_player_admission_hold"))
+            new RawInsertRefusal(
+                "world_canonical_initial_player_location_operation",
+                "23514",
+                "Initial-location request must be a closed object"),
+            new RawInsertRefusal("character_location", "P0002", "query returned no rows"),
+            new RawInsertRefusal(
+                "world_canonical_player_admission_hold",
+                "23514",
+                "Run-owned fixture World player-admission holds are disabled")))
       for (boolean omitCanonical : List.of(false, true)) {
         Map<String, Object> selectors = new LinkedHashMap<>();
         selectors.put("world_instance_id", omitCanonical ? id : null);
@@ -2082,13 +2555,13 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             () ->
                 dsl.execute(
                     "INSERT INTO "
-                        + DSL.name(table)
+                        + DSL.name(refusal.table())
                         + " SELECT (jsonb_populate_record(NULL::"
-                        + DSL.name(table)
+                        + DSL.name(refusal.table())
                         + ", ?::jsonb)).*",
                     json(selectors)),
-            "23514",
-            "disabled");
+            refusal.sqlState(),
+            refusal.reason());
       }
     for (boolean omitCanonical : List.of(false, true)) {
       Map<String, Object> selectors = new LinkedHashMap<>();
@@ -2935,6 +3408,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1070.5");
     versions.add("1070.6");
     versions.add("1070.7");
+    versions.add("1070.8");
+    versions.add("1070.9");
+    versions.add("1070.10");
     versions.add("1071");
     versions.add("1072");
     return List.copyOf(versions);
@@ -3037,21 +3513,22 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         () -> RunOwnedWorldFixtureLifecycleTestFactory.prepare(service, evidence));
   }
 
-  private WorldRuntimeInstallationRegistry registerControlledInstallation() {
+  private WorldRuntimeInstallationRegistry registerControlledInstallation(
+      boolean placementAwareCleanup) {
+    return registerControlledInstallation(placementAwareCleanup, false);
+  }
+
+  private WorldRuntimeInstallationRegistry registerControlledInstallation(
+      boolean placementAwareCleanup, boolean controlledKindShape) {
     String schema = dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
     var artifact = objectMapper.createObjectNode();
     artifact.put("schema", "firemud-runtime-installation-inventory/v1");
-    artifact.put(
-        "artifactId",
-        UUID.nameUUIDFromBytes((schema + ":synthetic-artifact").getBytes(StandardCharsets.UTF_8))
-            .toString());
-    artifact.put(
-        "installationId",
-        UUID.nameUUIDFromBytes(
-                (schema + ":synthetic-installation").getBytes(StandardCharsets.UTF_8))
-            .toString());
+    artifact.put("artifactId", UUID.randomUUID().toString());
+    artifact.put("installationId", UUID.randomUUID().toString());
     artifact.put("environment", "local-dev");
-    artifact.put("generation", "synthetic-fixture-installation-v1");
+    artifact.put(
+        "generation",
+        controlledKindShape ? "firemud-play-abcdef12" : "synthetic-fixture-installation-v1");
     artifact.put("clusterUid", "synthetic-cluster");
     artifact.put("namespaceUid", "synthetic-namespace");
     artifact.put("namespace", "dev");
@@ -3059,7 +3536,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     artifact.put("renderedManifestDigest", "sha256:" + "a".repeat(64));
     artifact.put("declarationsDigest", "sha256:" + "b".repeat(64));
     var executor = artifact.putObject("executor");
-    executor.put("identity", "synthetic-world-fixed-preset-fixture/v1");
+    executor.put(
+        "identity",
+        controlledKindShape
+            ? "local-kind-fixture-owner/v1"
+            : "synthetic-world-fixed-preset-fixture/v1");
     executor.put("versionDigest", "sha256:" + "c".repeat(64));
     var bindings = artifact.putObject("inputBindings");
     for (String category :
@@ -3069,7 +3550,44 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             "mountedResources",
             "secretContracts",
             "externalBindings")) bindings.putArray(category);
-    var member = artifact.putArray("members").addObject();
+    var members = artifact.putArray("members");
+    if (controlledKindShape) {
+      // Stipulated Game Session installation catalog; this test exercises World SQL,
+      // not remote catalog authentication or a live Kind deployment.
+      var gs = members.addObject();
+      gs.put("workloadApiVersion", "v1");
+      gs.put("workloadKind", "Pod");
+      gs.put("workloadNamespace", "dev");
+      gs.put("workloadName", "game-session-service");
+      gs.put("containerKind", "APPLICATION");
+      gs.put("containerName", "game-session-service");
+      gs.put("image", "registry.example/synthetic/gs@sha256:" + "e".repeat(64));
+      gs.put("ownerId", "game-session-service");
+      gs.put("ownership", "RUNTIME_OWNER");
+      var gsSource = gs.putArray("catalogSources").addObject();
+      gsSource.put("sourceId", "controlled-gs-sql");
+      gsSource.put("contract", "game-session-runtime-family-catalog/v1");
+      gsSource.put("epoch", "1");
+      gsSource.put("digest", "sha256:" + "f".repeat(64));
+      var gsFamilies = gs.putArray("families");
+      for (String name :
+          List.of(
+              "game_instances",
+              "game_session_canonical_realm_catalog",
+              "gameplay_admission_pointer",
+              "gameplay_tenant_shared_playable_state_namespace")) {
+        var family = gsFamilies.addObject();
+        family.put("familyId", name);
+        family.put("catalogSourceId", "controlled-gs-sql");
+        family.put("replacementClass", name.equals("game_instances") ? "S3" : "S1");
+        var cleanup = family.putObject("cleanupContract");
+        cleanup.put("operation", "gs-cleanup-run-owned-first-open/v1");
+        cleanup.put("requestIdentity", "world-runtime-termination-snapshot/v1");
+        cleanup.put("acknowledgement", "gs-run-owned-first-open-cleanup-ack/v1");
+        cleanup.put("retention", "gs-run-owned-first-open-retain-namespace-and-history/v1");
+      }
+    }
+    var member = members.addObject();
     member.put("workloadApiVersion", "v1");
     member.put("workloadKind", "Pod");
     member.put("workloadNamespace", "dev");
@@ -3088,22 +3606,32 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     source.put("epoch", latestCatalog.get("catalog_epoch", Long.class).toString());
     source.put("digest", latestCatalog.get("catalog_digest", String.class));
     var families = member.putArray("families");
-    for (String name :
+    List<String> names = new ArrayList<>();
+    if (placementAwareCleanup) {
+      names.add("character_location");
+    }
+    names.addAll(
         List.of(
             "region_instance",
             "room_instance",
             "room_instance_exit",
             "world_instance",
-            "zone_instance")) {
+            "zone_instance"));
+    String contractVersion = placementAwareCleanup ? "v2" : "v1";
+    for (String name : names) {
       var family = families.addObject();
       family.put("familyId", name);
       family.put("catalogSourceId", "synthetic-world-sql");
       family.put("replacementClass", "S3");
       var cleanup = family.putObject("cleanupContract");
-      cleanup.put("operation", "world-cleanup-run-owned-fixed-preset/v1");
+      cleanup.put("operation", "world-cleanup-run-owned-fixed-preset/" + contractVersion);
       cleanup.put("requestIdentity", "world-runtime-termination-snapshot/v1");
-      cleanup.put("acknowledgement", "world-run-owned-fixed-preset-cleanup-ack/v1");
-      cleanup.put("retention", "world-run-owned-fixed-preset-retain-provenance/v1");
+      cleanup.put("acknowledgement", "world-run-owned-fixed-preset-cleanup-ack/" + contractVersion);
+      cleanup.put(
+          "retention",
+          placementAwareCleanup
+              ? "world-run-owned-fixed-preset-retain-fenced-placement/v2"
+              : "world-run-owned-fixed-preset-retain-provenance/v1");
     }
     byte[] exact = objectMapper.writeValueAsBytes(artifact);
     var registry =

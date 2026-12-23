@@ -3,6 +3,7 @@ package net.firedevops.firemud.entitymanagement;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -21,6 +22,12 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.account.RuntimeAccountIdentityEvidence;
 import net.firedevops.firemud.common.entity.sourceintake.EntityEmptySelectedSourceIntakeReceipt;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec;
+import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireTestData;
+import net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence;
+import net.firedevops.firemud.common.world.CanonicalGameplayRunOwnedFixtureSourceEvidence;
+import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
+import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
 import net.firedevops.firemud.entitymanagement.repository.ActorActiveConditionRepository;
 import net.firedevops.firemud.entitymanagement.repository.ActorResourceStateRepository;
 import net.firedevops.firemud.entitymanagement.repository.CharacterEquipmentRepository;
@@ -121,6 +128,242 @@ class PreseededActorAssignmentIntegrationTest {
     tenantUuid = UUID.randomUUID();
     realmUuid = UUID.randomUUID();
     namespaceUuid = UUID.randomUUID();
+  }
+
+  @Test
+  void postgresFixtureAssignmentCommitsSeparateProvenanceAndImmutableRuntimeProjection() {
+    // Controlled disposable owner wire fixture only. This test exercises the
+    // real repository, migrations and transaction, not live fixture authority.
+    var source = fixtureAssignmentSource();
+    var route = source.request();
+    var evidence =
+        new PreseededActorAssignmentOwnerEvidence(
+            assignmentUuid,
+            accountUuid,
+            PreseededActorAssignmentOwnerEvidence.Eligibility.ELIGIBLE,
+            Instant.parse("2026-10-04T00:00:00Z"),
+            9L,
+            "1".repeat(64),
+            route.canonicalTenantUuid(),
+            route.realmUuid(),
+            route.worldSlug(),
+            route.realmSlug(),
+            route.canonicalGameInstanceUuid().toString(),
+            route.expectedCatalogRevision(),
+            route.canonicalVersionUuid(),
+            source.fixturePolicySealEvidenceDigest().substring(7),
+            route.playableStateNamespaceUuid(),
+            PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED,
+            PreseededActorAssignmentOwnerEvidence.PublishedEntryPolicy.PRESEEDED_ONLY,
+            PreseededActorAssignmentOwnerEvidence.AccountPurpose.PRESEEDED_ACTOR_STAGING,
+            PreseededActorAssignmentOwnerEvidence.AccountCurrentness.CURRENT_AT_REVALIDATION,
+            "3".repeat(64),
+            null,
+            null,
+            source);
+    var target =
+        new PreseededActorAssignmentExpectedTarget(
+            evidence.canonicalTenantUuid(),
+            evidence.realmUuid(),
+            evidence.worldSlug(),
+            evidence.realmSlug(),
+            evidence.gameInstanceId(),
+            evidence.catalogRevision(),
+            evidence.canonicalVersionUuid(),
+            evidence.frozenPolicyDigest(),
+            evidence.playableStateNamespaceId(),
+            null,
+            evidence.playableStateScope(),
+            evidence.fixturePolicySeal());
+    var request =
+        new PreseededActorAssignmentRequest(
+            assignmentUuid,
+            accountUuid,
+            new PreseededActorCorePayload(
+                PreseededActorCorePayload.ActorKind.PLAYER, "Fixture Actor"),
+            target);
+
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT character_maximum_length FROM information_schema.columns WHERE table_schema=current_schema() "
+                    + "AND table_name='entity_preseeded_actor_assignment_operations' "
+                    + "AND column_name='publication_evidence_format'",
+                Integer.class))
+        .isEqualTo(24);
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                    + "WHERE conrelid='entity_preseeded_actor_assignment_operations'::regclass "
+                    + "AND conname='ck_entity_preseeded_assignment_publication_evidence' AND convalidated",
+                String.class))
+        .contains("RUN_OWNED_FIXTURE");
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT pg_get_functiondef(tgfoid) FROM pg_trigger "
+                    + "WHERE tgrelid='entity_preseeded_actor_assignment_operations'::regclass "
+                    + "AND tgname='trg_entity_preseeded_assignment_current_publication' AND tgenabled='O'",
+                String.class))
+        .contains("RUN_OWNED_FIXTURE");
+
+    var assigned =
+        characterRepository.assignPreseededActor(
+            request,
+            evidence,
+            accountIdentity(assignmentUuid, accountUuid),
+            request.mutationIntentDigest());
+    assertThat(assigned.outcome()).isEqualTo(PreseededActorAssignmentResult.Outcome.ASSIGNED);
+    var selector =
+        new PreseededActorAssignmentReceiptRequest(
+            assignmentUuid, accountUuid, assigned.characterUuid(), assigned.intentDigest(), target);
+    var receipt = characterRepository.readPreseededActorAssignmentReceipt(selector).orElseThrow();
+    var reference = characterRepository.readPreseededActorRuntimeReference(selector).orElseThrow();
+    assertThat(receipt.fixtureSource()).isEqualTo(source);
+    assertThat(receipt.publishedOwnerProofDigest()).isNull();
+    assertThat(receipt.fixtureGameSessionOwnerProofDigest())
+        .isEqualTo(source.gameSessionOwnerProof().proofDigest());
+    assertThat(reference.runtimeEntityId().value()).isPositive();
+    assertThat(reference.projectionGeneration()).isEqualTo(1L);
+    assertThat(reference.projectionFence()).isEqualTo(1L);
+    assertThat(reference.assignmentReceipt()).isEqualTo(receipt);
+    var operation =
+        jdbcTemplate.queryForMap(
+            "SELECT status,completed_at,publication_evidence_format,published_version_id,"
+                + "published_version_number,canonical_version_uuid,published_owner_proof_digest,"
+                + "published_release_bundle_ref,fixture_source_bytes,fixture_owner_proof_digest FROM "
+                + "entity_preseeded_actor_assignment_operations WHERE assignment_uuid=?",
+            assignmentUuid);
+    assertThat(operation.get("status")).isEqualTo("ASSIGNED");
+    assertThat(operation.get("completed_at")).isNotNull();
+    assertThat(operation.get("publication_evidence_format")).isEqualTo("RUN_OWNED_FIXTURE");
+    assertThat(operation.get("published_version_id")).isNull();
+    assertThat(operation.get("published_version_number")).isNull();
+    assertThat(operation.get("canonical_version_uuid")).isEqualTo(route.canonicalVersionUuid());
+    assertThat(operation.get("published_owner_proof_digest")).isNull();
+    assertThat(operation.get("published_release_bundle_ref")).isNull();
+    assertThat((byte[]) operation.get("fixture_source_bytes")).isEqualTo(source.canonicalBytes());
+    assertThat(operation.get("fixture_owner_proof_digest"))
+        .isEqualTo(source.gameSessionOwnerProof().proofDigest());
+    var projection =
+        jdbcTemplate.queryForMap(
+            "SELECT runtime_entity_id,published_owner_proof_digest,fixture_owner_proof_digest,projection_state "
+                + "FROM entity_preseeded_actor_runtime_projections WHERE assignment_uuid=?",
+            assignmentUuid);
+    assertThat(projection.get("runtime_entity_id")).isEqualTo(reference.runtimeEntityId().value());
+    assertThat(projection.get("published_owner_proof_digest")).isNull();
+    assertThat(projection.get("fixture_owner_proof_digest"))
+        .isEqualTo(source.gameSessionOwnerProof().proofDigest());
+    assertThat(projection.get("projection_state")).isEqualTo("CURRENT");
+
+    // Retry the exact original; no second runtime identity or changed receipt.
+    assertThat(
+            characterRepository.assignPreseededActor(
+                request,
+                evidence,
+                accountIdentity(assignmentUuid, accountUuid),
+                request.mutationIntentDigest()))
+        .isEqualTo(assigned);
+    assertThat(characterRepository.readPreseededActorRuntimeReference(selector))
+        .contains(reference);
+    assertThat(
+            jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM entity_preseeded_actor_runtime_projections WHERE assignment_uuid=?",
+                Integer.class,
+                assignmentUuid))
+        .isEqualTo(1);
+    assertThatThrownBy(() ->
+            jdbcTemplate.update(
+                "UPDATE entity_preseeded_actor_assignment_operations SET fixture_source_bytes=? WHERE assignment_uuid=?",
+                new byte[] {1, 2, 3},
+                assignmentUuid))
+        .isInstanceOf(DataAccessException.class);
+    assertThatThrownBy(() ->
+            jdbcTemplate.update(
+                "UPDATE entity_preseeded_actor_assignment_operations SET fixture_owner_proof_digest=? WHERE assignment_uuid=?",
+                "sha256:" + "c".repeat(64),
+                assignmentUuid))
+        .isInstanceOf(DataAccessException.class);
+    assertThatThrownBy(() ->
+            jdbcTemplate.update(
+                "UPDATE entity_preseeded_actor_runtime_projections SET fixture_owner_proof_digest=? WHERE assignment_uuid=?",
+                "sha256:" + "c".repeat(64),
+                assignmentUuid))
+        .isInstanceOf(DataAccessException.class);
+    assertThat(characterRepository.readPreseededActorAssignmentReceipt(selector)).contains(receipt);
+    assertThat(characterRepository.readPreseededActorRuntimeReference(selector))
+        .contains(reference);
+  }
+
+  private CanonicalGameplayRunOwnedFixtureSourceEvidence fixtureAssignmentSource() {
+    var capability =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseCapability(
+            RunOwnedInitialAdmissionFixtureWireTestData.validCapabilityJson()
+                .getBytes(StandardCharsets.UTF_8));
+    var source =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
+            RunOwnedInitialAdmissionFixtureWireTestData.validSourceReceiptJson()
+                .getBytes(StandardCharsets.UTF_8),
+            capability);
+    var policyBytes =
+        RunOwnedInitialAdmissionFixtureWireCodec.fixturePolicyRequestBytes(
+            capability,
+            source.creationEvidence(),
+            source.sourceEvidence(),
+            source.launchReadEvidence());
+    UUID instance = UUID.randomUUID();
+    UUID version =
+        UUID.fromString(
+            source.launchReadEvidence().publishedReleaseBundle().getCanonicalVersionId());
+    var route =
+        new CanonicalGameplayRosterOwnerReadEvidence.Request(
+            assignmentUuid,
+            accountUuid,
+            source.sourceEvidence().targetNamespace(),
+            source.sourceEvidence().canonicalTenantId(),
+            capability.worldSlug(),
+            realmUuid,
+            capability.realmSlug(),
+            namespaceUuid,
+            "SHARED",
+            instance,
+            version,
+            1L,
+            73L,
+            82L);
+    var holdRequest =
+        new WorldCanonicalInitialAdmissionHold.Request(
+            route.targetNamespace(),
+            route.canonicalTenantUuid(),
+            route.worldSlug(),
+            route.realmUuid(),
+            route.playableStateNamespaceUuid(),
+            route.playableStateScope(),
+            route.canonicalGameInstanceUuid(),
+            route.canonicalVersionUuid(),
+            82L,
+            "fixture-first-open",
+            "a".repeat(64),
+            WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER,
+            1L,
+            null);
+    var proof =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            new WorldCanonicalInitialAdmissionHold.HoldIdentity(
+                holdRequest, UUID.randomUUID(), UUID.randomUUID()),
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            73L,
+            91L,
+            "sha256:" + "b".repeat(64),
+            false,
+            Instant.parse("2026-10-08T03:04:05Z"));
+    var seal = source.fixturePolicySeal();
+    return new CanonicalGameplayRunOwnedFixtureSourceEvidence(
+        route,
+        "1".repeat(64),
+        proof,
+        policyBytes,
+        seal.operationId(),
+        seal.requestDigest(),
+        seal.evidenceDigest());
   }
 
   @Test
@@ -758,10 +1001,22 @@ class PreseededActorAssignmentIntegrationTest {
               Map.entry("entity_playable_state_namespace_scopes", "tenant_uuid"),
               Map.entry("characters", "tenant_uuid"),
               Map.entry("entity_preseeded_actor_assignment_operations", "tenant_uuid"))) {
+        String columns =
+            retained
+                .fetchSingle(
+                    "SELECT string_agg(quote_ident(column_name), ',' ORDER BY ordinal_position) "
+                        + "FROM information_schema.columns WHERE table_schema = current_schema() "
+                        + "AND table_name = ?",
+                    table.getKey())
+                .get(0, String.class);
         retained.execute(
             "INSERT INTO "
                 + table.getKey()
-                + " SELECT * FROM \""
+                + " ("
+                + columns
+                + ") SELECT "
+                + columns
+                + " FROM \""
                 + sourceSchema
                 + "\"."
                 + table.getKey()
@@ -780,9 +1035,6 @@ class PreseededActorAssignmentIntegrationTest {
                   "SELECT to_jsonb(a)::text AS image FROM entity_preseeded_actor_assignment_operations a WHERE assignment_uuid = ?",
                   assignmentUuid)
               .get("image", String.class);
-      var repository = new CharacterRepository(DSL.using(connection, SQLDialect.POSTGRES));
-      assertThat(repository.readPreseededActorAssignmentReceipt(selector))
-          .contains(originalReceipt);
     }
     var originalHistory = appliedMigrationHistory(schema);
     migrationFlyway(schema).load().migrate();
@@ -792,7 +1044,7 @@ class PreseededActorAssignmentIntegrationTest {
       var dsl = DSL.using(connection, SQLDialect.POSTGRES);
       assertThat(
               dsl.fetchSingle(
-                      "SELECT to_jsonb(a)::text AS image FROM entity_preseeded_actor_assignment_operations a WHERE assignment_uuid = ?",
+                      "SELECT (to_jsonb(a) - 'fixture_source_bytes' - 'fixture_owner_proof_digest')::text AS image FROM entity_preseeded_actor_assignment_operations a WHERE assignment_uuid = ?",
                       assignmentUuid)
                   .get("image", String.class))
           .isEqualTo(retainedAssignment);

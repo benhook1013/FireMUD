@@ -678,17 +678,27 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 coordinate=bind_coordination,
                 held_login_storage=True,
                 issuer_backing=backing,
+                include_actor_placement=os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true",
                 after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
             )
     finally:
         if terminal_receipt.is_file():
-            complete_cleanup(root, live_scope=scope)
-            if before_open is not None:
-                print(
-                    "Unqualified installed before-first-OPEN diagnostic: "
-                    + json.dumps({**before_open, "fixture": scope.name, "cleanup": "authenticated"}, sort_keys=True),
-                    file=sys.stderr,
-                )
+            active_failure = sys.exc_info()[0] is not None
+            try:
+                complete_cleanup(root, live_scope=scope)
+            except PlacementCleanupPending:
+                # Preserve backing for independent owner proof/recovery. Do not mask the
+                # original placement verification failure with a cleanup-only failure.
+                print("Installed World placement cleanup proof pending; retaining exact backing.", file=sys.stderr)
+                if not active_failure:
+                    raise
+            else:
+                if before_open is not None:
+                    print(
+                        "Unqualified installed before-first-OPEN diagnostic: "
+                        + json.dumps({**before_open, "fixture": scope.name, "cleanup": "authenticated"}, sort_keys=True),
+                        file=sys.stderr,
+                    )
 
 
 def read_cleanup_record(path):
@@ -723,7 +733,11 @@ def publish_cleanup_record(path, record):
         os.close(directory)
 
 
-def cleanup_owner(root):
+class PlacementCleanupPending(ValueError):
+    """Logical termination is retained but physical disposal is not yet authorized."""
+
+
+def cleanup_owner(root, *, allow_legacy_disposed_verification=False):
     directory = root.lstat()
     if (
         root.resolve() != root
@@ -743,7 +757,7 @@ def cleanup_owner(root):
         or scope["node"] != scope["cluster"] + "-control-plane"
         or not re.fullmatch(r"[0-9a-f]{64}", scope["containerId"])
         or set(opened) != fields
-        or set(terminal) != fields
+        or set(terminal) not in (fields, fields | {"placementCleanupRequired"})
         or opened["fixture"] != scope["cluster"]
         or terminal["fixture"] != scope["cluster"]
         or opened["outcome"] != "committed"
@@ -758,6 +772,21 @@ def cleanup_owner(root):
         or scope["nodeUid"] == scope["namespaceUid"]
     ):
         raise ValueError("Installed Smoke lost its exact authenticated termination or owner scope")
+    required = terminal.get("placementCleanupRequired")
+    # A legacy receipt does not establish whether placement proof was required.
+    # Only read-only verification of already-retained completed disposal may proceed.
+    if type(required) is not bool and not (allow_legacy_disposed_verification and set(terminal) == fields):
+        raise PlacementCleanupPending("Installed Smoke lacks the retained placement cleanup requirement")
+    if required:
+        try:
+            placement = read_cleanup_record(root / "first-open-placement-cleanup-receipt.json")
+        except (OSError, ValueError, TypeError):
+            raise PlacementCleanupPending("Installed Smoke placement cleanup proof is pending") from None
+        if placement != {
+            "operation": terminal["operation"], "artifactDigest": terminal["artifactDigest"],
+            "fixture": terminal["fixture"], "outcome": "verified",
+        }:
+            raise PlacementCleanupPending("Installed Smoke placement cleanup proof differs from its termination")
     return {"scope": scope, "firstOpen": opened, "world": terminal}
 
 
@@ -806,9 +835,10 @@ def complete_cleanup(root, *, live_scope=None):
 
 
 def verify_cleanup(root):
+    """Verify retained physical disposal, never infer missing legacy placement proof."""
     from kind_smoke_scope import verify_smoke_scope_disposed
 
-    owner = cleanup_owner(root)
+    owner = cleanup_owner(root, allow_legacy_disposed_verification=True)
     intent = read_cleanup_record(root / "smoke-cleanup-intent.json")
     receipt = read_cleanup_record(root / "smoke-cleanup-receipt.json")
     if receipt != cleanup_receipt(owner):

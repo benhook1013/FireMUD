@@ -239,6 +239,91 @@ class CanonicalInitialPlayerLocationGrpcCodecTest {
   }
 
   @Test
+  void fixtureSchemaThreeRetainedAppliedAndConflictKeepExactAssignmentAndSeal() {
+    var seal =
+        net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal
+            .newBuilder()
+            .setOperationUuid(OPERATION.toString())
+            .setEvidenceDigest("sha256:" + target().getFrozenPolicyDigest())
+            .build();
+    var fixture =
+        request().toBuilder()
+            .setSchemaVersion(3)
+            .setExpectedTarget(
+                target().toBuilder().clearPublishedReleaseBundleRef().setFixturePolicySeal(seal))
+            .build();
+    var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRequest(fixture);
+    var start = new RoomTemplateRef(TENANT, VERSION, uuid("12121212-1212-4212-8212-121212121212"));
+    var applied =
+        new Result(
+            Outcome.APPLIED,
+            null,
+            start,
+            917L,
+            new byte[] {1},
+            "sha256:" + "a".repeat(64),
+            new byte[] {2},
+            "sha256:" + "b".repeat(64),
+            true);
+    var conflict =
+        new Result(
+            Outcome.CONFLICT,
+            "CHARACTER_ALREADY_PLACED",
+            null,
+            null,
+            new byte[] {1},
+            "sha256:" + "a".repeat(64),
+            new byte[] {3},
+            "sha256:" + "c".repeat(64),
+            true);
+
+    var appliedResponse = CanonicalInitialPlayerLocationGrpcCodec.toResponse(selection, applied);
+    var conflictResponse = CanonicalInitialPlayerLocationGrpcCodec.toResponse(selection, conflict);
+    for (var response : java.util.List.of(appliedResponse, conflictResponse)) {
+      assertThat(response.getSchemaVersion()).isEqualTo(3);
+      assertThat(response.getFixturePolicySeal()).isEqualTo(seal);
+      assertThat(response.getPlacementOperationUuid()).isEqualTo(OPERATION.toString());
+      assertThat(response.getAssignmentUuid()).isEqualTo(ASSIGNMENT.toString());
+      assertThat(response.getAssignmentIntentDigest())
+          .isEqualTo(fixture.getAssignmentIntentDigest());
+      assertThat(response.getRequestDigest()).isEqualTo(applied.requestDigest());
+    }
+    assertThat(appliedResponse.getOutcome())
+        .isEqualTo(
+            CanonicalInitialPlayerLocationOutcome
+                .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_APPLIED);
+    assertThat(appliedResponse.hasStartLocation()).isTrue();
+    assertThat(appliedResponse.getPrivateRuntimeRoomKey()).isEqualTo("917");
+    assertThat(appliedResponse.getConflictCode()).isEmpty();
+    assertThat(appliedResponse.getResultDigest()).isEqualTo(applied.resultDigest());
+    assertThat(conflictResponse.getOutcome())
+        .isEqualTo(
+            CanonicalInitialPlayerLocationOutcome
+                .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_CONFLICT);
+    assertThat(conflictResponse.hasStartLocation()).isFalse();
+    assertThat(conflictResponse.getPrivateRuntimeRoomKey()).isEmpty();
+    assertThat(conflictResponse.getConflictCode()).isEqualTo("CHARACTER_ALREADY_PLACED");
+    assertThat(conflictResponse.getResultDigest()).isEqualTo(conflict.resultDigest());
+    // Exact retained result encoding is deterministic, not a second placement.
+    assertThat(
+            CanonicalInitialPlayerLocationGrpcCodec.toResponse(
+                CanonicalInitialPlayerLocationGrpcCodec.fromRequest(fixture), applied))
+        .isEqualTo(appliedResponse);
+    assertThat(
+            CanonicalInitialPlayerLocationGrpcCodec.toResponse(
+                CanonicalInitialPlayerLocationGrpcCodec.fromRequest(fixture), conflict))
+        .isEqualTo(conflictResponse);
+    assertInvalid(fixture.toBuilder().setSchemaVersion(1).build());
+    assertInvalid(
+        fixture.toBuilder()
+            .setExpectedTarget(
+                fixture.getExpectedTarget().toBuilder()
+                    .setFixturePolicySeal(
+                        seal.toBuilder().setEvidenceDigest("sha256:" + "e".repeat(64))))
+            .build());
+  }
+
+  @Test
   void emitsFreshRegionConsequenceOutsideTheImmutablePlacementResult() {
     var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request());
     var start = new RoomTemplateRef(TENANT, VERSION, uuid("12121212-1212-4212-8212-121212121212"));
