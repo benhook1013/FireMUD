@@ -80,12 +80,13 @@ _COLUMN_GRANTS = {
 }
 
 
-def _grants(role, table_select, column_grants, sequence_usage=()):
+def _grants(role, table_select, column_grants, sequence_usage=(), function_execute=()):
     return "\n".join((
         f"GRANT CONNECT ON DATABASE {SCHEMA} TO {role};",
         f"GRANT USAGE ON SCHEMA {SCHEMA} TO {role};",
         *(f"GRANT SELECT ON {SCHEMA}.{table} TO {role};" for table in table_select),
         *(f"GRANT USAGE ON SEQUENCE {SCHEMA}.{sequence} TO {role};" for sequence in sequence_usage),
+        *(f"GRANT EXECUTE ON FUNCTION {SCHEMA}.{function} TO {role};" for function in function_execute),
         *(
             f"GRANT {privilege} ({', '.join(columns)}) ON {SCHEMA}.{table} TO {role};"
             for privilege, tables in column_grants.items()
@@ -94,7 +95,7 @@ def _grants(role, table_select, column_grants, sequence_usage=()):
     ))
 
 
-def _role_readback(role, table_select, column_grants, sequence_usage=()):
+def _role_readback(role, table_select, column_grants, sequence_usage=(), function_execute=()):
     table_select_values = ", ".join(f"('{table}')" for table in table_select)
     column_grant_values = ",\n    ".join(
         f"('{table}', '{column}', '{privilege}')"
@@ -106,9 +107,14 @@ def _role_readback(role, table_select, column_grants, sequence_usage=()):
         "VALUES " + ", ".join(f"('{sequence}')" for sequence in sequence_usage)
         if sequence_usage else "SELECT NULL::text WHERE false"
     )
+    function_execute_query = (
+        "VALUES " + ", ".join(f"('{SCHEMA}.{function}')" for function in function_execute)
+        if function_execute else "SELECT NULL::text WHERE false"
+    )
     return f"""
 WITH table_select(table_name) AS (VALUES {table_select_values}),
 sequence_usage(sequence_name) AS ({sequence_usage_query}),
+function_execute(signature) AS ({function_execute_query}),
 column_grants(table_name, column_name, privilege) AS (VALUES
     {column_grant_values}
 ), relations AS (
@@ -135,6 +141,12 @@ SELECT current_database() = '{SCHEMA}' AND current_user = '{role}' AND session_u
         SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
         WHERE n.nspname IN ('{SCHEMA}', 'game_session_first_open_fixture', 'public')
           AND (p.proowner = r.oid OR (p.prosecdef AND has_function_privilege(p.oid, 'EXECUTE')))
+    )
+    AND NOT EXISTS (
+        SELECT FROM function_execute f LEFT JOIN pg_proc p ON p.oid = to_regprocedure(f.signature)
+        WHERE p.oid IS NULL OR p.prosecdef OR p.provolatile <> 'i'
+          OR NOT has_function_privilege(p.oid, 'EXECUTE')
+          OR has_function_privilege(p.oid, 'EXECUTE WITH GRANT OPTION')
     )
     AND NOT EXISTS (
         SELECT FROM table_select s LEFT JOIN relations t ON t.relname = s.table_name
@@ -188,6 +200,7 @@ def provision_initial_account_storage(scope):
 
 def provision_pinned_game_session_storage(
     scope, *, role, password_path, receipt_path, table_select, column_grants, sequence_usage=(),
+    function_execute=(),
 ):
     """Install an enumerated disposable SQL role and verify its effective privileges as that role."""
     from kind_smoke_legacy_migration import verify_runtime_migration
@@ -211,7 +224,7 @@ def provision_pinned_game_session_storage(
     run(admin, (
         f"\\set password {password}\nBEGIN;\n"
         f"CREATE ROLE {role} LOGIN NOINHERIT PASSWORD :'password';\n"
-        + _grants(role, table_select, column_grants, sequence_usage) + "\nCOMMIT;\n"
+        + _grants(role, table_select, column_grants, sequence_usage, function_execute) + "\nCOMMIT;\n"
     ))
     scope.check_pod("postgres", installed["podUid"], installed["image"])
 
@@ -219,7 +232,7 @@ def provision_pinned_game_session_storage(
         "sh", "-ceu", 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"',
         "psql", "-h", "127.0.0.1", "-U", role, *options,
     ]
-    boundary_sql = _role_readback(role, table_select, column_grants, sequence_usage)
+    boundary_sql = _role_readback(role, table_select, column_grants, sequence_usage, function_execute)
     boundary = run(authenticated, f"{password}\nBEGIN READ ONLY;\n{boundary_sql}\nCOMMIT;\n")
     require(boundary.strip() == "t", f"{role} exceeded or lacked its disposable privileges")
     scope.check_pod("postgres", installed["podUid"], installed["image"])

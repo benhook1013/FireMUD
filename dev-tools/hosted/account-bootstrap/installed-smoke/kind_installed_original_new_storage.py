@@ -207,6 +207,11 @@ def provision_original_new_storage(scope):
         password_path=PASSWORD,
         receipt_path="game-session/original-new-runtime-role.json",
         table_select=_TABLE_SELECT,
+        # The region bridge CHECK uses the original-actor validator and its immutable helper.
+        function_execute=(
+            "gs_original_actor_origin_valid(uuid,text,jsonb)",
+            "gs_player_created_origin_valid(jsonb)",
+        ),
         column_grants={
             "INSERT": {_PREFIX + name: columns for name, columns in _INSERT.items()},
             "UPDATE": {
