@@ -70,5 +70,82 @@ class SharedBackingTest(unittest.TestCase):
             self.proof()
 
 
+    def test_installed_actor_grant_uses_current_targets_and_exclusive_exact_mode(self):
+        import hashlib
+        import json
+        import os
+        import stat
+        import sys
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from uuid import UUID, uuid5
+
+        with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            import kind_installed_actor_assignment as actor
+
+        operation = "11111111-1111-4111-8111-111111111111"
+        account = "22222222-2222-4222-8222-222222222222"
+        target = {
+            "canonicalTenantUuid": "33333333-3333-4333-8333-333333333333",
+            "realmUuid": "44444444-4444-4444-8444-444444444444",
+            "worldSlug": "demo", "realmSlug": "production",
+            "gameInstanceId": "55555555-5555-4555-8555-555555555555",
+            "catalogRevision": 1,
+            "canonicalVersionUuid": "66666666-6666-4666-8666-666666666666",
+            "frozenPolicyDigest": "a" * 64,
+            "playableStateNamespaceUuid": "77777777-7777-4777-8777-777777777777",
+            "playableStateScope": "PLAYABLE_STATE_SCOPE_SHARED",
+            "fixturePolicySeal": {"operationUuid": operation, "evidenceDigest": "sha256:" + "b" * 64},
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "actor-owner").mkdir(mode=0o700)
+            (root / "keys").mkdir(mode=0o700)
+            (root / "keys/ca.crt").write_text("synthetic CA")
+            scope = SimpleNamespace(root=root, name="synthetic-kind")
+            original = {
+                "schema": "firemud.run-owned-initial-admission-fixture.v1",
+                "operationId": operation, "runId": scope.name, "composeProjectName": scope.name,
+            }
+            (root / "capability.json").write_text(json.dumps(original))
+            destination = root / "actor-owner/capability.json"
+            self.assertFalse(destination.exists())
+            previous_umask = os.umask(0o077)
+            try:
+                with (patch.object(actor, "_read_owner", side_effect=[target, account] * 3) as owner_read,
+                      patch.object(actor.ssl, "PEM_cert_to_DER_cert", return_value=b"synthetic DER")):
+                    grant = actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds)
+                    actual = destination.read_bytes()
+                    self.assertEqual(json.loads(actual), grant)
+                    self.assertEqual(grant["schema"], "firemud.run-owned-preseeded-actor-assignment.v4")
+                    self.assertEqual(grant["action"], "INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT")
+                    self.assertEqual(grant["expectedTarget"], target)
+                    self.assertEqual(grant["canonicalAccountUuid"], account)
+                    self.assertEqual(grant["runId"], scope.name)
+                    self.assertEqual(grant["assignmentUuid"],
+                                     str(uuid5(UUID(operation), f"firemud:installed-preseeded-actor:{account}")))
+                    self.assertEqual(grant["entityServerTrustRootSha256"], hashlib.sha256(b"synthetic DER").hexdigest())
+                    self.assertEqual(stat.S_IMODE(destination.stat().st_mode), 0o444)
+                    self.assertEqual(owner_read.call_args_list[0].args[1], "game_session_service")
+                    self.assertEqual(owner_read.call_args_list[1].args[1], "account_service")
+                    self.assertEqual(owner_read.call_args_list[0].kwargs["operation"], operation)
+                    self.assertEqual(json.loads((root / "capability.json").read_bytes()), original)
+                    with self.assertRaises(FileExistsError):
+                        actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds)
+                    self.assertEqual(destination.read_bytes(), actual)
+                    destination.unlink()
+                    unrelated = root / "unrelated"
+                    unrelated.write_bytes(b"keep")
+                    destination.symlink_to(unrelated)
+                    with self.assertRaises(FileExistsError):
+                        actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds)
+                    self.assertTrue(destination.is_symlink())
+                    self.assertEqual(unrelated.read_bytes(), b"keep")
+            finally:
+                os.umask(previous_umask)
+
+
 if __name__ == "__main__":
     unittest.main()
