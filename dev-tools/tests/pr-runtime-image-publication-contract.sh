@@ -1915,4 +1915,6 @@ async function smokeFull(parents, baseRef = "develop", labels = []) {
 })().catch(error => { console.error(error); process.exitCode = 1; });
 NODE
 
+node --test "$ROOT_DIR/dev-tools/tests/runtime-image-cancel.test.cjs" "$ROOT_DIR/dev-tools/tests/runtime-image-prior-smoke.test.cjs"
+
 echo 'PR runtime image publication contract checks passed (live GitHub and registry operations are not run)'
