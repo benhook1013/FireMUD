@@ -50,7 +50,7 @@ class PublishAttemptParticipantDigestRepositoryPostgresIntegrationTest {
       connection.setSchema(schema);
       var dsl = DSL.using(connection, SQLDialect.POSTGRES);
       long attempt =
-          dsl.fetchOne(
+          dsl.fetchSingle(
                   """
                   INSERT INTO publish_attempt
                     (tenant_id,publish_workflow_id,publish_type,status,version_number)
@@ -69,7 +69,7 @@ class PublishAttemptParticipantDigestRepositoryPostgresIntegrationTest {
       var stored = repository.save(digest);
       assertThat(stored.getObservedAt()).isEqualTo(explicit);
       assertThat(
-              dsl.fetchOne(
+              dsl.fetchSingle(
                       "SELECT to_char(observed_at,'YYYY-MM-DD HH24:MI:SS.US') "
                           + "FROM publish_attempt_participant_digest WHERE id = ?",
                       stored.getId())

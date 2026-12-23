@@ -55,7 +55,7 @@ class RecordedParticipantDigestPostgresIntegrationTest {
       connection.setSchema(schema);
       var dsl = DSL.using(connection, SQLDialect.POSTGRES);
       dsl.execute("SET TIME ZONE 'Asia/Tokyo'");
-      assertThat(dsl.fetchOne("SHOW TIME ZONE").get(0, String.class)).isEqualTo("Asia/Tokyo");
+      assertThat(dsl.fetchSingle("SHOW TIME ZONE").get(0, String.class)).isEqualTo("Asia/Tokyo");
       var repository = new RecordedParticipantDigestRepository(dsl);
 
       LocalDateTime initial = LocalDateTime.of(2024, 3, 11, 2, 30, 0, 123456000);
