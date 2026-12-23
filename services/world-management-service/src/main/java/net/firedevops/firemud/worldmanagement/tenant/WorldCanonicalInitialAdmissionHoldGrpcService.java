@@ -97,7 +97,8 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
             associations
                 .readOwnerAssociation(id)
                 .filter(association -> !association.isRunOwnedFixture())
-                .isPresent());
+                .isPresent(),
+        null);
   }
 
   private WorldCanonicalInitialAdmissionHoldGrpcService(
