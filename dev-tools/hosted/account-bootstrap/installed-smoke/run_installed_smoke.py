@@ -654,6 +654,9 @@ def retain_pre_open_logs(scope, *, budget_seconds=60):
                 retained.write(read("logs", pod, "--all-containers", "--tail=2000", "--limit-bytes=1048576", *history))
 
 
+PRE_OPEN_CLEANUP_RECEIPT = "pre-open-cleanup-receipt.json"
+
+
 class PreOpenCleanup:
     """Dispose only the exact runner-owned scope before the World hold can publish."""
 
@@ -696,6 +699,15 @@ class PreOpenCleanup:
             failure.add_note(f"Pre-OPEN fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
         else:
             failure.add_note("The runner-owned fixture was disposed before World owner hold.")
+            try:
+                # --verify-cleanup re-checks this disposal instead of demanding
+                # first-OPEN receipts a run that stopped before OPEN never has.
+                publish_cleanup_record(
+                    self.scope.root / PRE_OPEN_CLEANUP_RECEIPT,
+                    {"owner": owner, "volume": volume, "disposed": True},
+                )
+            except Exception as record_error:  # noqa: BLE001 - retain the original qualification failure
+                failure.add_note(f"Pre-OPEN disposal record could not be retained ({type(record_error).__name__}).")
 
 
 def stage_installed_postgres(repo, scope, backing, install_postgres):
@@ -1142,10 +1154,47 @@ def complete_cleanup(root, *, live_scope=None):
     publish_cleanup_record(root / "smoke-cleanup-receipt.json", cleanup_receipt(owner))
 
 
+def verify_pre_open_cleanup(root):
+    """A run that failed before first OPEN: re-verify its recorded fixture disposal.
+
+    The smoke step has already failed; this only proves nothing was left running.
+    """
+    from kind_smoke_scope import verify_smoke_scope_disposed
+
+    try:
+        record = read_cleanup_record(root / PRE_OPEN_CLEANUP_RECEIPT)
+    except FileNotFoundError:
+        raise ValueError(
+            "Installed Smoke failed before first OPEN and retained no fixture disposal record"
+        ) from None
+    owner = record.get("owner") if isinstance(record, dict) else None
+    if (
+        set(record) != {"owner", "volume", "disposed"}
+        or record["disposed"] is not True
+        or not isinstance(owner, dict)
+        or set(owner) != {"cluster", "node", "containerId"}
+        or not re.fullmatch(r"firemud-play-[0-9a-f]{8}", str(owner["cluster"]))
+        or owner["node"] != owner["cluster"] + "-control-plane"
+        or not re.fullmatch(r"[0-9a-f]{64}", str(owner["containerId"]))
+    ):
+        raise ValueError("Installed Smoke pre-OPEN disposal record is not an exact owner scope")
+    verify_smoke_scope_disposed(owner, record["volume"])
+    print(
+        f"Installed Smoke failed before first OPEN; fixture {owner['cluster']} was disposed and that is verified.",
+        file=sys.stderr,
+    )
+
+
 def verify_cleanup(root):
     """Verify retained physical disposal, never infer missing legacy placement proof."""
     from kind_smoke_scope import verify_smoke_scope_disposed
 
+    if not any((root / name).exists() for name in (
+        "first-open-terminal-receipt.json", "first-open-termination-receipt.json",
+        "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json",
+    )):
+        verify_pre_open_cleanup(root)
+        return
     owner = cleanup_owner(root, allow_legacy_disposed_verification=True)
     intent = read_cleanup_record(root / "smoke-cleanup-intent.json")
     receipt = read_cleanup_record(root / "smoke-cleanup-receipt.json")

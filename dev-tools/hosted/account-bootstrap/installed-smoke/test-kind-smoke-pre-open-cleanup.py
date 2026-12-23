@@ -236,5 +236,70 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
                 self.assertIn("could not be confirmed", original.__notes__[0])
 
 
+class PreOpenVerifyCleanupTest(unittest.TestCase):
+    """--verify-cleanup after a run that stopped before first OPEN."""
+
+    def setUp(self):
+        self.verify = Mock()
+        cleanup = ModuleType("kind_smoke_scope")
+        cleanup.capture_cleanup_volume = Mock(return_value={"Name": "volume"})
+        cleanup.delete_completed_smoke_scope = Mock()
+        cleanup.verify_smoke_scope_disposed = self.verify
+        self.enterContext(patch.dict(sys.modules, {cleanup.__name__: cleanup}))
+        self.enterContext(patch.object(run_installed_smoke, "retain_pre_open_logs"))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        os.chmod(self.root, 0o700)
+        self.owner = {"cluster": "firemud-play-abcdef01", "node": "firemud-play-abcdef01-control-plane",
+                      "containerId": "b" * 64}
+
+    def fail_before_open(self):
+        scope = SimpleNamespace(root=self.root, name=self.owner["cluster"], node=self.owner["node"],
+                                container_id=self.owner["containerId"])
+        original = ValueError("synthetic signer readiness failure")
+        with self.assertRaises(ValueError) as caught:
+            with run_installed_smoke.PreOpenCleanup(scope):
+                raise original
+        self.assertIs(original, caught.exception)
+
+    def test_disposal_before_open_is_recorded_and_verified_again(self):
+        self.fail_before_open()
+        record = self.root / run_installed_smoke.PRE_OPEN_CLEANUP_RECEIPT
+        self.assertEqual(0o600, record.stat().st_mode & 0o777)
+        self.verify.reset_mock()
+        with patch("builtins.print") as printed:
+            run_installed_smoke.verify_cleanup(self.root)
+        self.verify.assert_called_once_with(self.owner, {"Name": "volume"})
+        self.assertIn("failed before first OPEN", printed.call_args.args[0])
+
+    def test_a_fixture_still_present_fails_verification(self):
+        self.fail_before_open()
+        self.verify.side_effect = RuntimeError("node still present")
+        with self.assertRaises(RuntimeError):
+            run_installed_smoke.verify_cleanup(self.root)
+
+    def test_no_record_says_so_instead_of_a_missing_receipt(self):
+        with self.assertRaises(ValueError) as caught:
+            run_installed_smoke.verify_cleanup(self.root)
+        self.assertIn("failed before first OPEN", str(caught.exception))
+        self.verify.assert_not_called()
+
+    def test_a_record_for_another_scope_is_refused(self):
+        run_installed_smoke.publish_cleanup_record(
+            self.root / run_installed_smoke.PRE_OPEN_CLEANUP_RECEIPT,
+            {"owner": {**self.owner, "node": "other-node"}, "volume": {"Name": "volume"}, "disposed": True},
+        )
+        with self.assertRaises(ValueError):
+            run_installed_smoke.verify_cleanup(self.root)
+        self.verify.assert_not_called()
+
+    def test_first_open_receipts_keep_the_authenticated_path(self):
+        self.fail_before_open()
+        (self.root / "first-open-terminal-receipt.json").write_text("{}")
+        self.verify.reset_mock()
+        with self.assertRaises(Exception):
+            run_installed_smoke.verify_cleanup(self.root)
+        self.verify.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
