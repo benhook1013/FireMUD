@@ -76,6 +76,11 @@ class WorldDraftExistingRegionCommitPlanTest {
             .setScopeType(WorldDesignScopeType.WORLD_DESIGN_SCOPE_TYPE_ZONE_SUBTREE)
             .build(),
         message);
+    rejected(
+        mutation().toBuilder()
+            .setOperation(WorldDesignMutationOperation.WORLD_DESIGN_MUTATION_OPERATION_DELETE)
+            .build(),
+        message);
     rejected(mutation().toBuilder().clearRegion().build(), message);
     rejected(
         mutation().toBuilder()
