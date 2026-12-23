@@ -204,7 +204,7 @@ def build_coordination_owner(
         return scope.node_uid, (int(device), int(inode))
 
     def read_current(challenge):
-        held()
+        # The owner invokes held immediately before and after this private readback.
         get = partial(scope.get, cap_timeout=current_read_seconds)
         get_list = partial(scope.get_list, cap_timeout=current_read_seconds)
         observed = parallel_current_reads(

@@ -877,30 +877,37 @@ def hold_installed_world(
             check_fence(current_scope=True)
             observed = actual_objects(current_scope=True)
             assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
-            assert observe_application_endpoints(observed, lineage) == application_routes, (
-                "Installed application endpoints changed under the hold"
-            )
-            files = mounted_inputs["files"]
-            assert mounted_file_digests(node_exec, files, current_scope=True) == files, (
-                "Installed materialized inputs changed under the hold"
-            )
+
             def read_current_socket(node_uid, node_path, socket):
                 return observe_world_socket(node_uid, node_path, socket, current_scope=True)
 
             if "witness" not in retained:
                 retained["witness"] = read_current_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
-            verify_world_socket_backing(
-                namespace="dev",
-                node=node,
-                pins=pins,
-                namespace_read=observed[("Namespace", None, "dev")],
-                node_read=observed[("Node", None, node)],
-                pv_read=observed[("PersistentVolume", None, "dev-world-installation-hold")],
-                claim_read=observed[("PersistentVolumeClaim", "dev", "world-installation-hold")],
-                world_pod=observed[("Pod", "dev", "world-management-service")],
-                retained_witness=retained["witness"],
-                read_held_socket=read_current_socket,
+
+            def verify_current_socket():
+                verify_world_socket_backing(
+                    namespace="dev",
+                    node=node,
+                    pins=pins,
+                    namespace_read=observed[("Namespace", None, "dev")],
+                    node_read=observed[("Node", None, node)],
+                    pv_read=observed[("PersistentVolume", None, "dev-world-installation-hold")],
+                    claim_read=observed[("PersistentVolumeClaim", "dev", "world-installation-hold")],
+                    world_pod=observed[("Pod", "dev", "world-management-service")],
+                    retained_witness=retained["witness"],
+                    read_held_socket=read_current_socket,
+                )
+
+            files = mounted_inputs["files"]
+            current = parallel_current_reads(
+                endpoints=lambda: observe_application_endpoints(observed, lineage),
+                mounted_digests=lambda: mounted_file_digests(node_exec, files, current_scope=True),
+                socket=verify_current_socket,
             )
+            assert current["endpoints"] == application_routes, (
+                "Installed application endpoints changed under the hold"
+            )
+            assert current["mounted_digests"] == files, "Installed materialized inputs changed under the hold"
             if not (root / "consumed-installation.json").exists():
                 (root / "consumed-installation.json").write_bytes(artifact)
 

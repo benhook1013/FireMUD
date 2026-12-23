@@ -21,6 +21,7 @@ from kind_initial_account_barrier_owner import (
 )
 from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
 from kind_native_backing import require
+from kind_serial_hold import parallel_current_reads
 
 _REQUEST = "firemud-kind-initial-account-barrier-observation-request/v1"
 _RESPONSE = "firemud-kind-initial-account-barrier-observation-response/v1"
@@ -163,12 +164,15 @@ class InstalledInitialAccountAttestor:
         started = time.monotonic()
         phase = "PEER"
         phase_started = started
+        phases = {}
         expires_at = None
 
         def mark(next_phase):
             nonlocal phase, phase_started
+            now = time.monotonic()
+            phases[phase] = phases.get(phase, 0) + int((now - phase_started) * 1000)
             phase = next_phase
-            phase_started = time.monotonic()
+            phase_started = now
 
         try:
             credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
@@ -186,6 +190,9 @@ class InstalledInitialAccountAttestor:
             connection.sendall(reply + b"\n")
             elapsed_ms = int((time.monotonic() - started) * 1000)
             print(f"Installed INITIAL Account attestor replied elapsed_ms={elapsed_ms}", flush=True)
+            print("Installed INITIAL Account attestor phases_ms=" + ",".join(
+                f"{name}:{elapsed}" for name, elapsed in phases.items()
+            ), flush=True)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, TimeoutExpired):
             # Close without attestation and report only the fixed stage, never owner inputs.
             stopped = time.monotonic()
@@ -222,19 +229,21 @@ class InstalledInitialAccountAttestor:
         context = read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
         require(context == (challenge["owner"], challenge["target"]), "INITIAL challenge differs from actual SQL owner")
         mark("REDIS_DEPLOYMENT")
-        require(self.read_current_binding() == self.binding, "The held INITIAL deployment changed")
-        mark("INSTALLATION_CUSTODY")
-        self.require_current()
+        # Both observations are read-only, and the SQL reread follows both results.
+        current = parallel_current_reads(deployment=self.read_current_binding, custody=self.require_current)
+        require(current["deployment"] == self.binding, "The held INITIAL deployment changed")
         mark("INITIAL_SQL_REREAD")
         require(read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
                 == context, "The INITIAL Account SQL owner changed")
-        mark("INSTALLATION_CUSTODY")
-        self.require_current()
         mark("REDIS_PERMISSIONS")
         remaining_seconds()
         owner, target = context
-        self.require_initial_account_access(target["tenantGameplayTag"], owner["accountId"],
-                                            target["playableStateNamespaceId"])
+        parallel_current_reads(
+            custody=self.require_current,
+            permissions=lambda: self.require_initial_account_access(
+                target["tenantGameplayTag"], owner["accountId"], target["playableStateNamespaceId"],
+            ),
+        )
         remaining_seconds()
         mark("SIGN_RESPONSE")
         payload = _encode({
