@@ -11,6 +11,7 @@ If a guideline gets in the way of your goal, use your judgement and say what you
 - **Shared PC:** work in your own worktree. Once its work is merged or in a PR, a finished job leaves nothing behind: delete its worktree, scratch files and any branch an open PR doesn't need. Leave other agents' worktrees, branches, stashes and running programs alone.
 - **Uncommitted changes:** never discard, stash, reset or clean changes you didn't make. If edits overlap and you're unsure, ask.
 - **Servers and live data:** use the machines and tools your work needs, remote ones included, and clean up after yourself. Don't delete live data or backups, or do anything that can't be undone, without the user's OK.
+- **Privacy:** no credentials, private messages, runtime state or provider captures in Git.
 - **No compatibility code before v1:** replace old data formats and versions; don't support both. Security, protocol and recovery rules still apply, and so do the checks before a database reset ([ADR 0185](design/architecture/decisions/adr-0185-no-data-carry-over-before-v1.md)).
 - **Accepted decisions:** changing an accepted ADR or consequential decision needs the user. Mark an ADR you write `Proposed - Pending Human Review`, and never record a human review that didn't happen.
 
