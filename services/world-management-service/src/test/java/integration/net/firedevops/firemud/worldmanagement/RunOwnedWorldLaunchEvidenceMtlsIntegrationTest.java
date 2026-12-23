@@ -310,7 +310,7 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
       int writesAfterPrepare = worldSaves.get();
       int readsAfterPrepare = descriptorReads.get();
       SessionContext.setContext(PLAYER_ACCOUNT_UUID, List.of("tenantAdmin"), java.util.Map.of());
-      assertPlayerContextDenied(() ->
+      assertLifecyclePermissionDenied(() ->
           authenticatedPlayerGameSessionStub()
               .failPreparedWorldInstance(
                   FailPreparedWorldInstanceRequest.newBuilder()
@@ -393,7 +393,7 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
           .isEqualTo(GS_URI);
 
       SessionContext.setContext(PLAYER_ACCOUNT_UUID, List.of("tenantAdmin"), java.util.Map.of());
-      assertPlayerContextDenied(() ->
+      assertLifecyclePermissionDenied(() ->
           authenticatedPlayerGameSessionStub()
               .activatePreparedWorldInstance(
                   ActivatePreparedWorldInstanceRequest.newBuilder()
@@ -424,15 +424,14 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
       assertThat(gameSessionChannel.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
       gameSessionChannel =
           channel("localhost", worldServer.getPort(), pki.wrongNamespaceGameSessionClient());
-      var wrongPeer =
+      assertLifecyclePermissionDenied(() ->
           authenticatedGameSessionStub()
               .activatePreparedWorldInstance(
                   ActivatePreparedWorldInstanceRequest.newBuilder()
                       .setTenantId("42")
                       .setGameInstanceId("101")
                       .setExpectedLifecycleEpoch(1L)
-                      .build());
-      assertThat(wrongPeer.hasError()).isTrue();
+                      .build()));
       assertThat(worldSaves).hasValue(writesAfterActivation);
       assertThat(descriptorReads).hasValue(4);
 
@@ -658,7 +657,7 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
       int readsBeforeDeniedTermination = descriptorReads.get();
 
       SessionContext.setContext(PLAYER_ACCOUNT_UUID, List.of("tenantAdmin"), java.util.Map.of());
-      assertPlayerContextDenied(
+      assertLifecyclePermissionDenied(
           () -> authenticatedPlayerGameSessionStub().terminateWorldInstance(terminationRequest));
       SessionContext.clear();
       assertThat(worldSaves).hasValue(writesBeforeTermination);
@@ -669,9 +668,8 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
       assertThat(gameSessionChannel.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
       gameSessionChannel =
           channel("localhost", worldServer.getPort(), pki.wrongNamespaceGameSessionClient());
-      var wrongPeerTermination =
-          authenticatedGameSessionStub().terminateWorldInstance(terminationRequest);
-      assertThat(wrongPeerTermination.hasError()).isTrue();
+      assertLifecyclePermissionDenied(
+          () -> authenticatedGameSessionStub().terminateWorldInstance(terminationRequest));
       assertThat(worldSaves).hasValue(writesBeforeTermination);
       assertThat(entityCleanupCalls).hasValue(0);
       assertThat(descriptorReads).hasValue(readsBeforeDeniedTermination);
@@ -1743,7 +1741,7 @@ class RunOwnedWorldLaunchEvidenceMtlsIntegrationTest {
     }
   }
 
-  private static void assertPlayerContextDenied(ThrowingCallable call) {
+  private static void assertLifecyclePermissionDenied(ThrowingCallable call) {
     assertThatThrownBy(call)
         .isInstanceOfSatisfying(
             StatusRuntimeException.class,
