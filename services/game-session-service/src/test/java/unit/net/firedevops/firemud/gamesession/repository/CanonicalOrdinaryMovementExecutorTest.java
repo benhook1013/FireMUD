@@ -46,7 +46,7 @@ class CanonicalOrdinaryMovementExecutorTest {
   void onlyActualStageTransitionPermitsNewDispatchThenCommitBeforeCleanup() {
     var fixture = new Fixture(7, State.PREPARED);
     fixture.stage(true);
-    when(fixture.world.readReceipt(fixture.move)).thenReturn(Optional.empty());
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
     when(fixture.dispatch.apply(fixture.staged, fixture.move)).thenReturn(fixture.receipt);
     fixture.commitAndCleanup();
     assertThat(fixture.execute()).isEqualTo(fixture.receipt);
@@ -54,7 +54,7 @@ class CanonicalOrdinaryMovementExecutorTest {
     order.verify(fixture.installation).observeMovementLedger(
         fixture.batches, Phase.STAGE, fixture.initial, fixture.deadline);
     order.verify(fixture.batches).markStaged(fixture.owner, fixture.initial);
-    order.verify(fixture.world).readReceipt(fixture.move);
+    order.verify(fixture.world).readReceipt(fixture.move, fixture.deadline);
     order.verify(fixture.dispatch).apply(fixture.staged, fixture.move);
     order.verify(fixture.batches).commit(fixture.owner, fixture.staged, fixture.plan, fixture.receipt);
     order.verify(fixture.installation).observeMovementLedger(
@@ -71,8 +71,8 @@ class CanonicalOrdinaryMovementExecutorTest {
     var route = CanonicalWorldMovementRoute.newBuilder()
         .setFromRoomInstanceId(10).setFromLocationVersion(1).setToRoomInstanceId(11).build();
     when(fixture.binding.requirePlacementRequest()).thenReturn(placement);
-    when(fixture.world.readRoute(placement, fixture.region, "north")).thenReturn(Optional.of(route));
-    when(fixture.planner.planCanonicalMove(eq("dev"), any())).thenReturn(11L);
+    when(fixture.world.readRoute(placement, fixture.region, "north", fixture.deadline)).thenReturn(Optional.of(route));
+    when(fixture.planner.planCanonicalMove(eq("dev"), any(), eq(fixture.deadline))).thenReturn(11L);
     when(fixture.batches.readRoot(fixture.owner, fixture.actor))
         .thenReturn(Optional.empty(), Optional.of(fixture.move));
     var clear = new Ledger(fixture.owner, new Snapshot(fixture.owner, -1, null, null, null),
@@ -81,7 +81,7 @@ class CanonicalOrdinaryMovementExecutorTest {
         .thenReturn(clear, clear, fixture.ledger(fixture.staged, PendingObservation.STAGED));
     when(fixture.batches.prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north"))
         .thenReturn(fixture.initial);
-    when(fixture.world.readReceipt(fixture.move)).thenReturn(Optional.empty());
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
     when(fixture.dispatch.apply(fixture.staged, fixture.move)).thenReturn(fixture.receipt);
     fixture.commitAndCleanup();
     assertThat(fixture.execute()).isEqualTo(fixture.receipt);
@@ -97,7 +97,7 @@ class CanonicalOrdinaryMovementExecutorTest {
   void replayedStageAckCannotAuthorizeNewSend() {
     var fixture = new Fixture(7, State.PREPARED);
     fixture.stage(false);
-    when(fixture.world.readReceipt(fixture.move)).thenReturn(Optional.empty());
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
     assertThatThrownBy(fixture::execute).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(fixture.dispatch, fixture.planner);
     verify(fixture.batches, never()).commit(any(), any(), any(), any());
@@ -107,7 +107,7 @@ class CanonicalOrdinaryMovementExecutorTest {
   @ValueSource(longs = {7L, 8L})
   void retainedStagedWithoutReceiptNeverSendsOrClears(long fence) {
     var fixture = new Fixture(fence, State.STAGED);
-    when(fixture.world.readReceipt(fixture.move)).thenReturn(Optional.empty());
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
     assertThatThrownBy(fixture::execute).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(fixture.dispatch, fixture.planner);
     verify(fixture.batches, never()).markStaged(any(), any());
@@ -118,7 +118,7 @@ class CanonicalOrdinaryMovementExecutorTest {
   @Test
   void successorReadsExactOriginalReceiptAndCleansWithoutNewDispatch() {
     var fixture = new Fixture(8, State.STAGED);
-    when(fixture.world.readReceipt(fixture.move)).thenReturn(Optional.of(fixture.receipt));
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.of(fixture.receipt));
     fixture.commitAndCleanup();
     assertThat(fixture.execute()).isEqualTo(fixture.receipt);
     verifyNoInteractions(fixture.dispatch, fixture.planner);
@@ -130,7 +130,7 @@ class CanonicalOrdinaryMovementExecutorTest {
   @Test
   void committedReceiptWithFailedCleanupLeavesDurableCustody() {
     var fixture = new Fixture(7, State.STAGED);
-    when(fixture.world.readReceipt(fixture.move)).thenReturn(Optional.of(fixture.receipt));
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.of(fixture.receipt));
     when(fixture.batches.commit(fixture.owner, fixture.staged, fixture.plan, fixture.receipt))
         .thenReturn(fixture.committed);
     when(fixture.installation.observeMovementLedger(

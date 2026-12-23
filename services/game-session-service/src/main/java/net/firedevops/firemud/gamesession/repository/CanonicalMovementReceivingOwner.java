@@ -134,7 +134,7 @@ final class CanonicalMovementReceivingOwner {
     }
     try {
       requireOrdinaryDispatch(move);
-      return world.commit(move);
+      return world.commit(move, deadline);
     } finally {
       ordinaryDispatches.remove(key, active);
     }
@@ -155,6 +155,15 @@ final class CanonicalMovementReceivingOwner {
     if (actual.filter(move::equals).isEmpty()) {
       throw new IllegalStateException("Exact pending ordinary MOVE root unavailable");
     }
+    // The SQL lookup may outlast the previous lease observation. Re-prove the same
+    // pending batch and actual current private lease after it, within the original budget.
+    var finalChecked =
+        active.installation().observeMovementLedger(
+            active.batches(), Phase.READ, active.deadline());
+    if (!checked.owner().equals(finalChecked.owner())) {
+      throw new IllegalStateException("Exact ordinary MOVE dispatch owner changed");
+    }
+    finalChecked.requireDispatch(active.batch(), move);
     if (ordinaryDispatches.get(key) != active || active.deadline().isExpired()) {
       throw new IllegalStateException("Exact ordinary MOVE dispatch is unavailable");
     }

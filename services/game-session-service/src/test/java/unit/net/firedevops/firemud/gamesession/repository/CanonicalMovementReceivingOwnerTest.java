@@ -2,21 +2,41 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
+import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Ledger;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Phase;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseRedisOwner.PendingObservation;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.Batch;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.CommandRef;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.Owner;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.Snapshot;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.State;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.CommandActor;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.Root;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.BeforeEach;
@@ -97,6 +117,70 @@ class CanonicalMovementReceivingOwnerTest {
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("route differs");
     verifyNoInteractions(executor, planner, world);
+  }
+
+  @Test
+  void ordinaryWorldCallbackRefusesLeaseLostDuringItsExactRootRead() {
+    var command = durableCommand();
+    command.setId(9L);
+    command.setSourceType("PLAYER");
+    var parser = mock(TextCommandParser.class);
+    when(parser.parse(command.getCommandText()))
+        .thenReturn(new TextCommand(TextCommandType.MOVE, List.of("north"), command.getCommandText()));
+    var batches = mock(CanonicalMovementBatchRepository.class);
+    var budget = mock(CanonicalGameplayOriginalNewCapacityExecutionBudget.class);
+    var deadline = mock(OperationDeadline.class);
+    when(installation.movementDeadline()).thenReturn(deadline);
+    when(batches.forBudget(budget)).thenReturn(batches);
+    when(installation.withMovementBudget(eq(deadline), any()))
+        .thenAnswer(call ->
+            call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1)
+                .apply(budget));
+
+    var plan = plan(3);
+    var effect = UUID.fromString("12345678-1234-7123-8123-123456789abc");
+    var move = new RetainedMove(plan, new Root(effect, plan.digest(), false));
+    var owner = new Owner(TENANT, INSTANCE, REGION, 1L, 3L, "b".repeat(64),
+        "game-session-service", "current-owner");
+    var reference = new CommandRef(9L, TRANSITION, SESSION_DIGEST);
+    var batch = new Batch(UUID.randomUUID(), 0L, 3L, owner.leaseTokenCorrelation(),
+        effect, plan.digest(), reference, State.STAGED, false);
+    var live = new Ledger(owner, new Snapshot(owner, -1L, null, batch, null),
+        PendingObservation.STAGED);
+    var leaseLost = new AtomicBoolean();
+    var observedRootReads = new AtomicInteger();
+    when(installation.observeMovementLedger(batches, Phase.READ, deadline))
+        .thenAnswer(call -> {
+          if (leaseLost.get()) throw new IllegalStateException("Controlled actual lease lost");
+          return live;
+        });
+    when(batches.readRoot(owner, CommandActor.of(plan)))
+        .thenAnswer(call -> {
+          // The first dispatch gate remains valid. The callback's SQL read returns the exact
+          // original root, but the private lease disappears while this read is in progress.
+          if (observedRootReads.incrementAndGet() == 2) leaseLost.set(true);
+          return Optional.of(move);
+        });
+    when(executor.executeOrdinaryAdmitted(
+            eq(binding), eq(installation), eq("command-1"), eq("north"), eq(NAMESPACE),
+            eq(planner), eq(world), eq(batches), eq(reference), eq(command.getCommandText()),
+            eq(deadline), any()))
+        .thenAnswer(call ->
+            call.<BiFunction<Batch, RetainedMove, WorldReceipt>>getArgument(11).apply(batch, move));
+    when(world.commit(move, deadline)).thenAnswer(call -> {
+      // This is the World callback, before any actual World mutation.
+      receiver.requireOrdinaryDispatch(move);
+      return new WorldReceipt(effect, plan.digest(), plan.toRoomId(),
+          plan.fromLocationVersion() + 1L);
+    });
+
+    assertThatThrownBy(() -> receiver.executeOrdinaryDurable(command, parser, installation, batches))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Controlled actual lease lost");
+    assertThat(observedRootReads.get()).isEqualTo(2);
+    assertThatThrownBy(() -> receiver.requireOrdinaryDispatch(move))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("dispatch is unavailable");
   }
 
   private GameplayCommand durableCommand() {

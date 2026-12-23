@@ -51,6 +51,7 @@ import net.firedevops.firemud.gamelogic.v1.PingResponse;
 import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
 import net.firedevops.firemud.gamelogic.v1.SendCommunicationRequest;
 import net.firedevops.firemud.gamelogic.v1.SendCommunicationResponse;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.service.GameplayAdmissionPointerSnapshots;
 import net.firedevops.firemud.gamesession.service.GameplayRuntimeRoomIds;
 import net.firedevops.firemud.gamesession.service.SessionContext;
@@ -206,9 +207,22 @@ public class GameLogicClient
 
   /** Sends an admitted movement route to the authenticated Game Logic planner. */
   public long planCanonicalMove(String workloadNamespace, PlanCanonicalMoveRequest request) {
+    return planCanonicalMove(workloadNamespace, request, null);
+  }
+
+  /** Ordinary movement borrows the original operation cutoff; never renew the call budget. */
+  public long planCanonicalMove(
+      String workloadNamespace, PlanCanonicalMoveRequest request, OperationDeadline deadline) {
     String peer = "spiffe://firemud/ns/" + workloadNamespace + "/sa/game-logic-service";
+    var movementStub = callStub();
+    if (deadline != null) {
+      if (deadline.isExpired()) throw new IllegalStateException("Movement operation deadline expired");
+      movementStub = movementStub.withDeadline(
+          OperationDeadline.capGrpcDeadline(
+              deadline.toGrpcDeadline(), CALL_DEADLINE_SECONDS, TimeUnit.SECONDS));
+    }
     var response =
-        callStub()
+        movementStub
             .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(peer))
             .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(peer))
             .withMaxOutboundMessageSize(2048)

@@ -167,7 +167,7 @@ final class CanonicalMovementExecutor {
         }
         // Historical receipt read does not alter the current pending batch or heartbeat.
         requireLiveDeadline(deadline);
-        var receipt = world.readReceipt(retained.orElseThrow()).orElseThrow(
+        var receipt = world.readReceipt(retained.orElseThrow(), deadline).orElseThrow(
             CanonicalMovementExecutor::unavailable);
         installation.observeMovementLedger(batches, Phase.READ, deadline);
         return receipt;
@@ -181,7 +181,7 @@ final class CanonicalMovementExecutor {
         case "ISOLATED" -> PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED;
         default -> throw unavailable();
       };
-      var route = world.readRoute(binding.requirePlacementRequest(), identity.regionId(), direction)
+      var route = world.readRoute(binding.requirePlacementRequest(), identity.regionId(), direction, deadline)
           .orElseThrow(CanonicalMovementExecutor::unavailable);
       requireLiveDeadline(deadline);
       long destination = planner.planCanonicalMove(workloadNamespace, PlanCanonicalMoveRequest.newBuilder()
@@ -190,7 +190,7 @@ final class CanonicalMovementExecutor {
           .setPlayableStateNamespaceUuid(identity.playableStateNamespaceId().toString())
           .setPlayableStateScope(scope).setCharacterUuid(identity.characterId().toString())
           .setOperationalRegionUuid(identity.regionId().toString()).setDirection(direction)
-          .setRoute(route).build());
+          .setRoute(route).build(), deadline);
       if (destination != route.getToRoomInstanceId()) throw unavailable();
       plan = new CanonicalMovementPlan(actor.tenantId(), actor.gameInstanceId(), actor.namespaceId(),
           actor.playableStateScope(), actor.characterId(), identity.regionId(),
@@ -225,7 +225,7 @@ final class CanonicalMovementExecutor {
     if (!owner.equals(checked.owner())) throw unavailable();
     checked.requireSameActive(batch);
     requireLiveDeadline(deadline);
-    var receipt = world.readReceipt(move);
+    var receipt = world.readReceipt(move, deadline);
     if (receipt.isEmpty()) {
       if (!newDispatch) throw unavailable();
       checked = installation.observeMovementLedger(batches, Phase.READ, deadline);

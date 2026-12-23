@@ -16,6 +16,7 @@ import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
 import net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatch;
@@ -60,6 +61,12 @@ final class CanonicalWorldMovementClient
   /** Reads a route from World without accepting another actor or region as planning input. */
   Optional<CanonicalWorldMovementRoute> readRoute(
       CanonicalInitialPlayerLocationRequest placement, UUID expectedRegion, String direction) {
+    return readRoute(placement, expectedRegion, direction, null);
+  }
+
+  Optional<CanonicalWorldMovementRoute> readRoute(
+      CanonicalInitialPlayerLocationRequest placement, UUID expectedRegion, String direction,
+      OperationDeadline deadline) {
     var request =
         ReadCanonicalMovementRouteRequest.newBuilder()
             .setSchemaVersion(1)
@@ -68,7 +75,7 @@ final class CanonicalWorldMovementClient
             .build();
     final CanonicalWorldMovementRoute response;
     try {
-      response = call().withMaxOutboundMessageSize(16 * 1024).readMovementRoute(request);
+      response = call(deadline).withMaxOutboundMessageSize(16 * 1024).readMovementRoute(request);
     } catch (StatusRuntimeException unavailable) {
       if (unavailable.getStatus().getCode() != Status.Code.NOT_FOUND) throw unavailable;
       return Optional.empty();
@@ -92,7 +99,11 @@ final class CanonicalWorldMovementClient
 
   @Override
   public Optional<WorldReceipt> readReceipt(RetainedMove move) {
-    var stub = call();
+    return readReceipt(move, null);
+  }
+
+  Optional<WorldReceipt> readReceipt(RetainedMove move, OperationDeadline deadline) {
+    var stub = call(deadline);
     try {
       return Optional.of(receipt(move, stub.readMovementReceipt(request(move))));
     } catch (StatusRuntimeException unavailable) {
@@ -103,19 +114,26 @@ final class CanonicalWorldMovementClient
 
   @Override
   public WorldReceipt commit(RetainedMove move) {
-    return receipt(move, call().commitMovement(request(move)));
+    return commit(move, null);
   }
 
-  private CanonicalPlayerMovementServiceBlockingStub call() {
+  WorldReceipt commit(RetainedMove move, OperationDeadline deadline) {
+    return receipt(move, call(deadline).commitMovement(request(move)));
+  }
+
+  private CanonicalPlayerMovementServiceBlockingStub call(OperationDeadline deadline) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException(
           "World movement requires no ambient Game Session transaction");
     }
-    return requireInitializedStub("World movement is unavailable")
-        .withDeadlineAfter(10, TimeUnit.SECONDS)
+    var stub = requireInitializedStub("World movement is unavailable")
         .withMaxOutboundMessageSize(2048)
         .withMaxInboundMessageSize(1024);
+    if (deadline == null) return stub.withDeadlineAfter(10, TimeUnit.SECONDS);
+    if (deadline.isExpired()) throw new IllegalStateException("Movement operation deadline expired");
+    return stub.withDeadline(
+        OperationDeadline.capGrpcDeadline(deadline.toGrpcDeadline(), 10, TimeUnit.SECONDS));
   }
 
   private static CanonicalMovementDispatch request(RetainedMove move) {
