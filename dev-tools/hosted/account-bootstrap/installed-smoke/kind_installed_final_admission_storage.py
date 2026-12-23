@@ -119,6 +119,10 @@ _INSERT = {
 
 _SELECT = {
     _PREFIX + "issuer_bootstrap_coverage_counter": ("issuer_id", "last_issued_coverage_generation"),
+    # Every final-source read checks the retained issuer acknowledgement against its counter.
+    _PREFIX + "issuer_binding_local_ack_gen_counter": (
+        "issuer_id", "last_issued_binding_local_acknowledgement_generation",
+    ),
     "game_session_tenant_canonical_claim": (
         "target_namespace", "canonical_tenant_id", "association_kind", "association_operation_id",
         "association_request_id",

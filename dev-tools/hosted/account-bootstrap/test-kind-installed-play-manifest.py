@@ -2001,6 +2001,12 @@ class InstalledFinalAdmissionStorageTest(unittest.TestCase):
         self.assertEqual(grants["column_grants"]["UPDATE"][initializer], ("initialization_state",))
         self.assertEqual(grants["column_grants"]["UPDATE"][receipt], ("operation_id",))
         self.assertEqual(grants["column_grants"]["UPDATE"][control], ("issuer_id",))
+        counter = "game_session_canonical_issuer_binding_local_ack_gen_counter"
+        self.assertEqual(
+            grants["column_grants"]["SELECT"][counter],
+            ("issuer_id", "last_issued_binding_local_acknowledgement_generation"),
+        )
+        self.assertNotIn(counter, grants["table_select"])
         issuer_inserts = {
             table for table in grants["column_grants"]["INSERT"]
             if table.startswith(prefix + "issuer_")
