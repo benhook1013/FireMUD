@@ -828,7 +828,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation, *, include_
     from kind_coordination_tls import REDIS_PORT
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
-    from kind_serial_hold import post_open_read_seconds
+    from kind_serial_hold import parallel_current_reads, post_open_read_seconds
     from kind_smoke_ingress import selected_pod
     from kind_smoke_scope import RetainedPod, port_forward
     from kind_smoke_world_hold import hold_installed_world
@@ -886,8 +886,10 @@ def finish_installed_smoke(repo, scope, backing, redis_installation, *, include_
                 def require_exclusion():
                     # The custody hold revalidates World on each exchange before reading
                     # Coordination. Keep the Redis transport pins current independently.
-                    primary.require_current(scope, cap_timeout=post_open_read_seconds)
-                    replica.require_current(scope, cap_timeout=post_open_read_seconds)
+                    parallel_current_reads(
+                        primary=lambda: primary.require_current(scope, cap_timeout=post_open_read_seconds),
+                        replica=lambda: replica.require_current(scope, cap_timeout=post_open_read_seconds),
+                    )
 
                 return build_coordination_owner(
                     backing,

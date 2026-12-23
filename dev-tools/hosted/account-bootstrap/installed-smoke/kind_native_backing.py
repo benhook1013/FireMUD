@@ -136,11 +136,14 @@ class KindBacking:
             "Run-owned Kind Docker node changed",
         )
         read_options = {} if cap_timeout is None else {"cap_timeout": cap_timeout}
-        anchor, namespace, native = (
-            self.get("namespace", "kube-system", **read_options),
-            self.get("namespace", "dev", **read_options),
-            self.get("node", self.node, **read_options),
+        from kind_serial_hold import parallel_current_reads
+
+        observed = parallel_current_reads(
+            anchor=lambda: self.get("namespace", "kube-system", **read_options),
+            namespace=lambda: self.get("namespace", "dev", **read_options),
+            native=lambda: self.get("node", self.node, **read_options),
         )
+        anchor, namespace, native = (observed[key] for key in ("anchor", "namespace", "native"))
         for actual, name, expected in (
             (anchor, "kube-system", self.cluster_uid),
             (namespace, "dev", self.namespace_uid),

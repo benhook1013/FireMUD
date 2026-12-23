@@ -164,7 +164,7 @@ def build_coordination_owner(
 
     def held():
         require_exclusion()
-        scope.check_scope()
+        scope.check_scope(cap_timeout=current_read_seconds)
 
     held()
     run_scope = installation.run_scope

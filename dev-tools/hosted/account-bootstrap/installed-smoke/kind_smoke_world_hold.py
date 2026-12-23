@@ -625,21 +625,18 @@ def hold_installed_world(
         native = home / SOCKET_NAME
         local = (home.stat(), native.lstat())
         assert local[0].st_uid == local[1].st_uid == os.getuid()
+        args = ["stat", "-c", "%d:%i:%u:%a", "--"]
+        world_exec = kube + ["exec", "world-management-service", "--"]
+        node_rows = invoke(node_exec + args + [node_path, f"{node_path}/{socket}"]).splitlines()
+        pod_rows = invoke(world_exec + args + [WORLD_SOCKET_DIR, f"{WORLD_SOCKET_DIR}/{socket}"]).splitlines()
+        assert node_rows == pod_rows
         quantities = []
-        for host_path, pod_path, original in zip(
-            (node_path, f"{node_path}/{socket}"),
-            (WORLD_SOCKET_DIR, f"{WORLD_SOCKET_DIR}/{socket}"),
-            local,
-            strict=True,
-        ):
-            args = ["stat", "-c", "%d:%i:%u:%a"]
-            row = invoke(node_exec + args + [host_path])
-            assert row == invoke(kube + ["exec", "world-management-service", "--"] + args + [pod_path])
-            dev, ino, uid, mode = row.decode().strip().split(":")
+        for row, original in zip(node_rows, local, strict=True):
+            dev, ino, uid, mode = row.decode().split(":")
             assert (int(ino), int(uid)) == (original.st_ino, os.getuid())
             quantities.append(((int(dev), int(ino)), int(mode, 8)))
         [(directory, directory_mode), (socket_identity, socket_mode)] = quantities
-        uid = int(invoke(kube + ["exec", "world-management-service", "--", "id", "-u"]).strip())
+        uid = int(invoke(world_exec + ["id", "-u"]).strip())
         return OwnerSocketWitness(node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, uid)
 
     def pg(owner, statement, fields, *, restricted=False, read_only=True, deadline=None):
@@ -878,8 +875,8 @@ def hold_installed_world(
             def read_current_socket(node_uid, node_path, socket):
                 return observe_world_socket(node_uid, node_path, socket, current_scope=True)
 
-            witness = read_current_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
-            retained.setdefault("witness", witness)
+            if "witness" not in retained:
+                retained["witness"] = read_current_socket(pins["nodeUid"], NODE_SOCKET_DIR, SOCKET_NAME)
             verify_world_socket_backing(
                 namespace="dev",
                 node=node,
