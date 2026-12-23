@@ -8,9 +8,9 @@ Use a period specified by the human when provided. Otherwise, when the previous 
 
 Use [AGENTS.md](../../AGENTS.md) as the always-on authority. Reuse [PR lifecycle](./pr-lifecycle.md) for GitHub Actions and Renovate mechanics, [validation and runtime proof](./validation-and-runtime-proof.md) for repository changes, and the infrastructure documentation for hosted-environment behavior. This workflow coordinates those checks without duplicating their detailed procedures.
 
-## AI Observations
+## Mistakes Log
 
-Review every entry in [AI observations](../project-management/ai-observations.md). Check whether its expected pattern already exists in current guidance, tooling, implementation, and proof. Subject to the human's request and the normal validation rules, make a bounded durable improvement when one is still needed. Remove an entry only when evidence shows it is addressed, obsolete, or disproved. Retain it only when a genuine blocker or deliberate postponement remains, recording the reason and reconsideration trigger. Aim to reduce the inbox to zero.
+Review the open entries in the mistakes log (FireController notes with phase `friction`, listed for all workers). Group repeats and fix the cause where the request and normal validation rules allow it. Close each entry as fixed, turned into a job, or dropped with a reason.
 
 ## Unattended Automation And CI
 
@@ -38,8 +38,8 @@ Before removal, check for dependent open PRs, active worktrees, live controller 
 
 ## Recurring Operational Friction
 
-Compare only evidence encountered during the observation, CI, hosted-environment, and Renovate checks. Treat a pattern as recurring only when at least two independent examples support the same underlying cause. Report the shared seam, examples, operational cost, and likely durable prevention. Route a human-accepted follow-up through [recurring code-review sweeps](../project-management/recurring-code-review-sweeps.md) rather than creating another sweep process.
+Compare only evidence encountered during the mistakes log, CI, hosted-environment, and Renovate checks. Treat a pattern as recurring only when at least two independent examples support the same underlying cause. Report the shared seam, examples, operational cost, and likely durable prevention. Route a human-accepted follow-up through [recurring code-review sweeps](../project-management/recurring-code-review-sweeps.md) rather than creating another sweep process.
 
 ## Report
 
-Return one concise report containing actions completed while consuming observations, actionable findings, items waiting on an external condition or deliberate postponement, healthy surfaces and evidence checked, recurring-pattern candidates supported by multiple examples, and anything that could not be inspected. Classify validation and runtime evidence as `confirmed`, `unrun`, `partial`, or `unavailable`.
+Return one concise report containing actions completed from the mistakes log, actionable findings, items waiting on an external condition or deliberate postponement, healthy surfaces and evidence checked, recurring-pattern candidates supported by multiple examples, and anything that could not be inspected. Classify validation and runtime evidence as `confirmed`, `unrun`, `partial`, or `unavailable`.
