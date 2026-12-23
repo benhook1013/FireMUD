@@ -271,6 +271,20 @@ class AccountCheckoutHttpClientTlsTest {
     assertThat(malformedSignature).isNotNull();
     assertThat(malformedSignature.status()).isEqualTo(HttpStatus.BAD_REQUEST);
     assertThat(malformedSignature.body()).isEmpty();
+    for (var signatures :
+        java.util.List.of(
+            java.util.List.of(""),
+            java.util.List.of(" \t"),
+            java.util.List.of("t=123,v1=synthetic", "t=124,v1=synthetic"))) {
+      webhookHeaders.put("Stripe-Signature", signatures);
+      var rejected =
+          client
+              .forward(HttpMethod.POST, WEBHOOK_PATH, webhookHeaders, payload)
+              .block(Duration.ofSeconds(8));
+      assertThat(rejected).isNotNull();
+      assertThat(rejected.status()).isEqualTo(HttpStatus.BAD_REQUEST);
+      assertThat(rejected.body()).isEmpty();
+    }
     assertThat(requests).hasValue(0);
     assertThat(captured.get()).isNull();
   }

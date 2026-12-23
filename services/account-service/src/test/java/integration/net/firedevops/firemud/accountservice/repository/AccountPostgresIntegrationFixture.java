@@ -220,9 +220,13 @@ public final class AccountPostgresIntegrationFixture {
     private final List<OwnedDatabase> databases = new ArrayList<>();
 
     public DriverManagerDataSource checkout() {
-      var database = checkoutForkCurrentDatabase();
+      return track(checkoutForkCurrentDatabase(), FORK_CURRENT_SCHEMA);
+    }
+
+    /** Registers a separately created database for the same per-case cleanup. */
+    public DriverManagerDataSource track(OwnedDatabase database, String schema) {
       databases.add(database);
-      return database.dataSource(FORK_CURRENT_SCHEMA);
+      return database.dataSource(schema);
     }
 
     @Override

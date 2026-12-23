@@ -41,6 +41,8 @@ import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mapstruct.factory.Mappers;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -191,8 +193,10 @@ class AccountControlUiPrimaryAuthenticationPostgresIntegrationTest {
     }
   }
 
-  @Test
-  void admissionRecheckRunsAfterAccountAndOtpLockWaitsBeforeOtpMutation() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {OTP, "wrong-test-only-email-otp"})
+  void admissionRecheckRunsAfterAccountAndOtpLockWaitsBeforeOtpMutation(String suppliedOtp)
+      throws Exception {
     Context c = context();
     Account account = c.account("EMAIL_OTP");
     AccountEmailLoginChallenge original = c.challenge(account);
@@ -237,7 +241,7 @@ class AccountControlUiPrimaryAuthenticationPostgresIntegrationTest {
                 return c.primary
                     .authenticateControlUiPrimaryIdentity(
                         account.getEmail(),
-                        OTP,
+                        suppliedOtp,
                         () -> {
                           admissionChecks.incrementAndGet();
                           assertThat(c.challenges.findByAccountId(account.getId()))

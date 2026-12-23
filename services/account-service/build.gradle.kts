@@ -234,6 +234,14 @@ tasks.named<Test>("integrationTest") {
         testClassesDirs = files(scanRoots)
         inputs.file(forkOrder).withPathSensitivity(PathSensitivity.NONE)
     }
+    // Suites marked @Execution(CONCURRENT) run two methods at once; every other suite stays serial.
+    // The hosting lifecycle suite passed all 84 cases with identical coverage at two (13 Dec 2026).
+    systemProperty("junit.jupiter.execution.parallel.enabled", true)
+    systemProperty("junit.jupiter.execution.parallel.mode.default", "same_thread")
+    systemProperty("junit.jupiter.execution.parallel.mode.classes.default", "same_thread")
+    systemProperty("junit.jupiter.execution.parallel.config.strategy", "fixed")
+    systemProperty("junit.jupiter.execution.parallel.config.fixed.parallelism", 2)
+    systemProperty("junit.jupiter.execution.parallel.config.fixed.max-pool-size", 2)
 }
 
 if (providers.gradleProperty("slowServiceCiPartitionModule").orNull == project.name) {
