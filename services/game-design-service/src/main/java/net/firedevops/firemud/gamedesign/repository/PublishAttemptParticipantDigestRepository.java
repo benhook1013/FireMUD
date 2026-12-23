@@ -101,7 +101,7 @@ public class PublishAttemptParticipantDigestRepository {
     digest.setDigestSchemaVersion(record.get(DIGEST_SCHEMA_VERSION));
     digest.setErrorCode(record.get(ERROR_CODE));
     digest.setErrorMessage(record.get(ERROR_MESSAGE));
-    digest.setObservedAt(record.get(OBSERVED_AT));
+    digest.setObservedAt(record.get(OBSERVED_AT, LocalDateTime.class));
     return digest;
   }
 }

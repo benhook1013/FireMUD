@@ -107,9 +107,9 @@ public class VersionAssetPurgeWorkflowRepository {
     workflow.setStartedFromStateEpoch(startedEpoch == null ? 0L : startedEpoch);
     workflow.setLastErrorCode(record.get(LAST_ERROR_CODE));
     workflow.setLastErrorMessage(record.get(LAST_ERROR_MESSAGE));
-    workflow.setRequestedAt(record.get(REQUESTED_AT));
-    workflow.setUpdatedAt(record.get(UPDATED_AT));
-    workflow.setCompletedAt(record.get(COMPLETED_AT));
+    workflow.setRequestedAt(record.get(REQUESTED_AT, LocalDateTime.class));
+    workflow.setUpdatedAt(record.get(UPDATED_AT, LocalDateTime.class));
+    workflow.setCompletedAt(record.get(COMPLETED_AT, LocalDateTime.class));
     return workflow;
   }
 }

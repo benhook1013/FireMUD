@@ -141,9 +141,9 @@ public class RecordedParticipantDigestRepository {
     digest.setContentDigest(record.get(CONTENT_DIGEST));
     digest.setDigestSchemaVersion(record.get(DIGEST_SCHEMA_VERSION));
     digest.setRecordedFromPublishWorkflowId(record.get(RECORDED_FROM_PUBLISH_WORKFLOW_ID));
-    digest.setRecordedAt(record.get(RECORDED_AT));
+    digest.setRecordedAt(record.get(RECORDED_AT, LocalDateTime.class));
     digest.setLastVerifiedPublishWorkflowId(record.get(LAST_VERIFIED_PUBLISH_WORKFLOW_ID));
-    digest.setLastVerifiedAt(record.get(LAST_VERIFIED_AT));
+    digest.setLastVerifiedAt(record.get(LAST_VERIFIED_AT, LocalDateTime.class));
     return digest;
   }
 }
