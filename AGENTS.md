@@ -23,7 +23,7 @@ The user, and the project coordinator acting for them. An active job assigned to
 - **Own the outcome.** Keep going through the clear next steps: build, test, publish, fix. Use the tools and help you have to unblock yourself. Big or breaking work needs no extra approval when the design is clear. When it isn't, ask.
 - **One current state.** When a contract changes, update callers, tests and its design doc in the same PR and delete the old path.
 - **Aim for reviewed code on `develop`,** in as few PRs as stay reviewable. Smoke doesn't gate `develop`: never build PRs, fixtures or CI changes just to get a stacked PR through it.
-- **Fix what could realistically hurt**: bugs people would hit, data loss, security, failures such as restarts and races. Fix, route, defer or reject each review finding as [finding triage](design/developer-workflows/pr-lifecycle.md#finding-triage) says. If a fix balloons, stop and ask. Small changes need no ledgers, audit suites or extra review machinery.
+- **Fix what could realistically hurt**: bugs people would hit, data loss, security, failures such as restarts and races. Fix, route, defer or reject each review finding as [finding triage](design/developer-workflows/pr-lifecycle.md#finding-triage) says. Keep fixes small and in scope. If one balloons, stop and ask. Small changes need no ledgers, audit suites or extra review machinery.
 - **Test what isn't covered,** extending existing tests where you can.
 - **Fix causes.** When a tool fails you twice, fix it if that's small, or log it in [AI observations](design/project-management/ai-observations.md).
 - **Be straight about proof.** Say what ran, what didn't, what's unfinished.
