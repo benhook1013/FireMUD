@@ -461,6 +461,16 @@
       ]
     },
     {
+      "description": "Hold Gatling below 3.17 until the user approves the Highcharts licence exception (FireController job job_fd62ececdac7027dde12b59dbb8bedd4)",
+      "matchManagers": [
+        "gradle"
+      ],
+      "matchPackageNames": [
+        "/^io\\.gatling[.:]/"
+      ],
+      "allowedVersions": "<3.17.0"
+    },
+    {
       "matchManagers": [
         "npm"
       ],
