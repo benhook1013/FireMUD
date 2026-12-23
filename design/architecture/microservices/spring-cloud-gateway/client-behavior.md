@@ -58,6 +58,7 @@ Unless explicitly described as current behavior, the sections below define the t
 - `/ws/game/**` -> Game Session Service.
 - `/api/admin/**` -> Logging & Admin Service.
 - `GET /api/design/ping` and `GET /api/design/templates` -> Game Design Service (static catalog).
+- `POST /api/design/assets` and `POST /api/design/templates` -> target-only Game Design creator writes, not current Gateway routes. They stay unavailable until the hosted-content gate in the [Game Design API contracts](../game-design-service/api-contracts.md) is implemented and proved.
 - `/api/account/**` -> Account Service.
 - `/api/session/**` -> Game Session Service HTTP control-plane family.
 - `/api/social/**` -> Social Groups Service.
