@@ -1981,35 +1981,56 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     var before = fixture.dsl().fetchSingle(imageQuery, attempt);
     assertThat(before.get("physical_marker_installed", Boolean.class)).isFalse();
     assertThat(admin.pttl(ascii(origin.redisKey()))).isEqualTo(-2L);
-    var missingKey = java.nio.ByteBuffer.wrap(ascii(origin.redisKey()));
-    var missingReads = new java.util.concurrent.atomic.AtomicInteger();
-    var listener =
-        new CommandListener() {
-          @Override
-          public void commandSucceeded(CommandSucceededEvent event) {
-            var command = event.getCommand();
-            if (command.getType() == CommandType.PTTL
-                && missingKey.equals(command.getArgs().getFirstEncodedKey())
-                && Long.valueOf(-2L).equals(command.getOutput().get())) {
-              missingReads.incrementAndGet();
-            }
-          }
-        };
-    ownerClient.addListener(listener);
-    try {
-      assertThatThrownBy(() -> capacityOwner().prepareOrigin(source, origin.request(), deadline()))
-          .isInstanceOf(IllegalStateException.class);
-      // Lettuce wakes the caller just before it reports the command to listeners.
-      await()
-          .atMost(Duration.ofSeconds(5))
-          .untilAsserted(() -> assertThat(missingReads).hasValue(1));
-    } finally {
-      ownerClient.removeListener(listener);
+    // The controlled request has no Account-evaluated authority tuple, so it cannot pass through
+    // prepareOrigin. Run the two steps that an exact retry takes there instead.
+    var retry = repository.prepare(origin);
+    assertThat(retry.insertedByThisCall()).isFalse();
+    assertThat(retry.retained().state()).isEqualTo(CanonicalGameplayCapacityOrigin.State.OPEN);
+    var descriptor =
+        catalog.require(CanonicalGameplayCapacityOriginCustodyRedisScriptContribution.SCRIPT_ID);
+    byte[] script;
+    try (var input = getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
+      assertThat(input).isNotNull();
+      script = input.readAllBytes();
     }
+    var redisOwner =
+        new CanonicalGameplayCapacityOriginRedisOwner(
+            () -> ownerClient.connect(ByteArrayCodec.INSTANCE),
+            () -> TimeUnit.SECONDS.toMillis(5),
+            close -> close.orTimeout(5, TimeUnit.SECONDS).join(),
+            script,
+            descriptor.sha256());
+    assertThatThrownBy(() ->
+            redisOwner.readExact(
+                origin,
+                retry.retained().ownerId(),
+                retry.retained().ownerFence(),
+                retry.retained().state()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact physical capacity origin custody unavailable");
     assertThat(fixture.dsl().fetchSingle(imageQuery, attempt)).isEqualTo(before);
     assertThat(admin.pttl(ascii(origin.redisKey()))).isEqualTo(-2L);
     assertThat(fixture.dsl().fetchCount(DSL.table("game_session_original_new_capacity_execution")))
         .isZero();
+    // The same read succeeds once the marker exists, so only the missing marker was refused.
+    redisOwner.apply(
+        origin,
+        CanonicalGameplayCapacityOriginRedisOwner.Action.INIT,
+        origin.selectedOwnerId(),
+        origin.selectedOwnerFence(),
+        origin.selectedOwnerId(),
+        origin.selectedOwnerFence(),
+        CanonicalGameplayCapacityOrigin.State.OPEN,
+        deadline());
+    assertThat(
+            redisOwner
+                .readExact(
+                    origin,
+                    retry.retained().ownerId(),
+                    retry.retained().ownerFence(),
+                    retry.retained().state())
+                .state())
+        .isEqualTo(CanonicalGameplayCapacityOrigin.State.OPEN);
   }
 
   @Test

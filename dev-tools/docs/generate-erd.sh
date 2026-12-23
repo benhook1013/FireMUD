@@ -72,7 +72,7 @@ for service in "${SERVICES[@]}"; do
   MIGRATION_DIR="services/$service/src/main/resources/db/migration"
   if [ -d "$MIGRATION_DIR" ]; then
     docker exec "$POSTGRES_CONTAINER" psql -U firemud -d firemud -v ON_ERROR_STOP=1 -c \
-      "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; DROP SCHEMA IF EXISTS saga CASCADE; CREATE SCHEMA saga;"
+      "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
 
     echo "Running Flyway migrations for $service"
     # The Gradle task doesn't read application.yml, so pass the settings the services set there.
@@ -100,21 +100,5 @@ for service in "${SERVICES[@]}"; do
   fi
 
 done
-
-echo "Generating ERD for saga schema"
-docker run --rm \
-  --network host \
-  --user "$(id -u):$(id -g)" \
-  -v "$(pwd)/$OUT_DIR":/output \
-  schemacrawler/schemacrawler:latest \
-  /opt/schemacrawler/bin/schemacrawler.sh \
-  --server=postgresql \
-  --host=localhost --port=5432 \
-  --user=firemud --password=firemud \
-  --schemas=saga \
-  --command=schema \
-  --info-level=standard \
-  --output-format=svg \
-  --output-file="/output/erd_saga.svg"
 
 echo "ERD diagrams saved to $OUT_DIR"
