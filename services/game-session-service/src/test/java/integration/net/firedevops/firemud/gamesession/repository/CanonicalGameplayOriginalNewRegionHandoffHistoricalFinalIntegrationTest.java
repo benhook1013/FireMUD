@@ -169,8 +169,14 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
           };
       var observedSql =
           org.jooq.impl.DSL.using(fixture.dsl().configuration().deriveAppending(observer));
-      var barrier = new CanonicalGameplayAccountAdmissionBarrierRepository(observedSql);
       long observationDeadline = deadline();
+      // Keep only the acceptance clock live so expiry cannot mask a missing revision check.
+      // The independent real FINAL read still uses the original bounded operation deadline.
+      var acceptanceClock =
+          Clock.fixed(
+              java.time.Instant.ofEpochMilli(observationDeadline - 1), java.time.ZoneOffset.UTC);
+      var barrier =
+          new CanonicalGameplayAccountAdmissionBarrierRepository(observedSql, acceptanceClock);
       var intent =
           barrier.beginFenceIntentWithFinalObservation(
               accountId,
@@ -222,13 +228,32 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
       long observationDeadline = CLOCK.millis() + 5_000L;
       long expiredAt = observationDeadline + 1L;
       var observed = new AtomicBoolean();
+      var inventoryLocked = new AtomicBoolean();
       var barrierClock = org.mockito.Mockito.mock(Clock.class);
-      doAnswer(call -> observed.get() ? expiredAt : observationDeadline - 1L)
+      doAnswer(call -> inventoryLocked.get() ? expiredAt : observationDeadline - 1L)
           .when(barrierClock)
           .millis();
       assertThat(barrierClock.millis()).isLessThan(observationDeadline);
+      var observer =
+          new org.jooq.impl.DefaultExecuteListener() {
+            @Override
+            public void executeEnd(org.jooq.ExecuteContext context) {
+              String sql = context.sql();
+              if (sql == null
+                  || !sql.contains("game_session_canonical_binding_inventory_clock")
+                  || !sql.contains("FOR UPDATE")
+                  || inventoryLocked.get()) return;
+              assertThat(observed)
+                  .as("exact physical FINAL observed before acquisition lock")
+                  .isTrue();
+              assertThat(barrierClock.millis()).isLessThan(observationDeadline);
+              inventoryLocked.set(true);
+            }
+          };
+      var observedSql =
+          org.jooq.impl.DSL.using(fixture.dsl().configuration().deriveAppending(observer));
       var barrier =
-          new CanonicalGameplayAccountAdmissionBarrierRepository(fixture.dsl(), barrierClock);
+          new CanonicalGameplayAccountAdmissionBarrierRepository(observedSql, barrierClock);
       var intent =
           barrier.beginFenceIntentWithFinalObservation(
               accountId,
@@ -241,6 +266,7 @@ class CanonicalGameplayOriginalNewRegionHandoffHistoricalFinalIntegrationTest
       assertThat(observed)
           .as("exact physical FINAL was observed before expiry was checked")
           .isTrue();
+      assertThat(inventoryLocked).as("observation expired at the actual acquisition lock").isTrue();
       assertThat(barrierClock.millis()).isEqualTo(expiredAt);
       assertThat(intent.state().name()).isEqualTo("ACQUISITION_INTENT");
       assertThat(barrier.readFinalObservation(intent.operationId())).isEmpty();

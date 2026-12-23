@@ -384,7 +384,12 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
         CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources.WorldRead
             .PLACEMENT;
     long started = System.nanoTime();
-    assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, CLOCK.millis() + 1500))
+    long cutoff = CLOCK.millis() + 1500;
+    // Anchor the comparison just after the original wall cutoff; this is an upper bound,
+    // not an additional operation budget.
+    var latestDispatchedDeadline =
+        io.grpc.Deadline.after(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+    assertThatThrownBy(() -> successor.resumeCompletedTransfer(failure, cutoff))
         .isInstanceOf(CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class)
         .cause()
         .isInstanceOfSatisfying(
@@ -393,6 +398,9 @@ class CanonicalGameplayOriginalNewRegionHandoffIntegrationTest
                 assertThat(timeout.getStatus().getCode())
                     .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
     assertThat(sources.withheldReadEntered.getCount()).isZero();
+    assertThat(sources.dispatchedWorldReadDeadline).isNotNull();
+    assertThat(sources.dispatchedWorldReadDeadline.compareTo(latestDispatchedDeadline))
+        .isLessThanOrEqualTo(0);
     assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
         .isLessThan(3500);
     assertThat(sqlImage()).isEqualTo(beforeWorldTimeout);

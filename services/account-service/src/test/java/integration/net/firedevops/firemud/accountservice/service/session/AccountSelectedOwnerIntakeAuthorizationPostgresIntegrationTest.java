@@ -591,6 +591,14 @@ class AccountSelectedOwnerIntakeAuthorizationPostgresIntegrationTest {
         serviceClock.advance(Duration.ofSeconds(31));
         assertThatThrownBy(fixture::issueCreator)
             .isInstanceOf(AccountControlUiIssuanceService.PermanentRecoveryDenialException.class);
+        assertThat(
+                f.dsl
+                    .fetchSingle(
+                        "SELECT status FROM account_control_ui_issuance_operations WHERE operation_id = ?",
+                        issuanceOperationId)
+                    .get("status", String.class))
+            .as("durable revocation intent exists before maintenance")
+            .isEqualTo("REVOKING");
         awaitDurableRevocation(fixture, f.dsl, issuanceOperationId);
       }
       assertThat(

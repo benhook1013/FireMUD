@@ -12,6 +12,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.time.Instant;
@@ -41,10 +42,13 @@ import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompl
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository.Completion;
 import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
 import net.firedevops.firemud.gamesession.service.CanonicalInitialAdmissionWorldVerifier;
+import net.firedevops.firemud.worldmanagement.v1.ActivatePreparedWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleSnapshot;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 
@@ -91,8 +95,76 @@ class RunOwnedFixtureFirstOpenCoordinatorTest {
     order.verifyNoMoreInteractions();
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void reusesCommittedLifecycleBytesWhileTheLaunchIsStillStarting(boolean requiresActivation) {
+    var f =
+        startingFixture(
+            requiresActivation
+                ? WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING
+                : WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE,
+            requiresActivation ? EPOCH - 1 : EPOCH);
+    if (requiresActivation) {
+      when(f.world.activatePreparedWorldInstance(TENANT_ROW, INSTANCE_ROW, EPOCH - 1))
+          .thenReturn(
+              ActivatePreparedWorldInstanceResponse.newBuilder()
+                  .setWorldInstance(
+                      WorldInstanceLifecycleSnapshot.newBuilder()
+                          .setStatus(
+                              WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE)
+                          .setLifecycleEpoch(EPOCH))
+                  .build());
+    }
+    var launchTarget = mock(CanonicalInitialAdmissionLaunchTarget.class, RETURNS_DEEP_STUBS);
+    when(launchTarget.association().isRunOwnedFixture()).thenReturn(true);
+    when(launchTarget.association().canonicalVersionId()).thenReturn(VERSION);
+    when(f.launches.readForInitialAdmission(NS, TENANT, REALM, INSTANCE))
+        .thenReturn(Optional.of(launchTarget));
+    var committedIntent = mock(CanonicalInitialAdmissionIntentSnapshot.class);
+    var lifecycle = mock(WorldCanonicalInstanceLifecycleEvidence.Request.class);
+    when(committedIntent.lifecycleRequest()).thenReturn(lifecycle);
+    when(f.intents.read(NS, REQUEST_ID)).thenReturn(Optional.of(committedIntent));
+    when(f.holds.acquire(f.hold, lifecycle)).thenReturn(f.identity);
+    when(f.admissions.read(NS, REQUEST_ID))
+        .thenReturn(Optional.empty(), Optional.of(f.proof(Outcome.COMMITTED)));
+
+    assertThat(f.coordinator.openFirstRealm().provesCommit()).isTrue();
+    if (requiresActivation) {
+      verify(f.world).activatePreparedWorldInstance(TENANT_ROW, INSTANCE_ROW, EPOCH - 1);
+    } else {
+      verify(f.world, never()).activatePreparedWorldInstance(anyLong(), anyLong(), anyLong());
+    }
+
+    var calls = inOrder(f.intents, f.holds, f.admissions, f.verifier, f.completions);
+    calls.verify(f.intents).reserveFixtureStarting(f.hold, lifecycle);
+    calls.verify(f.holds).acquire(f.hold, lifecycle);
+    calls.verify(f.intents).attachFixtureStarting(f.hold, f.identity);
+    calls.verify(f.admissions).reserveFixtureStarting(f.request);
+    calls.verify(f.verifier).verify(f.request);
+    calls.verify(f.completions).complete(f.request, f.worldProof);
+    calls.verify(f.admissions).commitFixture(f.request, f.worldProof);
+  }
+
   @Test
-  void reusesCommittedLifecycleBytesWhileTheLaunchIsStillStarting() {
+  void activationWithoutWorldSnapshotDoesNotReserveAdmissionOrAcquireHold() {
+    var f =
+        startingFixture(
+            WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_PREPARING, EPOCH - 1);
+    when(f.admissions.read(NS, REQUEST_ID)).thenReturn(Optional.empty());
+    when(f.world.activatePreparedWorldInstance(TENANT_ROW, INSTANCE_ROW, EPOCH - 1))
+        .thenReturn(ActivatePreparedWorldInstanceResponse.getDefaultInstance());
+
+    assertThatThrownBy(() -> f.coordinator.openFirstRealm())
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Fixture World activation failed");
+
+    verify(f.world).activatePreparedWorldInstance(TENANT_ROW, INSTANCE_ROW, EPOCH - 1);
+    verify(f.admissions).read(NS, REQUEST_ID);
+    verifyNoMoreInteractions(f.admissions);
+    verifyNoInteractions(f.launches, f.intents, f.holds, f.verifier, f.completions);
+  }
+
+  private static Fixture startingFixture(WorldInstanceLifecycleStatus status, long epoch) {
     var f = new Fixture();
     var starting =
         new FixtureCanonicalInstanceLaunch(
@@ -119,33 +191,10 @@ class RunOwnedFixtureFirstOpenCoordinatorTest {
             PrepareWorldInstanceResponse.newBuilder()
                 .setWorldInstance(
                     WorldInstanceLifecycleSnapshot.newBuilder()
-                        .setStatus(
-                            WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_ACTIVE)
-                        .setLifecycleEpoch(EPOCH))
+                        .setStatus(status)
+                        .setLifecycleEpoch(epoch))
                 .build());
-    var launchTarget = mock(CanonicalInitialAdmissionLaunchTarget.class, RETURNS_DEEP_STUBS);
-    when(launchTarget.association().isRunOwnedFixture()).thenReturn(true);
-    when(launchTarget.association().canonicalVersionId()).thenReturn(VERSION);
-    when(f.launches.readForInitialAdmission(NS, TENANT, REALM, INSTANCE))
-        .thenReturn(Optional.of(launchTarget));
-    var committedIntent = mock(CanonicalInitialAdmissionIntentSnapshot.class);
-    var lifecycle = mock(WorldCanonicalInstanceLifecycleEvidence.Request.class);
-    when(committedIntent.lifecycleRequest()).thenReturn(lifecycle);
-    when(f.intents.read(NS, REQUEST_ID)).thenReturn(Optional.of(committedIntent));
-    when(f.holds.acquire(f.hold, lifecycle)).thenReturn(f.identity);
-    when(f.admissions.read(NS, REQUEST_ID))
-        .thenReturn(Optional.empty(), Optional.of(f.proof(Outcome.COMMITTED)));
-
-    assertThat(f.coordinator.openFirstRealm().provesCommit()).isTrue();
-
-    var calls = inOrder(f.intents, f.holds, f.admissions, f.verifier, f.completions);
-    calls.verify(f.intents).reserveFixtureStarting(f.hold, lifecycle);
-    calls.verify(f.holds).acquire(f.hold, lifecycle);
-    calls.verify(f.intents).attachFixtureStarting(f.hold, f.identity);
-    calls.verify(f.admissions).reserveFixtureStarting(f.request);
-    calls.verify(f.verifier).verify(f.request);
-    calls.verify(f.completions).complete(f.request, f.worldProof);
-    calls.verify(f.admissions).commitFixture(f.request, f.worldProof);
+    return f;
   }
 
   @Test
