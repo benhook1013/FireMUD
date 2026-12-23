@@ -125,6 +125,7 @@ class SharedBackingTest(unittest.TestCase):
         from uuid import UUID, uuid5
 
         with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            import kind_entity_actor_cleanup as cleanup
             import kind_installed_actor_assignment as actor
 
         operation = "11111111-1111-4111-8111-111111111111"
@@ -146,7 +147,7 @@ class SharedBackingTest(unittest.TestCase):
             (root / "actor-owner").mkdir(mode=0o700)
             (root / "keys").mkdir(mode=0o700)
             (root / "keys/ca.crt").write_text("synthetic CA")
-            scope = SimpleNamespace(root=root, name="synthetic-kind")
+            scope = SimpleNamespace(root=root, name="synthetic-kind", node_uid="node", namespace_uid="namespace")
             original = {
                 "schema": "firemud.run-owned-initial-admission-fixture.v1",
                 "operationId": operation, "runId": scope.name, "composeProjectName": scope.name,
@@ -155,11 +156,19 @@ class SharedBackingTest(unittest.TestCase):
             destination = root / "actor-owner/capability.json"
             self.assertFalse(destination.exists())
             previous_umask = os.umask(0o077)
+            def retain_intent(path, record):
+                if not path.exists():
+                    self.assertFalse(destination.exists())
+                    path.write_text(json.dumps(record))
+                else:
+                    self.assertEqual(json.loads(path.read_bytes()), record)
             try:
-                with (patch.object(actor, "_read_owner", side_effect=[target, account] * 3) as owner_read,
+                with (patch.object(cleanup, "_identity", return_value={"postgres": {}, "sql": {}}),
+                      patch.object(actor, "_read_owner", side_effect=[target, account] * 3) as owner_read,
                       patch.object(actor.ssl, "PEM_cert_to_DER_cert", return_value=b"synthetic DER")):
-                    grant = actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds)
+                    grant = actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds, publish_intent=retain_intent)
                     actual = destination.read_bytes()
+                    self.assertEqual(json.loads((root / "entity-actor-state-intent.json").read_bytes())["grant"], grant)
                     self.assertEqual(json.loads(actual), grant)
                     self.assertEqual(grant["schema"], "firemud.run-owned-preseeded-actor-assignment.v4")
                     self.assertEqual(grant["action"], "INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT")
@@ -175,14 +184,14 @@ class SharedBackingTest(unittest.TestCase):
                     self.assertEqual(owner_read.call_args_list[0].kwargs["operation"], operation)
                     self.assertEqual(json.loads((root / "capability.json").read_bytes()), original)
                     with self.assertRaises(FileExistsError):
-                        actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds)
+                        actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds, publish_intent=retain_intent)
                     self.assertEqual(destination.read_bytes(), actual)
                     destination.unlink()
                     unrelated = root / "unrelated"
                     unrelated.write_bytes(b"keep")
                     destination.symlink_to(unrelated)
                     with self.assertRaises(FileExistsError):
-                        actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds)
+                        actor.authorize_installed_fixture_actor(scope, lambda seconds: seconds, publish_intent=retain_intent)
                     self.assertTrue(destination.is_symlink())
                     self.assertEqual(unrelated.read_bytes(), b"keep")
             finally:

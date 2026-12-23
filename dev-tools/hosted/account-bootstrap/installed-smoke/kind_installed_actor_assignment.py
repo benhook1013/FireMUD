@@ -39,7 +39,7 @@ def _intent_digest(assignment, account, target, name):
     return digest.hexdigest()
 
 
-def authorize_installed_fixture_actor(scope, deadline_seconds):
+def authorize_installed_fixture_actor(scope, deadline_seconds, *, publish_intent):
     initial = json.loads((scope.root / "capability.json").read_bytes())
     operation = str(UUID(initial["operationId"]))
     require(
@@ -89,11 +89,16 @@ def authorize_installed_fixture_actor(scope, deadline_seconds):
         "entityServerTrustRootSha256": hashlib.sha256(trust_root).hexdigest(),
     }
     raw = json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("ascii")
+    # Ownership changes irrevocably before the capability can authorize any write.
+    from kind_entity_actor_cleanup import make_intent
+
+    publish_intent(scope.root / "entity-actor-state-intent.json", make_intent(scope, grant, deadline_seconds))
     path = scope.root / "actor-owner/capability.json"
     with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o444), "wb") as output:
         output.write(raw)
         output.flush()
         os.fchmod(output.fileno(), 0o444)
+        os.fsync(output.fileno())
     return grant
 
 

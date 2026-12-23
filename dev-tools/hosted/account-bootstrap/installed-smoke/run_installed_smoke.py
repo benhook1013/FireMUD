@@ -517,7 +517,9 @@ def prove_held_clients(scope, gateway, proxy, gs, serve_initial_account=None, se
     if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
         from kind_installed_actor_assignment import authorize_installed_fixture_actor
 
-        actor_grant = authorize_installed_fixture_actor(scope, post_open_read_seconds)
+        actor_grant = authorize_installed_fixture_actor(
+            scope, post_open_read_seconds, publish_intent=publish_cleanup_record,
+        )
     if final_required:
         if actor_grant is None or serve_initial_account is None:
             raise ValueError("Installed positive player proof requires actual actor and INITIAL Account owners")
@@ -1045,7 +1047,7 @@ class PlacementCleanupPending(ValueError):
     """Logical termination is retained but physical disposal is not yet authorized."""
 
 
-def cleanup_owner(root, *, allow_legacy_disposed_verification=False):
+def cleanup_owner(root, *, allow_legacy_disposed_verification=False, entity_proof_pending=False):
     directory = root.lstat()
     if (
         root.resolve() != root
@@ -1095,7 +1097,32 @@ def cleanup_owner(root, *, allow_legacy_disposed_verification=False):
             "fixture": terminal["fixture"], "outcome": "verified",
         }:
             raise PlacementCleanupPending("Installed Smoke placement cleanup proof differs from its termination")
-    return {"scope": scope, "firstOpen": opened, "world": terminal}
+    owner = {"scope": scope, "firstOpen": opened, "world": terminal}
+    try:
+        entity_intent = read_cleanup_record(root / "entity-actor-state-intent.json")
+    except FileNotFoundError:
+        # A capability without its write-ahead owner intent is not evidence of no state.
+        if os.path.lexists(root / "actor-owner/capability.json"):
+            raise PlacementCleanupPending("Installed Entity actor ownership intent is missing") from None
+        return owner
+    if (entity_intent.get("schema") != "firemud.installed-fixture-entity-state/v1"
+            or entity_intent.get("fixture") != scope["cluster"]
+            or entity_intent.get("nodeUid") != scope["nodeUid"]
+            or entity_intent.get("namespaceUid") != scope["namespaceUid"]
+            or entity_intent["grant"]["expectedTarget"]["fixturePolicySeal"]["operationUuid"] != opened["operation"]):
+        raise PlacementCleanupPending("Installed Entity intent differs from the authenticated fixture")
+    if entity_proof_pending:
+        return owner
+    try:
+        entity = read_cleanup_record(root / "entity-actor-cleanup-proof.json")
+    except FileNotFoundError:
+        raise PlacementCleanupPending("Installed Entity actor cleanup proof is pending") from None
+    if (entity.get("intent") != entity_intent or type(entity.get("publicSchemaUsageViaPublic")) is not bool
+            or entity.get("disposition") not in
+            {"ABSENT", "RETAINED_FENCED_ACTOR"} or not re.fullmatch(r"sha256:[0-9a-f]{64}", entity.get("rowDigest", ""))):
+        raise PlacementCleanupPending("Installed Entity actor cleanup proof differs from its intent")
+    owner["entity"] = entity
+    return owner
 
 
 def cleanup_receipt(owner):
@@ -1105,6 +1132,8 @@ def cleanup_receipt(owner):
         "node": scope["node"],
         "container": scope["containerId"],
         "disposed": True,
+        **({"entity": owner["entity"], "entityRowsRetiredByPhysicalDisposal": True}
+           if "entity" in owner else {}),
     }
 
 
@@ -1117,7 +1146,7 @@ def read_cleanup_volume(intent, owner):
 def complete_cleanup(root, *, live_scope=None):
     from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
 
-    owner = cleanup_owner(root)
+    owner = cleanup_owner(root, entity_proof_pending=True)
     scope = owner["scope"]
     path = root / "smoke-cleanup-intent.json"
     if live_scope is not None and scope != {
@@ -1129,6 +1158,22 @@ def complete_cleanup(root, *, live_scope=None):
         "namespaceUid": live_scope.namespace_uid,
     }:
         raise ValueError("Installed Smoke cleanup does not match the live owner scope")
+    if os.path.lexists(root / "entity-actor-state-intent.json"):
+        state_intent = read_cleanup_record(root / "entity-actor-state-intent.json")
+        if not os.path.lexists(root / "entity-actor-cleanup-proof.json"):
+            if live_scope is None:
+                raise PlacementCleanupPending("Installed Entity actor proof must be completed on its retained live owner")
+            from kind_entity_actor_cleanup import fence_entity
+
+            end = time.monotonic() + 60
+            def remaining(cap):
+                budget = end - time.monotonic()
+                if budget <= 0:
+                    raise PlacementCleanupPending("Installed Entity writer sessions did not drain")
+                return min(cap, budget)
+            proof = fence_entity(live_scope, state_intent, remaining)
+            publish_cleanup_record(root / "entity-actor-cleanup-proof.json", proof)
+    owner = cleanup_owner(root)
     try:
         intent = read_cleanup_record(path)
     except FileNotFoundError:
