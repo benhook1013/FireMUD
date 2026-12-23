@@ -23,6 +23,8 @@ import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationR
  */
 final class CanonicalInitialPlayerLocationGrpcCodec {
   static final int SCHEMA_VERSION = 1;
+  static final int CREATED_SCHEMA_VERSION = 2;
+  static final int FIXTURE_SCHEMA_VERSION = 3;
   static final int MAX_REQUEST_BYTES = 16 * 1024;
   static final int MAX_REGION_REQUEST_BYTES = 16 * 1024;
   static final int MAX_REGION_RESPONSE_BYTES = 8 * 1024;
@@ -45,11 +47,12 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
       CanonicalInitialPlayerLocationRequest request, int maximumRequestBytes) {
     if (request == null
         || request.getSerializedSize() > maximumRequestBytes
-        || (request.getSchemaVersion() != SCHEMA_VERSION && request.getSchemaVersion() != 2)
+        || request.getSchemaVersion() < SCHEMA_VERSION
+        || request.getSchemaVersion() > FIXTURE_SCHEMA_VERSION
         || !request.getUnknownFields().asMap().isEmpty()
         || !request.hasExpectedTarget()
         || !request.getExpectedTarget().getUnknownFields().asMap().isEmpty()) {
-      throw invalid("a complete closed schema-1 or schema-2 request is required");
+      throw invalid("a complete closed initial-location request is required");
     }
 
     var target = request.getExpectedTarget();
@@ -70,16 +73,36 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
       throw invalid("a positive catalog revision and SHARED target are required");
     }
     rawDigest(target.getFrozenPolicyDigest(), "frozen_policy_digest");
-    boundedText(
-        target.getPublishedReleaseBundleRef(),
-        "published_release_bundle_ref",
-        MAX_RELEASE_REF_LENGTH);
+    if (request.getSchemaVersion() == FIXTURE_SCHEMA_VERSION) {
+      var seal = target.getFixturePolicySeal();
+      if (!target.hasFixturePolicySeal()
+          || !target.getPublishedReleaseBundleRef().isEmpty()
+          || !seal.getUnknownFields().asMap().isEmpty()) {
+        throw invalid("schema 3 requires only the exact fixture policy seal");
+      }
+      uuid(seal.getOperationUuid(), "fixture_policy_seal.operation_uuid");
+      String evidenceDigest =
+          prefixedDigest(seal.getEvidenceDigest(), "fixture_policy_seal.evidence_digest");
+      if (!evidenceDigest.substring("sha256:".length()).equals(target.getFrozenPolicyDigest())) {
+        throw invalid("fixture policy seal and frozen policy digest differ");
+      }
+    } else {
+      if (target.hasFixturePolicySeal()) {
+        throw invalid("published placement prohibits a fixture policy seal");
+      }
+      boundedText(
+          target.getPublishedReleaseBundleRef(),
+          "published_release_bundle_ref",
+          MAX_RELEASE_REF_LENGTH);
+    }
 
     PlayerCreatedActorOrigin createdOrigin = null;
     UUID assignmentId = null;
     String assignmentIntentDigest = null;
-    if (request.getSchemaVersion() == 1) {
-      if (request.hasPlayerCreatedOrigin()) throw invalid("schema 1 prohibits creation origin");
+    if (request.getSchemaVersion() != CREATED_SCHEMA_VERSION) {
+      if (request.hasPlayerCreatedOrigin()) {
+        throw invalid("PRESEEDED placement prohibits a creation origin");
+      }
       assignmentId = uuid(request.getAssignmentUuid(), "assignment_uuid");
       assignmentIntentDigest =
           rawDigest(request.getAssignmentIntentDigest(), "assignment_intent_digest");
@@ -147,7 +170,7 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
 
     var response =
         CanonicalInitialPlayerLocationResponse.newBuilder()
-            .setSchemaVersion(selection.playerCreatedOrigin() == null ? 1 : 2)
+            .setSchemaVersion(selection.schemaVersion())
             .setPlacementOperationUuid(selection.placementOperationId().toString())
             .setRequestDigest(result.requestDigest())
             .setCanonicalAccountUuid(selection.canonicalAccountId().toString())
@@ -159,6 +182,9 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
           .setAssignmentIntentDigest(selection.assignmentIntentDigest());
     } else {
       response.setPlayerCreatedOrigin(selection.playerCreatedOrigin());
+    }
+    if (selection.runOwnedFixture()) {
+      response.setFixturePolicySeal(selection.expectedTarget().getFixturePolicySeal());
     }
     if (result.outcome() == Outcome.APPLIED) {
       if (result.startLocation() == null
@@ -202,6 +228,30 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
     Objects.requireNonNull(selection, "selection");
     Objects.requireNonNull(result, "result");
     var placement = toResponse(selection, result.placementResult());
+    var response =
+        CanonicalInitialPlayerLocationRegionResponse.newBuilder()
+            .setPlacementResult(placement)
+            .setExpectedTarget(selection.expectedTarget())
+            .setCanonicalRegionInstanceUuid(result.canonicalRegionInstanceId().toString())
+            .setOperationalRegionUuid(result.operationalRegionId().toString())
+            .setPrivateWorldInstanceKey(result.privateWorldInstanceKey())
+            .setObservedRuntimeRoomKey(result.runtimeRoomInstanceKey());
+    if (selection.runOwnedFixture()) {
+      var fixture = result.fixtureLifecycleEvidence();
+      if (fixture == null
+          || fixture.lifecycleEpoch() != selection.activeLifecycleEpoch()
+          || !fixture
+              .fixtureProvenanceDigest()
+              .equals(selection.expectedTarget().getFixturePolicySeal().getEvidenceDigest())
+          || !regionTargetMatches(selection, fixture.request())) {
+        throw new IllegalStateException(
+            "Current World fixture region differs from its exact target");
+      }
+      return response
+          .setSchemaVersion(2)
+          .setFixtureLifecycleEvidence(ByteString.copyFrom(fixture.canonicalBytes()))
+          .build();
+    }
     var lifecycle = result.lifecycleEvidence();
     WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest = lifecycle.request();
     byte[] lifecycleRequestBytes = lifecycleRequest.canonicalBytes();
@@ -219,18 +269,7 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
         || !result.placementResult().startLocation().equals(lifecycle.startLocation())
         || !"ACTIVE".equals(lifecycle.lifecycleStatus())
         || lifecycle.lifecycleEpoch() != selection.activeLifecycleEpoch()
-        || !lifecycleRequest.canonicalTenantId().equals(selection.canonicalTenantId())
-        || !lifecycleRequest
-            .readRequestId()
-            .equals(
-                WorldCanonicalInstanceLifecycleEvidence.initialLocationReadRequestId(
-                    selection.placementOperationId()))
-        || !lifecycleRequest.canonicalGameInstanceId().equals(selection.canonicalGameInstanceId())
-        || !lifecycleRequest.playableStateNamespaceId().equals(selection.playableStateNamespaceId())
-        || !lifecycleRequest.playableStateScope().equals(selection.playableStateScope())
-        || !lifecycleRequest.worldSlug().equals(selection.worldSlug())
-        || !lifecycleRequest.canonicalVersionId().equals(selection.canonicalVersionId())
-        || !lifecycleRequest.publicProduction()
+        || !regionTargetMatches(selection, lifecycleRequest)
         || lifecycleRequestBytes.length > MAX_LIFECYCLE_REQUEST_BYTES
         || result.canonicalRegionInstanceId().equals(new UUID(0L, 0L))
         || result.operationalRegionId().equals(new UUID(0L, 0L))
@@ -251,18 +290,23 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
             .setGraphSha256(lifecycle.graphSha256())
             .setPreparationInputDigest(lifecycle.preparationInputDigest())
             .build();
-    var response =
-        CanonicalInitialPlayerLocationRegionResponse.newBuilder()
-            .setSchemaVersion(SCHEMA_VERSION)
-            .setPlacementResult(placement)
-            .setExpectedTarget(selection.expectedTarget())
-            .setCanonicalRegionInstanceUuid(result.canonicalRegionInstanceId().toString())
-            .setOperationalRegionUuid(result.operationalRegionId().toString())
-            .setPrivateWorldInstanceKey(result.privateWorldInstanceKey())
-            .setObservedRuntimeRoomKey(result.runtimeRoomInstanceKey())
-            .setLifecycle(consequence)
-            .build();
-    return response;
+    return response.setSchemaVersion(SCHEMA_VERSION).setLifecycle(consequence).build();
+  }
+
+  private static boolean regionTargetMatches(
+      Selection selection, WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
+    return lifecycleRequest.canonicalTenantId().equals(selection.canonicalTenantId())
+        && lifecycleRequest
+            .readRequestId()
+            .equals(
+                WorldCanonicalInstanceLifecycleEvidence.initialLocationReadRequestId(
+                    selection.placementOperationId()))
+        && lifecycleRequest.canonicalGameInstanceId().equals(selection.canonicalGameInstanceId())
+        && lifecycleRequest.playableStateNamespaceId().equals(selection.playableStateNamespaceId())
+        && lifecycleRequest.playableStateScope().equals(selection.playableStateScope())
+        && lifecycleRequest.worldSlug().equals(selection.worldSlug())
+        && lifecycleRequest.canonicalVersionId().equals(selection.canonicalVersionId())
+        && lifecycleRequest.publicProduction();
   }
 
   private static UUID uuid(String value, String field) {
@@ -360,6 +404,15 @@ final class CanonicalInitialPlayerLocationGrpcCodec {
       }
       Objects.requireNonNull(initialAdmissionHoldId, "initialAdmissionHoldId");
       Objects.requireNonNull(initialAdmissionHoldFence, "initialAdmissionHoldFence");
+    }
+
+    boolean runOwnedFixture() {
+      return expectedTarget.hasFixturePolicySeal();
+    }
+
+    int schemaVersion() {
+      if (runOwnedFixture()) return FIXTURE_SCHEMA_VERSION;
+      return playerCreatedOrigin == null ? SCHEMA_VERSION : CREATED_SCHEMA_VERSION;
     }
   }
 }

@@ -12,7 +12,8 @@ package net.firedevops.firemud.entitymanagement.service;
  */
 public interface RunOwnedPreseededAssignmentAuthority {
   enum Action {
-    PRESEEDED_ACTOR_ASSIGNMENT
+    PRESEEDED_ACTOR_ASSIGNMENT,
+    INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT
   }
 
   /**

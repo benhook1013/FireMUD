@@ -11,6 +11,7 @@ import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,8 +26,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureImmutableFileReader;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -37,7 +40,6 @@ import tools.jackson.databind.json.JsonMapper;
 public final class FixedDemoCatalogObserver {
   private static final String ROOT = "/run/firemud-fixed-demo/";
   private static final int MAX_BINDING_BYTES = 8192;
-  private static final int MAX_CATALOG_REQUEST_BYTES = 1024;
   private static final Metadata.Key<String> AUTHORIZATION =
       Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
   private static final Set<String> BINDING_FIELDS =
@@ -65,35 +67,48 @@ public final class FixedDemoCatalogObserver {
 
   public static void serve(String workload, Function<Installation, BindableService> bind)
       throws IOException, InterruptedException {
-    serveInstalled(workload, installation -> List.of(bind.apply(installation)));
+    serveInstalled(workload, (installation, ignored) -> List.of(bind.apply(installation)), false);
   }
 
   /** The installed Entity observer can also read the committed actor receipts from its database. */
   public static void serveEntity(Function<Installation, List<BindableService>> bind)
       throws IOException, InterruptedException {
-    serveInstalled("entity-management-service", bind);
+    serveInstalled(
+        "entity-management-service", (installation, ignored) -> bind.apply(installation), false);
+  }
+
+  public static void serveEntity(BiFunction<Installation, String, List<BindableService>> bind)
+      throws IOException, InterruptedException {
+    serveInstalled(
+        "entity-management-service",
+        bind,
+        "true".equals(System.getenv("FIREMUD_SMOKE_PRESEEDED_ACTOR_WRITER_ENABLED")));
   }
 
   private static void serveInstalled(
-      String workload, Function<Installation, List<BindableService>> bind)
+      String workload,
+      BiFunction<Installation, String, List<BindableService>> bind,
+      boolean pinActiveTrustRoot)
       throws IOException, InterruptedException {
     var installation = installation(workload, System.getenv());
-    var ssl =
+    var ca = certificate("FIREMUD_GRPC_CA_CERT_PATH");
+    var tls =
         GrpcSslContexts.forServer(
-                certificate("FIREMUD_GRPC_CERT_CHAIN_PATH").toFile(),
-                certificate("FIREMUD_GRPC_PRIVATE_KEY_PATH").toFile())
-            .trustManager(certificate("FIREMUD_GRPC_CA_CERT_PATH").toFile())
-            .clientAuth(ClientAuth.REQUIRE)
-            .build();
-    var server =
-        NettyServerBuilder.forPort(6565)
-            .sslContext(ssl)
-            .maxInboundMessageSize(MAX_CATALOG_REQUEST_BYTES);
-    for (var owner : List.copyOf(bind.apply(installation))) {
-      server.addService(
-          ServerInterceptors.interceptForward(
-              owner, new WorkloadOnly(), new GrpcPeerIdentityInterceptor()));
+            certificate("FIREMUD_GRPC_CERT_CHAIN_PATH").toFile(),
+            certificate("FIREMUD_GRPC_PRIVATE_KEY_PATH").toFile());
+    String activeTrustRootFingerprint = null;
+    if (pinActiveTrustRoot) {
+      byte[] bytes =
+          RunOwnedFixtureImmutableFileReader.readBoundedImmutableFile(
+              ca, 1024 * 1024, FixedDemoCatalogObserver::unavailable);
+      activeTrustRootFingerprint = trustRootFingerprint(bytes);
+      tls.trustManager(new ByteArrayInputStream(bytes));
+    } else {
+      tls.trustManager(ca.toFile());
     }
+    var ssl = tls.clientAuth(ClientAuth.REQUIRE).build();
+    var server = NettyServerBuilder.forPort(6565).sslContext(ssl);
+    configureServer(server, bind.apply(installation, activeTrustRootFingerprint));
     var listener = server.build().start();
     var shutdown = new Thread(listener::shutdown, "fixed-demo-catalog-shutdown");
     Runtime.getRuntime().addShutdownHook(shutdown);
@@ -102,6 +117,34 @@ public final class FixedDemoCatalogObserver {
     } finally {
       listener.shutdownNow();
       listener.awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  static void configureServer(NettyServerBuilder server, List<BindableService> owners) {
+    var services =
+        List.copyOf(owners).stream()
+            .map(owner ->
+                ServerInterceptors.interceptForward(
+                    owner, new WorkloadOnly(), new GrpcPeerIdentityInterceptor()))
+            .toList();
+    GrpcRequestBytePolicy.configureFixedDemoObserver(server, services);
+  }
+
+  private static String trustRootFingerprint(byte[] pem) {
+    try {
+      var certificates =
+          java.security.cert.CertificateFactory.getInstance("X.509")
+              .generateCertificates(new ByteArrayInputStream(pem));
+      if (certificates.size() != 1
+          || !(certificates.iterator().next() instanceof java.security.cert.X509Certificate root)
+          || root.getBasicConstraints() < 0) {
+        throw unavailable();
+      }
+      root.checkValidity();
+      return HexFormat.of()
+          .formatHex(MessageDigest.getInstance("SHA-256").digest(root.getEncoded()));
+    } catch (java.security.GeneralSecurityException failure) {
+      throw unavailable();
     }
   }
 

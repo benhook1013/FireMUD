@@ -141,6 +141,121 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
   }
 
   @Test
+  void fixturePlacementRequiresTheFrozenLaunchCleanupContract() {
+    try (Fixture f = fixture(null)) {
+      var source = new ControlledInstallationSource(artifact());
+      var registry = f.registry(source);
+      UUID earlierLaunch = UUID.randomUUID();
+      UUID placementLaunch = UUID.randomUUID();
+      registry.register();
+      registry.withLaunchOwners(earlierLaunch, () -> true);
+      assertThat(placementCleanupAuthorized(f, earlierLaunch, NAMESPACE)).isFalse();
+
+      source.replace(placementCleanupArtifact(f));
+      registry.register();
+      registry.withLaunchOwners(placementLaunch, () -> true);
+      assertThat(placementCleanupAuthorized(f, earlierLaunch, NAMESPACE)).isFalse();
+      assertThat(placementCleanupAuthorized(f, placementLaunch, NAMESPACE)).isTrue();
+      assertThat(placementCleanupAuthorized(f, placementLaunch, "other-namespace")).isFalse();
+      assertThat(placementCleanupAuthorized(f, UUID.randomUUID(), NAMESPACE)).isFalse();
+
+      source.replace(artifact());
+      registry.register();
+      assertThat(placementCleanupAuthorized(f, earlierLaunch, NAMESPACE)).isFalse();
+      assertThat(placementCleanupAuthorized(f, placementLaunch, NAMESPACE)).isTrue();
+    }
+  }
+
+  @Test
+  void fixturePlacementRejectsEachIndividualCleanupContractMismatch() {
+    try (Fixture f = fixture(null)) {
+      var source = new ControlledInstallationSource(placementCleanupArtifact(f));
+      var registry = f.registry(source);
+      UUID validLaunch = UUID.randomUUID();
+      registry.register();
+      registry.withLaunchOwners(validLaunch, () -> true);
+      assertThat(placementCleanupAuthorized(f, validLaunch, NAMESPACE)).isTrue();
+
+      // Every negative artifact starts with the same valid six-family shape, independently
+      // changing one required property. Each generated artifact has its own registration ID.
+      for (int familyIndex = 0; familyIndex < 6; familyIndex++) {
+        for (String field :
+            List.of(
+                "missing-family", "operation", "requestIdentity", "acknowledgement", "retention")) {
+          var changed = (ObjectNode) JSON.readTree(placementCleanupArtifact(f));
+          var world = (ObjectNode) changed.path("members").get(2);
+          var families = (ArrayNode) world.path("families");
+          var family = (ObjectNode) families.get(familyIndex);
+          String familyId = family.path("familyId").asText();
+          if ("missing-family".equals(field)) {
+            families.remove(familyIndex);
+          } else {
+            var cleanup = (ObjectNode) family.path("cleanupContract");
+            cleanup.put(field, "different-contract/v1");
+          }
+          source.replace(JSON.writeValueAsBytes(changed));
+          UUID rejectedLaunch = UUID.randomUUID();
+          registry.register();
+          registry.withLaunchOwners(rejectedLaunch, () -> true);
+          assertThat(placementCleanupAuthorized(f, rejectedLaunch, NAMESPACE))
+              .as("%s/%s", familyId, field)
+              .isFalse();
+          assertThat(placementCleanupAuthorized(f, validLaunch, NAMESPACE)).isTrue();
+        }
+      }
+    }
+  }
+
+  private static boolean placementCleanupAuthorized(
+      Fixture fixture, UUID instance, String namespace) {
+    return fixture
+        .dsl
+        .fetchSingle(
+            "SELECT world_fixture_placement_cleanup_launch_authorized(?::uuid, ?::varchar)",
+            instance,
+            namespace)
+        .get(0, Boolean.class);
+  }
+
+  private static byte[] placementCleanupArtifact(Fixture fixture) {
+    var catalog =
+        fixture.dsl.fetchSingle(
+            "SELECT catalog_epoch,catalog_digest FROM world_runtime_family_catalog_epoch "
+                + "ORDER BY catalog_epoch DESC LIMIT 1");
+    byte[] original = artifact();
+    var installation = (ObjectNode) JSON.readTree(original);
+    var members = (ArrayNode) installation.path("members");
+    var world = (ObjectNode) members.remove(1);
+    world.put("workloadName", "world-management-service");
+    world.put("containerName", "world-management-service");
+    members.add(world);
+    var source = (ObjectNode) world.path("catalogSources").get(0);
+    source.put("contract", "world-runtime-family-catalog/v1");
+    source.put("epoch", catalog.get("catalog_epoch", Long.class).toString());
+    source.put("digest", catalog.get("catalog_digest", String.class));
+    var families = world.putArray("families");
+    for (String name :
+        List.of(
+            "character_location",
+            "region_instance",
+            "room_instance",
+            "room_instance_exit",
+            "world_instance",
+            "zone_instance")) {
+      var family = families.addObject();
+      family.put("familyId", name);
+      family.put("catalogSourceId", source.path("sourceId").asText());
+      family.put("replacementClass", "S3");
+      var cleanup = family.putObject("cleanupContract");
+      cleanup.put("operation", "world-cleanup-run-owned-fixed-preset/v2");
+      cleanup.put("requestIdentity", "world-runtime-termination-snapshot/v1");
+      cleanup.put("acknowledgement", "world-run-owned-fixed-preset-cleanup-ack/v2");
+      cleanup.put("retention", "world-run-owned-fixed-preset-retain-fenced-placement/v2");
+    }
+    return JSON.writeValueAsBytes(installation);
+  }
+
+  @Test
   void frozenOwnersAreCompleteAndNewInstallationInvalidatesOldFreezeWithoutResampling() {
     try (Fixture f = fixture(null)) {
       var source = new ControlledInstallationSource(artifact());

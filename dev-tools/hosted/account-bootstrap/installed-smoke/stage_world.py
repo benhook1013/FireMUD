@@ -1,7 +1,10 @@
 """Boot native World against the authored-source receipt and private socket backing."""
 
+import hashlib
 import json
+import os
 import secrets
+import ssl
 import sys
 
 from kind_smoke_scope import DOCKER_ARGV_PREFIX
@@ -138,9 +141,18 @@ def stage_world(repo, root, head):
         ),
         "FIREMUD_SERVICES_GAME_DESIGN_SERVICE": "game-design-service:6565",
         "FIREMUD_SERVICES_GAME_SESSION_SERVICE": "game-session-service:6565",
+        "FIREMUD_SERVICES_ENTITY_MANAGEMENT_SERVICE": "entity-management-service:6565",
         "FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH": "/app/run-owned-initial-admission-capability.json",
         "FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH": "/app/run-owned-authored-world-source/source-receipt.json",
     }
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+        extra["FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"] = "true"
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK") == "true":
+        if extra.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") != "true":
+            raise ValueError("Installed LOOK requires installed actor placement")
+        leaf = ssl.PEM_cert_to_DER_cert((root / "keys/game-logic-service.crt").read_text())
+        extra["FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256"] = hashlib.sha256(leaf).hexdigest()
+        extra["FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK"] = "true"
     env.extend({"name": key, "value": value} for key, value in extra.items())
     source_container.update(name=name, image=runtime_ref_value, env=env)
     source_container["securityContext"].update(

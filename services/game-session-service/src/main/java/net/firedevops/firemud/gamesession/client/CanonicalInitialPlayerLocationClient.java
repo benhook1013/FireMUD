@@ -17,6 +17,7 @@ import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientInterceptor;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayActorOrigins;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRegionResponse;
@@ -29,7 +30,9 @@ public final class CanonicalInitialPlayerLocationClient
     extends AbstractReloadingBlockingGrpcClient<
         CanonicalInitialPlayerLocationServiceGrpc
             .CanonicalInitialPlayerLocationServiceBlockingStub> {
-  private static final int SCHEMA_VERSION = 1;
+  private static final int AUTHORED_REGION_SCHEMA_VERSION = 1;
+  private static final int FIXTURE_REGION_SCHEMA_VERSION = 2;
+  private static final int FIXTURE_PLACEMENT_SCHEMA_VERSION = 3;
   private static final long CALL_DEADLINE_SECONDS = 20L;
   private static final int MAX_REGION_REQUEST_BYTES = 16 * 1024;
   private static final int MAX_REGION_RESPONSE_BYTES = 8 * 1024;
@@ -149,7 +152,9 @@ public final class CanonicalInitialPlayerLocationClient
 
   private static void requireRequest(CanonicalInitialPlayerLocationRequest request) {
     Objects.requireNonNull(request, "request");
-    if ((request.getSchemaVersion() != 1 && request.getSchemaVersion() != 2)
+    if ((request.getSchemaVersion() != 1
+            && request.getSchemaVersion() != 2
+            && request.getSchemaVersion() != FIXTURE_PLACEMENT_SCHEMA_VERSION)
         || !request.getUnknownFields().asMap().isEmpty()
         || !request.hasExpectedTarget()) {
       throw new IllegalArgumentException(
@@ -183,10 +188,30 @@ public final class CanonicalInitialPlayerLocationClient
       throw new IllegalArgumentException("catalog_revision must be positive");
     }
     requireDigest(target.getFrozenPolicyDigest(), "frozen_policy_digest");
-    requireBoundedText(
-        target.getPublishedReleaseBundleRef(),
-        "published_release_bundle_ref",
-        MAX_RELEASE_REF_LENGTH);
+    if (request.getSchemaVersion() == FIXTURE_PLACEMENT_SCHEMA_VERSION) {
+      var seal = target.getFixturePolicySeal();
+      if (!target.hasFixturePolicySeal()
+          || !target.getPublishedReleaseBundleRef().isEmpty()
+          || !seal.getUnknownFields().asMap().isEmpty()) {
+        throw new IllegalArgumentException(
+            "Fixture placement requires only the fixture policy seal");
+      }
+      requireCanonicalNonNilUuid(seal.getOperationUuid(), "fixture_policy_seal.operation_uuid");
+      requirePrefixedDigest(seal.getEvidenceDigest(), "fixture_policy_seal.evidence_digest");
+      if (!seal.getEvidenceDigest().equals("sha256:" + target.getFrozenPolicyDigest())) {
+        throw new IllegalArgumentException(
+            "Fixture placement policy seal differs from the frozen policy");
+      }
+    } else {
+      if (target.hasFixturePolicySeal()) {
+        throw new IllegalArgumentException(
+            "Published placement cannot carry a fixture policy seal");
+      }
+      requireBoundedText(
+          target.getPublishedReleaseBundleRef(),
+          "published_release_bundle_ref",
+          MAX_RELEASE_REF_LENGTH);
+    }
     if (target.getPlayableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED) {
       throw new IllegalArgumentException("Initial admission requires SHARED playable state");
     }
@@ -218,6 +243,12 @@ public final class CanonicalInitialPlayerLocationClient
         || !request.getCharacterUuid().equals(response.getCharacterUuid())
         || !request.getAssignmentUuid().equals(response.getAssignmentUuid())
         || !request.getAssignmentIntentDigest().equals(response.getAssignmentIntentDigest())
+        || request.getExpectedTarget().hasFixturePolicySeal() != response.hasFixturePolicySeal()
+        || (response.hasFixturePolicySeal()
+            && !request
+                .getExpectedTarget()
+                .getFixturePolicySeal()
+                .equals(response.getFixturePolicySeal()))
         || request.hasPlayerCreatedOrigin() != response.hasPlayerCreatedOrigin()
         || (request.hasPlayerCreatedOrigin()
             && !request.getPlayerCreatedOrigin().equals(response.getPlayerCreatedOrigin()))) {
@@ -226,7 +257,7 @@ public final class CanonicalInitialPlayerLocationClient
     requireResponseUuid(response.getPlacementOperationUuid(), "placement_operation_uuid");
     requireResponseUuid(response.getCanonicalAccountUuid(), "canonical_account_uuid");
     requireResponseUuid(response.getCharacterUuid(), "character_uuid");
-    if (request.getSchemaVersion() == 1) {
+    if (request.getSchemaVersion() != 2) {
       requireResponseUuid(response.getAssignmentUuid(), "assignment_uuid");
       requireResponseRawDigest(response.getAssignmentIntentDigest(), "assignment_intent_digest");
     }
@@ -273,13 +304,17 @@ public final class CanonicalInitialPlayerLocationClient
   private void requireRegionResponse(
       CanonicalInitialPlayerLocationRequest request,
       CanonicalInitialPlayerLocationRegionResponse response) {
+    boolean fixture = request.getSchemaVersion() == FIXTURE_PLACEMENT_SCHEMA_VERSION;
+    int regionSchemaVersion =
+        fixture ? FIXTURE_REGION_SCHEMA_VERSION : AUTHORED_REGION_SCHEMA_VERSION;
     if (response == null
         || response.getSerializedSize() > MAX_REGION_RESPONSE_BYTES
-        || response.getSchemaVersion() != SCHEMA_VERSION
+        || response.getSchemaVersion() != regionSchemaVersion
         || !response.getUnknownFields().asMap().isEmpty()
         || !response.hasPlacementResult()
         || !response.hasExpectedTarget()
-        || !response.hasLifecycle()
+        || response.hasLifecycle() == fixture
+        || response.getFixtureLifecycleEvidence().isEmpty() == fixture
         || !request.getExpectedTarget().equals(response.getExpectedTarget())
         || !response.getExpectedTarget().getUnknownFields().asMap().isEmpty()) {
       throw invalidResponse("Region response is not a bounded, closed echo of the selected target");
@@ -305,6 +340,39 @@ public final class CanonicalInitialPlayerLocationClient
       throw invalidResponse("Region response changed the retained initial runtime room");
     }
 
+    WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest =
+        fixture
+            ? requireFixtureLifecycle(request, response)
+            : requireAuthoredLifecycle(request, response);
+    requireLifecycleTarget(request, lifecycleRequest);
+  }
+
+  private static WorldCanonicalInstanceLifecycleEvidence.Request requireFixtureLifecycle(
+      CanonicalInitialPlayerLocationRequest request,
+      CanonicalInitialPlayerLocationRegionResponse response) {
+    WorldRunOwnedFixtureLifecycleEvidence evidence;
+    try {
+      evidence =
+          WorldRunOwnedFixtureLifecycleEvidence.fromStored(
+              response.getFixtureLifecycleEvidence().toByteArray());
+    } catch (IllegalArgumentException invalid) {
+      throw invalidResponse("fixture_lifecycle_evidence is not closed canonical evidence", invalid);
+    }
+    var seal = request.getExpectedTarget().getFixturePolicySeal();
+    if (!"ACTIVE".equals(evidence.lifecycleStatus())
+        || evidence.lifecycleEpoch() != request.getActiveLifecycleEpoch()
+        || evidence.request().canonicalBytes().length > MAX_LIFECYCLE_REQUEST_BYTES
+        || !seal.getOperationUuid().equals(evidence.request().controlPlaneRequestId())
+        || !seal.getEvidenceDigest().equals(evidence.fixtureProvenanceDigest())) {
+      throw invalidResponse(
+          "Fixture region lifecycle differs from the selected epoch or policy seal");
+    }
+    return evidence.request();
+  }
+
+  private static WorldCanonicalInstanceLifecycleEvidence.Request requireAuthoredLifecycle(
+      CanonicalInitialPlayerLocationRequest request,
+      CanonicalInitialPlayerLocationRegionResponse response) {
     var lifecycle = response.getLifecycle();
     if (!lifecycle.getUnknownFields().asMap().isEmpty()
         || lifecycle.getCanonicalRequestBytes().isEmpty()
@@ -321,15 +389,18 @@ public final class CanonicalInitialPlayerLocationClient
     }
     requireResponseDigest(
         lifecycle.getPreparationInputDigest(), "lifecycle.preparation_input_digest");
-    WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest;
     try {
-      lifecycleRequest =
-          WorldCanonicalInstanceLifecycleEvidence.Request.fromStored(
-              lifecycle.getCanonicalRequestBytes().toByteArray());
+      return WorldCanonicalInstanceLifecycleEvidence.Request.fromStored(
+          lifecycle.getCanonicalRequestBytes().toByteArray());
     } catch (IllegalArgumentException invalid) {
       throw invalidResponse(
           "lifecycle.canonical_request_bytes is not a closed canonical request", invalid);
     }
+  }
+
+  private void requireLifecycleTarget(
+      CanonicalInitialPlayerLocationRequest request,
+      WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
     var target = request.getExpectedTarget();
     if (!lifecycleRequest.canonicalTenantId().toString().equals(target.getCanonicalTenantUuid())
         || !namespace.equals(lifecycleRequest.targetNamespace())

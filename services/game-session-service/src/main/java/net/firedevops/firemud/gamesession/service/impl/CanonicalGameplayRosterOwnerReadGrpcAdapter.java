@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.service.impl;
 
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.security.AdminAuthorizationException;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadEvidence;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterOwnerReadGrpcCodec;
@@ -17,6 +18,8 @@ import net.firedevops.firemud.gamesession.v1.GetPreseededActorAssignmentOwnerRea
 import net.firedevops.firemud.gamesession.v1.GetPreseededActorAssignmentOwnerReadResponse;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.grpc.server.service.GrpcService;
 
 /**
@@ -30,6 +33,7 @@ public final class CanonicalGameplayRosterOwnerReadGrpcAdapter
         .CanonicalGameplayRosterOwnerReadServiceImplBase {
   private final ObjectProvider<CanonicalPublishedPlayerRouteReadService> sourceReaderProvider;
   private final CanonicalGameplayRosterOwnerReadWorkloadGuard workloadGuard;
+  private final boolean fixtureAssignmentEnabled;
   private final ObjectProvider<
           net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner>
       referenceOwnerProvider;
@@ -40,13 +44,42 @@ public final class CanonicalGameplayRosterOwnerReadGrpcAdapter
     this(sourceReaderProvider, workloadNamespace, null);
   }
 
-  @org.springframework.beans.factory.annotation.Autowired
   public CanonicalGameplayRosterOwnerReadGrpcAdapter(
       ObjectProvider<CanonicalPublishedPlayerRouteReadService> sourceReaderProvider,
       @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace,
       ObjectProvider<
               net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner>
           referenceOwnerProvider) {
+    this(sourceReaderProvider, workloadNamespace, referenceOwnerProvider, false);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  public CanonicalGameplayRosterOwnerReadGrpcAdapter(
+      ObjectProvider<CanonicalPublishedPlayerRouteReadService> sourceReaderProvider,
+      @Value("${firemud.grpc.workload-namespace:}") String workloadNamespace,
+      ObjectProvider<
+              net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner>
+          referenceOwnerProvider,
+      Environment environment) {
+    this(
+        sourceReaderProvider,
+        workloadNamespace,
+        referenceOwnerProvider,
+        "dev".equals(workloadNamespace)
+            && environment.acceptsProfiles(Profiles.of("installed-play-kind & !prod & !production"))
+            && environment.getProperty(
+                "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED", Boolean.class, false)
+            && !environment.getProperty(PreV1GateWaivers.PROPERTY, Boolean.class, false));
+  }
+
+  private CanonicalGameplayRosterOwnerReadGrpcAdapter(
+      ObjectProvider<CanonicalPublishedPlayerRouteReadService> sourceReaderProvider,
+      String workloadNamespace,
+      ObjectProvider<
+              net.firedevops.firemud.gamesession.service.CanonicalGameplayRosterReferenceOwner>
+          referenceOwnerProvider,
+      boolean fixtureAssignmentEnabled) {
+    this.fixtureAssignmentEnabled = fixtureAssignmentEnabled;
     this.sourceReaderProvider = sourceReaderProvider;
     this.workloadGuard = new CanonicalGameplayRosterOwnerReadWorkloadGuard(workloadNamespace);
     this.referenceOwnerProvider = referenceOwnerProvider;
@@ -308,10 +341,26 @@ public final class CanonicalGameplayRosterOwnerReadGrpcAdapter
       GetPreseededActorAssignmentOwnerReadRequest request,
       StreamObserver<GetPreseededActorAssignmentOwnerReadResponse> responseObserver) {
     PreseededActorAssignmentOwnerReadEvidence.Request typedRequest;
+    PreseededActorAssignmentOwnerReadEvidence.FixtureRequest fixtureRequest;
     try {
       workloadGuard.requireEntityAssignmentOwnerReadCaller();
-      typedRequest = PreseededActorAssignmentOwnerReadGrpcCodec.fromRequest(request);
-      workloadGuard.requireConfiguredTargetNamespace(typedRequest.targetNamespace());
+      if (request.getSchemaVersion()
+          == PreseededActorAssignmentOwnerReadGrpcCodec.FIXTURE_SCHEMA_VERSION) {
+        if (!fixtureAssignmentEnabled) {
+          responseObserver.onError(
+              Status.PERMISSION_DENIED
+                  .withDescription("Fixture assignment source is disabled")
+                  .asRuntimeException());
+          return;
+        }
+        fixtureRequest = PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureRequest(request);
+        workloadGuard.requireConfiguredTargetNamespace(fixtureRequest.targetNamespace());
+        typedRequest = null;
+      } else {
+        typedRequest = PreseededActorAssignmentOwnerReadGrpcCodec.fromRequest(request);
+        workloadGuard.requireConfiguredTargetNamespace(typedRequest.targetNamespace());
+        fixtureRequest = null;
+      }
     } catch (AdminAuthorizationException denied) {
       responseObserver.onError(
           Status.PERMISSION_DENIED
@@ -330,10 +379,16 @@ public final class CanonicalGameplayRosterOwnerReadGrpcAdapter
       if (sourceReader == null) {
         throw new SourceUnavailableException();
       }
-      PreseededActorAssignmentOwnerReadEvidence evidence =
-          sourceReader.readCurrentForAssignment(typedRequest);
-      responseObserver.onNext(
-          PreseededActorAssignmentOwnerReadGrpcCodec.toResponse(typedRequest, evidence));
+      if (fixtureRequest != null) {
+        responseObserver.onNext(
+            PreseededActorAssignmentOwnerReadGrpcCodec.toFixtureResponse(
+                fixtureRequest, sourceReader.readCurrentForFixtureAssignment(fixtureRequest)));
+      } else {
+        PreseededActorAssignmentOwnerReadEvidence evidence =
+            sourceReader.readCurrentForAssignment(typedRequest);
+        responseObserver.onNext(
+            PreseededActorAssignmentOwnerReadGrpcCodec.toResponse(typedRequest, evidence));
+      }
       responseObserver.onCompleted();
     } catch (CanonicalPublishedPlayerRouteReadService.StaleAuthorityException stale) {
       responseObserver.onError(
