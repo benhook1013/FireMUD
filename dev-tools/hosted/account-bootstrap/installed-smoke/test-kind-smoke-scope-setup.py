@@ -47,6 +47,14 @@ class ScopeNamespaceSetupTest(unittest.TestCase):
     def create(self):
         return smoke.create_installed_smoke_scope(self.root, self.kind, self.image)
 
+    def test_actor_opt_in_scope_works_from_installed_smoke_only(self):
+        # The standalone scope test does not have account-bootstrap on sys.path.
+        self.read.side_effect = [self.status, {"metadata": {"uid": "synthetic-namespace-uid"}}]
+        with patch.dict(smoke.os.environ, {"FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT": "true"}):
+            self.assertEqual("synthetic-namespace-uid", self.create().namespace_uid)
+        self.assertIn(call("actor-owner"), self.root.__truediv__.call_args_list)
+        self.assertIn(call("actor-writer"), self.root.__truediv__.call_args_list)
+
     def test_success_hands_off_scope_without_rollback(self):
         self.read.side_effect = [self.status, {"metadata": {"uid": "synthetic-namespace-uid"}}]
         self.assertEqual("synthetic-namespace-uid", self.create().namespace_uid)

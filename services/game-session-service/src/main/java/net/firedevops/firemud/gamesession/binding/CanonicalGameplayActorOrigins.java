@@ -12,7 +12,8 @@ public final class CanonicalGameplayActorOrigins {
   private CanonicalGameplayActorOrigins() {}
 
   public static ActorOrigin fromWorldRequest(CanonicalInitialPlayerLocationRequest request) {
-    if (request.getSchemaVersion() == 1 && !request.hasPlayerCreatedOrigin()) {
+    if ((request.getSchemaVersion() == 1 || request.getSchemaVersion() == 3)
+        && !request.hasPlayerCreatedOrigin()) {
       UUID operation = UUID.fromString(request.getAssignmentUuid());
       if (!operation.toString().equals(request.getAssignmentUuid())) throw invalid();
       return new AssignmentOrigin(operation, request.getAssignmentIntentDigest());

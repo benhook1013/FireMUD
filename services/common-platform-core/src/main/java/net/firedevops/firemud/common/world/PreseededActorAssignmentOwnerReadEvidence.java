@@ -77,6 +77,69 @@ public record PreseededActorAssignmentOwnerReadEvidence(
     throw new IllegalArgumentException("Published policy digest must be canonical SHA-256");
   }
 
+  /** Exact SHARED fixture assignment selectors, with current counters supplied by the owner. */
+  public record FixtureRequest(
+      UUID assignmentUuid,
+      UUID canonicalAccountUuid,
+      String targetNamespace,
+      UUID canonicalTenantUuid,
+      String worldSlug,
+      UUID realmUuid,
+      String realmSlug,
+      UUID playableStateNamespaceUuid,
+      UUID canonicalGameInstanceUuid,
+      UUID canonicalVersionUuid,
+      long expectedCatalogRevision,
+      UUID expectedFixturePolicyOperationId,
+      String expectedFixturePolicyEvidenceDigest) {
+    public FixtureRequest {
+      Request.requireUuid(assignmentUuid, "assignmentUuid");
+      Request.requireUuid(canonicalAccountUuid, "canonicalAccountUuid");
+      if (!GrpcPeerIdentity.isValidNamespace(targetNamespace)) {
+        throw new IllegalArgumentException("targetNamespace must be a valid workload namespace");
+      }
+      Request.requireUuid(canonicalTenantUuid, "canonicalTenantUuid");
+      Request.requireSlug(worldSlug, "worldSlug");
+      Request.requireUuid(realmUuid, "realmUuid");
+      Request.requireSlug(realmSlug, "realmSlug");
+      Request.requireUuid(playableStateNamespaceUuid, "playableStateNamespaceUuid");
+      Request.requireUuid(canonicalGameInstanceUuid, "canonicalGameInstanceUuid");
+      Request.requireUuid(canonicalVersionUuid, "canonicalVersionUuid");
+      if (expectedCatalogRevision <= 0L) {
+        throw new IllegalArgumentException("expectedCatalogRevision must be positive");
+      }
+      if (expectedFixturePolicyOperationId == null
+          || expectedFixturePolicyOperationId.equals(new UUID(0L, 0L))
+          || expectedFixturePolicyEvidenceDigest == null
+          || !expectedFixturePolicyEvidenceDigest.matches("sha256:[0-9a-f]{64}")) {
+        throw new IllegalArgumentException("Exact fixture policy seal identity is required");
+      }
+    }
+
+    public CanonicalGameplayRosterOwnerReadEvidence.Request sourceSelector(
+        GameSessionCanonicalInitialAdmissionOwnerProof proof) {
+      Objects.requireNonNull(proof, "proof");
+      if (proof.outcome() != GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED) {
+        throw new IllegalArgumentException("Committed fixture assignment owner proof required");
+      }
+      return new CanonicalGameplayRosterOwnerReadEvidence.Request(
+          assignmentUuid,
+          canonicalAccountUuid,
+          targetNamespace,
+          canonicalTenantUuid,
+          worldSlug,
+          realmUuid,
+          realmSlug,
+          playableStateNamespaceUuid,
+          "SHARED",
+          canonicalGameInstanceUuid,
+          canonicalVersionUuid,
+          expectedCatalogRevision,
+          proof.committedPointerVersion(),
+          proof.holdIdentity().request().activeLifecycleEpoch());
+    }
+  }
+
   /** Selector-only assignment request; current pointer and World epoch counters are absent. */
   public record Request(
       UUID assignmentUuid,

@@ -207,7 +207,7 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
               .getValues(0, String.class);
       var upgraded = migration(f.dataSource, f.schema, null);
       upgraded.migrate();
-      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1070.7");
+      assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("1070.10");
       assertThat(f.rows()).isEqualTo(rows);
       assertThat(
               f.dsl
@@ -224,6 +224,9 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
                           AND version IS DISTINCT FROM '1070.5'
                           AND version IS DISTINCT FROM '1070.6'
                           AND version IS DISTINCT FROM '1070.7'
+                          AND version IS DISTINCT FROM '1070.8'
+                          AND version IS DISTINCT FROM '1070.9'
+                          AND version IS DISTINCT FROM '1070.10'
                       ORDER BY installed_rank
                       """)
                   .getValues(0, String.class))

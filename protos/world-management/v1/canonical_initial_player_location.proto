@@ -19,8 +19,9 @@ service CanonicalInitialPlayerLocationService {
 }
 
 // Closed selectors for one original Entity actor origin, one World initial-admission hold, and
-// its matching Game Session terminal. Schema 1 uses the PRESEEDED assignment fields; schema 2
-// uses player_created_origin and requires both assignment fields empty. No supplied proof bytes.
+// its matching Game Session terminal. Schema 1 selects a published PRESEEDED assignment.
+// Schema 2 selects player_created_origin and requires both assignment fields empty.
+// Schema 3 selects a run-owned PRESEEDED assignment through the expected target's fixture seal.
 message CanonicalInitialPlayerLocationRequest {
   uint32 schema_version = 1;
   string placement_operation_uuid = 2;
@@ -60,8 +61,10 @@ message CanonicalInitialPlayerLocationResponse {
   CanonicalInitialPlayerLocationRoom start_location = 11;
   // Private World runtime room key; not a canonical RoomInstanceRef or current occupancy.
   string private_runtime_room_key = 12;
-  // Present only for schema 2; schema 1 retains its original immutable assignment fields.
+  // Present only for schema 2.
   entity_management.v1.PlayerCreatedActorOrigin player_created_origin = 13;
+  // Present only for schema 3.
+  entity_management.v1.PreseededActorAssignmentFixturePolicySeal fixture_policy_seal = 14;
 }
 
 // This is the retained initial ROOM binding, not a read of current occupancy or activation.
@@ -82,7 +85,10 @@ message CanonicalInitialPlayerLocationRegionResponse {
   string operational_region_uuid = 5;
   int64 private_world_instance_key = 6;
   int64 observed_runtime_room_key = 7;
+  // Human lifecycle consequence, present for outer schema 1.
   CanonicalInitialPlayerLocationLifecycleConsequence lifecycle = 8;
+  // Exact canonical fixture lifecycle evidence, present for outer schema 2.
+  bytes fixture_lifecycle_evidence = 9;
 }
 
 // Bounded closed subset of the current lifecycle read. It omits the graph, launch binding, and

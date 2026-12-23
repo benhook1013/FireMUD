@@ -331,6 +331,100 @@ class PreseededActorAssignmentGrpcCodecTest {
         "ASSIGNED");
   }
 
+  @Test
+  void fixtureTargetRequiresItsOwnSchemaAndExactSeal() {
+    var original = request();
+    var seal =
+        new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+            VERSION_UUID, "sha256:" + "a".repeat(64));
+    var scope = PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED;
+    var target =
+        new PreseededActorAssignmentExpectedTarget(
+            TENANT_UUID,
+            REALM_UUID,
+            "earth",
+            "main",
+            "instance:opaque/value",
+            71L,
+            VERSION_UUID,
+            "a".repeat(64),
+            NAMESPACE_UUID,
+            null,
+            scope,
+            seal);
+    var intent =
+        new PreseededActorAssignmentRequest(
+            ASSIGNMENT_UUID,
+            ACCOUNT_UUID,
+            new PreseededActorCorePayload(PreseededActorCorePayload.ActorKind.PLAYER, "Sora"),
+            target);
+    var wire =
+        original.toBuilder()
+            .setSchemaVersion(2)
+            .setMutationIntentDigest(intent.mutationIntentDigest())
+            .setExpectedTarget(
+                original.getExpectedTarget().toBuilder()
+                    .clearPublishedReleaseBundleRef()
+                    .setPlayableStateScope(scope)
+                    .setFixturePolicySeal(
+                        net.firedevops.firemud.entitymanagement.v1
+                            .PreseededActorAssignmentFixturePolicySeal.newBuilder()
+                            .setOperationUuid(seal.operationUuid().toString())
+                            .setEvidenceDigest(seal.evidenceDigest())))
+            .build();
+
+    assertThat(PreseededActorAssignmentGrpcCodec.fromRequest(wire)).isEqualTo(intent);
+    var assigned =
+        new PreseededActorAssignmentResult(
+            ASSIGNMENT_UUID,
+            PreseededActorAssignmentResult.Outcome.ASSIGNED,
+            CHARACTER_UUID,
+            intent.mutationIntentDigest());
+    var conflict =
+        new PreseededActorAssignmentResult(
+            ASSIGNMENT_UUID,
+            PreseededActorAssignmentResult.Outcome.IDEMPOTENCY_CONFLICT,
+            null,
+            intent.mutationIntentDigest());
+    var assignedWire = PreseededActorAssignmentGrpcCodec.toResponse(intent, assigned);
+    var conflictWire = PreseededActorAssignmentGrpcCodec.toResponse(intent, conflict);
+    for (var response : java.util.List.of(assignedWire, conflictWire)) {
+      assertThat(response.getSchemaVersion()).isEqualTo(2);
+      assertThat(response.getAssignmentUuid()).isEqualTo(ASSIGNMENT_UUID.toString());
+      assertThat(response.getIntentDigest()).isEqualTo(intent.mutationIntentDigest());
+    }
+    assertThat(assignedWire.getOutcome())
+        .isEqualTo(PreseededActorAssignmentOutcome.PRESEEDED_ACTOR_ASSIGNMENT_OUTCOME_ASSIGNED);
+    assertThat(assignedWire.getCharacterUuid()).isEqualTo(CHARACTER_UUID.toString());
+    assertThat(conflictWire.getOutcome())
+        .isEqualTo(
+            PreseededActorAssignmentOutcome
+                .PRESEEDED_ACTOR_ASSIGNMENT_OUTCOME_IDEMPOTENCY_CONFLICT);
+    assertThat(conflictWire.hasCharacterUuid()).isFalse();
+    assertThat(
+            PreseededActorAssignmentGrpcCodec.toResponse(
+                PreseededActorAssignmentGrpcCodec.fromRequest(wire), assigned))
+        .isEqualTo(assignedWire);
+    assertThat(
+            PreseededActorAssignmentGrpcCodec.toResponse(
+                PreseededActorAssignmentGrpcCodec.fromRequest(wire), conflict))
+        .isEqualTo(conflictWire);
+    assertInvalid(
+        wire.toBuilder()
+            .setExpectedTarget(
+                wire.getExpectedTarget().toBuilder()
+                    .setFixturePolicySeal(
+                        wire.getExpectedTarget().getFixturePolicySeal().toBuilder()
+                            .setOperationUuid(ASSIGNMENT_UUID.toString())))
+            .build());
+    assertInvalid(wire.toBuilder().setSchemaVersion(1).build());
+    assertInvalid(
+        wire.toBuilder()
+            .setExpectedTarget(
+                wire.getExpectedTarget().toBuilder().setPublishedReleaseBundleRef("release:test"))
+            .build());
+  }
+
   private static AssignPreseededActorRequest request() {
     var target =
         new PreseededActorAssignmentExpectedTarget(

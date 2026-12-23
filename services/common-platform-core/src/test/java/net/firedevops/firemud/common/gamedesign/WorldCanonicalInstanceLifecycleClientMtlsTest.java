@@ -7,6 +7,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
 import com.google.protobuf.ByteString;
+import io.grpc.Context;
+import io.grpc.Deadline;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Server;
@@ -39,6 +41,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLException;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
@@ -54,6 +57,10 @@ import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEviden
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
 import net.firedevops.firemud.common.world.WorldDraftStartLocationEvidence;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.worldmanagement.v1.FixtureStartRegion;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadRunOwnedFixtureStartRoomResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadWorldCanonicalInstanceLifecycleResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInstanceLifecycleReadServiceGrpc;
@@ -83,6 +90,7 @@ class WorldCanonicalInstanceLifecycleClientMtlsTest {
   private AtomicInteger serverCallStarts;
   private AtomicInteger applicationCalls;
   private AtomicReference<String> receivedPeerUri;
+  private AtomicLong fixtureDeadlineNanos;
 
   @BeforeAll
   static void createTrustedWorkloadCertificates() throws Exception {
@@ -116,6 +124,33 @@ class WorldCanonicalInstanceLifecycleClientMtlsTest {
     assertThat(serverCallStarts).hasValue(1);
     assertThat(applicationCalls).hasValue(1);
     assertThat(receivedPeerUri).hasValue(GAME_SESSION_URI);
+  }
+
+  @Test
+  void fixtureStarterRegionUsesBoundedDeadlineWithAndWithoutReceivingDeadline() throws Exception {
+    var expected = evidence("ACTIVE", 7L, 10L, READ_REQUEST_ID);
+    startServer(pki.worldServer(), ResponseMode.EXACT, expected);
+    client = newClient(server);
+    client.init();
+
+    var defaultRead = client.readRunOwnedFixtureStartRegion(expected.request(), 7L, null);
+    assertThat(defaultRead.lifecycle().request()).isEqualTo(expected.request());
+    assertThat(defaultRead.lifecycle().lifecycleEpoch()).isEqualTo(7L);
+    assertThat(defaultRead.worldInstanceId()).isEqualTo(91L);
+    assertThat(defaultRead.runtimeRoomInstanceId()).isEqualTo(92L);
+    assertThat(fixtureDeadlineNanos.get())
+        .isPositive()
+        .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+    assertThat(receivedPeerUri).hasValue(GAME_SESSION_URI);
+
+    var boundedRead =
+        client.readRunOwnedFixtureStartRegion(
+            expected.request(), 7L, Deadline.after(3, TimeUnit.SECONDS));
+    assertThat(boundedRead).isEqualTo(defaultRead);
+    assertThat(fixtureDeadlineNanos.get())
+        .isPositive()
+        .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(3));
+    assertThat(applicationCalls).hasValue(2);
   }
 
   @Test
@@ -272,6 +307,7 @@ class WorldCanonicalInstanceLifecycleClientMtlsTest {
     serverCallStarts = new AtomicInteger();
     applicationCalls = new AtomicInteger();
     receivedPeerUri = new AtomicReference<>();
+    fixtureDeadlineNanos = new AtomicLong(-1);
     var service =
         new WorldCanonicalInstanceLifecycleReadServiceGrpc
             .WorldCanonicalInstanceLifecycleReadServiceImplBase() {
@@ -301,6 +337,42 @@ class WorldCanonicalInstanceLifecycleClientMtlsTest {
               response = WorldCanonicalInstanceLifecycleGrpcCodec.toResponse(decoded, expected);
             }
             observer.onNext(response);
+            observer.onCompleted();
+          }
+
+          @Override
+          public void readRunOwnedFixtureStartRoom(
+              ReadRunOwnedFixtureStartRoomRequest request,
+              StreamObserver<ReadRunOwnedFixtureStartRoomResponse> observer) {
+            applicationCalls.incrementAndGet();
+            var peer = GrpcPeerIdentity.current();
+            receivedPeerUri.set(peer == null ? null : peer.uri());
+            var deadline = Context.current().getDeadline();
+            fixtureDeadlineNanos.set(
+                deadline == null ? -1 : deadline.timeRemaining(TimeUnit.NANOSECONDS));
+            var decoded =
+                WorldCanonicalInstanceLifecycleGrpcCodec.fromRequest(request.getLifecycle());
+            var fixture =
+                new WorldRunOwnedFixtureLifecycleEvidence(
+                    decoded,
+                    decoded.expectedReleaseAttestationDigest(),
+                    expected.preparationInputDigest(),
+                    "ACTIVE",
+                    request.getExpectedRegionLifecycleEpoch(),
+                    expected.rowVersion());
+            observer.onNext(
+                ReadRunOwnedFixtureStartRoomResponse.newBuilder()
+                    .setLifecycle(
+                        WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                            decoded, fixture))
+                    .setRoomInstanceKey("R-92")
+                    .setRegion(
+                        FixtureStartRegion.newBuilder()
+                            .setPrivateWorldInstanceKey(91L)
+                            .setRoomTemplateUuid("11111111-1111-4111-8111-111111111111")
+                            .setCanonicalRegionInstanceUuid("22222222-2222-4222-8222-222222222222")
+                            .setOperationalRegionUuid("33333333-3333-4333-8333-333333333333"))
+                    .build());
             observer.onCompleted();
           }
         };

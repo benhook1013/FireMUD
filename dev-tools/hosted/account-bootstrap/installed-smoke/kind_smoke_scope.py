@@ -6,6 +6,7 @@ import re
 import secrets
 import selectors
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ _OWNER_PATHS = {
     "world-hold": "/firemud-owner-hold",
     "coordination-hold": "/var/lib/firemud-fixture/dev/initial-login-coordination-hold",
 }
+ACTOR_OWNER_PATH = "/firemud-owner-fixture-actor"
+ENTITY_WRITER_PATH = "/firemud-owner-fixture-entity-writer"
 _PINNED_NODE_IMAGE = re.compile(r"kindest/node(?::v[0-9]+\.[0-9]+\.[0-9]+)?@sha256:[0-9a-f]{64}")
 DOCKER_ARGV_PREFIX = ("docker", "--host", "unix:///var/run/docker.sock")
 _KIND_CLUSTER_LABEL = "io.x-k8s.kind.cluster"
@@ -70,7 +73,22 @@ def create_installed_smoke_scope(root, kind, node_image):
     node = f"{run}-control-plane"
     kubeconfig = root / "kubeconfig"
     mounts = []
-    for directory, target in _OWNER_PATHS.items():
+    owner_paths = dict(_OWNER_PATHS)
+    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
+        # Standalone callers do not necessarily use run_installed_smoke.main's
+        # import path setup. Resolve the sibling owner declarations locally.
+        bootstrap = str(Path(__file__).resolve().parent.parent)
+        sys.path.insert(0, bootstrap)
+        try:
+            from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM
+        finally:
+            sys.path.pop(0)
+
+        owner_paths.update({
+            "actor-owner": f"/var/lib/firemud-fixture/dev/{ACTOR_CAPABILITY_CLAIM}",
+            "actor-writer": f"/var/lib/firemud-fixture/dev/{ENTITY_WRITER_CLAIM}",
+        })
+    for directory, target in owner_paths.items():
         host = root / directory
         host.mkdir(mode=0o700)
         mounts.append({"hostPath": str(host), "containerPath": target, "readOnly": True})

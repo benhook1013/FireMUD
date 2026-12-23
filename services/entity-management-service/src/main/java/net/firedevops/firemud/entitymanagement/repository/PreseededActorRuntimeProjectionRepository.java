@@ -24,12 +24,12 @@ final class PreseededActorRuntimeProjectionRepository {
             """
             INSERT INTO entity_preseeded_actor_runtime_projections
               (tenant_uuid, playable_state_namespace_id, game_instance_id, character_uuid,
-               assignment_uuid, intent_digest, published_owner_proof_digest)
+               assignment_uuid, intent_digest, published_owner_proof_digest, fixture_owner_proof_digest)
             SELECT tenant_uuid, playable_state_namespace_id, game_instance_id, character_uuid,
-                   assignment_uuid, intent_digest, published_owner_proof_digest
+                   assignment_uuid, intent_digest, published_owner_proof_digest, fixture_owner_proof_digest
               FROM entity_preseeded_actor_assignment_operations
              WHERE assignment_uuid = ? AND character_uuid = ? AND intent_digest = ?
-               AND status = 'ASSIGNED' AND publication_evidence_format = 'CANONICAL_UUID'
+               AND status = 'ASSIGNED' AND publication_evidence_format IN ('CANONICAL_UUID', 'RUN_OWNED_FIXTURE')
             """,
             receipt.assignmentUuid(),
             receipt.characterUuid(),
@@ -48,7 +48,8 @@ final class PreseededActorRuntimeProjectionRepository {
               FROM entity_preseeded_actor_runtime_projections
              WHERE tenant_uuid = ? AND playable_state_namespace_id = ? AND game_instance_id = ?
                AND character_uuid = ? AND assignment_uuid = ? AND intent_digest = ?
-               AND published_owner_proof_digest = ? AND projection_state = 'CURRENT'
+               AND published_owner_proof_digest IS NOT DISTINCT FROM ?
+               AND fixture_owner_proof_digest IS NOT DISTINCT FROM ? AND projection_state = 'CURRENT'
             """,
             target.canonicalTenantUuid(),
             target.playableStateNamespaceId(),
@@ -56,7 +57,8 @@ final class PreseededActorRuntimeProjectionRepository {
             receipt.characterUuid(),
             receipt.assignmentUuid(),
             receipt.intentDigest(),
-            receipt.publishedOwnerProofDigest());
+            receipt.publishedOwnerProofDigest(),
+            receipt.fixtureGameSessionOwnerProofDigest());
     if (row == null) {
       return Optional.empty();
     }

@@ -69,7 +69,8 @@ public final class AccountInstalledFixtureScope {
     }
   }
 
-  private Capability requireCurrentCapability() {
+  /** Returns the owner-qualified immutable capability for this exact installed scope. */
+  public Capability requireCurrentCapability() {
     byte[] capabilityBytes =
         RunOwnedFixtureImmutableFileReader.readBoundedImmutableFile(
             capabilityPath, MAX_CAPABILITY_BYTES, ReceiverUnavailableException::new);
