@@ -61,7 +61,7 @@ GitHub `CLEAN`, zero threads, or green CI alone is not readiness. Do not describ
 
 Merge authority:
 
-- The human merges. An agent merges, or enables auto-merge on, a PR only when the human asks for that PR, after checking the criteria above. GitHub requires no approving review, so a push after auto-merge is armed can merge unreviewed: disable auto-merge before pushing new functionality, and re-check the criteria on the new head before enabling it again.
+- The human merges. An agent merges, or enables auto-merge on, a PR only when the human asks for that PR, directly or through the project coordinator, after checking the criteria above. GitHub requires no approving review, so a push after auto-merge is armed can merge unreviewed: disable auto-merge before pushing new functionality, and re-check the criteria on the new head before enabling it again.
 - An agent closes a PR only when the human asks, or when it is superseded, after recording its replacement and checking it preserves the intended work.
 - Merging or closing a PR never removes it from the FireController queue. Queue removal needs explicit human authorization and a recorded reason.
 
