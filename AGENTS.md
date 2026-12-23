@@ -7,7 +7,7 @@ If a guideline gets in the way of your goal, use your judgement and say what you
 ## Firm limits
 
 - **Stops:** when the user says stop, stop what they're replying to at once and carry on with the rest. If unsure what they mean, pause and ask. Start nothing new on paused work until they resume it.
-- **Merging:** the user merges. Don't merge, arm auto-merge or close PRs, except as [PR lifecycle](design/developer-workflows/pr-lifecycle.md#review-completion-criteria) allows.
+- **Merging:** the user merges. Don't merge, or arm auto-merge, unless they ask you to for that PR; then check [it's ready](design/developer-workflows/pr-lifecycle.md#review-completion-criteria) first. Close a PR only when they ask, or it's superseded and you record the replacement.
 - **Shared PC:** work in your own worktree. Once its work is merged or in a PR, a finished job leaves nothing behind: delete its worktree, scratch files and any branch an open PR doesn't need. Leave other agents' worktrees, branches, stashes and running programs alone.
 - **Uncommitted changes:** never discard, stash, reset or clean changes you didn't make. If edits overlap and you're unsure, ask.
 - **Remote machines and live data:** act only with a go-ahead that covers that machine and action; a runbook isn't one. Say what you'll change and how it will be undone. Looking is fine.
