@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureImmutableFileReader;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -39,7 +40,6 @@ import tools.jackson.databind.json.JsonMapper;
 public final class FixedDemoCatalogObserver {
   private static final String ROOT = "/run/firemud-fixed-demo/";
   private static final int MAX_BINDING_BYTES = 8192;
-  private static final int MAX_CATALOG_REQUEST_BYTES = 1024;
   private static final Metadata.Key<String> AUTHORIZATION =
       Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
   private static final Set<String> BINDING_FIELDS =
@@ -107,15 +107,8 @@ public final class FixedDemoCatalogObserver {
       tls.trustManager(ca.toFile());
     }
     var ssl = tls.clientAuth(ClientAuth.REQUIRE).build();
-    var server =
-        NettyServerBuilder.forPort(6565)
-            .sslContext(ssl)
-            .maxInboundMessageSize(MAX_CATALOG_REQUEST_BYTES);
-    for (var owner : List.copyOf(bind.apply(installation, activeTrustRootFingerprint))) {
-      server.addService(
-          ServerInterceptors.interceptForward(
-              owner, new WorkloadOnly(), new GrpcPeerIdentityInterceptor()));
-    }
+    var server = NettyServerBuilder.forPort(6565).sslContext(ssl);
+    configureServer(server, bind.apply(installation, activeTrustRootFingerprint));
     var listener = server.build().start();
     var shutdown = new Thread(listener::shutdown, "fixed-demo-catalog-shutdown");
     Runtime.getRuntime().addShutdownHook(shutdown);
@@ -125,6 +118,16 @@ public final class FixedDemoCatalogObserver {
       listener.shutdownNow();
       listener.awaitTermination(5, TimeUnit.SECONDS);
     }
+  }
+
+  static void configureServer(NettyServerBuilder server, List<BindableService> owners) {
+    var services =
+        List.copyOf(owners).stream()
+            .map(owner ->
+                ServerInterceptors.interceptForward(
+                    owner, new WorkloadOnly(), new GrpcPeerIdentityInterceptor()))
+            .toList();
+    GrpcRequestBytePolicy.configureFixedDemoObserver(server, services);
   }
 
   private static String trustRootFingerprint(byte[] pem) {
