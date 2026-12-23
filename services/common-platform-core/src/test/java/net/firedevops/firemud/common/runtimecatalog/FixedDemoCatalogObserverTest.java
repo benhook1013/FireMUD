@@ -153,7 +153,9 @@ class FixedDemoCatalogObserverTest {
     var client = CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel);
     var request = maximumFixtureAssignment();
     assertThat(request.getSerializedSize()).isEqualTo(1798);
-    assertThat(request.getSerializedSize()).isGreaterThan(CATALOG_LIMIT).isLessThan(ASSIGNMENT_LIMIT);
+    assertThat(request.getSerializedSize())
+        .isGreaterThan(CATALOG_LIMIT)
+        .isLessThan(ASSIGNMENT_LIMIT);
     assertThat(client.withDeadlineAfter(5, TimeUnit.SECONDS).assignPreseededActor(request))
         .isEqualTo(AssignPreseededActorResponse.getDefaultInstance());
 
@@ -161,12 +163,14 @@ class FixedDemoCatalogObserverTest {
     var canonicalInstance =
         request.toBuilder()
             .setExpectedTarget(
-                request.getExpectedTarget().toBuilder().setGameInstanceId(request.getAssignmentUuid()))
+                request.getExpectedTarget().toBuilder()
+                    .setGameInstanceId(request.getAssignmentUuid()))
             .setMutationIntentDigest(
                 "84f1f2a69357325687a48540fab7eb24b187ac0754649c4e3718164dc65eec9d")
             .build();
     assertThat(canonicalInstance.getSerializedSize()).isEqualTo(1068);
-    assertThat(client.withDeadlineAfter(5, TimeUnit.SECONDS).assignPreseededActor(canonicalInstance))
+    assertThat(
+            client.withDeadlineAfter(5, TimeUnit.SECONDS).assignPreseededActor(canonicalInstance))
         .isEqualTo(AssignPreseededActorResponse.getDefaultInstance());
 
     // Exercise the raw preparse method limit even when LOOK raises the transport ceiling.
