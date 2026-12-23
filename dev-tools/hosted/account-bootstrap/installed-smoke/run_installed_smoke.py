@@ -737,7 +737,7 @@ class PlacementCleanupPending(ValueError):
     """Logical termination is retained but physical disposal is not yet authorized."""
 
 
-def cleanup_owner(root):
+def cleanup_owner(root, *, allow_legacy_disposed_verification=False):
     directory = root.lstat()
     if (
         root.resolve() != root
@@ -773,8 +773,9 @@ def cleanup_owner(root):
     ):
         raise ValueError("Installed Smoke lost its exact authenticated termination or owner scope")
     required = terminal.get("placementCleanupRequired")
-    if type(required) is not bool:
-        # Old receipt shape cannot prove placement wasn't selected. Do not guess or dispose.
+    # A legacy receipt does not establish whether placement proof was required.
+    # Only read-only verification of already-retained completed disposal may proceed.
+    if type(required) is not bool and not (allow_legacy_disposed_verification and set(terminal) == fields):
         raise PlacementCleanupPending("Installed Smoke lacks the retained placement cleanup requirement")
     if required:
         try:
@@ -834,9 +835,10 @@ def complete_cleanup(root, *, live_scope=None):
 
 
 def verify_cleanup(root):
+    """Verify retained physical disposal, never infer missing legacy placement proof."""
     from kind_smoke_scope import verify_smoke_scope_disposed
 
-    owner = cleanup_owner(root)
+    owner = cleanup_owner(root, allow_legacy_disposed_verification=True)
     intent = read_cleanup_record(root / "smoke-cleanup-intent.json")
     receipt = read_cleanup_record(root / "smoke-cleanup-receipt.json")
     if receipt != cleanup_receipt(owner):

@@ -2037,6 +2037,45 @@ class InstalledFenceCleanupTest(unittest.TestCase):
                         )
                 self.assertEqual(events, ["first-open", "held-client", "terminate", "retain-termination"])
 
+    def test_held_client_and_termination_retention_failures_preserve_both(self):
+        with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            from kind_smoke_world_hold import _complete_with_held_client_check
+
+        first_open, terminated = object(), object()
+        cleanup_failure = RuntimeError("synthetic placement cleanup proof failure")
+        for refuses in (False, True):
+            with self.subTest(refuses=refuses):
+                events = []
+                original = RuntimeError("synthetic held client refusal")
+
+                def record_first_open(result, events=events):
+                    self.assertIs(result, first_open)
+                    events.append("first-open")
+
+                def held_client(result, events=events, refuses=refuses, original=original):
+                    self.assertIs(result, first_open)
+                    events.append("held-client")
+                    if refuses:
+                        raise original
+
+                def serve(check_clients, events=events):
+                    check_clients(first_open)
+                    events.append("terminate")
+                    return terminated
+
+                def retain_termination(result, events=events):
+                    self.assertIs(result, terminated)
+                    events.append("retain-termination")
+                    # The actual owner can retain logical termination before placement proof fails.
+                    raise cleanup_failure
+
+                with patch("builtins.print"), self.assertRaises(RuntimeError) as caught:
+                    _complete_with_held_client_check(serve, record_first_open, held_client, retain_termination)
+                self.assertIs(caught.exception, original if refuses else cleanup_failure)
+                if refuses:
+                    self.assertIs(caught.exception.__cause__, cleanup_failure)
+                self.assertEqual(events, ["first-open", "held-client", "terminate", "retain-termination"])
+
 
 class InstalledSmokeCleanupTest(unittest.TestCase):
     def setUp(self):
@@ -2336,6 +2375,40 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             self.runner["complete_cleanup"](self.root, live_scope=self.scope)
         capture.assert_not_called()
         delete.assert_not_called()
+
+    def test_legacy_disposed_cleanup_verification_is_read_only(self):
+        terminal = {key: value for key, value in self.terminated.items() if key != "placementCleanupRequired"}
+        intent = {"scope": self.scope_record, "firstOpen": self.opened, "world": terminal, "volume": self.volume}
+        receipt = {"world": terminal, "node": self.scope.node, "container": self.scope.container_id, "disposed": True}
+        self.seal("first-open-termination-receipt.json", terminal)
+        self.seal("smoke-cleanup-intent.json", intent)
+        self.seal("smoke-cleanup-receipt.json", receipt)
+        original = {path: path.read_bytes() for path in self.root.iterdir() if path.is_file()}
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume") as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            patch.object(self.scope_module, "verify_smoke_scope_disposed") as verify,
+        ):
+            self.runner["verify_cleanup"](self.root)
+            verify.assert_called_once_with(self.scope_record, self.volume)
+            for live in (self.scope, None):
+                with self.assertRaisesRegex(ValueError, "lacks the retained placement cleanup requirement"):
+                    self.runner["complete_cleanup"](self.root, live_scope=live)
+            self.assertEqual({path: path.read_bytes() for path in original}, original)
+            self.seal("smoke-cleanup-receipt.json", {**receipt, "disposed": False})
+            with self.assertRaisesRegex(ValueError, "cleanup evidence differs"):
+                self.runner["verify_cleanup"](self.root)
+            self.seal("smoke-cleanup-receipt.json", receipt)
+            self.seal("smoke-cleanup-intent.json", {**intent, "world": self.terminated})
+            with self.assertRaisesRegex(ValueError, "cleanup intent differs"):
+                self.runner["verify_cleanup"](self.root)
+            self.seal("smoke-cleanup-intent.json", intent)
+            self.seal("first-open-termination-receipt.json", {**terminal, "placementCleanupRequired": None})
+            with self.assertRaisesRegex(ValueError, "lacks the retained placement cleanup requirement"):
+                self.runner["verify_cleanup"](self.root)
+            verify.assert_called_once()
+            capture.assert_not_called()
+            delete.assert_not_called()
 
     def test_recovery_cannot_recreate_the_original_cleanup_authority(self):
         with (

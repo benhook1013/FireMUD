@@ -154,7 +154,13 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
             client_failure = failure
             print(f"Installed held client failed: {type(failure).__name__}: {failure}", flush=True)
 
-    termination = retain_termination(serve(check_clients))
+    result = serve(check_clients)
+    try:
+        termination = retain_termination(result)
+    except Exception as cleanup_failure:
+        if client_failure is not None:
+            raise client_failure from cleanup_failure
+        raise
     if client_failure is not None:
         raise client_failure
     return termination

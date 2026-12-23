@@ -106,6 +106,38 @@ class CanonicalPreseededActorAssignmentClientTest {
   }
 
   @Test
+  void fixtureSchemaTwoAcceptsOnlyExactAssignedOrConflictAcrossSameOriginalReplay() throws Exception {
+    var original = request();
+    var seal = net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal
+        .newBuilder().setOperationUuid(ASSIGNMENT_UUID)
+        .setEvidenceDigest("sha256:" + original.getExpectedTarget().getFrozenPolicyDigest()).build();
+    var fixture = original.toBuilder().setSchemaVersion(2)
+        .setExpectedTarget(original.getExpectedTarget().toBuilder().clearPublishedReleaseBundleRef()
+            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED).setFixturePolicySeal(seal))
+        .build();
+    var assigned = assignedResponse(fixture).toBuilder().setSchemaVersion(2).build();
+    var conflict = assigned.toBuilder().clearCharacterUuid().setOutcome(
+        PreseededActorAssignmentOutcome.PRESEEDED_ACTOR_ASSIGNMENT_OUTCOME_IDEMPOTENCY_CONFLICT).build();
+    var stub = mockStub();
+    var client = clientWithStub(stub);
+    when(stub.assignPreseededActor(fixture)).thenReturn(assigned);
+    assertThat(client.assign(fixture)).isEqualTo(assigned);
+    assertThat(client.assign(fixture)).isEqualTo(assigned);
+    when(stub.assignPreseededActor(fixture)).thenReturn(conflict);
+    assertThat(client.assign(fixture)).isEqualTo(conflict);
+    assertThat(client.assign(fixture)).isEqualTo(conflict);
+    for (var invalid : List.of(assigned.toBuilder().setSchemaVersion(1).build(),
+        assigned.toBuilder().setIntentDigest("f".repeat(64)).build(),
+        assigned.toBuilder().clearCharacterUuid().build(),
+        conflict.toBuilder().setCharacterUuid(CHARACTER_UUID).build(),
+        conflict.toBuilder().setAssignmentUuid(CHARACTER_UUID).build())) {
+      when(stub.assignPreseededActor(fixture)).thenReturn(invalid);
+      assertThatThrownBy(() -> client.assign(fixture)).isInstanceOf(IllegalStateException.class);
+    }
+    verify(stub, times(9)).assignPreseededActor(fixture);
+  }
+
+  @Test
   void rejectsOpenMalformedOrNonCanonicalRequestsBeforeRpc() throws Exception {
     var stub = mockStub();
     var client = clientWithStub(stub);
