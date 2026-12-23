@@ -178,24 +178,30 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
 
       // Every negative artifact starts with the same valid six-family shape, independently
       // changing one required property. Each generated artifact has its own registration ID.
-      for (String field :
-          List.of(
-              "missing-family", "operation", "requestIdentity", "acknowledgement", "retention")) {
-        var changed = (ObjectNode) JSON.readTree(placementCleanupArtifact(f));
-        var world = (ObjectNode) changed.path("members").get(2);
-        var families = (ArrayNode) world.path("families");
-        if ("missing-family".equals(field)) {
-          families.remove(0);
-        } else {
-          var cleanup = (ObjectNode) families.get(0).path("cleanupContract");
-          cleanup.put(field, "different-contract/v1");
+      for (int familyIndex = 0; familyIndex < 6; familyIndex++) {
+        for (String field :
+            List.of(
+                "missing-family", "operation", "requestIdentity", "acknowledgement", "retention")) {
+          var changed = (ObjectNode) JSON.readTree(placementCleanupArtifact(f));
+          var world = (ObjectNode) changed.path("members").get(2);
+          var families = (ArrayNode) world.path("families");
+          var family = (ObjectNode) families.get(familyIndex);
+          String familyId = family.path("familyId").asText();
+          if ("missing-family".equals(field)) {
+            families.remove(familyIndex);
+          } else {
+            var cleanup = (ObjectNode) family.path("cleanupContract");
+            cleanup.put(field, "different-contract/v1");
+          }
+          source.replace(JSON.writeValueAsBytes(changed));
+          UUID rejectedLaunch = UUID.randomUUID();
+          registry.register();
+          registry.withLaunchOwners(rejectedLaunch, () -> true);
+          assertThat(placementCleanupAuthorized(f, rejectedLaunch, NAMESPACE))
+              .as("%s/%s", familyId, field)
+              .isFalse();
+          assertThat(placementCleanupAuthorized(f, validLaunch, NAMESPACE)).isTrue();
         }
-        source.replace(JSON.writeValueAsBytes(changed));
-        UUID rejectedLaunch = UUID.randomUUID();
-        registry.register();
-        registry.withLaunchOwners(rejectedLaunch, () -> true);
-        assertThat(placementCleanupAuthorized(f, rejectedLaunch, NAMESPACE)).as(field).isFalse();
-        assertThat(placementCleanupAuthorized(f, validLaunch, NAMESPACE)).isTrue();
       }
     }
   }

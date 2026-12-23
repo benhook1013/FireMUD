@@ -188,6 +188,20 @@ class CanonicalRegionBootstrapAssignmentResolverTest {
     verify(lifecycleClient)
         .readRunOwnedFixtureStartRegion(request, fixtureEvidence.lifecycleEpoch(), deadline);
 
+    // InstalledFixtureActorPlacement uses the one-argument overload for
+    // both the fresh placement and the current-placement readback.
+    when(initialClient.readInitialPlayerLocationRegion(fixtureRequest)).thenReturn(response);
+    when(lifecycleClient.readRunOwnedFixtureStartRegion(
+            request, fixtureEvidence.lifecycleEpoch(), null))
+        .thenReturn(topology);
+    var unboundedCaller = placementResolver.resolve(fixtureRequest);
+    assertThat(unboundedCaller.runOwnedFixture()).isTrue();
+    assertThat(unboundedCaller.observation()).isEqualTo(resolved.observation());
+    assertThat(unboundedCaller.lifecycleAssignment().fixtureRegion()).isEqualTo(topology);
+    verify(initialClient).readInitialPlayerLocationRegion(fixtureRequest);
+    verify(lifecycleClient)
+        .readRunOwnedFixtureStartRegion(request, fixtureEvidence.lifecycleEpoch(), null);
+
     for (var changed :
         java.util.List.of(
             new FixtureStartRegion(
@@ -221,6 +235,12 @@ class CanonicalRegionBootstrapAssignmentResolverTest {
               request, fixtureEvidence.lifecycleEpoch(), deadline))
           .thenReturn(changed);
       assertThatThrownBy(() -> placementResolver.resolve(fixtureRequest, deadline))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("changed during independent topology revalidation");
+      when(lifecycleClient.readRunOwnedFixtureStartRegion(
+              request, fixtureEvidence.lifecycleEpoch(), null))
+          .thenReturn(changed);
+      assertThatThrownBy(() -> placementResolver.resolve(fixtureRequest))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("changed during independent topology revalidation");
     }

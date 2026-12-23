@@ -6,6 +6,7 @@ import re
 import secrets
 import selectors
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -74,7 +75,14 @@ def create_installed_smoke_scope(root, kind, node_image):
     mounts = []
     owner_paths = dict(_OWNER_PATHS)
     if os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true":
-        from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM
+        # Standalone callers do not necessarily use run_installed_smoke.main's
+        # import path setup. Resolve the sibling owner declarations locally.
+        bootstrap = str(Path(__file__).resolve().parent.parent)
+        sys.path.insert(0, bootstrap)
+        try:
+            from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM
+        finally:
+            sys.path.pop(0)
 
         owner_paths.update({
             "actor-owner": f"/var/lib/firemud-fixture/dev/{ACTOR_CAPABILITY_CLAIM}",
