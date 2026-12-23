@@ -14,6 +14,7 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider;
 import net.firedevops.firemud.worldmanagement.service.RoomService;
 import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedFixtureLookWorldGrpcService;
 import net.firedevops.firemud.worldmanagement.tenant.CanonicalInitialPlayerLocationManualFactory;
@@ -228,8 +229,9 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   WorldCanonicalInitialAdmissionHoldGrpcService runOwnedFixtureInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       WorldCanonicalInstanceAssociationRepository associations,
+      RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
     return WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
-        owner, associations, namespace);
+        owner, associations, namespace, fixtureSources);
   }
 }

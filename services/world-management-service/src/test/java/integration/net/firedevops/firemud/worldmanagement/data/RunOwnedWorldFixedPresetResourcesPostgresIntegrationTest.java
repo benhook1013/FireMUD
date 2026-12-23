@@ -495,7 +495,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(replay.versionId()).isEqualTo(evidence.launchDescriptor().versionId());
     assertThat(
             dsl.fetchSingle(
-                    "SELECT tenant_id, game_instance_id, version_id FROM world_instance WHERE id = ?",
+                    "SELECT tenant_id, game_instance_id, version_id FROM world_instance WHERE id ="
+                        + " ?",
                     association.worldInstanceId())
                 .intoMap())
         .containsEntry("tenant_id", worldPrivateKeys.tenantId())
@@ -658,7 +659,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                           evidence, request, source, version);
                     }),
             "23514",
-            "Run-owned fixture association differs from its exact World, source, Version, or GS owner readback");
+            "Run-owned fixture association differs from its exact World, source, Version, or GS"
+                + " owner readback");
         assertThat(allRows(dsl))
             .as("original rows and xmin after %s owner-copy mismatch", field)
             .isEqualTo(originalRows);
@@ -699,7 +701,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     }
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_canonical_instance_association WHERE control_plane_request_id = ?",
+                "SELECT count(*) FROM world_canonical_instance_association WHERE"
+                    + " control_plane_request_id = ?",
                 evidence.capability().operationId()))
         .isEqualTo(1L);
     var association =
@@ -816,7 +819,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .hasMessageContaining("fixture activation requires retained preparation");
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
+                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id ="
+                    + " ?",
                 allocatedFixture.worldInstanceId()))
         .isZero();
     assertThat(
@@ -1183,6 +1187,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                               "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
                               id))
                       .isEqualTo(1L);
+                  // Check the transition constraint independently of the deferred manifest guard.
+                  dsl.execute(
+                      "SET CONSTRAINTS trg_world_run_owned_fixture_activation_result IMMEDIATE");
                 }),
         "23514",
         "Run-owned fixture activation requires its committed World transition");
@@ -1221,7 +1228,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         """;
     long topologyCount =
         scalarLong(
-            "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE world_instance_id=?",
+            "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE"
+                + " world_instance_id=?",
             association.worldInstanceId());
     assertThat(topologyCount).isEqualTo(6);
     var request = UUID.randomUUID().toString();
@@ -1261,7 +1269,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id = ?",
+                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE"
+                    + " canonical_game_instance_id = ?",
                 identity.canonicalGameInstanceId()))
         .isZero();
     assertThat(scalarLong("SELECT count(*) FROM world_runtime_termination_owner_ack"))
@@ -1274,7 +1283,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(2);
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE world_instance_id=?",
+                "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE"
+                    + " world_instance_id=?",
                 association.worldInstanceId()))
         .isEqualTo(topologyCount);
   }
@@ -1375,7 +1385,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id = ?",
+                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE"
+                    + " canonical_game_instance_id = ?",
                 instance))
         .isEqualTo(1);
     assertThatThrownBy(() ->
@@ -1392,7 +1403,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo("TERMINATED");
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE world_instance_id=?",
+                "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE"
+                    + " world_instance_id=?",
                 association.worldInstanceId()))
         .isEqualTo(6);
   }
@@ -1518,7 +1530,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id = ?",
+                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE"
+                    + " canonical_game_instance_id = ?",
                 instance))
         .isEqualTo(1);
   }
@@ -1806,7 +1819,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(activated.gameInstanceId()).isEqualTo(request.gameInstanceId());
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
+                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id ="
+                    + " ?",
                 id))
         .isEqualTo(1L);
     assertThat(scalarLong("SELECT row_version FROM world_instance WHERE id = ?", id)).isEqualTo(1L);
@@ -1822,7 +1836,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(scalarLong("SELECT row_version FROM world_instance WHERE id = ?", id)).isEqualTo(1L);
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id = ?",
+                "SELECT count(*) FROM world_run_owned_fixture_activation WHERE world_instance_id ="
+                    + " ?",
                 id))
         .isEqualTo(1L);
     assertThatThrownBy(() ->
@@ -1832,7 +1847,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertSqlState(
         () ->
             dsl.execute(
-                "UPDATE world_instance SET status = 'TERMINATING', lifecycle_epoch = 3, row_version = 2 WHERE id = ?",
+                "UPDATE world_instance SET status = 'TERMINATING', lifecycle_epoch = 3, row_version"
+                    + " = 2 WHERE id = ?",
                 id),
         "23514");
     assertSqlState(
@@ -1990,7 +2006,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertSqlState(
         () ->
             dsl.execute(
-                "UPDATE world_instance SET status = 'TERMINATING', lifecycle_epoch = 3, row_version = 2 WHERE id = ?",
+                "UPDATE world_instance SET status = 'TERMINATING', lifecycle_epoch = 3, row_version"
+                    + " = 2 WHERE id = ?",
                 association.worldInstanceId()),
         "55000");
   }
@@ -2083,6 +2100,21 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var holds = fixture.holds();
     var holdRequest = fixture.holdRequest();
     var lifecycleRequest = fixture.lifecycleRequest();
+    var association = fixture.association();
+    long worldInstanceId = association.worldInstanceId();
+    String activationRead =
+        """
+        SELECT world_instance_id, canonical_game_instance_id, fixture_binding_sha256,
+               expected_lifecycle_epoch, result_lifecycle_epoch, result_row_version
+        FROM world_run_owned_fixture_activation WHERE world_instance_id = ?
+        """;
+    var activation = dsl.fetchSingle(activationRead, worldInstanceId);
+    assertThat(activation.get("canonical_game_instance_id", UUID.class))
+        .isEqualTo(holdRequest.canonicalGameInstanceId());
+    assertThat(activation.get("expected_lifecycle_epoch", Long.class))
+        .isEqualTo(association.runOwnedFixture().preparingLifecycleEpoch());
+    assertThat(activation.get("result_lifecycle_epoch", Long.class))
+        .isEqualTo(holdRequest.activeLifecycleEpoch());
 
     var hold = holds.acquire(holdRequest, lifecycleRequest);
     assertThat(
@@ -2137,6 +2169,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       enabled.registerBean(PlatformTransactionManager.class, () -> transactionManager);
       enabled.registerBean(MeterRegistry.class, () -> new SimpleMeterRegistry());
       enabled.registerBean(TaskScheduler.class, () -> mock(TaskScheduler.class));
+      enabled.registerBean(
+          RunOwnedCanonicalWorldLaunchEvidenceProvider.class,
+          () -> mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class));
       enabled.addBeanFactoryPostProcessor(factory ->
           factory.registerSingleton("runOwnedFixtureGameSessionOwnerClient", gameSession));
       enabled.refresh();
@@ -2176,6 +2211,25 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?",
                 hold.holdId()))
         .isEqualTo(rowVersion);
+
+    assertThat(dsl.fetchSingle(activationRead, worldInstanceId).intoMap())
+        .isEqualTo(activation.intoMap());
+    var active =
+        dsl.fetchSingle(
+            """
+            SELECT status, canonical_game_instance_id, run_owned_fixture_binding_sha256,
+                   lifecycle_epoch, row_version FROM world_instance WHERE id = ?
+            """,
+            worldInstanceId);
+    assertThat(active.get("status", String.class)).isEqualTo("ACTIVE");
+    assertThat(active.get("canonical_game_instance_id", UUID.class))
+        .isEqualTo(activation.get("canonical_game_instance_id", UUID.class));
+    assertThat(active.get("run_owned_fixture_binding_sha256", String.class))
+        .isEqualTo(activation.get("fixture_binding_sha256", String.class));
+    assertThat(active.get("lifecycle_epoch", Long.class))
+        .isEqualTo(activation.get("result_lifecycle_epoch", Long.class));
+    assertThat(active.get("row_version", Long.class))
+        .isEqualTo(activation.get("result_row_version", Long.class));
   }
 
   @Test
@@ -2345,6 +2399,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       enabled.registerBean(DSLContext.class, () -> dsl);
       enabled.registerBean(PlatformTransactionManager.class, () -> transactionManager);
       enabled.registerBean(MeterRegistry.class, () -> new SimpleMeterRegistry());
+      enabled.registerBean(
+          RunOwnedCanonicalWorldLaunchEvidenceProvider.class,
+          () -> mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class));
       enabled.registerBean(TaskScheduler.class, () -> mock(TaskScheduler.class));
       enabled.addBeanFactoryPostProcessor(factory ->
           factory.registerSingleton("runOwnedFixtureGameSessionOwnerClient", gameSession));
@@ -2494,14 +2551,17 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       assertSqlState(
           () ->
               dsl.execute(
-                  "UPDATE world_instance SET status = ?, lifecycle_epoch = 2, row_version = 1 WHERE id = ?",
+                  "UPDATE world_instance SET status = ?, lifecycle_epoch = 2, row_version = 1 WHERE"
+                      + " id = ?",
                   status,
                   id),
           "23514");
     assertSqlState(
         () ->
             dsl.execute(
-                "INSERT INTO world_instance SELECT (jsonb_populate_record(NULL::world_instance, to_jsonb(w) || jsonb_build_object('id', ?, 'status', 'ACTIVE'))).* FROM world_instance w WHERE id = ?",
+                "INSERT INTO world_instance SELECT (jsonb_populate_record(NULL::world_instance,"
+                    + " to_jsonb(w) || jsonb_build_object('id', ?, 'status', 'ACTIVE'))).* FROM"
+                    + " world_instance w WHERE id = ?",
                 positiveLong(),
                 id),
         "23514");
@@ -2520,7 +2580,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             ownerTransaction()
                 .<Boolean>execute(status ->
                     dsl.fetchSingle(
-                            "SELECT world_consume_canonical_prepare_execution_manifest('world_instance','INSERT',NULL,to_jsonb(w)) FROM world_instance w WHERE id = ?",
+                            "SELECT"
+                                + " world_consume_canonical_prepare_execution_manifest('world_instance','INSERT',NULL,to_jsonb(w))"
+                                + " FROM world_instance w WHERE id = ?",
                             id)
                         .get(0, Boolean.class)))
         .isFalse();
@@ -2528,7 +2590,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             ownerTransaction()
                 .<Boolean>execute(status ->
                     dsl.fetchSingle(
-                            "SELECT world_consume_region_execution_manifest('region','INSERT',NULL,to_jsonb(r)) FROM region r WHERE tenant_id = ? AND version_id = ?",
+                            "SELECT"
+                                + " world_consume_region_execution_manifest('region','INSERT',NULL,to_jsonb(r))"
+                                + " FROM region r WHERE tenant_id = ? AND version_id = ?",
                             association.worldPrivateKeys().tenantId(),
                             association.worldPrivateKeys().versionId())
                         .get(0, Boolean.class)))
@@ -2578,7 +2642,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       assertSqlState(
           () ->
               dsl.execute(
-                  "INSERT INTO initial_admission_bind_hold SELECT (jsonb_populate_record(NULL::initial_admission_bind_hold, ?::jsonb)).*",
+                  "INSERT INTO initial_admission_bind_hold SELECT"
+                      + " (jsonb_populate_record(NULL::initial_admission_bind_hold, ?::jsonb)).*",
                   json(selectors)),
           omitCanonical ? "23514" : "23502");
     }
@@ -2587,7 +2652,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             ownerTransaction()
                 .executeWithoutResult(status ->
                     dsl.fetch(
-                        "SELECT world_finalize_canonical_initial_admission_hold(NULL::uuid,NULL::uuid,'COMMITTED',NULL::text,NULL::text,NULL::text,NULL::bigint,NULL::timestamptz,false,NULL::bytea,NULL::text)")),
+                        "SELECT"
+                            + " world_finalize_canonical_initial_admission_hold(NULL::uuid,NULL::uuid,'COMMITTED',NULL::text,NULL::text,NULL::text,NULL::bigint,NULL::timestamptz,false,NULL::bytea,NULL::text)")),
         "23514",
         "terminal proof is incomplete");
     // Invalid controlled bytes with a correct byte digest only pass the preliminary digest
@@ -2603,7 +2669,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             ownerTransaction()
                 .executeWithoutResult(status ->
                     dsl.fetch(
-                        "SELECT world_finalize_canonical_initial_admission_hold(NULL::uuid,NULL::uuid,'COMMITTED',NULL::text,NULL::text,NULL::text,NULL::bigint,TIMESTAMPTZ '2026-10-14T00:00:00Z',false,?::bytea,?::text)",
+                        "SELECT"
+                            + " world_finalize_canonical_initial_admission_hold(NULL::uuid,NULL::uuid,'COMMITTED',NULL::text,NULL::text,NULL::text,NULL::bigint,TIMESTAMPTZ"
+                            + " '2026-10-14T00:00:00Z',false,?::bytea,?::text)",
                         invalidControlledProbe,
                         invalidControlledProbeDigest)),
         "55000",
@@ -2803,7 +2871,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     Map<String, Object> allocationAssociation =
         objectMapper.readValue(
             dsl.fetchSingle(
-                    "SELECT to_jsonb(a)::text FROM world_canonical_instance_association a WHERE world_instance_id = ?",
+                    "SELECT to_jsonb(a)::text FROM world_canonical_instance_association a WHERE"
+                        + " world_instance_id = ?",
                     worldId)
                 .get(0, String.class),
             Map.class);
@@ -2815,8 +2884,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             ownerTransaction()
                 .executeWithoutResult(status ->
                     dsl.execute(
-                        "INSERT INTO world_canonical_instance_association "
-                            + "SELECT (jsonb_populate_record(NULL::world_canonical_instance_association, ?::jsonb)).*",
+                        "INSERT INTO world_canonical_instance_association SELECT"
+                            + " (jsonb_populate_record(NULL::world_canonical_instance_association,"
+                            + " ?::jsonb)).*",
                         unmanifestedAssociation)),
         "23514",
         "exact one-use transaction execution manifest");
@@ -2827,8 +2897,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             ownerTransaction()
                 .executeWithoutResult(status ->
                     dsl.execute(
-                        "INSERT INTO world_canonical_instance_association "
-                            + "SELECT (jsonb_populate_record(NULL::world_canonical_instance_association, ?::jsonb)).*",
+                        "INSERT INTO world_canonical_instance_association SELECT"
+                            + " (jsonb_populate_record(NULL::world_canonical_instance_association,"
+                            + " ?::jsonb)).*",
                         json(changedUnmanifestedAssociation))),
         "23514",
         "exact one-use transaction execution manifest");
@@ -2900,7 +2971,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(0L);
     assertThat(
             dsl.fetchValue(
-                "SELECT count(*) FROM world_canonical_instance_association WHERE world_instance_id = ?",
+                "SELECT count(*) FROM world_canonical_instance_association WHERE world_instance_id"
+                    + " = ?",
                 rejectedWorldId))
         .isEqualTo(0L);
     assertNoPendingManifests(rejectedWorldId);
@@ -2923,8 +2995,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             ownerTransaction()
                 .executeWithoutResult(status ->
                     dsl.execute(
-                        "INSERT INTO region (tenant_id, version_id, name, shard_id, generation_seed, spacing_multiplier, version) "
-                            + "VALUES (?, ?, 'unowned resource', 0, 0, 1.0, 0)",
+                        "INSERT INTO region (tenant_id, version_id, name, shard_id,"
+                            + " generation_seed, spacing_multiplier, version) VALUES (?, ?,"
+                            + " 'unowned resource', 0, 0, 1.0, 0)",
                         source.localTenantKey(),
                         version.localVersionKey())),
         "23514",
@@ -3035,49 +3108,55 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertNoPendingManifests(worldId);
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_authored_topology_identity WHERE fixture_world_instance_id = ? "
-                    + "AND preparation_authority_kind = 'RUN_OWNED_FIXTURE' AND fixture_operation_id = ? "
-                    + "AND fixture_provenance_digest = ? AND request_id IS NULL AND commit_id IS NULL "
-                    + "AND revision_id IS NULL AND revision_order IS NULL",
+                "SELECT count(*) FROM world_authored_topology_identity WHERE"
+                    + " fixture_world_instance_id = ? AND preparation_authority_kind ="
+                    + " 'RUN_OWNED_FIXTURE' AND fixture_operation_id = ? AND"
+                    + " fixture_provenance_digest = ? AND request_id IS NULL AND commit_id IS NULL"
+                    + " AND revision_id IS NULL AND revision_order IS NULL",
                 worldId,
                 evidence.capability().operationId(),
                 evidence.fixtureProvenanceDigest()))
         .isEqualTo(6L);
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_authored_topology_identity WHERE tenant_id = ? AND version_id = ?",
+                "SELECT count(*) FROM world_authored_topology_identity WHERE tenant_id = ? AND"
+                    + " version_id = ?",
                 source.localTenantKey(),
                 version.localVersionKey()))
         .isEqualTo(6L);
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_topology_draft_commit WHERE local_tenant_key = ? AND local_version_key = ?",
+                "SELECT count(*) FROM world_topology_draft_commit WHERE local_tenant_key = ? AND"
+                    + " local_version_key = ?",
                 source.localTenantKey(),
                 version.localVersionKey()))
         .isZero();
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_design_revision_ledger WHERE tenant_id = ? AND version_id = ?",
+                "SELECT count(*) FROM world_design_revision_ledger WHERE tenant_id = ? AND"
+                    + " version_id = ?",
                 source.localTenantKey(),
                 version.localVersionKey()))
         .isZero();
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE world_instance_id = ?",
+                "SELECT count(*) FROM world_canonical_instance_topology_identity WHERE"
+                    + " world_instance_id = ?",
                 worldId))
         .isEqualTo(6L);
     assertNoPendingManifests(worldId);
 
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_canonical_preparation_start_location WHERE world_instance_id = ?",
+                "SELECT count(*) FROM world_canonical_preparation_start_location WHERE"
+                    + " world_instance_id = ?",
                 worldId))
         .isZero();
 
     var retained =
         dsl.fetchSingle(
-            "SELECT input_json, graph_bytes, graph_sha256, input_digest, capture_id FROM world_canonical_instance_preparation "
-                + "WHERE world_instance_id = ?",
+            "SELECT input_json, graph_bytes, graph_sha256, input_digest, capture_id FROM"
+                + " world_canonical_instance_preparation WHERE world_instance_id = ?",
             worldId);
     assertThat(retained.get("input_json", String.class)).isEqualTo(plan.planJson());
     assertThat(retained.get("graph_bytes", byte[].class))
@@ -3091,7 +3170,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             "SELECT to_jsonb(w)::text || w.xmin::text FROM world_instance w WHERE id = ?", worldId);
     String retainedPreparation =
         scalarText(
-            "SELECT to_jsonb(p)::text || p.xmin::text FROM world_canonical_instance_preparation p WHERE world_instance_id = ?",
+            "SELECT to_jsonb(p)::text || p.xmin::text FROM world_canonical_instance_preparation p"
+                + " WHERE world_instance_id = ?",
             worldId);
     var replayResult =
         ownerTransaction(evidence)
@@ -3113,7 +3193,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(retainedWorld);
     assertThat(
             scalarText(
-                "SELECT to_jsonb(p)::text || p.xmin::text FROM world_canonical_instance_preparation p WHERE world_instance_id = ?",
+                "SELECT to_jsonb(p)::text || p.xmin::text FROM world_canonical_instance_preparation"
+                    + " p WHERE world_instance_id = ?",
                 worldId))
         .isEqualTo(retainedPreparation);
     assertNoPendingManifests(worldId);
@@ -3269,7 +3350,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     long worldId = association.worldInstanceId();
     var templates =
         dsl.fetch(
-            "SELECT family, template_id FROM world_authored_topology_identity WHERE fixture_world_instance_id = ? ORDER BY family, template_id",
+            "SELECT family, template_id FROM world_authored_topology_identity WHERE"
+                + " fixture_world_instance_id = ? ORDER BY family, template_id",
             worldId);
     Map<UUID, String> expected = new LinkedHashMap<>();
     expected.put(definition.region().templateId(), "REGION");
@@ -3283,7 +3365,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(expected);
     var runtime =
         dsl.fetch(
-            "SELECT family, template_id FROM world_canonical_instance_topology_identity WHERE world_instance_id = ? ORDER BY family, template_id",
+            "SELECT family, template_id FROM world_canonical_instance_topology_identity WHERE"
+                + " world_instance_id = ? ORDER BY family, template_id",
             worldId);
     assertThat(
             runtime.intoMap(
@@ -3292,7 +3375,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(expected);
     assertThat(
             scalarLong(
-                "SELECT count(*) FROM world_authored_topology_identity t JOIN world_canonical_instance_topology_identity r ON r.world_instance_id = t.fixture_world_instance_id AND r.family = t.family AND r.template_id = t.template_id AND r.template_private_row_key = t.private_row_key WHERE t.fixture_world_instance_id = ?",
+                "SELECT count(*) FROM world_authored_topology_identity t JOIN"
+                    + " world_canonical_instance_topology_identity r ON r.world_instance_id ="
+                    + " t.fixture_world_instance_id AND r.family = t.family AND r.template_id ="
+                    + " t.template_id AND r.template_private_row_key = t.private_row_key WHERE"
+                    + " t.fixture_world_instance_id = ?",
                 worldId))
         .isEqualTo(6L);
     var region =
@@ -3317,14 +3404,35 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(definition.region().generationSeed());
     var zone =
         dsl.fetchSingle(
-            "SELECT z.name, zi.name AS runtime_name FROM world_authored_topology_identity m JOIN zone z ON z.id = m.private_row_key JOIN world_canonical_instance_topology_identity mi ON mi.world_instance_id = m.fixture_world_instance_id AND mi.template_id = m.template_id JOIN zone_instance zi ON zi.id = mi.runtime_row_id JOIN world_authored_topology_identity rm ON rm.fixture_world_instance_id = m.fixture_world_instance_id AND rm.family = 'REGION' AND rm.private_row_key = z.region_id JOIN world_canonical_instance_topology_identity ri ON ri.world_instance_id = mi.world_instance_id AND ri.template_id = rm.template_id AND ri.runtime_row_id = zi.region_instance_id WHERE m.fixture_world_instance_id = ? AND m.family = 'ZONE'",
+            "SELECT z.name, zi.name AS runtime_name FROM world_authored_topology_identity m JOIN"
+                + " zone z ON z.id = m.private_row_key JOIN"
+                + " world_canonical_instance_topology_identity mi ON mi.world_instance_id ="
+                + " m.fixture_world_instance_id AND mi.template_id = m.template_id JOIN"
+                + " zone_instance zi ON zi.id = mi.runtime_row_id JOIN"
+                + " world_authored_topology_identity rm ON rm.fixture_world_instance_id ="
+                + " m.fixture_world_instance_id AND rm.family = 'REGION' AND rm.private_row_key ="
+                + " z.region_id JOIN world_canonical_instance_topology_identity ri ON"
+                + " ri.world_instance_id = mi.world_instance_id AND ri.template_id = rm.template_id"
+                + " AND ri.runtime_row_id = zi.region_instance_id WHERE m.fixture_world_instance_id"
+                + " = ? AND m.family = 'ZONE'",
             worldId);
     assertThat(zone.get("name", String.class)).isEqualTo(definition.zone().name());
     assertThat(zone.get("runtime_name", String.class)).isEqualTo(definition.zone().name());
     for (var room : definition.rooms()) {
       var actual =
           dsl.fetchSingle(
-              "SELECT r.name, r.description, ri.name AS runtime_name, ri.description AS runtime_description FROM world_authored_topology_identity m JOIN room r ON r.id = m.private_row_key JOIN world_canonical_instance_topology_identity mi ON mi.world_instance_id = m.fixture_world_instance_id AND mi.template_id = m.template_id JOIN room_instance ri ON ri.id = mi.runtime_row_id AND ri.room_instance_row_id = mi.runtime_room_instance_id JOIN world_authored_topology_identity zm ON zm.fixture_world_instance_id = m.fixture_world_instance_id AND zm.family = 'ZONE' AND zm.private_row_key = r.zone_id JOIN world_canonical_instance_topology_identity zi ON zi.world_instance_id = mi.world_instance_id AND zi.template_id = zm.template_id AND zi.runtime_row_id = ri.zone_instance_id WHERE m.fixture_world_instance_id = ? AND m.template_id = ?",
+              "SELECT r.name, r.description, ri.name AS runtime_name, ri.description AS"
+                  + " runtime_description FROM world_authored_topology_identity m JOIN room r ON"
+                  + " r.id = m.private_row_key JOIN world_canonical_instance_topology_identity mi"
+                  + " ON mi.world_instance_id = m.fixture_world_instance_id AND mi.template_id ="
+                  + " m.template_id JOIN room_instance ri ON ri.id = mi.runtime_row_id AND"
+                  + " ri.room_instance_row_id = mi.runtime_room_instance_id JOIN"
+                  + " world_authored_topology_identity zm ON zm.fixture_world_instance_id ="
+                  + " m.fixture_world_instance_id AND zm.family = 'ZONE' AND zm.private_row_key ="
+                  + " r.zone_id JOIN world_canonical_instance_topology_identity zi ON"
+                  + " zi.world_instance_id = mi.world_instance_id AND zi.template_id ="
+                  + " zm.template_id AND zi.runtime_row_id = ri.zone_instance_id WHERE"
+                  + " m.fixture_world_instance_id = ? AND m.template_id = ?",
               worldId,
               room.templateId());
       assertThat(actual.get("name", String.class)).isEqualTo(room.name());
@@ -3335,7 +3443,23 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     for (var exit : definition.exits()) {
       var actual =
           dsl.fetchSingle(
-              "SELECT e.direction, e.cost, re.direction AS runtime_direction, re.cost AS runtime_cost FROM world_authored_topology_identity m JOIN room_exit e ON e.id = m.private_row_key JOIN world_canonical_instance_topology_identity mi ON mi.world_instance_id = m.fixture_world_instance_id AND mi.template_id = m.template_id JOIN room_instance_exit re ON re.id = mi.runtime_row_id JOIN world_authored_topology_identity fm ON fm.fixture_world_instance_id = m.fixture_world_instance_id AND fm.template_id = ? AND fm.private_row_key = e.from_room_id JOIN world_authored_topology_identity tm ON tm.fixture_world_instance_id = m.fixture_world_instance_id AND tm.template_id = ? AND tm.private_row_key = e.to_room_id JOIN world_canonical_instance_topology_identity fi ON fi.world_instance_id = mi.world_instance_id AND fi.template_id = fm.template_id AND fi.runtime_room_instance_id = re.from_room_instance_record_id JOIN world_canonical_instance_topology_identity ti ON ti.world_instance_id = mi.world_instance_id AND ti.template_id = tm.template_id AND ti.runtime_room_instance_id = re.to_room_instance_record_id WHERE m.fixture_world_instance_id = ? AND m.template_id = ?",
+              "SELECT e.direction, e.cost, re.direction AS runtime_direction, re.cost AS"
+                  + " runtime_cost FROM world_authored_topology_identity m JOIN room_exit e ON e.id"
+                  + " = m.private_row_key JOIN world_canonical_instance_topology_identity mi ON"
+                  + " mi.world_instance_id = m.fixture_world_instance_id AND mi.template_id ="
+                  + " m.template_id JOIN room_instance_exit re ON re.id = mi.runtime_row_id JOIN"
+                  + " world_authored_topology_identity fm ON fm.fixture_world_instance_id ="
+                  + " m.fixture_world_instance_id AND fm.template_id = ? AND fm.private_row_key ="
+                  + " e.from_room_id JOIN world_authored_topology_identity tm ON"
+                  + " tm.fixture_world_instance_id = m.fixture_world_instance_id AND tm.template_id"
+                  + " = ? AND tm.private_row_key = e.to_room_id JOIN"
+                  + " world_canonical_instance_topology_identity fi ON fi.world_instance_id ="
+                  + " mi.world_instance_id AND fi.template_id = fm.template_id AND"
+                  + " fi.runtime_room_instance_id = re.from_room_instance_record_id JOIN"
+                  + " world_canonical_instance_topology_identity ti ON ti.world_instance_id ="
+                  + " mi.world_instance_id AND ti.template_id = tm.template_id AND"
+                  + " ti.runtime_room_instance_id = re.to_room_instance_record_id WHERE"
+                  + " m.fixture_world_instance_id = ? AND m.template_id = ?",
               exit.fromRoomTemplateId(),
               exit.toRoomTemplateId(),
               worldId,
@@ -3411,6 +3535,13 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     versions.add("1070.8");
     versions.add("1070.9");
     versions.add("1070.10");
+    versions.add("1071");
+    versions.add("1072");
+    versions.add("1073");
+    versions.add("1074");
+    versions.add("1075");
+    versions.add("1076");
+    versions.add("1077");
     return List.copyOf(versions);
   }
 
@@ -3452,7 +3583,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .fetchSingle(
             "SELECT ("
                 + expression
-                + ") FROM jsonb_populate_record(NULL::world_canonical_instance_association, ?::jsonb) AS candidate",
+                + ") FROM jsonb_populate_record(NULL::world_canonical_instance_association,"
+                + " ?::jsonb) AS candidate",
             json(typedShape))
         .get(0, Boolean.class);
   }
@@ -3600,7 +3732,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     source.put("contract", "world-runtime-family-catalog/v1");
     var latestCatalog =
         dsl.fetchSingle(
-            "SELECT catalog_epoch,catalog_digest FROM world_runtime_family_catalog_epoch ORDER BY catalog_epoch DESC LIMIT 1");
+            "SELECT catalog_epoch,catalog_digest FROM world_runtime_family_catalog_epoch ORDER BY"
+                + " catalog_epoch DESC LIMIT 1");
     source.put("epoch", latestCatalog.get("catalog_epoch", Long.class).toString());
     source.put("digest", latestCatalog.get("catalog_digest", String.class));
     var families = member.putArray("families");
@@ -3862,8 +3995,10 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   private void assertNoPendingManifests(long worldInstanceId) {
     assertThat(
             scalarLong(
-                "SELECT (SELECT count(*) FROM world_region_draft_execution_manifest WHERE fixture_world_instance_id = ?) "
-                    + "+ (SELECT count(*) FROM world_canonical_instance_preparation_execution_manifest WHERE fixture_world_instance_id = ?)",
+                "SELECT (SELECT count(*) FROM world_region_draft_execution_manifest WHERE"
+                    + " fixture_world_instance_id = ?) + (SELECT count(*) FROM"
+                    + " world_canonical_instance_preparation_execution_manifest WHERE"
+                    + " fixture_world_instance_id = ?)",
                 worldInstanceId,
                 worldInstanceId))
         .isZero();
@@ -3949,14 +4084,14 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   private long resourceCount() {
     return Objects.requireNonNull(
             dsl.fetchOne(
-                "SELECT (SELECT count(*) FROM world_instance) "
-                    + "+ (SELECT count(*) FROM region) + (SELECT count(*) FROM zone) "
-                    + "+ (SELECT count(*) FROM room) + (SELECT count(*) FROM room_exit) "
-                    + "+ (SELECT count(*) FROM world_authored_topology_identity) "
-                    + "+ (SELECT count(*) FROM region_instance) + (SELECT count(*) FROM zone_instance) "
-                    + "+ (SELECT count(*) FROM room_instance) + (SELECT count(*) FROM room_instance_exit) "
-                    + "+ (SELECT count(*) FROM world_canonical_instance_topology_identity) "
-                    + "+ (SELECT count(*) FROM world_canonical_instance_preparation)"),
+                "SELECT (SELECT count(*) FROM world_instance) + (SELECT count(*) FROM region) +"
+                    + " (SELECT count(*) FROM zone) + (SELECT count(*) FROM room) + (SELECT"
+                    + " count(*) FROM room_exit) + (SELECT count(*) FROM"
+                    + " world_authored_topology_identity) + (SELECT count(*) FROM region_instance)"
+                    + " + (SELECT count(*) FROM zone_instance) + (SELECT count(*) FROM"
+                    + " room_instance) + (SELECT count(*) FROM room_instance_exit) + (SELECT"
+                    + " count(*) FROM world_canonical_instance_topology_identity) + (SELECT"
+                    + " count(*) FROM world_canonical_instance_preparation)"),
             "resource count query returned no row")
         .get(0, Long.class);
   }
@@ -4033,14 +4168,17 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
             "parentZoneTemplateId", "936c4d65-c460-3b73-9f4e-6ee6295bca24",
             "name", "Candle-lit Antechamber",
             "description",
-                "Stalactites drip along the northern wall while a faint draft carries the smell of damp earth from the lower tunnels. Torches flicker in alcoves, casting motion into the shadowy archway to the north."),
+                "Stalactites drip along the northern wall while a faint draft carries the smell of"
+                    + " damp earth from the lower tunnels. Torches flicker in alcoves, casting"
+                    + " motion into the shadowy archway to the north."),
         Map.of(
             "family", "ROOM",
             "templateId", "e74cca03-3b53-3edc-84f5-890651f5fea8",
             "parentZoneTemplateId", "936c4d65-c460-3b73-9f4e-6ee6295bca24",
             "name", "Smith's Annex",
             "description",
-                "An anvil, banked coals, and orderly tool racks mark this alcove as a working annex off the starter chamber."),
+                "An anvil, banked coals, and orderly tool racks mark this alcove as a working annex"
+                    + " off the starter chamber."),
         Map.of(
             "family", "ROOM_EXIT",
             "templateId", "18c4b7a2-6498-3865-a464-814b56e4d4c2",

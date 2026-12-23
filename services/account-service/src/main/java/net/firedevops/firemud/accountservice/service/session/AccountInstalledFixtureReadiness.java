@@ -254,6 +254,7 @@ public final class AccountInstalledFixtureReadiness {
       var state = currentOperation();
       phase = "current-validator-inventory";
       var local = observeLocal(state);
+      phase = "delivery-preconditions";
       var plan = local.plan();
       if (!request.getValue().equals(plan.operationId() + ":" + plan.planDigest())) {
         throw unavailable();
