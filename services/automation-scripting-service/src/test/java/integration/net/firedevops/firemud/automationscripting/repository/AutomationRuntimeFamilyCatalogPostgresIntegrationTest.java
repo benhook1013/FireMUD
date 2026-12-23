@@ -158,6 +158,14 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
           .anyMatch(fact ->
               fact.kind() == FactKind.MIGRATION
                   && fact.identity().equals("catalog-installation:1007"))
+          .anySatisfy(fact -> {
+            assertThat(fact.kind()).isEqualTo(FactKind.MIGRATION);
+            assertThat(fact.identity()).isEqualTo("catalog-installation:1008");
+            // SHA-256 of the exact installed script name, not a fabricated Flyway checksum.
+            assertThat(fact.definitionDigest())
+                .isEqualTo(
+                    "sha256:62d510f27793a45600c477abfe71a7425ce0add5c258890284017e5a76ad65d7");
+          })
           .anyMatch(fact ->
               fact.kind() == FactKind.TRIGGER
                   && fact.identity()
@@ -615,6 +623,11 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
                   .getValues(0, String.class))
           .isEqualTo(history);
       assertThat(f.count("script_patch_publication_seals")).isZero();
+      var installed =
+          f.dsl.fetchSingle("SELECT script,success FROM " + f.history + " WHERE version='1008'");
+      assertThat(installed.get("script", String.class))
+          .isEqualTo("V1008__private_script_patch_snapshot_seal.sql");
+      assertThat(installed.get("success", Boolean.class)).isTrue();
       var current = f.owner().read(request());
       assertThat(current.catalog().catalogEpoch()).isEqualTo(5);
       assertThat(current.catalog().digest()).isNotEqualTo(original.catalog().digest());
@@ -629,7 +642,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
 
   @Test
   void allExactSuccessfulCatalogInstallationsAreRequired() throws Exception {
-    for (String version : List.of("1004", "1005", "1006", "1007")) {
+    for (String version : List.of("1004", "1005", "1006", "1007", "1008")) {
       for (String change : List.of("success=false", "script='wrong_catalog_installation.sql'")) {
         try (Fixture f = fixture(null)) {
           Request read = request();
