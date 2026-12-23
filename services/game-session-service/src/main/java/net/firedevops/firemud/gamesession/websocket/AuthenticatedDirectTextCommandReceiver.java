@@ -4,9 +4,11 @@ import io.grpc.Deadline;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.EmailCanonicalization;
@@ -248,15 +250,20 @@ public final class AuthenticatedDirectTextCommandReceiver {
                         + frame.getLineNumber())
                 .orElse("unavailable");
         String sqlState =
-            unavailable instanceof org.jooq.exception.DataAccessException databaseFailure
-                ? databaseFailure.sqlState()
-                : "";
+            Stream.<Throwable>iterate(unavailable, Objects::nonNull, Throwable::getCause)
+                .limit(8)
+                .filter(org.jooq.exception.DataAccessException.class::isInstance)
+                .map(org.jooq.exception.DataAccessException.class::cast)
+                .map(org.jooq.exception.DataAccessException::sqlState)
+                .filter(state -> state != null && state.matches("[0-9A-Z]{5}"))
+                .findFirst()
+                .orElse("unavailable");
         LOG.warn(
             "Installed fixture command unavailable command={} type={} origin={} sqlState={}",
             command.type(),
             unavailable.getClass().getSimpleName(),
             origin,
-            sqlState != null && sqlState.matches("[0-9A-Z]{5}") ? sqlState : "unavailable");
+            sqlState);
       }
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
     }

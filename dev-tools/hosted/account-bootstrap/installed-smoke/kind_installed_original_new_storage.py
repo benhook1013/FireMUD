@@ -27,6 +27,9 @@ _CANONICAL_READS = (
 _TABLE_SELECT = (
     *(_PREFIX + name for name in _CANONICAL_READS),
     "game_instances",
+    # The provisional owner also verifies the retained OPEN catalog under its transaction.
+    "game_session_authored_world_source_intake",
+    "game_session_authored_world_tenant_source_binding",
     "game_session_fresh_tenant_association",
     "game_session_region_runtime_status",
     "game_session_retained_tenant_association",
@@ -34,6 +37,7 @@ _TABLE_SELECT = (
     "game_session_tenant_canonical_claim",
     "gameplay_admission_pointer",
     "gameplay_admission_pointer_event",
+    "gameplay_tenant_shared_playable_state_namespace",
 )
 
 _INSERT = {
@@ -211,6 +215,9 @@ def provision_original_new_storage(scope):
         table_select=_TABLE_SELECT,
         function_execute=ORIGINAL_ACTOR_VALIDATORS,
         column_grants={
+            "SELECT": {
+                "game_session_tenant_scope_reservation": ("game_session_tenant_id", "reservation_kind"),
+            },
             "INSERT": {_PREFIX + name: columns for name, columns in _INSERT.items()},
             "UPDATE": {
                 **{_PREFIX + name: columns for name, columns in _UPDATE.items()},
