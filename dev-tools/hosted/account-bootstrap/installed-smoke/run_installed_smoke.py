@@ -369,7 +369,11 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
 def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadline_seconds):
     """Collect an exact successful command receipt from one fresh, real player transport."""
     import smoke_common as smoke
-    from installed_kind_held_edge_proof import PodIdentity, prove_open_telnet
+    from installed_kind_held_edge_proof import (
+        POSITIVE_PLAYER_COMMAND_BUDGETS,
+        PodIdentity,
+        prove_open_telnet,
+    )
     from kind_smoke_ingress import TELNET_HOSTNAME
 
     expected_labels = ["LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
@@ -393,10 +397,9 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
             plan = smoke.canonical_fixture_play_steps(
                 "demo@example.com", "swordfish", selector, "OK WORLDS", "OK LOGIN", "OK PLAY", "OK LOOK",
             )[1:]
-            budgets = {"LOGIN": 100, "JOIN": 65, "PLAY": 110}
             plan = [
                 (line, [*expected, selector] if label == "WORLDS" else expected, label,
-                 budgets.get(label, timing[0] if timing else None))
+                 POSITIVE_PLAYER_COMMAND_BUDGETS.get(label, timing[0] if timing else None))
                 for line, expected, label, *timing in plan
             ]
             fixture_websocket_probe(

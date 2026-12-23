@@ -181,7 +181,8 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
     def test_positive_telnet_waits_for_pinned_proxy_readiness_before_connecting(self):
         events = []
         proxy = held.PodIdentity("proxy", "fixture-proxy", "container-proxy")
-        kind = Mock(timeout=20, read_seconds=lambda seconds: seconds)
+        kind = Mock(timeout=20)
+        kind.read_seconds.side_effect = lambda seconds: min(seconds, 80)
 
         @contextmanager
         def forward(pod, port):
@@ -197,6 +198,13 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
                 return 503, b'{"status":"OUT_OF_SERVICE"}'
             return 200, b'{"status":"UP"}'
 
+        def play_session(_open, execute, _label):
+            events.append(("client", None))
+            execute(object())
+
+        def command(_sock, _responses, _line, _checks, label, _timeout, **_options):
+            return f"OK {label}\ntenant/world"
+
         kind.proxy_forward.side_effect = forward
         with (
             patch.object(Path, "is_file", return_value=True),
@@ -204,7 +212,8 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
             patch.object(held, "_proxy_readiness", side_effect=readiness),
             patch.object(held.time, "monotonic", side_effect=[0, 1, 21, 22, 23]),
             patch.object(held.time, "sleep"),
-            patch.object(held.smoke, "run_transport_session", side_effect=lambda *_: events.append(("client", None))),
+            patch.object(held.smoke, "run_transport_session", side_effect=play_session),
+            patch.object(held.smoke, "send_telnet_command_and_expect", side_effect=command) as send,
         ):
             held.prove_open_telnet(
                 kubeconfig=Path("fixture-kubeconfig"), context="kind-fixture", tcp_proxy=proxy,
@@ -216,6 +225,9 @@ class HeldEdgeOwnerDeadlineTest(unittest.TestCase):
             ("forward", 8080), ("readiness", 31999), ("readiness", 31999),
             ("forward", held.TELNET_PORT), ("client", None),
         ])
+        kind.read_seconds.assert_any_call(110)
+        play = next(args for args, _ in send.call_args_list if args[4] == "PLAY")
+        self.assertEqual(play[5], 80)
 
     def test_positive_telnet_uses_a_bounded_readiness_window(self):
         proxy = held.PodIdentity("proxy", "fixture-proxy", "container-proxy")

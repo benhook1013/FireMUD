@@ -40,6 +40,7 @@ LOOPBACK = "127.0.0.1"
 TELNET_PORT = 2323
 READINESS_URL = f"http://{LOOPBACK}:8080/actuator/health/readiness"
 PROTECTED_PROXY_READINESS_WAIT_SECONDS = 40
+POSITIVE_PLAYER_COMMAND_BUDGETS = {"LOGIN": 100, "JOIN": 65, "PLAY": 110}
 
 
 @dataclass(frozen=True)
@@ -432,7 +433,7 @@ def prove_open_telnet(
 
         def step(line, expected, label, timeout):
             checks = [*expected, selector] if label == "WORLDS" else expected
-            budget = {"LOGIN": 100, "JOIN": 65}.get(label, timeout or timeout_seconds)
+            budget = POSITIVE_PLAYER_COMMAND_BUDGETS.get(label, timeout or timeout_seconds)
             response = smoke.send_telnet_command_and_expect(
                 sock, responses, line, checks, label, kind.read_seconds(budget),
                 drain_timeout=1.0 if label == "PLAY" else 0.25,
