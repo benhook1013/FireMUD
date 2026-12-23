@@ -8,10 +8,12 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import net.firedevops.firemud.account.AuthenticationErrorCodes;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.common.EmailCanonicalization;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.client.AccountPlayerAdmissionEntitlementClient;
 import net.firedevops.firemud.gamesession.client.InstalledFixtureLookClient;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
@@ -344,34 +346,39 @@ public final class AuthenticatedDirectTextCommandReceiver {
                 }
                 if (provisional != null) {
                   if (!current.getAsBoolean()) throw new IllegalStateException();
-                  var prepared =
-                      provisional.install(
-                          attempt,
-                          login,
-                          joined.scope().publicTarget(),
-                          joined.placement(),
-                          placements.readCurrentPlacement(joined.placement()));
+                  Supplier<CanonicalGameplayAdmissionDecision> candidate =
+                      () ->
+                          provisional.install(
+                              attempt,
+                              login,
+                              joined.scope().publicTarget(),
+                              joined.placement(),
+                              placements.readCurrentPlacement(joined.placement()));
                   if (finish != null) {
                     var completed =
-                        finish.complete(
-                            attempt,
-                            prepared,
-                            login,
-                            joined.placement(),
+                        finish.admitWithinCheckedScope(
                             current,
                             () ->
-                                entitlements.read(
-                                    joined.scope(),
-                                    original,
-                                    transport,
-                                    attempt.requestId(),
+                                finish.complete(
+                                    attempt,
+                                    candidate.get(),
                                     login,
-                                    current));
+                                    joined.placement(),
+                                    current,
+                                    () ->
+                                        entitlements.read(
+                                            joined.scope(),
+                                            original,
+                                            transport,
+                                            attempt.requestId(),
+                                            login,
+                                            current)));
                     if (!current.getAsBoolean()) throw new IllegalStateException();
                     connection.admittedFixture = completed;
                     return success(
                         "Now playing " + joined.scope().publicTarget().realmDisplayName());
                   }
+                  candidate.get();
                   return failure(
                       "ADMISSION_UNAVAILABLE",
                       "Canonical admission pending after verified provisional candidate");

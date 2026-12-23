@@ -32,9 +32,18 @@ final class InstalledFixtureRegionIncarnationSource
             ownerSocket, MAX_RECORD_BYTES, Duration.ofSeconds(10));
   }
 
+  /** Waits for the owner's complete region read, which must finish before a lease is requested. */
+  void awaitPrepared(BooleanSupplier transportIsCurrent) {
+    awaitOwnerRecord(pin.resolveSibling("prepared"), transportIsCurrent);
+  }
+
   void awaitInitialProof(BooleanSupplier transportIsCurrent) {
+    awaitOwnerRecord(pin, transportIsCurrent);
+  }
+
+  private static void awaitOwnerRecord(Path record, BooleanSupplier transportIsCurrent) {
     long start = System.nanoTime();
-    while (!Files.exists(pin, LinkOption.NOFOLLOW_LINKS)) {
+    while (!Files.exists(record, LinkOption.NOFOLLOW_LINKS)) {
       if (!transportIsCurrent.getAsBoolean()
           || System.nanoTime() - start >= Duration.ofSeconds(35).toNanos()) {
         throw new IllegalStateException(

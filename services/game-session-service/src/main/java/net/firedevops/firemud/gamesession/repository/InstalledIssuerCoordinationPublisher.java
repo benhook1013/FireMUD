@@ -73,9 +73,10 @@ public final class InstalledIssuerCoordinationPublisher implements CoordinationP
       value = "EI_EXPOSE_REP2",
       justification = "The runtime owns the injected Redis writer and its pinned endpoint.")
   public InstalledIssuerCoordinationPublisher(Path issuerOwnerSocket, PinnedRedisClient writer) {
+    // Closing a PLAY scope waits for complete checks of the issuer, region and Account owners.
     this.owner =
         RunOwnedFixtureOwnerHoldClient.withLatePin(
-            issuerOwnerSocket, MAX_RECORD_BYTES, Duration.ofSeconds(10));
+            issuerOwnerSocket, MAX_RECORD_BYTES, Duration.ofSeconds(30));
     this.writer = Objects.requireNonNull(writer);
   }
 

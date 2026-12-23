@@ -10,7 +10,7 @@ from kind_initial_account_barrier_owner import (
     provision_installed_capacity_evidence_budget,
     read_installed_original_new_receipt,
 )
-from kind_installation_hold import KindInstallationHold
+from kind_installation_hold import KindInstallationHold, publish_hold_digest
 from kind_installed_actor_assignment import _read_owner, read_installed_fixture_actor
 from kind_installed_region_incarnation import read_installed_region_observation
 from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
@@ -138,6 +138,16 @@ def _serve_tcp_readiness(scope, backing, owner, directory, require_custody):
             yield
 
 
+def _await_placed_actor(scope, actor_grant, stop):
+    """Return the JOIN placement, so region facts can be read before an admission lease exists."""
+    while not stop.is_set():
+        try:
+            return read_installed_fixture_actor(scope, actor_grant, post_open_read_seconds)
+        except RuntimeError:
+            stop.wait(0.25)
+    return None
+
+
 def _await_installed_provisional(scope, actor_grant, require_custody, stop):
     def read_candidate():
         actor = read_installed_fixture_actor(scope, actor_grant, post_open_read_seconds)
@@ -163,8 +173,8 @@ def _await_installed_provisional(scope, actor_grant, require_custody, stop):
 
 
 @contextmanager
-def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, require_custody):
-    """Wait for the real provisional actor, then seal one exact region before it can initialize."""
+def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, require_custody, *, window=None):
+    """Read one placed region in full, then release it only for the real provisional candidate."""
     from kind_serial_hold import bind_post_open_owner_read
 
     require_custody()
@@ -177,17 +187,15 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
 
     def serve():
         try:
-            actor = _await_installed_provisional(scope, actor_grant, require_custody, stop)
+            actor = _await_placed_actor(scope, actor_grant, stop)
             if actor is None:
                 return
+            require_custody()
             requested = _requested_region(scope, actor_grant, actor)
             _require_recovery_workers_absent(backing)
             observed = read_installed_region_observation(
                 scope, backing, owner, actor_grant, requested, retained_cache=retained_cache,
                 repo=repo, require_custody=require_custody, deadline_seconds=post_open_read_seconds,
-            )
-            provision_installed_capacity_evidence_budget(
-                scope, backing, actor_grant, actor, require_custody, post_open_read_seconds,
             )
             record = _record(scope, requested, observed)
             pin = "sha256:" + sha256(record).hexdigest()
@@ -209,9 +217,27 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
                         "Installed sealed region currentness changed",
                     )
 
-                require_current()
+                complete_check = bind_post_open_owner_read(require_current)
+
+                def require_served_current():
+                    if window is not None and window.join("region", complete_check):
+                        endpoint.require_current()
+                        window.require_open()
+                    else:
+                        complete_check()
+
+                # PLAY waits for this marker before it opens a window or asks for its lease.
+                publish_hold_digest(directory / "prepared", pin)
+                provisional = _await_installed_provisional(scope, actor_grant, require_served_current, stop)
+                if provisional is None:
+                    return
+                require(provisional == actor, "Installed actor changed after its region was read")
+                provision_installed_capacity_evidence_budget(
+                    scope, backing, actor_grant, actor, require_served_current, post_open_read_seconds,
+                )
+                require_served_current()
                 endpoint.publish_digest(pin)
-                hold = KindInstallationHold(record, pin, bind_post_open_owner_read(require_current))
+                hold = KindInstallationHold(record, pin, bind_post_open_owner_read(require_served_current))
                 with serve_coordination_during_play(endpoint, hold, exchange_seconds=12):
                     stop.wait(post_open_read_seconds(450))
         except (OSError, RuntimeError, ValueError) as failure:

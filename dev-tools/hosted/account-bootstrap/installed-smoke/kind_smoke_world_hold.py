@@ -1060,6 +1060,10 @@ def hold_installed_world(
                 return after_terminal(terminal) if after_terminal is not None else None
 
             from kind_installed_issuer_hold import serve_installed_issuer_hold
+            from kind_play_check_window import PlayCheckWindow
+
+            final_admission = os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true"
+            window = PlayCheckWindow(root) if final_admission else None
 
             # The ordinary Coordination owner was independently sealed before this callback.
             if native_coordination is None or issuer_backing is None:
@@ -1070,6 +1074,7 @@ def hold_installed_world(
 
                 return serve_installed_initial_account_observations(
                     scope, actor_grant, issuer_backing, native_coordination, repo, custody.require_current,
+                    window=window,
                 )
 
             def serve_final_region(scope, actor_grant):
@@ -1077,14 +1082,15 @@ def hold_installed_world(
 
                 return serve_installed_region_hold(
                     scope, actor_grant, issuer_backing, native_coordination, repo, custody.require_current,
+                    window=window,
                 )
 
             with serve_installed_issuer_hold(
-                issuer_backing, native_coordination, repo, root, custody.require_current,
+                issuer_backing, native_coordination, repo, root, custody.require_current, window=window,
             ):
                 if after_terminal is not None:
                     if os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true":
-                        if os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL") == "true":
+                        if final_admission:
                             return after_terminal(terminal, serve_initial_account, serve_final_region)
                         return after_terminal(terminal, serve_initial_account)
                     return after_terminal(terminal)

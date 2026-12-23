@@ -250,7 +250,7 @@ class IssuerDeploymentObservation:
         return _encode(payload)
 
 
-def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layout, witness_path=None):
+def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layout, witness_path=None, window=None):
     """Bind an immutable transcript and reread the exact owner facts throughout each lease."""
     read_current = bind_post_open_owner_read(read_current)
     before = read_current()
@@ -265,7 +265,10 @@ def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layo
     require_current()
     endpoint.publish_digest(digest)
     require_current()
-    hold = KindInstallationHold(contents, digest, require_current, diagnostic_scope="issuer")
+    hold = KindInstallationHold(
+        contents, digest, require_current, diagnostic_scope="issuer", window=window,
+        require_local_current=None if window is None else endpoint.require_current,
+    )
     if witness_path is None:
         return hold
     capability_digest = _digest(capability)[7:]
@@ -277,7 +280,7 @@ def seal_issuer_hold(endpoint, *, read_current, run, namespace, capability, layo
 
 
 @contextmanager
-def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
+def serve_installed_issuer_hold(scope, owner, repo, root, require_custody, *, window=None):
     from kind_live_coordination_owner import read_installed_issuer_deployment
 
     certificate_scope = owner.protection.scope
@@ -318,6 +321,7 @@ def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
             capability=capability,
             layout=layout,
             witness_path=directory / _COMPLETION_FILE,
+            window=window,
         )
         with serve_coordination_during_play(
             endpoint, hold, exchange_seconds=int(post_open_read_seconds(ISSUER_EXCHANGE_SECONDS)),

@@ -29,7 +29,7 @@ import jdk.net.ExtendedSocketOptions;
 /** Private fixture transport for a lease held by an independent installation owner. */
 public final class RunOwnedFixtureOwnerHoldClient {
   private static final Duration DEFAULT_EXCHANGE_TIMEOUT = Duration.ofSeconds(5);
-  private static final Duration MAX_EXCHANGE_TIMEOUT = Duration.ofSeconds(10);
+  private static final Duration MAX_EXCHANGE_TIMEOUT = Duration.ofSeconds(30);
 
   private final Path socket;
   private final Path digestFile;

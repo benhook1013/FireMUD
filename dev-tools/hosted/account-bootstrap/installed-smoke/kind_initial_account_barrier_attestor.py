@@ -67,7 +67,7 @@ def _registry_digest(repo):
 
 
 @contextmanager
-def serve_installed_initial_account_observations(scope, actor_grant, backing, owner, repo, require_custody):
+def serve_installed_initial_account_observations(scope, actor_grant, backing, owner, repo, require_custody, *, window=None):
     """Publish a fresh trust pin solely from the current held installer, before serving reads."""
     from kind_live_coordination_owner import read_installed_issuer_deployment
     from kind_serial_hold import bind_post_open_owner_read
@@ -107,6 +107,7 @@ def serve_installed_initial_account_observations(scope, actor_grant, backing, ow
             bind_post_open_owner_read(read_current_binding),
             bind_post_open_owner_read(require_current),
             bind_post_open_owner_read(access),
+            window=window, require_local_current=endpoint.require_current,
         )
         trust = attestor.trust_bytes()
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
@@ -123,7 +124,7 @@ class InstalledInitialAccountAttestor:
     """Accept only one scoped request at a time within the independent installer hold."""
 
     def __init__(self, scope, actor_grant, private_key, key_id, read_current_binding, require_current,
-                 require_initial_account_access):
+                 require_initial_account_access, *, window=None, require_local_current=None):
         self.scope = scope
         self.actor_grant = actor_grant
         self.private_key = private_key
@@ -131,6 +132,9 @@ class InstalledInitialAccountAttestor:
         self.read_current_binding = read_current_binding
         self.require_current = require_current
         self.require_initial_account_access = require_initial_account_access
+        self.window = window
+        self.require_local_current = require_local_current
+        self.answered_context = None
         self.original_request_id = None
         self.require_current()
         self.binding = self.read_current_binding()
@@ -202,6 +206,20 @@ class InstalledInitialAccountAttestor:
             print(f"Installed INITIAL Account attestor refused phase={phase} elapsed_ms={elapsed_ms} "
                   f"phase_ms={phase_ms} deadline_expired={expired}", file=sys.stderr, flush=True)
 
+    def _require_access(self, context):
+        owner, target = context
+        self.require_initial_account_access(
+            target["tenantGameplayTag"], owner["accountId"], target["playableStateNamespaceId"],
+        )
+
+    def _require_complete_current(self):
+        """Close a PLAY window by repeating every native check its replies relied on."""
+        self.require_current()
+        require(self.read_current_binding() == self.binding, "The held INITIAL deployment changed")
+        if self.answered_context is not None:
+            self._require_access(self.answered_context)
+        self.require_current()
+
     def _reply(self, challenge, stop_admission, mark):
         mark("REQUEST_BINDING")
         require(set(challenge) == _REQUEST_FIELDS and challenge["schema"] == _REQUEST,
@@ -219,7 +237,15 @@ class InstalledInitialAccountAttestor:
                 "Invalid INITIAL observation window")
         remaining_seconds()
         mark("INSTALLATION_CUSTODY")
-        self.require_current()
+        # Only the exact context that already passed the complete checks may use the window.
+        bracketed = (
+            self.window is not None and self.answered_context is not None
+            and self.window.join("initial-account", self._require_complete_current)
+        )
+        if bracketed:
+            self.require_local_current()
+        else:
+            self.require_current()
         mark("REQUEST_BINDING")
         require({key: challenge[key] for key in _BINDING_FIELDS} == self.binding,
                 "INITIAL challenge deployment differs from installer binding")
@@ -228,22 +254,24 @@ class InstalledInitialAccountAttestor:
         mark("INITIAL_SQL_OWNER")
         context = read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
         require(context == (challenge["owner"], challenge["target"]), "INITIAL challenge differs from actual SQL owner")
-        mark("REDIS_DEPLOYMENT")
-        # Both observations are read-only, and the SQL reread follows both results.
-        current = parallel_current_reads(deployment=self.read_current_binding, custody=self.require_current)
-        require(current["deployment"] == self.binding, "The held INITIAL deployment changed")
-        mark("INITIAL_SQL_REREAD")
-        require(read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
+        if bracketed:
+            require(context == self.answered_context, "The INITIAL Account SQL owner changed")
+            self.window.require_open()
+        else:
+            mark("REDIS_DEPLOYMENT")
+            # Both observations are read-only, and the SQL reread follows both results.
+            current = parallel_current_reads(deployment=self.read_current_binding, custody=self.require_current)
+            require(current["deployment"] == self.binding, "The held INITIAL deployment changed")
+            mark("INITIAL_SQL_REREAD")
+            require(
+                read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
                 == context, "The INITIAL Account SQL owner changed")
-        mark("REDIS_PERMISSIONS")
-        remaining_seconds()
+            mark("REDIS_PERMISSIONS")
+            remaining_seconds()
+            parallel_current_reads(
+                custody=self.require_current, permissions=lambda: self._require_access(context),
+            )
         owner, target = context
-        parallel_current_reads(
-            custody=self.require_current,
-            permissions=lambda: self.require_initial_account_access(
-                target["tenantGameplayTag"], owner["accountId"], target["playableStateNamespaceId"],
-            ),
-        )
         remaining_seconds()
         mark("SIGN_RESPONSE")
         payload = _encode({
@@ -256,6 +284,7 @@ class InstalledInitialAccountAttestor:
         remaining_seconds()
         require(len(payload) + len(signature) <= _MAX_REQUEST, "INITIAL observation exceeds its envelope")
         self.original_request_id = request_id
+        self.answered_context = context
         return _encode({
             "schema": _RESPONSE, "keyId": self.key_id, "payloadBase64": b64encode(payload).decode("ascii"),
             "signatureBase64": b64encode(signature).decode("ascii"),

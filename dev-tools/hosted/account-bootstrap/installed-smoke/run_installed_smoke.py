@@ -351,7 +351,10 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         r"|Installed fixture original NEW issuer registration verified"
         r"|Installed fixture original NEW lease received"
         r"|Installed fixture original NEW (?:account index|provisional candidate|region bridge) verified elapsed_ms=[0-9]{1,8}"
-        r"|Installed fixture original NEW lease committed elapsed_ms=[0-9]{1,8})$"
+        r"|Installed fixture original NEW lease committed elapsed_ms=[0-9]{1,8}"
+        r"|Installed fixture original NEW region prepared elapsed_ms=[0-9]{1,8}"
+        r"|Installed fixture original NEW final admission verified elapsed_ms=[0-9]{1,8} lease_remaining_ms=-?[0-9]{1,8}"
+        r"|Installed fixture original NEW closing owner checks passed elapsed_ms=[0-9]{1,8})$"
     )
     create_failure = re.compile(
         r"Initial Account OPEN create attempt did not complete originalRequestId=[0-9a-f-]{36}"
@@ -378,7 +381,7 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
                 matches.append(match[0])
             elif match := create_failure.search(line):
                 matches.append(f"Installed fixture initial Account OPEN create failureType={match[1]}")
-        for diagnostic in matches[-9:]:
+        for diagnostic in matches[-12:]:
             print(diagnostic, file=sys.stderr)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         print("Installed fixture command diagnostics unavailable.", file=sys.stderr)
@@ -392,6 +395,7 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
         PodIdentity,
         prove_open_telnet,
     )
+    from kind_play_check_window import read_passed_play_window
     from kind_smoke_ingress import TELNET_HOSTNAME
 
     expected_labels = ["LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
@@ -452,6 +456,7 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
         raise ValueError("Installed player did not discover the exact authored fixture")
     write_json(scope.root / f"positive-{transport}-player-receipt.json", {
         "world": selector, "transport": transport, "receiverPodUid": receiver.uid, "steps": expected_labels,
+        "ownerChecks": read_passed_play_window(scope.root),
     })
     print(f"Installed {transport} verified {' → '.join(expected_labels)}.", file=sys.stderr)
 

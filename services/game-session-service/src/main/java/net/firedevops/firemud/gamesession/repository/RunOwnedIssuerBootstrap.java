@@ -59,6 +59,7 @@ public final class RunOwnedIssuerBootstrap {
   private final AccountIssuerAuthoritySourceClient account;
   private final Scope scope;
   private final QualifiedSources sources;
+  private final ThreadLocal<HeldCoordination> heldPlay = new ThreadLocal<>();
 
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
@@ -112,22 +113,51 @@ public final class RunOwnedIssuerBootstrap {
 
   <T> T withCurrentIssuer(
       BiFunction<RedisClient, CanonicalGameplayAccountIssuerStateSource, T> operation) {
+    var playScope = heldPlay.get();
+    if (playScope != null) return apply(playScope, operation);
+    try (var coordination = holdCoordination()) {
+      return apply(coordination, operation);
+    }
+  }
+
+  /**
+   * Holds one issuer scope across a complete fixture PLAY on this thread. The installation owner
+   * checks everything when the scope opens and closes, so the result is returned only after a
+   * successful close.
+   */
+  <T> T holdIssuerDuringPlay(Supplier<T> play) {
+    if (heldPlay.get() != null) throw unavailable();
+    try (var coordination = holdCoordination()) {
+      heldPlay.set(coordination);
+      try {
+        return play.get();
+      } finally {
+        heldPlay.remove();
+      }
+    }
+  }
+
+  private HeldCoordination holdCoordination() {
     var publisher = sources.coordinationProvider().get();
     if (publisher == null) throw unavailable();
-    var layout = sources.layout();
-    String layoutDigest = CanonicalGameplayIssuerMemberV2Codec.sha256(layout.exactBytes());
-    var coordination = publisher.holdCoordination(scope, layoutDigest);
+    var coordination =
+        publisher.holdCoordination(
+            scope, CanonicalGameplayIssuerMemberV2Codec.sha256(sources.layout().exactBytes()));
     if (coordination == null) throw unavailable();
-    try (coordination) {
-      var writer = coordination.writer();
-      if (writer == null) throw unavailable();
-      var request =
-          new ReadRequest(scope.requestId(), scope.namespace(), scope.issuerId(), Optional.empty());
-      var current =
-          new CanonicalGameplayAccountIssuerStateSource(
-              account, request, coordination, FIXTURE_OBSERVATION_BUDGET);
-      return operation.apply(writer, current);
-    }
+    return coordination;
+  }
+
+  private <T> T apply(
+      HeldCoordination coordination,
+      BiFunction<RedisClient, CanonicalGameplayAccountIssuerStateSource, T> operation) {
+    var writer = coordination.writer();
+    if (writer == null) throw unavailable();
+    var request =
+        new ReadRequest(scope.requestId(), scope.namespace(), scope.issuerId(), Optional.empty());
+    return operation.apply(
+        writer,
+        new CanonicalGameplayAccountIssuerStateSource(
+            account, request, coordination, FIXTURE_OBSERVATION_BUDGET));
   }
 
   /** Returned only after the original held scope has successfully closed. */

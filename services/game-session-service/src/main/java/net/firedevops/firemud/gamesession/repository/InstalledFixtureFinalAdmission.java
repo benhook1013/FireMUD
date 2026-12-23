@@ -162,6 +162,25 @@ public final class InstalledFixtureFinalAdmission {
         ServerInterceptors.interceptForward(receiver, new GrpcPeerIdentityInterceptor(), guard);
   }
 
+  /**
+   * Runs one PLAY, from candidate installation through FINAL, inside a single issuer scope. The
+   * admission is returned only after the owners pass their complete closing checks.
+   */
+  public Admitted admitWithinCheckedScope(
+      BooleanSupplier transportIsCurrent, Supplier<Admitted> play) {
+    long started = System.nanoTime();
+    regionSource.awaitPrepared(transportIsCurrent);
+    requireCurrent(transportIsCurrent);
+    LOG.info(
+        "Installed fixture original NEW region prepared elapsed_ms={}",
+        Duration.ofNanos(System.nanoTime() - started).toMillis());
+    var admitted = issuers.holdIssuerDuringPlay(play);
+    LOG.info(
+        "Installed fixture original NEW closing owner checks passed elapsed_ms={}",
+        Duration.ofNanos(System.nanoTime() - started).toMillis());
+    return admitted;
+  }
+
   public Admitted complete(
       InstalledFixtureOriginalNewCandidate.Attempt attempt,
       CanonicalGameplayAdmissionDecision decision,
@@ -227,6 +246,11 @@ public final class InstalledFixtureFinalAdmission {
                       decision.leaseExpiresAtEpochMillis().longValueExact(),
                       attempt.retainCapacityRequest(decision, currentEntitlement));
             });
+        LOG.info(
+            "Installed fixture original NEW final admission verified elapsed_ms={}"
+                + " lease_remaining_ms={}",
+            Duration.ofNanos(System.nanoTime() - finishingStarted).toMillis(),
+            decision.leaseExpiresAtEpochMillis().longValueExact() - clock.millis());
         var admitted = new Admitted(result, placement);
         requireAdmitted(admitted, transportIsCurrent);
         return admitted;
