@@ -24,25 +24,13 @@ import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
-import java.io.IOException;
-import java.math.BigInteger;
 import java.net.InetSocketAddress;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
-import java.security.PrivateKey;
-import java.security.Security;
-import java.security.cert.X509Certificate;
-import java.time.Instant;
-import java.util.Base64;
-import java.util.Date;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
@@ -58,19 +46,10 @@ import net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc
 import net.firedevops.firemud.gamedesign.v1.GetAuthoredWorldVersionStateRequest;
 import net.firedevops.firemud.gamedesign.v1.GetAuthoredWorldVersionStateResponse;
 import net.firedevops.firemud.gamedesign.v1.VersionLifecycleState;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki.Identity;
+import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;
 import net.firedevops.firemud.test.TlsTestSupport;
-import org.bouncycastle.asn1.x500.X500Name;
-import org.bouncycastle.asn1.x509.BasicConstraints;
-import org.bouncycastle.asn1.x509.ExtendedKeyUsage;
-import org.bouncycastle.asn1.x509.Extension;
-import org.bouncycastle.asn1.x509.GeneralName;
-import org.bouncycastle.asn1.x509.GeneralNames;
-import org.bouncycastle.asn1.x509.KeyPurposeId;
-import org.bouncycastle.asn1.x509.KeyUsage;
-import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
-import org.bouncycastle.jce.provider.BouncyCastleProvider;
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -99,7 +78,6 @@ class AuthoredWorldVersionStateMtlsTest {
   private static final UUID TENANT_ID = UUID.fromString("33333333-3333-4333-8333-333333333333");
   private static final UUID READ_REQUEST_ID =
       UUID.fromString("44444444-4444-4444-8444-444444444444");
-  private static final AtomicLong CERTIFICATE_SERIAL = new AtomicLong(1L);
   private static final AuthoredWorldSourceEvidence SOURCE_EVIDENCE = sourceEvidence();
   private static final AuthoredWorldVersionStateEvidence.Request READ_REQUEST =
       new AuthoredWorldVersionStateEvidence.Request(
@@ -118,7 +96,7 @@ class AuthoredWorldVersionStateMtlsTest {
           UUID.fromString("66666666-6666-4666-8666-666666666666"),
           VersionLifecycleState.VERSION_LIFECYCLE_STATE_DRAFT,
           9L);
-  private static TestPki pki;
+  private static LoopbackMtlsTestPki.Pki pki;
 
   private AuthoredWorldVersionStateService versionStateService;
   private Server server;
@@ -126,59 +104,30 @@ class AuthoredWorldVersionStateMtlsTest {
 
   @BeforeAll
   static void generateEphemeralPki() throws Exception {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-      Security.addProvider(new BouncyCastleProvider());
-    }
-    KeyPair caKeyPair = newRsaKeyPair();
-    X500Name caName = new X500Name("CN=Authored Version State Test CA, O=FireMUD Test");
-    X509Certificate caCertificate =
-        issueCertificate(
-            caName, caKeyPair.getPublic(), caName, caKeyPair.getPrivate(), true, null, false);
     pki =
-        new TestPki(
-            caCertificate,
-            issueLeaf(
-                caName,
-                caKeyPair.getPrivate(),
-                "game-design-service",
-                "spiffe://firemud/ns/test/sa/game-design-service",
-                true),
-            issueLeaf(
-                caName,
-                caKeyPair.getPrivate(),
+        LoopbackMtlsTestPki.createInProcess(
+            "Authored Version State Test CA",
+            new IdentitySpec(
+                "game-design-service", "spiffe://firemud/ns/test/sa/game-design-service", true),
+            new IdentitySpec(
                 "wrong-game-design-server-workload",
                 "spiffe://firemud/ns/test/sa/world-management-service",
                 true),
-            issueLeaf(
-                caName,
-                caKeyPair.getPrivate(),
+            new IdentitySpec(
                 "wrong-game-design-server-namespace",
                 "spiffe://firemud/ns/other-test/sa/game-design-service",
                 true),
-            issueLeaf(
-                caName,
-                caKeyPair.getPrivate(),
+            new IdentitySpec(
                 "world-management-service",
                 "spiffe://firemud/ns/test/sa/world-management-service",
                 false),
-            issueLeaf(
-                caName,
-                caKeyPair.getPrivate(),
-                "game-session-service",
-                "spiffe://firemud/ns/test/sa/game-session-service",
-                false),
-            issueLeaf(
-                caName,
-                caKeyPair.getPrivate(),
+            new IdentitySpec(
+                "game-session-service", "spiffe://firemud/ns/test/sa/game-session-service", false),
+            new IdentitySpec(
                 "wrong-namespace-world-management-service",
                 "spiffe://firemud/ns/other-test/sa/world-management-service",
                 false),
-            issueLeaf(
-                caName,
-                caKeyPair.getPrivate(),
-                "trusted-certificate-without-workload-uri",
-                null,
-                false));
+            IdentitySpec.withoutWorkloadUri("trusted-certificate-without-workload-uri", false));
   }
 
   @BeforeEach
@@ -186,7 +135,7 @@ class AuthoredWorldVersionStateMtlsTest {
     versionStateService = mock(AuthoredWorldVersionStateService.class);
     when(versionStateService.read(READ_REQUEST)).thenReturn(VERSION_STATE_EVIDENCE);
     responseMutation = new AtomicReference<>(ResponseMutation.NONE);
-    server = startReceiver(pki.gameDesignServerCertificate());
+    server = startReceiver(pki.identity("game-design-service"));
   }
 
   @AfterEach
@@ -201,7 +150,7 @@ class AuthoredWorldVersionStateMtlsTest {
   void exactSameNamespaceWorldWorkloadReceivesCompleteVersionStateEvidenceOverSocket(
       @TempDir Path directory) throws Exception {
     AuthoredWorldVersionStateClient client =
-        newSharedClient(directory, server, pki.worldManagementCertificate());
+        newSharedClient(directory, server, pki.identity("world-management-service"));
     try {
       client.init();
 
@@ -215,11 +164,11 @@ class AuthoredWorldVersionStateMtlsTest {
 
   @Test
   void wrongServiceNamespaceAndSharedCertificatesAreRejectedBeforeProducerRead() throws Exception {
-    for (TestCertificate clientCertificate :
+    for (Identity clientCertificate :
         List.of(
-            pki.gameSessionCertificate(),
-            pki.wrongNamespaceWorldManagementCertificate(),
-            pki.noWorkloadUriCertificate())) {
+            pki.identity("game-session-service"),
+            pki.identity("wrong-namespace-world-management-service"),
+            pki.identity("trusted-certificate-without-workload-uri"))) {
       ManagedChannel channel = channel(server, clientCertificate);
       try {
         assertStatus(
@@ -248,7 +197,7 @@ class AuthoredWorldVersionStateMtlsTest {
 
   @Test
   void unknownClosedRequestFieldsAreRejectedBeforeProducerRead() throws Exception {
-    ManagedChannel channel = channel(server, pki.worldManagementCertificate());
+    ManagedChannel channel = channel(server, pki.identity("world-management-service"));
     GetAuthoredWorldVersionStateRequest unknownFieldRequest =
         wireReadRequest().toBuilder()
             .setUnknownFields(
@@ -270,15 +219,17 @@ class AuthoredWorldVersionStateMtlsTest {
   @Test
   void worldClientRejectsWrongSameCaServerIdentityBeforeSendingAnyRpc(@TempDir Path directory)
       throws Exception {
-    for (TestCertificate serverCertificate :
-        List.of(pki.wrongServerWorkloadCertificate(), pki.wrongServerNamespaceCertificate())) {
+    for (Identity serverCertificate :
+        List.of(
+            pki.identity("wrong-game-design-server-workload"),
+            pki.identity("wrong-game-design-server-namespace"))) {
       InboundRpcCapture inboundRpcCapture = new InboundRpcCapture();
       Server wrongIdentityServer = startReceiver(serverCertificate, inboundRpcCapture);
       AuthoredWorldVersionStateClient client =
           newSharedClient(
               directory.resolve(UUID.randomUUID().toString()),
               wrongIdentityServer,
-              pki.worldManagementCertificate());
+              pki.identity("world-management-service"));
       try {
         client.init();
         assertServerPeerRefused(() -> client.read(READ_REQUEST));
@@ -296,7 +247,7 @@ class AuthoredWorldVersionStateMtlsTest {
   void worldClientRejectsMismatchedCompleteEvidenceOverPhysicalSocket(@TempDir Path directory)
       throws Exception {
     AuthoredWorldVersionStateClient client =
-        newSharedClient(directory, server, pki.worldManagementCertificate());
+        newSharedClient(directory, server, pki.identity("world-management-service"));
     try {
       client.init();
 
@@ -328,12 +279,12 @@ class AuthoredWorldVersionStateMtlsTest {
     verify(versionStateService, times(5)).read(READ_REQUEST);
   }
 
-  private Server startReceiver(TestCertificate serverCertificate) throws Exception {
+  private Server startReceiver(Identity serverCertificate) throws Exception {
     return startReceiver(serverCertificate, null);
   }
 
-  private Server startReceiver(
-      TestCertificate serverCertificate, InboundRpcCapture inboundRpcCapture) throws Exception {
+  private Server startReceiver(Identity serverCertificate, InboundRpcCapture inboundRpcCapture)
+      throws Exception {
     AuthoredWorldVersionStateGrpcService service =
         new AuthoredWorldVersionStateGrpcService(versionStateService, NAMESPACE);
     ServerInterceptor[] interceptors =
@@ -360,32 +311,15 @@ class AuthoredWorldVersionStateMtlsTest {
   }
 
   private AuthoredWorldVersionStateClient newSharedClient(
-      Path directory, Server receiver, TestCertificate clientCertificate) throws Exception {
+      Path directory, Server receiver, Identity clientCertificate) throws Exception {
     Files.createDirectories(directory);
-    Path caCertificate =
-        writePem(directory.resolve("test-ca.crt"), "CERTIFICATE", pki.caCertificate().getEncoded());
-    Path certificate =
-        writePem(
-            directory.resolve("client.crt"),
-            "CERTIFICATE",
-            clientCertificate.certificate().getEncoded());
-    Path privateKey =
-        writePem(
-            directory.resolve("client.key"),
-            "PRIVATE KEY",
-            clientCertificate.privateKey().getEncoded());
-
-    CommonGrpcClientProperties tls = new CommonGrpcClientProperties();
-    tls.setCertChain(certificate.toString());
-    tls.setPrivateKey(privateKey.toString());
-    tls.setCaCert(caCertificate.toString());
+    CommonGrpcClientProperties tls = pki.clientProperties(directory, clientCertificate);
     ServiceEndpointsProperties endpoints = new ServiceEndpointsProperties();
     endpoints.setGameDesignService("localhost:" + receiver.getPort());
     return new AuthoredWorldVersionStateClient(endpoints, tls, new GrpcChannelFactory(), NAMESPACE);
   }
 
-  private ManagedChannel channel(Server receiver, TestCertificate clientCertificate)
-      throws Exception {
+  private ManagedChannel channel(Server receiver, Identity clientCertificate) throws Exception {
     var sslContextBuilder = GrpcSslContexts.forClient().trustManager(pki.caCertificate());
     if (clientCertificate != null) {
       sslContextBuilder.keyManager(clientCertificate.privateKey(), clientCertificate.certificate());
@@ -582,14 +516,6 @@ class AuthoredWorldVersionStateMtlsTest {
         evidenceDigest);
   }
 
-  private static Path writePem(Path path, String label, byte[] encoded) throws IOException {
-    String body = Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(encoded);
-    return Files.writeString(
-        path,
-        "-----BEGIN " + label + "-----\n" + body + "\n-----END " + label + "-----\n",
-        StandardCharsets.US_ASCII);
-  }
-
   private static void stopServer(Server server) throws InterruptedException {
     server.shutdownNow();
     assertThat(server.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
@@ -621,87 +547,6 @@ class AuthoredWorldVersionStateMtlsTest {
       result.append(current.getClass().getName()).append(": ").append(current.getMessage());
     }
     return result.toString();
-  }
-
-  private static TestCertificate issueLeaf(
-      X500Name caName,
-      PrivateKey caPrivateKey,
-      String commonName,
-      String workloadUri,
-      boolean serverCertificate)
-      throws Exception {
-    KeyPair keyPair = newRsaKeyPair();
-    X500Name subject = new X500Name("CN=" + commonName + ", O=FireMUD Test");
-    GeneralName[] subjectAltNames =
-        workloadUri == null
-            ? new GeneralName[] {
-              new GeneralName(GeneralName.dNSName, "localhost"),
-              new GeneralName(GeneralName.iPAddress, "127.0.0.1")
-            }
-            : new GeneralName[] {
-              new GeneralName(GeneralName.uniformResourceIdentifier, workloadUri),
-              new GeneralName(GeneralName.dNSName, "localhost"),
-              new GeneralName(GeneralName.iPAddress, "127.0.0.1")
-            };
-    X509Certificate certificate =
-        issueCertificate(
-            subject,
-            keyPair.getPublic(),
-            caName,
-            caPrivateKey,
-            false,
-            new GeneralNames(subjectAltNames),
-            serverCertificate);
-    return new TestCertificate(keyPair.getPrivate(), certificate);
-  }
-
-  private static X509Certificate issueCertificate(
-      X500Name subject,
-      java.security.PublicKey publicKey,
-      X500Name issuer,
-      PrivateKey issuerPrivateKey,
-      boolean ca,
-      GeneralNames subjectAltNames,
-      boolean serverCertificate)
-      throws Exception {
-    Instant now = Instant.now().minusSeconds(60L);
-    JcaX509v3CertificateBuilder builder =
-        new JcaX509v3CertificateBuilder(
-            issuer,
-            BigInteger.valueOf(CERTIFICATE_SERIAL.getAndIncrement()),
-            Date.from(now),
-            Date.from(now.plusSeconds(60L * 60L * 24L * 14L)),
-            subject,
-            publicKey);
-    builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(ca));
-    if (ca) {
-      builder.addExtension(
-          Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
-    } else {
-      builder.addExtension(
-          Extension.keyUsage,
-          true,
-          new KeyUsage(KeyUsage.digitalSignature | KeyUsage.keyEncipherment));
-      builder.addExtension(
-          Extension.extendedKeyUsage,
-          false,
-          new ExtendedKeyUsage(
-              serverCertificate ? KeyPurposeId.id_kp_serverAuth : KeyPurposeId.id_kp_clientAuth));
-      builder.addExtension(Extension.subjectAlternativeName, false, subjectAltNames);
-    }
-    return new JcaX509CertificateConverter()
-        .setProvider(BouncyCastleProvider.PROVIDER_NAME)
-        .getCertificate(
-            builder.build(
-                new JcaContentSignerBuilder("SHA256withRSA")
-                    .setProvider(BouncyCastleProvider.PROVIDER_NAME)
-                    .build(issuerPrivateKey)));
-  }
-
-  private static KeyPair newRsaKeyPair() throws Exception {
-    KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-    generator.initialize(2048);
-    return generator.generateKeyPair();
   }
 
   private static final class InboundRpcCapture implements ServerInterceptor {
@@ -737,8 +582,6 @@ class AuthoredWorldVersionStateMtlsTest {
     }
   }
 
-  private record TestCertificate(PrivateKey privateKey, X509Certificate certificate) {}
-
   private enum ResponseMutation {
     NONE,
     CHANGE_READ_REQUEST_ID,
@@ -747,14 +590,4 @@ class AuthoredWorldVersionStateMtlsTest {
     CHANGE_VERSION_STATE_EPOCH,
     ADD_UNKNOWN_SOURCE_FIELD
   }
-
-  private record TestPki(
-      X509Certificate caCertificate,
-      TestCertificate gameDesignServerCertificate,
-      TestCertificate wrongServerWorkloadCertificate,
-      TestCertificate wrongServerNamespaceCertificate,
-      TestCertificate worldManagementCertificate,
-      TestCertificate gameSessionCertificate,
-      TestCertificate wrongNamespaceWorldManagementCertificate,
-      TestCertificate noWorkloadUriCertificate) {}
 }

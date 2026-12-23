@@ -115,8 +115,11 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     freshGuardBeforeUpgrade = function("world_guard_graph_application()");
     migration(source, SCHEMA, "1071").migrate();
     assertCatalogSeal(dsl, 14);
-    retainedV1Input = stage(retained, retained.region(), "Retained v1", 1, 1);
+    retainedV1Input = stageDefaults(retained, retained.region(), "Retained v1", 1, 1);
+    assertOmittedRegionDefaults(retainedV1Input);
     retainedV1 = storeV1(retainedV1Input);
+    assertPhysicalRegionDefaults(retained, retained.region());
+    assertEpochs(retained, retained.region(), 2, 2);
     retainedV1History = history(retainedV1Input);
     migration(source, SCHEMA, "1072").migrate();
     assertCatalogSeal(dsl, 15);
@@ -236,6 +239,58 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
               return null;
             }))
         .isInstanceOf(RuntimeException.class);
+  }
+
+  @Test
+  void omittedProtoJsonDefaultsReachTypedSqlAndStoredEvidenceWithoutChangingOriginalBytes()
+      throws Exception {
+    var f = fixture();
+    store(stageProperties(f, f.region(), "Nondefault prior values", 1, 1, "rain", 7));
+    var prior = one(dsl, "SELECT weather, shard_id FROM region WHERE id=?", rowKey(f, f.region()));
+    assertThat(prior.get(0, String.class)).isEqualTo("rain");
+    assertThat(prior.get(1, Integer.class)).isEqualTo(7);
+    var staged = stageDefaults(f, f.region(), "No weather or shard", 2, 2);
+    assertOmittedRegionDefaults(staged);
+    byte[] original = staged.originalOperation().binding().canonicalBytes();
+    var result = store(staged);
+    assertThat(result.status()).isEqualTo("STORED_PERMISSION_UNVERIFIED");
+    assertPhysicalRegionDefaults(f, f.region());
+    assertEpochs(f, f.region(), 3, 3);
+    assertThat(staged.originalOperation().binding().canonicalBytes()).containsExactly(original);
+    assertThat(repository.readCommitted(staged).orElseThrow().resultBytes())
+        .containsExactly(result.resultBytes());
+
+    // A real authored creation advances both physical epochs to one. The omitted zero vector
+    // must reach its exact CAS conflict, not be rejected as a malformed/partial vector or
+    // silently treated as one. Neither singular nor batch SQL may commit deferred effects.
+    var zero = stageDefaults(f, f.otherRegion(), "Zero vector", 0, 0);
+    assertOmittedRegionDefaults(zero);
+    var execution = WorldDraftExistingRegionCommitRepository.executionRevision(zero.delta());
+    var projection = JSON.readTree(execution.payload());
+    assertThat(projection.has("expectedDraftRevisionEpoch")).isFalse();
+    assertThat(projection.has("expectedDraftScopeRevisionEpoch")).isFalse();
+    assertThat(zero.delta().revisions().getFirst().mutation().getExpectedDraftRevisionEpoch())
+        .isZero();
+    assertThat(zero.delta().revisions().getFirst().mutation().getExpectedDraftScopeRevisionEpoch())
+        .isZero();
+    String before = currentFacts(f);
+    for (boolean batch : List.of(false, true)) {
+      assertThatThrownBy(() ->
+              write.execute(status -> {
+                status.setRollbackOnly();
+                return dsl.fetch(
+                    batch
+                        ? "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)"
+                        : "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
+                    WorldDraftTopologyCommitRepository.ownerBindingJson(
+                        zero.originalOperation().ownerBinding()),
+                    zero.originalOperation().binding().canonicalJson(),
+                    JSON.writeValueAsString(batch ? List.of(execution) : execution));
+              }))
+          .isInstanceOf(DataAccessException.class)
+          .hasStackTraceContaining("DRAFT_WRITE_CONFLICT: existing REGION aggregate/subtree");
+      assertThat(currentFacts(f)).isEqualTo(before);
+    }
   }
 
   @Test
@@ -401,30 +456,36 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
                 .canonicalJson()
                 .replace("\"scopeId\":\"" + f.region(), "\"scopeId\":\"" + UUID.randomUUID()))) {
       assertThatThrownBy(() ->
-              write.execute(status ->
-                  dsl.fetch(
-                      "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
-                      WorldDraftTopologyCommitRepository.ownerBindingJson(
-                          f.graph().plan().ownerBinding()),
-                      changed,
-                      JSON.writeValueAsString(
-                          WorldDraftExistingRegionCommitRepository.executionRevision(
-                              staged.delta())))))
-          .isInstanceOf(RuntimeException.class);
+              write.execute(status -> {
+                status.setRollbackOnly();
+                return dsl.fetch(
+                    "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
+                    WorldDraftTopologyCommitRepository.ownerBindingJson(
+                        f.graph().plan().ownerBinding()),
+                    changed,
+                    JSON.writeValueAsString(
+                        WorldDraftExistingRegionCommitRepository.executionRevision(
+                            staged.delta())));
+              }))
+          .isInstanceOf(DataAccessException.class)
+          .hasStackTraceContaining(
+              "Existing REGION requires complete exact UUID aggregate/subtree tuples");
     }
     String wrongOwner =
         WorldDraftTopologyCommitRepository.ownerBindingJson(f.graph().plan().ownerBinding())
             .replace("firemud", "other");
     assertThatThrownBy(() ->
-            write.execute(status ->
-                dsl.fetch(
-                    "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
-                    wrongOwner,
-                    binding.canonicalJson(),
-                    JSON.writeValueAsString(
-                        WorldDraftExistingRegionCommitRepository.executionRevision(
-                            staged.delta())))))
-        .isInstanceOf(RuntimeException.class);
+            write.execute(status -> {
+              status.setRollbackOnly();
+              return dsl.fetch(
+                  "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
+                  wrongOwner,
+                  binding.canonicalJson(),
+                  JSON.writeValueAsString(
+                      WorldDraftExistingRegionCommitRepository.executionRevision(staged.delta())));
+            }))
+        .isInstanceOf(DataAccessException.class)
+        .hasStackTraceContaining("Existing REGION differs from exact retained source/Version");
     var changedDeltaBinding =
         updateBinding(
             f,
@@ -528,6 +589,42 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
         .isInstanceOf(RuntimeException.class)
         .hasMessageContaining("cannot be relabeled as no-commit");
     assertThat(repository.readCommitted(stored)).isPresent();
+  }
+
+  @Test
+  void selectedFreezeRefusesChangedFreshGraphBeforeCreatingAttemptAndRetainsAppliedReplay()
+      throws Exception {
+    var f = fixture();
+    var changed = stage(f, f.region(), "Changed before selected capture", 1, 1);
+    store(changed);
+    var freeze = freeze(f);
+    var topology = new WorldDraftTopologyCommitRepository(dsl, fence, JSON);
+    // The genuine checkpoint must refuse before any digest projection; no synthetic digest
+    // or replacement graph can qualify a permission-unverified component update.
+    var digests =
+        org.mockito.Mockito.mock(
+            net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService.class);
+    var checkpoint =
+        new WorldSelectedDraftPublicationCheckpointRepository(
+            fence, applications, topology, digests);
+    String before = currentFacts(f);
+    String historyBefore = retainedFacts(f);
+    assertThatThrownBy(() ->
+            write.execute(status ->
+                fence.claimFreeze(
+                    freeze,
+                    () -> checkpoint.captureWithSource(freeze, f.graph().plan()).checkpoint())))
+        .isInstanceOf(WorldDesignPublicationFenceRepository.ConflictException.class)
+        .hasMessage("World allocated row differs from every exact payload field");
+    org.mockito.Mockito.verifyNoInteractions(digests);
+    assertThat(fence.readAttempt(freeze)).isEmpty();
+    // The original real owner lock still resolves OPEN, not a stranded FROZEN attempt.
+    var open = write.execute(status -> fence.lockOpenAndResolve(freeze.ownerBinding()));
+    assertThat(open).isNotNull();
+    assertThat(currentFacts(f)).isEqualTo(before);
+    assertThat(retainedFacts(f)).isEqualTo(historyBefore);
+    assertThat(applications.readCommitted(f.graph().application()).orElseThrow().canonicalBytes())
+        .containsExactly(f.graph().applied().canonicalBytes());
   }
 
   @Test
@@ -908,33 +1005,54 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
             List.of(executions.getFirst()),
             executions.reversed(),
             List.of(executions.getFirst(), executions.getFirst()));
-    for (var variant : variants) {
+    for (int i = 0; i < variants.size(); i++) {
+      var variant = variants.get(i);
+      String expected =
+          i == 0
+              ? "Complete ordered distinct REGION execution list required"
+              : "Existing REGION typed revision identity/order differs";
       String before = currentFacts(f);
       assertThatThrownBy(() ->
-              write.execute(status ->
-                  dsl.fetch(
-                      "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)",
-                      WorldDraftTopologyCommitRepository.ownerBindingJson(
-                          staged.originalOperation().ownerBinding()),
-                      staged.originalOperation().binding().canonicalJson(),
-                      JSON.writeValueAsString(variant))))
-          .isInstanceOf(RuntimeException.class);
+              write.execute(status -> {
+                status.setRollbackOnly();
+                return dsl.fetch(
+                    "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)",
+                    WorldDraftTopologyCommitRepository.ownerBindingJson(
+                        staged.originalOperation().ownerBinding()),
+                    staged.originalOperation().binding().canonicalJson(),
+                    JSON.writeValueAsString(variant));
+              }))
+          .isInstanceOf(DataAccessException.class)
+          .hasStackTraceContaining(expected);
       assertThat(currentFacts(f)).isEqualTo(before);
     }
     var changed =
         (tools.jackson.databind.node.ObjectNode)
             JSON.readTree(staged.originalOperation().binding().canonicalJson());
-    ((tools.jackson.databind.node.ArrayNode) changed.path("affectedUnits")).remove(0);
+    var affected = (tools.jackson.databind.node.ArrayNode) changed.path("affectedUnits");
+    int selected = -1;
+    for (int index = 0; index < affected.size(); index++) {
+      if (affected.get(index).path("owner").asText().equals("WORLD_MANAGEMENT")) {
+        selected = index;
+        break;
+      }
+    }
+    assertThat(selected).isNotNegative();
+    affected.remove(selected);
     String before = currentFacts(f);
     assertThatThrownBy(() ->
-            write.execute(status ->
-                dsl.fetch(
-                    "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)",
-                    WorldDraftTopologyCommitRepository.ownerBindingJson(
-                        staged.originalOperation().ownerBinding()),
-                    changed.toString(),
-                    JSON.writeValueAsString(executions))))
-        .hasStackTraceContaining("complete exact UUID");
+            write.execute(status -> {
+              status.setRollbackOnly();
+              return dsl.fetch(
+                  "SELECT world_store_guarded_existing_regions(?::jsonb,?::jsonb,?::jsonb)",
+                  WorldDraftTopologyCommitRepository.ownerBindingJson(
+                      staged.originalOperation().ownerBinding()),
+                  changed.toString(),
+                  JSON.writeValueAsString(executions));
+            }))
+        .isInstanceOf(DataAccessException.class)
+        .hasStackTraceContaining(
+            "Existing REGION requires complete exact UUID aggregate/subtree tuples");
     assertThat(currentFacts(f)).isEqualTo(before);
   }
 
@@ -1228,6 +1346,51 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
         updateBinding(f, region, name, aggregate, scope, UUID.randomUUID(), UUID.randomUUID());
     return stageBinding(
         f, binding, operation(binding, f.graph().plan().ownerBinding()), REVIEW_DIGEST);
+  }
+
+  private static StagedDelta stageDefaults(
+      Fixture f, UUID region, String name, long aggregate, long scope) throws Exception {
+    return stageProperties(f, region, name, aggregate, scope, "", 0);
+  }
+
+  private static StagedDelta stageProperties(
+      Fixture f, UUID region, String name, long aggregate, long scope, String weather, int shard)
+      throws Exception {
+    UUID commit = UUID.randomUUID();
+    var revision =
+        mutation(commit, region, region, "REGION", aggregate, scope)
+            .setRegion(
+                RegionDesignMutation.newBuilder()
+                    .setName(name)
+                    .setWeather(weather)
+                    .setShardId(shard)
+                    .setGenerationSeed(Long.MAX_VALUE))
+            .build();
+    var binding =
+        binding(
+            f.graph().selectedCommit().target(),
+            UUID.randomUUID(),
+            commit,
+            f.graph().selectedCommit().commitId().toString(),
+            List.of(revision));
+    return stageBinding(
+        f, binding, operation(binding, f.graph().plan().ownerBinding()), REVIEW_DIGEST);
+  }
+
+  private static void assertOmittedRegionDefaults(StagedDelta staged) {
+    var plan = staged.delta();
+    var projection =
+        JSON.readTree(WorldDraftExistingRegionCommitRepository.executionRevision(plan).payload());
+    assertThat(projection.path("region").has("weather")).isFalse();
+    assertThat(projection.path("region").has("shardId")).isFalse();
+    assertThat(plan.revisions().getFirst().mutation().getRegion().getWeather()).isEmpty();
+    assertThat(plan.revisions().getFirst().mutation().getRegion().getShardId()).isZero();
+  }
+
+  private static void assertPhysicalRegionDefaults(Fixture f, UUID region) {
+    var row = one(dsl, "SELECT weather, shard_id FROM region WHERE id=?", rowKey(f, region));
+    assertThat(row.get(0, String.class)).isEmpty();
+    assertThat(row.get(1, Integer.class)).isZero();
   }
 
   private static DraftCommitBinding updateBinding(
