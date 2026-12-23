@@ -239,46 +239,67 @@ class GameSessionPreseededActorAssignmentOwnerReadClientTest {
       throws Exception {
     var request =
         new PreseededActorAssignmentOwnerReadEvidence.FixtureRequest(
-            ASSIGNMENT, ACCOUNT, NAMESPACE, TENANT, "earth", REALM, "main",
-            PLAYABLE_NAMESPACE, INSTANCE, VERSION, 71L, ASSIGNMENT, "sha256:" + "a".repeat(64));
+            ASSIGNMENT,
+            ACCOUNT,
+            NAMESPACE,
+            TENANT,
+            "earth",
+            REALM,
+            "main",
+            PLAYABLE_NAMESPACE,
+            INSTANCE,
+            VERSION,
+            71L,
+            ASSIGNMENT,
+            "sha256:" + "a".repeat(64));
     var wire = PreseededActorAssignmentOwnerReadGrpcCodec.toFixtureRequest(request);
-    var response = GetPreseededActorAssignmentOwnerReadResponse.newBuilder()
-        .setRequest(wire)
-        .setRunOwnedFixtureSourceEvidence(ByteString.copyFrom(new byte[] {1}))
-        .build();
+    var response =
+        GetPreseededActorAssignmentOwnerReadResponse.newBuilder()
+            .setRequest(wire)
+            .setRunOwnedFixtureSourceEvidence(ByteString.copyFrom(new byte[] {1}))
+            .build();
     var evidence = mock(CanonicalGameplayRunOwnedFixtureSourceEvidence.class);
     ManagedChannel original = mock(ManagedChannel.class);
     ManagedChannel replacement = mock(ManagedChannel.class);
     GrpcChannelFactory factory = mock(GrpcChannelFactory.class);
     when(factory.buildChannel(
-            eq("game-session-service:6565"), eq(6565), any(CommonGrpcClientProperties.class), eq(true)))
+            eq("game-session-service:6565"),
+            eq(6565),
+            any(CommonGrpcClientProperties.class),
+            eq(true)))
         .thenReturn(original, replacement);
 
-    try (var client = new GameSessionPreseededActorAssignmentOwnerReadClient(
-            new ServiceEndpointsProperties(), mtlsProperties(directory), factory, NAMESPACE);
+    try (var client =
+            new GameSessionPreseededActorAssignmentOwnerReadClient(
+                new ServiceEndpointsProperties(), mtlsProperties(directory), factory, NAMESPACE);
         MockedStatic<PreseededActorAssignmentOwnerReadGrpcCodec> codec =
             Mockito.mockStatic(PreseededActorAssignmentOwnerReadGrpcCodec.class)) {
       client.init(); // Publish an actual channel generation, not merely a reflected stub.
       var selected = mockStub();
       Method reload = AbstractReloadingBlockingGrpcClient.class.getDeclaredMethod("reloadChannel");
       reload.setAccessible(true);
-      when(selected.withDeadlineAfter(5L, TimeUnit.SECONDS)).thenAnswer(invocation -> {
-        // Deterministic interleaving: TLS replacement occurs after selecting the old stub but
-        // before the blocking RPC starts. Previously reload shut down the old channel here.
-        reload.invoke(client);
-        verify(original, never()).shutdown();
-        return selected;
-      });
+      when(selected.withDeadlineAfter(5L, TimeUnit.SECONDS))
+          .thenAnswer(invocation -> {
+            // Deterministic interleaving: TLS replacement occurs after selecting the old stub but
+            // before the blocking RPC starts. Previously reload shut down the old channel here.
+            reload.invoke(client);
+            verify(original, never()).shutdown();
+            return selected;
+          });
       int maximum = CanonicalGameplayRunOwnedFixtureSourceEvidence.MAX_CANONICAL_BYTES + 2048;
       when(selected.withMaxInboundMessageSize(maximum)).thenReturn(selected);
-      when(selected.getPreseededActorAssignmentOwnerRead(wire)).thenAnswer(invocation -> {
-        verify(original, never()).shutdown();
-        return response;
-      });
+      when(selected.getPreseededActorAssignmentOwnerRead(wire))
+          .thenAnswer(invocation -> {
+            verify(original, never()).shutdown();
+            return response;
+          });
       setStub(client, selected);
-      codec.when(() -> PreseededActorAssignmentOwnerReadGrpcCodec.toFixtureRequest(request))
+      codec
+          .when(() -> PreseededActorAssignmentOwnerReadGrpcCodec.toFixtureRequest(request))
           .thenReturn(wire);
-      codec.when(() -> PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureResponse(request, response))
+      codec
+          .when(() ->
+              PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureResponse(request, response))
           .thenReturn(evidence);
 
       assertThat(client.getFixtureAssignmentOwnerRead(request)).isSameAs(evidence);
@@ -286,7 +307,8 @@ class GameSessionPreseededActorAssignmentOwnerReadClientTest {
       verify(selected).getPreseededActorAssignmentOwnerRead(wire);
       verify(original, times(1)).shutdown();
       verify(replacement, never()).shutdown();
-      codec.verify(() -> PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureResponse(request, response));
+      codec.verify(
+          () -> PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureResponse(request, response));
     }
     verify(replacement, times(1)).shutdown();
   }
