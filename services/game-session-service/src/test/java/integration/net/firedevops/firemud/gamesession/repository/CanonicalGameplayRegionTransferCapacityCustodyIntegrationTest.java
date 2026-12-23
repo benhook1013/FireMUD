@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -1104,11 +1105,14 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
                       reader.readTransferFence(item, readbackDeadline);
                       return null;
                     }));
+        // Lettuce wakes the caller just before it reports the command to listeners.
+        await()
+            .atMost(Duration.ofSeconds(5))
+            .untilAsserted(() -> assertThat(observations).hasValue(2));
       } finally {
         proof.redis.removeListener(setup);
       }
       assertThat(scriptLoads).hasValue(1);
-      assertThat(observations).hasValue(2);
     }
   }
 
@@ -2488,10 +2492,13 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
         assertThatThrownBy(() -> proof.install(id))
             .isInstanceOf(IllegalStateException.class)
             .hasMessage("Original NEW capacity execution is indeterminate");
+        // Lettuce wakes the caller just before it reports the command to listeners.
+        await()
+            .atMost(Duration.ofSeconds(5))
+            .untilAsserted(() -> assertThat(missingMarkerReads).hasValue(1));
       } finally {
         proof.redis.removeListener(readback);
       }
-      assertThat(missingMarkerReads.get()).isEqualTo(1);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.transfers.readCurrent(id, 32).controlState()).isEqualTo("FROZEN");
       assertThat(proof.physicalExecutionExists(last.execution())).isFalse();
@@ -3325,6 +3332,7 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
               proof.scope, proof.prior, wall.get() + 5_000, null, budget -> budget.check());
       assertThat(id).isNotNull();
       String retained = proof.itemImage(id);
+      String retainedParent = transferWithoutSuccessorReservation(proof.sql, id);
       expireAfterLock.set(true);
       long deadline = wall.get() + 5_000;
       assertThatThrownBy(() -> proof.install(coordinator, id, deadline))
@@ -3333,8 +3341,35 @@ class CanonicalGameplayRegionTransferCapacityCustodyIntegrationTest
       assertThat(wall.get()).isLessThan(deadline);
       assertThat(proof.currentOwner()).isEqualTo(proof.prior);
       assertThat(proof.transfers.readCurrent(id, 0).controlState()).isEqualTo("FROZEN");
+      assertThat(transferWithoutSuccessorReservation(proof.sql, id)).isEqualTo(retainedParent);
+      var reservation =
+          proof.sql.fetchSingle(
+              "SELECT successor_owner_id,successor_owner_fence,successor_lease_correlation"
+                  + " FROM game_session_region_owner_transfer WHERE transfer_id=?",
+              id);
+      Long reservedFence = reservation.get("successor_owner_fence", Long.class);
+      if (reservedFence == null) {
+        assertThat(reservation.get("successor_owner_id", String.class)).isNull();
+        assertThat(reservation.get("successor_lease_correlation", String.class)).isNull();
+      } else {
+        // The existing TransferSqlProof.install uses this controlled successor tuple.
+        assertThat(reservation.get("successor_owner_id", String.class))
+            .isEqualTo("sql-proof-successor");
+        assertThat(reservation.get("successor_lease_correlation", String.class))
+            .isEqualTo("e".repeat(64));
+        assertThat(reservedFence).isGreaterThan(proof.prior.executorFence().longValueExact());
+      }
       assertThat(proof.itemImage(id)).isEqualTo(retained);
     }
+  }
+
+  private static String transferWithoutSuccessorReservation(DSLContext sql, UUID transferId) {
+    return sql.fetchSingle(
+            "SELECT (to_jsonb(t) - 'successor_owner_id' - 'successor_owner_fence'"
+                + " - 'successor_lease_correlation')::text"
+                + " FROM game_session_region_owner_transfer t WHERE transfer_id=?",
+            transferId)
+        .get(0, String.class);
   }
 
   @Test

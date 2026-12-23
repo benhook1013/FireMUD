@@ -1302,6 +1302,52 @@ class AccountControlUiIssuancePostgresIntegrationTest {
         .isInstanceOf(IllegalStateException.class);
   }
 
+  @Test
+  void maintenanceOnlySelectsRevocationStrictlyBeforeItsCleanupDeadline() {
+    Context c = context();
+    var f = new Fixture(c);
+    var candidate = f.candidate(f.prepare());
+    var transport = new Transport(candidate);
+    var pending =
+        transport.client.registerPending(
+            candidate.tokenHash, candidate.pendingRegistry, candidate.expiryMillis());
+    var committed = c.tx(() -> c.operations.commit(candidate, pending));
+    var revoking = c.tx(() -> c.operations.beginRecoveryFailure(committed.stored));
+    long cutoff = revoking.registryCleanupDeadlineEpochMillis;
+    assertThat(c.tx(() -> c.operations.nextDurableRevocation(null, cutoff - 1)).operationId)
+        .isEqualTo(revoking.operationId);
+    assertThat(c.tx(() -> c.operations.nextDurableRevocation(null, cutoff))).isNull();
+
+    var registry = mock(AccountControlUiCoordination.class);
+    when(registry.revoke(any()))
+        .thenThrow(new IllegalStateException("test-only unavailable Coordination"));
+    var clock = mock(Clock.class);
+    when(clock.millis()).thenReturn(cutoff, cutoff - 1);
+    var service =
+        new AccountControlUiIssuanceService(
+            mock(AccountServiceImpl.class),
+            null,
+            c.operations,
+            mock(AccountControlUiAuthority.class),
+            mock(DraftAuthorizationFenceRepository.class),
+            mock(AccountControlUiSignerOwner.class),
+            mock(AccountControlUiResponseCryptography.class),
+            registry,
+            mock(AccountControlUiActorService.class),
+            Objects.requireNonNull(c.transaction.getTransactionManager()),
+            clock,
+            300_000L,
+            AccountControlUiOwnerSourcesFixture.CALLER);
+    service.retryDurableRevocation();
+    verifyNoInteractions(registry);
+    service.retryDurableRevocation();
+    verify(registry).revoke(any());
+    assertThat(c.tx(() -> c.operations.findRequest(revoking.requestId)).status)
+        .isEqualTo("REVOKING");
+    assertThatThrownBy(() -> c.tx(() -> c.operations.requireCommitted(committed.stored)))
+        .isInstanceOf(IllegalStateException.class);
+  }
+
   private static void assertOriginal(
       AccountControlUiIssuanceRepository.Stored original,
       AccountControlUiIssuanceRepository.Stored observed) {

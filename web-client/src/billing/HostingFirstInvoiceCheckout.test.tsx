@@ -286,39 +286,44 @@ describe('owner first-invoice checkout', () => {
     ).toBeTruthy();
   });
 
-  it('keeps an unresolved exact reauthentication recoverable after matching Account status', async () => {
-    const { client, setCurrent } = setup();
-    client.reauthenticate.mockRejectedValueOnce(new FirstInvoiceError(0));
-    fireEvent.click(await consent());
-    await screen.findByText(
-      /Account may have saved your primary authentication/
-    );
-    const first = client.reauthenticate.mock.calls[0][1];
-    setCurrent({
-      ...initial,
-      preRowOriginalRequestId: first.confirmationRequestId,
-    });
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Check Account status' })
-    );
-    const retry = await screen.findByRole('button', {
-      name: 'Resume exact confirmation',
-    });
-    expect((retry as HTMLButtonElement).disabled).toBe(true);
-    expect(
-      screen.getByText(/Account may have saved your primary authentication/)
-    ).toBeTruthy();
-    fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
-      target: { value: 'primary-secret' },
-    });
-    fireEvent.click(retry);
-    await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
-    expect(client.reauthenticate.mock.calls[1][1]).toEqual(first);
-    expect(client.confirm.mock.calls[0][2].requestId).toBe(
-      first.confirmationRequestId
-    );
-    expect(client.renew).not.toHaveBeenCalled();
-  });
+  it.each([0, 408])(
+    'keeps an unresolved exact reauthentication recoverable after matching Account status (%i)',
+    async (status) => {
+      const { client, setCurrent } = setup();
+      client.reauthenticate.mockRejectedValueOnce(
+        new FirstInvoiceError(status)
+      );
+      fireEvent.click(await consent());
+      await screen.findByText(
+        /Account may have saved your primary authentication/
+      );
+      const first = client.reauthenticate.mock.calls[0][1];
+      setCurrent({
+        ...initial,
+        preRowOriginalRequestId: first.confirmationRequestId,
+      });
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Check Account status' })
+      );
+      const retry = await screen.findByRole('button', {
+        name: 'Resume exact confirmation',
+      });
+      expect((retry as HTMLButtonElement).disabled).toBe(true);
+      expect(
+        screen.getByText(/Account may have saved your primary authentication/)
+      ).toBeTruthy();
+      fireEvent.change(screen.getByLabelText('Primary authentication secret'), {
+        target: { value: 'primary-secret' },
+      });
+      fireEvent.click(retry);
+      await waitFor(() => expect(client.confirm).toHaveBeenCalledOnce());
+      expect(client.reauthenticate.mock.calls[1][1]).toEqual(first);
+      expect(client.confirm.mock.calls[0][2].requestId).toBe(
+        first.confirmationRequestId
+      );
+      expect(client.renew).not.toHaveBeenCalled();
+    }
+  );
 
   it.each([
     [
@@ -1136,31 +1141,40 @@ describe('owner first-invoice checkout', () => {
     expect(screen.getByText('USD 15.00 (1500 minor units)')).toBeTruthy();
   });
 
-  it('retries an ambiguous confirmation with exactly the same IDs, tuple, and evidence', async () => {
-    const { client, setCurrent } = setup();
-    client.confirm
-      .mockRejectedValueOnce(new Error('private provider response'))
-      .mockResolvedValueOnce({ status: 'processing', clientSecret: null });
-    fireEvent.click(await consent());
-    await screen.findByText(
-      'The result is unknown. Check Account status or retry this same confirmation. Do not start another payment.'
-    );
-    setCurrent({
-      ...initial,
-      confirmationRequestId: client.confirm.mock.calls[0][2].requestId,
-      authorizationVersion: 1,
-    });
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Resume exact confirmation' })
-    );
-    await waitFor(() => expect(client.confirm).toHaveBeenCalledTimes(2));
-    expect(client.confirm.mock.calls[1]).toEqual(client.confirm.mock.calls[0]);
-    expect(client.reauthenticate).toHaveBeenCalledOnce();
-    expect(client.renew).not.toHaveBeenCalled();
-    expect(document.body.textContent).not.toContain(
-      'private provider response'
-    );
-  });
+  it.each(['transport exception', 'unqualified HTTP 408'])(
+    'retries an ambiguous confirmation with exactly the same IDs, tuple, and evidence (%s)',
+    async (errorKind) => {
+      const { client, setCurrent } = setup();
+      client.confirm
+        .mockRejectedValueOnce(
+          errorKind === 'transport exception'
+            ? new Error('private provider response')
+            : new FirstInvoiceError(408)
+        )
+        .mockResolvedValueOnce({ status: 'processing', clientSecret: null });
+      fireEvent.click(await consent());
+      await screen.findByText(
+        'The result is unknown. Check Account status or retry this same confirmation. Do not start another payment.'
+      );
+      setCurrent({
+        ...initial,
+        confirmationRequestId: client.confirm.mock.calls[0][2].requestId,
+        authorizationVersion: 1,
+      });
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Resume exact confirmation' })
+      );
+      await waitFor(() => expect(client.confirm).toHaveBeenCalledTimes(2));
+      expect(client.confirm.mock.calls[1]).toEqual(
+        client.confirm.mock.calls[0]
+      );
+      expect(client.reauthenticate).toHaveBeenCalledOnce();
+      expect(client.renew).not.toHaveBeenCalled();
+      expect(document.body.textContent).not.toContain(
+        'private provider response'
+      );
+    }
+  );
 
   it.each([409, 410])(
     'explicitly renews the same original operation after status %i and no confirmation row',
@@ -1401,6 +1415,7 @@ describe('owner first-invoice checkout', () => {
     'succeeded',
     'lost transport reply',
     'ambiguous Gateway response',
+    'unqualified HTTP 408',
   ])(
     'refreshes closed Account status after %s settles at expiry',
     async (status) => {
@@ -1409,11 +1424,16 @@ describe('owner first-invoice checkout', () => {
       const handoff = deferred<{ status: string; clientSecret: null }>();
       client.confirm.mockReturnValueOnce(
         status === 'lost transport reply' ||
-          status === 'ambiguous Gateway response'
+          status === 'ambiguous Gateway response' ||
+          status === 'unqualified HTTP 408'
           ? handoff.promise.then(() => {
-              throw new FirstInvoiceError(
-                status === 'lost transport reply' ? 0 : 502
-              );
+              const errorStatus =
+                status === 'lost transport reply'
+                  ? 0
+                  : status === 'unqualified HTTP 408'
+                    ? 408
+                    : 502;
+              throw new FirstInvoiceError(errorStatus);
             })
           : handoff.promise
       );
