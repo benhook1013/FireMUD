@@ -100,6 +100,8 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -352,7 +354,7 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                     "game-session-service"))
             .withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, certificate);
     previousPeerContext = controlledPeerContext.attach();
-    controlledInstallation = registerControlledInstallation();
+    controlledInstallation = registerControlledInstallation(false);
   }
 
   @AfterEach
@@ -1392,8 +1394,13 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(6);
   }
 
-  @Test
-  void committedFixtureTerminationIntentAllowsNormalWorldCleanupAndExactReplay() throws Exception {
+  @ParameterizedTest(name = "placement-aware cleanup = {0}")
+  @ValueSource(booleans = {false, true})
+  void committedFixtureTerminationReplaysCleanupOrRefusesMissingInstalledEvidence(
+      boolean placementAwareCleanup) throws Exception {
+    if (placementAwareCleanup) {
+      controlledInstallation = registerControlledInstallation(true);
+    }
     var evidence = controlledEvidence();
     var service = nativeService(evidence);
     prepareWithInstallation(service, evidence);
@@ -1460,7 +1467,36 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       association.worldInstanceId(),
       keys.gameInstanceId()
     };
+    if (placementAwareCleanup) {
+      assertThat(
+              dsl.fetchSingle(
+                      "SELECT world_fixture_placement_cleanup_launch_authorized(?::uuid, ?::varchar)",
+                      instance,
+                      identity.targetNamespace())
+                  .get(0, Boolean.class))
+          .isTrue();
+      var before = allRows(dsl);
+      // A frozen v2 declaration alone cannot authorize a placement disposition.
+      for (int attempt = 0; attempt < 2; attempt++) {
+        assertSqlState(
+            () -> dsl.fetchSingle(cleanup, parameters),
+            "23514",
+            "Placement cleanup requires the exact installed Kind runtime artifact");
+        assertThat(allRows(dsl)).isEqualTo(before);
+      }
+      return;
+    }
+
     var acknowledgement = dsl.fetchSingle(cleanup, parameters);
+    var committed =
+        dsl.fetchSingle(
+            "SELECT evidence_digest, evidence_bytes FROM world_runtime_termination_owner_ack "
+                + "WHERE canonical_game_instance_id=? AND owner_id='world-management-service'",
+            instance);
+    assertThat(committed.get("evidence_digest", String.class))
+        .isEqualTo(acknowledgement.get("evidence_digest", String.class));
+    assertThat(committed.get("evidence_bytes", byte[].class))
+        .containsExactly(acknowledgement.get("evidence_bytes", byte[].class));
     var replay = dsl.fetchSingle(cleanup, parameters);
     assertThat(replay.get("evidence_digest", String.class))
         .isEqualTo(acknowledgement.get("evidence_digest", String.class));
@@ -3089,19 +3125,13 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         () -> RunOwnedWorldFixtureLifecycleTestFactory.prepare(service, evidence));
   }
 
-  private WorldRuntimeInstallationRegistry registerControlledInstallation() {
+  private WorldRuntimeInstallationRegistry registerControlledInstallation(
+      boolean placementAwareCleanup) {
     String schema = dsl.fetchSingle("SELECT current_schema()").get(0, String.class);
     var artifact = objectMapper.createObjectNode();
     artifact.put("schema", "firemud-runtime-installation-inventory/v1");
-    artifact.put(
-        "artifactId",
-        UUID.nameUUIDFromBytes((schema + ":synthetic-artifact").getBytes(StandardCharsets.UTF_8))
-            .toString());
-    artifact.put(
-        "installationId",
-        UUID.nameUUIDFromBytes(
-                (schema + ":synthetic-installation").getBytes(StandardCharsets.UTF_8))
-            .toString());
+    artifact.put("artifactId", UUID.randomUUID().toString());
+    artifact.put("installationId", UUID.randomUUID().toString());
     artifact.put("environment", "local-dev");
     artifact.put("generation", "synthetic-fixture-installation-v1");
     artifact.put("clusterUid", "synthetic-cluster");
@@ -3140,22 +3170,32 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     source.put("epoch", latestCatalog.get("catalog_epoch", Long.class).toString());
     source.put("digest", latestCatalog.get("catalog_digest", String.class));
     var families = member.putArray("families");
-    for (String name :
+    List<String> names = new ArrayList<>();
+    if (placementAwareCleanup) {
+      names.add("character_location");
+    }
+    names.addAll(
         List.of(
             "region_instance",
             "room_instance",
             "room_instance_exit",
             "world_instance",
-            "zone_instance")) {
+            "zone_instance"));
+    String contractVersion = placementAwareCleanup ? "v2" : "v1";
+    for (String name : names) {
       var family = families.addObject();
       family.put("familyId", name);
       family.put("catalogSourceId", "synthetic-world-sql");
       family.put("replacementClass", "S3");
       var cleanup = family.putObject("cleanupContract");
-      cleanup.put("operation", "world-cleanup-run-owned-fixed-preset/v1");
+      cleanup.put("operation", "world-cleanup-run-owned-fixed-preset/" + contractVersion);
       cleanup.put("requestIdentity", "world-runtime-termination-snapshot/v1");
-      cleanup.put("acknowledgement", "world-run-owned-fixed-preset-cleanup-ack/v1");
-      cleanup.put("retention", "world-run-owned-fixed-preset-retain-provenance/v1");
+      cleanup.put("acknowledgement", "world-run-owned-fixed-preset-cleanup-ack/" + contractVersion);
+      cleanup.put(
+          "retention",
+          placementAwareCleanup
+              ? "world-run-owned-fixed-preset-retain-fenced-placement/v2"
+              : "world-run-owned-fixed-preset-retain-provenance/v1");
     }
     byte[] exact = objectMapper.writeValueAsBytes(artifact);
     var registry =

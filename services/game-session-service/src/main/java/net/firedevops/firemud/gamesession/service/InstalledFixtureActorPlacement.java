@@ -107,6 +107,10 @@ public final class InstalledFixtureActorPlacement {
             .CANONICAL_INITIAL_PLAYER_LOCATION_OUTCOME_APPLIED) {
       throw unavailable();
     }
+    // The installed qualification includes the byte-identical replay of the original operation.
+    if (!placement.equals(world.placeInitialPlayer(placementRequest))) {
+      throw unavailable();
+    }
     var current = regions.resolve(placementRequest);
     if (!current.runOwnedFixture()
         || !placement.equals(current.observation().getPlacementResult())) {

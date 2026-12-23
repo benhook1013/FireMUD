@@ -1017,6 +1017,8 @@ def hold_installed_world(
                     print("Installed catalog provenance receipt unavailable.", file=sys.stderr)
             print(f"Installed World first OPEN {terminal[2]}: {terminal[0]} ({terminal[1]})", file=sys.stderr)
 
+        placement_cleanup_results = []
+
         def serve(check_clients):
             return serve_installed_play_fixture(
                 custody,
@@ -1043,6 +1045,7 @@ def hold_installed_world(
                 post_open_seconds=480 if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true" else None,
                 termination_request_id=uuid4(),
                 execute_owner_sql=lambda *args: pg(*args, read_only=False),
+                placement_cleanup_result=placement_cleanup_results.append if include_actor_placement else None,
             )
 
         def check_installed_clients(terminal):
@@ -1088,6 +1091,8 @@ def hold_installed_world(
                 "fixture": scope["cluster"],
             }
             (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
+            if placement_cleanup_results and placement_cleanup_results[0] is not None:
+                raise RuntimeError("Installed World placement cleanup evidence did not verify") from placement_cleanup_results[0]
             return termination
 
         return _complete_with_held_client_check(
