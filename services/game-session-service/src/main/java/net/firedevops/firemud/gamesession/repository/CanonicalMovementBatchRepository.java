@@ -97,6 +97,45 @@ final class CanonicalMovementBatchRepository {
     });
   }
 
+  /**
+   * Exact retained command/root for a possible prior dispatch. This is not an admission read:
+   * selection already froze the original binding, and it need not remain ACTIVE to settle.
+   */
+  CanonicalMovementRootRepository.RetainedMove readRecoveryRoot(Owner owner, Batch expected) {
+    return transact(tx -> {
+      Batch current = requireActive(snapshot(tx, owner), expected);
+      if (!current.equals(expected) || current.cleared() || current.state() == State.PREPARED) {
+        throw unavailable();
+      }
+      Record actor = tx.fetchOne("""
+          SELECT r.command_id, r.namespace_id, r.playable_state_scope, r.character_id
+          FROM game_session_canonical_movement_batch b
+          JOIN game_session_movement_root r ON r.effect_id = b.effect_id
+          JOIN gameplay_command c ON c.id = b.command_row_id
+          WHERE b.batch_id = ? AND b.tenant_id = ? AND b.game_instance_id = ?
+            AND b.region_id = ? AND b.region_epoch = ? AND b.cleared_at IS NULL
+            AND c.source_type = 'PLAYER' AND c.command_name IN ('MOVE','GO')
+            AND gs_movement_command_matches_batch_state(b, c)
+          FOR UPDATE OF c
+          """, current.batchId(), owner.tenantId(), owner.gameInstanceId(), owner.regionId(),
+          owner.regionEpoch());
+      if (actor == null) throw unavailable();
+      var command = new CanonicalMovementRootRepository.CommandActor(
+          owner.tenantId(), owner.gameInstanceId(), actor.get("command_id", String.class),
+          actor.get("namespace_id", UUID.class), actor.get("playable_state_scope", String.class),
+          actor.get("character_id", UUID.class));
+      var move = roots.readUnderLockedRegion(tx, command)
+          .orElseThrow(CanonicalMovementBatchRepository::unavailable);
+      var plan = move.plan();
+      if (!owner.matches(plan) || plan.executorFence() != current.originalFence()
+          || !current.effectId().equals(move.root().effectId())
+          || !current.requestDigest().equals(move.root().requestDigest())
+          || (current.state() == State.COMMITTED) != move.root().applied()) throw unavailable();
+      requireRoot(tx, plan, current, current.state() == State.COMMITTED);
+      return move;
+    });
+  }
+
   /** Read a cleared or active retained batch without authorizing new work or a World resend. */
   Batch readRetained(Owner owner, CanonicalMovementPlan plan, CommandRef command) {
     if (!owner.matches(plan)) throw unavailable();
