@@ -13,7 +13,7 @@
     "dependencies"
   ],
   "schedule": [
-    "* 0-5 * * 1"
+    "* 0-5 * * *"
   ],
   "rebaseWhen": "conflicted",
   "enabledManagers": [
@@ -697,7 +697,7 @@
       "automerge": false
     },
     {
-      "description": "One weekly PR for every routine update, majors included, so each week costs one full CI run. If one update turns the group red, give that package its own groupName in a rule after this one (later rules win) so the rest can merge. Updates that must wait are held with allowedVersions and tracked by a FireMUD job, not an open PR.",
+      "description": "One PR for every routine update, opened or refreshed nightly (00:00-05:59 NZ) and a second for majors, so each group costs one full CI run on nights it changes. The weekly name and slug stay so the open group branches are kept. If one update turns the group red, give that package its own groupName in a rule after this one (later rules win) so the rest can merge. Updates that must wait are held with allowedVersions and tracked by a FireMUD job, not an open PR.",
       "matchPackageNames": [
         "*"
       ],
