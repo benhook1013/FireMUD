@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 
 import io.grpc.ManagedChannel;
+import io.grpc.stub.AbstractStub;
 import java.lang.reflect.Method;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -12,6 +13,7 @@ import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.grpc.BlockingGrpcStubCustomizer;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
+import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityCallCredentials;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.worldmanagement.v1.AcquireInitialAdmissionBindHoldRequest;
 import org.junit.jupiter.api.Test;
@@ -37,6 +39,37 @@ class WorldManagementClientTest {
 
     invokeBuildStub(client, mock(ManagedChannel.class));
 
+    assertThat(customizeCalls.get()).isEqualTo(1);
+    assertThatThrownBy(client::requireLifecycleTransport)
+        .hasMessage("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE");
+  }
+
+  @Test
+  void lifecycleStubUsesPeerCredentialsRatherThanApplicationCustomizer() throws Exception {
+    ServiceEndpointsProperties endpoints = new ServiceEndpointsProperties();
+    CommonGrpcClientProperties grpc = new CommonGrpcClientProperties();
+    grpc.setCertChain("leaf");
+    grpc.setPrivateKey("key");
+    grpc.setCaCert("ca");
+    AtomicInteger customizeCalls = new AtomicInteger();
+    BlockingGrpcStubCustomizer customizer =
+        new BlockingGrpcStubCustomizer() {
+          @Override
+          public <T extends AbstractStub<T>> T customize(T candidate) {
+            customizeCalls.incrementAndGet();
+            return candidate;
+          }
+        };
+    var client =
+        new WorldManagementClient(
+            endpoints, grpc, mock(GrpcChannelFactory.class), customizer, "dev");
+    invokeBuildStub(client, mock(ManagedChannel.class));
+    client.requireLifecycleTransport();
+    Method method = WorldManagementClient.class.getDeclaredMethod("lifecycleCallStub");
+    method.setAccessible(true);
+    var stub = (AbstractStub<?>) method.invoke(client);
+    assertThat(stub.getCallOptions().getCredentials())
+        .isInstanceOf(GrpcServerPeerIdentityCallCredentials.class);
     assertThat(customizeCalls.get()).isEqualTo(1);
   }
 

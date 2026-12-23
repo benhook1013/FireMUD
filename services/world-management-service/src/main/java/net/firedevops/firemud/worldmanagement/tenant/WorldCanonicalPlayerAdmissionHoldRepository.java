@@ -72,6 +72,11 @@ public final class WorldCanonicalPlayerAdmissionHoldRepository {
           if (previous != null) return retained(previous, request);
           UUID id = UUID.randomUUID();
           UUID fence = UUID.randomUUID();
+          // The lifecycle is a valid World owner value even when too large for the
+          // hold carrier. Prove the complete bounded response before any irreversible
+          // hold insertion, while retaining the same locked lifecycle and exact identity.
+          requireSerializable(
+              new WorldCanonicalPlayerAdmissionHoldEvidence(id, fence, request, current));
           dsl.execute(
               "INSERT INTO world_canonical_player_admission_hold "
                   + "(hold_id,hold_fence,lease_id,attempt_id,lease_sha256,lease_bytes,"
@@ -150,12 +155,27 @@ public final class WorldCanonicalPlayerAdmissionHoldRepository {
         || row.get("game_session_completion_evidence_bytes") != null) {
       throw denied("Retained hold conflicts with the complete original lease/attempt binding");
     }
-    return new WorldCanonicalPlayerAdmissionHoldEvidence(
-        row.get("hold_id", UUID.class),
-        row.get("hold_fence", UUID.class),
-        request,
-        WorldCanonicalInstanceLifecycleEvidence.fromStored(
-            row.get("world_evidence_bytes", byte[].class)));
+    return requireSerializable(
+        new WorldCanonicalPlayerAdmissionHoldEvidence(
+            row.get("hold_id", UUID.class),
+            row.get("hold_fence", UUID.class),
+            request,
+            WorldCanonicalInstanceLifecycleEvidence.fromStored(
+                row.get("world_evidence_bytes", byte[].class))));
+  }
+
+  private static WorldCanonicalPlayerAdmissionHoldEvidence requireSerializable(
+      WorldCanonicalPlayerAdmissionHoldEvidence evidence) {
+    try {
+      // sha256 encodes and enforces BOTH nested lifecycle and complete outer bounds.
+      // New insertion readback and every idempotent return do this inside the actual
+      // owned transaction, so a response that cannot be encoded never newly commits.
+      evidence.sha256();
+      return evidence;
+    } catch (IllegalArgumentException inconsistent) {
+      throw new IllegalStateException(
+          "World hold response cannot encode bounded owner evidence", inconsistent);
+    }
   }
 
   private static WorldCanonicalInstanceLifecycleEvidence.Request selector(
