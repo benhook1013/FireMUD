@@ -411,6 +411,7 @@ def prove_open_telnet(
     timeout_seconds: int = 20,
     cap_timeout=None,
     step_results=None,
+    step_observer=None,
 ) -> list[dict]:
     """Prove the installed fixture's positive flow after its runtime and edge owners open."""
     if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 120:
@@ -446,7 +447,7 @@ def prove_open_telnet(
             if label == "WORLDS" and not smoke.fixture_worlds_response_contains_selector(response, selector):
                 raise QualificationFailure("Telnet WORLDS did not list the exact installed fixture")
 
-        smoke.run_command_plan(plan, step)
+        smoke.run_command_plan(plan, step, step_observer=step_observer)
 
     _await_proxy_readiness(kind, tcp_proxy)
     with kind.proxy_forward(tcp_proxy, TELNET_PORT) as port:

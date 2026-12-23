@@ -391,6 +391,10 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
 
     expected_labels = ["LOGIN", "WORLDS", "REALMS", "JOIN", "PLAY", "LOOK"]
     rounds = []
+
+    def observe_step(label, outcome, elapsed_ms):
+        print(f"Installed {transport} player step={label} outcome={outcome} elapsed_ms={elapsed_ms}", file=sys.stderr)
+
     try:
         if transport == "telnet":
             prove_open_telnet(
@@ -404,6 +408,7 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
                 password="swordfish",
                 cap_timeout=deadline_seconds,
                 step_results=rounds,
+                step_observer=observe_step,
             )
             receiver = proxy
         elif transport == "websocket":
@@ -417,6 +422,7 @@ def prove_installed_positive_player(scope, proxy, gs, selector, transport, deadl
             ]
             fixture_websocket_probe(
                 scope, gs, plan, timeout=20, cap_timeout=deadline_seconds, step_results=rounds,
+                step_observer=observe_step,
             )
             receiver = gs
         else:
