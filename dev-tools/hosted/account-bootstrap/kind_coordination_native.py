@@ -10,7 +10,12 @@ from uuid import UUID, uuid4
 from kind_coordination_live_readback import LiveRedisState, RetainedAofReceipt, expected_installed_configuration
 from kind_coordination_ops_policy import OPS_PRINCIPAL, AclDecision, verify_held_ops_acl
 from kind_coordination_tls import OWNER_PRINCIPAL, PRIMARY_HOST, REPLICA_HOST, CoordinationTransport, OwnerProbeInput
-from kind_serial_hold import bound_post_open_socket, parallel_current_reads, post_open_read_deadline, post_open_read_seconds
+from kind_serial_hold import (
+    bound_post_open_socket,
+    parallel_current_reads,
+    post_open_read_deadline,
+    post_open_read_seconds,
+)
 
 _MAX_REPLY = 64 * 1024
 

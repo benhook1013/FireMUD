@@ -2405,8 +2405,8 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
                 stop.wait.return_value = stop.is_set.return_value = False
                 receipt = Mock(side_effect=[RuntimeError("not provisional"), provisional, latest])
 
-                def verify_signal_before_custody():
-                    self.assertEqual(receipt.call_count, 2)
+                def verify_signal_before_custody(*, current_receipt=receipt):
+                    self.assertEqual(current_receipt.call_count, 2)
 
                 custody = Mock(side_effect=verify_signal_before_custody)
                 with (
@@ -2568,9 +2568,9 @@ class InstalledRegionCacheReadTest(unittest.TestCase):
         keys = dict(region._legacy_tick_keys(27, 638))
         for changed in (False, True):
             process_ids = iter((b"1" * 40, (b"2" if changed else b"1") * 40))
-            def output(command, *, input, **_):
+            def output(command, *, input, current_process_ids=process_ids, **_):
                 if command[-2:] == ("INFO", "SERVER"):
-                    return Mock(returncode=0, stdout=b"run_id:" + next(process_ids) + b"\r\n")
+                    return Mock(returncode=0, stdout=b"run_id:" + next(current_process_ids) + b"\r\n")
                 self.assertEqual(command[-2:], ("-x", "TYPE"))
                 self.assertIn(input, keys.values())
                 return Mock(returncode=0, stdout=b"none\n")
@@ -2649,9 +2649,12 @@ class NativeWorldListReadTest(unittest.TestCase):
             "invalid UID": self._list("v1", "Pod", {"metadata": {**metadata, "uid": 123}}),
         }
         for name, document in cases.items():
-            with self.subTest(name=name), patch.object(world, "read_current_kind_lists", return_value=(document,)):
-                with self.assertRaises(ValueError):
-                    world._read_current_world_objects(object(), "pods")
+            with (
+                self.subTest(name=name),
+                patch.object(world, "read_current_kind_lists", return_value=(document,)),
+                self.assertRaises(ValueError),
+            ):
+                world._read_current_world_objects(object(), "pods")
 
     def test_group_uses_one_pinned_connection_and_refuses_a_closed_connection(self):
         import kind_live_coordination_owner as native
