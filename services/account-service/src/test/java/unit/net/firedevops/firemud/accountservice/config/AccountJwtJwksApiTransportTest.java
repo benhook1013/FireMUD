@@ -117,11 +117,13 @@ class AccountJwtJwksApiTransportTest {
   @Test
   void pinnedCaAndHostnameReachTheFixedKubernetesPathsOverRealHttps() throws Exception {
     List<String> requests = new CopyOnWriteArrayList<>();
+    List<Integer> connections = new CopyOnWriteArrayList<>();
     AtomicInteger authorizationHeaders = new AtomicInteger();
     HttpsServer server =
         startServer(
             pki.trustedServer(),
             exchange -> {
+              connections.add(exchange.getRemoteAddress().getPort());
               requests.add(
                   exchange.getRequestMethod() + " " + exchange.getRequestURI().getRawPath());
               if (("Bearer " + TEST_BEARER)
@@ -145,6 +147,40 @@ class AccountJwtJwksApiTransportTest {
             "GET /api/v1/namespaces/" + NAMESPACE,
             "GET /api/v1/namespaces/" + NAMESPACE + "/configmaps/jwt-jwks");
     assertThat(authorizationHeaders).hasValue(4);
+    assertThat(connections).hasSize(4);
+    assertThat(java.util.Set.copyOf(connections)).hasSize(1);
+
+    client.observe();
+    assertThat(java.util.Set.copyOf(connections)).hasSize(2);
+  }
+
+  @Test
+  void eachWriteUsesItsOwnConnection() throws Exception {
+    List<Integer> connections = new CopyOnWriteArrayList<>();
+    HttpsServer server =
+        startServer(
+            pki.trustedServer(),
+            exchange -> {
+              connections.add(exchange.getRemoteAddress().getPort());
+              exchange.getRequestBody().readAllBytes();
+              respond(exchange, 200, KUBE_SYSTEM_NAMESPACE);
+            });
+    byte[] patch =
+        ("{\"metadata\":{\"uid\":\""
+                + CONFIG_MAP_UID
+                + "\",\"resourceVersion\":\"7\"},\"data\":{\"jwks.json\":"
+                + "\"{\\\"keys\\\":[{\\\"kid\\\":\\\"next\\\"}]}\",\"jwt-generation.json\":\"{}\"}}")
+            .getBytes(StandardCharsets.UTF_8);
+
+    try (ApiOperation operation =
+        transportBinding(server, pki.trustedCa(), NORMAL_TIMEOUT).beginOperation()) {
+      operation.send(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null);
+      operation.send(ApiCall.PATCH_JWKS_CONFIG_MAP, patch);
+      operation.send(ApiCall.READ_KUBE_SYSTEM_NAMESPACE, null);
+    }
+
+    assertThat(connections).hasSize(3);
+    assertThat(connections.get(1)).isNotEqualTo(connections.get(0)).isEqualTo(connections.get(2));
   }
 
   @Test

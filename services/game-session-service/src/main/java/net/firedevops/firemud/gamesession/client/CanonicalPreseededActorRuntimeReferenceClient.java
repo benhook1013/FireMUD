@@ -21,6 +21,7 @@ import net.firedevops.firemud.common.publication.RealmEntryPolicy;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorRuntimeReferenceResponse;
 import net.firedevops.firemud.gamesession.OperationDeadline;
@@ -30,7 +31,6 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
     extends AbstractReloadingBlockingGrpcClient<
         CanonicalPreseededActorAssignmentServiceGrpc
             .CanonicalPreseededActorAssignmentServiceBlockingStub> {
-  private static final int SCHEMA_VERSION = 1;
   private static final int MAX_REQUEST_BYTES = 8 * 1024;
   private static final int MAX_RESPONSE_BYTES = 8 * 1024;
   private static final long CALL_DEADLINE_SECONDS = 20L;
@@ -142,13 +142,18 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
     return reference;
   }
 
+  /** Entity reads a published target as schema 1 and a sealed fixture target as schema 2. */
+  public static int schemaVersion(PreseededActorAssignmentExpectedTarget target) {
+    return target.hasFixturePolicySeal() ? 2 : 1;
+  }
+
   private static void requireRequest(ReadPreseededActorRuntimeReferenceRequest request) {
     Objects.requireNonNull(request, "request");
-    if (request.getSchemaVersion() != SCHEMA_VERSION
-        || !request.getUnknownFields().asMap().isEmpty()
+    if (!request.getUnknownFields().asMap().isEmpty()
         || !request.hasExpectedTarget()
+        || request.getSchemaVersion() != schemaVersion(request.getExpectedTarget())
         || request.getSerializedSize() > MAX_REQUEST_BYTES) {
-      throw new IllegalArgumentException("Closed complete schema-1 assignment request required");
+      throw new IllegalArgumentException("Closed complete assignment request required");
     }
     var target = request.getExpectedTarget();
     if (!target.getUnknownFields().asMap().isEmpty()) {
@@ -172,10 +177,21 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
       throw new IllegalArgumentException("catalog_revision must be positive");
     }
     requireDigest(target.getFrozenPolicyDigest(), "frozen_policy_digest");
-    requireBoundedText(
-        target.getPublishedReleaseBundleRef(),
-        "published_release_bundle_ref",
-        MAX_RELEASE_REF_LENGTH);
+    if (target.hasFixturePolicySeal()) {
+      var seal = target.getFixturePolicySeal();
+      if (!target.getPublishedReleaseBundleRef().isEmpty()
+          || !seal.getUnknownFields().asMap().isEmpty()
+          || !seal.getEvidenceDigest().equals("sha256:" + target.getFrozenPolicyDigest())
+          || target.getPlayableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED) {
+        throw new IllegalArgumentException("Closed installed fixture assignment target required");
+      }
+      requireCanonicalNonNilUuid(seal.getOperationUuid(), "fixture_policy_seal.operation_uuid");
+    } else {
+      requireBoundedText(
+          target.getPublishedReleaseBundleRef(),
+          "published_release_bundle_ref",
+          MAX_RELEASE_REF_LENGTH);
+    }
     if (target.getPlayableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED
         && target.getPlayableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED) {
       throw new IllegalArgumentException("playable_state_scope must be SHARED or ISOLATED");
@@ -188,7 +204,7 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
       ReadPreseededActorRuntimeReferenceResponse response) {
     if (response == null
         || response.getSerializedSize() > MAX_RESPONSE_BYTES
-        || response.getSchemaVersion() != SCHEMA_VERSION
+        || response.getSchemaVersion() != request.getSchemaVersion()
         || !response.getUnknownFields().asMap().isEmpty()
         || !response.hasExpectedTarget()
         || !response.hasCorePayload()
@@ -210,7 +226,19 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
       throw invalidResponse("Entity returned an open or unsupported actor core");
     }
     try {
-      requireDigest(response.getPublishedOwnerProofDigest(), "published_owner_proof_digest");
+      if (request.getExpectedTarget().hasFixturePolicySeal()) {
+        String proof = response.getFixtureGameSessionOwnerProofDigest();
+        if (!response.getPublishedOwnerProofDigest().isEmpty() || !proof.startsWith("sha256:")) {
+          throw new IllegalArgumentException("Fixture assignment requires only its fixture proof");
+        }
+        requireDigest(
+            proof.substring("sha256:".length()), "fixture_game_session_owner_proof_digest");
+      } else {
+        if (!response.getFixtureGameSessionOwnerProofDigest().isEmpty()) {
+          throw new IllegalArgumentException("Published assignment cannot carry a fixture proof");
+        }
+        requireDigest(response.getPublishedOwnerProofDigest(), "published_owner_proof_digest");
+      }
       requireDisplayName(core.getDisplayName());
     } catch (IllegalArgumentException malformed) {
       throw invalidResponse("Entity returned malformed assignment provenance", malformed);
@@ -260,7 +288,7 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
     public boolean matchesWorldRequest(
         net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest request) {
       return request != null
-          && request.getSchemaVersion() == 1
+          && request.getSchemaVersion() == (target().hasFixturePolicySeal() ? 3 : 1)
           && !request.hasPlayerCreatedOrigin()
           && receipt.getAssignmentUuid().equals(request.getAssignmentUuid())
           && receipt.getIntentDigest().equals(request.getAssignmentIntentDigest())
@@ -294,8 +322,7 @@ public final class CanonicalPreseededActorRuntimeReferenceClient
       return UUID.fromString(receipt.getExpectedTarget().getPlayableStateNamespaceUuid());
     }
 
-    public net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget
-        target() {
+    public PreseededActorAssignmentExpectedTarget target() {
       return receipt.getExpectedTarget();
     }
 

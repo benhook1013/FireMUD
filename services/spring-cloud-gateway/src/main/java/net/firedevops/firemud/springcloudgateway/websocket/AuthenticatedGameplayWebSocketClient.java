@@ -5,6 +5,7 @@ import io.netty.handler.ssl.SslHandler;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import javax.net.ssl.SSLParameters;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
@@ -19,13 +20,18 @@ import reactor.netty.http.client.HttpClient;
 
 /** Dedicated Gateway-to-Game Session mTLS transport using the existing workload TLS material. */
 public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable {
+  public static final String TCP_READINESS_PATH = "/internal/gameplay/tcp/readiness";
+  // The installed test owner holds the complete readiness exchange for up to 20 seconds.
+  private static final Duration TCP_READINESS_TIMEOUT = Duration.ofSeconds(22);
+
   private final CommonGrpcClientProperties tls;
   private final String expectedPeer;
   private final String expectedClient;
   private final URI upstream;
+  private final URI readinessUpstream;
   private final Object publicationLock = new Object();
   private final Runnable beforePublish;
-  private volatile ReactorNettyWebSocketClient client;
+  private volatile Clients clients;
   private TlsCertificateWatcher watcher;
   private boolean closed;
 
@@ -56,6 +62,7 @@ public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable
         || upstream.getFragment() != null
         || !"/ws/game/tcp".equals(upstream.getPath()))
       throw new IllegalArgumentException("Dedicated authenticated gameplay wss endpoint required");
+    readinessUpstream = URI.create("https://" + upstream.getRawAuthority() + TCP_READINESS_PATH);
     expectedPeer = "spiffe://firemud/ns/" + namespace + "/sa/game-session-service";
     expectedClient = "spiffe://firemud/ns/" + namespace + "/sa/spring-cloud-gateway";
   }
@@ -124,10 +131,10 @@ public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable
                       .isEmpty())
                 throw new IllegalStateException("Authenticated Game Session peer required");
             });
-    ReactorNettyWebSocketClient newClient = new ReactorNettyWebSocketClient(http);
+    var newClients = new Clients(new ReactorNettyWebSocketClient(http), http);
     beforePublish.run();
     synchronized (publicationLock) {
-      if (!closed) client = newClient;
+      if (!closed) clients = newClients;
     }
   }
 
@@ -139,11 +146,26 @@ public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable
 
   public Mono<Void> execute(HttpHeaders headers, WebSocketHandler handler) {
     return Mono.defer(() -> {
-      ReactorNettyWebSocketClient current = client;
+      Clients current = clients;
       if (current == null) {
         return Mono.error(new IllegalStateException("Authenticated gameplay client unavailable"));
       }
-      return current.execute(upstream, headers, handler);
+      return current.webSocket().execute(upstream, headers, handler);
+    });
+  }
+
+  public Mono<Boolean> checkTcpReadiness() {
+    return Mono.defer(() -> {
+      Clients current = clients;
+      if (current == null) return Mono.just(false);
+      return current
+          .http()
+          .get()
+          .uri(readinessUpstream.toASCIIString())
+          .response()
+          .timeout(TCP_READINESS_TIMEOUT)
+          .map(response -> response.status().code() == 204 && clients == current)
+          .onErrorReturn(false);
     });
   }
 
@@ -157,10 +179,12 @@ public final class AuthenticatedGameplayWebSocketClient implements AutoCloseable
     synchronized (publicationLock) {
       if (closed) return;
       closed = true;
-      client = null;
+      clients = null;
       currentWatcher = watcher;
       watcher = null;
     }
     if (currentWatcher != null) currentWatcher.close();
   }
+
+  private record Clients(ReactorNettyWebSocketClient webSocket, HttpClient http) {}
 }

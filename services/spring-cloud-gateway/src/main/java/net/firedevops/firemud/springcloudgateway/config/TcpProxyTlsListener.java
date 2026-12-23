@@ -33,7 +33,9 @@ import net.firedevops.firemud.common.grpc.TlsServerCredentialCheck;
 import net.firedevops.firemud.springcloudgateway.filter.TcpProxyTrustPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.http.HttpStatus;
@@ -52,6 +54,7 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
   private final GatewayTcpProxyListenerProperties properties;
   private final TcpProxyTrustPolicy trustPolicy;
   private final HttpHandler httpHandler;
+  private final boolean installedReadiness;
   private final Object reloadMonitor = new Object();
   private final AtomicReference<SslContext> activeSslContext = new AtomicReference<>();
   private volatile DisposableServer server;
@@ -62,6 +65,14 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
   private volatile ScheduledExecutorService expiryExecutor;
   private volatile ScheduledFuture<?> expiryTask;
 
+  public TcpProxyTlsListener(
+      GatewayTcpProxyListenerProperties properties,
+      TcpProxyTrustPolicy trustPolicy,
+      HttpHandler httpHandler) {
+    this(properties, trustPolicy, httpHandler, false);
+  }
+
+  @Autowired
   @SuppressFBWarnings(
       value = "EI_EXPOSE_REP2",
       justification =
@@ -69,10 +80,13 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
   public TcpProxyTlsListener(
       GatewayTcpProxyListenerProperties properties,
       TcpProxyTrustPolicy trustPolicy,
-      @Lazy @Qualifier("httpHandler") HttpHandler httpHandler) {
+      @Lazy @Qualifier("httpHandler") HttpHandler httpHandler,
+      @Value("${firemud.gateway.gameplay.bridge.installed-tcp-readiness-enabled:false}")
+          boolean installedReadiness) {
     this.properties = Objects.requireNonNull(properties);
     this.trustPolicy = Objects.requireNonNull(trustPolicy);
     this.httpHandler = Objects.requireNonNull(httpHandler);
+    this.installedReadiness = installedReadiness;
   }
 
   @Override
@@ -101,7 +115,8 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
       acceptedChannels = channels;
       ReactorHttpHandlerAdapter adapter =
           new ReactorHttpHandlerAdapter(
-              new InternalOnlyHttpHandler(httpHandler, this::isTlsMaterialHealthy));
+              new InternalOnlyHttpHandler(
+                  httpHandler, this::isTlsMaterialHealthy, installedReadiness));
       DisposableServer boundServer =
           HttpServer.create()
               .host(bindAddress)
@@ -462,10 +477,17 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
   static final class InternalOnlyHttpHandler implements HttpHandler {
     private final HttpHandler delegate;
     private final BooleanSupplier tlsMaterialHealthy;
+    private final boolean installedReadiness;
 
     InternalOnlyHttpHandler(HttpHandler delegate, BooleanSupplier tlsMaterialHealthy) {
+      this(delegate, tlsMaterialHealthy, false);
+    }
+
+    InternalOnlyHttpHandler(
+        HttpHandler delegate, BooleanSupplier tlsMaterialHealthy, boolean installedReadiness) {
       this.delegate = Objects.requireNonNull(delegate);
       this.tlsMaterialHealthy = Objects.requireNonNull(tlsMaterialHealthy);
+      this.installedReadiness = installedReadiness;
     }
 
     @Override
@@ -478,7 +500,9 @@ public final class TcpProxyTlsListener implements SmartLifecycle {
       boolean gameplayPath =
           canonicalPath != null
               && (canonicalPath.equals("/ws/game") || canonicalPath.startsWith("/ws/game/"));
-      boolean readinessPath = "/actuator/health/readiness".equals(canonicalPath);
+      boolean readinessPath =
+          "/actuator/health/readiness".equals(canonicalPath)
+              || (installedReadiness && "/internal/gameplay/tcp/readiness".equals(canonicalPath));
       boolean livenessPath = "/actuator/health/liveness".equals(canonicalPath);
       if (decodedPath != null
           && !containsParentSegment(decodedPath)
