@@ -19,6 +19,27 @@ service CanonicalPreseededActorAssignmentService {
       returns (ReadPreseededActorRuntimeReferenceResponse);
 }
 
+// Ordinary fixed dev world only. The write needs a held Account operator order, not a
+// run-owned fixture grant. The read is the Account owner's distinct settlement-only purpose.
+service OrdinaryDevPreseededActorAssignmentService {
+  rpc AssignPreseededActor(AssignPreseededActorRequest)
+      returns (AssignPreseededActorResponse);
+  rpc ReadAssignmentReceipt(AssignPreseededActorRequest)
+      returns (OrdinaryDevPreseededActorAssignmentReceipt);
+}
+
+message OrdinaryDevPreseededActorAssignmentReceipt {
+  uint32 schema_version = 1;
+  AssignPreseededActorRequest intent = 2;
+  string character_uuid = 3;
+  string published_owner_proof_digest = 4;
+  string account_staging_evidence_digest = 5;
+  string account_authority_snapshot_digest = 6;
+  int64 membership_authority_generation = 7;
+  // Digest of the actual original Account order, durably written with this Entity assignment.
+  string original_grant_digest = 8;
+}
+
 // The stable assignment intent. All target values are caller preconditions and are independently
 // resolved by Entity's Account and Game Session owner readers before persistence.
 message AssignPreseededActorRequest {

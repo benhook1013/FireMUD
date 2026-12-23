@@ -1,0 +1,237 @@
+package integration.net.firedevops.firemud.gamedesign.repository;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevOperatorGrant;
+import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
+import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
+import net.firedevops.firemud.gamedesign.entity.Version;
+import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
+import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
+import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
+import net.firedevops.firemud.gamedesign.repository.GameRepository;
+import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceRepository;
+import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository;
+import net.firedevops.firemud.gamedesign.repository.GameTenantCreationOriginalOutcomeRepository;
+import net.firedevops.firemud.gamedesign.repository.GameTenantCreationRepository;
+import net.firedevops.firemud.gamedesign.repository.VersionRepository;
+import net.firedevops.firemud.gamedesign.service.impl.DevInitialDraftCreationService;
+import org.flywaydb.core.Flyway;
+import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
+import org.jooq.impl.DSL;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
+/** Real local GDS persistence and rollback; the Account protected current reader is controlled. */
+class DevInitialDraftCreationPostgresIntegrationTest {
+  private static final GameDesignPostgresIntegrationFixture POSTGRES = new GameDesignPostgresIntegrationFixture();
+  private static final String DIGEST = "sha256:" + "a".repeat(64);
+
+  @BeforeAll static void startPostgres() { POSTGRES.start(); }
+  @AfterAll static void stopPostgres() { POSTGRES.stop(); }
+
+  @Test
+  void exactConcurrentRequestCreatesOneRealVersionAndGenesisAndReplaysWithoutNewAccountGrant()
+      throws Exception {
+    var fixture = fixture();
+    var request = fixture.request();
+    var calls = new AtomicInteger();
+    var originalGrant = new DevOperatorGrant(
+        request.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
+    var owner = fixture.owner(action -> {
+      calls.incrementAndGet();
+      assertThat(action).isEqualTo(originalGrant.action());
+      return originalGrant;
+    });
+    var threads = Executors.newFixedThreadPool(2);
+    try {
+      var first = threads.submit(() -> owner.create(request));
+      var second = threads.submit(() -> owner.create(request));
+      var one = first.get(20, TimeUnit.SECONDS);
+      var two = second.get(20, TimeUnit.SECONDS);
+      assertThat(two).isEqualTo(one);
+      assertThat(two.canonicalBytes()).containsExactly(one.canonicalBytes());
+      assertThat(owner.readCommitted(request)).contains(one);
+      int prior = calls.get();
+      assertThat(owner.create(request)).isEqualTo(one);
+      assertThat(calls.get()).isEqualTo(prior);
+      assertThat(fixture.versions.count()).isEqualTo(1);
+      assertThat(one.schemaVersion()).isEqualTo(2);
+      assertThat(one.source().registrationRequestId()).isEqualTo(request.registrationRequestId());
+      var source = new GameAuthoredWorldSourceRepository(fixture.dsl).read(
+          one.source().operationId(), one.target().canonicalTenantId(), request.worldSlug(),
+          request.tenantReceipt().targetNamespace()).orElseThrow();
+      assertThat(source).isEqualTo(one.source());
+      var claim = new GameAuthoredWorldSourceDeliveryRepository(fixture.dsl)
+          .read(source.operationId()).orElseThrow();
+      assertThat(claim.source()).isEqualTo(source);
+      assertThat(claim.request().intakeRequestId()).isEqualTo(one.worldIntakeRequestId());
+      assertThat(claim.acknowledgedReceipt()).isEmpty();
+      assertThat(fixture.dsl.fetchCount(DSL.table("game_design_dev_initial_draft_source"))).isEqualTo(1);
+      assertThat(fixture.sources.readGenesis(one.target()).orElseThrow().policy().receiptId())
+          .isEqualTo(one.genesisReceiptId());
+      var changed = new DevInitialDraftCreationRequest(request.operatorOperationId(), request.targetOperationId(), request.tenantOriginal(), request.tenantReceipt(), request.accountTenantCreationReceiptDigest(), "changed notes", request.registrationRequestId(),
+          request.tenantSlug(), request.worldSlug(), request.worldDisplayName());
+      assertThatThrownBy(() -> owner.create(changed)).isInstanceOf(IllegalStateException.class);
+      var changedSource = new DevInitialDraftCreationRequest(
+          request.operatorOperationId(), request.targetOperationId(), request.tenantOriginal(),
+          request.tenantReceipt(), request.accountTenantCreationReceiptDigest(), request.notes(),
+          UUID.randomUUID(), request.tenantSlug(), request.worldSlug(), request.worldDisplayName());
+      assertThatThrownBy(() -> owner.create(changedSource)).isInstanceOf(IllegalStateException.class);
+      assertThat(calls.get()).isEqualTo(prior);
+      assertThatThrownBy(() -> fixture.dsl.execute("DELETE FROM game_design_dev_initial_draft_source"))
+          .hasStackTraceContaining("source binding is immutable");
+      assertThatThrownBy(() -> fixture.dsl.execute("UPDATE game_design_dev_initial_draft_creation SET notes = 'changed'"))
+          .hasStackTraceContaining("receipt is immutable");
+    } finally {
+      threads.shutdownNow();
+    }
+  }
+
+  @Test
+  void expiredOrWrongGrantCreatesNoVersionAndExistingUnrelatedDraftCannotBeAdopted() {
+    var fixture = fixture();
+    var request = fixture.request();
+    var expired = fixture.owner(action -> new DevOperatorGrant(
+        action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() - 1000));
+    assertThatThrownBy(() -> expired.create(request)).isInstanceOf(IllegalStateException.class);
+    assertThat(fixture.versions.count()).isZero();
+    var changed = new DevInitialDraftCreationRequest(UUID.randomUUID(), request.targetOperationId(),
+        request.tenantOriginal(), request.tenantReceipt(), request.accountTenantCreationReceiptDigest(), request.notes(),
+        request.registrationRequestId(), request.tenantSlug(), request.worldSlug(), request.worldDisplayName());
+    var wrong = fixture.owner(action -> new DevOperatorGrant(
+        changed.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L));
+    assertThatThrownBy(() -> wrong.create(request)).isInstanceOf(IllegalStateException.class);
+    assertThat(fixture.versions.count()).isZero();
+    fixture.write.executeWithoutResult(ignored -> {
+      var existing = new Version();
+      existing.setTenantId(request.tenantReceipt().sourceGameTenantKey());
+      existing.setVersionNumber(1);
+      fixture.versions.save(existing);
+    });
+    var current = fixture.owner(action -> new DevOperatorGrant(
+        action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L));
+    assertThatThrownBy(() -> current.create(request)).hasMessageContaining("cannot be adopted");
+    assertThat(current.readCommitted(request)).isEmpty();
+    assertThat(fixture.versions.count()).isEqualTo(1);
+  }
+
+  @Test
+  void grantExpiringAfterActualInsertRollsBackVersionGenesisAndReceipt() {
+    var fixture = fixture();
+    var request = fixture.request();
+    assertThatThrownBy(() -> fixture.write.executeWithoutResult(ignored -> {
+      fixture.games.findByTenantIdForUpdate(request.tenantReceipt().sourceGameTenantKey());
+      // Exercise the physical deferred commit guard after the actual source, delivery and
+      // genuine owner receipt exist together.
+      var grant = new DevOperatorGrant(request.action(), UUID.randomUUID(), DIGEST,
+          System.currentTimeMillis() + 3000L);
+      var claim = fixture.drafts.registerSource(request, grant);
+      var version = new Version();
+      version.setTenantId(request.tenantReceipt().sourceGameTenantKey());
+      version.setVersionNumber(1);
+      version.setNotes(request.notes());
+      var actual = fixture.versions.save(version);
+      fixture.drafts.retain(request, grant, actual, claim);
+      fixture.dsl.execute("SELECT pg_sleep(3.2)");
+    })).hasStackTraceContaining("grant expired before commit");
+    assertThat(fixture.versions.count()).isZero();
+    assertThat(fixture.drafts.read(request)).isEmpty();
+    assertThat(fixture.dsl.fetchCount(DSL.table(DSL.name("game_design_realm_policy_genesis")))).isZero();
+    assertThat(fixture.dsl.fetchCount(DSL.table("game_design_authored_world_source_operations"))).isZero();
+    assertThat(fixture.dsl.fetchCount(DSL.table("game_design_authored_world_source_deliveries"))).isZero();
+    assertThat(fixture.dsl.fetchCount(DSL.table("game_design_tenant_slug_binding"))).isZero();
+    assertThat(fixture.dsl.fetchCount(DSL.table("game_design_dev_initial_draft_source"))).isZero();
+  }
+
+  @Test
+  void historicalV1CannotStartNewDraftAndRetainedSourceCannotBeAdopted() {
+    var fixture = fixture();
+    var request = fixture.request();
+    var v1 = new DevInitialDraftCreationRequest(
+        request.operatorOperationId(), request.targetOperationId(), request.tenantOriginal(),
+        request.tenantReceipt(), request.accountTenantCreationReceiptDigest(), request.notes());
+    var calls = new AtomicInteger();
+    var owner = fixture.owner(action -> {
+      calls.incrementAndGet();
+      return new DevOperatorGrant(action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
+    });
+    assertThatThrownBy(() -> owner.create(v1)).hasMessageContaining("v2 source-bound");
+    assertThat(calls.get()).isZero();
+    // Real prior registration/claim is not authorized by a previously uncommitted v2 action.
+    var sources = new GameAuthoredWorldSourceRepository(fixture.dsl);
+    var retained = fixture.write.execute(ignored -> sources.register(
+        "playable-dev", request.registrationRequestId(), request.tenantReceipt().canonicalTenantId(),
+        request.tenantSlug(), request.worldSlug(), request.worldDisplayName()));
+    assertThat(retained).isNotNull();
+    assertThatThrownBy(() -> owner.create(request)).hasMessageContaining("cannot be adopted");
+    assertThat(fixture.versions.count()).isZero();
+    assertThat(fixture.dsl.fetchCount(DSL.table("game_design_dev_initial_draft_source"))).isZero();
+    assertThat(new GameAuthoredWorldSourceDeliveryRepository(fixture.dsl).read(retained.operationId()))
+        .isPresent();
+  }
+
+  private record Fixture(DSLContext dsl, GameRepository games, VersionRepository versions,
+      GameDesignSourceRepository sources, GameTenantCreationRepository tenants,
+      GameTenantCreationOriginalOutcomeRepository originals,
+      AccountAuthorizedTenantCreationRepository dispatches, DevInitialDraftCreationRepository drafts,
+      DataSourceTransactionManager transactions, TransactionTemplate write) {
+    DevInitialDraftCreationRequest request() {
+      var id = UUID.randomUUID();
+      var key = "dev-" + UUID.randomUUID().toString().substring(0, 20);
+      var binding = new Binding("playable-dev", id, UUID.randomUUID(), UUID.randomUUID(),
+          GameTenantCreationDigest.requestDigest("playable-dev", id, key, "Realm", "Description"), DIGEST);
+      var tenant = write.execute(ignored -> {
+        originals.claimLocked(binding);
+        var created = tenants.createCandidate("playable-dev", id, key, "Realm", "Description");
+        originals.markCreatedLocked(binding, created);
+        dispatches.recordAuthorizedDispatch(binding, UUID.randomUUID(), System.currentTimeMillis() + 60_000L);
+        return created;
+      });
+      return new DevInitialDraftCreationRequest(UUID.randomUUID(), UUID.randomUUID(), binding, tenant,
+          DIGEST, "Initial Draft", UUID.randomUUID(), key, "two-room", "Two Room");
+    }
+
+    DevInitialDraftCreationService owner(DevInitialDraftCreationService.ProtectedCurrentOrderReader reader) {
+      return new DevInitialDraftCreationService(true, "playable-dev", originals, tenants, dispatches,
+          games, versions, drafts, reader, transactions);
+    }
+  }
+
+  private static Fixture fixture() {
+    String schema = "gd_dev_draft_" + UUID.randomUUID().toString().replace("-", "");
+    var dataSource = POSTGRES.dataSource();
+    dataSource.setSchema(schema);
+    Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema)
+        .table("flyway_schema_history_game_design_service")
+        .placeholders(Map.of("serviceSchema", schema))
+        .locations("filesystem:" + Path.of("src/main/resources/db/migration").toAbsolutePath().normalize())
+        .load().migrate();
+    var dsl = DSL.using(new TransactionAwareDataSourceProxy(dataSource), SQLDialect.POSTGRES);
+    var transactions = new DataSourceTransactionManager(dataSource);
+    var write = new TransactionTemplate(transactions);
+    write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+    write.setTimeout(15);
+    var games = new GameRepository(dsl);
+    var versions = new VersionRepository(dsl);
+    var sources = new GameDesignSourceRepository(dsl);
+    return new Fixture(dsl, games, versions, sources, new GameTenantCreationRepository(dsl, games),
+        new GameTenantCreationOriginalOutcomeRepository(dsl),
+        new AccountAuthorizedTenantCreationRepository(dsl),
+        new DevInitialDraftCreationRepository(dsl, versions, sources), transactions, write);
+  }
+}

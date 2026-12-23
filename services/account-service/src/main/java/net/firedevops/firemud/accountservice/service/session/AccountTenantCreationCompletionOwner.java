@@ -37,6 +37,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 public final class AccountTenantCreationCompletionOwner {
   private static final String EVENT = "ACCOUNT_TENANT_CREATION_COMPLETED";
   private static final String TABLE = "account_tenant_creation_completions";
+  private static final String DEV_TABLE = "account_dev_nonpaid_tenant_creation_completions";
+  private static final String DEV_EVENT = "ACCOUNT_DEV_NONPAID_TENANT_CREATION_COMPLETED";
   private final DSLContext dsl;
   private final AccountTenantCreationIntentRepository intents;
   private final AccountTenantCreationAdmissionRepository admissions;
@@ -96,6 +98,21 @@ public final class AccountTenantCreationCompletionOwner {
       VerifiedTerminal terminal,
       CapturedEnvironmentBoundary environment,
       AccountRecentReauthenticationEvidence recent) {
+    return completeInternal(operationId, terminal, environment, recent, null);
+  }
+
+  /** Explicit dev-only branch; genuine original creation authorization is still required. */
+  Result completeDevNonpaid(
+      UUID operationId, VerifiedTerminal terminal, CapturedEnvironmentBoundary environment,
+      AccountRecentReauthenticationEvidence recent,
+      AccountDevNonpaidCompletionPolicy.Operation policy) {
+    return completeInternal(operationId, terminal, environment, recent, Objects.requireNonNull(policy));
+  }
+
+  private Result completeInternal(
+      UUID operationId, VerifiedTerminal terminal, CapturedEnvironmentBoundary environment,
+      AccountRecentReauthenticationEvidence recent,
+      AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
     if (TransactionSynchronizationManager.isActualTransactionActive()) throw denied();
     Objects.requireNonNull(operationId);
     Objects.requireNonNull(terminal);
@@ -105,7 +122,7 @@ public final class AccountTenantCreationCompletionOwner {
         Objects.requireNonNull(
             transactions.execute(status -> {
               Original original = readOriginal(operationId, terminal);
-              Result result = readRetainedOrExpiredResult(original, terminal);
+              Result result = readRetainedOrExpiredResult(original, terminal, devPolicy);
               return new Initial(original, result);
             }));
     if (first.result != null) {
@@ -115,7 +132,7 @@ public final class AccountTenantCreationCompletionOwner {
           transactions.execute(status -> {
             Original original = readOriginal(operationId, terminal);
             requireSame(first.original, original);
-            Result success = readResult(original, terminal);
+            Result success = readResult(original, terminal, devPolicy);
             if (success != null) return success;
             Result historical = readHistoricalResult(original, terminal);
             if (historical == null) throw denied();
@@ -133,7 +150,7 @@ public final class AccountTenantCreationCompletionOwner {
             transactions.execute(status -> {
               Original original = readOriginal(operationId, terminal);
               requireSame(first.original, original);
-              Result replay = readRetainedOrExpiredResult(original, terminal);
+              Result replay = readRetainedOrExpiredResult(original, terminal, devPolicy);
               if (replay != null) return replay;
               // Account-first capture serializes concurrent completion before any Account
               // creator writes.
@@ -168,6 +185,68 @@ public final class AccountTenantCreationCompletionOwner {
               var associated = parties.associateFresh(operationId, creator, party);
               if (!associated.equals(parties.readInitialAssociation(operationId, creator, party)))
                 throw denied();
+              if (devPolicy != null) {
+                devPolicy.requireOriginal(operationId, original.intent.targetNamespace());
+                if (!"playable-dev".equals(receipt.targetNamespace())) throw denied();
+                var entitlement = devPolicy.provision(dsl, original.intent, receipt);
+                // Same current authorization and exact fresh reauthentication consumption as
+                // ordinary creation, without creating a paid billing owner or a Stripe object.
+                Current current = current(original, environment, recent, accepted);
+                var consumed = reauthentication.validateAndConsumeLocked(
+                    recent, original.intent.initiatingAccountId(),
+                    AccountRecentReauthenticationPolicy.PURPOSE, operationId);
+                if (consumed.disposition()
+                    != AccountRecentReauthenticationService.Disposition.CONSUMED) throw denied();
+                UUID auditId = UUID.nameUUIDFromBytes(
+                    ("account-dev-nonpaid-tenant-completion/v1:" + operationId)
+                        .getBytes(StandardCharsets.UTF_8));
+                byte[] payload = net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority
+                    .canonical(Map.ofEntries(
+                        Map.entry("schema", "account-dev-nonpaid-tenant-completion/v1"),
+                        Map.entry("operationId", operationId.toString()),
+                        Map.entry("intentDigest", original.intent.requestDigest()),
+                        Map.entry("authorizationDigest", original.holder.authorizationDigest()),
+                        Map.entry("terminalDigest", terminal.evidence().evidenceDigest()),
+                        Map.entry("tenantId", receipt.canonicalTenantId().toString()),
+                        Map.entry("accountId", original.intent.initiatingAccountId().toString()),
+                        Map.entry("creatorPartyId", original.intent.creatorPartyId().toString()),
+                        Map.entry("creatorEvidenceDigest", creator.evidenceDigest()),
+                        Map.entry("bootstrapResultDigest", bootstrap.resultDigest()),
+                        Map.entry("policyOperationId", devPolicy.requestId().toString()),
+                        Map.entry("policyVersion", AccountDevNonpaidCompletionPolicy.VERSION),
+                        Map.entry("targetNamespace", "playable-dev"),
+                        Map.entry("maxActiveSessions", Long.toString(devPolicy.quotas().maxActiveSessions())),
+                        Map.entry("maxConcurrentGameInstances", Long.toString(devPolicy.quotas().maxConcurrentGameInstances())),
+                        Map.entry("maxStorageBytes", Long.toString(devPolicy.quotas().maxStorageBytes())),
+                        Map.entry("maximumRefusals", Integer.toString(devPolicy.maximumRefusals())),
+                        Map.entry("entitlementEventId", entitlement.eventId().toString()),
+                        Map.entry("entitlementEventDigest", entitlement.eventDigest()),
+                        Map.entry("entitlementSnapshotIdentity", entitlement.snapshotIdentity()),
+                        Map.entry("entitlementVersion", Long.toString(entitlement.entitlementVersion())),
+                        Map.entry("reauthenticationEvidenceId", recent.evidenceId().toString()),
+                        Map.entry("auditEventId", auditId.toString())));
+                String digest = digest(payload);
+                var audit = audits.appendCanonicalTenant(auditId, receipt.canonicalTenantId().toString(),
+                    DEV_EVENT, new String(payload, StandardCharsets.UTF_8));
+                if (!digest.equals(audit.payloadDigest())) throw denied();
+                orders.settleLocked(original.holder, terminal);
+                Instant validBefore = AccountTenantCreationOwnerChecks.currentValidBefore(
+                    original.admitted.binding(), current.capture);
+                dsl.execute("""
+                    INSERT INTO account_dev_nonpaid_tenant_creation_completions
+                        (creation_operation_id, intent_request_id, tenant_uuid, policy_operation_id,
+                         policy_version, max_active_sessions, max_concurrent_game_instances,
+                         max_storage_bytes, maximum_refusals, terminal_payload, terminal_digest,
+                         result_payload, result_digest, audit_event_id, valid_before)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz)
+                    """, operationId, original.intent.requestId(), receipt.canonicalTenantId(),
+                    devPolicy.requestId(), AccountDevNonpaidCompletionPolicy.VERSION,
+                    devPolicy.quotas().maxActiveSessions(), devPolicy.quotas().maxConcurrentGameInstances(),
+                    devPolicy.quotas().maxStorageBytes(), devPolicy.maximumRefusals(),
+                    terminal.evidence().canonicalBytes(), terminal.evidence().evidenceDigest(), payload,
+                    digest, auditId, OffsetDateTime.ofInstant(validBefore, ZoneOffset.UTC));
+                return Objects.requireNonNull(readResult(original, terminal, devPolicy));
+              }
               var owner =
                   owners.establishInitial(
                       new AccountInitialTenantBillingOwnerRepository.InitialRequest(
@@ -246,13 +325,13 @@ public final class AccountTenantCreationCompletionOwner {
                   digest,
                   auditId,
                   OffsetDateTime.ofInstant(validBefore, ZoneOffset.UTC));
-              return Objects.requireNonNull(readResult(original, terminal));
+              return Objects.requireNonNull(readResult(original, terminal, devPolicy));
             }));
     return Objects.requireNonNull(
         transactions.execute(status -> {
           Original original = readOriginal(operationId, terminal);
           requireSame(first.original, original);
-          Result readback = readResult(original, terminal);
+          Result readback = readResult(original, terminal, devPolicy);
           if (committed.state == State.CREATED_WITHOUT_ACCOUNT_COMPLETION) {
             // A completed original keeps precedence even if it became visible after settling.
             if (readback != null) return readback;
@@ -266,14 +345,15 @@ public final class AccountTenantCreationCompletionOwner {
         }));
   }
 
-  private Result readRetainedOrExpiredResult(Original original, VerifiedTerminal terminal) {
-    Result result = readResult(original, terminal);
+  private Result readRetainedOrExpiredResult(
+      Original original, VerifiedTerminal terminal, AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
+    Result result = readResult(original, terminal, devPolicy);
     if (result == null) result = readHistoricalResult(original, terminal);
     if (result == null && originalCompletionExpired(original)) {
       // Existing source locks serialize historical settlement against a successful completion.
       // Recheck committed success after taking them; no current authority or creator writes occur.
       orders.settleLocked(original.holder, terminal);
-      result = readResult(original, terminal);
+      result = readResult(original, terminal, devPolicy);
       if (result == null) result = historicalResult(terminal);
     }
     return result;
@@ -380,11 +460,23 @@ public final class AccountTenantCreationCompletionOwner {
     return new Original(intent, admitted, holder, issuance);
   }
 
-  private Result readResult(Original original, VerifiedTerminal terminal) {
-    Record row =
-        dsl.fetchOne(
-            "SELECT * FROM " + TABLE + " WHERE creation_operation_id = ?",
-            original.intent.creationOperationId());
+  private Result readResult(
+      Original original, VerifiedTerminal terminal, AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
+    UUID operationId = original.intent.creationOperationId();
+    AccountDevNonpaidCompletionPolicy.requireMode(dsl, original.intent, devPolicy);
+    // An opposite-mode receipt is a conflict, not a successful replay or a historical-only result.
+    if (dsl.fetchOne("SELECT * FROM " + (devPolicy == null ? DEV_TABLE : TABLE)
+        + " WHERE creation_operation_id = ?", operationId) != null) throw denied();
+    Record row = dsl.fetchOne(
+        "SELECT * FROM " + (devPolicy == null ? TABLE : DEV_TABLE)
+            + " WHERE creation_operation_id = ?", operationId);
+    if (row != null && devPolicy != null
+        && (!devPolicy.requestId().equals(row.get("policy_operation_id", UUID.class))
+            || !AccountDevNonpaidCompletionPolicy.VERSION.equals(row.get("policy_version", String.class))
+            || devPolicy.quotas().maxActiveSessions() != row.get("max_active_sessions", Long.class)
+            || devPolicy.quotas().maxConcurrentGameInstances() != row.get("max_concurrent_game_instances", Long.class)
+            || devPolicy.quotas().maxStorageBytes() != row.get("max_storage_bytes", Long.class)
+            || devPolicy.maximumRefusals() != row.get("maximum_refusals", Integer.class))) throw denied();
     if (row == null) return null;
     byte[] payload = Objects.requireNonNull(row.get("result_payload", byte[].class));
     String resultDigest = row.get("result_digest", String.class);

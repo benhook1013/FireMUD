@@ -271,6 +271,9 @@ public final class DraftAuthorizationFenceRepository {
     requireNoPendingSelectedOwnerIntakeSourceRead(sources);
     requireNoPendingWorldParticipation(sources);
     requireNoPendingTenantCreationSourceOrder(sources);
+    if (hasPendingDevOperator(sources)) {
+      throw new IllegalStateException("Original developer operator operation remains pending");
+    }
     for (UUID operationId : affectedOperations(sources)) {
       Record row = readOperation(operationId);
       if (row == null) {
@@ -314,6 +317,9 @@ public final class DraftAuthorizationFenceRepository {
     lockDisclosureSources(sources);
     requireNoPendingWorldParticipation(sources);
     requireNoPendingTenantCreationSourceOrder(sources);
+    if (hasPendingDevOperator(sources)) {
+      throw new IllegalStateException("Original developer operator operation remains pending");
+    }
   }
 
   private void requireNoAuthorizedDisclosure(List<SourceEvidence> sources) {
@@ -936,13 +942,25 @@ public final class DraftAuthorizationFenceRepository {
    * or mixed owner evidence within an operation remains pending; terminal outcomes may differ
    * between affected operations.
    */
+  private boolean hasPendingDevOperator(List<SourceEvidence> sources) {
+    for (SourceEvidence source : sources) {
+      if (!dsl.fetch(
+          "SELECT 1 FROM account_dev_operator_sources source WHERE source.source_key = ?"
+              + " AND NOT EXISTS (SELECT 1 FROM account_dev_operator_settlements settlement"
+              + " WHERE settlement.operator_operation_id = source.operator_operation_id) LIMIT 1",
+          source.key()).isEmpty()) return true;
+    }
+    return false;
+  }
+
   private boolean allAffectedSettled(List<SourceEvidence> sources) {
     if (hasPendingPublication(sources)
         || hasPendingGameLogicIntake(sources)
         || hasPendingWorldParticipation(sources)
         || hasPendingSelectedOwnerIntakeSourceRead(sources)
         || hasPendingTenantCreationSourceOrder(sources)
-        || hasPendingCharacterCreateProtection(sources)) {
+        || hasPendingCharacterCreateProtection(sources)
+        || hasPendingDevOperator(sources)) {
       return false;
     }
     for (UUID operation : affectedOperations(sources)) {

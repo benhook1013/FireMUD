@@ -218,6 +218,18 @@ public class GameAuthoredWorldSourceDeliveryRepository {
   public Optional<DeliveryClaim> read(UUID sourceOperationId) {
     requireNonNil(sourceOperationId, "sourceOperationId");
     requireCommittedOutcomeRead();
+    return readExisting(sourceOperationId);
+  }
+
+  /** Exact existing claim inside the caller-owned writable source registration transaction. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public Optional<DeliveryClaim> readInOwnerTransaction(UUID sourceOperationId) {
+    requireNonNil(sourceOperationId, "sourceOperationId");
+    requireActiveWritableOwnerTransaction();
+    return readExisting(sourceOperationId);
+  }
+
+  private Optional<DeliveryClaim> readExisting(UUID sourceOperationId) {
     Record record = findDelivery(sourceOperationId);
     if (record == null) {
       return Optional.empty();
