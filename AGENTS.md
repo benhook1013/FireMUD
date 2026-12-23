@@ -30,7 +30,8 @@ FireMUD is a MUD game platform.
 
 - **Own the outcome.** Take assigned work through to a pushed, tested fix. Use the tools and help you have to unblock yourself, and keep other work moving.
 - **Decide technical questions yourself** and say what you chose. Bring the user product and behaviour choices, with a recommendation. Don't raise answered questions again unless new facts change the answer.
-- **Fix causes, not symptoms.** When a tool or check fails twice, fix it if that's small. Otherwise add it to the mistakes log (a FireController note with phase `friction`) and carry on. The coordinator turns the ones worth fixing into jobs.
+- **Fix causes, not symptoms.** When a tool or check fails twice, fix it if that's small.
+- **Log what trips you up**: anything that fails, surprises, confuses or annoys you or the user. Add one line to the mistakes log (a FireController note, phase `friction`) and carry on.
 - **Fix what could realistically hurt**: bugs people would hit, data loss, security, failures that can really happen. Keep fixes small and in scope. If one balloons, stop and ask. Small changes need no extra process.
 - **Test what isn't covered**, extending existing tests where you can.
 - **Look at your own work.** Run what you changed. For GUI work, check screenshots.
