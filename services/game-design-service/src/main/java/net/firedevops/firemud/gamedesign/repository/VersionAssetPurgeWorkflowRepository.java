@@ -70,7 +70,18 @@ public class VersionAssetPurgeWorkflowRepository {
               .set(REQUESTED_AT, workflow.getRequestedAt())
               .set(UPDATED_AT, workflow.getUpdatedAt())
               .set(COMPLETED_AT, workflow.getCompletedAt())
-              .returning()
+              .returning(
+                  ID,
+                  TENANT_ID,
+                  VERSION_ID,
+                  PURGE_WORKFLOW_ID,
+                  WORKFLOW_STATUS,
+                  STARTED_FROM_STATE_EPOCH,
+                  LAST_ERROR_CODE,
+                  LAST_ERROR_MESSAGE,
+                  REQUESTED_AT,
+                  UPDATED_AT,
+                  COMPLETED_AT)
               .fetchOne();
       return toEntity(record);
     }

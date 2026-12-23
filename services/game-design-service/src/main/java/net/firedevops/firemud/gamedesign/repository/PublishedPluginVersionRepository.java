@@ -133,7 +133,24 @@ public class PublishedPluginVersionRepository {
               .set(NOTES, entity.getNotes())
               .set(STATUS_REASON, entity.getStatusReason())
               .set(LAST_CHANGED_AT, entity.getLastChangedAt())
-              .returning()
+              .returning(
+                  ID,
+                  TENANT_ID,
+                  PLUGIN_ID,
+                  PLUGIN_VERSION_ID,
+                  BASE_VERSION_ID,
+                  PUBLICATION_STATE,
+                  ABILITY_SCHEMA_DIGEST,
+                  BUNDLE_DIGEST,
+                  MANIFEST_SCHEMA_VERSION,
+                  DISTRIBUTION_MANIFEST_HASH,
+                  DISTRIBUTION_MANIFEST_PATH,
+                  SIGNER_KEY_ID,
+                  SIGNER_REVOKED,
+                  COMPONENT_POLICY_DECISION,
+                  NOTES,
+                  STATUS_REASON,
+                  LAST_CHANGED_AT)
               .fetchOne();
       return toEntity(record);
     }
@@ -182,7 +199,7 @@ public class PublishedPluginVersionRepository {
     entity.setComponentPolicyDecision(record.get(COMPONENT_POLICY_DECISION));
     entity.setNotes(record.get(NOTES));
     entity.setStatusReason(record.get(STATUS_REASON));
-    entity.setLastChangedAt(record.get(LAST_CHANGED_AT));
+    entity.setLastChangedAt(record.get(LAST_CHANGED_AT, LocalDateTime.class));
     return entity;
   }
 }

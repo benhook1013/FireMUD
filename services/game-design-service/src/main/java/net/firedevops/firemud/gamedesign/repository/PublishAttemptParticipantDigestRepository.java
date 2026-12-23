@@ -60,7 +60,18 @@ public class PublishAttemptParticipantDigestRepository {
               .set(ERROR_CODE, digest.getErrorCode())
               .set(ERROR_MESSAGE, digest.getErrorMessage())
               .set(OBSERVED_AT, observedAt)
-              .returning()
+              .returning(
+                  ID,
+                  PUBLISH_ATTEMPT_ID,
+                  PARTICIPANT_KEY,
+                  SCOPE_VALUE,
+                  BASE_VERSION_ID,
+                  APPLIED_COMMIT_ID,
+                  CONTENT_DIGEST,
+                  DIGEST_SCHEMA_VERSION,
+                  ERROR_CODE,
+                  ERROR_MESSAGE,
+                  OBSERVED_AT)
               .fetchOne();
       return toEntity(record);
     }
