@@ -36,15 +36,17 @@ BEGIN
         IF ROW(NEW.original_move_transition_id, NEW.original_move_final_session_sha256)
             IS DISTINCT FROM ROW(OLD.original_move_transition_id, OLD.original_move_final_session_sha256)
             OR (OLD.original_move_transition_id IS NOT NULL AND
-                ROW(NEW.id, NEW.command_id, NEW.tenant_id, NEW.game_instance_id, NEW.session_id,
-                    NEW.account_uuid, NEW.account_id, NEW.character_id, NEW.target_entity_id,
-                    NEW.command_name, NEW.command_text, NEW.sanitized_command_text,
-                    NEW.region_id, NEW.region_epoch, NEW.playable_state_scope)
+                (to_jsonb(NEW) - ARRAY[
+                    'execution_outcome', 'gameplay_result', 'staged_at', 'completed_at',
+                    'last_attempt_at', 'attempt_count', 'failure_code', 'failure_message',
+                    'queue_source_kind', 'queue_source_state', 'queue_source_ordinal',
+                    'queue_source_due_tick_id', 'queue_source_due_at_ms', 'due_tick_id'])
                 IS DISTINCT FROM
-                ROW(OLD.id, OLD.command_id, OLD.tenant_id, OLD.game_instance_id, OLD.session_id,
-                    OLD.account_uuid, OLD.account_id, OLD.character_id, OLD.target_entity_id,
-                    OLD.command_name, OLD.command_text, OLD.sanitized_command_text,
-                    OLD.region_id, OLD.region_epoch, OLD.playable_state_scope)) THEN
+                (to_jsonb(OLD) - ARRAY[
+                    'execution_outcome', 'gameplay_result', 'staged_at', 'completed_at',
+                    'last_attempt_at', 'attempt_count', 'failure_code', 'failure_message',
+                    'queue_source_kind', 'queue_source_state', 'queue_source_ordinal',
+                    'queue_source_due_tick_id', 'queue_source_due_at_ms', 'due_tick_id'])) THEN
             RAISE EXCEPTION 'Original MOVE admission and its command identity are immutable'
                 USING ERRCODE = '23514', CONSTRAINT = 'gameplay_command_original_move_immutable';
         END IF;
@@ -99,13 +101,32 @@ BEGIN
         RAISE EXCEPTION 'Expected exact numeric-only tenant scope guard';
     END IF;
 
-    -- The separate command guard requires a matching active original receipt for this insert.
+    -- The separate command guard proves the matching active receipt on insert and
+    -- freezes all non-progress fields thereafter. Progress does not renew the original admission.
     -- Rows without a locator still follow the existing numeric-only tenant rules.
     EXECUTE replace(definition, numeric_only_denial, $branch$
-    IF current_kind = 'FRESH_SOURCE_BOUND' AND TG_TABLE_NAME = 'gameplay_command'
-       AND TG_OP = 'INSERT' THEN
-        IF NEW.original_move_transition_id IS NOT NULL THEN
+    IF current_kind = 'FRESH_SOURCE_BOUND' AND TG_TABLE_NAME = 'gameplay_command' THEN
+        IF TG_OP = 'INSERT' AND NEW.original_move_transition_id IS NOT NULL THEN
             RETURN NEW;
+        ELSIF TG_OP = 'UPDATE' THEN
+            IF OLD.original_move_transition_id IS NOT NULL
+                AND OLD.original_move_final_session_sha256 IS NOT NULL
+                AND ROW(NEW.original_move_transition_id, NEW.original_move_final_session_sha256)
+                    IS NOT DISTINCT FROM
+                    ROW(OLD.original_move_transition_id, OLD.original_move_final_session_sha256)
+                AND (to_jsonb(NEW) - ARRAY[
+                    'execution_outcome', 'gameplay_result', 'staged_at', 'completed_at',
+                    'last_attempt_at', 'attempt_count', 'failure_code', 'failure_message',
+                    'queue_source_kind', 'queue_source_state', 'queue_source_ordinal',
+                    'queue_source_due_tick_id', 'queue_source_due_at_ms', 'due_tick_id'])
+                    IS NOT DISTINCT FROM
+                    (to_jsonb(OLD) - ARRAY[
+                    'execution_outcome', 'gameplay_result', 'staged_at', 'completed_at',
+                    'last_attempt_at', 'attempt_count', 'failure_code', 'failure_message',
+                    'queue_source_kind', 'queue_source_state', 'queue_source_ordinal',
+                    'queue_source_due_tick_id', 'queue_source_due_at_ms', 'due_tick_id']) THEN
+                RETURN NEW;
+            END IF;
         END IF;
     END IF;
 

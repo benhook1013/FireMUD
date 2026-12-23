@@ -1559,17 +1559,82 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThat(stored.getOriginalMoveTransitionId()).isEqualTo(transitionId);
     assertThat(stored.getOriginalMoveFinalSessionSha256()).isEqualTo(sessionSha256);
 
-    stored.setOriginalMoveFinalSessionSha256("0".repeat(64));
-    assertThatThrownBy(() -> commands.save(stored))
+    Instant stagedAt = stored.getAcceptedAt().plusMillis(1);
+    assertThat(
+            commands.markAcceptedCommandStaged(
+                stored.getTenantId(),
+                stored.getGameInstanceId(),
+                "missing-" + stored.getCommandId(),
+                stagedAt))
+        .isFalse();
+    assertThat(
+            commands.markAcceptedCommandStaged(
+                stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId(), stagedAt))
+        .isTrue();
+    assertThat(
+            commands.markAcceptedCommandStaged(
+                stored.getTenantId(),
+                stored.getGameInstanceId(),
+                stored.getCommandId(),
+                stagedAt.plusMillis(1)))
+        .isFalse();
+    var staged =
+        commands
+            .findByTenantIdAndGameInstanceIdAndCommandId(
+                stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId())
+            .orElseThrow();
+    assertThat(staged.getExecutionOutcome()).isEqualTo("STAGED");
+    assertThat(staged.getGameplayResult()).isEqualTo("PENDING");
+    assertThat(staged.getStagedAt()).isEqualTo(stagedAt);
+    assertThat(staged.getLastAttemptAt()).isEqualTo(stagedAt);
+    assertThat(staged.getOriginalMoveTransitionId()).isEqualTo(transitionId);
+    assertThat(staged.getOriginalMoveFinalSessionSha256()).isEqualTo(sessionSha256);
+
+    Instant completedAt = stagedAt.plusMillis(1);
+    staged.setExecutionOutcome("APPLIED");
+    staged.setGameplayResult("SUCCESS");
+    staged.setCompletedAt(completedAt);
+    staged.setLastAttemptAt(completedAt);
+    var completed = commands.save(staged);
+    assertThat(completed.getExecutionOutcome()).isEqualTo("APPLIED");
+    assertThat(completed.getGameplayResult()).isEqualTo("SUCCESS");
+    assertThat(completed.getStagedAt()).isEqualTo(stagedAt);
+    assertThat(completed.getCompletedAt()).isEqualTo(completedAt);
+    assertThat(completed.getOriginalMoveTransitionId()).isEqualTo(transitionId);
+    assertThat(completed.getOriginalMoveFinalSessionSha256()).isEqualTo(sessionSha256);
+
+    completed.setOriginalMoveFinalSessionSha256("0".repeat(64));
+    assertThatThrownBy(() -> commands.save(completed))
         .isInstanceOf(org.jooq.exception.DataAccessException.class)
         .hasMessageContaining("Original MOVE admission and its command identity are immutable");
-    assertThat(
-            commands
-                .findByTenantIdAndGameInstanceIdAndCommandId(
-                    stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId())
-                .orElseThrow()
-                .getOriginalMoveFinalSessionSha256())
-        .isEqualTo(sessionSha256);
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE gameplay_command SET original_move_transition_id = NULL,"
+                        + " original_move_final_session_sha256 = NULL WHERE id = ?",
+                    stored.getId()))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertThatThrownBy(() ->
+            fixture
+                .dsl()
+                .execute(
+                    "UPDATE gameplay_command SET region_id = ? WHERE id = ?",
+                    UUID.randomUUID().toString(),
+                    stored.getId()))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    var retained =
+        commands
+            .findByTenantIdAndGameInstanceIdAndCommandId(
+                stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId())
+            .orElseThrow();
+    assertThat(retained.getExecutionOutcome()).isEqualTo("APPLIED");
+    assertThat(retained.getGameplayResult()).isEqualTo("SUCCESS");
+    assertThat(retained.getStagedAt()).isEqualTo(stagedAt);
+    assertThat(retained.getCompletedAt()).isEqualTo(completedAt);
+    assertThat(retained.getRegionId()).isEqualTo(identity.regionId().toString());
+    assertThat(retained.getOriginalMoveTransitionId()).isEqualTo(transitionId);
+    assertThat(retained.getOriginalMoveFinalSessionSha256()).isEqualTo(sessionSha256);
 
     command.setCommandId("move-" + UUID.randomUUID());
     command.setAccountUuid(UUID.randomUUID());
