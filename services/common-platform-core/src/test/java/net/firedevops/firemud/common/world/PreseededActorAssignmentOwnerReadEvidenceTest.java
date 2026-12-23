@@ -3,6 +3,7 @@ package net.firedevops.firemud.common.world;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.google.protobuf.ByteString;
 import com.google.protobuf.UnknownFieldSet;
 import java.time.Instant;
 import java.util.UUID;
@@ -37,6 +38,64 @@ class PreseededActorAssignmentOwnerReadEvidenceTest {
     assertThat(response.getRequest()).isEqualTo(wireRequest);
     assertThat(PreseededActorAssignmentOwnerReadGrpcCodec.fromResponse(request, response))
         .isEqualTo(evidence);
+  }
+
+  @Test
+  void keepsFixtureAndHumanSourceRequestsAndResponsesSeparate() throws Exception {
+    var human = fixture();
+    var request = human.request();
+    var fixtureRequest =
+        new PreseededActorAssignmentOwnerReadEvidence.FixtureRequest(
+            request.assignmentUuid(),
+            request.canonicalAccountUuid(),
+            request.targetNamespace(),
+            request.canonicalTenantUuid(),
+            request.worldSlug(),
+            request.realmUuid(),
+            request.realmSlug(),
+            request.playableStateNamespaceUuid(),
+            request.canonicalGameInstanceUuid(),
+            request.canonicalVersionUuid(),
+            request.expectedCatalogRevision(),
+            INSTANCE,
+            "sha256:" + "8".repeat(64));
+    var wireFixture = PreseededActorAssignmentOwnerReadGrpcCodec.toFixtureRequest(fixtureRequest);
+    assertThat(PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureRequest(wireFixture))
+        .isEqualTo(fixtureRequest);
+    assertThat(
+            PreseededActorAssignmentOwnerReadGrpcCodec.fromRequest(
+                PreseededActorAssignmentOwnerReadGrpcCodec.toRequest(request)))
+        .isEqualTo(request);
+
+    assertThatThrownBy(() ->
+            PreseededActorAssignmentOwnerReadGrpcCodec.fromRequest(
+                PreseededActorAssignmentOwnerReadGrpcCodec.toRequest(request).toBuilder()
+                    .setFixturePolicySeal(wireFixture.getFixturePolicySeal())
+                    .build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureRequest(
+                wireFixture.toBuilder()
+                    .setExpectedPolicyDigest(request.expectedPolicyDigest())
+                    .build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureRequest(
+                wireFixture.toBuilder().clearFixturePolicySeal().build()))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    var humanResponse = PreseededActorAssignmentOwnerReadGrpcCodec.toResponse(request, human);
+    assertThatThrownBy(() ->
+            PreseededActorAssignmentOwnerReadGrpcCodec.fromResponse(
+                request,
+                humanResponse.toBuilder()
+                    .setRunOwnedFixtureSourceEvidence(ByteString.copyFromUtf8("unexpected"))
+                    .build()))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() ->
+            PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureResponse(
+                fixtureRequest, humanResponse.toBuilder().setRequest(wireFixture).build()))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test

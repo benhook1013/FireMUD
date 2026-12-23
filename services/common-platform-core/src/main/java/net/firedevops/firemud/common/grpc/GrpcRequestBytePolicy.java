@@ -3,7 +3,9 @@ package net.firedevops.firemud.common.grpc;
 import io.grpc.MethodDescriptor;
 import io.grpc.ServerMethodDefinition;
 import io.grpc.ServerServiceDefinition;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -13,12 +15,22 @@ import java.util.Set;
 import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionServiceGrpc;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionAcquisitionGrpcCodec;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterRetirementEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
 
 /** Closed, server-owned generated-descriptor exceptions to ordinary raw request admission. */
 public final class GrpcRequestBytePolicy {
   public static final int ORDINARY_MAXIMUM_BYTES = 4 * 1024 * 1024;
+  private static final int FIXED_DEMO_CATALOG_MAXIMUM_BYTES = 1024;
+  // The fixture target and actor display name have bounded UTF-8 fields plus proto framing.
+  private static final int FIXED_DEMO_ASSIGNMENT_MAXIMUM_BYTES = 2 * 1024;
+  // The canonical World evidence is accompanied by the bounded room reference and proto framing.
+  private static final int FIXED_DEMO_LOOK_MAXIMUM_BYTES =
+      WorldRunOwnedFixtureLifecycleEvidence.MAX_CANONICAL_BYTES + 128;
   private final Map<MethodDescriptor<?, ?>, Integer> exceptions;
+  private final int ordinaryMaximumBytes;
 
   record MethodBound(MethodDescriptor<?, ?> method, int maximumBytes) {
     MethodBound {
@@ -30,6 +42,11 @@ public final class GrpcRequestBytePolicy {
   }
 
   GrpcRequestBytePolicy(List<MethodBound> bounds) {
+    this(ORDINARY_MAXIMUM_BYTES, bounds);
+  }
+
+  private GrpcRequestBytePolicy(int ordinaryMaximumBytes, List<MethodBound> bounds) {
+    this.ordinaryMaximumBytes = ordinaryMaximumBytes;
     exceptions = new IdentityHashMap<>();
     Set<String> names = new HashSet<>();
     for (MethodBound bound : bounds) {
@@ -67,13 +84,39 @@ public final class GrpcRequestBytePolicy {
                     .MAX_REQUEST_WIRE_BYTES)));
   }
 
+  /** Retains the catalog ceiling for the installed fixture assignment and LOOK RPCs. */
+  public static void configureFixedDemoObserver(
+      NettyServerBuilder builder, List<ServerServiceDefinition> services) {
+    var look = RunOwnedFixtureLookEntityServiceGrpc.getReadRunOwnedFixtureGroundMethod();
+    var assign = CanonicalPreseededActorAssignmentServiceGrpc.getAssignPreseededActorMethod();
+    var bounds = new ArrayList<MethodBound>();
+    for (ServerServiceDefinition service : services) {
+      for (ServerMethodDefinition<?, ?> method : service.getMethods()) {
+        if (method.getMethodDescriptor() == look) {
+          bounds.add(new MethodBound(look, FIXED_DEMO_LOOK_MAXIMUM_BYTES));
+        } else if (method.getMethodDescriptor() == assign) {
+          bounds.add(new MethodBound(assign, FIXED_DEMO_ASSIGNMENT_MAXIMUM_BYTES));
+        }
+      }
+    }
+    if (bounds.isEmpty()) {
+      builder.maxInboundMessageSize(FIXED_DEMO_CATALOG_MAXIMUM_BYTES);
+      services.forEach(builder::addService);
+      return;
+    }
+    var policy = new GrpcRequestBytePolicy(FIXED_DEMO_CATALOG_MAXIMUM_BYTES, bounds);
+    int transportMaximum = policy.transportMaximumBytes();
+    builder.maxInboundMessageSize(transportMaximum);
+    services.forEach(service -> builder.addService(policy.guard(service, transportMaximum)));
+  }
+
   public int transportMaximumBytes() {
     return Math.max(
-        ORDINARY_MAXIMUM_BYTES,
+        ordinaryMaximumBytes,
         exceptions.values().stream()
             .mapToInt(Integer::intValue)
             .max()
-            .orElse(ORDINARY_MAXIMUM_BYTES));
+            .orElse(ordinaryMaximumBytes));
   }
 
   void requireRegistered(List<ServerServiceDefinition> services) {
@@ -95,7 +138,7 @@ public final class GrpcRequestBytePolicy {
     for (ServerMethodDefinition<?, ?> method : service.getMethods()) {
       MethodDescriptor<?, ?> original = method.getMethodDescriptor();
       int maximum =
-          Math.min(transportMaximum, exceptions.getOrDefault(original, ORDINARY_MAXIMUM_BYTES));
+          Math.min(transportMaximum, exceptions.getOrDefault(original, ordinaryMaximumBytes));
       ServerMethodDefinition<InputStream, InputStream> rawMethod =
           streamMethod(raw.getMethod(original.getFullMethodName()));
       result.addMethod(

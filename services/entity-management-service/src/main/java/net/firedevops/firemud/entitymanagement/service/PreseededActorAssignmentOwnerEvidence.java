@@ -3,6 +3,7 @@ package net.firedevops.firemud.entitymanagement.service;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import net.firedevops.firemud.common.world.CanonicalGameplayRunOwnedFixtureSourceEvidence;
 import net.firedevops.firemud.entitymanagement.entity.ActorIdentity;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 
@@ -34,7 +35,8 @@ public record PreseededActorAssignmentOwnerEvidence(
     AccountCurrentness accountCurrentness,
     String accountAuthoritySnapshotDigest,
     String publishedOwnerProofDigest,
-    String publishedReleaseBundleRef) {
+    String publishedReleaseBundleRef,
+    CanonicalGameplayRunOwnedFixtureSourceEvidence fixtureSource) {
   public enum Eligibility {
     ELIGIBLE,
     INELIGIBLE
@@ -61,6 +63,55 @@ public record PreseededActorAssignmentOwnerEvidence(
   private static final int MAX_GAME_INSTANCE_ID_LENGTH = 255;
   private static final int MAX_RELEASE_REF_LENGTH = 1024;
 
+  public PreseededActorAssignmentOwnerEvidence(
+      UUID assignmentUuid,
+      UUID canonicalAccountUuid,
+      Eligibility eligibility,
+      Instant eligibilityEvaluatedAt,
+      long membershipAuthorityGeneration,
+      String eligibilityEvidenceDigest,
+      UUID canonicalTenantUuid,
+      UUID realmUuid,
+      String worldSlug,
+      String realmSlug,
+      String gameInstanceId,
+      long catalogRevision,
+      UUID canonicalVersionUuid,
+      String frozenPolicyDigest,
+      UUID playableStateNamespaceId,
+      PlayableStateScope playableStateScope,
+      PublishedEntryPolicy entryPolicy,
+      AccountPurpose accountPurpose,
+      AccountCurrentness accountCurrentness,
+      String accountAuthoritySnapshotDigest,
+      String publishedOwnerProofDigest,
+      String publishedReleaseBundleRef) {
+    this(
+        assignmentUuid,
+        canonicalAccountUuid,
+        eligibility,
+        eligibilityEvaluatedAt,
+        membershipAuthorityGeneration,
+        eligibilityEvidenceDigest,
+        canonicalTenantUuid,
+        realmUuid,
+        worldSlug,
+        realmSlug,
+        gameInstanceId,
+        catalogRevision,
+        canonicalVersionUuid,
+        frozenPolicyDigest,
+        playableStateNamespaceId,
+        playableStateScope,
+        entryPolicy,
+        accountPurpose,
+        accountCurrentness,
+        accountAuthoritySnapshotDigest,
+        publishedOwnerProofDigest,
+        publishedReleaseBundleRef,
+        null);
+  }
+
   public PreseededActorAssignmentOwnerEvidence {
     requireNonNil(assignmentUuid, "assignmentUuid");
     requireNonNil(canonicalAccountUuid, "canonicalAccountUuid");
@@ -82,14 +133,46 @@ public record PreseededActorAssignmentOwnerEvidence(
     Objects.requireNonNull(accountPurpose, "accountPurpose");
     Objects.requireNonNull(accountCurrentness, "accountCurrentness");
     requireDigest(accountAuthoritySnapshotDigest, "accountAuthoritySnapshotDigest");
-    requireDigest(publishedOwnerProofDigest, "publishedOwnerProofDigest");
-    if (publishedReleaseBundleRef == null
-        || publishedReleaseBundleRef.isBlank()
-        || !publishedReleaseBundleRef.equals(publishedReleaseBundleRef.trim())
-        || publishedReleaseBundleRef.length() > MAX_RELEASE_REF_LENGTH
-        || publishedReleaseBundleRef.codePoints().anyMatch(Character::isISOControl)) {
+    if (fixtureSource != null) {
+      var source = fixtureSource.request();
+      var proof = fixtureSource.gameSessionOwnerProof();
+      if (publishedOwnerProofDigest != null
+          || publishedReleaseBundleRef != null
+          || !assignmentUuid.equals(source.requestUuid())
+          || !canonicalAccountUuid.equals(source.canonicalAccountUuid())
+          || !canonicalTenantUuid.equals(source.canonicalTenantUuid())
+          || !realmUuid.equals(source.realmUuid())
+          || !worldSlug.equals(source.worldSlug())
+          || !realmSlug.equals(source.realmSlug())
+          || !gameInstanceId.equals(source.canonicalGameInstanceUuid().toString())
+          || catalogRevision != source.expectedCatalogRevision()
+          || !canonicalVersionUuid.equals(source.canonicalVersionUuid())
+          || !playableStateNamespaceId.equals(source.playableStateNamespaceUuid())
+          || playableStateScope != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED
+          || !fixtureSource.fixturePolicySealEvidenceDigest().equals("sha256:" + frozenPolicyDigest)
+          || proof.positiveDurableAbort()) {
+        throw new IllegalArgumentException(
+            "Fixture assignment owner evidence differs from its target");
+      }
+    } else {
+      requireDigest(publishedOwnerProofDigest, "publishedOwnerProofDigest");
+    }
+    if (fixtureSource == null
+        && (publishedReleaseBundleRef == null
+            || publishedReleaseBundleRef.isBlank()
+            || !publishedReleaseBundleRef.equals(publishedReleaseBundleRef.trim())
+            || publishedReleaseBundleRef.length() > MAX_RELEASE_REF_LENGTH
+            || publishedReleaseBundleRef.codePoints().anyMatch(Character::isISOControl))) {
       throw new IllegalArgumentException("publishedReleaseBundleRef is incomplete");
     }
+  }
+
+  public PreseededActorAssignmentExpectedTarget.FixturePolicySeal fixturePolicySeal() {
+    return fixtureSource == null
+        ? null
+        : new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+            fixtureSource.fixturePolicySealOperationId(),
+            fixtureSource.fixturePolicySealEvidenceDigest());
   }
 
   private static void requireNonNil(UUID value, String fieldName) {

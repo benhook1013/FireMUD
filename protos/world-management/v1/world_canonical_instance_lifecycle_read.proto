@@ -26,9 +26,20 @@ message ReadWorldCanonicalInstanceLifecycleResponse {
 
 message ReadRunOwnedFixtureStartRoomRequest {
   ReadWorldCanonicalInstanceLifecycleRequest lifecycle = 1;
+  // Request the independently resolved starter region only at this exact positive ACTIVE epoch.
+  optional int64 expected_region_lifecycle_epoch = 2;
 }
 
 message ReadRunOwnedFixtureStartRoomResponse {
   ReadWorldCanonicalInstanceLifecycleResponse lifecycle = 1;
   string room_instance_key = 2;
+  // Present only when expected_region_lifecycle_epoch was supplied.
+  FixtureStartRegion region = 3;
+}
+
+message FixtureStartRegion {
+  int64 private_world_instance_key = 1;
+  string room_template_uuid = 2;
+  string canonical_region_instance_uuid = 3;
+  string operational_region_uuid = 4;
 }

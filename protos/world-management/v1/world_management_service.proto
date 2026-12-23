@@ -5,6 +5,7 @@ package world_management.v1;
 import "entity-management/v1/entity_management_service.proto";
 import "shared/v1/errors.proto";
 import "shared/v1/instance_refs.proto";
+import "world-management/v1/canonical_initial_player_location.proto";
 import "world-management/v1/world_canonical_instance_lifecycle_read.proto";
 
 option java_package = "net.firedevops.firemud.worldmanagement.v1";
@@ -20,6 +21,8 @@ message ReadRunOwnedFixtureLookRoomRequest {
   ReadWorldCanonicalInstanceLifecycleRequest lifecycle = 1;
   string expected_room_instance_key = 2;
   string preferred_locale = 3;
+  // Protected installed smoke requires the real, still-current initial placement.
+  CanonicalInitialPlayerLocationRequest actor_placement = 4;
 }
 
 message ReadRunOwnedFixtureLookRoomResponse {

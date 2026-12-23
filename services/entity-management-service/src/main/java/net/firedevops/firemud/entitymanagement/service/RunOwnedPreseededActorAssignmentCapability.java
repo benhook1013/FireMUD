@@ -169,15 +169,17 @@ public final class RunOwnedPreseededActorAssignmentCapability {
     String trustedNamespace = requiredText(root, "trustedGameSessionNamespace");
     UUID assignmentUuid = requiredCanonicalUuid(root, "assignmentUuid");
     UUID accountUuid = requiredCanonicalUuid(root, "canonicalAccountUuid");
-    PreseededActorAssignmentExpectedTarget target = parseTarget(root.get("expectedTarget"));
+    boolean fixture = "firemud.run-owned-preseeded-actor-assignment.v4".equals(schema);
+    PreseededActorAssignmentExpectedTarget target =
+        parseTarget(root.get("expectedTarget"), fixture);
     PreseededActorCorePayload corePayload = parseCorePayload(root.get("corePayload"));
     String intentDigest = requiredText(root, "intentDigest");
     String entityTrustRoot = requiredText(root, "entityServerTrustRootSha256");
 
-    if (!CAPABILITY_SCHEMA.equals(schema)
+    if ((!fixture && !CAPABILITY_SCHEMA.equals(schema))
         || !runId.equals(expectedRunId)
         || !composeProjectName.equals(expectedComposeProjectName)
-        || !ACTION.equals(action)
+        || !(fixture ? "INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT" : ACTION).equals(action)
         || !trustedUri.equals(expectedGameSessionUri)
         || !trustedNamespace.equals(expectedGameSessionNamespace)
         || !entityTrustRoot.equals(expectedEntityServerTrustRootSha256)
@@ -200,8 +202,15 @@ public final class RunOwnedPreseededActorAssignmentCapability {
         entityTrustRoot);
   }
 
-  private static PreseededActorAssignmentExpectedTarget parseTarget(JsonNode value) {
-    if (value == null || !value.isObject() || !hasExactFields(value, TARGET_FIELDS)) {
+  private static PreseededActorAssignmentExpectedTarget parseTarget(
+      JsonNode value, boolean fixture) {
+    Set<String> fields = TARGET_FIELDS;
+    if (fixture) {
+      fields = new java.util.HashSet<>(TARGET_FIELDS);
+      fields.remove("publishedReleaseBundleRef");
+      fields.add("fixturePolicySeal");
+    }
+    if (value == null || !value.isObject() || !hasExactFields(value, fields)) {
       throw invalidCapability();
     }
     PlayableStateScope scope;
@@ -211,6 +220,19 @@ public final class RunOwnedPreseededActorAssignmentCapability {
       throw invalidCapability();
     }
     try {
+      PreseededActorAssignmentExpectedTarget.FixturePolicySeal seal = null;
+      if (fixture) {
+        var valueSeal = value.get("fixturePolicySeal");
+        if (valueSeal == null
+            || !valueSeal.isObject()
+            || !hasExactFields(valueSeal, Set.of("operationUuid", "evidenceDigest"))) {
+          throw invalidCapability();
+        }
+        seal =
+            new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+                requiredCanonicalUuid(valueSeal, "operationUuid"),
+                requiredText(valueSeal, "evidenceDigest"));
+      }
       return new PreseededActorAssignmentExpectedTarget(
           requiredCanonicalUuid(value, "canonicalTenantUuid"),
           requiredCanonicalUuid(value, "realmUuid"),
@@ -221,8 +243,9 @@ public final class RunOwnedPreseededActorAssignmentCapability {
           requiredCanonicalUuid(value, "canonicalVersionUuid"),
           requiredText(value, "frozenPolicyDigest"),
           requiredCanonicalUuid(value, "playableStateNamespaceUuid"),
-          requiredText(value, "publishedReleaseBundleRef"),
-          scope);
+          fixture ? null : requiredText(value, "publishedReleaseBundleRef"),
+          scope,
+          seal);
     } catch (IllegalArgumentException exception) {
       throw invalidCapability();
     }
