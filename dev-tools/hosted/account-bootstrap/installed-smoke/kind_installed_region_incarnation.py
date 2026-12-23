@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from kind_installed_actor_assignment import _read_owner, read_installed_fixture_
 from kind_installed_issuer_hold import IssuerDeploymentObservation
 from kind_live_coordination_owner import read_installed_issuer_deployment
 from kind_native_backing import require
+from kind_serial_hold import parallel_current_reads
 from kind_smoke_legacy_migration import verify_runtime_migration
 from kind_smoke_scope import RetainedPod
 
@@ -210,20 +212,24 @@ def _read_cache_work(scope, retained_cache, deadline_seconds, tenant_key, instan
         return matches[0].decode("ascii")
 
     process = process_id()
-    types = []
-    for role, key in _legacy_tick_keys(tenant_key, instance_key):
+
+    def read_type(key):
         observed = redis_cli("-x", "TYPE", input_bytes=key).strip()
         require(
             observed in (b"none", b"list", b"hash", b"string", b"set", b"zset", b"stream"),
             "Installed cache returned an invalid key type",
         )
-        types.append((role, observed.decode("ascii")))
+        return observed.decode("ascii")
+
+    types = parallel_current_reads(**{
+        role: partial(read_type, key) for role, key in _legacy_tick_keys(tenant_key, instance_key)
+    })
     require(
         process_id() == process
         and retained_cache == RetainedPod.read(scope, "redis-cache", cap_timeout=deadline_seconds),
         "Installed cache process changed during the legacy work read",
     )
-    return process, tuple(types)
+    return process, tuple(types.items())
 
 
 def _region_registry(resources):
