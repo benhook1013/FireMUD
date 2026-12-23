@@ -64,7 +64,8 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
               .withProperty("FIREMUD_SMOKE_RUN_ID", "fixture-run")
               .withProperty("FIREMUD_SMOKE_COMPOSE_PROJECT_NAME", "fixture-compose"));
       context.registerBean(DSLContext.class, () -> dsl);
-      context.registerBean("transactionManager", PlatformTransactionManager.class, () -> transactions);
+      context.registerBean(
+          "transactionManager", PlatformTransactionManager.class, () -> transactions);
       context.register(RunOwnedFixtureLookEntityGrpcService.class);
       context.refresh();
 
