@@ -373,6 +373,9 @@ class AccountCredentialAbuseRedisIntegrationTest {
         earliestExpiry = Math.min(earliestExpiry, expiry);
       }
       long before = metric(inspector.sync().info("stats"), "evicted_keys");
+      // Redis tracks key age in whole seconds. Let the seeded keys become older than the fillers,
+      // otherwise eviction can pick only fillers.
+      TimeUnit.MILLISECONDS.sleep(1_200);
       byte[] payload = new byte[64 * 1024];
       List<byte[]> fillers = new ArrayList<>();
       // At most 32 MiB is sent to the 16 MiB evictable run-owned cache, never a shared store.
@@ -402,6 +405,147 @@ class AccountCredentialAbuseRedisIntegrationTest {
           .isEqualTo(Outcome.ADMITTED);
       assertEnvelope(inspector, policy);
     }
+  }
+
+  @Test
+  void realPreEvaluationOomRefusesThenSameFixedStoreAdmitsAfterCapacityRecovers() throws Exception {
+    // No shared fixture settings are changed. This separately owned Redis container has the same
+    // pinned image, hard process limit, authentication and application ACL as the other cases.
+    try (var isolated = container(false)) {
+      isolated.start();
+      RedisClient isolatedAdmin = client(isolated, false);
+      RedisClient isolatedApplication = null;
+      try (var inspector = isolatedAdmin.connect(ByteArrayCodec.INSTANCE)) {
+        assertThat(inspector.sync().info("server"))
+            .contains(AccountCredentialAbuseCacheFixture.QUALIFIED_REDIS_VERSION_LINE);
+        assertThat(isolated.getContainerInfo().getHostConfig().getMemory())
+            .isEqualTo(PROCESS_BYTES);
+        configurePrincipal(inspector, true);
+        isolatedApplication = client(isolated, true);
+        try (var connection = isolatedApplication.connect(ByteArrayCodec.INSTANCE);
+            var key = key()) {
+          var policy = policy(4_096);
+          var keys = new AccountCredentialAbuseSubjectKeys(policy.scope(), key);
+          var store = new AccountCredentialAbuseRedisStore(connection);
+          var pressure =
+              new AccountCredentialAbuseRedisScriptContribution()
+                  .descriptors().stream()
+                      .filter(item ->
+                          item.scriptId()
+                              .equals(AccountCredentialAbuseRedisScriptContribution.ADMISSION_ID))
+                      .findFirst()
+                      .orElseThrow();
+
+          assertThat(inspector.sync().configSet("maxmemory-policy", "noeviction")).isEqualTo("OK");
+          assertThat(inspector.sync().configSet("maxmemory", "1")).isEqualTo("OK");
+          try {
+            assertThat(metric(inspector.sync().info("memory"), "used_memory")).isGreaterThan(1);
+            Instant controlNow = freshWindowSample(inspector, policy);
+            long controlWindow = controlNow.toEpochMilli() / policy.window().toMillis();
+            long beforeControl = evalshaAttempts(inspector);
+            long beforeControlOom = oomErrors(inspector);
+            assertThatThrownBy(() ->
+                    invokeOwnedScript(
+                        connection,
+                        pressure.resourcePath(),
+                        policy,
+                        controlNow,
+                        controlWindow,
+                        keys.pressure(controlWindow),
+                        "pressure-v1",
+                        "ADMIT"))
+                .isInstanceOf(io.lettuce.core.RedisCommandExecutionException.class)
+                .satisfies(failure ->
+                    assertThat(failure.getMessage())
+                        .isIn(
+                            "OOM command not allowed when used memory > 'maxmemory'.",
+                            "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'"));
+            // Redis reports an actual EVALSHA attempt, not just a SCRIPT LOAD or local refusal.
+            assertThat(evalshaAttempts(inspector)).isEqualTo(beforeControl + 1);
+            assertThat(oomErrors(inspector)).isEqualTo(beforeControlOom + 1);
+            assertThat(inspector.sync().dbsize()).isZero();
+
+            Instant now = freshWindowSample(inspector, policy);
+            long window = now.toEpochMilli() / policy.window().toMillis();
+            var refused =
+                new Buckets(
+                    keys.source("192.0.2.1", window),
+                    keys.candidate("refused@example.test", window),
+                    keys.pressure(window),
+                    policy.expiryEpochMillis(window));
+            long beforeAdmission = evalshaAttempts(inspector);
+            long beforeAdmissionOom = oomErrors(inspector);
+            assertThat(store.admit(policy, refused, now)).isNull();
+            assertThat(evalshaAttempts(inspector)).isEqualTo(beforeAdmission + 1);
+            assertThat(oomErrors(inspector)).isEqualTo(beforeAdmissionOom + 1);
+            assertProbeStayedCurrent(now, inspector, policy);
+            assertThat(inspector.sync().dbsize()).isZero();
+          } finally {
+            assertThat(inspector.sync().configSet("maxmemory", Long.toString(16L * 1024 * 1024)))
+                .isEqualTo("OK");
+          }
+
+          Instant fresh = freshWindowSample(inspector, policy);
+          long freshWindow = fresh.toEpochMilli() / policy.window().toMillis();
+          var admitted =
+              new Buckets(
+                  keys.source("192.0.2.2", freshWindow),
+                  keys.candidate("fresh@example.test", freshWindow),
+                  keys.pressure(freshWindow),
+                  policy.expiryEpochMillis(freshWindow));
+          long beforeFresh = evalshaAttempts(inspector);
+          long beforeFreshOom = oomErrors(inspector);
+          // No store recreation, reconnection, replay or refund: this is an independent decision.
+          assertThat(store.admit(policy, admitted, fresh)).isNotNull();
+          assertThat(evalshaAttempts(inspector)).isEqualTo(beforeFresh + 3);
+          assertThat(oomErrors(inspector)).isEqualTo(beforeFreshOom);
+          assertProbeStayedCurrent(fresh, inspector, policy);
+          assertEnvelope(inspector, policy);
+        }
+      } finally {
+        if (isolatedApplication != null) isolatedApplication.shutdown();
+        isolatedAdmin.shutdown();
+      }
+    }
+  }
+
+  private static long oomErrors(StatefulRedisConnection<byte[], byte[]> inspector) {
+    String info = inspector.sync().info("errorstats");
+    assertThat(info).doesNotContain("ERRORSTATS_DISABLED");
+    String prefix = "errorstat_OOM:count=";
+    return info.lines()
+        .filter(line -> line.startsWith(prefix))
+        .mapToLong(line -> Long.parseLong(line.substring(prefix.length())))
+        .reduce(
+            0L,
+            (a, b) -> {
+              assertThat(b).isNotNegative();
+              return Math.addExact(a, b);
+            });
+  }
+
+  private static long evalshaAttempts(StatefulRedisConnection<byte[], byte[]> inspector) {
+    return inspector
+        .sync()
+        .info("commandstats")
+        .lines()
+        .filter(line -> line.startsWith("cmdstat_evalsha:"))
+        .mapToLong(line -> {
+          String[] fields = line.substring("cmdstat_evalsha:".length()).split(",");
+          long invoked = -1;
+          long rejected = -1;
+          for (String field : fields) {
+            if (field.startsWith("calls=")) {
+              invoked = Long.parseLong(field.substring("calls=".length()));
+            } else if (field.startsWith("rejected_calls=")) {
+              rejected = Long.parseLong(field.substring("rejected_calls=".length()));
+            }
+          }
+          assertThat(invoked).isNotNegative();
+          assertThat(rejected).isNotNegative();
+          return Math.addExact(invoked, rejected);
+        })
+        .sum();
   }
 
   @Test

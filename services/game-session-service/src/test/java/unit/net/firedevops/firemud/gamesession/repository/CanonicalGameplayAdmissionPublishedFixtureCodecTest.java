@@ -100,6 +100,23 @@ class CanonicalGameplayAdmissionPublishedFixtureCodecTest {
   }
 
   @Test
+  void malformedFixtureSourceAndLifecycleUseTheSameRedactedErrorWithoutParserCause() {
+    var valid = validRoundTrip();
+    var malformed = ByteString.copyFromUtf8("{\"synthetic-untrusted-proof\":");
+    for (var response :
+        java.util.List.of(
+            valid.response().toBuilder().setRunOwnedFixtureSource(0, malformed).build(),
+            valid.response().toBuilder().setWorldLifecycleEvidence(0, malformed).build())) {
+      assertThatThrownBy(() ->
+              CanonicalGameplayAdmissionDecisionReadGrpcCodec.fromPublishedRealmResponse(
+                  valid.parsed(), response))
+          .isExactlyInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Run-owned fixture source or lifecycle evidence is invalid")
+          .hasNoCause();
+    }
+  }
+
+  @Test
   void refusesInactiveOrWrongEpochLifecycleAndForgedSeal() {
     var launch = fixtureEvidence();
     var source = fixtureSource(launch, launch.fixturePolicySeal().evidenceDigest());

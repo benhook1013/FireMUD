@@ -12,6 +12,9 @@ import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.grpc.LoggingInterceptor;
+import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameInstanceLaunchAssociationReadGrpcService;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import org.jooq.DSLContext;
@@ -20,16 +23,29 @@ import org.jooq.DSLContext;
 public final class PendingWorldLaunchVerificationManualFactory {
   private PendingWorldLaunchVerificationManualFactory() {}
 
-  /** Creates an unstarted private mTLS server over the actual pending Game Session owner. */
+  /**
+   * Creates an unstarted private mTLS server over the actual pending Game Session owner, using the
+   * caller's shared observability interceptors explicitly because this is not a Spring
+   * registration.
+   */
   public static Server createUnregisteredServer(
       String address,
       KeyManagerFactory keys,
       TrustManagerFactory trust,
       DSLContext dsl,
-      String workloadNamespace) {
+      String workloadNamespace,
+      LoggingInterceptor logging,
+      MetricsInterceptor metrics,
+      TracingInterceptor tracing) {
     Objects.requireNonNull(address, "Private Game Session gRPC address required");
+    if (address.regionMatches(true, 0, "unix:", 0, 5)) {
+      throw new IllegalArgumentException("Private Game Session mTLS server requires a TCP address");
+    }
     Objects.requireNonNull(keys, "Private Game Session mTLS key manager required");
     Objects.requireNonNull(trust, "Private Game Session mTLS trust manager required");
+    Objects.requireNonNull(logging, "Private Game Session shared logging required");
+    Objects.requireNonNull(metrics, "Private Game Session shared metrics required");
+    Objects.requireNonNull(tracing, "Private Game Session shared tracing required");
     var receiver =
         new CanonicalGameInstanceLaunchAssociationReadGrpcService(
             new CanonicalGameInstanceLaunchAssociationRepository(dsl, workloadNamespace),
@@ -50,7 +66,8 @@ public final class PendingWorldLaunchVerificationManualFactory {
             policy,
             policy.transportMaximumBytes());
     factory.addService(
-        ServerInterceptors.interceptForward(privateService, new GrpcPeerIdentityInterceptor()));
+        ServerInterceptors.interceptForward(
+            privateService, tracing, logging, metrics, new GrpcPeerIdentityInterceptor()));
     return factory.createServer();
   }
 }

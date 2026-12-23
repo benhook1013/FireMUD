@@ -452,12 +452,12 @@ class SlowServiceCiPartitionTests(unittest.TestCase):
             "AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest"
         )
         self.assertIn(measured_class, integration["classes"])
-        self.assertEqual(integration["classes"][measured_class]["weight_seconds"], 678.244)
+        self.assertEqual(integration["classes"][measured_class]["weight_seconds"], 751.089)
         self.assertEqual(integration["classes"][measured_class]["partition"], 3)
         repository = "net.firedevops.firemud.accountservice.repository."
         for name, partition, weight in (
-            ("AccountGameSessionDefinitiveAbortCompositionIntegrationTest", 1, 300.7075),
-            ("AccountGameSessionNeverAdmittedAbortCompositionIntegrationTest", 2, 418.6905),
+            ("AccountGameSessionDefinitiveAbortCompositionIntegrationTest", 1, 340.79),
+            ("AccountGameSessionNeverAdmittedAbortCompositionIntegrationTest", 2, 343.364),
         ):
             with self.subTest(name=name):
                 entry = integration["classes"][repository + name]

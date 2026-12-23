@@ -2,6 +2,8 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 
 import io.lettuce.core.codec.ByteArrayCodec;
 import io.lettuce.core.event.command.CommandListener;
@@ -798,6 +800,9 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
         long deadline = cohortSize == 3 ? initialDeadline : transferDeadline();
         long installStart = System.nanoTime();
         CanonicalGameplayRegionRuntimeStatus installed = null;
+        long finish;
+        long finishedAt;
+        int installObservations;
         if (loseLastMarker) {
           var missingKey =
               ByteBuffer.wrap(
@@ -818,23 +823,33 @@ class CanonicalGameplayRegionTransferMixedInventoryIntegrationTest
               };
           proof.redis.addListener(readback);
           try {
-            assertThatThrownBy(() ->
-                    proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline))
+            var failure =
+                catchThrowable(() ->
+                    proof.installCalibrationTransfer(
+                        transfer, transferId, leases, grant, deadline));
+            finish = System.nanoTime();
+            finishedAt = proof.clock.millis();
+            installObservations = attestor.observationCount() - advanceObservations;
+            assertThat(failure)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("Original NEW capacity execution is indeterminate");
+            // Lettuce wakes the caller just before it reports the command to listeners.
+            // Keep the listener attached until its bounded notification wait completes.
+            await()
+                .atMost(Duration.ofSeconds(5))
+                .untilAsserted(() -> assertThat(missingMarkerReads).hasValue(1));
           } finally {
             proof.redis.removeListener(readback);
           }
-          assertThat(missingMarkerReads.get()).isEqualTo(1);
         } else {
           installed =
               proof.installCalibrationTransfer(transfer, transferId, leases, grant, deadline);
+          finish = System.nanoTime();
+          finishedAt = proof.clock.millis();
+          installObservations = attestor.observationCount() - advanceObservations;
         }
-        long finish = System.nanoTime();
-        long finishedAt = proof.clock.millis();
         var installElapsed = Duration.ofNanos(finish - installStart);
         var totalElapsed = Duration.ofNanos(finish - start);
-        int installObservations = attestor.observationCount() - advanceObservations;
         LOGGER.info(
             "Mixed retained handoff calibration: items={}, lastMarkerLost={},"
                 + " controlledObservationLatencyMs={}, advanceObservations={},"

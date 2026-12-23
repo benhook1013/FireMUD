@@ -1,12 +1,22 @@
 # AI Delegation And Review
 
-Use this guide when an orchestrator delegates to subagents or commissions an independent review. Model choice is in [model routing](./model-routing.md). Roles are defined in [AGENTS.md](../../AGENTS.md#roles).
+Use this guide when an orchestrator delegates to subagents or commissions an independent review. Model choice is in [model routing](./model-routing.md). Always-on rules are in [AGENTS.md](../../AGENTS.md).
+
+## Roles
+
+Roles are responsibilities, independent of model.
+
+- **Overseer** (when the human sets one up): project direction, priorities, consequential decisions, evidence adjudication, cross-lane coordination, and talking to the human.
+- **Orchestrator**: plans and runs an assigned workstream, integrates and verifies delegated work, and owns its PRs; review rounds follow the FireController assignment. Without an Overseer, the main orchestrator also holds project direction and design discussion with the human.
+- **Subagent**: does bounded investigation, edits, or checks and reports back. Subagents supply evidence and options, not product or architecture decisions.
+
+Orchestrators verify subagent claims themselves before relying on them. Orchestrators may build small repo tools when repeated manual work justifies them, following the [dev-tools placement guidance](../../dev-tools/README.md#placement-guidance); subagents suggest tools rather than adding them.
 
 ## Overseer Arrangement
 
 This applies only when the human sets up an Overseer.
 
-- The Overseer ([roles](../../AGENTS.md#roles)) delegates operational work (searches, audits, edits, tests, tooling) to orchestrators or subagents rather than doing it itself; if no capacity is available, it reports that.
+- The Overseer ([roles](#roles)) delegates operational work (searches, audits, edits, tests, tooling) to orchestrators or subagents rather than doing it itself; if no capacity is available, it reports that.
 - On routine wakes the Overseer reads pending coordination and acts only when a decision or integration is due.
 - When a worker's behavior or understanding of its authority is wrong, the Overseer gives a direct, bounded correction and checks it took effect.
 - Workers own routine choices within accepted design, including fixes, retries, and test failures. They escalate only a real conflict with accepted design, a change to authority, priority, or scope, or a blocker that needs the Overseer, with a short evidence pointer and a proposed next step. They do not send debugging noise or ask permission for authorized steps.

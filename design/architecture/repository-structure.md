@@ -11,7 +11,6 @@ The tree and summary below follow a Windows Explorer style sort: directories app
 root
 ├── .agents/
 ├── .claude/
-├── .codex/
 ├── .github/
 ├── buildSrc/
 ├── charts/
@@ -73,7 +72,6 @@ root
 
 - `.agents/` – Repository agent skills under `.agents/skills/`.
 - `.claude/` – Claude Code skills link (`.claude/skills` points to `.agents/skills/`).
-- `.codex/` – Project-scoped Codex settings.
 - `.github/` – GitHub Actions workflows, composite actions and scripts, and issue and pull request templates.
 - `buildSrc/` – Shared Gradle convention plugins and build logic applied across modules.
 - `charts/` – Umbrella Helm chart for deploying all services together.
@@ -92,7 +90,7 @@ root
 - `.gitignore` – Git ignore rules for build outputs, IDE files, and dependencies.
 - `.lycheeignore` – Ignore rules for the lychee link checker.
 - `.pre-commit-config.yaml` – Configuration for lightweight pre-commit formatting and file-scoped lint checks.
-- `AGENTS.md` – Always-on AI contributor intent, safety, and roles, with links to conditional developer workflows.
+- `AGENTS.md` – Always-on AI contributor intent and safety, with links to conditional developer workflows.
 - `build.gradle.kts` – Root Gradle build file that aggregates all modules.
 - `CLAUDE.md` – Claude Code entry point; imports `AGENTS.md`.
 - `CODE_OF_CONDUCT.md` – Community conduct expectations.
