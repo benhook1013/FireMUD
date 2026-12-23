@@ -380,6 +380,24 @@ public class GameInstanceServiceImpl implements GameInstanceService {
     boolean terminationCompleted = false;
     boolean terminationMayBeInProgress = false;
     try {
+      if (!attempt.newlyStaged()) {
+        try {
+          requireWorldLifecycleTransport();
+        } catch (IllegalStateException unavailable) {
+          if (!"WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE".equals(unavailable.getMessage())) {
+            throw unavailable;
+          }
+          // Only an existing stop can converge from the exact authenticated terminal read.
+          // Without mutation transport, never withdraw its projection or dispatch another stop.
+          WorldInstanceLifecycleSnapshot retained = readWorldInstanceLifecycle(attempt.snapshot());
+          if (retained.getStatus()
+              != WorldInstanceLifecycleStatus.WORLD_INSTANCE_LIFECYCLE_STATUS_TERMINATED) {
+            throw unavailable;
+          }
+          terminationCompleted = true;
+          return inTransaction(() -> finalizeStoppedSession(attempt), "finalize stop");
+        }
+      }
       if (attempt.requestId() != null
           && !inTransaction(() -> withdrawStopProjection(attempt), "withdraw stopping session")) {
         return inTransaction(() -> finalizeStoppedSession(attempt), "finalize stop");
@@ -519,13 +537,13 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   private StopAttempt stageStopSession(long sessionId) {
     GameInstance instance = lockSessionLifecycle(sessionId);
     requireOrdinaryStopAllowed(instance);
-    requireWorldLifecycleTransport();
     GameInstanceDto previous = snapshot(instance);
     if (STATUS_STOPPING.equals(previous.status())) {
       // Rows staged before this flow, and replacement stops, can already have an unknown request.
       return new StopAttempt(
           previous, instance.getStopRequestId(), instance.getStopExpectedActiveEpoch(), false);
     }
+    requireWorldLifecycleTransport();
     UUID requestId = UUID.randomUUID();
     instance.setStatus(STATUS_STOPPING);
     instance.setStopRequestId(requestId);
