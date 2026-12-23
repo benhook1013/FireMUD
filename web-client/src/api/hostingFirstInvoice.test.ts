@@ -257,6 +257,7 @@ describe('first-invoice owner API', () => {
       { amount: 1299 },
       { amount: '12.99' },
       { expectedRowVersion: Number.MAX_SAFE_INTEGER + 1 },
+      { authorizationVersion: Number.MAX_SAFE_INTEGER + 1 },
       { state: 'PAID' },
       { currency: 'USD' },
       { confirmationRequestId: 'untrusted' },

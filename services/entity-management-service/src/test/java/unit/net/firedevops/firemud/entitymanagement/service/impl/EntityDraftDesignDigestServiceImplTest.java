@@ -5,9 +5,13 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.List;
+import java.util.Set;
 import net.firedevops.firemud.entitymanagement.entity.BodyLayoutSlotDefinition;
+import net.firedevops.firemud.entitymanagement.entity.CraftingIngredient;
+import net.firedevops.firemud.entitymanagement.entity.CraftingRecipe;
 import net.firedevops.firemud.entitymanagement.entity.EquipmentSlotDefinition;
 import net.firedevops.firemud.entitymanagement.entity.Item;
+import net.firedevops.firemud.entitymanagement.entity.Npc;
 import net.firedevops.firemud.entitymanagement.repository.BodyLayoutSlotDefinitionRepository;
 import net.firedevops.firemud.entitymanagement.repository.CraftingRecipeRepository;
 import net.firedevops.firemud.entitymanagement.repository.EquipmentSlotDefinitionRepository;
@@ -234,6 +238,68 @@ class EntityDraftDesignDigestServiceImplTest {
             List.of(normalizedFirstLayoutSlot, normalizedSecondLayoutSlot));
 
     assertEquals(firstDigest.contentDigest(), equivalentDigest.contentDigest());
+  }
+
+  @Test
+  void schemaTwoFixedDigestIncludesEveryAuthoredFamily() {
+    ItemRepository itemRepository = Mockito.mock(ItemRepository.class);
+    NpcRepository npcRepository = Mockito.mock(NpcRepository.class);
+    CraftingRecipeRepository craftingRecipeRepository =
+        Mockito.mock(CraftingRecipeRepository.class);
+    EquipmentSlotDefinitionRepository equipmentSlotDefinitionRepository =
+        Mockito.mock(EquipmentSlotDefinitionRepository.class);
+    BodyLayoutSlotDefinitionRepository bodyLayoutSlotDefinitionRepository =
+        Mockito.mock(BodyLayoutSlotDefinitionRepository.class);
+    Item item = new Item();
+    item.setId(11L);
+    item.setName("Cap");
+    item.setDescription("Leather");
+    item.setEquipmentSlot(" head ");
+    item.setEquipmentSlotGroupKey("upper");
+    Npc npc = new Npc();
+    npc.setId(12L);
+    npc.setName("Guard");
+    npc.setBehavior("watch");
+    npc.setRespawnDelaySeconds(30);
+    CraftingIngredient ingredient = new CraftingIngredient();
+    ingredient.setItem(item);
+    ingredient.setQuantity(2);
+    CraftingRecipe recipe = new CraftingRecipe();
+    recipe.setId(13L);
+    recipe.setName("Make cap");
+    recipe.setResultItem(item);
+    recipe.setResultQuantity(1);
+    recipe.setIngredients(Set.of(ingredient));
+    Mockito.when(itemRepository.findByTenantIdAndVersionIdOrderByIdAsc(1L, 7L))
+        .thenReturn(List.of(item));
+    Mockito.when(npcRepository.findByTenantIdAndVersionIdOrderByIdAsc(1L, 7L))
+        .thenReturn(List.of(npc));
+    Mockito.when(craftingRecipeRepository.findByTenantIdAndVersionIdOrderByIdAsc(1L, 7L))
+        .thenReturn(List.of(recipe));
+    Mockito.when(
+            equipmentSlotDefinitionRepository.findByTenantIdAndVersionIdOrderBySlotKeyAsc(1L, 7L))
+        .thenReturn(List.of(slotDefinition("HEAD", "Head", " upper ")));
+    Mockito.when(
+            bodyLayoutSlotDefinitionRepository
+                .findByTenantIdAndVersionIdOrderByBodyLayoutKeyAscSlotKeyAsc(1L, 7L))
+        .thenReturn(List.of(bodyLayoutSlot("HUMANOID", "HEAD")));
+    var service =
+        new EntityDraftDesignDigestServiceImpl(
+            itemRepository,
+            npcRepository,
+            craftingRecipeRepository,
+            equipmentSlotDefinitionRepository,
+            bodyLayoutSlotDefinitionRepository,
+            new ObjectMapper());
+
+    var digest = service.getDraftDesignDigest("1", "7");
+
+    // SHA-256 of the UTF-8 compact JSON with recursively sorted map keys.
+    // All five authored families are nonempty, and byte changes need a
+    // deliberate schema decision rather than a JVM-local equality check.
+    assertEquals(2, digest.digestSchemaVersion());
+    assertEquals(
+        "c4fb693dd8d7db2789aada7fee392940aa79154e549f9ec79ecbbb3a4a93ae68", digest.contentDigest());
   }
 
   @Test

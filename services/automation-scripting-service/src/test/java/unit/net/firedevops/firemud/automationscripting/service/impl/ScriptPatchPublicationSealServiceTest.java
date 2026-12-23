@@ -19,6 +19,8 @@ import net.firedevops.firemud.automationscripting.service.ScriptDesignDigestServ
 import net.firedevops.firemud.common.publication.PublicationDigestRequestBinding;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import tools.jackson.databind.ObjectMapper;
@@ -48,8 +50,11 @@ class ScriptPatchPublicationSealServiceTest {
                 23L, "patch-7", false, null, null, null, null, null, null));
   }
 
-  @Test
-  void sealsBoundContentWithoutClaimingAReadinessManifest() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"23", "023"})
+  void sealsBoundContentWithoutClaimingAReadinessManifest(String tenantId) throws Exception {
+    when(definitions.findScriptPatchBaseVersionId(tenantId, "patch-7")).thenReturn(Optional.of(6L));
+    var publication = PublicationDigestRequestBinding.patch(tenantId, "6", "patch-7", "request-7");
     ScriptDefinition definition = new ScriptDefinition();
     definition.setTenantId(23L);
     definition.setName("alpha");
@@ -74,10 +79,10 @@ class ScriptPatchPublicationSealServiceTest {
                 23L, "patch-7"))
         .thenReturn(List.of(binding));
     when(digestService.getDraftDesignDigestForScriptPatchSnapshot(
-            "23", 6L, "patch-7", List.of(definition), List.of(binding)))
+            tenantId, 6L, "patch-7", List.of(definition), List.of(binding)))
         .thenReturn(
             new ScriptDesignDigestService.ScriptDraftDesignDigest(
-                "23", "patch-7", 6L, "script-patch:patch-7", "ab".repeat(32), 5));
+                tenantId, "patch-7", 6L, "script-patch:patch-7", "ab".repeat(32), 5));
     when(seals.seal(eq(23L), eq(6L), eq("patch-7"), eq(1), eq(5), eq("ab".repeat(32)), anyString()))
         .thenAnswer(invocation ->
             new ScriptPatchPublicationSeal(
@@ -92,7 +97,7 @@ class ScriptPatchPublicationSealServiceTest {
 
     ScriptPatchPublicationSeal seal =
         service.sealSnapshot(
-            binding(), binding().derivedWorkflowIdentity(), binding().requestDigest());
+            publication, publication.derivedWorkflowIdentity(), publication.requestDigest());
 
     assertThat(seal.baseVersionId()).isEqualTo(6L);
     ArgumentCaptor<String> snapshot = ArgumentCaptor.forClass(String.class);
@@ -100,7 +105,7 @@ class ScriptPatchPublicationSealServiceTest {
         .seal(
             eq(23L), eq(6L), eq("patch-7"), eq(1), eq(5), eq("ab".repeat(32)), snapshot.capture());
     var json = objectMapper.readTree(snapshot.getValue());
-    assertThat(json.get("tenantId").asText()).isEqualTo("23");
+    assertThat(json.get("tenantId").asText()).isEqualTo(tenantId);
     assertThat(json.get("baseVersionId").asLong()).isEqualTo(6L);
     assertThat(json.get("scriptPatchVersion").asText()).isEqualTo("patch-7");
     assertThat(json.get("contentDigestSchemaVersion").asInt()).isEqualTo(5);
@@ -109,7 +114,9 @@ class ScriptPatchPublicationSealServiceTest {
         .isEqualTo("{\"say\":\"hello\"}");
     assertThat(json.get("eventBindings").get(0).get("bindingId").asText()).isEqualTo("greet");
     assertThat(json.has("onLoadHandlerIds")).isFalse();
-    assertThat(json.get("requestDigest").asText()).isEqualTo(binding().requestDigest());
+    assertThat(json.get("derivedWorkflowIdentity").asText())
+        .isEqualTo(publication.derivedWorkflowIdentity());
+    assertThat(json.get("requestDigest").asText()).isEqualTo(publication.requestDigest());
   }
 
   @Test

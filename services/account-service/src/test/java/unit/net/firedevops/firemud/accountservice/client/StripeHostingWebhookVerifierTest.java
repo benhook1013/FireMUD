@@ -142,6 +142,33 @@ class StripeHostingWebhookVerifierTest {
         PAYLOAD.replace("\"type\":\"customer.subscription.updated\"", "\"type\":5"));
   }
 
+  @ParameterizedTest
+  @MethodSource("nulMetadata")
+  void refusesAuthenticatedMetadataThatCannotBeStored(String original, String label)
+      throws Exception {
+    String payload = PAYLOAD.replace(original, original + "\\u0000");
+    StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);
+    String signature = signatureHeader(SECRET, payload, NOW.getEpochSecond());
+
+    var rejection =
+        assertThrows(IllegalArgumentException.class, () -> verifier.verify(payload, signature));
+    org.assertj.core.api.Assertions.assertThat(rejection)
+        .hasMessage("Verified Stripe " + label + " contains NUL")
+        .hasNoCause();
+    assertThrows(
+        SignatureVerificationException.class,
+        () ->
+            verifier.verify(
+                payload, signatureHeader("whsec_other_secret", payload, NOW.getEpochSecond())));
+  }
+
+  private static Stream<Arguments> nulMetadata() {
+    return Stream.of(
+        Arguments.of("evt_local_signature_test", "event ID"),
+        Arguments.of("customer.subscription.updated", "event type"),
+        Arguments.of("2025-02-24.acacia", "API version"));
+  }
+
   @Test
   void normalizesMalformedTimestampHeadersToSignatureRejection() {
     StripeHostingWebhookVerifier verifier = new StripeHostingWebhookVerifier(SECRET, CLOCK);

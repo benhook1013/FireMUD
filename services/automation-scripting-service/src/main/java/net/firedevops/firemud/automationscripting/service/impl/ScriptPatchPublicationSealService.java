@@ -86,14 +86,10 @@ public class ScriptPatchPublicationSealService {
 
     ScriptDesignDigestService.ScriptDraftDesignDigest digest =
         digestService.getDraftDesignDigestForScriptPatchSnapshot(
-            Long.toString(tenantKey),
-            baseVersionId,
-            scriptPatchVersion,
-            scriptSnapshot,
-            bindingSnapshot);
+            tenantId, baseVersionId, scriptPatchVersion, scriptSnapshot, bindingSnapshot);
     String snapshotJson =
         serializeSnapshot(
-            tenantKey,
+            tenantId,
             baseVersionId,
             scriptPatchVersion,
             scriptSnapshot,
@@ -113,7 +109,7 @@ public class ScriptPatchPublicationSealService {
   }
 
   private String serializeSnapshot(
-      long tenantId,
+      String tenantId,
       long baseVersionId,
       String scriptPatchVersion,
       List<ScriptDefinition> scriptSnapshot,
@@ -149,7 +145,7 @@ public class ScriptPatchPublicationSealService {
     Map<String, Object> envelope =
         canonicalMap(
             Map.ofEntries(
-                Map.entry("tenantId", Long.toString(tenantId)),
+                Map.entry("tenantId", tenantId),
                 Map.entry("baseVersionId", baseVersionId),
                 Map.entry("scriptPatchVersion", scriptPatchVersion),
                 Map.entry("manifestSchemaVersion", MANIFEST_SCHEMA_VERSION),

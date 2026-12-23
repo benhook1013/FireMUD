@@ -221,6 +221,7 @@ class WorldDraftReviewedBaseStagingTest {
     for (String bad :
         List.of(
             "[]",
+            vector(base(), Owner.GAME_LOGIC),
             complete.replace("APPLIED", "IN_PROGRESS"),
             complete.replace("\"resultingEpoch\":\"4\"", "\"resultingEpoch\":\"9\""),
             complete.replace(
@@ -459,8 +460,13 @@ class WorldDraftReviewedBaseStagingTest {
   }
 
   private static String vector(DraftCommitBinding binding) {
+    return vector(binding, null);
+  }
+
+  private static String vector(DraftCommitBinding binding, Owner omittedOwner) {
     var vector =
         binding.requiredOwners().stream()
+            .filter(owner -> owner != omittedOwner)
             .map(owner ->
                 Map.of(
                     "owner",

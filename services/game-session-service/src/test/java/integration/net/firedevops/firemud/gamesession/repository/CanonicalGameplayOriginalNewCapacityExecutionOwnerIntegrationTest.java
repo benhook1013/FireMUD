@@ -2,6 +2,7 @@ package net.firedevops.firemud.gamesession.repository;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -46,6 +47,7 @@ import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendClaimNotInvoked;
 import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.SendDisposition;
+import net.firedevops.firemud.gamesession.service.CanonicalGameplayCapacityOriginCustodyRedisScriptContribution;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.TestContainerImages;
 import org.jooq.DSLContext;
@@ -358,11 +360,15 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                       source, bound, account, issuer, controlledCapacity, deadline()))
           .isInstanceOf(IllegalStateException.class)
           .hasMessageContaining("Original NEW final admission Redis readback is unavailable");
+      // Lettuce wakes the caller just before it reports the command to listeners.
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .untilAsserted(
+              () -> assertThat(finalResult).as("FINAL missing-state Redis result").hasValue(-1L));
     } finally {
       ownerClient.removeListener(finalObserver);
     }
     assertThat(finalCalls).as("FINAL Redis EVALSHA dispatch").hasValue(1);
-    assertThat(finalResult).as("FINAL missing-state Redis result").hasValue(-1L);
     assertThat(admin.type(key)).isEqualTo("none");
     assertThat(sqlImage()).isEqualTo(rows);
     assertThat(physicalImage()).isEqualTo(physical);
@@ -1038,21 +1044,34 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
 
   private static SlotHolder startSlotHolder(
       ExecutorService workers, CountDownLatch admitted, CompletableFuture<Void> release) {
+    return startSlotHolder(workers, admitted, release, false);
+  }
+
+  private static SlotHolder startSlotHolder(
+      ExecutorService workers,
+      CountDownLatch admitted,
+      CompletableFuture<Void> release,
+      boolean background) {
     var callbackThread = new CompletableFuture<Thread>();
     var released = new CompletableFuture<CompletableFuture<?>>();
     var caller =
         workers.submit(() -> {
           try {
-            CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                CLOCK,
-                Long.MAX_VALUE,
-                operation -> {
-                  released.complete(physicalRelease(operation));
-                  callbackThread.complete(Thread.currentThread());
-                  admitted.countDown();
-                  release.join();
-                  return null;
-                });
+            java.util.function.Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Void>
+                hold =
+                    operation -> {
+                      released.complete(physicalRelease(operation));
+                      callbackThread.complete(Thread.currentThread());
+                      admitted.countDown();
+                      release.join();
+                      return null;
+                    };
+            if (background) {
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
+                  CLOCK, Long.MAX_VALUE, hold);
+            } else {
+              CanonicalGameplayOriginalNewCapacityExecutionBudget.run(CLOCK, Long.MAX_VALUE, hold);
+            }
           } catch (CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable expired) {
             // The caller can time out while the entered callback still owns its permit.
             if (!callbackThread.isDone()) throw expired;
@@ -1697,10 +1716,41 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
           .hasMessage("Exact capacity origin custody unavailable");
       assertThat(sqlImage()).isEqualTo(retainedBeforeOrdinary);
       assertThat(physicalImage()).isEqualTo(physicalBeforeOrdinary);
-      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().removeCommand(CommandType.EVALSHA));
+      byte[] originKey = ascii(origin.redisKey());
+      String originImageQuery =
+          "SELECT to_jsonb(o)::text,xmin::text FROM game_session_original_new_capacity_origin o"
+              + " WHERE admission_attempt_id=?";
+      var originBeforeRetry =
+          fixture.dsl().fetchSingle(originImageQuery, origin.request().admissionAttemptId());
+      byte[] originBeforeTtl =
+          CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, originKey);
+      byte[] executionBeforeTtl =
+          CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(admin, executionKey);
+      var expiringOrigin = java.nio.ByteBuffer.wrap(originKey);
+      var observedTtl = new AtomicReference<Long>();
+      var mutationCalls = new java.util.concurrent.atomic.AtomicInteger();
+      var ttlObserver =
+          new CommandListener() {
+            @Override
+            public void commandStarted(CommandStartedEvent event) {
+              if (event.getCommand().getType() == CommandType.EVALSHA)
+                mutationCalls.incrementAndGet();
+            }
+
+            @Override
+            public void commandSucceeded(CommandSucceededEvent event) {
+              var command = event.getCommand();
+              if (command.getType() == CommandType.PTTL
+                  && expiringOrigin.equals(command.getArgs().getFirstEncodedKey())
+                  && command.getOutput().get() instanceof Long ttl) {
+                observedTtl.set(ttl);
+              }
+            }
+          };
+      assertThat(admin.pexpire(originKey, 60_000)).isTrue();
+      // Leave the fixture's EVALSHA permission in place for the negative check.
+      ownerClient.addListener(ttlObserver);
       try {
-        byte[] originKey = ascii(origin.redisKey());
-        admin.pexpire(originKey, 60_000);
         assertThatThrownBy(() ->
                 restarted.authorizeWithOrigin(
                     source,
@@ -1711,7 +1761,29 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                     OperationDeadline.start(CLOCK, deadline()),
                     origin))
             .isInstanceOf(IllegalStateException.class);
+        // Lettuce wakes the caller just before it reports the command to listeners.
+        await()
+            .atMost(Duration.ofSeconds(5))
+            .untilAsserted(() -> assertThat(observedTtl.get()).isNotNull().isPositive());
+      } finally {
+        ownerClient.removeListener(ttlObserver);
         assertThat(admin.persist(originKey)).isTrue();
+      }
+      assertThat(mutationCalls).hasValue(0);
+      assertThat(sqlImage()).isEqualTo(retainedBeforeOrdinary);
+      assertThat(fixture.dsl().fetchSingle(originImageQuery, origin.request().admissionAttemptId()))
+          .isEqualTo(originBeforeRetry);
+      assertThat(
+              CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                  admin, originKey))
+          .containsExactly(originBeforeTtl);
+      assertThat(
+              CanonicalGameplayOriginalNewFinalAdmissionPhysicalImageFixture.image(
+                  admin, executionKey))
+          .containsExactly(executionBeforeTtl);
+      // Now remove the disposable fixture permission to prove healthy replay needs no EVALSHA.
+      admin.aclSetuser(PRINCIPAL, new AclSetuserArgs().removeCommand(CommandType.EVALSHA));
+      try {
         restarted.authorizeWithOrigin(
             source,
             bound,
@@ -1765,6 +1837,26 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
         new CanonicalGameplayOriginalNewCapacityExecutionOwner(
             fixture.dsl(), ownerClient, catalog, skewedClock, tags);
     long callerDeadline = CLOCK.millis() + 30_000L;
+    var originKey = java.nio.ByteBuffer.wrap(ascii(origin.redisKey()));
+    var evalshaCalls = new java.util.concurrent.atomic.AtomicInteger();
+    var dispatchResult = new AtomicReference<Object>();
+    var dispatchObserver =
+        new CommandListener() {
+          @Override
+          public void commandStarted(CommandStartedEvent event) {
+            if (event.getCommand().getType() == CommandType.EVALSHA) evalshaCalls.incrementAndGet();
+          }
+
+          @Override
+          public void commandSucceeded(CommandSucceededEvent event) {
+            var command = event.getCommand();
+            if (command.getType() == CommandType.EVALSHA
+                && originKey.equals(command.getArgs().getFirstEncodedKey())) {
+              dispatchResult.set(command.getOutput().get());
+            }
+          }
+        };
+    ownerClient.addListener(dispatchObserver);
     try (var credential =
             new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
         var template = credential.template();
@@ -1779,7 +1871,17 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
                   OperationDeadline.start(skewedClock, callerDeadline),
                   origin))
           .isInstanceOf(IllegalStateException.class);
+      // Lettuce wakes the caller just before it reports the command to listeners.
+      await()
+          .atMost(Duration.ofSeconds(5))
+          .untilAsserted(() ->
+              assertThat(dispatchResult)
+                  .as("exact expired origin DISPATCH Redis result")
+                  .hasValue(-1L));
+    } finally {
+      ownerClient.removeListener(dispatchObserver);
     }
+    assertThat(evalshaCalls).as("origin DISPATCH is the only mutation; no INSTALL").hasValue(1);
     assertThat(admin.hget(ascii(origin.redisKey()), ascii("state"))).containsExactly(ascii("OPEN"));
     assertThat(admin.exists(ascii(capacityKey(assignment)))).isZero();
     var repository = new CanonicalGameplayCapacityOriginRepository(fixture.dsl());
@@ -1858,6 +1960,81 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   }
 
   @Test
+  void retainedOpenOriginWithoutRedisMarkerIsRefusedAndNotRepaired() throws Exception {
+    repairAccountMember();
+    bridge(false);
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var assignment = tags.assignmentForTransition(fixture.transitionId());
+    var origin =
+        new CanonicalGameplayCapacityOrigin(
+            controlledCapacity.request(),
+            source.candidate(),
+            assignment.tenantGameplayTag(),
+            controlledCapacity.selectedOwnerId(),
+            controlledCapacity.selectedOwnerFence());
+    // Model a stop after the durable OPEN insert, before the inserting call submits INIT.
+    var repository = new CanonicalGameplayCapacityOriginRepository(fixture.dsl());
+    assertThat(repository.prepare(origin).insertedByThisCall()).isTrue();
+    String imageQuery =
+        "SELECT to_jsonb(o)::text,xmin::text,physical_marker_installed"
+            + " FROM game_session_original_new_capacity_origin o WHERE admission_attempt_id=?";
+    UUID attempt = origin.request().admissionAttemptId();
+    var before = fixture.dsl().fetchSingle(imageQuery, attempt);
+    assertThat(before.get("physical_marker_installed", Boolean.class)).isFalse();
+    assertThat(admin.pttl(ascii(origin.redisKey()))).isEqualTo(-2L);
+    // The controlled request has no Account-evaluated authority tuple, so it cannot pass through
+    // prepareOrigin. This covers only the repeated SQL prepare and the exact Redis read.
+    var retry = repository.prepare(origin);
+    assertThat(retry.insertedByThisCall()).isFalse();
+    assertThat(retry.retained().state()).isEqualTo(CanonicalGameplayCapacityOrigin.State.OPEN);
+    var descriptor =
+        catalog.require(CanonicalGameplayCapacityOriginCustodyRedisScriptContribution.SCRIPT_ID);
+    byte[] script;
+    try (var input = getClass().getClassLoader().getResourceAsStream(descriptor.resourcePath())) {
+      assertThat(input).isNotNull();
+      script = input.readAllBytes();
+    }
+    var redisOwner =
+        new CanonicalGameplayCapacityOriginRedisOwner(
+            () -> ownerClient.connect(ByteArrayCodec.INSTANCE),
+            () -> TimeUnit.SECONDS.toMillis(5),
+            close -> close.orTimeout(5, TimeUnit.SECONDS).join(),
+            script,
+            descriptor.sha256());
+    assertThatThrownBy(() ->
+            redisOwner.readExact(
+                origin,
+                retry.retained().ownerId(),
+                retry.retained().ownerFence(),
+                retry.retained().state()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Exact physical capacity origin custody unavailable");
+    assertThat(fixture.dsl().fetchSingle(imageQuery, attempt)).isEqualTo(before);
+    assertThat(admin.pttl(ascii(origin.redisKey()))).isEqualTo(-2L);
+    assertThat(fixture.dsl().fetchCount(DSL.table("game_session_original_new_capacity_execution")))
+        .isZero();
+    // The same read succeeds once the marker exists, so only the missing marker was refused.
+    redisOwner.apply(
+        origin,
+        CanonicalGameplayCapacityOriginRedisOwner.Action.INIT,
+        origin.selectedOwnerId(),
+        origin.selectedOwnerFence(),
+        origin.selectedOwnerId(),
+        origin.selectedOwnerFence(),
+        CanonicalGameplayCapacityOrigin.State.OPEN,
+        deadline());
+    assertThat(
+            redisOwner
+                .readExact(
+                    origin,
+                    retry.retained().ownerId(),
+                    retry.retained().ownerFence(),
+                    retry.retained().state())
+                .state())
+        .isEqualTo(CanonicalGameplayCapacityOrigin.State.OPEN);
+  }
+
+  @Test
   void originRecoveryUsesTheTwoBackgroundSlotsAndTheFourOperationCeiling() throws Exception {
     repairAccountMember();
     bridge(false);
@@ -1871,59 +2048,42 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
             AccountCapacityOriginResolution.Status.NO_ACCEPT_RETAINED,
             null,
             UUID.randomUUID());
+    String originImageQuery =
+        "SELECT to_jsonb(o)::text,xmin::text FROM game_session_original_new_capacity_origin o"
+            + " WHERE admission_attempt_id=?";
+    UUID attempt = origin.request().admissionAttemptId();
+    var beforeRefusedCalls = fixture.dsl().fetchSingle(originImageQuery, attempt);
     var backgroundEntered = new CountDownLatch(2);
     var foregroundEntered = new CountDownLatch(2);
     var release = new CompletableFuture<Void>();
     try (var callers = Executors.newFixedThreadPool(4)) {
-      java.util.function.Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Boolean>
-          background =
-              budget -> {
-                backgroundEntered.countDown();
-                release.join();
-                return true;
-              };
-      java.util.function.Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, Boolean>
-          foreground =
-              budget -> {
-                foregroundEntered.countDown();
-                release.join();
-                return true;
-              };
-      var firstBackground =
-          callers.submit(() ->
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                  CLOCK, deadline(), background));
-      var secondBackground =
-          callers.submit(() ->
-              CanonicalGameplayOriginalNewCapacityExecutionBudget.runBackground(
-                  CLOCK, deadline(), background));
-      try {
+      var holders = new ArrayList<SlotHolder>();
+      try (AutoCloseable cleanup = () -> releaseSlotHolders(release, holders)) {
+        holders.add(startSlotHolder(callers, backgroundEntered, release, true));
+        holders.add(startSlotHolder(callers, backgroundEntered, release, true));
         assertThat(backgroundEntered.await(2, TimeUnit.SECONDS)).isTrue();
         assertThatThrownBy(() -> owner.beginOriginObservation(origin.request(), deadline()))
-            .isInstanceOf(IllegalStateException.class);
+            .isExactlyInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class)
+            .hasMessage("Original NEW capacity execution budget is unavailable");
         assertThatThrownBy(() -> owner.receiveOriginResolution(refusal, permit, deadline()))
-            .isInstanceOf(IllegalStateException.class);
-        var firstForeground =
-            callers.submit(() ->
-                CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                    CLOCK, deadline(), foreground));
-        var secondForeground =
-            callers.submit(() ->
-                CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
-                    CLOCK, deadline(), foreground));
+            .isExactlyInstanceOf(
+                CanonicalGameplayOriginalNewCapacityExecutionBudget.BudgetUnavailable.class)
+            .hasMessage("Original NEW capacity execution budget is unavailable");
+        assertThat(fixture.dsl().fetchSingle(originImageQuery, attempt))
+            .isEqualTo(beforeRefusedCalls);
+        assertThat(admin.hget(ascii(origin.redisKey()), ascii("state")))
+            .containsExactly(ascii("OPEN"));
+        holders.add(startSlotHolder(callers, foregroundEntered, release));
+        holders.add(startSlotHolder(callers, foregroundEntered, release));
         assertThat(foregroundEntered.await(2, TimeUnit.SECONDS)).isTrue();
         assertThatThrownBy(() ->
                 CanonicalGameplayOriginalNewCapacityExecutionBudget.run(
                     CLOCK, deadline(), budget -> true))
             .isInstanceOf(IllegalStateException.class);
-        release.complete(null);
-        assertThat(firstForeground.get(2, TimeUnit.SECONDS)).isTrue();
-        assertThat(secondForeground.get(2, TimeUnit.SECONDS)).isTrue();
-      } finally {
-        release.complete(null);
+        // Callback exit and physical permit release are awaited by cleanup, even if
+        // its caller finished at the admitted deadline before the test released it.
       }
-      assertThat(firstBackground.get(2, TimeUnit.SECONDS)).isTrue();
-      assertThat(secondBackground.get(2, TimeUnit.SECONDS)).isTrue();
     }
     Clock afterPermit =
         Clock.offset(CLOCK, Duration.between(CLOCK.instant(), permit.deadline()).plusMillis(1));
