@@ -325,6 +325,50 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
             native.capture_retained_aof(EPOCH, "a" * 40)
         command.assert_not_called()
 
+    def test_initial_account_dry_runs_are_qualified_in_order_on_one_primary_connection(self):
+        owner = OwnerProbeInput(SCOPE, "1" * 64, "2" * 64)
+        native = CoordinationNativeProbe(
+            replace(self.transport, installed_initial_account_barrier=True), owner, 14001, 14002,
+        )
+        expected_run_id = self.owner.retained_aof.primary_run_id
+        current = {"run_id": expected_run_id}
+        changed = {"run_id": "e" * 40}
+        answers = (
+            b"+OK\r\n" * 6
+            + b"+User gamesession_coord_app has no permissions to run the command\r\n" * 2
+            + b"+User account_coord_app has no permissions to access the key\r\n"
+        )
+        for label, result, readbacks, admitted in (
+            ("exact", answers, (current, current), True),
+            ("wrong denial", answers.replace(b"User account_coord_app", b"User other"), (current, current), False),
+            ("missing reply", answers[: -len(b"+User account_coord_app has no permissions to access the key\r\n")],
+             (current, current), False),
+            ("replacement", answers, (current, changed), False),
+        ):
+            with self.subTest(label=label):
+                connection = mock.Mock()
+                stream = BytesIO(result)
+                with (
+                    mock.patch.object(CoordinationNativeProbe, "_connected",
+                                      return_value=nullcontext((connection, stream, "cert"))) as connect,
+                    mock.patch("kind_coordination_native._read_info", side_effect=readbacks) as info,
+                ):
+                    if admitted:
+                        native.verify_installed_initial_account_access(
+                            self.owner.retained_aof, "g1-" + "1" * 32, uid(51), uid(52),
+                        )
+                    else:
+                        with self.assertRaises(ValueError):
+                            native.verify_installed_initial_account_access(
+                                self.owner.retained_aof, "g1-" + "1" * 32, uid(51), uid(52),
+                            )
+                connect.assert_called_once_with(PRIMARY_HOST)
+                connection.sendall.assert_called_once()
+                frames = connection.sendall.call_args.args[0]
+                self.assertEqual(frames.count(b"$3\r\nACL\r\n$6\r\nDRYRUN\r\n"), 9)
+                self.assertEqual(info.call_count, 2 if label in ("exact", "replacement") else 1)
+                self.assertTrue(all(call.args == (connection, stream) for call in info.call_args_list))
+
     def test_installed_owner_requires_both_live_configurations(self):
         installed = replace(
             self.owner,

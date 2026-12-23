@@ -64,13 +64,17 @@ def _read_reply(stream, connection=None):
     return frame(0)
 
 
-def _request(connection, stream, *arguments):
+def _request_frame(arguments):
     items = [argument.encode("ascii") for argument in arguments]
-    _cap_post_open_socket(connection)
-    connection.sendall(
+    return (
         f"*{len(items)}\r\n".encode("ascii")
-        + b"".join(f"${len(item)}\r\n".encode("ascii") + item + b"\r\n" for item in items),
+        + b"".join(f"${len(item)}\r\n".encode("ascii") + item + b"\r\n" for item in items)
     )
+
+
+def _request(connection, stream, *arguments):
+    _cap_post_open_socket(connection)
+    connection.sendall(_request_frame(arguments))
     response = _read_reply(stream, connection)
     post_open_read_seconds(5)
     return response
@@ -197,20 +201,30 @@ class CoordinationNativeProbe:
                  and all(character in "0123456789abcdef" for character in tenant_tag[3:]))
         key = f"session:game:account-admission:{{{tenant_tag}}}:{account}:{namespace}"
         principal = "gamesession_coord_app"
+        allowed = (
+            ("TYPE", key), ("PTTL", key), ("HLEN", key), ("HGETALL", key), ("HSET", key, "schema", "probe"),
+            ("EVALSHA", "0" * 40, "1", key),
+        )
+        denied = (
+            (principal, ("DEL", key)),
+            (principal, ("HSET", key + ":other-purpose", "schema", "probe")),
+            ("account_coord_app", ("HGETALL", key)),
+        )
         with self._connected(PRIMARY_HOST) as (connection, stream, _):
             _require(_read_info(connection, stream)["run_id"] == retained.primary_run_id)
-            for arguments in (
-                ("TYPE", key), ("PTTL", key), ("HLEN", key), ("HGETALL", key), ("HSET", key, "schema", "probe"),
-                ("EVALSHA", "0" * 40, "1", key),
-            ):
-                _require(_request(connection, stream, "ACL", "DRYRUN", principal, *arguments) == b"OK")
-            for denied, arguments in (
-                (principal, ("DEL", key)),
-                (principal, ("HSET", key + ":other-purpose", "schema", "probe")),
-                ("account_coord_app", ("HGETALL", key)),
-            ):
-                answer = _request(connection, stream, "ACL", "DRYRUN", denied, *arguments)
-                _require(type(answer) is bytes and answer.startswith(f"User {denied} has no permissions to ".encode()))
+            # The nine commands only exercise DRYRUN. Read each ordered response on the same
+            # authenticated connection between the two exact run-id observations.
+            probes = tuple((principal, arguments) for arguments in allowed) + denied
+            _cap_post_open_socket(connection)
+            connection.sendall(b"".join(
+                _request_frame(("ACL", "DRYRUN", role, *arguments)) for role, arguments in probes
+            ))
+            for _ in allowed:
+                _require(_read_reply(stream, connection) == b"OK")
+            for role, _ in denied:
+                answer = _read_reply(stream, connection)
+                _require(type(answer) is bytes and answer.startswith(f"User {role} has no permissions to ".encode()))
+            post_open_read_seconds(5)
             _require(_read_info(connection, stream)["run_id"] == retained.primary_run_id)
 
     def verify_installed_recovery_exclusion(self, retained, region_key):
