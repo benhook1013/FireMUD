@@ -7,7 +7,7 @@ This section records implementation status, design/code reconciliation, reusable
 - Implementation trackers record current capability implementation and proof status; they do not define product or technical behavior.
 - Design-alignment files record allocation, inventory, review, and application status; they are non-normative coordination artifacts.
 - The AI task prompt library, review checklists, and recurring sweeps provide reusable review material and procedures; they do not create a second backlog or authority surface.
-- AI observations are a short-lived inbox for reusable process, tooling, environment, and design lessons. Testing focus areas record recurring risk families and canonical proof surfaces, not individual bugs or current jobs.
+- Testing focus areas record recurring risk families and canonical proof surfaces, not individual bugs or current jobs.
 - Use [developer workflows](../developer-workflows/README.md) for repeatable contributor procedures. Product, architecture, operations, and user-guide documents remain in their respective owning directories.
 
 ## Current Implementation Status
@@ -24,7 +24,6 @@ Key files include:
 - [**slice-support/**](./slice-support/README.md) – Capability-specific regression notes, instrumentation references, and playtesting support docs.
 - [**player-playtest-checklist.md**](../developer-workflows/player-playtest-checklist.md) – High-level manual player-facing feature verification workflow.
 - [**ai-task-prompt-library/**](./ai-task-prompt-library/) – Reusable prompt material for architecture and implementation review workflows.
-- [**ai-observations.md**](./ai-observations.md) – Append-only inbox for reusable AI process, tooling, environment, and design observations.
 - [**recurring-code-review-sweeps.md**](./recurring-code-review-sweeps.md) – Reusable convergence and safety sweep patterns distilled from recurring review findings.
 - [**review-checklists.md**](./review-checklists.md) – Architecture-review and completion criteria, content-checked by repository validation.
 - [**design-assumptions.md**](./design-assumptions.md) – Product and implementation assumptions that inform planning.

@@ -478,6 +478,38 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
   }
 
   @Test
+  void singleRegionSqlRejectsMissingOrNullReviewedBaseBeforeEffects() throws Exception {
+    var f = fixture();
+    var staged = stage(f, f.region(), "Missing base", 1, 1);
+    var binding = staged.originalOperation().binding();
+    var missing = (tools.jackson.databind.node.ObjectNode) JSON.readTree(binding.canonicalJson());
+    missing.remove("baseCommitId");
+    var explicitNull =
+        (tools.jackson.databind.node.ObjectNode) JSON.readTree(binding.canonicalJson());
+    explicitNull.putNull("baseCommitId");
+    String before = currentFacts(f);
+    for (var changed : List.of(missing, explicitNull)) {
+      assertThatThrownBy(() ->
+              write.execute(status -> {
+                // A vulnerable call must fail the assertion even if a later deferred
+                // commit guard would have refused its incomplete receipt.
+                status.setRollbackOnly();
+                return dsl.fetch(
+                    "SELECT world_store_guarded_existing_region(?::jsonb,?::jsonb,?::jsonb)",
+                    WorldDraftTopologyCommitRepository.ownerBindingJson(
+                        f.graph().plan().ownerBinding()),
+                    changed.toString(),
+                    JSON.writeValueAsString(
+                        WorldDraftExistingRegionCommitRepository.executionRevision(
+                            staged.delta())));
+              }))
+          .isInstanceOf(DataAccessException.class)
+          .hasStackTraceContaining("Unsupported exact authored existing REGION mutation");
+      assertThat(currentFacts(f)).isEqualTo(before);
+    }
+  }
+
+  @Test
   void abortedOperationCannotStoreAndStoredOperationCannotBecomeNoCommit() throws Exception {
     var f = fixture();
     var aborts =

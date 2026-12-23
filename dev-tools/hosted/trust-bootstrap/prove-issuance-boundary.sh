@@ -159,11 +159,11 @@ expect_auth_denied 'legacy preview deployer ClusterIssuer mutation' create clust
 
 # This intentionally overprivileged principal is disposable. It proves that
 # VAP, rather than RBAC, supplies the deny boundary. No token is minted.
-if "${KUBECTL[@]}" -n "$probe_namespace" get serviceaccount "$probe_serviceaccount" --ignore-not-found -o name 2>/dev/null | grep -q .; then
+if [[ -n "$("${KUBECTL[@]}" -n "$probe_namespace" get serviceaccount "$probe_serviceaccount" --ignore-not-found -o name 2>/dev/null)" ]]; then
   fail "temporary proof name already exists: $probe_serviceaccount"
 fi
-if "${KUBECTL[@]}" get clusterrole "$probe_clusterrole" --ignore-not-found -o name 2>/dev/null | grep -q . ||
-   "${KUBECTL[@]}" get clusterrolebinding "$probe_binding" --ignore-not-found -o name 2>/dev/null | grep -q .; then
+if [[ -n "$("${KUBECTL[@]}" get clusterrole "$probe_clusterrole" --ignore-not-found -o name 2>/dev/null)" ||
+   -n "$("${KUBECTL[@]}" get clusterrolebinding "$probe_binding" --ignore-not-found -o name 2>/dev/null)" ]]; then
   fail "temporary proof name already exists: $probe_name"
 fi
 
