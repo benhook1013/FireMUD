@@ -1532,10 +1532,15 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     controlledInstallation = registerControlledInstallation(true, true);
     var fixture = prepareActiveFixtureHold(true);
     var hold = fixture.holds().acquire(fixture.holdRequest(), fixture.lifecycleRequest());
-    var terminal = new GameSessionCanonicalInitialAdmissionOwnerProof(
-        hold, GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
-        1L, 91L, "sha256:" + "d".repeat(64), false,
-        Instant.parse("2026-10-24T01:02:03Z"));
+    var terminal =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            hold,
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            1L,
+            91L,
+            "sha256:" + "d".repeat(64),
+            false,
+            Instant.parse("2026-10-24T01:02:03Z"));
     var holdOwner =
         new WorldCanonicalInitialAdmissionHoldOwner(fixture.holds(), ignored -> terminal);
     assertThat(holdOwner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
@@ -1545,7 +1550,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     var instance = identity.canonicalGameInstanceId();
     var keys = association.worldPrivateKeys();
     var beforeLocation = retainedPlacementRows(instance, "character_location");
-    var beforeOperation = retainedPlacementRows(instance, "world_canonical_initial_player_location_operation");
+    var beforeOperation =
+        retainedPlacementRows(instance, "world_canonical_initial_player_location_operation");
     assertThat(beforeLocation).hasSize(placed ? 1 : 0);
     assertThat(beforeOperation).hasSize(placed ? 1 : 0);
     String locationDigest = placed ? retainedLocationDigest(instance, "UTC") : null;
@@ -1555,101 +1561,185 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       assertThat(retainedLocationDigest(instance, "Pacific/Auckland")).isNotEqualTo(locationDigest);
     }
     String request = UUID.randomUUID().toString();
-    byte[] draining = dsl.fetchSingle("""
-        SELECT convert_to(jsonb_build_object(
-            'schema','firemud.game-session-run-owned-fixture-draining/v1','namespace',?::text,
-            'canonicalTenantId',?::uuid,'canonicalGameInstanceId',?::uuid,
-            'gameSessionTenantId',?::bigint,'gameSessionGameInstanceId',?::bigint,
-            'terminationRequestId',?::text,'status','STOPPING','worldLifecycleEpoch',2,
-            'fixtureProvenanceDigest',?::text)::text,'UTF8')
-        """, identity.targetNamespace(), identity.canonicalTenantId(), instance,
-        association.runOwnedFixture().gameSessionTenantId(),
-        association.runOwnedFixture().gameSessionGameInstanceId(), request,
-        association.runOwnedFixture().fixtureProvenanceDigest()).get(0, byte[].class);
-    assertThat(withCleanupTimeZone("Pacific/Auckland", () -> dsl.fetchSingle(
-        "SELECT status FROM world_begin_run_owned_fixture_termination(?,?::bigint,?::varchar,?)",
-        instance, 2L, request, draining).get(0, String.class))).isEqualTo("TERMINATING");
-    var snapshot = dsl.fetchSingle("""
-        SELECT lifecycle_epoch, registry_revision, artifact_digest,
-          convert_to(jsonb_build_object(
-            'schema','firemud.world-fixture-termination-owner-snapshot/v1',
-            'namespace',target_namespace,'canonicalTenantId',canonical_tenant_id,
-            'canonicalGameInstanceId',canonical_game_instance_id,
-            'playableStateNamespaceId',playable_state_namespace_id,
-            'playableStateScope',playable_state_scope,'lifecycleEpoch',lifecycle_epoch,
-            'terminationRequestId',termination_request_id,'registryRevision',registry_revision,
-            'artifactDigest',artifact_digest,'requiredOwners',required_owners)::text,'UTF8') AS bytes
-        FROM world_runtime_termination_owner_snapshot WHERE canonical_game_instance_id=?
-        """, instance);
+    byte[] draining =
+        dsl.fetchSingle(
+                """
+                SELECT convert_to(jsonb_build_object(
+                    'schema','firemud.game-session-run-owned-fixture-draining/v1','namespace',?::text,
+                    'canonicalTenantId',?::uuid,'canonicalGameInstanceId',?::uuid,
+                    'gameSessionTenantId',?::bigint,'gameSessionGameInstanceId',?::bigint,
+                    'terminationRequestId',?::text,'status','STOPPING','worldLifecycleEpoch',2,
+                    'fixtureProvenanceDigest',?::text)::text,'UTF8')
+                """,
+                identity.targetNamespace(),
+                identity.canonicalTenantId(),
+                instance,
+                association.runOwnedFixture().gameSessionTenantId(),
+                association.runOwnedFixture().gameSessionGameInstanceId(),
+                request,
+                association.runOwnedFixture().fixtureProvenanceDigest())
+            .get(0, byte[].class);
+    assertThat(
+            withCleanupTimeZone(
+                "Pacific/Auckland",
+                () ->
+                    dsl.fetchSingle(
+                            "SELECT status FROM world_begin_run_owned_fixture_termination(?,?::bigint,?::varchar,?)",
+                            instance,
+                            2L,
+                            request,
+                            draining)
+                        .get(0, String.class)))
+        .isEqualTo("TERMINATING");
+    var snapshot =
+        dsl.fetchSingle(
+            """
+            SELECT lifecycle_epoch, registry_revision, artifact_digest,
+              convert_to(jsonb_build_object(
+                'schema','firemud.world-fixture-termination-owner-snapshot/v1',
+                'namespace',target_namespace,'canonicalTenantId',canonical_tenant_id,
+                'canonicalGameInstanceId',canonical_game_instance_id,
+                'playableStateNamespaceId',playable_state_namespace_id,
+                'playableStateScope',playable_state_scope,'lifecycleEpoch',lifecycle_epoch,
+                'terminationRequestId',termination_request_id,'registryRevision',registry_revision,
+                'artifactDigest',artifact_digest,'requiredOwners',required_owners)::text,'UTF8') AS bytes
+            FROM world_runtime_termination_owner_snapshot WHERE canonical_game_instance_id=?
+            """,
+            instance);
     assertThat(snapshot.get("lifecycle_epoch", Long.class)).isEqualTo(3L);
-    var snapshotDigest = "sha256:" + HexFormat.of().formatHex(
-        MessageDigest.getInstance("SHA-256").digest(snapshot.get("bytes", byte[].class)));
+    var snapshotDigest =
+        "sha256:"
+            + HexFormat.of()
+                .formatHex(
+                    MessageDigest.getInstance("SHA-256")
+                        .digest(snapshot.get("bytes", byte[].class)));
     // Substitute the authenticated external Game Session read, then call the actual World
     // owner-local acknowledgement writer. The committed row is required in a separate tx.
-    byte[] gsAcknowledgement = dsl.fetchSingle("""
-        SELECT convert_to(jsonb_build_object('schema','gs-run-owned-first-open-cleanup-ack/v1',
-            'namespace',?::text,'canonicalGameInstanceId',?::uuid,'terminationRequestId',?::text,
-            'worldSnapshotDigest',?::text,'closedPointerId',101,'closedPointerVersion',2,
-            'drainedRuntimeVersion',3,'fixtureProvenanceDigest',?::text)::text,'UTF8')
-        """, identity.targetNamespace(), instance, request, snapshotDigest,
-        association.runOwnedFixture().fixtureProvenanceDigest()).get(0, byte[].class);
-    String gsDigest = "sha256:" + HexFormat.of().formatHex(
-        MessageDigest.getInstance("SHA-256").digest(gsAcknowledgement));
+    byte[] gsAcknowledgement =
+        dsl.fetchSingle(
+                """
+                SELECT convert_to(jsonb_build_object('schema','gs-run-owned-first-open-cleanup-ack/v1',
+                    'namespace',?::text,'canonicalGameInstanceId',?::uuid,'terminationRequestId',?::text,
+                    'worldSnapshotDigest',?::text,'closedPointerId',101,'closedPointerVersion',2,
+                    'drainedRuntimeVersion',3,'fixtureProvenanceDigest',?::text)::text,'UTF8')
+                """,
+                identity.targetNamespace(),
+                instance,
+                request,
+                snapshotDigest,
+                association.runOwnedFixture().fixtureProvenanceDigest())
+            .get(0, byte[].class);
+    String gsDigest =
+        "sha256:"
+            + HexFormat.of()
+                .formatHex(MessageDigest.getInstance("SHA-256").digest(gsAcknowledgement));
     var revision = snapshot.get("registry_revision", Long.class);
     var artifact = snapshot.get("artifact_digest", String.class);
-    assertThat(withCleanupTimeZone("Pacific/Auckland", () -> dsl.fetchSingle("""
-        SELECT evidence_digest FROM world_runtime_record_termination_owner_ack(
-            ?,?::varchar,?,?,?::varchar,?,?::varchar,?,?::varchar,?::varchar,?,?::varchar)
-        """, instance, identity.targetNamespace(), identity.canonicalTenantId(),
-        identity.playableStateNamespaceId(), identity.playableStateScope(), 3L, request,
-        revision, artifact, "game-session-service", gsAcknowledgement, gsDigest)
-        .get(0, String.class))).isEqualTo(gsDigest);
-    String cleanup = """
+    assertThat(
+            withCleanupTimeZone(
+                "Pacific/Auckland",
+                () ->
+                    dsl.fetchSingle(
+                            """
+                            SELECT evidence_digest FROM world_runtime_record_termination_owner_ack(
+                                ?,?::varchar,?,?,?::varchar,?,?::varchar,?,?::varchar,?::varchar,?,?::varchar)
+                            """,
+                            instance,
+                            identity.targetNamespace(),
+                            identity.canonicalTenantId(),
+                            identity.playableStateNamespaceId(),
+                            identity.playableStateScope(),
+                            3L,
+                            request,
+                            revision,
+                            artifact,
+                            "game-session-service",
+                            gsAcknowledgement,
+                            gsDigest)
+                        .get(0, String.class)))
+        .isEqualTo(gsDigest);
+    String cleanup =
+        """
         SELECT evidence_digest,evidence_bytes FROM world_cleanup_run_owned_fixed_preset(
             ?,?::varchar,?,?,?::varchar,?,?::varchar,?,?::varchar,?,?)
         """;
-    Object[] parameters = {instance, identity.targetNamespace(), identity.canonicalTenantId(),
-        identity.playableStateNamespaceId(), identity.playableStateScope(), 3L, request,
-        revision, artifact, association.worldInstanceId(), keys.gameInstanceId()};
-    var acknowledgement = withCleanupTimeZone("Pacific/Auckland", () -> dsl.fetchSingle(cleanup, parameters));
+    Object[] parameters = {
+      instance,
+      identity.targetNamespace(),
+      identity.canonicalTenantId(),
+      identity.playableStateNamespaceId(),
+      identity.playableStateScope(),
+      3L,
+      request,
+      revision,
+      artifact,
+      association.worldInstanceId(),
+      keys.gameInstanceId()
+    };
+    var acknowledgement =
+        withCleanupTimeZone("Pacific/Auckland", () -> dsl.fetchSingle(cleanup, parameters));
     byte[] exact = acknowledgement.get("evidence_bytes", byte[].class);
     String digest = acknowledgement.get("evidence_digest", String.class);
-    assertThat(digest).isEqualTo("sha256:" + HexFormat.of().formatHex(
-        MessageDigest.getInstance("SHA-256").digest(exact)));
+    assertThat(digest)
+        .isEqualTo(
+            "sha256:"
+                + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(exact)));
     var body = objectMapper.readTree(exact);
-    assertThat(body.path("schema").asText()).isEqualTo("world-run-owned-fixed-preset-cleanup-ack/v2");
+    assertThat(body.path("schema").asText())
+        .isEqualTo("world-run-owned-fixed-preset-cleanup-ack/v2");
     var disposition = body.path("characterLocation");
     if (placed) {
-      assertThat(disposition.path("disposition").asText()).isEqualTo("RETAINED_FENCED_INITIAL_LOCATION");
-      assertThat(disposition.path("operationId").asText()).isEqualTo(placement.request().operationId().toString());
-      assertThat(disposition.path("requestDigest").asText()).isEqualTo(placement.request().requestDigest());
-      assertThat(disposition.path("resultDigest").asText()).isEqualTo("sha256:" + HexFormat.of().formatHex(
-          MessageDigest.getInstance("SHA-256").digest(placement.applied().resultBytes())));
+      assertThat(disposition.path("disposition").asText())
+          .isEqualTo("RETAINED_FENCED_INITIAL_LOCATION");
+      assertThat(disposition.path("operationId").asText())
+          .isEqualTo(placement.request().operationId().toString());
+      assertThat(disposition.path("requestDigest").asText())
+          .isEqualTo(placement.request().requestDigest());
+      assertThat(disposition.path("resultDigest").asText())
+          .isEqualTo(
+              "sha256:"
+                  + HexFormat.of()
+                      .formatHex(
+                          MessageDigest.getInstance("SHA-256")
+                              .digest(placement.applied().resultBytes())));
       assertThat(disposition.path("locationRowDigest").asText()).isEqualTo(locationDigest);
       assertThat(disposition.size()).isEqualTo(5);
     } else {
       assertThat(disposition.path("disposition").asText()).isEqualTo("ABSENT");
       assertThat(disposition.size()).isEqualTo(1);
     }
-    var committed = dsl.fetchSingle("""
-        SELECT evidence_digest,evidence_bytes FROM world_runtime_termination_owner_ack
-        WHERE canonical_game_instance_id=? AND owner_id='world-management-service'
-        """, instance);
+    var committed =
+        dsl.fetchSingle(
+            """
+            SELECT evidence_digest,evidence_bytes FROM world_runtime_termination_owner_ack
+            WHERE canonical_game_instance_id=? AND owner_id='world-management-service'
+            """,
+            instance);
     assertThat(committed.get("evidence_digest", String.class)).isEqualTo(digest);
     assertThat(committed.get("evidence_bytes", byte[].class)).containsExactly(exact);
-    var replay = withCleanupTimeZone("America/New_York", () -> dsl.fetchSingle(cleanup, parameters));
+    var replay =
+        withCleanupTimeZone("America/New_York", () -> dsl.fetchSingle(cleanup, parameters));
     assertThat(replay.get("evidence_digest", String.class)).isEqualTo(digest);
     assertThat(replay.get("evidence_bytes", byte[].class)).containsExactly(exact);
-    for (String relation : List.of("region_instance", "zone_instance", "room_instance", "room_instance_exit")) {
-      assertThat(scalarLong("SELECT count(*) FROM " + relation + " WHERE tenant_id=? AND game_instance_id=?",
-          keys.tenantId(), keys.gameInstanceId())).as(relation).isZero();
+    for (String relation :
+        List.of("region_instance", "zone_instance", "room_instance", "room_instance_exit")) {
+      assertThat(
+              scalarLong(
+                  "SELECT count(*) FROM " + relation + " WHERE tenant_id=? AND game_instance_id=?",
+                  keys.tenantId(),
+                  keys.gameInstanceId()))
+          .as(relation)
+          .isZero();
     }
     assertThat(retainedPlacementRows(instance, "character_location")).isEqualTo(beforeLocation);
     assertThat(retainedPlacementRows(instance, "world_canonical_initial_player_location_operation"))
         .isEqualTo(beforeOperation);
     assertThat(scalarLong("SELECT count(*) FROM world_fixture_topology_delete_execution")).isZero();
-    assertThat(scalarLong("SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id=?",
-        instance)).isEqualTo(2);
+    assertThat(
+            scalarLong(
+                "SELECT count(*) FROM world_runtime_termination_owner_ack WHERE canonical_game_instance_id=?",
+                instance))
+        .isEqualTo(2);
   }
 
   private <T> T withCleanupTimeZone(String zone, Supplier<T> action) {
@@ -1657,26 +1747,40 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     return transaction.execute(ignored -> {
       dsl.fetchSingle("SELECT set_config('TimeZone',?,true)", zone);
-      assertThat(dsl.fetchSingle("SELECT current_setting('TimeZone')").get(0, String.class)).isEqualTo(zone);
+      assertThat(dsl.fetchSingle("SELECT current_setting('TimeZone')").get(0, String.class))
+          .isEqualTo(zone);
       T result = action.get();
-      assertThat(dsl.fetchSingle("SELECT current_setting('TimeZone')").get(0, String.class)).isEqualTo(zone);
+      assertThat(dsl.fetchSingle("SELECT current_setting('TimeZone')").get(0, String.class))
+          .isEqualTo(zone);
       return result;
     });
   }
 
   private String retainedLocationDigest(UUID instance, String zone) {
-    return withCleanupTimeZone(zone, () -> dsl.fetchSingle("""
-        SELECT 'sha256:' || encode(sha256(convert_to(to_jsonb(l)::text,'UTF8')),'hex')
-        FROM character_location l WHERE canonical_game_instance_id=?
-        """, instance).get(0, String.class));
+    return withCleanupTimeZone(
+        zone,
+        () ->
+            dsl.fetchSingle(
+                    """
+                    SELECT 'sha256:' || encode(sha256(convert_to(to_jsonb(l)::text,'UTF8')),'hex')
+                    FROM character_location l WHERE canonical_game_instance_id=?
+                    """,
+                    instance)
+                .get(0, String.class));
   }
 
   private List<String> retainedPlacementRows(UUID instance, String relation) {
     assertThat(List.of("character_location", "world_canonical_initial_player_location_operation"))
         .contains(relation);
-    return withCleanupTimeZone("UTC", () -> dsl.fetch(
-        "SELECT to_jsonb(r)::text FROM " + relation + " r WHERE canonical_game_instance_id=? ORDER BY 1",
-        instance).getValues(0, String.class));
+    return withCleanupTimeZone(
+        "UTC",
+        () ->
+            dsl.fetch(
+                    "SELECT to_jsonb(r)::text FROM "
+                        + relation
+                        + " r WHERE canonical_game_instance_id=? ORDER BY 1",
+                    instance)
+                .getValues(0, String.class));
   }
 
   @Test
@@ -2121,7 +2225,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
   private FixturePlacement applyFixturePlacement(
       PreparedFixtureHold fixture,
       WorldCanonicalInitialAdmissionHold.HoldIdentity hold,
-      GameSessionCanonicalInitialAdmissionOwnerProof terminal) throws Exception {
+      GameSessionCanonicalInitialAdmissionOwnerProof terminal)
+      throws Exception {
     var request = fixture.holdRequest();
     var topology =
         ownerTransaction()
@@ -2301,7 +2406,8 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     return prepareActiveFixtureHold(false);
   }
 
-  private PreparedFixtureHold prepareActiveFixtureHold(boolean installedFirstOpen) throws Exception {
+  private PreparedFixtureHold prepareActiveFixtureHold(boolean installedFirstOpen)
+      throws Exception {
     var evidence = controlledEvidence();
     var service = nativeService(evidence);
     assertThat(prepareWithInstallation(service, evidence).status()).isEqualTo("PREPARING");
@@ -3418,7 +3524,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     artifact.put("artifactId", UUID.randomUUID().toString());
     artifact.put("installationId", UUID.randomUUID().toString());
     artifact.put("environment", "local-dev");
-    artifact.put("generation", controlledKindShape ? "firemud-play-abcdef12" : "synthetic-fixture-installation-v1");
+    artifact.put(
+        "generation",
+        controlledKindShape ? "firemud-play-abcdef12" : "synthetic-fixture-installation-v1");
     artifact.put("clusterUid", "synthetic-cluster");
     artifact.put("namespaceUid", "synthetic-namespace");
     artifact.put("namespace", "dev");
@@ -3426,7 +3534,11 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     artifact.put("renderedManifestDigest", "sha256:" + "a".repeat(64));
     artifact.put("declarationsDigest", "sha256:" + "b".repeat(64));
     var executor = artifact.putObject("executor");
-    executor.put("identity", controlledKindShape ? "local-kind-fixture-owner/v1" : "synthetic-world-fixed-preset-fixture/v1");
+    executor.put(
+        "identity",
+        controlledKindShape
+            ? "local-kind-fixture-owner/v1"
+            : "synthetic-world-fixed-preset-fixture/v1");
     executor.put("versionDigest", "sha256:" + "c".repeat(64));
     var bindings = artifact.putObject("inputBindings");
     for (String category :
@@ -3456,8 +3568,12 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       gsSource.put("epoch", "1");
       gsSource.put("digest", "sha256:" + "f".repeat(64));
       var gsFamilies = gs.putArray("families");
-      for (String name : List.of("game_instances", "game_session_canonical_realm_catalog",
-          "gameplay_admission_pointer", "gameplay_tenant_shared_playable_state_namespace")) {
+      for (String name :
+          List.of(
+              "game_instances",
+              "game_session_canonical_realm_catalog",
+              "gameplay_admission_pointer",
+              "gameplay_tenant_shared_playable_state_namespace")) {
         var family = gsFamilies.addObject();
         family.put("familyId", name);
         family.put("catalogSourceId", "controlled-gs-sql");
