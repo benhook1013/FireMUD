@@ -70,12 +70,14 @@ class CanonicalMovementCommandLifecycleTest {
   void absentCommandAndInconsistentProgressRefuseBeforeAnyUpdate() {
     var absent = new Harness(null, null, null, null, null, null);
     assertThatThrownBy(() ->
-            CanonicalMovementCommandLifecycle.markStaged(absent.tx, owner(7, TOKEN), batch(State.STAGED)))
+            CanonicalMovementCommandLifecycle.markStaged(
+                absent.tx, owner(7, TOKEN), batch(State.STAGED)))
         .isInstanceOf(IllegalStateException.class);
     assertThat(absent.calls).hasSize(1);
     var unstaged = new Harness("ACCEPTED", "PENDING", null, null, null, COMMITTED);
     assertThatThrownBy(() ->
-            CanonicalMovementCommandLifecycle.markApplied(unstaged.tx, owner(7, TOKEN), batch(State.COMMITTED)))
+            CanonicalMovementCommandLifecycle.markApplied(
+                unstaged.tx, owner(7, TOKEN), batch(State.COMMITTED)))
         .isInstanceOf(IllegalStateException.class);
     assertThat(unstaged.calls).hasSize(1);
     var conflictingTerminal =
@@ -92,8 +94,16 @@ class CanonicalMovementCommandLifecycleTest {
   }
 
   private static Batch batch(State state) {
-    return new Batch(BATCH, 3L, 7L, TOKEN, EFFECT, DIGEST,
-        new CommandRef(13L, TRANSITION, FINAL_SHA), state, false);
+    return new Batch(
+        BATCH,
+        3L,
+        7L,
+        TOKEN,
+        EFFECT,
+        DIGEST,
+        new CommandRef(13L, TRANSITION, FINAL_SHA),
+        state,
+        false);
   }
 
   @SuppressWarnings("resource")
@@ -101,8 +111,13 @@ class CanonicalMovementCommandLifecycleTest {
     private final List<MockExecuteContext> calls = new ArrayList<>();
     private final DSLContext tx;
 
-    Harness(String outcome, String result, LocalDateTime staged, LocalDateTime completed,
-        LocalDateTime lastAttempt, LocalDateTime committed) {
+    Harness(
+        String outcome,
+        String result,
+        LocalDateTime staged,
+        LocalDateTime completed,
+        LocalDateTime lastAttempt,
+        LocalDateTime committed) {
       var fields = DSL.using(SQLDialect.POSTGRES);
       var executionOutcome = DSL.field("execution_outcome", String.class);
       var gameplayResult = DSL.field("gameplay_result", String.class);
@@ -110,21 +125,36 @@ class CanonicalMovementCommandLifecycleTest {
       var completedAt = DSL.field("completed_at", LocalDateTime.class);
       var lastAttemptAt = DSL.field("last_attempt_at", LocalDateTime.class);
       var batchCommittedAt = DSL.field("batch_committed_at", LocalDateTime.class);
-      var rows = fields.newResult(executionOutcome, gameplayResult, stagedAt, completedAt,
-          lastAttemptAt, batchCommittedAt);
+      var rows =
+          fields.newResult(
+              executionOutcome,
+              gameplayResult,
+              stagedAt,
+              completedAt,
+              lastAttemptAt,
+              batchCommittedAt);
       if (outcome != null) {
-        var row = fields.newRecord(executionOutcome, gameplayResult, stagedAt, completedAt,
-            lastAttemptAt, batchCommittedAt);
+        var row =
+            fields.newRecord(
+                executionOutcome,
+                gameplayResult,
+                stagedAt,
+                completedAt,
+                lastAttemptAt,
+                batchCommittedAt);
         row.values(outcome, result, staged, completed, lastAttempt, committed);
         rows.add(row);
       }
-      tx = DSL.using(new MockConnection(context -> {
-        calls.add(context);
-        if (context.sql().contains("SELECT c.execution_outcome")) {
-          return new MockResult[] {new MockResult(rows.size(), rows)};
-        }
-        return new MockResult[] {new MockResult(1, null)};
-      }), SQLDialect.POSTGRES);
+      tx =
+          DSL.using(
+              new MockConnection(context -> {
+                calls.add(context);
+                if (context.sql().contains("SELECT c.execution_outcome")) {
+                  return new MockResult[] {new MockResult(rows.size(), rows)};
+                }
+                return new MockResult[] {new MockResult(1, null)};
+              }),
+              SQLDialect.POSTGRES);
     }
   }
 }

@@ -646,99 +646,156 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
       UUID initialization = UUID.randomUUID();
       String preparationDigest = "c".repeat(64);
       byte[] meta =
-          ascii(CanonicalGameplayRegionRedisKeys.meta(
-              source.tenantId(), source.gameInstanceId(), source.regionId()));
+          ascii(
+              CanonicalGameplayRegionRedisKeys.meta(
+                  source.tenantId(), source.gameInstanceId(), source.regionId()));
       byte[] pending =
-          ascii(CanonicalGameplayRegionRedisKeys.pendingMovement(
-              source.tenantId(), source.gameInstanceId(), source.regionId()));
-      redis.admin().hset(meta, ascii("first_timeline_operation_id"), ascii(initialization.toString()));
+          ascii(
+              CanonicalGameplayRegionRedisKeys.pendingMovement(
+                  source.tenantId(), source.gameInstanceId(), source.regionId()));
+      redis
+          .admin()
+          .hset(meta, ascii("first_timeline_operation_id"), ascii(initialization.toString()));
       redis.admin().hset(meta, ascii("first_timeline_source_digest"), ascii(preparationDigest));
       var first = owner.acquire(source, 7L, Duration.ofMinutes(1), identity("movement-first"));
       Clock clock = Clock.systemUTC();
       var bounded = owner.forHandoffDeadline(clock, clock.millis() + 30_000L);
       var status = movementStatus(source, first, 11L, -1L, null);
-      var empty = new CanonicalMovementBatchRepository.Snapshot(movementOwner(status), -1L, null, null, null);
-      assertThat(bounded.readMovementPending(first, status, initialization, preparationDigest, empty))
+      var empty =
+          new CanonicalMovementBatchRepository.Snapshot(
+              movementOwner(status), -1L, null, null, null);
+      assertThat(
+              bounded.readMovementPending(first, status, initialization, preparationDigest, empty))
           .isEqualTo(CanonicalGameplayRegionLeaseRedisOwner.PendingObservation.ABSENT);
-      var batch = new CanonicalMovementBatchRepository.Batch(
-          UUID.randomUUID(), 0L, 11L, first.tokenCorrelation(), UUID.randomUUID(),
-          "sha256:" + "d".repeat(64),
-          new CanonicalMovementBatchRepository.CommandRef(1L, UUID.randomUUID(), "e".repeat(64)),
-          CanonicalMovementBatchRepository.State.PREPARED, false);
-      var prepared = new CanonicalMovementBatchRepository.Snapshot(movementOwner(status), -1L, null, batch, null);
-      assertThat(bounded.stageMovementPending(
-          first, status, initialization, preparationDigest, prepared))
+      var batch =
+          new CanonicalMovementBatchRepository.Batch(
+              UUID.randomUUID(),
+              0L,
+              11L,
+              first.tokenCorrelation(),
+              UUID.randomUUID(),
+              "sha256:" + "d".repeat(64),
+              new CanonicalMovementBatchRepository.CommandRef(
+                  1L, UUID.randomUUID(), "e".repeat(64)),
+              CanonicalMovementBatchRepository.State.PREPARED,
+              false);
+      var prepared =
+          new CanonicalMovementBatchRepository.Snapshot(
+              movementOwner(status), -1L, null, batch, null);
+      assertThat(
+              bounded.stageMovementPending(
+                  first, status, initialization, preparationDigest, prepared))
           .isEqualTo(CanonicalGameplayRegionLeaseRedisOwner.PendingObservation.STAGED);
       assertThat(redis.admin().hlen(pending)).isEqualTo(9L);
       assertThat(redis.admin().pttl(pending)).isEqualTo(-1L);
       assertThat(redis.admin().hget(pending, ascii("effect_id")))
           .containsExactly(ascii(batch.effectId().toString()));
-      assertThat(bounded.stageMovementPending(
-          first, status, initialization, preparationDigest, prepared))
+      assertThat(
+              bounded.stageMovementPending(
+                  first, status, initialization, preparationDigest, prepared))
           .isEqualTo(CanonicalGameplayRegionLeaseRedisOwner.PendingObservation.STAGED);
-      assertThatThrownBy(() -> bounded.readMovementPending(
-          first, status, initialization, preparationDigest, empty))
+      assertThatThrownBy(() ->
+              bounded.readMovementPending(first, status, initialization, preparationDigest, empty))
           .isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> bounded.cleanupCommittedMovement(
-          first, status, initialization, preparationDigest, prepared))
+      assertThatThrownBy(() ->
+              bounded.cleanupCommittedMovement(
+                  first, status, initialization, preparationDigest, prepared))
           .isInstanceOf(IllegalStateException.class);
 
-      // Replacing the private lease forbids all old-grant operations; pending identity stays original.
+      // Replacing the private lease forbids all old-grant operations; pending identity stays
+      // original.
       redis.admin().pexpire(ascii(first.key()), 0L);
       var successor = owner.acquire(source, 7L, Duration.ofMinutes(1), identity("movement-next"));
       var nextStatus = movementStatus(source, successor, 12L, 0L, batch.batchId());
-      var committed = new CanonicalMovementBatchRepository.Batch(
-          batch.batchId(), batch.tickId(), batch.originalFence(), batch.originalTokenCorrelation(),
-          batch.effectId(), batch.requestDigest(), batch.command(),
-          CanonicalMovementBatchRepository.State.COMMITTED, false);
+      var committed =
+          new CanonicalMovementBatchRepository.Batch(
+              batch.batchId(),
+              batch.tickId(),
+              batch.originalFence(),
+              batch.originalTokenCorrelation(),
+              batch.effectId(),
+              batch.requestDigest(),
+              batch.command(),
+              CanonicalMovementBatchRepository.State.COMMITTED,
+              false);
       var committedSnapshot =
           new CanonicalMovementBatchRepository.Snapshot(
               movementOwner(nextStatus), 0L, batch.batchId(), committed, committed);
-      assertThatThrownBy(() -> bounded.cleanupCommittedMovement(
-          first, movementStatus(source, first, 11L, 0L, batch.batchId()), initialization,
-          preparationDigest, new CanonicalMovementBatchRepository.Snapshot(
-              movementOwner(movementStatus(source, first, 11L, 0L, batch.batchId())),
-              0L, batch.batchId(), committed, committed))).isInstanceOf(IllegalStateException.class);
-      assertThat(bounded.readMovementPending(
-          successor, nextStatus, initialization, preparationDigest, committedSnapshot))
+      assertThatThrownBy(() ->
+              bounded.cleanupCommittedMovement(
+                  first,
+                  movementStatus(source, first, 11L, 0L, batch.batchId()),
+                  initialization,
+                  preparationDigest,
+                  new CanonicalMovementBatchRepository.Snapshot(
+                      movementOwner(movementStatus(source, first, 11L, 0L, batch.batchId())),
+                      0L,
+                      batch.batchId(),
+                      committed,
+                      committed)))
+          .isInstanceOf(IllegalStateException.class);
+      assertThat(
+              bounded.readMovementPending(
+                  successor, nextStatus, initialization, preparationDigest, committedSnapshot))
           .isEqualTo(CanonicalGameplayRegionLeaseRedisOwner.PendingObservation.STAGED);
       redis.admin().hset(pending, ascii("request_digest"), ascii("sha256:" + "f".repeat(64)));
-      assertThatThrownBy(() -> bounded.cleanupCommittedMovement(
-          successor, nextStatus, initialization, preparationDigest, committedSnapshot))
+      assertThatThrownBy(() ->
+              bounded.cleanupCommittedMovement(
+                  successor, nextStatus, initialization, preparationDigest, committedSnapshot))
           .isInstanceOf(IllegalStateException.class);
       redis.admin().hset(pending, ascii("request_digest"), ascii(batch.requestDigest()));
-      assertThat(bounded.cleanupCommittedMovement(
-          successor, nextStatus, initialization, preparationDigest, committedSnapshot))
+      assertThat(
+              bounded.cleanupCommittedMovement(
+                  successor, nextStatus, initialization, preparationDigest, committedSnapshot))
           .isEqualTo(CanonicalGameplayRegionLeaseRedisOwner.PendingObservation.APPLIED);
       assertThat(redis.admin().type(pending)).isEqualTo("none");
       assertThat(redis.admin().hget(meta, ascii("current_tick_state")))
           .containsExactly(ascii("APPLIED"));
       byte[] terminal = redis.admin().hget(meta, ascii("current_tick_terminal_at_ms"));
       assertThat(terminal).isNotEmpty();
-      assertThat(bounded.cleanupCommittedMovement(
-          successor, nextStatus, initialization, preparationDigest, committedSnapshot))
+      assertThat(
+              bounded.cleanupCommittedMovement(
+                  successor, nextStatus, initialization, preparationDigest, committedSnapshot))
           .isEqualTo(CanonicalGameplayRegionLeaseRedisOwner.PendingObservation.APPLIED);
       assertThat(redis.admin().hget(meta, ascii("current_tick_terminal_at_ms")))
           .containsExactly(terminal);
-      var cleared = new CanonicalMovementBatchRepository.Batch(
-          committed.batchId(), committed.tickId(), committed.originalFence(),
-          committed.originalTokenCorrelation(), committed.effectId(), committed.requestDigest(),
-          committed.command(), committed.state(), true);
-      assertThat(bounded.readMovementPending(
-          successor, nextStatus, initialization, preparationDigest,
-          new CanonicalMovementBatchRepository.Snapshot(
-              movementOwner(nextStatus), 0L, batch.batchId(), null, cleared)))
+      var cleared =
+          new CanonicalMovementBatchRepository.Batch(
+              committed.batchId(),
+              committed.tickId(),
+              committed.originalFence(),
+              committed.originalTokenCorrelation(),
+              committed.effectId(),
+              committed.requestDigest(),
+              committed.command(),
+              committed.state(),
+              true);
+      assertThat(
+              bounded.readMovementPending(
+                  successor,
+                  nextStatus,
+                  initialization,
+                  preparationDigest,
+                  new CanonicalMovementBatchRepository.Snapshot(
+                      movementOwner(nextStatus), 0L, batch.batchId(), null, cleared)))
           .isEqualTo(CanonicalGameplayRegionLeaseRedisOwner.PendingObservation.ABSENT);
-      redis.admin().hset(meta, ascii("current_tick_request_digest"), ascii("sha256:" + "f".repeat(64)));
-      assertThatThrownBy(() -> bounded.readMovementPending(
-          successor, nextStatus, initialization, preparationDigest,
-          new CanonicalMovementBatchRepository.Snapshot(
-              movementOwner(nextStatus), 0L, batch.batchId(), null, cleared)))
+      redis
+          .admin()
+          .hset(meta, ascii("current_tick_request_digest"), ascii("sha256:" + "f".repeat(64)));
+      assertThatThrownBy(() ->
+              bounded.readMovementPending(
+                  successor,
+                  nextStatus,
+                  initialization,
+                  preparationDigest,
+                  new CanonicalMovementBatchRepository.Snapshot(
+                      movementOwner(nextStatus), 0L, batch.batchId(), null, cleared)))
           .isInstanceOf(IllegalStateException.class);
       redis.admin().hset(meta, ascii("current_tick_request_digest"), ascii(batch.requestDigest()));
       redis.admin().hdel(meta, ascii("current_tick_effect_id"));
-      assertThatThrownBy(() -> bounded.readMovementPending(
-          successor, nextStatus, initialization, preparationDigest, committedSnapshot))
+      assertThatThrownBy(() ->
+              bounded.readMovementPending(
+                  successor, nextStatus, initialization, preparationDigest, committedSnapshot))
           .isInstanceOf(IllegalStateException.class);
     }
   }
@@ -746,23 +803,44 @@ class CanonicalGameplayRegionLeaseRedisOwnerIntegrationTest {
   private static CanonicalMovementBatchRepository.Owner movementOwner(
       CanonicalGameplayRegionRuntimeStatus status) {
     return new CanonicalMovementBatchRepository.Owner(
-        status.tenantId(), status.gameInstanceId(), status.regionId(), status.regionEpoch(),
-        status.executorFence().longValueExact(), status.leaseTokenCorrelation(),
-        status.ownerService(), status.ownerInstanceId());
+        status.tenantId(),
+        status.gameInstanceId(),
+        status.regionId(),
+        status.regionEpoch(),
+        status.executorFence().longValueExact(),
+        status.leaseTokenCorrelation(),
+        status.ownerService(),
+        status.ownerInstanceId());
   }
 
   private static CanonicalGameplayRegionRuntimeStatus movementStatus(
       CanonicalGameplayRegionRuntimeStatusRepository.Source source,
       CanonicalGameplayRegionLeaseRedisOwner.LeaseGrant grant,
-      long fence, long tick, UUID batch) {
+      long fence,
+      long tick,
+      UUID batch) {
     return new CanonicalGameplayRegionRuntimeStatus(
-        source.tenantId(), source.gameInstanceId(), source.canonicalRegionId(), source.regionId(),
+        source.tenantId(),
+        source.gameInstanceId(),
+        source.canonicalRegionId(),
+        source.regionId(),
         CanonicalGameplayRegionRedisKeys.tenantRegionTag(
             source.tenantId(), source.gameInstanceId(), source.regionId()),
-        source.lifecycleEpoch(), source.lifecycleRowVersion(), source.lifecycleRequest(),
-        source.captureId(), source.graphSha256(), source.preparationInputDigest(), 7L,
-        BigInteger.valueOf(fence), grant.tokenCorrelation(), grant.ownerService(),
-        grant.ownerInstanceId(), false, batch == null ? null : batch.toString(), tick, Instant.now());
+        source.lifecycleEpoch(),
+        source.lifecycleRowVersion(),
+        source.lifecycleRequest(),
+        source.captureId(),
+        source.graphSha256(),
+        source.preparationInputDigest(),
+        7L,
+        BigInteger.valueOf(fence),
+        grant.tokenCorrelation(),
+        grant.ownerService(),
+        grant.ownerInstanceId(),
+        false,
+        batch == null ? null : batch.toString(),
+        tick,
+        Instant.now());
   }
 
   private static byte[] ascii(String value) {

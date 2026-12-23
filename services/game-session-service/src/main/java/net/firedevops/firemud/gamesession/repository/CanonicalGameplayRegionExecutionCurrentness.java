@@ -14,7 +14,11 @@ import net.firedevops.firemud.gamesession.service.CanonicalRegionBootstrapAssign
 final class CanonicalGameplayRegionExecutionCurrentness {
   private CanonicalGameplayRegionExecutionCurrentness() {}
 
-  enum Phase { READ, STAGE, CLEANUP }
+  enum Phase {
+    READ,
+    STAGE,
+    CLEANUP
+  }
 
   /** Exact SQL/Redis/SQL observation, scoped by the current genuine installation. */
   record Ledger(Owner owner, Snapshot snapshot, PendingObservation pending) {
@@ -49,9 +53,12 @@ final class CanonicalGameplayRegionExecutionCurrentness {
 
     void requireDispatch(Batch batch, RetainedMove move) {
       requireSameActive(batch);
-      if (batch.state() != State.STAGED || !batch.matches(owner)
-          || pending != PendingObservation.STAGED || move.root().applied()
-          || !owner.matches(move.plan()) || owner.executorFence() != move.plan().executorFence()
+      if (batch.state() != State.STAGED
+          || !batch.matches(owner)
+          || pending != PendingObservation.STAGED
+          || move.root().applied()
+          || !owner.matches(move.plan())
+          || owner.executorFence() != move.plan().executorFence()
           || !batch.effectId().equals(move.root().effectId())
           || !batch.requestDigest().equals(move.root().requestDigest())
           || !batch.requestDigest().equals(move.plan().digest())) throw mismatch();

@@ -108,12 +108,29 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
   private static final String MOVEMENT_SCHEMA = "gs_region_movement_pending/v1";
   private static final List<String> MOVEMENT_ARGUMENTS =
       List.of(
-          "schema", "action", "token", "expectedRegionEpoch", "currentFence",
-          "currentTokenCorrelation", "initializationOperationId", "preparationDigest",
-          "lastCommittedTickId", "lastCommittedBatchId", "durablePhase", "batchId", "tickId",
-          "originalFence", "originalTokenCorrelation", "effectId", "requestDigest",
-          "effectCount", "lastCommittedOriginalFence", "lastCommittedOriginalTokenCorrelation",
-          "lastCommittedEffectId", "lastCommittedRequestDigest", "lastCommittedEffectCount",
+          "schema",
+          "action",
+          "token",
+          "expectedRegionEpoch",
+          "currentFence",
+          "currentTokenCorrelation",
+          "initializationOperationId",
+          "preparationDigest",
+          "lastCommittedTickId",
+          "lastCommittedBatchId",
+          "durablePhase",
+          "batchId",
+          "tickId",
+          "originalFence",
+          "originalTokenCorrelation",
+          "effectId",
+          "requestDigest",
+          "effectCount",
+          "lastCommittedOriginalFence",
+          "lastCommittedOriginalTokenCorrelation",
+          "lastCommittedEffectId",
+          "lastCommittedRequestDigest",
+          "lastCommittedEffectCount",
           "absoluteDeadlineMillis");
   private static final List<RedisScriptDescriptor.KeySpec> MOVEMENT_KEYS =
       List.of(
@@ -1090,9 +1107,14 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       CanonicalMovementBatchRepository.Snapshot snapshot) {
     requireNoAmbientTransaction();
     // Use the caller's frozen operation budget. Do not make a new per-stage deadline.
-    if (handoffClock == null || grant == null || status == null || snapshot == null
-        || initializationOperationId == null || preparationDigest == null
-        || !preparationDigest.matches("[0-9a-f]{64}") || status.runOwnedFixture()) {
+    if (handoffClock == null
+        || grant == null
+        || status == null
+        || snapshot == null
+        || initializationOperationId == null
+        || preparationDigest == null
+        || !preparationDigest.matches("[0-9a-f]{64}")
+        || status.runOwnedFixture()) {
       throw unavailable();
     }
     requireMovementGrantBackedStatus(grant, status);
@@ -1132,15 +1154,20 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     var active = snapshot.active();
     if (floor != null
         && floor.cleared()
-            != (active == null || active.state() != CanonicalMovementBatchRepository.State.COMMITTED)) {
+            != (active == null
+                || active.state() != CanonicalMovementBatchRepository.State.COMMITTED)) {
       throw unavailable();
     }
     if (active == null) {
       if (!"READ".equals(action)) throw unavailable();
     } else {
-      if (active.cleared() || active.batchId() == null || active.effectId() == null
-          || active.state() == null || active.originalFence() <= 0
-          || active.originalTokenCorrelation() == null || active.requestDigest() == null
+      if (active.cleared()
+          || active.batchId() == null
+          || active.effectId() == null
+          || active.state() == null
+          || active.originalFence() <= 0
+          || active.originalTokenCorrelation() == null
+          || active.requestDigest() == null
           || active.tickId() < 0) throw unavailable();
       int comparison = status.executorFence().compareTo(BigInteger.valueOf(active.originalFence()));
       if (comparison < 0
@@ -1156,17 +1183,25 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
     RedisScriptDescriptor descriptor = requireMovementDescriptor();
     byte[][] keys = {
       ascii(grant.key()),
-      ascii(CanonicalGameplayRegionRedisKeys.meta(
-          grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId())),
-      ascii(CanonicalGameplayRegionRedisKeys.pendingMovement(
-          grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
+      ascii(
+          CanonicalGameplayRegionRedisKeys.meta(
+              grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId())),
+      ascii(
+          CanonicalGameplayRegionRedisKeys.pendingMovement(
+              grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
     };
     byte[][] arguments = {
-      ascii(MOVEMENT_SCHEMA), ascii(action), ascii(grant.token),
-      ascii(Long.toString(grant.regionEpoch)), ascii(status.executorFence().toString()),
-      ascii(grant.tokenCorrelation()), ascii(initializationOperationId.toString()),
-      ascii(preparationDigest), ascii(Long.toString(snapshot.lastCommittedTickId())),
-      ascii(floorBatch), ascii(active == null ? "NONE" : active.state().name()),
+      ascii(MOVEMENT_SCHEMA),
+      ascii(action),
+      ascii(grant.token),
+      ascii(Long.toString(grant.regionEpoch)),
+      ascii(status.executorFence().toString()),
+      ascii(grant.tokenCorrelation()),
+      ascii(initializationOperationId.toString()),
+      ascii(preparationDigest),
+      ascii(Long.toString(snapshot.lastCommittedTickId())),
+      ascii(floorBatch),
+      ascii(active == null ? "NONE" : active.state().name()),
       ascii(active == null ? "" : active.batchId().toString()),
       ascii(active == null ? "" : Long.toString(active.tickId())),
       ascii(active == null ? "" : Long.toString(active.originalFence())),
@@ -1178,14 +1213,15 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
       ascii(floor == null ? "" : floor.originalTokenCorrelation()),
       ascii(floor == null ? "" : floor.effectId().toString()),
       ascii(floor == null ? "" : floor.requestDigest()),
-      ascii(floor == null ? "" : "1"), ascii("0")
+      ascii(floor == null ? "" : "1"),
+      ascii("0")
     };
     long result = executeInteger(scriptSource(descriptor), keys, arguments, true);
     if (result == 1L && "READ".equals(action)) return PendingObservation.ABSENT;
-    if ((result == 2L && !"CLEANUP".equals(action))
-        || (result == 4L && "STAGE".equals(action))) return PendingObservation.STAGED;
-    if ((result == 3L && !"STAGE".equals(action))
-        || (result == 5L && "CLEANUP".equals(action))) return PendingObservation.APPLIED;
+    if ((result == 2L && !"CLEANUP".equals(action)) || (result == 4L && "STAGE".equals(action)))
+      return PendingObservation.STAGED;
+    if ((result == 3L && !"STAGE".equals(action)) || (result == 5L && "CLEANUP".equals(action)))
+      return PendingObservation.APPLIED;
     throw unavailable();
   }
 
@@ -1202,9 +1238,13 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
         || !Objects.equals(status.captureId(), grant.source.captureId())
         || !Objects.equals(status.graphSha256(), grant.source.graphSha256())
         || !status.preparationInputDigest().equals(grant.source.preparationInputDigest())
-        || !status.tenantRegionTag().equals(
-            CanonicalGameplayRegionRedisKeys.tenantRegionTag(
-                grant.source.tenantId(), grant.source.gameInstanceId(), grant.source.regionId()))
+        || !status
+            .tenantRegionTag()
+            .equals(
+                CanonicalGameplayRegionRedisKeys.tenantRegionTag(
+                    grant.source.tenantId(),
+                    grant.source.gameInstanceId(),
+                    grant.source.regionId()))
         || status.regionEpoch() != grant.regionEpoch
         || !status.leaseTokenCorrelation().equals(grant.tokenCorrelation())
         || !status.ownerService().equals(grant.ownerService)
@@ -1229,7 +1269,8 @@ final class CanonicalGameplayRegionLeaseRedisOwner {
           || !MOVEMENT_KEYS.equals(descriptor.keys())
           || !MOVEMENT_ARGUMENTS.equals(
               descriptor.arguments().stream()
-                  .map(RedisScriptDescriptor.ArgumentSpec::name).toList())) {
+                  .map(RedisScriptDescriptor.ArgumentSpec::name)
+                  .toList())) {
         throw unavailable();
       }
       return descriptor;

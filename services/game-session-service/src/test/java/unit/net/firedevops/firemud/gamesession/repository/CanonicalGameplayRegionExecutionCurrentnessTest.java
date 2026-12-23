@@ -69,14 +69,24 @@ class CanonicalGameplayRegionExecutionCurrentnessTest {
   void missingCanonicalPendingLedgerRefusesNewDispatchEvenWithCurrentWorldAssignment() {
     var source = source("test", 7L, "4".repeat(64));
     CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(source, assignment(source));
-    var owner = new Owner(source.tenantId(), source.gameInstanceId(), source.regionId(),
-        1, 7, "a".repeat(64), "game-session-service", "owner");
+    var owner =
+        new Owner(
+            source.tenantId(),
+            source.gameInstanceId(),
+            source.regionId(),
+            1,
+            7,
+            "a".repeat(64),
+            "game-session-service",
+            "owner");
     var empty = new Snapshot(owner, -1, null, null, null);
-    assertThatThrownBy(() -> new CanonicalGameplayRegionExecutionCurrentness.Ledger(
-            owner, null, PendingObservation.ABSENT))
+    assertThatThrownBy(() ->
+            new CanonicalGameplayRegionExecutionCurrentness.Ledger(
+                owner, null, PendingObservation.ABSENT))
         .isInstanceOf(NullPointerException.class);
-    assertThatThrownBy(() -> new CanonicalGameplayRegionExecutionCurrentness.Ledger(
-            owner, empty, PendingObservation.STAGED))
+    assertThatThrownBy(() ->
+            new CanonicalGameplayRegionExecutionCurrentness.Ledger(
+                owner, empty, PendingObservation.STAGED))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Exact canonical movement ledger unavailable");
   }
@@ -93,21 +103,20 @@ class CanonicalGameplayRegionExecutionCurrentnessTest {
             source("foreign", 7L, "4".repeat(64)),
             source("test", 7L, "6".repeat(64)),
             source("test", 8L, "4".repeat(64)))) {
-      assertThatThrownBy(
-              () ->
-                  CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(
-                      source, assignment(changed)))
+      assertThatThrownBy(() ->
+              CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(
+                  source, assignment(changed)))
           .isInstanceOf(IllegalStateException.class);
     }
     var changed = assignment(source);
     when(changed.operationalRegionId()).thenReturn(UUID.randomUUID());
-    assertThatThrownBy(
-            () -> CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(source, changed))
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(source, changed))
         .isInstanceOf(IllegalStateException.class);
     var inactive = assignment(source);
     when(inactive.lifecycleStatus()).thenReturn("TERMINATING");
-    assertThatThrownBy(
-            () -> CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(source, inactive))
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(source, inactive))
         .isInstanceOf(IllegalStateException.class);
   }
 
@@ -127,10 +136,9 @@ class CanonicalGameplayRegionExecutionCurrentnessTest {
             null,
             authored.preparationInputDigest(),
             CanonicalGameplayRegionRuntimeStatusRepository.RUN_OWNED_FIXTURE_SOURCE_KIND);
-    assertThatThrownBy(
-            () ->
-                CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(
-                    fixture, assignment(authored)))
+    assertThatThrownBy(() ->
+            CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(
+                fixture, assignment(authored)))
         .isInstanceOf(IllegalStateException.class);
     CanonicalGameplayRegionLeaseOwner.PlacementSource placementOnly =
         (request, deadline) -> {
@@ -148,8 +156,9 @@ class CanonicalGameplayRegionExecutionCurrentnessTest {
         mock(net.firedevops.firemud.gamesession.client.CanonicalInitialPlayerLocationClient.class);
     var lifecycle = mock(CanonicalRegionBootstrapAssignmentResolver.class);
     var deadline = Deadline.after(5, TimeUnit.SECONDS);
+    var assignment = assignment(source);
     when(lifecycle.resolve(source.lifecycleRequest(), source.canonicalRegionId(), deadline))
-        .thenReturn(assignment(source));
+        .thenReturn(assignment);
     var resolver = new CanonicalInitialPlayerLocationRegionResolver(placement, lifecycle);
     var read = CanonicalGameplayRegionLeaseOwner.PlacementSource.world(resolver);
     CanonicalGameplayRegionExecutionCurrentness.requireSameAssignment(

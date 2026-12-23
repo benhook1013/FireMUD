@@ -51,14 +51,18 @@ class CanonicalOrdinaryMovementExecutorTest {
     fixture.commitAndCleanup();
     assertThat(fixture.execute()).isEqualTo(fixture.receipt);
     var order = inOrder(fixture.batches, fixture.installation, fixture.world, fixture.dispatch);
-    order.verify(fixture.installation).observeMovementLedger(
-        fixture.batches, Phase.STAGE, fixture.initial, fixture.deadline);
+    order
+        .verify(fixture.installation)
+        .observeMovementLedger(fixture.batches, Phase.STAGE, fixture.initial, fixture.deadline);
     order.verify(fixture.batches).markStaged(fixture.owner, fixture.initial);
     order.verify(fixture.world).readReceipt(fixture.move, fixture.deadline);
     order.verify(fixture.dispatch).apply(fixture.staged, fixture.move);
-    order.verify(fixture.batches).commit(fixture.owner, fixture.staged, fixture.plan, fixture.receipt);
-    order.verify(fixture.installation).observeMovementLedger(
-        fixture.batches, Phase.CLEANUP, fixture.committed, fixture.deadline);
+    order
+        .verify(fixture.batches)
+        .commit(fixture.owner, fixture.staged, fixture.plan, fixture.receipt);
+    order
+        .verify(fixture.installation)
+        .observeMovementLedger(fixture.batches, Phase.CLEANUP, fixture.committed, fixture.deadline);
     order.verify(fixture.batches).markCleared(fixture.owner, fixture.committed);
     verifyNoInteractions(fixture.planner);
   }
@@ -68,15 +72,23 @@ class CanonicalOrdinaryMovementExecutorTest {
     var fixture = new Fixture(7, State.PREPARED);
     fixture.stage(true);
     var placement = CanonicalInitialPlayerLocationRequest.getDefaultInstance();
-    var route = CanonicalWorldMovementRoute.newBuilder()
-        .setFromRoomInstanceId(10).setFromLocationVersion(1).setToRoomInstanceId(11).build();
+    var route =
+        CanonicalWorldMovementRoute.newBuilder()
+            .setFromRoomInstanceId(10)
+            .setFromLocationVersion(1)
+            .setToRoomInstanceId(11)
+            .build();
     when(fixture.binding.requirePlacementRequest()).thenReturn(placement);
-    when(fixture.world.readRoute(placement, fixture.region, "north", fixture.deadline)).thenReturn(Optional.of(route));
+    when(fixture.world.readRoute(placement, fixture.region, "north", fixture.deadline))
+        .thenReturn(Optional.of(route));
     when(fixture.planner.planCanonicalMove(eq("dev"), any(), eq(fixture.deadline))).thenReturn(11L);
     when(fixture.batches.readRoot(fixture.owner, fixture.actor))
         .thenReturn(Optional.empty(), Optional.of(fixture.move));
-    var clear = new Ledger(fixture.owner, new Snapshot(fixture.owner, -1, null, null, null),
-        PendingObservation.ABSENT);
+    var clear =
+        new Ledger(
+            fixture.owner,
+            new Snapshot(fixture.owner, -1, null, null, null),
+            PendingObservation.ABSENT);
     when(fixture.installation.observeMovementLedger(fixture.batches, Phase.READ, fixture.deadline))
         .thenReturn(clear, clear, fixture.ledger(fixture.staged, PendingObservation.STAGED));
     when(fixture.batches.prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north"))
@@ -86,9 +98,12 @@ class CanonicalOrdinaryMovementExecutorTest {
     fixture.commitAndCleanup();
     assertThat(fixture.execute()).isEqualTo(fixture.receipt);
     var order = inOrder(fixture.batches, fixture.installation, fixture.dispatch);
-    order.verify(fixture.batches).prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north");
-    order.verify(fixture.installation).observeMovementLedger(
-        fixture.batches, Phase.STAGE, fixture.initial, fixture.deadline);
+    order
+        .verify(fixture.batches)
+        .prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north");
+    order
+        .verify(fixture.installation)
+        .observeMovementLedger(fixture.batches, Phase.STAGE, fixture.initial, fixture.deadline);
     order.verify(fixture.batches).markStaged(fixture.owner, fixture.initial);
     order.verify(fixture.dispatch).apply(fixture.staged, fixture.move);
   }
@@ -118,7 +133,8 @@ class CanonicalOrdinaryMovementExecutorTest {
   @Test
   void successorReadsExactOriginalReceiptAndCleansWithoutNewDispatch() {
     var fixture = new Fixture(8, State.STAGED);
-    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.of(fixture.receipt));
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline))
+        .thenReturn(Optional.of(fixture.receipt));
     fixture.commitAndCleanup();
     assertThat(fixture.execute()).isEqualTo(fixture.receipt);
     verifyNoInteractions(fixture.dispatch, fixture.planner);
@@ -130,11 +146,12 @@ class CanonicalOrdinaryMovementExecutorTest {
   @Test
   void committedReceiptWithFailedCleanupLeavesDurableCustody() {
     var fixture = new Fixture(7, State.STAGED);
-    when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.of(fixture.receipt));
+    when(fixture.world.readReceipt(fixture.move, fixture.deadline))
+        .thenReturn(Optional.of(fixture.receipt));
     when(fixture.batches.commit(fixture.owner, fixture.staged, fixture.plan, fixture.receipt))
         .thenReturn(fixture.committed);
     when(fixture.installation.observeMovementLedger(
-        fixture.batches, Phase.CLEANUP, fixture.committed, fixture.deadline))
+            fixture.batches, Phase.CLEANUP, fixture.committed, fixture.deadline))
         .thenThrow(new IllegalStateException("controlled cleanup lost"));
     assertThatThrownBy(fixture::execute).isInstanceOf(IllegalStateException.class);
     verify(fixture.batches).commit(fixture.owner, fixture.staged, fixture.plan, fixture.receipt);
@@ -151,8 +168,11 @@ class CanonicalOrdinaryMovementExecutorTest {
     var current = new Fixture(7, State.STAGED);
     var live = current.ledger(current.staged, PendingObservation.STAGED);
     live.requireDispatch(current.staged, current.move);
-    assertThatThrownBy(() -> live.requireDispatch(current.staged,
-        new RetainedMove(current.plan, new Root(UUID.randomUUID(), current.plan.digest(), false))))
+    assertThatThrownBy(() ->
+            live.requireDispatch(
+                current.staged,
+                new RetainedMove(
+                    current.plan, new Root(UUID.randomUUID(), current.plan.digest(), false))))
         .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> current.ledger(current.staged, PendingObservation.ABSENT))
         .isInstanceOf(IllegalStateException.class);
@@ -168,10 +188,12 @@ class CanonicalOrdinaryMovementExecutorTest {
     private final UUID effectId = UUID.fromString("12345678-1234-7123-8123-123456789abc");
     private final String originalToken = "a".repeat(64);
     private final CommandRef command = new CommandRef(9, UUID.randomUUID(), "b".repeat(64));
-    private final CanonicalMovementPlan plan = new CanonicalMovementPlan(
-        tenant, game, namespace, "SHARED", character, region, 1, 7, "move-1", 10, 1, 11);
+    private final CanonicalMovementPlan plan =
+        new CanonicalMovementPlan(
+            tenant, game, namespace, "SHARED", character, region, 1, 7, "move-1", 10, 1, 11);
     private final CommandActor actor = CommandActor.of(plan);
-    private final RetainedMove move = new RetainedMove(plan, new Root(effectId, plan.digest(), false));
+    private final RetainedMove move =
+        new RetainedMove(plan, new Root(effectId, plan.digest(), false));
     private final WorldReceipt receipt = new WorldReceipt(effectId, plan.digest(), 11, 2);
     private final Owner owner;
     private final Batch initial;
@@ -188,8 +210,16 @@ class CanonicalOrdinaryMovementExecutorTest {
     private final CanonicalMovementExecutor executor = new CanonicalMovementExecutor(mock());
 
     private Fixture(long fence, State state) {
-      owner = new Owner(tenant, game, region, 1, fence,
-          fence == 7 ? originalToken : "c".repeat(64), "game-session-service", "owner");
+      owner =
+          new Owner(
+              tenant,
+              game,
+              region,
+              1,
+              fence,
+              fence == 7 ? originalToken : "c".repeat(64),
+              "game-session-service",
+              "owner");
       initial = batch(state);
       var identity = mock(CanonicalGameplayBindingIdentity.class);
       when(binding.identity()).thenReturn(identity);
@@ -202,23 +232,34 @@ class CanonicalOrdinaryMovementExecutorTest {
       when(identity.regionEpoch()).thenReturn(BigInteger.ONE);
       when(batches.forBudget(budget)).thenReturn(batches);
       when(installation.withMovementBudget(eq(deadline), any()))
-          .thenAnswer(call -> call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1).apply(budget));
+          .thenAnswer(call ->
+              call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1)
+                  .apply(budget));
       when(batches.readRoot(owner, actor)).thenReturn(Optional.of(move));
       when(batches.readRetained(owner, plan, command)).thenReturn(initial);
       when(installation.observeMovementLedger(batches, Phase.READ, deadline))
-          .thenReturn(ledger(initial, state == State.PREPARED
-              ? PendingObservation.ABSENT : PendingObservation.STAGED));
+          .thenReturn(
+              ledger(
+                  initial,
+                  state == State.PREPARED ? PendingObservation.ABSENT : PendingObservation.STAGED));
     }
 
     private Batch batch(State state) {
-      return new Batch(batchId, 0, 7, originalToken, effectId, plan.digest(), command, state, false);
+      return new Batch(
+          batchId, 0, 7, originalToken, effectId, plan.digest(), command, state, false);
     }
 
     private Ledger ledger(Batch batch, PendingObservation pending) {
       boolean committedState = batch.state() == State.COMMITTED;
-      return new Ledger(owner,
-          new Snapshot(owner, committedState ? 0 : -1, committedState ? batchId : null,
-              batch, committedState ? batch : null), pending);
+      return new Ledger(
+          owner,
+          new Snapshot(
+              owner,
+              committedState ? 0 : -1,
+              committedState ? batchId : null,
+              batch,
+              committedState ? batch : null),
+          pending);
     }
 
     private void stage(boolean advanced) {
@@ -226,7 +267,8 @@ class CanonicalOrdinaryMovementExecutorTest {
           .thenReturn(ledger(initial, PendingObservation.STAGED));
       when(batches.markStaged(owner, initial)).thenReturn(new StageResult(staged, advanced));
       when(installation.observeMovementLedger(batches, Phase.READ, deadline))
-          .thenReturn(ledger(initial, PendingObservation.ABSENT),
+          .thenReturn(
+              ledger(initial, PendingObservation.ABSENT),
               ledger(staged, PendingObservation.STAGED));
     }
 
@@ -237,8 +279,19 @@ class CanonicalOrdinaryMovementExecutorTest {
     }
 
     private WorldReceipt execute() {
-      return executor.executeOrdinaryAdmitted(binding, installation, "move-1", "north", "dev",
-          planner, world, batches, command, "MOVE north", deadline, dispatch);
+      return executor.executeOrdinaryAdmitted(
+          binding,
+          installation,
+          "move-1",
+          "north",
+          "dev",
+          planner,
+          world,
+          batches,
+          command,
+          "MOVE north",
+          deadline,
+          dispatch);
     }
   }
 }

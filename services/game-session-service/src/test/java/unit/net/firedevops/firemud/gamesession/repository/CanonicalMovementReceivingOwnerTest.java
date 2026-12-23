@@ -20,14 +20,14 @@ import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
-import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.entity.CanonicalGameplayRegionRuntimeStatus;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
-import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Ledger;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Phase;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseRedisOwner.PendingObservation;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.Batch;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.CommandRef;
@@ -126,7 +126,8 @@ class CanonicalMovementReceivingOwnerTest {
     command.setSourceType("PLAYER");
     var parser = mock(TextCommandParser.class);
     when(parser.parse(command.getCommandText()))
-        .thenReturn(new TextCommand(TextCommandType.MOVE, List.of("north"), command.getCommandText()));
+        .thenReturn(
+            new TextCommand(TextCommandType.MOVE, List.of("north"), command.getCommandText()));
     var batches = mock(CanonicalMovementBatchRepository.class);
     var budget = mock(CanonicalGameplayOriginalNewCapacityExecutionBudget.class);
     var deadline = mock(OperationDeadline.class);
@@ -140,13 +141,30 @@ class CanonicalMovementReceivingOwnerTest {
     var plan = plan(3);
     var effect = UUID.fromString("12345678-1234-7123-8123-123456789abc");
     var move = new RetainedMove(plan, new Root(effect, plan.digest(), false));
-    var owner = new Owner(TENANT, INSTANCE, REGION, 1L, 3L, "b".repeat(64),
-        "game-session-service", "current-owner");
+    var owner =
+        new Owner(
+            TENANT,
+            INSTANCE,
+            REGION,
+            1L,
+            3L,
+            "b".repeat(64),
+            "game-session-service",
+            "current-owner");
     var reference = new CommandRef(9L, TRANSITION, SESSION_DIGEST);
-    var batch = new Batch(UUID.randomUUID(), 0L, 3L, owner.leaseTokenCorrelation(),
-        effect, plan.digest(), reference, State.STAGED, false);
-    var live = new Ledger(owner, new Snapshot(owner, -1L, null, batch, null),
-        PendingObservation.STAGED);
+    var batch =
+        new Batch(
+            UUID.randomUUID(),
+            0L,
+            3L,
+            owner.leaseTokenCorrelation(),
+            effect,
+            plan.digest(),
+            reference,
+            State.STAGED,
+            false);
+    var live =
+        new Ledger(owner, new Snapshot(owner, -1L, null, batch, null), PendingObservation.STAGED);
     var leaseLost = new AtomicBoolean();
     var observedRootReads = new AtomicInteger();
     when(installation.observeMovementLedger(batches, Phase.READ, deadline))
@@ -162,19 +180,30 @@ class CanonicalMovementReceivingOwnerTest {
           return Optional.of(move);
         });
     when(executor.executeOrdinaryAdmitted(
-            eq(binding), eq(installation), eq("command-1"), eq("north"), eq(NAMESPACE),
-            eq(planner), eq(world), eq(batches), eq(reference), eq(command.getCommandText()),
-            eq(deadline), any()))
+            eq(binding),
+            eq(installation),
+            eq("command-1"),
+            eq("north"),
+            eq(NAMESPACE),
+            eq(planner),
+            eq(world),
+            eq(batches),
+            eq(reference),
+            eq(command.getCommandText()),
+            eq(deadline),
+            any()))
         .thenAnswer(call ->
             call.<BiFunction<Batch, RetainedMove, WorldReceipt>>getArgument(11).apply(batch, move));
-    when(world.commit(move, deadline)).thenAnswer(call -> {
-      // This is the World callback, before any actual World mutation.
-      receiver.requireOrdinaryDispatch(move);
-      return new WorldReceipt(effect, plan.digest(), plan.toRoomId(),
-          plan.fromLocationVersion() + 1L);
-    });
+    when(world.commit(move, deadline))
+        .thenAnswer(call -> {
+          // This is the World callback, before any actual World mutation.
+          receiver.requireOrdinaryDispatch(move);
+          return new WorldReceipt(
+              effect, plan.digest(), plan.toRoomId(), plan.fromLocationVersion() + 1L);
+        });
 
-    assertThatThrownBy(() -> receiver.executeOrdinaryDurable(command, parser, installation, batches))
+    assertThatThrownBy(
+            () -> receiver.executeOrdinaryDurable(command, parser, installation, batches))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("Controlled actual lease lost");
     assertThat(observedRootReads.get()).isEqualTo(2);

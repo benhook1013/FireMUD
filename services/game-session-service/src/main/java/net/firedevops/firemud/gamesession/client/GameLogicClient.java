@@ -216,10 +216,12 @@ public class GameLogicClient
     String peer = "spiffe://firemud/ns/" + workloadNamespace + "/sa/game-logic-service";
     var movementStub = callStub();
     if (deadline != null) {
-      if (deadline.isExpired()) throw new IllegalStateException("Movement operation deadline expired");
-      movementStub = movementStub.withDeadline(
-          OperationDeadline.capGrpcDeadline(
-              deadline.toGrpcDeadline(), CALL_DEADLINE_SECONDS, TimeUnit.SECONDS));
+      if (deadline.isExpired())
+        throw new IllegalStateException("Movement operation deadline expired");
+      movementStub =
+          movementStub.withDeadline(
+              OperationDeadline.capGrpcDeadline(
+                  deadline.toGrpcDeadline(), CALL_DEADLINE_SECONDS, TimeUnit.SECONDS));
     }
     var response =
         movementStub

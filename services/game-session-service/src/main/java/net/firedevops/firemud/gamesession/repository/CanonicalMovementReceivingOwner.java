@@ -9,12 +9,12 @@ import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
-import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
+import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
-import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Phase;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseOwner.Installation;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.Batch;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.CommandRef;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.CommandActor;
@@ -86,24 +86,31 @@ final class CanonicalMovementReceivingOwner {
 
   /** Ordinary canonical owner only. This is not a legacy queue or fixture admission entry. */
   WorldReceipt executeOrdinaryDurable(
-      GameplayCommand command, TextCommandParser parser, Installation installation,
+      GameplayCommand command,
+      TextCommandParser parser,
+      Installation installation,
       CanonicalMovementBatchRepository batches) {
     // Reparse the exact retained command, rather than trusting caller-supplied direction fields.
     var parsed = Objects.requireNonNull(parser).parse(command.getCommandText());
     if (!"PLAYER".equals(command.getSourceType())
         || !("MOVE".equals(command.getCommandName()) || "GO".equals(command.getCommandName()))
-        || parsed.type() != TextCommandType.MOVE || parsed.args().size() != 1
+        || parsed.type() != TextCommandType.MOVE
+        || parsed.args().size() != 1
         || !parsed.rawLine().equals(command.getCommandText())
-        || command.getId() == null || command.getId() <= 0) {
+        || command.getId() == null
+        || command.getId() <= 0) {
       throw new IllegalStateException("Expected the exact retained canonical player MOVE");
     }
-    var direction = parsed.directionalPayload()
-        .filter(payload -> parsed.args().getFirst().equals(payload.direction()))
-        .orElseThrow(() -> new IllegalStateException("Durable MOVE direction is unavailable"))
-        .direction();
+    var direction =
+        parsed
+            .directionalPayload()
+            .filter(payload -> parsed.args().getFirst().equals(payload.direction()))
+            .orElseThrow(() -> new IllegalStateException("Durable MOVE direction is unavailable"))
+            .direction();
     var transitionId = command.getOriginalMoveTransitionId();
-    var binding = admissions.readMovementBinding(
-        transitionId, workloadNamespace, command.getOriginalMoveFinalSessionSha256());
+    var binding =
+        admissions.readMovementBinding(
+            transitionId, workloadNamespace, command.getOriginalMoveFinalSessionSha256());
     var identity = binding.identity();
     if (!identity.accountId().equals(command.getAccountUuid())
         || !Long.valueOf(identity.runtimeGameInstanceId()).equals(command.getGameInstanceId())
@@ -114,19 +121,36 @@ final class CanonicalMovementReceivingOwner {
             && !binding.requirePlacementRequest().equals(installation.worldRequest))) {
       throw new IllegalStateException("Durable MOVE route differs from the confirmed admission");
     }
-    var commandId = new AdmittedMove(command.getCommandId(), direction,
-        installation.status.executorFence().longValueExact()).commandId();
-    var reference = new CommandRef(command.getId(), transitionId,
-        command.getOriginalMoveFinalSessionSha256());
+    var commandId =
+        new AdmittedMove(
+                command.getCommandId(),
+                direction,
+                installation.status.executorFence().longValueExact())
+            .commandId();
+    var reference =
+        new CommandRef(command.getId(), transitionId, command.getOriginalMoveFinalSessionSha256());
     OperationDeadline deadline = installation.movementDeadline();
-    return executor.executeOrdinaryAdmitted(binding, installation, commandId, direction,
-        workloadNamespace, planner, world, batches, reference, parsed.rawLine(), deadline,
+    return executor.executeOrdinaryAdmitted(
+        binding,
+        installation,
+        commandId,
+        direction,
+        workloadNamespace,
+        planner,
+        world,
+        batches,
+        reference,
+        parsed.rawLine(),
+        deadline,
         (batch, move) -> dispatchOrdinary(batch, move, installation, batches, deadline));
   }
 
   private WorldReceipt dispatchOrdinary(
-      Batch batch, RetainedMove move, Installation installation,
-      CanonicalMovementBatchRepository batches, OperationDeadline deadline) {
+      Batch batch,
+      RetainedMove move,
+      Installation installation,
+      CanonicalMovementBatchRepository batches,
+      OperationDeadline deadline) {
     var key = dispatchKey(move.plan());
     var active = new OrdinaryDispatch(batch, move, installation, batches, deadline);
     if (ordinaryDispatches.putIfAbsent(key, active) != null) {
@@ -147,19 +171,30 @@ final class CanonicalMovementReceivingOwner {
     if (active == null || !active.move().equals(move)) {
       throw new IllegalStateException("Exact ordinary MOVE dispatch is unavailable");
     }
-    var checked = active.installation().observeMovementLedger(
-        active.batches(), Phase.READ, active.deadline());
+    var checked =
+        active
+            .installation()
+            .observeMovementLedger(active.batches(), Phase.READ, active.deadline());
     checked.requireDispatch(active.batch(), move);
-    var actual = active.installation().withMovementBudget(active.deadline(),
-        budget -> active.batches().forBudget(budget).readRoot(checked.owner(), CommandActor.of(move.plan())));
+    var actual =
+        active
+            .installation()
+            .withMovementBudget(
+                active.deadline(),
+                budget ->
+                    active
+                        .batches()
+                        .forBudget(budget)
+                        .readRoot(checked.owner(), CommandActor.of(move.plan())));
     if (actual.filter(move::equals).isEmpty()) {
       throw new IllegalStateException("Exact pending ordinary MOVE root unavailable");
     }
     // The SQL lookup may outlast the previous lease observation. Re-prove the same
     // pending batch and actual current private lease after it, within the original budget.
     var finalChecked =
-        active.installation().observeMovementLedger(
-            active.batches(), Phase.READ, active.deadline());
+        active
+            .installation()
+            .observeMovementLedger(active.batches(), Phase.READ, active.deadline());
     if (!checked.owner().equals(finalChecked.owner())) {
       throw new IllegalStateException("Exact ordinary MOVE dispatch owner changed");
     }
@@ -170,12 +205,16 @@ final class CanonicalMovementReceivingOwner {
   }
 
   private static DispatchIdentity dispatchKey(CanonicalMovementPlan plan) {
-    return new DispatchIdentity(CommandActor.of(plan), plan.regionId(), plan.regionEpoch(),
-        plan.executorFence());
+    return new DispatchIdentity(
+        CommandActor.of(plan), plan.regionId(), plan.regionEpoch(), plan.executorFence());
   }
 
-  private record OrdinaryDispatch(Batch batch, RetainedMove move, Installation installation,
-      CanonicalMovementBatchRepository batches, OperationDeadline deadline) {}
+  private record OrdinaryDispatch(
+      Batch batch,
+      RetainedMove move,
+      Installation installation,
+      CanonicalMovementBatchRepository batches,
+      OperationDeadline deadline) {}
 
   Optional<Installation> activeInstallation(CanonicalMovementPlan plan) {
     return Optional.ofNullable(

@@ -9,8 +9,8 @@ import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepos
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.WorldReceipt;
 
 /**
- * Unregistered current-region reconciliation. No player admission, planning, or World dispatch
- * can be obtained from this entry point, even if the original player session has expired.
+ * Unregistered current-region reconciliation. No player admission, planning, or World dispatch can
+ * be obtained from this entry point, even if the original player session has expired.
  */
 final class CanonicalMovementReceiptRecoveryOwner {
   private final CanonicalMovementBatchRepository batches;
@@ -31,9 +31,10 @@ final class CanonicalMovementReceiptRecoveryOwner {
     var batch = observed.snapshot().active();
     if (batch == null || batch.cleared() || batch.state() == State.PREPARED) throw unavailable();
     var move =
-        installation.withMovementBudget(deadline,
-            budget -> batches.forBudget(budget).readRecoveryRoot(owner, batch));
-    if (!owner.matches(move.plan()) || move.plan().executorFence() != batch.originalFence()
+        installation.withMovementBudget(
+            deadline, budget -> batches.forBudget(budget).readRecoveryRoot(owner, batch));
+    if (!owner.matches(move.plan())
+        || move.plan().executorFence() != batch.originalFence()
         || !batch.effectId().equals(move.root().effectId())
         || !batch.requestDigest().equals(move.root().requestDigest())
         || !batch.requestDigest().equals(move.plan().digest())
@@ -41,8 +42,10 @@ final class CanonicalMovementReceiptRecoveryOwner {
     requireLive(deadline);
     // The concrete client pins the World peer and validates the immutable receipt wire fields.
     // An unresolved or ambiguous dispatch is never sent again from historical custody.
-    var receipt = world.readReceipt(move, deadline).orElseThrow(
-        CanonicalMovementReceiptRecoveryOwner::unavailable);
+    var receipt =
+        world
+            .readReceipt(move, deadline)
+            .orElseThrow(CanonicalMovementReceiptRecoveryOwner::unavailable);
     if (!batch.effectId().equals(receipt.effectId())
         || !batch.requestDigest().equals(receipt.requestDigest())
         || receipt.roomId() != move.plan().toRoomId()
@@ -51,17 +54,21 @@ final class CanonicalMovementReceiptRecoveryOwner {
     var current = installation.observeMovementLedger(batches, Phase.READ, deadline);
     if (!owner.equals(current.owner())) throw unavailable();
     current.requireSameActive(batch);
-    var committed = installation.withMovementBudget(deadline,
-        budget -> batches.forBudget(budget).commit(owner, batch, move.plan(), receipt));
+    var committed =
+        installation.withMovementBudget(
+            deadline,
+            budget -> batches.forBudget(budget).commit(owner, batch, move.plan(), receipt));
     var cleaned = installation.observeMovementLedger(batches, Phase.CLEANUP, committed, deadline);
     cleaned.requireSameActive(committed);
     if (!owner.equals(cleaned.owner()) || cleaned.pending() != PendingObservation.APPLIED) {
       throw unavailable();
     }
-    installation.withMovementBudget(deadline, budget -> {
-      batches.forBudget(budget).markCleared(owner, committed);
-      return null;
-    });
+    installation.withMovementBudget(
+        deadline,
+        budget -> {
+          batches.forBudget(budget).markCleared(owner, committed);
+          return null;
+        });
     return receipt;
   }
 

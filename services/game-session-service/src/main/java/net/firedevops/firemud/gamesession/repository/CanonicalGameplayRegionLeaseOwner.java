@@ -1550,20 +1550,37 @@ final class CanonicalGameplayRegionLeaseOwner {
           if (phase != CanonicalGameplayRegionExecutionCurrentness.Phase.READ
               && (expected == null || !expected.equals(before.active()))) throw unavailable();
           budget.check();
-          var pending = switch (phase) {
-            case READ -> owner.readMovementPending(
-                installation.grant, current, preparation.operationId(), preparation.sourceDigest(), before);
-            case STAGE -> owner.stageMovementPending(
-                installation.grant, current, preparation.operationId(), preparation.sourceDigest(), before);
-            case CLEANUP -> owner.cleanupCommittedMovement(
-                installation.grant, current, preparation.operationId(), preparation.sourceDigest(), before);
-          };
+          var pending =
+              switch (phase) {
+                case READ ->
+                    owner.readMovementPending(
+                        installation.grant,
+                        current,
+                        preparation.operationId(),
+                        preparation.sourceDigest(),
+                        before);
+                case STAGE ->
+                    owner.stageMovementPending(
+                        installation.grant,
+                        current,
+                        preparation.operationId(),
+                        preparation.sourceDigest(),
+                        before);
+                case CLEANUP ->
+                    owner.cleanupCommittedMovement(
+                        installation.grant,
+                        current,
+                        preparation.operationId(),
+                        preparation.sourceDigest(),
+                        before);
+              };
           var after =
               repository.find(source).orElseThrow(CanonicalGameplayRegionLeaseOwner::unavailable);
           requireCurrentSuccessorOwnerStatus(source, current, after);
           if (!durable.equals(movementBatchOwner(after))
               || current.lastCommittedTickId() != after.lastCommittedTickId()
-              || !Objects.equals(current.lastCommittedTickBatchId(), after.lastCommittedTickBatchId())
+              || !Objects.equals(
+                  current.lastCommittedTickBatchId(), after.lastCommittedTickBatchId())
               || !before.equals(boundedBatches.read(durable))) throw unavailable();
           owner.requireCurrent(installation.grant);
           requireLiveTransferFreshness(transferFreshness);
@@ -1576,9 +1593,14 @@ final class CanonicalGameplayRegionLeaseOwner {
   private static CanonicalMovementBatchRepository.Owner movementBatchOwner(
       CanonicalGameplayRegionRuntimeStatus status) {
     return new CanonicalMovementBatchRepository.Owner(
-        status.tenantId(), status.gameInstanceId(), status.regionId(), status.regionEpoch(),
-        status.executorFence().longValueExact(), status.leaseTokenCorrelation(),
-        status.ownerService(), status.ownerInstanceId());
+        status.tenantId(),
+        status.gameInstanceId(),
+        status.regionId(),
+        status.regionEpoch(),
+        status.executorFence().longValueExact(),
+        status.leaseTokenCorrelation(),
+        status.ownerService(),
+        status.ownerInstanceId());
   }
 
   BridgeContext currentBridgeContext(Installation installation) {

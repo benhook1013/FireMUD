@@ -46,10 +46,12 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     var order = inOrder(fixture.batches, fixture.world, fixture.installation);
     order.verify(fixture.batches).readRecoveryRoot(fixture.owner, fixture.active);
     order.verify(fixture.world).readReceipt(fixture.move, fixture.deadline);
-    order.verify(fixture.batches).commit(
-        fixture.owner, fixture.active, fixture.plan, fixture.receipt);
-    order.verify(fixture.installation).observeMovementLedger(
-        fixture.batches, Phase.CLEANUP, fixture.committed, fixture.deadline);
+    order
+        .verify(fixture.batches)
+        .commit(fixture.owner, fixture.active, fixture.plan, fixture.receipt);
+    order
+        .verify(fixture.installation)
+        .observeMovementLedger(fixture.batches, Phase.CLEANUP, fixture.committed, fixture.deadline);
     order.verify(fixture.batches).markCleared(fixture.owner, fixture.committed);
     fixture.requireNoDispatchOrStage();
   }
@@ -62,8 +64,11 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     prepared.requireNoMutation();
     var absent = new Fixture(8, State.STAGED);
     when(absent.installation.observeMovementLedger(absent.batches, Phase.READ, absent.deadline))
-        .thenReturn(new Ledger(absent.owner,
-            new Snapshot(absent.owner, -1, null, null, null), PendingObservation.ABSENT));
+        .thenReturn(
+            new Ledger(
+                absent.owner,
+                new Snapshot(absent.owner, -1, null, null, null),
+                PendingObservation.ABSENT));
     assertThatThrownBy(absent::recover).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(absent.world);
     absent.requireNoMutation();
@@ -87,12 +92,14 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
   @Test
   void mismatchedWorldReceiptCannotCompleteEvenWithExactRetainedRoot() {
     var fixture = new Fixture(8, State.STAGED);
-    for (WorldReceipt wrong : java.util.List.of(
-        new WorldReceipt(UUID.randomUUID(), fixture.plan.digest(), 11, 2),
-        new WorldReceipt(fixture.effectId, "sha256:" + "a".repeat(64), 11, 2),
-        new WorldReceipt(fixture.effectId, fixture.plan.digest(), 12, 2),
-        new WorldReceipt(fixture.effectId, fixture.plan.digest(), 11, 3))) {
-      when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.of(wrong));
+    for (WorldReceipt wrong :
+        java.util.List.of(
+            new WorldReceipt(UUID.randomUUID(), fixture.plan.digest(), 11, 2),
+            new WorldReceipt(fixture.effectId, "sha256:" + "a".repeat(64), 11, 2),
+            new WorldReceipt(fixture.effectId, fixture.plan.digest(), 12, 2),
+            new WorldReceipt(fixture.effectId, fixture.plan.digest(), 11, 3))) {
+      when(fixture.world.readReceipt(fixture.move, fixture.deadline))
+          .thenReturn(Optional.of(wrong));
       assertThatThrownBy(fixture::recover).isInstanceOf(IllegalStateException.class);
     }
     fixture.requireNoMutation();
@@ -106,7 +113,7 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     when(fixture.batches.commit(fixture.owner, fixture.active, fixture.plan, fixture.receipt))
         .thenReturn(fixture.committed);
     when(fixture.installation.observeMovementLedger(
-        fixture.batches, Phase.CLEANUP, fixture.committed, fixture.deadline))
+            fixture.batches, Phase.CLEANUP, fixture.committed, fixture.deadline))
         .thenThrow(new IllegalStateException("controlled cleanup outage"));
     assertThatThrownBy(fixture::recover).isInstanceOf(IllegalStateException.class);
     verify(fixture.batches).commit(fixture.owner, fixture.active, fixture.plan, fixture.receipt);
@@ -122,9 +129,20 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     private final UUID effectId = UUID.fromString("12345678-1234-7123-8123-123456789abc");
     private final String originalToken = "a".repeat(64);
     private final CommandRef command = new CommandRef(9, UUID.randomUUID(), "b".repeat(64));
-    private final CanonicalMovementPlan plan = new CanonicalMovementPlan(
-        tenant, game, UUID.randomUUID(), "SHARED", UUID.randomUUID(), region, 1, 7,
-        "original-move", 10, 1, 11);
+    private final CanonicalMovementPlan plan =
+        new CanonicalMovementPlan(
+            tenant,
+            game,
+            UUID.randomUUID(),
+            "SHARED",
+            UUID.randomUUID(),
+            region,
+            1,
+            7,
+            "original-move",
+            10,
+            1,
+            11);
     private final WorldReceipt receipt = new WorldReceipt(effectId, plan.digest(), 11, 2);
     private final Owner owner;
     private final Batch active;
@@ -139,27 +157,43 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
         new CanonicalMovementReceiptRecoveryOwner(batches, world);
 
     private Fixture(long fence, State state) {
-      owner = new Owner(tenant, game, region, 1, fence,
-          fence == 7 ? originalToken : "c".repeat(64), "game-session-service", "owner");
+      owner =
+          new Owner(
+              tenant,
+              game,
+              region,
+              1,
+              fence,
+              fence == 7 ? originalToken : "c".repeat(64),
+              "game-session-service",
+              "owner");
       active = batch(state);
       move = new RetainedMove(plan, new Root(effectId, plan.digest(), state == State.COMMITTED));
       when(batches.forBudget(budget)).thenReturn(batches);
       when(installation.withMovementBudget(eq(deadline), any()))
-          .thenAnswer(call -> call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1).apply(budget));
+          .thenAnswer(call ->
+              call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1)
+                  .apply(budget));
       when(batches.readRecoveryRoot(owner, active)).thenReturn(move);
       when(installation.observeMovementLedger(batches, Phase.READ, deadline))
-          .thenReturn(ledger(active, state == State.PREPARED
-              ? PendingObservation.ABSENT : PendingObservation.STAGED));
+          .thenReturn(
+              ledger(
+                  active,
+                  state == State.PREPARED ? PendingObservation.ABSENT : PendingObservation.STAGED));
     }
 
     private Batch batch(State state) {
-      return new Batch(batchId, 0, 7, originalToken, effectId, plan.digest(), command, state, false);
+      return new Batch(
+          batchId, 0, 7, originalToken, effectId, plan.digest(), command, state, false);
     }
 
     private Ledger ledger(Batch batch, PendingObservation pending) {
       boolean terminal = batch.state() == State.COMMITTED;
-      return new Ledger(owner, new Snapshot(owner, terminal ? 0 : -1,
-          terminal ? batchId : null, batch, terminal ? batch : null), pending);
+      return new Ledger(
+          owner,
+          new Snapshot(
+              owner, terminal ? 0 : -1, terminal ? batchId : null, batch, terminal ? batch : null),
+          pending);
     }
 
     private void commitAndClean() {

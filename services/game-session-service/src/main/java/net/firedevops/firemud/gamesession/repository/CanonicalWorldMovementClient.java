@@ -65,7 +65,9 @@ final class CanonicalWorldMovementClient
   }
 
   Optional<CanonicalWorldMovementRoute> readRoute(
-      CanonicalInitialPlayerLocationRequest placement, UUID expectedRegion, String direction,
+      CanonicalInitialPlayerLocationRequest placement,
+      UUID expectedRegion,
+      String direction,
       OperationDeadline deadline) {
     var request =
         ReadCanonicalMovementRouteRequest.newBuilder()
@@ -127,11 +129,13 @@ final class CanonicalWorldMovementClient
       throw new IllegalStateException(
           "World movement requires no ambient Game Session transaction");
     }
-    var stub = requireInitializedStub("World movement is unavailable")
-        .withMaxOutboundMessageSize(2048)
-        .withMaxInboundMessageSize(1024);
+    var stub =
+        requireInitializedStub("World movement is unavailable")
+            .withMaxOutboundMessageSize(2048)
+            .withMaxInboundMessageSize(1024);
     if (deadline == null) return stub.withDeadlineAfter(10, TimeUnit.SECONDS);
-    if (deadline.isExpired()) throw new IllegalStateException("Movement operation deadline expired");
+    if (deadline.isExpired())
+      throw new IllegalStateException("Movement operation deadline expired");
     return stub.withDeadline(
         OperationDeadline.capGrpcDeadline(deadline.toGrpcDeadline(), 10, TimeUnit.SECONDS));
   }

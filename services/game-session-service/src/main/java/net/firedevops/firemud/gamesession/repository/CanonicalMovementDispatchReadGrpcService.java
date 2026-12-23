@@ -44,7 +44,8 @@ final class CanonicalMovementDispatchReadGrpcService
     Objects.requireNonNull(installations, "installations");
     return move -> {
       roots.requirePendingDispatch(move);
-      installations.apply(move.plan())
+      installations
+          .apply(move.plan())
           .orElseThrow(() -> new IllegalStateException("Region executor unavailable"))
           .requireMovementExecutor(move.plan());
     };
