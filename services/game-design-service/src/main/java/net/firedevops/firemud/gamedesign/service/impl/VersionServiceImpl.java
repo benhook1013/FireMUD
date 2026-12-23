@@ -54,6 +54,7 @@ import org.slf4j.Logger;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -61,6 +62,10 @@ import org.springframework.transaction.annotation.Transactional;
     value = "EI_EXPOSE_REP2",
     justification = "Injected repositories and collaborators remain internal service dependencies.")
 public class VersionServiceImpl implements VersionService {
+  // The candidate release readers remain denied until owner read authority is designed.
+  // A fresh replacement must not mark the previous version SUPERSEDED in the meantime.
+  static final boolean CANDIDATE_RELEASE_READ_HOLD = true;
+
   private static final int DEFAULT_PLUGIN_VERSION_STATUS_LIMIT = 100;
   private static final int MAX_PLUGIN_VERSION_STATUS_LIMIT = 200;
   private static final String PARTICIPANT_DEPENDENCY_FAILURE_CODE =
@@ -479,10 +484,13 @@ public class VersionServiceImpl implements VersionService {
   }
 
   @Override
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public PublishedPluginVersionDto uploadPluginBundle(
       String tenantId, byte[] bundleBytes, String notes) {
     ParsedPluginBundle bundle = pluginBundleIntakeService.parseAndVerify(bundleBytes);
+    // The deterministic object-store path is shared with publication. Lock before the first
+    // absence read so a losing concurrent upload cannot overwrite already-published bytes.
+    publishedPluginVersionRepository.lockPublication(tenantId, bundle.pluginId());
     Optional<PublishedPluginVersion> existing =
         publishedPluginVersionRepository.findByTenantIdAndPluginIdAndPluginVersionId(
             tenantId, bundle.pluginId(), bundle.pluginVersionId());
@@ -521,7 +529,7 @@ public class VersionServiceImpl implements VersionService {
   }
 
   @Override
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public PublishedPluginVersionDto publishPluginVersion(
       String tenantId,
       String pluginId,
@@ -550,6 +558,7 @@ public class VersionServiceImpl implements VersionService {
           "INVALID_ARGUMENT: manifestSchemaVersion must be positive");
     }
 
+    publishedPluginVersionRepository.lockPublication(tenantId, pluginId);
     Optional<PublishedPluginVersion> existing =
         publishedPluginVersionRepository.findByTenantIdAndPluginIdAndPluginVersionId(
             tenantId, pluginId, pluginVersionId);
@@ -576,6 +585,16 @@ public class VersionServiceImpl implements VersionService {
         || entity.getPublicationState() == VersionLifecycleState.REVOKED_DESIGN) {
       throw new IllegalArgumentException(
           "PLUGIN_VERSION_IMMUTABLE: terminal plugin version cannot be republished; create a new plugin version");
+    }
+
+    if (CANDIDATE_RELEASE_READ_HOLD
+        && publishedPluginVersionRepository
+            .findAllByTenantIdAndPluginIdAndPublicationState(
+                tenantId, pluginId, VersionLifecycleState.PUBLISHED)
+            .stream()
+            .anyMatch(predecessor -> !predecessor.getId().equals(entity.getId()))) {
+      throw new IllegalArgumentException(
+          "PLUGIN_VERSION_IMMUTABLE: replacement publication is held until candidate release reads are available");
     }
 
     requireRequestedUploadMatchesStoredBundle(
@@ -657,11 +676,12 @@ public class VersionServiceImpl implements VersionService {
   }
 
   @Override
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public PublishedPluginVersionDto revokePluginVersion(
       String tenantId, String pluginId, String pluginVersionId, String reason) {
     requireText(pluginId, "pluginId");
     requireText(pluginVersionId, "pluginVersionId");
+    publishedPluginVersionRepository.lockPublication(tenantId, pluginId);
     PublishedPluginVersion entity =
         publishedPluginVersionRepository
             .findByTenantIdAndPluginIdAndPluginVersionId(tenantId, pluginId, pluginVersionId)

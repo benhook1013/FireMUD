@@ -19,6 +19,7 @@ import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.Re
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldState;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldState.HoldStatus;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
+import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionIntentSnapshot;
 import net.firedevops.firemud.gamesession.dto.CanonicalInitialAdmissionIntentSnapshot.IntentState;
@@ -97,15 +98,11 @@ class AuthenticatedCanonicalInitialAdmissionWorldVerifierTest {
 
     org.mockito.Mockito.doAnswer(
             invocation -> {
-              var observed =
-                  worldState(
-                      invocation.getArgument(0),
-                      invocation.getArgument(1),
-                      HoldStatus.PENDING,
-                      "ACTIVE",
-                      2L);
-              when(observed.isRunOwnedFixture()).thenReturn(true);
-              return observed;
+              return WorldCanonicalInitialAdmissionHoldState.runOwnedFixture(
+                  invocation.getArgument(0),
+                  HoldStatus.PENDING,
+                  new WorldRunOwnedFixtureLifecycleEvidence(
+                      invocation.getArgument(1), DIGEST, DIGEST, "ACTIVE", 2L, 1L));
             })
         .when(fixtures.worldClient)
         .readState(any(), any());

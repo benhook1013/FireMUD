@@ -183,6 +183,26 @@ class WorldDraftReviewedBaseStagingTest {
   }
 
   @Test
+  void rejectsSelfConsistentVisibilityForDifferentCommitInSameCanonicalTargetBeforeStorageRead() {
+    var incoming = incoming(BASE.toString());
+    UUID different = id(99);
+    var otherBase =
+        binding(
+            different,
+            id(98),
+            id(8).toString(),
+            mutation("Different historical region", different, 3L, 6L));
+    var otherVisibility = evidence(otherBase, "firemud", vector(otherBase));
+    otherVisibility.requireValid();
+    assertThat(otherVisibility.binding().target()).isEqualTo(base().target());
+    assertThat(otherVisibility.binding().commitId()).isEqualTo(otherVisibility.fence().commitId());
+    assertThatIllegalArgumentException()
+        .isThrownBy(() -> companion(incoming, otherVisibility))
+        .withMessageContaining("Exact authored reviewed base and synchronized target required");
+    verifyNoInteractions(repository);
+  }
+
+  @Test
   void rejectsWrongNamespaceBeforeStorageRead() {
     var incoming = incoming(BASE.toString());
     for (String namespace : List.of("other", "INVALID")) {
@@ -221,6 +241,7 @@ class WorldDraftReviewedBaseStagingTest {
     for (String bad :
         List.of(
             "[]",
+            vector(base(), Owner.GAME_LOGIC),
             complete.replace("APPLIED", "IN_PROGRESS"),
             complete.replace("\"resultingEpoch\":\"4\"", "\"resultingEpoch\":\"9\""),
             complete.replace(
@@ -459,8 +480,13 @@ class WorldDraftReviewedBaseStagingTest {
   }
 
   private static String vector(DraftCommitBinding binding) {
+    return vector(binding, null);
+  }
+
+  private static String vector(DraftCommitBinding binding, Owner omittedOwner) {
     var vector =
         binding.requiredOwners().stream()
+            .filter(owner -> owner != omittedOwner)
             .map(owner ->
                 Map.of(
                     "owner",

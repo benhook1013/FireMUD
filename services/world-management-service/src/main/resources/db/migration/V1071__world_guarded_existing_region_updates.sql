@@ -155,7 +155,7 @@ BEGIN
         OR mutation ? 'freshGraphDeclaration'
         OR mutation->>'aggregateId' IS DISTINCT FROM mutation->>'scopeId'
         OR mutation->>'aggregateId' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        OR p_binding->>'baseCommitId' !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        OR coalesce(p_binding->>'baseCommitId','') !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
         OR (p_binding->>'baseCommitId')::UUID='00000000-0000-0000-0000-000000000000'::UUID THEN
         RAISE EXCEPTION 'Unsupported exact authored existing REGION mutation' USING ERRCODE='23514';
     END IF;

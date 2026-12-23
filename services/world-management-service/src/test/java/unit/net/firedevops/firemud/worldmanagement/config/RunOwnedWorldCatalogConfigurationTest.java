@@ -37,7 +37,9 @@ class RunOwnedWorldCatalogConfigurationTest {
 
   private final ApplicationContextRunner contextRunner =
       new ApplicationContextRunner()
-          .withUserConfiguration(RunOwnedWorldCatalogConfiguration.class)
+          .withUserConfiguration(
+              RunOwnedWorldCatalogConfiguration.class,
+              WorldLifecycleGrpcAuthenticationConfiguration.class)
           .withConfiguration(AutoConfigurations.of(CommonSecurityAutoConfiguration.class))
           .withBean(DSLContext.class, () -> mock(DSLContext.class))
           .withBean(PlatformTransactionManager.class, () -> mock(PlatformTransactionManager.class))
@@ -146,7 +148,51 @@ class RunOwnedWorldCatalogConfigurationTest {
   }
 
   @Test
-  void ordinaryWorldUsesOnlyTheSharedAuthenticator() {
+  void fixtureLifecycleCallsNeedTheWorkloadPeerAndRefuseAnyBearer() {
+    contextRunner
+        .withPropertyValues(FIXTURE, "spring.profiles.active=" + PROFILE, NAMESPACE + "dev")
+        .run(context -> {
+          var interceptor = context.getBean(RunOwnedRuntimeCatalogTransport.class);
+          for (var method :
+              List.of(
+                  WorldManagementServiceGrpc.getPrepareWorldInstanceMethod(),
+                  WorldManagementServiceGrpc.getActivatePreparedWorldInstanceMethod(),
+                  WorldManagementServiceGrpc.getFailPreparedWorldInstanceMethod(),
+                  WorldManagementServiceGrpc.getTerminateWorldInstanceMethod())) {
+            assertLifecycleRefused(
+                interceptor, method, new Metadata(), Status.Code.UNAUTHENTICATED);
+            var bearer = new Metadata();
+            bearer.put(
+                Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer token");
+            assertLifecycleRefused(interceptor, method, bearer, Status.Code.PERMISSION_DENIED);
+          }
+        });
+  }
+
+  @SuppressWarnings("unchecked") // Mockito cannot receive a parameterized class literal.
+  private static <ReqT, RespT> void assertLifecycleRefused(
+      RunOwnedRuntimeCatalogTransport interceptor,
+      MethodDescriptor<ReqT, RespT> method,
+      Metadata headers,
+      Status.Code expected) {
+    ServerCall<ReqT, RespT> call = mock(ServerCall.class);
+    when(call.getMethodDescriptor()).thenReturn(method);
+    when(call.getAttributes()).thenReturn(Attributes.EMPTY);
+
+    interceptor.interceptCall(
+        call,
+        headers,
+        (forwardedCall, forwardedHeaders) -> {
+          throw new AssertionError("Lifecycle call reached the handler");
+        });
+
+    var status = ArgumentCaptor.forClass(Status.class);
+    verify(call).close(status.capture(), any(Metadata.class));
+    assertThat(status.getValue().getCode()).isEqualTo(expected);
+  }
+
+  @Test
+  void ordinaryWorldUsesOnlyOneAuthenticator() {
     contextRunner.run(context -> {
       assertThat(context).doesNotHaveBean(BindableService.class);
       assertThat(context).hasSingleBean(AuthTokenInterceptor.class);

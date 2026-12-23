@@ -142,6 +142,8 @@ account_export_applicability:
         security_locked: security_lock_export_scoped
         deactivated_pending_delete: pending_deletion_scoped
 internal_workload_rules:
+  # scope: global denotes owner-global data without an account or tenant target;
+  # it does not grant a global human role or cross-tenant/delegated authority.
   caller_constraints: all_declared_constraints_must_pass
   caller_policy_alternatives: disjunctive
   allowed_callers_and_mtls_callers: conjunctive
@@ -2694,6 +2696,54 @@ routes:
         - issue_connect_token_private_playtest_grant_enforcement_is_missing
         - issue_connect_token_private_playtest_entitlement_enforcement_is_missing
         - issue_connect_token_current_response_exposes_internal_jti; target_metadata_only_response_drift_is_tracked_in_ADR_0021_and_account_service_api_runtime_status
+  - service: account-service
+    route: ReadCurrentIssuerAuthoritySource
+    transport: grpc
+    scope: global
+    classification: internal_workload
+    auth_path: exact_mtls_workload
+    issued_token_state: none
+    accepted_token_profiles: []
+    token_type: none
+    token_issuer: none
+    token_audience: none
+    method_policy: exact_declared_route
+    allowed_callers:
+      any_of: [game-session-service]
+    mtls_callers:
+      any_of: ["spiffe://firemud/ns/{namespace}/sa/game-session-service"]
+    issuer_authority_generation_applies: false
+    account_authority_generation_applies: false
+    tenant_billing_authority_generation_applies: false
+    membership_authority_generation_applies: false
+    end_user_token_required: false
+    caller_context: absent
+    # Registration requires both firemud.account.canonical-realm-admission.enabled
+    # and firemud.account.gameplay-login.enabled to be true.
+  - service: account-service
+    route: ReadExactIssuerAuthorityEvent
+    transport: grpc
+    scope: global
+    classification: internal_workload
+    auth_path: exact_mtls_workload
+    issued_token_state: none
+    accepted_token_profiles: []
+    token_type: none
+    token_issuer: none
+    token_audience: none
+    method_policy: exact_declared_route
+    allowed_callers:
+      any_of: [game-session-service]
+    mtls_callers:
+      any_of: ["spiffe://firemud/ns/{namespace}/sa/game-session-service"]
+    issuer_authority_generation_applies: false
+    account_authority_generation_applies: false
+    tenant_billing_authority_generation_applies: false
+    membership_authority_generation_applies: false
+    end_user_token_required: false
+    caller_context: absent
+    # Registration requires both firemud.account.canonical-realm-admission.enabled
+    # and firemud.account.gameplay-login.enabled to be true.
   - service: account-service
     route: Authenticate
     scope: account

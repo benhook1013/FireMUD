@@ -20,9 +20,9 @@ Use this guide for PR status, review, CI, Renovate, merging, and branch or workt
 Every review finding gets a decision from the holder of the review assignment, recorded in FireController.
 
 - **Fix now**: a real defect, gap, or worthwhile improvement that belongs in this PR's purpose. Fix worthwhile, inexpensive improvements by default, including nits. Fix it in this PR, verify the fix at the current published head, then resolve the thread. A defect this PR introduces (a regression, security or data-integrity issue, or broken documented contract) is always Fix now, whatever the PR's purpose.
-- **Route**: real, but outside this PR's purpose, outside v1 scope, or a fix that would grow this PR materially. Record a route to an existing FireController job or workstream that owns it, reply on the thread with the route link, and resolve the thread. Route is a strong option before v1, but not a way to avoid fixes that belong in this PR: work this PR needs for correctness or proof is never routed for size (split it instead, under Change And Merge Policy), and a finding with no receiving owner stays open.
-- **Defer** (FireController outcome `deferred`): valid but too low-value to act on now. Use it when leaving the behavior unchanged is acceptable, not for correctness or proof this PR needs, or instead of recording a handoff for work that still needs an owner. Record a short reason and resolve the thread. The finding stays in the deferred backlog without blocking this PR or assigning a fix; the Overseer or human may prioritize it later and assign an owner if they do.
-- **Reject**: wrong, already handled, speculative, counterproductive, or disproportionately costly. For a cost-based rejection, explain the concrete complexity, risk, or effort that outweighs the expected benefit. Record the reason, reply briefly on the thread if a human reader would need context, and resolve it.
+- **Route**: needs fixing, but not in this PR. Record a route to an existing FireController job or workstream that owns it, reply on the thread with the route link, and resolve the thread. The obligation stays open until fixed or otherwise settled; a finding with no receiving owner stays open. Do not route work this PR needs for correctness or proof (split it instead, under Change And Merge Policy).
+- **Defer** (FireController outcome `deferred`): real, but later. Record a short reason and resolve the thread. It stays in the deferred backlog without blocking this PR or assigning a fix; the Overseer or human may prioritize it later.
+- **Reject**: we are not doing this because it is wrong, far-fetched, or not worth it. Say which and why. High and critical findings may only be rejected for being wrong or far-fetched. Already handled findings and duplicates also belong here. Record the reason, reply briefly on the thread if a human reader would need context, and resolve it.
 
 Rules for triage:
 
@@ -61,9 +61,8 @@ GitHub `CLEAN`, zero threads, or green CI alone is not readiness. Do not describ
 
 Merge authority:
 
-- Implementing agents report readiness and never merge, enable auto-merge, or close PRs.
-- The Overseer may merge, or enable auto-merge on, a specific product PR only on a traceable, explicit human instruction to do so for that PR, after checking the criteria above. GitHub requires no approving review, so a push after auto-merge is armed can merge unreviewed: disable auto-merge before pushing new functionality, and re-check the criteria on the new head before enabling it again.
-- Standing exceptions, for the Overseer or merge-train operator only: separately authorized FireController and private-website maintenance merges, and separately authorized closing of a PR verified as superseded, after recording its replacement and checking it preserves the intended work.
+- The human merges. An agent merges, or enables auto-merge on, a PR only when the human asks for that PR, directly or through the project coordinator, after checking the criteria above. GitHub requires no approving review, so a push after auto-merge is armed can merge unreviewed: disable auto-merge before pushing new functionality, and re-check the criteria on the new head before enabling it again.
+- An agent closes a PR only when the human asks, or when it is superseded, after recording its replacement and checking it preserves the intended work.
 - Merging or closing a PR never removes it from the FireController queue. Queue removal needs explicit human authorization and a recorded reason.
 
 ## Change And Merge Policy
@@ -76,7 +75,7 @@ Merge authority:
 
 ## Branch And PR Hygiene
 
-- Open or update a PR when a branch reaches a coherent checkpoint so CI can run. PRs target `develop` unless stacked. Use draft only for unfinished work, never to wait for CI. Do not open placeholder PRs.
+- Open or update a PR when a branch reaches a coherent checkpoint so CI can run. PRs target `develop` unless stacked. Draft means not ready for review: put a PR back in draft (`gh pr ready --undo`) when you start adding something new to it. Fixing review findings, however big, doesn't count. Mark it ready once everything it's meant to do is in; passing checks alone don't make it ready. Do not hold a finished PR in draft to wait for CI. Do not open placeholder PRs.
 - Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs). Enqueue tiny docs-only PRs with review closed.
 - Every PR body, draft included, follows the [PR template](../../.github/pull_request_template.md) headings. The [PR LOC Report](../../.github/workflows/pr-loc-report.yml) workflow owns the generated LOC section: keep the `firemud:cloc-report` marker block intact, never write counts by hand, and avoid needless body or title edits, since each human or agent edit starts metadata-only gate runs. The section is informational, not a readiness gate. If it is stale, re-run LOC from the latest non-metadata `CI — Validation` run on the current head and base once no Hosted review is active. When its source comparison is stale, run substantive Validation on the current comparison first.
 - Stacked PRs are fine when the base dependency is explicit. After a parent merges, retarget the child to `develop` before rebasing or pushing it.

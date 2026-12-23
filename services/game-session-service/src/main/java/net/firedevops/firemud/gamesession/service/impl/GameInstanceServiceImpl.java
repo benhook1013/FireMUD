@@ -165,6 +165,7 @@ public class GameInstanceServiceImpl implements GameInstanceService {
         request.controlPlaneRequestId());
 
     ResolvedLaunchDescriptor resolvedLaunchDescriptor = preflightLaunch(request);
+    requireWorldLifecycleTransport();
 
     StartSessionStage stage =
         inTransaction(
@@ -518,6 +519,7 @@ public class GameInstanceServiceImpl implements GameInstanceService {
   private StopAttempt stageStopSession(long sessionId) {
     GameInstance instance = lockSessionLifecycle(sessionId);
     requireOrdinaryStopAllowed(instance);
+    requireWorldLifecycleTransport();
     GameInstanceDto previous = snapshot(instance);
     if (STATUS_STOPPING.equals(previous.status())) {
       // Rows staged before this flow, and replacement stops, can already have an unknown request.
@@ -1660,6 +1662,13 @@ public class GameInstanceServiceImpl implements GameInstanceService {
           "SCHEMA_VERSION_UNSUPPORTED: unsupported published release bundle attestation schema "
               + schemaVersion);
     }
+  }
+
+  private void requireWorldLifecycleTransport() {
+    if (worldManagementClient == null) {
+      throw new IllegalStateException(WORLD_LIFECYCLE_AUTHORITY_UNAVAILABLE);
+    }
+    worldManagementClient.requireLifecycleTransport();
   }
 
   private PreparedWorldInstance prepareWorldInstance(

@@ -1897,6 +1897,100 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
         .isEqualTo(activation.get("result_row_version", Long.class));
   }
 
+  @Test
+  void scheduledFixtureReconcilerReachesRetainedPendingHoldsBeyondTheFirstPage() throws Exception {
+    // The actual repository's bounded scan has eight rows per page. Retain nine independently
+    // prepared, ACTIVE fixture instances and their own exact holds, without forged SQL rows.
+    var fixtures =
+        new LinkedHashMap<WorldCanonicalInitialAdmissionHold.HoldIdentity, PreparedFixtureHold>();
+    for (int index = 0; index < 9; index++) {
+      var fixture = prepareActiveFixtureHold();
+      var hold = fixture.holds().acquire(fixture.holdRequest(), fixture.lifecycleRequest());
+      fixtures.put(hold, fixture);
+    }
+    assertThat(fixtures).hasSize(9);
+    var holds = fixtures.values().iterator().next().holds();
+    String namespace = fixtures.values().iterator().next().holdRequest().targetNamespace();
+    var firstPage = holds.readFixturePendingPage(namespace, null);
+    assertThat(firstPage.holds()).isNotEmpty();
+    assertThat(firstPage.nextAfter()).isNotNull();
+    var target =
+        fixtures.keySet().stream()
+            .filter(hold -> !firstPage.holds().contains(hold))
+            .findFirst()
+            .orElseThrow();
+    var fixture = fixtures.get(target);
+    var scan = scanFixtureHolds(holds, namespace);
+    assertThat(scan.holds()).containsAll(fixtures.keySet());
+    assertThat(scan.pages()).isGreaterThan(1);
+    var terminal =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            target,
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            1L,
+            91L,
+            "sha256:" + "d".repeat(64),
+            false,
+            Instant.parse("2026-10-24T01:02:03Z"));
+    // Unavailable first-page holds deliberately stay pending. Resetting the cursor each scheduled
+    // invocation therefore cannot accidentally make the test pass by draining that page.
+    var gameSession = mock(GrpcGameSessionCanonicalInitialAdmissionOwnerClient.class);
+    when(gameSession.read(any())).thenThrow(Status.UNAVAILABLE.asRuntimeException());
+    org.mockito.Mockito.doReturn(terminal).when(gameSession).read(target);
+    try (var enabled = new AnnotationConfigApplicationContext()) {
+      enabled.setEnvironment(
+          new MockEnvironment()
+              .withProperty("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED", "true")
+              .withProperty("firemud.grpc.workload-namespace", namespace)
+              .withProperty(PreV1GateWaivers.PROPERTY, "false"));
+      enabled.register(
+          SchedulingConfiguration.class, RunOwnedFixtureInitialAdmissionHoldConfiguration.class);
+      enabled.registerBean(DSLContext.class, () -> dsl);
+      enabled.registerBean(PlatformTransactionManager.class, () -> transactionManager);
+      enabled.registerBean(MeterRegistry.class, () -> new SimpleMeterRegistry());
+      enabled.registerBean(
+          RunOwnedCanonicalWorldLaunchEvidenceProvider.class,
+          () -> mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class));
+      enabled.registerBean(TaskScheduler.class, () -> mock(TaskScheduler.class));
+      enabled.addBeanFactoryPostProcessor(factory ->
+          factory.registerSingleton("runOwnedFixtureGameSessionOwnerClient", gameSession));
+      enabled.refresh();
+      var tasks = enabled.getBean(ScheduledAnnotationBeanPostProcessor.class).getScheduledTasks();
+      assertThat(tasks).hasSize(1);
+      var runnable = tasks.iterator().next().getTask().getRunnable();
+
+      runnable.run();
+      verify(gameSession, org.mockito.Mockito.never()).read(target);
+      assertThat(
+              holds
+                  .readState(target, fixture.lifecycleRequest())
+                  .orElseThrow()
+                  .isPendingAtExpectedActiveEpoch())
+          .isTrue();
+      assertThat(scanFixtureHolds(holds, namespace).holds()).containsAll(firstPage.holds());
+      for (int page = 1; page < scan.pages(); page++) {
+        runnable.run();
+        if (!scanFixtureHolds(holds, namespace).holds().contains(target)) break;
+      }
+    }
+    verify(gameSession).read(target);
+    assertThat(
+            holds.readState(target, fixture.lifecycleRequest()).orElseThrow().holdStatus().name())
+        .isEqualTo("COMMITTED");
+    assertThat(scanFixtureHolds(holds, namespace).holds())
+        .containsAll(firstPage.holds())
+        .doesNotContain(target);
+    assertThat(
+            dsl.fetchSingle(
+                    "SELECT canonical_owner_proof_bytes FROM initial_admission_bind_hold "
+                        + "WHERE hold_id = ? AND hold_fence = ?",
+                    target.holdId(),
+                    target.holdFence())
+                .get(0, byte[].class))
+        .containsExactly(
+            GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(terminal));
+  }
+
   private record FixtureScan(
       Set<WorldCanonicalInitialAdmissionHold.HoldIdentity> holds, int pages) {}
 

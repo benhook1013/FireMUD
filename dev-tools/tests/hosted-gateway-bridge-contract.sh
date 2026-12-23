@@ -682,8 +682,7 @@ helm template dev-demo "$CHART_DIR" \
   --namespace dev \
   -f "$TMP_DIR/rendered-dev-demo-values.yaml" \
   >"$TMP_DIR/dev-demo-rendered.yaml"
-if ! grep -A1 'name: FIREMUD_GATEWAY_TCP_PROXY_TRUST_ENVIRONMENT' "$TMP_DIR/dev-demo-rendered.yaml" \
-    | grep -Eq 'value: "?dev-demo-cluster"?'; then
+if ! grep -Eq 'value: "?dev-demo-cluster"?' < <(grep -A1 'name: FIREMUD_GATEWAY_TCP_PROXY_TRUST_ENVIRONMENT' "$TMP_DIR/dev-demo-rendered.yaml"); then
   echo "dev-demo Helm render did not retain dev-demo-cluster trust environment" >&2
   exit 1
 fi

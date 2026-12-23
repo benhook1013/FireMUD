@@ -1,17 +1,26 @@
 # AI Delegation And Review
 
-Use this guide when an orchestrator delegates to subagents or commissions an independent review. Model choice is in [model routing](./model-routing.md). Roles are defined in [AGENTS.md](../../AGENTS.md#roles).
+Use this guide when an orchestrator delegates to subagents or commissions an independent review. Model choice is in [model routing](./model-routing.md). Always-on rules are in [AGENTS.md](../../AGENTS.md).
+
+## Roles
+
+Roles are responsibilities, independent of model.
+
+- **Overseer** (when the human sets one up): project direction, priorities, consequential decisions, evidence adjudication, cross-lane coordination, and talking to the human.
+- **Orchestrator**: plans and runs an assigned workstream, integrates and verifies delegated work, and owns its PRs; review rounds follow the FireController assignment. Without an Overseer, the main orchestrator also holds project direction and design discussion with the human.
+- **Subagent**: does bounded investigation, edits, or checks and reports back. Subagents supply evidence and options, not product or architecture decisions.
+
+Orchestrators verify subagent claims themselves before relying on them. Orchestrators may build small repo tools when repeated manual work justifies them, following the [dev-tools placement guidance](../../dev-tools/README.md#placement-guidance); subagents suggest tools rather than adding them.
 
 ## Overseer Arrangement
 
 This applies only when the human sets up an Overseer.
 
-- The Overseer ([roles](../../AGENTS.md#roles)) delegates operational work (searches, audits, edits, tests, tooling) to orchestrators or subagents rather than doing it itself; if no capacity is available, it reports that.
+- The Overseer ([roles](#roles)) delegates operational work (searches, audits, edits, tests, tooling) to orchestrators or subagents rather than doing it itself; if no capacity is available, it reports that.
 - On routine wakes the Overseer reads pending coordination and acts only when a decision or integration is due.
 - When a worker's behavior or understanding of its authority is wrong, the Overseer gives a direct, bounded correction and checks it took effect.
 - Workers own routine choices within accepted design, including fixes, retries, and test failures. They escalate only a real conflict with accepted design, a change to authority, priority, or scope, or a blocker that needs the Overseer, with a short evidence pointer and a proposed next step. They do not send debugging noise or ask permission for authorized steps.
 - The Overseer may fix small agent-process documentation (delegating the edit, checking the result, and opening or updating the PR) without routine human approval; merging still follows [PR lifecycle](./pr-lifecycle.md#review-completion-criteria). This does not cover product, architecture, or design documents or consequential decisions, and does not widen merge or closure authority.
-- When assigned, the Overseer stewards [AI observations](../project-management/ai-observations.md): at existing checkpoints it notices worthwhile batches, has helpers group and check them, assigns improvements, and removes entries shown addressed, obsolete, or disproved. Otherwise workers only append, except during a human-requested [repository health check](./repository-health-check.md).
 - Lanes contact each other only when the human allows it and there is a real coordination need (a shared resource, a review-slot claim, a dependency). Keep such messages to a sentence or two. No acknowledgement loops or status polling.
 - Keep track of where instructions came from. Do not claim "the human said" something without a traceable source, and do not let an old message override a later direction.
 - Task briefs hold durable goals and constraints; progress records hold the current phase, next step, and blocker. Replace stale state rather than appending.

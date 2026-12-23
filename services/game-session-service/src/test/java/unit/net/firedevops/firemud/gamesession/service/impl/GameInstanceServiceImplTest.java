@@ -1332,12 +1332,49 @@ class GameInstanceServiceImplTest {
   }
 
   @Test
+  void ordinaryStartRequiresWorkloadTransportBeforeStaging() {
+    StartSessionRequest request = new StartSessionRequest(1L, 3L, "cp-no-workload", 42L);
+    doThrow(new IllegalStateException("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE"))
+        .when(worldManagementClient)
+        .requireLifecycleTransport();
+
+    assertEquals(
+        "WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE",
+        assertThrows(IllegalStateException.class, () -> service.startSession(request))
+            .getMessage());
+    assertTrue(store.isEmpty());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService);
+  }
+
+  @Test
+  void ordinaryStopRequiresWorkloadTransportBeforeWithdrawingProjectionOrDispatch() {
+    persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
+    doThrow(new IllegalStateException("WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE"))
+        .when(worldManagementClient)
+        .requireLifecycleTransport();
+
+    assertEquals(
+        "WORLD_LIFECYCLE_WORKLOAD_TRANSPORT_UNAVAILABLE",
+        assertThrows(IllegalStateException.class, () -> service.stopSession(10L)).getMessage());
+    assertEquals("RUNNING", store.get(10L).getStatus());
+    assertNull(store.get(10L).getStopRequestId());
+    assertNull(store.get(10L).getStopExpectedActiveEpoch());
+    verify(repository, never()).save(any());
+    verifyNoInteractions(stateService);
+    verify(worldManagementClient, never()).getWorldInstanceLifecycle(anyLong(), anyLong());
+    verify(worldManagementClient, never())
+        .terminateWorldInstance(anyLong(), anyLong(), anyLong(), anyString(), anyString());
+  }
+
+  @Test
   void stopSessionDeletesState() {
     persistExisting(10L, 1L, "v1", null, 42L, "RUNNING");
 
     GameInstanceDto dto = service.stopSession(10L);
 
     var order = inOrder(stateService, worldManagementClient);
+    order.verify(worldManagementClient).requireLifecycleTransport();
     order.verify(stateService).deleteState(1L, 10L);
     order.verify(worldManagementClient).getWorldInstanceLifecycle(1L, 10L);
     order.verify(stateService).deleteState(1L, 10L);

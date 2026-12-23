@@ -1148,10 +1148,13 @@ def main() -> int:
         fail("manual Velero restore must verify the exact publisher sidecar before installation")
 
     ci_text = (workflows / "ci.yml").read_text()
+    accessibility_text = (workflows.parent.parent / "web-client/scripts/accessibility.mjs").read_text()
     if (
         'echo "CHROME_PATH=$chrome_path"' not in ci_text
         or '} >> "$GITHUB_ENV"' not in ci_text
-        or '--chrome-path "$CHROME_PATH"' not in ci_text
+        or "npm run accessibility" not in ci_text
+        or "['--chrome-path', process.env.CHROME_PATH]" not in accessibility_text
+        or "['--chromedriver-path', process.env.CHROMEDRIVER_PATH]" not in accessibility_text
     ):
         fail("ci.yml axe audit must select the exact pinned Chrome for Testing binary")
     buf_curl_pattern = (
@@ -1715,7 +1718,7 @@ def main() -> int:
         fail("Local Velero AWS plugin must pin the official image by exact tag and digest")
     plugin_tag, plugin_minor, plugin_digest = plugin_pin.groups()
     # Upstream AWS plugin compatibility is defined per minor; patch pins stay in the values file.
-    compatible_plugin_minors = {"1.18": "1.14"}
+    compatible_plugin_minors = {"1.18": "1.14", "1.19": "1.15"}
     if plugin_minor != compatible_plugin_minors.get(a["VELERO_VERSION"].rsplit(".", 1)[0]):
         fail("Local Velero and AWS plugin must select a known compatible minor pair")
 

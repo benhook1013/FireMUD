@@ -28,7 +28,7 @@ mkdir -p "$OUT_DIR"
 POSTGRES_CONTAINER="firemud-erd-postgres"
 
 docker run --name "$POSTGRES_CONTAINER" -e POSTGRES_USER=firemud \
-  -e POSTGRES_PASSWORD=firemud -e POSTGRES_DB=firemud -p 5432:5432 -d postgres:19@sha256:f8f9045d6c44914ba11f543c384de341695e210d2af440c6b82a409de20a80c6
+  -e POSTGRES_PASSWORD=firemud -e POSTGRES_DB=firemud -p 5432:5432 -d postgres:19@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8
 trap 'docker rm -f "$POSTGRES_CONTAINER" >/dev/null' EXIT
 
 POSTGRES_READY_ATTEMPTS=60
@@ -72,10 +72,15 @@ for service in "${SERVICES[@]}"; do
   MIGRATION_DIR="services/$service/src/main/resources/db/migration"
   if [ -d "$MIGRATION_DIR" ]; then
     docker exec "$POSTGRES_CONTAINER" psql -U firemud -d firemud -v ON_ERROR_STOP=1 -c \
-      "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public; DROP SCHEMA IF EXISTS saga CASCADE; CREATE SCHEMA saga;"
+      "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
 
     echo "Running Flyway migrations for $service"
-    ./gradlew --no-configuration-cache ":$service:flywayMigrate"
+    # The Gradle task doesn't read application.yml, so pass the settings the services set there.
+    ./gradlew --no-configuration-cache \
+      -Dflyway.placeholders.serviceSchema=public \
+      -Dflyway.locations="filesystem:$PWD/$MIGRATION_DIR,filesystem:$PWD/services/common-saga/src/main/resources/db/migration/saga" \
+      -Dflyway.postgresql.transactional.lock=false \
+      ":$service:flywayMigrate"
 
     echo "Generating ERD for $service"
     docker run --rm \
@@ -95,21 +100,5 @@ for service in "${SERVICES[@]}"; do
   fi
 
 done
-
-echo "Generating ERD for saga schema"
-docker run --rm \
-  --network host \
-  --user "$(id -u):$(id -g)" \
-  -v "$(pwd)/$OUT_DIR":/output \
-  schemacrawler/schemacrawler:latest \
-  /opt/schemacrawler/bin/schemacrawler.sh \
-  --server=postgresql \
-  --host=localhost --port=5432 \
-  --user=firemud --password=firemud \
-  --schemas=saga \
-  --command=schema \
-  --info-level=standard \
-  --output-format=svg \
-  --output-file="/output/erd_saga.svg"
 
 echo "ERD diagrams saved to $OUT_DIR"

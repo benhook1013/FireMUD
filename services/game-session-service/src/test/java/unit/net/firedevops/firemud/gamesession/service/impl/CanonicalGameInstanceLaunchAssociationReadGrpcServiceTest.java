@@ -1,8 +1,12 @@
 package unit.net.firedevops.firemud.gamesession.service.impl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -10,33 +14,48 @@ import static org.mockito.Mockito.when;
 
 import com.google.protobuf.UnknownFieldSet;
 import io.grpc.Context;
+import io.grpc.Server;
+import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
+import io.grpc.TlsServerCredentials;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.stub.StreamObserver;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.opentelemetry.api.OpenTelemetry;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence.CurrentGameInstanceStatus;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadGrpcCodec;
+import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
+import net.firedevops.firemud.common.grpc.LoggingInterceptor;
+import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.TracingInterceptor;
 import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.operator.StartSessionAuthorityEvidenceBundle;
 import net.firedevops.firemud.common.operator.StartSessionOperatorAction;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
 import net.firedevops.firemud.common.publication.RealmEntryPolicy;
+import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameInstanceLaunchAssociation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
@@ -183,6 +202,73 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
   }
 
   @Test
+  void privateFactoryRejectsUnixAddressBeforeListenerConstruction() {
+    for (String address : List.of("unix:/fixture/socket", "unix:///fixture/socket")) {
+      assertThatThrownBy(() ->
+              PendingWorldLaunchVerificationManualFactory.createUnregisteredServer(
+                  address, null, null, null, NAMESPACE, null, null, null))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Private Game Session mTLS server requires a TCP address");
+    }
+  }
+
+  @Test
+  void privateFactoryExplicitlyBindsSharedTelemetryAndOnlyThePendingMethod() {
+    var logging = mock(LoggingInterceptor.class);
+    var metrics = mock(MetricsInterceptor.class);
+    var tracing = mock(TracingInterceptor.class);
+    var server = mock(Server.class);
+    var definition = new AtomicReference<ServerServiceDefinition>();
+    try (var interceptors = mockStatic(ServerInterceptors.class);
+        var factories =
+            mockConstruction(
+                BoundedGrpcServerFactory.class,
+                (factory, context) -> {
+                  assertThat(context.arguments().get(0)).isEqualTo("127.0.0.1:0");
+                  assertThat(context.arguments().get(4))
+                      .isEqualTo(TlsServerCredentials.ClientAuth.REQUIRE);
+                  when(factory.createServer()).thenReturn(server);
+                })) {
+      interceptors
+          .when(() ->
+              ServerInterceptors.interceptForward(
+                  any(ServerServiceDefinition.class),
+                  same(tracing),
+                  same(logging),
+                  same(metrics),
+                  any(GrpcPeerIdentityInterceptor.class)))
+          .thenAnswer(call -> {
+            var registered = call.getArgument(0, ServerServiceDefinition.class);
+            definition.set(registered);
+            return registered;
+          });
+      assertThat(
+              PendingWorldLaunchVerificationManualFactory.createUnregisteredServer(
+                  "127.0.0.1:0",
+                  mock(KeyManagerFactory.class),
+                  mock(TrustManagerFactory.class),
+                  mock(DSLContext.class),
+                  NAMESPACE,
+                  logging,
+                  metrics,
+                  tracing))
+          .isSameAs(server);
+      assertThat(definition.get()).isNotNull();
+      assertThat(
+              definition.get().getMethods().stream()
+                  .map(method -> method.getMethodDescriptor().getFullMethodName())
+                  .toList())
+          .containsExactly(
+              GameSessionControlPlaneServiceGrpc.getVerifyPendingWorldLaunchReadMethod()
+                  .getFullMethodName());
+      assertThat(factories.constructed()).hasSize(1);
+      verify(factories.constructed().getFirst()).addService(definition.get());
+      verify(factories.constructed().getFirst()).createServer();
+      verifyNoInteractions(server);
+    }
+  }
+
+  @Test
   void privateFactoryVerifiesExactStartingOperationOverGameDesignMtls(@TempDir Path temporary)
       throws Exception {
     var fixture = fixture();
@@ -196,6 +282,7 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
             new LoopbackMtlsTestPki.IdentitySpec(
                 "client", "spiffe://firemud/ns/" + NAMESPACE + "/sa/game-design-service", false));
     // The sole SQL owner is a controlled positive fixture; factory, TLS and receiver are real.
+    var registry = new SimpleMeterRegistry();
     try (var owners =
         mockConstruction(
             CanonicalGameInstanceLaunchAssociationRepository.class,
@@ -208,7 +295,18 @@ class CanonicalGameInstanceLaunchAssociationReadGrpcServiceTest {
               pki.keyManagerFactory(pki.identity("server")),
               pki.trustManagerFactory(),
               mock(DSLContext.class),
-              NAMESPACE);
+              NAMESPACE,
+              new LoggingInterceptor(
+                  new RuntimeIdentity(
+                      "game-session-service",
+                      "fixture",
+                      "localhost",
+                      Instant.EPOCH,
+                      "test",
+                      "test",
+                      "test")),
+              new MetricsInterceptor(registry),
+              new TracingInterceptor(OpenTelemetry.noop().getTracer("pending-launch-test")));
       try {
         assertThat(
                 server.getServices().stream()

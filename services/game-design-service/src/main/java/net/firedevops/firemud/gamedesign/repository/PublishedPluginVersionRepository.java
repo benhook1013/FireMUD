@@ -17,6 +17,8 @@ import org.jooq.Table;
 import org.jooq.impl.DSL;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Repository
 @SuppressFBWarnings(
@@ -59,6 +61,23 @@ public class PublishedPluginVersionRepository {
 
   public PublishedPluginVersionRepository(DSLContext dsl) {
     this.dsl = dsl;
+  }
+
+  /**
+   * Serializes all publication candidates for one tenant/plugin on the actual write transaction.
+   */
+  public void lockPublication(String tenantId, String pluginId) {
+    if (!TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+        || !Integer.valueOf(TransactionDefinition.ISOLATION_READ_COMMITTED)
+            .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())) {
+      throw new IllegalStateException(
+          "Plugin publication requires a writable READ COMMITTED transaction");
+    }
+    dsl.fetch(
+        "select pg_advisory_xact_lock(hashtext(?), hashtext(?))",
+        "plugin-publication:" + tenantId,
+        pluginId);
   }
 
   public Optional<PublishedPluginVersion> findByTenantIdAndPluginIdAndPluginVersionId(
@@ -182,7 +201,7 @@ public class PublishedPluginVersionRepository {
     entity.setComponentPolicyDecision(record.get(COMPONENT_POLICY_DECISION));
     entity.setNotes(record.get(NOTES));
     entity.setStatusReason(record.get(STATUS_REASON));
-    entity.setLastChangedAt(record.get(LAST_CHANGED_AT));
+    entity.setLastChangedAt(record.get(LAST_CHANGED_AT, LocalDateTime.class));
     return entity;
   }
 }

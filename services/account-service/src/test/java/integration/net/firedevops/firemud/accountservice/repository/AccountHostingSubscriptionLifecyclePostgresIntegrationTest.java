@@ -65,15 +65,18 @@ import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorDigest;
 import net.firedevops.firemud.common.tenant.FreshTenantCreatorEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
-import net.firedevops.firemud.test.TestContainerImages;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.configuration.FluentConfiguration;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -86,9 +89,6 @@ import org.springframework.transaction.support.DefaultTransactionStatus;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
  * Actual PostgreSQL + actual Stripe SDK over CONTROLLED transport. Initial positive authority uses
@@ -97,7 +97,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * protected production-custody qualification. No trigger is disabled, no confirmed SDK value is
  * fabricated, and no remote Stripe call is made.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@Execution(ExecutionMode.CONCURRENT)
 class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   @TempDir Path invoiceCheckoutDirectory;
 
@@ -108,9 +108,18 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
   private static final String DIGEST = "sha256:" + "a".repeat(64);
   private static final AtomicLong ROWS = new AtomicLong(10_000);
 
-  @Container
-  private static final PostgreSQLContainer<?> POSTGRES =
-      new PostgreSQLContainer<>(TestContainerImages.postgres());
+  private static final AccountPostgresIntegrationFixture HISTORICAL_POSTGRES =
+      new AccountPostgresIntegrationFixture();
+
+  @BeforeAll
+  static void startHistoricalPostgres() {
+    HISTORICAL_POSTGRES.start();
+  }
+
+  @AfterAll
+  static void stopHistoricalPostgres() {
+    HISTORICAL_POSTGRES.stop();
+  }
 
   @Test
   void originalProvisioningClaimWaitsDuringSignedLifecyclePreparation() {
@@ -6012,10 +6021,8 @@ class AccountHostingSubscriptionLifecyclePostgresIntegrationTest {
       return context(databases.checkout(), AccountPostgresIntegrationFixture.FORK_CURRENT_SCHEMA);
     }
     String schema = "hosting_lifecycle_" + UUID.randomUUID().toString().replace("-", "");
-    var source =
-        new DriverManagerDataSource(
-            POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-    source.setSchema(schema);
+    var source = databases.track(HISTORICAL_POSTGRES.createDatabase(), schema);
+    source.setConnectionProperties(null);
     Context c = context(source, schema);
     configuration(c).target(target).load().migrate();
     return c;

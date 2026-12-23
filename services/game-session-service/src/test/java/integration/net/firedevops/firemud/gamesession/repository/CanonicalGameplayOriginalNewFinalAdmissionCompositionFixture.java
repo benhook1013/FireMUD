@@ -1031,10 +1031,15 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   }
 
   public void prepareReceivingOriginOnly(TenantCapacityAdmission.Request request) {
+    prepareReceivingOriginOnly(request, CLOCK, CLOCK.millis() + 5_000L);
+  }
+
+  public void prepareReceivingOriginOnly(
+      TenantCapacityAdmission.Request request, Clock clock, long deadline) {
     var source =
         new CanonicalGameplayBindingInventoryRepository(binding.dsl())
             .readOriginalNewFinalAdmissionSource(decision);
-    originExecutionOwner(CLOCK).prepareOrigin(source, request, CLOCK.millis() + 5_000L);
+    originExecutionOwner(clock).prepareOrigin(source, request, deadline);
   }
 
   public TenantCapacityAdmission.Result commitWithReceivingOrigin(
@@ -1158,25 +1163,35 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
   }
 
   public void handoffReceivingOrigin() throws Exception {
-    handoffReceivingOrigin(false, null);
+    handoffReceivingOrigin(OriginHandoffFault.NONE, null);
   }
 
   public void handoffReceivingOriginAfterLostConfirmation() throws Exception {
-    handoffReceivingOrigin(true, null);
+    handoffReceivingOrigin(OriginHandoffFault.AFTER_COMPLETION, null);
   }
 
   public void handoffReceivingOriginAfterLostConfirmation(
       java.util.concurrent.Callable<Void> beforeRecovery) throws Exception {
-    handoffReceivingOrigin(true, beforeRecovery);
+    handoffReceivingOrigin(OriginHandoffFault.AFTER_COMPLETION, beforeRecovery);
+  }
+
+  public void handoffReceivingOriginAfterFailedCapture() throws Exception {
+    handoffReceivingOrigin(OriginHandoffFault.BEFORE_CAPTURE, null);
+  }
+
+  private enum OriginHandoffFault {
+    NONE,
+    BEFORE_CAPTURE,
+    AFTER_COMPLETION
   }
 
   private void handoffReceivingOrigin(
-      boolean loseConfirmation, java.util.concurrent.Callable<Void> beforeRecovery)
+      OriginHandoffFault fault, java.util.concurrent.Callable<Void> beforeRecovery)
       throws Exception {
-    var fail = new java.util.concurrent.atomic.AtomicBoolean(loseConfirmation);
+    var fail = new java.util.concurrent.atomic.AtomicBoolean(fault != OriginHandoffFault.NONE);
     var sql = binding.dsl();
     var transferSql =
-        loseConfirmation
+        fault != OriginHandoffFault.NONE
             ? org.jooq.impl.DSL.using(
                 sql.configuration()
                     .deriveAppending(
@@ -1184,7 +1199,16 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
                           @Override
                           public void executeStart(org.jooq.ExecuteContext context) {
                             var query = context.sql();
-                            if (fail.get()
+                            if (fault == OriginHandoffFault.BEFORE_CAPTURE
+                                && query != null
+                                && query.contains(
+                                    "INSERT INTO game_session_capacity_origin_transfer_item")
+                                && fail.compareAndSet(true, false)) {
+                              throw new IllegalStateException(
+                                  "Controlled failure before origin capture");
+                            }
+                            if (fault == OriginHandoffFault.AFTER_COMPLETION
+                                && fail.get()
                                 && query != null
                                 && query.contains("JOIN game_session_region_runtime_status r")
                                 && sql.fetchExists(
@@ -1215,7 +1239,46 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionCompositionFixture
     administration.sync().pexpire(ascii(original.grant.key()), 0);
     var successor = composeRegionLeaseOwner("final-owner-handoff");
     CanonicalGameplayRegionLeaseOwner.Installation installed;
-    if (loseConfirmation) {
+    if (fault == OriginHandoffFault.BEFORE_CAPTURE) {
+      var beforeOwner = sql.fetch("SELECT * FROM game_session_region_runtime_status");
+      var unconfirmed =
+          org.junit.jupiter.api.Assertions.assertThrows(
+              CanonicalGameplayRegionLeaseOwner.FrozenTransferUnconfirmed.class,
+              () ->
+                  successor.installForTransition(
+                      null,
+                      original.transitionId,
+                      original.worldRequest,
+                      transfer,
+                      CLOCK.millis() + 5000));
+      org.assertj.core.api.Assertions.assertThat(fail).isFalse();
+      var frozen = sql.fetchSingle("SELECT * FROM game_session_region_owner_transfer");
+      org.assertj.core.api.Assertions.assertThat(frozen.get("state", String.class))
+          .isEqualTo("FROZEN");
+      org.assertj.core.api.Assertions.assertThat(
+              sql.fetch("SELECT * FROM game_session_capacity_origin_transfer_item"))
+          .isEmpty();
+      org.assertj.core.api.Assertions.assertThat(
+              sql.fetch("SELECT * FROM game_session_region_runtime_status"))
+          .isEqualTo(beforeOwner);
+      byte[] leaseKey = ascii(original.grant.key());
+      byte[] retainedGrant = administration.sync().get(leaseKey);
+      org.assertj.core.api.Assertions.assertThat(retainedGrant).isNotEmpty();
+      String retainedCorrelation =
+          CanonicalGameplayIssuerMemberV2Codec.sha256(retainedGrant).substring("sha256:".length());
+      org.assertj.core.api.Assertions.assertThat(retainedCorrelation)
+          .isNotEqualTo(original.grant.tokenCorrelation());
+      installed = successor.resumeFrozenTransfer(unconfirmed, CLOCK.millis() + 5000);
+      org.assertj.core.api.Assertions.assertThat(installed.grant.tokenCorrelation())
+          .isEqualTo(retainedCorrelation);
+      org.assertj.core.api.Assertions.assertThat(administration.sync().get(leaseKey))
+          .containsExactly(retainedGrant);
+      var completed = sql.fetchSingle("SELECT * FROM game_session_region_owner_transfer");
+      org.assertj.core.api.Assertions.assertThat(completed.get("state", String.class))
+          .isEqualTo("COMPLETED");
+      org.assertj.core.api.Assertions.assertThat(completed.get("transfer_id", UUID.class))
+          .isEqualTo(frozen.get("transfer_id", UUID.class));
+    } else if (fault == OriginHandoffFault.AFTER_COMPLETION) {
       var unconfirmed =
           org.junit.jupiter.api.Assertions.assertThrows(
               CanonicalGameplayRegionLeaseOwner.TransferCompletionUnconfirmed.class,

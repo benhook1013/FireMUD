@@ -928,14 +928,10 @@ jobs:
               if (live.state !== "open" || live.base?.ref !== pr.base.ref || live.base?.sha !== pr.base.sha ||
                   live.head?.ref !== pr.head.ref || live.head?.sha !== pr.head.sha ||
                   live.base?.repo?.full_name !== repo || live.head?.repo?.full_name !== repo ||
-                  live.merge_commit_sha !== merge || !Array.isArray(live.labels) ||
-                  live.labels.some(label => typeof label?.name !== "string")) return;
-              // Admission is keyed to the live waiver state. The proof owner
-              // still checks the label at the terminal Smoke guard.
-              const playTransition = live.labels.some(label => label.name === "canonical-play-transition");
+                  live.merge_commit_sha !== merge) return;
               const digest = createHash("sha256").update(JSON.stringify([
                 repo, pr.number, pr.base.ref, pr.head.ref, context.eventName, action,
-                pr.base.sha, pr.head.sha, merge, runtime, controller, playTransition, workflowRef, workflowSha,
+                pr.base.sha, pr.head.sha, merge, runtime, controller, workflowRef, workflowSha,
               ])).digest("hex");
               core.setOutput("identity", digest);
 
@@ -976,10 +972,7 @@ jobs:
                     return job.status === "completed" && job.conclusion !== "success";
                   }
                   if (!/^PR (Full-Stack Smoke|Hosted Identity Controller Smoke)/.test(job.name)) return false;
-                  return (job.status === "completed" && !["success", "skipped"].includes(job.conclusion)) ||
-                    (!playTransition && (job.steps ?? []).some(step =>
-                      step.name === "Known canonical transition PLAY failure with successful authenticated cleanup" &&
-                      step.conclusion === "success"));
+                  return job.status === "completed" && !["success", "skipped"].includes(job.conclusion);
                 })) continue;
                 const owner = (await github.rest.actions.getWorkflowRun({...lookup, run_id: candidate.id})).data;
                 if (!exact(owner) || owner.id !== candidate.id || owner.created_at !== candidate.created_at ||
@@ -2001,7 +1994,6 @@ jobs:
     permissions:
       # PR-controlled source receives no registry or repository write credential.
       contents: read
-      pull-requests: read # Read live PR labels for the PLAY waiver.
     env:
       COMPOSE_PROJECT_NAME: smoke-full-${{ github.run_id }}-${{ github.run_attempt }}
       SMOKE_TIMEOUT_SECONDS: 20
@@ -2138,7 +2130,7 @@ jobs:
 
       - name: Run credential-free full-stack smoke
         id: runtime-smoke
-        # The terminal guard admits only the classified, labeled transition failure.
+        # The terminal guard checks smoke outcome and authenticated cleanup.
         continue-on-error: true
         if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         env:
@@ -2339,22 +2331,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      # Canonical-transition diagnostic evidence, not runtime qualification. The
-      # native smoke outcome remains failed; only the terminal guard, after a live
-      # read of the PR's canonical-play-transition label, may let the job pass.
-      - name: Known canonical transition PLAY failure with successful authenticated cleanup
-        id: canonical-play-transition
-        if: >-
-          ${{ always() &&
-          github.repository == 'benhook1013/FireMUD' &&
-          needs.image-meta.outputs.runtime_smoke_required == 'true' &&
-          steps.runtime-smoke.outcome == 'failure' &&
-          steps.runtime-smoke.outputs.known_play_failure == 'direct-backend-play-entitlement-unavailable-after-login' &&
-          steps.runtime-cleanup.outcome == 'success' }}
-        run: |
-          echo '### Canonical PLAY transition exception evidence' >> "$GITHUB_STEP_SUMMARY"
-          echo 'LOGIN succeeded; direct backend PLAY failed: ERROR ENTITLEMENT_UNAVAILABLE. Held-admission qualification and authenticated cleanup passed. No runtime qualification, image export, or publication.' >> "$GITHUB_STEP_SUMMARY"
-
       - name: Require successful runtime smoke and authenticated cleanup
         id: runtime-smoke-verdict
         if: ${{ always() }}
@@ -2364,8 +2340,6 @@ jobs:
           RUNTIME_SMOKE_OUTCOME: ${{ steps.runtime-smoke.outcome }}
           RUNTIME_HELD_PLAY_PHASE: ${{ steps.runtime-smoke.outputs.held_play_phase }}
           RUNTIME_CLEANUP_OUTCOME: ${{ steps.runtime-cleanup.outcome }}
-          KNOWN_PLAY_EXCEPTION_OUTCOME: ${{ steps.canonical-play-transition.outcome }}
-          PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
         with:
           script: |
             const env = process.env;
@@ -2383,24 +2357,9 @@ jobs:
               core.setFailed("A staged held PLAY milestone does not qualify the required runtime Smoke Gate.");
               return;
             }
-            if (env.RUNTIME_SMOKE_OUTCOME === "success") return;
-            if (env.RUNTIME_SMOKE_OUTCOME !== "failure" || env.KNOWN_PLAY_EXCEPTION_OUTCOME !== "success") {
-              core.setFailed("Required runtime smoke did not pass and is not the exact canonical PLAY transition failure.");
-              return;
+            if (env.RUNTIME_SMOKE_OUTCOME !== "success") {
+              core.setFailed("Required runtime smoke did not pass.");
             }
-            // The waiver needs the label now, not when the event was sent.
-            let labels;
-            try {
-              ({data: {labels}} = await github.rest.pulls.get({...context.repo, pull_number: Number(env.PR_NUMBER)}));
-            } catch (error) {
-              core.setFailed(`Unable to read the live PR labels for the canonical PLAY transition waiver: ${error.message}`);
-              return;
-            }
-            if (!Array.isArray(labels) || !labels.some(label => label?.name === "canonical-play-transition")) {
-              core.setFailed("The canonical PLAY transition failure is waived only while the PR carries the canonical-play-transition label.");
-              return;
-            }
-            core.warning("CI passed under the canonical PLAY transition exception. Runtime qualification and image publication remain blocked.");
 
       - name: Record failed installed PR Smoke
         if: >-
@@ -2605,7 +2564,7 @@ jobs:
           CONTROLLER_SMOKE_RESULT: ${{ needs.pr-controller-smoke.result }}
           CONTROLLER_SMOKE_REQUIRED: ${{ needs.image-meta.outputs.controller_smoke_required }}
         run: |
-          # The terminal guard in PR Full-Stack Smoke already decided the PLAY waiver.
+          # The terminal guard in PR Full-Stack Smoke requires successful qualification.
           if [[ "$IMAGE_META_RESULT" == success && "$LOCAL_SMOKE_RESULT" == success &&
             ( "$CONTROLLER_SMOKE_RESULT" == success ||
               ( "$CONTROLLER_SMOKE_REQUIRED" == false && "$CONTROLLER_SMOKE_RESULT" == skipped ) ) ]]; then

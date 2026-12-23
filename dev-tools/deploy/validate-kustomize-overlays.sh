@@ -145,12 +145,12 @@ check_stage_has_no_backup_schedules_unless_enabled() {
   echo "::endgroup::"
 
   local has_backup_cronjobs="false"
-  if printf '%s\n' "$rendered" | grep -qE '^[[:space:]]*name:[[:space:]]*(firemud-pg-dump|verify-velero-backups)[[:space:]]*$'; then
+  if grep -qE '^[[:space:]]*name:[[:space:]]*(firemud-pg-dump|verify-velero-backups)[[:space:]]*$' <<<"$rendered"; then
     has_backup_cronjobs="true"
   fi
 
   local has_velero_schedules="false"
-  if printf '%s\n' "$rendered" | grep -qE '^apiVersion:[[:space:]]*velero\\.io/v1[[:space:]]*$' && printf '%s\n' "$rendered" | grep -qE '^kind:[[:space:]]*Schedule[[:space:]]*$'; then
+  if grep -qE '^apiVersion:[[:space:]]*velero\\.io/v1[[:space:]]*$' <<<"$rendered" && grep -qE '^kind:[[:space:]]*Schedule[[:space:]]*$' <<<"$rendered"; then
     has_velero_schedules="true"
   fi
 
