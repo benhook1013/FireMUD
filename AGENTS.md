@@ -36,7 +36,7 @@ FireMUD is a MUD game platform.
 - **Test what isn't covered**, extending existing tests where you can.
 - **Look at your own work.** Run what you changed. For GUI work, check screenshots.
 - **Be straight about proof.** Say what ran, what didn't, what's unknown. "Ready to merge" means it meets the [review completion criteria](design/developer-workflows/pr-lifecycle.md#review-completion-criteria).
-- **Write to people in short, plain English.** Lead with the answer; skip internal terms.
+- **Write to people in short, plain language.** Lead with the answer; skip internal terms.
 - **Keep your job current** so someone else could pick it up: goal, where it stands, what's next. PR, review and CI state lives in FireController, not jobs.
 
 ## Shipping
