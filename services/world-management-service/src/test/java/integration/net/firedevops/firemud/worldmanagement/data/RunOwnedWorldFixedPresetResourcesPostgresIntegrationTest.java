@@ -1940,6 +1940,9 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
       enabled.registerBean(DSLContext.class, () -> dsl);
       enabled.registerBean(PlatformTransactionManager.class, () -> transactionManager);
       enabled.registerBean(MeterRegistry.class, () -> new SimpleMeterRegistry());
+      enabled.registerBean(
+          RunOwnedCanonicalWorldLaunchEvidenceProvider.class,
+          () -> mock(RunOwnedCanonicalWorldLaunchEvidenceProvider.class));
       enabled.registerBean(TaskScheduler.class, () -> mock(TaskScheduler.class));
       enabled.addBeanFactoryPostProcessor(factory ->
           factory.registerSingleton("runOwnedFixtureGameSessionOwnerClient", gameSession));
