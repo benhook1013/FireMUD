@@ -2,11 +2,11 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 
 import java.util.Optional;
 import java.util.UUID;
@@ -30,16 +30,21 @@ class WorldPlayableDevSelectedDigestTest {
       mock(WorldDesignPublicationFenceRepository.class);
   private final WorldSelectedDraftPublicationAuthorizationRepository authorization =
       mock(WorldSelectedDraftPublicationAuthorizationRepository.class);
-  private final WorldPlayableDevSelectedDigest digest = new WorldPlayableDevSelectedDigest(
-      new WorldPlayableDevAuthoringManualFactory.Target(tenant, version, 7L),
-      "world", identities, fence, authorization);
+  private final WorldPlayableDevSelectedDigest digest =
+      new WorldPlayableDevSelectedDigest(
+          new WorldPlayableDevAuthoringManualFactory.Target(tenant, version, 7L),
+          "world",
+          identities,
+          fence,
+          authorization);
 
   @Test
   void onlyTheSelectedDigestGeneratedDescriptorIsMounted() {
     var service = digest.bind();
     var method = WorldManagementServiceGrpc.getGetDraftDesignDigestMethod();
     assertThat(service.getMethods()).hasSize(1);
-    assertThat(service.getMethod(method.getFullMethodName()).getMethodDescriptor()).isSameAs(method);
+    assertThat(service.getMethod(method.getFullMethodName()).getMethodDescriptor())
+        .isSameAs(method);
   }
 
   @Test
@@ -47,7 +52,8 @@ class WorldPlayableDevSelectedDigestTest {
     var request = request();
     assertThatThrownBy(() -> digest.readExact(request.toBuilder().setTenantId("9").build()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> digest.readExact(request.toBuilder().setRequestDigest("a".repeat(64)).build()))
+    assertThatThrownBy(
+            () -> digest.readExact(request.toBuilder().setRequestDigest("a".repeat(64)).build()))
         .isInstanceOf(IllegalArgumentException.class);
     verifyNoInteractions(identities, fence, authorization);
   }
@@ -77,8 +83,10 @@ class WorldPlayableDevSelectedDigestTest {
     var freezeRequest = mock(WorldDesignPublicationFenceEvidence.class);
     when(attempt.request()).thenReturn(freezeRequest);
     when(freezeRequest.versionStateEpoch()).thenReturn(1L);
-    when(attempt.checkpoint()).thenReturn(
-        new WorldDesignPublicationFenceEvidence.Checkpoint(commit.toString(), "b".repeat(64), 4));
+    when(attempt.checkpoint())
+        .thenReturn(
+            new WorldDesignPublicationFenceEvidence.Checkpoint(
+                commit.toString(), "b".repeat(64), 4));
     when(fence.readCurrentSelectedDigestAttempt(any(), any())).thenReturn(Optional.of(attempt));
     var account = mock(AccountPublicationAuthorizationBinding.class);
     var input = mock(AccountPublicationAuthorizationBinding.PreallocationInput.class);
@@ -94,8 +102,10 @@ class WorldPlayableDevSelectedDigestTest {
     when(target.sourceProvenanceKind()).thenReturn("NEW_GAME_ROW");
     when(selected.selectedCommit()).thenReturn(selectedCommit);
     when(selectedCommit.commitId()).thenReturn(commit);
-    when(selected.intent()).thenReturn(new AuthoredDraftPublishSelectionBinding.PublishIntent(
-        tenant, version, "publish-op", "1", "notes", UUID.randomUUID(), commit, SHA));
+    when(selected.intent())
+        .thenReturn(
+            new AuthoredDraftPublishSelectionBinding.PublishIntent(
+                tenant, version, "publish-op", "1", "notes", UUID.randomUUID(), commit, SHA));
     when(authorization.readCommitted(eq(attempt))).thenReturn(Optional.of(account));
 
     var response = digest.readExact(request());
@@ -112,9 +122,12 @@ class WorldPlayableDevSelectedDigestTest {
 
   private GetDraftDesignDigestRequest request() {
     var binding = PublicationDigestRequestBinding.full(tenant.toString(), "7", "publish-op");
-    return GetDraftDesignDigestRequest.newBuilder().setTenantId(binding.tenantId())
-        .setVersionId(binding.versionId()).setPublishRequestId(binding.publishRequestId())
+    return GetDraftDesignDigestRequest.newBuilder()
+        .setTenantId(binding.tenantId())
+        .setVersionId(binding.versionId())
+        .setPublishRequestId(binding.publishRequestId())
         .setDerivedWorkflowIdentity(binding.derivedWorkflowIdentity())
-        .setRequestDigest(binding.requestDigest()).build();
+        .setRequestDigest(binding.requestDigest())
+        .build();
   }
 }

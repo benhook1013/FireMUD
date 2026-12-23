@@ -27,24 +27,42 @@ final class AccountDevOperatorManualFactory {
   record Composition(AccountDevOperatorAuthority owner, Server unstartedServer) {}
 
   static Composition create(
-      boolean enabled, String namespace, String address, KeyManagerFactory keys,
-      TrustManagerFactory trust, DSLContext dsl, AccountControlUiActorService actors,
-      DraftAuthorizationFenceRepository fences, AccountHostedTermsService terms,
-      PlatformTransactionManager manager, Clock clock, long lifetimeMillis,
-      ManagedChannel gdsChannel, ManagedChannel entityChannel) {
+      boolean enabled,
+      String namespace,
+      String address,
+      KeyManagerFactory keys,
+      TrustManagerFactory trust,
+      DSLContext dsl,
+      AccountControlUiActorService actors,
+      DraftAuthorizationFenceRepository fences,
+      AccountHostedTermsService terms,
+      PlatformTransactionManager manager,
+      Clock clock,
+      long lifetimeMillis,
+      ManagedChannel gdsChannel,
+      ManagedChannel entityChannel) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) {
       throw new IllegalStateException("Explicit playable-dev operator policy required");
     }
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
     var readback = new AccountDevOperatorTargetReadback(gdsChannel, entityChannel);
-    var owner = new AccountDevOperatorAuthority(enabled, namespace, dsl, actors, fences,
-        readback, manager, clock, lifetimeMillis);
-    var factory = new BoundedGrpcServerFactory(Objects.requireNonNull(address), List.of(),
-        Objects.requireNonNull(keys), Objects.requireNonNull(trust), TlsServerCredentials.ClientAuth.REQUIRE,
-        GrpcRequestBytePolicy.ordinary(), DevOperatorCustodyGrpcCodec.MAX_WIRE_BYTES);
-    factory.addService(ServerInterceptors.interceptForward(
-        new AccountDevOperatorCustodyGrpcService(owner, terms),
-        new GrpcPeerIdentityInterceptor(), new AccountDevOperatorCustodyGrpcService.WorkloadGuard()));
+    var owner =
+        new AccountDevOperatorAuthority(
+            enabled, namespace, dsl, actors, fences, readback, manager, clock, lifetimeMillis);
+    var factory =
+        new BoundedGrpcServerFactory(
+            Objects.requireNonNull(address),
+            List.of(),
+            Objects.requireNonNull(keys),
+            Objects.requireNonNull(trust),
+            TlsServerCredentials.ClientAuth.REQUIRE,
+            GrpcRequestBytePolicy.ordinary(),
+            DevOperatorCustodyGrpcCodec.MAX_WIRE_BYTES);
+    factory.addService(
+        ServerInterceptors.interceptForward(
+            new AccountDevOperatorCustodyGrpcService(owner, terms),
+            new GrpcPeerIdentityInterceptor(),
+            new AccountDevOperatorCustodyGrpcService.WorkloadGuard()));
     return new Composition(owner, factory.createServer());
   }
 }

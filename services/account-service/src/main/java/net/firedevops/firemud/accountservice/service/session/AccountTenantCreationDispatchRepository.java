@@ -93,11 +93,13 @@ final class AccountTenantCreationDispatchRepository {
         }));
   }
 
-  void requireCompletionMode(Original original, AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
+  void requireCompletionMode(
+      Original original, AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
     outsideSql();
     transactions.executeWithoutResult(status -> {
       Stored current = read(original.intent().creationOperationId());
-      if (!Arrays.equals(original.holder().canonicalBytes(), current.original().holder().canonicalBytes()))
+      if (!Arrays.equals(
+          original.holder().canonicalBytes(), current.original().holder().canonicalBytes()))
         throw denied();
       boolean claimed = existing(current.original());
       if (devPolicy != null && !claimed) throw denied();
@@ -117,7 +119,8 @@ final class AccountTenantCreationDispatchRepository {
   }
 
   Optional<InitialDispatch> claim(
-      PreparedResult prepared, CapturedEnvironmentBoundary environment,
+      PreparedResult prepared,
+      CapturedEnvironmentBoundary environment,
       AccountRecentReauthenticationEvidence recent,
       AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
     outsideSql();
@@ -126,11 +129,12 @@ final class AccountTenantCreationDispatchRepository {
     Stored first = Objects.requireNonNull(transactions.execute(status -> read(operation)));
     requirePrepared(prepared, first.original);
     // Existing claims, including claims whose delivery is unknown, never acquire another send.
-    if (Boolean.TRUE.equals(transactions.execute(status -> {
-      if (!existing(first.original)) return false;
-      AccountDevNonpaidCompletionPolicy.requireMode(dsl, first.original.intent(), devPolicy);
-      return true;
-    }))) return Optional.empty();
+    if (Boolean.TRUE.equals(
+        transactions.execute(status -> {
+          if (!existing(first.original)) return false;
+          AccountDevNonpaidCompletionPolicy.requireMode(dsl, first.original.intent(), devPolicy);
+          return true;
+        }))) return Optional.empty();
     String kid =
         AccountTenantCreationOwnerChecks.originalKid(
             first.issuance.signerReceipt, AccountTenantCreationDispatchRepository::denied);
@@ -154,10 +158,12 @@ final class AccountTenantCreationDispatchRepository {
                   accepted,
                   AccountTenantCreationDispatchRepository::denied);
           if (existing(current.original)) {
-            AccountDevNonpaidCompletionPolicy.requireMode(dsl, current.original.intent(), devPolicy);
+            AccountDevNonpaidCompletionPolicy.requireMode(
+                dsl, current.original.intent(), devPolicy);
             return null;
           }
-          AccountDevNonpaidCompletionPolicy.captureMode(dsl, current.original.intent(), devPolicy, callId);
+          AccountDevNonpaidCompletionPolicy.captureMode(
+              dsl, current.original.intent(), devPolicy, callId);
           long validBefore =
               AccountTenantCreationOwnerChecks.currentValidBefore(
                       current.original.admitted.binding(), checked.captured())
@@ -189,7 +195,8 @@ final class AccountTenantCreationDispatchRepository {
               same(first, committed);
               Record row = row(operation);
               requireRow(committed.original, row);
-              AccountDevNonpaidCompletionPolicy.requireMode(dsl, committed.original.intent(), devPolicy);
+              AccountDevNonpaidCompletionPolicy.requireMode(
+                  dsl, committed.original.intent(), devPolicy);
               if (!callId.equals(row.get("dispatch_call_id", UUID.class))
                   || !deadline.equals(row.get("valid_before_epoch_millis", Long.class))
                   || orders.readSettlement(operation).isPresent()) throw denied();

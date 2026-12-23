@@ -24,39 +24,58 @@ final class AccountDevOperatorCustodyGrpcService
   private final AccountDevOperatorAuthority owner;
   private final AccountHostedTermsService terms;
 
-  AccountDevOperatorCustodyGrpcService(AccountDevOperatorAuthority owner, AccountHostedTermsService terms) {
+  AccountDevOperatorCustodyGrpcService(
+      AccountDevOperatorAuthority owner, AccountHostedTermsService terms) {
     this.owner = Objects.requireNonNull(owner);
     this.terms = Objects.requireNonNull(terms);
   }
 
-  enum Operation { READ, CURRENT, SETTLE }
+  enum Operation {
+    READ,
+    CURRENT,
+    SETTLE
+  }
 
   @Override
-  public void readDraft(DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
+  public void readDraft(
+      DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
     call(Kind.CREATE_DRAFT, Operation.READ, req, out);
   }
+
   @Override
-  public void currentDraft(DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
+  public void currentDraft(
+      DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
     call(Kind.CREATE_DRAFT, Operation.CURRENT, req, out);
   }
+
   @Override
-  public void settleDraft(DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
+  public void settleDraft(
+      DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
     call(Kind.CREATE_DRAFT, Operation.SETTLE, req, out);
   }
+
   @Override
-  public void readPreseeded(DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
+  public void readPreseeded(
+      DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
     call(Kind.ASSIGN_PRESEEDED, Operation.READ, req, out);
   }
+
   @Override
-  public void currentPreseeded(DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
+  public void currentPreseeded(
+      DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
     call(Kind.ASSIGN_PRESEEDED, Operation.CURRENT, req, out);
   }
+
   @Override
-  public void settlePreseeded(DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
+  public void settlePreseeded(
+      DevOperatorCustodyRequest req, StreamObserver<DevOperatorCustodyResponse> out) {
     call(Kind.ASSIGN_PRESEEDED, Operation.SETTLE, req, out);
   }
 
-  private void call(Kind kind, Operation operation, DevOperatorCustodyRequest req,
+  private void call(
+      Kind kind,
+      Operation operation,
+      DevOperatorCustodyRequest req,
       StreamObserver<DevOperatorCustodyResponse> out) {
     if (!allowed(kind)) {
       out.onError(Status.PERMISSION_DENIED.asRuntimeException());
@@ -66,47 +85,67 @@ final class AccountDevOperatorCustodyGrpcService
     try {
       action = DevOperatorCustodyGrpcCodec.validateRequest(req, kind, operation == Operation.READ);
     } catch (RuntimeException invalid) {
-      out.onError(Status.INVALID_ARGUMENT.withDescription("Invalid developer operator request").asRuntimeException());
+      out.onError(
+          Status.INVALID_ARGUMENT
+              .withDescription("Invalid developer operator request")
+              .asRuntimeException());
       return;
     }
     try {
-      var result = switch (operation) {
-        case READ -> owner.readCustody(kind, UUID.fromString(req.getTargetOperationId()),
-            req.getRequestDigest());
-        case CURRENT -> new DevOperatorCustody(
-            owner.requireCurrent(action, terms.captureCurrentEnvironmentBoundary()),
-            DevOperatorCustody.Outcome.HELD, null);
-        case SETTLE -> owner.settle(action);
-      };
+      var result =
+          switch (operation) {
+            case READ ->
+                owner.readCustody(
+                    kind, UUID.fromString(req.getTargetOperationId()), req.getRequestDigest());
+            case CURRENT ->
+                new DevOperatorCustody(
+                    owner.requireCurrent(action, terms.captureCurrentEnvironmentBoundary()),
+                    DevOperatorCustody.Outcome.HELD,
+                    null);
+            case SETTLE -> owner.settle(action);
+          };
       out.onNext(DevOperatorCustodyGrpcCodec.response(req, result));
       out.onCompleted();
     } catch (RuntimeException unavailable) {
       // Never expose retained source material or remote errors in status. Hold is unchanged.
-      out.onError(Status.UNAVAILABLE.withDescription("Exact developer operator custody unavailable").asRuntimeException());
+      out.onError(
+          Status.UNAVAILABLE
+              .withDescription("Exact developer operator custody unavailable")
+              .asRuntimeException());
     }
   }
 
   static boolean allowed(Kind kind) {
     var peer = GrpcPeerIdentity.current();
-    return peer != null && kind != null
+    return peer != null
+        && kind != null
         && ("spiffe://firemud/ns/playable-dev/sa/" + kind.targetService()).equals(peer.uri())
-        && !SessionContext.hasAuthenticatedCallerContext() && !SessionContext.isInternalService()
-        && SessionContext.getServiceName() == null && SessionContext.getServiceInstanceId() == null;
+        && !SessionContext.hasAuthenticatedCallerContext()
+        && !SessionContext.isInternalService()
+        && SessionContext.getServiceName() == null
+        && SessionContext.getServiceInstanceId() == null;
   }
 
   /** Closed descriptor gate applied before request unmarshalling. */
   static final class WorkloadGuard implements ServerInterceptor {
-    private static final Metadata.Key<String> AUTH = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
+    private static final Metadata.Key<String> AUTH =
+        Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
 
     static Kind kind(String name) {
       if (DevOperatorCustodyServiceGrpc.getReadDraftMethod().getFullMethodName().equals(name)
           || DevOperatorCustodyServiceGrpc.getCurrentDraftMethod().getFullMethodName().equals(name)
-          || DevOperatorCustodyServiceGrpc.getSettleDraftMethod().getFullMethodName().equals(name)) {
+          || DevOperatorCustodyServiceGrpc.getSettleDraftMethod()
+              .getFullMethodName()
+              .equals(name)) {
         return Kind.CREATE_DRAFT;
       }
       if (DevOperatorCustodyServiceGrpc.getReadPreseededMethod().getFullMethodName().equals(name)
-          || DevOperatorCustodyServiceGrpc.getCurrentPreseededMethod().getFullMethodName().equals(name)
-          || DevOperatorCustodyServiceGrpc.getSettlePreseededMethod().getFullMethodName().equals(name)) {
+          || DevOperatorCustodyServiceGrpc.getCurrentPreseededMethod()
+              .getFullMethodName()
+              .equals(name)
+          || DevOperatorCustodyServiceGrpc.getSettlePreseededMethod()
+              .getFullMethodName()
+              .equals(name)) {
         return Kind.ASSIGN_PRESEEDED;
       }
       return null;
@@ -115,7 +154,8 @@ final class AccountDevOperatorCustodyGrpcService
     @Override
     public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
         ServerCall<ReqT, RespT> call, Metadata headers, ServerCallHandler<ReqT, RespT> next) {
-      if (headers.containsKey(AUTH) || !allowed(kind(call.getMethodDescriptor().getFullMethodName()))) {
+      if (headers.containsKey(AUTH)
+          || !allowed(kind(call.getMethodDescriptor().getFullMethodName()))) {
         call.close(Status.PERMISSION_DENIED, new Metadata());
         return new ServerCall.Listener<>() {};
       }

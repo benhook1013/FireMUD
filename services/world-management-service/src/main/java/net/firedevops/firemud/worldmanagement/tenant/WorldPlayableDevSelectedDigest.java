@@ -11,7 +11,9 @@ import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestRequest;
 import net.firedevops.firemud.worldmanagement.v1.GetDraftDesignDigestResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 
-/** Exact selected World publication digest from actual immutable owner freeze, not local-key lookup. */
+/**
+ * Exact selected World publication digest from actual immutable owner freeze, not local-key lookup.
+ */
 final class WorldPlayableDevSelectedDigest {
   private static final String NS = "playable-dev";
   private final WorldPlayableDevAuthoringManualFactory.Target target;
@@ -21,7 +23,8 @@ final class WorldPlayableDevSelectedDigest {
   private final WorldSelectedDraftPublicationAuthorizationRepository authorization;
 
   WorldPlayableDevSelectedDigest(
-      WorldPlayableDevAuthoringManualFactory.Target target, String worldSlug,
+      WorldPlayableDevAuthoringManualFactory.Target target,
+      String worldSlug,
       WorldAuthoredVersionIdentityRepository identities,
       WorldDesignPublicationFenceRepository fence,
       WorldSelectedDraftPublicationAuthorizationRepository authorization) {
@@ -35,15 +38,17 @@ final class WorldPlayableDevSelectedDigest {
   /** Only the generated digest method, never a second full World management service. */
   ServerServiceDefinition bind() {
     return ServerServiceDefinition.builder(WorldManagementServiceGrpc.SERVICE_NAME)
-        .addMethod(WorldManagementServiceGrpc.getGetDraftDesignDigestMethod(),
-            ServerCalls.asyncUnaryCall(this::read)).build();
+        .addMethod(
+            WorldManagementServiceGrpc.getGetDraftDesignDigestMethod(),
+            ServerCalls.asyncUnaryCall(this::read))
+        .build();
   }
 
-  private void read(GetDraftDesignDigestRequest request,
-      StreamObserver<GetDraftDesignDigestResponse> observer) {
+  private void read(
+      GetDraftDesignDigestRequest request, StreamObserver<GetDraftDesignDigestResponse> observer) {
     try {
-      PublicationReadGuard.configured(NS).requirePublicationRead(
-          PublicationReadGuard.WORLD_MANAGEMENT_DIGEST_METHOD);
+      PublicationReadGuard.configured(NS)
+          .requirePublicationRead(PublicationReadGuard.WORLD_MANAGEMENT_DIGEST_METHOD);
     } catch (RuntimeException denied) {
       observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
       return;
@@ -52,34 +57,53 @@ final class WorldPlayableDevSelectedDigest {
       observer.onNext(readExact(request));
       observer.onCompleted();
     } catch (RuntimeException unresolved) {
-      observer.onError(Status.FAILED_PRECONDITION
-          .withDescription("Exact retained selected World digest unavailable").asRuntimeException());
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("Exact retained selected World digest unavailable")
+              .asRuntimeException());
     }
   }
 
   GetDraftDesignDigestResponse readExact(GetDraftDesignDigestRequest request) {
-    if (request == null || !request.getUnknownFields().asMap().isEmpty()
+    if (request == null
+        || !request.getUnknownFields().asMap().isEmpty()
         || request.getScopeCase() != GetDraftDesignDigestRequest.ScopeCase.VERSION_ID
         || !target.tenantId().toString().equals(request.getTenantId())
         || !Long.toString(target.gameDesignVersionRowId()).equals(request.getVersionId())) {
       throw new IllegalArgumentException("Exact selected World digest target required");
     }
-    var binding = PublicationDigestRequestBinding.forScope(
-        PublicationDigestRequestBinding.ScopeKind.FULL_VERSION,
-        request.getTenantId(), request.getVersionId(), request.getBaseVersionId(),
-        request.getScriptPatchVersion(), request.getPublishRequestId());
+    var binding =
+        PublicationDigestRequestBinding.forScope(
+            PublicationDigestRequestBinding.ScopeKind.FULL_VERSION,
+            request.getTenantId(),
+            request.getVersionId(),
+            request.getBaseVersionId(),
+            request.getScriptPatchVersion(),
+            request.getPublishRequestId());
     binding.validateSupplied(request.getDerivedWorkflowIdentity(), request.getRequestDigest());
-    var identity = identities.readByCanonicalTarget(
-        NS, target.tenantId(), target.versionId(), target.gameDesignVersionRowId()).orElseThrow();
+    var identity =
+        identities
+            .readByCanonicalTarget(
+                NS, target.tenantId(), target.versionId(), target.gameDesignVersionRowId())
+            .orElseThrow();
     var intake = identity.sourceIntakeReceipt();
-    if (!worldSlug.equals(intake.worldSlug()) || !"NEW_GAME_ROW".equals(intake.source().provenanceKind())) {
+    if (!worldSlug.equals(intake.worldSlug())
+        || !"NEW_GAME_ROW".equals(intake.source().provenanceKind())) {
       throw new IllegalStateException("Exact fresh World source required");
     }
-    var owner = new WorldDesignPublicationFenceEvidence.OwnerBinding(
-        NS, identity.canonicalTenantId(), identity.canonicalVersionId(), identity.operationId(),
-        identity.gameDesignVersionId(), intake.intakeRequestId(), intake.operationId(),
-        intake.requestDigest(), intake.sourceOperationId(), intake.sourceEvidenceDigest(),
-        intake.receiptDigest());
+    var owner =
+        new WorldDesignPublicationFenceEvidence.OwnerBinding(
+            NS,
+            identity.canonicalTenantId(),
+            identity.canonicalVersionId(),
+            identity.operationId(),
+            identity.gameDesignVersionId(),
+            intake.intakeRequestId(),
+            intake.operationId(),
+            intake.requestDigest(),
+            intake.sourceOperationId(),
+            intake.sourceEvidenceDigest(),
+            intake.receiptDigest());
     var attempt = fence.readCurrentSelectedDigestAttempt(owner, binding).orElseThrow();
     var retained = authorization.readCommitted(attempt).orElseThrow();
     var selected = retained.input().selection();
@@ -88,18 +112,23 @@ final class WorldPlayableDevSelectedDigest {
         || !target.tenantId().equals(selected.intent().canonicalTenantId())
         || !target.versionId().equals(selected.intent().canonicalVersionId())
         || !binding.publishRequestId().equals(selected.intent().publishRequestId())
-        || !Long.toString(attempt.request().versionStateEpoch()).equals(selected.intent().expectedVersionStateEpoch())
+        || !Long.toString(attempt.request().versionStateEpoch())
+            .equals(selected.intent().expectedVersionStateEpoch())
         || !selected.selectedCommit().commitId().toString().equals(checkpoint.appliedCommitId())
         || !selected.intent().selectedCommitId().toString().equals(checkpoint.appliedCommitId())
         || checkpoint.digestSchemaVersion() != 4
         || !attempt.equals(fence.readCurrentSelectedDigestAttempt(owner, binding).orElseThrow())) {
-      throw new IllegalStateException("Retained World checkpoint differs from original Account selection");
+      throw new IllegalStateException(
+          "Retained World checkpoint differs from original Account selection");
     }
     // Canonical GDS scope is returned with the owner-retained schema-4 digest. Local numeric
     // tenant/version keys never leave this participant or replace its canonical scope identity.
     return GetDraftDesignDigestResponse.newBuilder()
-        .setTenantId(binding.tenantId()).setVersionId(binding.versionId())
-        .setAppliedCommitId(checkpoint.appliedCommitId()).setContentDigest(checkpoint.contentDigest())
-        .setDigestSchemaVersion(checkpoint.digestSchemaVersion()).build();
+        .setTenantId(binding.tenantId())
+        .setVersionId(binding.versionId())
+        .setAppliedCommitId(checkpoint.appliedCommitId())
+        .setContentDigest(checkpoint.contentDigest())
+        .setDigestSchemaVersion(checkpoint.digestSchemaVersion())
+        .build();
   }
 }

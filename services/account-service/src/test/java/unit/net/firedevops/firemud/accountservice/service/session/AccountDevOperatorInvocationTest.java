@@ -21,11 +21,14 @@ class AccountDevOperatorInvocationTest {
     when(certificate.getSubjectAlternativeNames()).thenReturn(List.<List<?>>of(List.of(6, uri)));
     assertThat(AccountDevOperatorInvocation.exactOperator(certificate)).isTrue();
     assertThat(GrpcPeerIdentity.parseUri(uri)).isEmpty();
-    for (var unexpected : List.of(
-        List.<List<?>>of(List.of(6, uri.replace("playable-dev/", "prod/"))),
-        List.<List<?>>of(List.of(6, uri), List.of(6, uri)),
-        List.<List<?>>of(List.of(6, uri.replace("playable-dev-installation-operator", "spring-cloud-gateway"))),
-        List.<List<?>>of(List.of(2, uri)))) {
+    for (var unexpected :
+        List.of(
+            List.<List<?>>of(List.of(6, uri.replace("playable-dev/", "prod/"))),
+            List.<List<?>>of(List.of(6, uri), List.of(6, uri)),
+            List.<List<?>>of(
+                List.of(
+                    6, uri.replace("playable-dev-installation-operator", "spring-cloud-gateway"))),
+            List.<List<?>>of(List.of(2, uri)))) {
       when(certificate.getSubjectAlternativeNames()).thenReturn(unexpected);
       assertThat(AccountDevOperatorInvocation.exactOperator(certificate)).isFalse();
     }
@@ -37,15 +40,26 @@ class AccountDevOperatorInvocationTest {
     var recent = mock(AccountRecentReauthenticationService.class);
     var terms = mock(AccountHostedTermsService.class);
     var phases = mock(AccountDevAuthoringPhaseDriver.class);
-    var runner = new AccountDevHumanAuthoringPhaseRunner(true, "playable-dev", issuer, recent, terms, phases);
-    assertThatThrownBy(() -> runner.createTenant(null, null, null)).isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> runner.deliverInitialDraftSource(null, null)).isInstanceOf(IllegalStateException.class);
-    var gateway = GrpcPeerIdentity.parseUri("spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway").orElseThrow();
-    Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, gateway).run(() -> {
-      assertThatThrownBy(AccountDevOperatorInvocation::requireCurrent).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> runner.createTenant(null, null, null)).isInstanceOf(IllegalStateException.class);
-      assertThatThrownBy(() -> runner.deliverInitialDraftSource(null, null)).isInstanceOf(IllegalStateException.class);
-    });
+    var runner =
+        new AccountDevHumanAuthoringPhaseRunner(
+            true, "playable-dev", issuer, recent, terms, phases);
+    assertThatThrownBy(() -> runner.createTenant(null, null, null))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> runner.deliverInitialDraftSource(null, null))
+        .isInstanceOf(IllegalStateException.class);
+    var gateway =
+        GrpcPeerIdentity.parseUri("spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway")
+            .orElseThrow();
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, gateway)
+        .run(() -> {
+          assertThatThrownBy(AccountDevOperatorInvocation::requireCurrent)
+              .isInstanceOf(IllegalStateException.class);
+          assertThatThrownBy(() -> runner.createTenant(null, null, null))
+              .isInstanceOf(IllegalStateException.class);
+          assertThatThrownBy(() -> runner.deliverInitialDraftSource(null, null))
+              .isInstanceOf(IllegalStateException.class);
+        });
     verifyNoInteractions(issuer, recent, terms, phases);
   }
 }

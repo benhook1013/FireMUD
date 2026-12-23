@@ -59,15 +59,22 @@ final class AccountTenantCreationCoordinator {
   }
 
   Result startDevNonpaid(
-      String currentAccountJwt, Request request, AccountRecentReauthenticationEvidence recent,
-      CapturedEnvironmentBoundary environment, AccountDevNonpaidCompletionPolicy.Operation policy) {
-    Objects.requireNonNull(policy).requireOriginal(request.creationOperationId(), request.targetNamespace());
+      String currentAccountJwt,
+      Request request,
+      AccountRecentReauthenticationEvidence recent,
+      CapturedEnvironmentBoundary environment,
+      AccountDevNonpaidCompletionPolicy.Operation policy) {
+    Objects.requireNonNull(policy)
+        .requireOriginal(request.creationOperationId(), request.targetNamespace());
     return startInternal(currentAccountJwt, request, recent, environment, policy);
   }
 
   private Result startInternal(
-      String currentAccountJwt, Request request, AccountRecentReauthenticationEvidence recent,
-      CapturedEnvironmentBoundary environment, AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
+      String currentAccountJwt,
+      Request request,
+      AccountRecentReauthenticationEvidence recent,
+      CapturedEnvironmentBoundary environment,
+      AccountDevNonpaidCompletionPolicy.Operation devPolicy) {
     outsideSql();
     Objects.requireNonNull(request);
     if (dispatches.hasClaim(request.creationOperationId())) {
@@ -76,11 +83,17 @@ final class AccountTenantCreationCoordinator {
       return reconcile(original, null, recent, environment, devPolicy);
     }
     var prepared = admission.start(currentAccountJwt, request, recent, environment);
-    var claim = devPolicy == null
-        ? dispatches.claim(prepared, environment, recent)
-        : dispatches.claim(prepared, environment, recent, devPolicy);
+    var claim =
+        devPolicy == null
+            ? dispatches.claim(prepared, environment, recent)
+            : dispatches.claim(prepared, environment, recent, devPolicy);
     if (claim.isEmpty()) {
-      return reconcile(dispatches.readOriginal(request.creationOperationId()), null, recent, environment, devPolicy);
+      return reconcile(
+          dispatches.readOriginal(request.creationOperationId()),
+          null,
+          recent,
+          environment,
+          devPolicy);
     }
     var initial = claim.orElseThrow();
     Original original = initial.original();
@@ -112,8 +125,10 @@ final class AccountTenantCreationCoordinator {
   }
 
   Result recoverDevNonpaid(
-      UUID operation, AccountRecentReauthenticationEvidence recent,
-      CapturedEnvironmentBoundary environment, AccountDevNonpaidCompletionPolicy.Operation policy) {
+      UUID operation,
+      AccountRecentReauthenticationEvidence recent,
+      CapturedEnvironmentBoundary environment,
+      AccountDevNonpaidCompletionPolicy.Operation policy) {
     outsideSql();
     Original original = dispatches.readOriginal(operation);
     Objects.requireNonNull(policy).requireOriginal(operation, original.intent().targetNamespace());
@@ -143,9 +158,10 @@ final class AccountTenantCreationCoordinator {
     // A late historical CREATED result cannot bypass those checks or consume new authority here.
     var result =
         devPolicy == null
-            ? completion.complete(original.intent().creationOperationId(), terminal, environment, recent)
-            : completion.completeDevNonpaid(original.intent().creationOperationId(), terminal, environment,
-                recent, devPolicy);
+            ? completion.complete(
+                original.intent().creationOperationId(), terminal, environment, recent)
+            : completion.completeDevNonpaid(
+                original.intent().creationOperationId(), terminal, environment, recent, devPolicy);
     State state =
         switch (result.state()) {
           case COMPLETED -> State.COMPLETED;

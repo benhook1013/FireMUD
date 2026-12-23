@@ -38,7 +38,8 @@ final class OrdinaryDevAuthoredSourceDelivery {
       GameAuthoredWorldSourceDeliveryRepository deliveries,
       WorldAuthoredSourceIntakeClient worldSource,
       WorldAuthoredVersionIdentityClient worldVersion,
-      WorldMountedAuthoringTargetClient worldMount, PlatformTransactionManager transactions) {
+      WorldMountedAuthoringTargetClient worldMount,
+      PlatformTransactionManager transactions) {
     if (!enabled || !NAMESPACE.equals(namespace)) {
       throw new IllegalArgumentException("Explicit ordinary playable-dev source delivery required");
     }
@@ -60,23 +61,30 @@ final class OrdinaryDevAuthoredSourceDelivery {
    * confirmed by World before ACK. All network calls are outside SQL.
    */
   WorldAuthoredVersionIdentityEvidence.Result deliver(
-      DevInitialDraftCreationRequest original,
-      UUID sourceReadId,
-      UUID versionReadId) {
+      DevInitialDraftCreationRequest original, UUID sourceReadId, UUID versionReadId) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
       throw new IllegalStateException("Independent authored source delivery required");
     }
-    var initial = drafts.readCommitted(Objects.requireNonNull(original))
-        .orElseThrow(() -> new IllegalStateException("Committed initial Draft unavailable"));
-    if (original.schemaVersion() != 2 || !original.equals(initial.request())
-        || initial.source() == null || initial.worldIntakeRequestId() == null) {
+    var initial =
+        drafts
+            .readCommitted(Objects.requireNonNull(original))
+            .orElseThrow(() -> new IllegalStateException("Committed initial Draft unavailable"));
+    if (original.schemaVersion() != 2
+        || !original.equals(initial.request())
+        || initial.source() == null
+        || initial.worldIntakeRequestId() == null) {
       throw new IllegalStateException("Initial Draft receipt differs from original request");
     }
     var target = initial.target();
     var retainedSource = initial.source();
     var source =
-        sources.read(retainedSource.operationId(), target.canonicalTenantId(), retainedSource.worldSlug(), NAMESPACE)
+        sources
+            .read(
+                retainedSource.operationId(),
+                target.canonicalTenantId(),
+                retainedSource.worldSlug(),
+                NAMESPACE)
             .orElseThrow(() -> new IllegalStateException("Committed authored source unavailable"));
     if (!NAMESPACE.equals(source.targetNamespace())
         || !retainedSource.equals(source)
@@ -91,11 +99,14 @@ final class OrdinaryDevAuthoredSourceDelivery {
         || !target.sourceProvenanceKind().equals(source.provenanceKind())) {
       throw new IllegalStateException("Authored source differs from exact genuine Draft owner");
     }
-    var claim = deliveries.read(source.operationId())
-        .orElseThrow(() -> new IllegalStateException("Committed source delivery unavailable"));
+    var claim =
+        deliveries
+            .read(source.operationId())
+            .orElseThrow(() -> new IllegalStateException("Committed source delivery unavailable"));
     if (!source.equals(claim.source())
         || !initial.worldIntakeRequestId().equals(claim.request().intakeRequestId())) {
-      throw new IllegalStateException("Authored source delivery differs from original owner source");
+      throw new IllegalStateException(
+          "Authored source delivery differs from original owner source");
     }
     if (Objects.equals(sourceReadId, versionReadId)
         || Objects.equals(sourceReadId, source.operationId())
@@ -106,20 +117,29 @@ final class OrdinaryDevAuthoredSourceDelivery {
       throw new IllegalArgumentException("Distinct owner read correlations required");
     }
     var read = new ReadRequest(claim.request(), sourceReadId);
-    var association = new WorldAuthoredVersionIdentityEvidence.Request(
-        1, NAMESPACE, target.canonicalTenantId(), source.worldSlug(), source.operationId(),
-        source.evidenceDigest(), target.canonicalVersionId(), target.gameDesignVersionRowId(),
-        versionReadId);
+    var association =
+        new WorldAuthoredVersionIdentityEvidence.Request(
+            1,
+            NAMESPACE,
+            target.canonicalTenantId(),
+            source.worldSlug(),
+            source.operationId(),
+            source.evidenceDigest(),
+            target.canonicalVersionId(),
+            target.gameDesignVersionRowId(),
+            versionReadId);
     // Authenticate the complete configured World target before any source or ACK effect.
     worldMount.verify(initial);
     // First authenticate the exact source scope at its real target. A lost reply may
     // already have committed; recover its original receipt instead of redispatching.
     var priorAck = claim.acknowledgedReceipt();
-    net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec.CommittedReceipt confirmed;
+    net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec.CommittedReceipt
+        confirmed;
     try {
       confirmed = worldSource.read(read);
     } catch (StatusRuntimeException absent) {
-      if (absent.getStatus().getCode() != Status.Code.NOT_FOUND || priorAck.isPresent()) throw absent;
+      if (absent.getStatus().getCode() != Status.Code.NOT_FOUND || priorAck.isPresent())
+        throw absent;
       var dispatched = worldSource.intake(claim.request());
       confirmed = worldSource.read(read);
       if (!dispatched.equals(confirmed)) {
@@ -134,14 +154,18 @@ final class OrdinaryDevAuthoredSourceDelivery {
     }
     if (claim.acknowledgedReceipt().isEmpty()) {
       var exactConfirmed = confirmed;
-      Objects.requireNonNull(write.execute(ignored -> deliveries.acknowledge(claim, exactConfirmed)));
+      Objects.requireNonNull(
+          write.execute(ignored -> deliveries.acknowledge(claim, exactConfirmed)));
     }
-    var acknowledged = deliveries.read(source.operationId())
-        .orElseThrow(() -> new IllegalStateException("Committed source delivery unavailable"));
+    var acknowledged =
+        deliveries
+            .read(source.operationId())
+            .orElseThrow(() -> new IllegalStateException("Committed source delivery unavailable"));
     if (!claim.request().equals(acknowledged.request())
         || !source.equals(acknowledged.source())
         || !confirmed.equals(acknowledged.acknowledgedReceipt().orElseThrow())) {
-      throw new IllegalStateException("Committed source ACK differs from exact World owner receipt");
+      throw new IllegalStateException(
+          "Committed source ACK differs from exact World owner receipt");
     }
     var result = worldVersion.associate(association);
     if (!association.equals(result.request())

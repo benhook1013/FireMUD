@@ -22,24 +22,28 @@ import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
 /** Only real authenticated target-owner readback can produce a terminal for settlement. */
 final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthority.TargetReadback {
   private static final String GDS = "spiffe://firemud/ns/playable-dev/sa/game-design-service";
-  private static final String ENTITY = "spiffe://firemud/ns/playable-dev/sa/entity-management-service";
+  private static final String ENTITY =
+      "spiffe://firemud/ns/playable-dev/sa/entity-management-service";
   private static final int ENTITY_WIRE_BYTES = 16 * 1024;
   private final DevInitialDraftCreationServiceGrpc.DevInitialDraftCreationServiceBlockingStub gds;
   private final OrdinaryDevPreseededActorAssignmentServiceGrpc
-      .OrdinaryDevPreseededActorAssignmentServiceBlockingStub entity;
+          .OrdinaryDevPreseededActorAssignmentServiceBlockingStub
+      entity;
 
   AccountDevOperatorTargetReadback(ManagedChannel gdsChannel, ManagedChannel entityChannel) {
-    gds = DevInitialDraftCreationServiceGrpc.newBlockingStub(Objects.requireNonNull(gdsChannel))
-        .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(GDS))
-        .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(GDS))
-        .withMaxInboundMessageSize(DevInitialDraftCreationGrpcCodec.MAX_RESPONSE_WIRE_BYTES)
-        .withMaxOutboundMessageSize(DevInitialDraftCreationGrpcCodec.MAX_REQUEST_WIRE_BYTES);
-    entity = OrdinaryDevPreseededActorAssignmentServiceGrpc.newBlockingStub(
-        Objects.requireNonNull(entityChannel))
-        .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(ENTITY))
-        .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(ENTITY))
-        .withMaxInboundMessageSize(ENTITY_WIRE_BYTES)
-        .withMaxOutboundMessageSize(ENTITY_WIRE_BYTES);
+    gds =
+        DevInitialDraftCreationServiceGrpc.newBlockingStub(Objects.requireNonNull(gdsChannel))
+            .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(GDS))
+            .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(GDS))
+            .withMaxInboundMessageSize(DevInitialDraftCreationGrpcCodec.MAX_RESPONSE_WIRE_BYTES)
+            .withMaxOutboundMessageSize(DevInitialDraftCreationGrpcCodec.MAX_REQUEST_WIRE_BYTES);
+    entity =
+        OrdinaryDevPreseededActorAssignmentServiceGrpc.newBlockingStub(
+                Objects.requireNonNull(entityChannel))
+            .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(ENTITY))
+            .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(ENTITY))
+            .withMaxInboundMessageSize(ENTITY_WIRE_BYTES)
+            .withMaxOutboundMessageSize(ENTITY_WIRE_BYTES);
   }
 
   @Override
@@ -55,23 +59,27 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
   public DevOperatorTerminal readOriginal(
       DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest) {
     var action = grant.action();
-    byte[] terminal = switch (action.kind()) {
-      case CREATE_DRAFT -> {
-        var original = draft(action, canonicalRequest, ownerRequest);
-        UUID id = UUID.randomUUID();
-        var response = gds.withDeadlineAfter(4, TimeUnit.SECONDS).readInitialDraftReceipt(
-            DevInitialDraftCreationGrpcCodec.request(id, original));
-        var receipt = DevInitialDraftCreationGrpcCodec.verifyResponse(id, original, response);
-        if (!grant.digest().equals(receipt.originalGrantDigest())) throw invalid();
-        yield receipt.canonicalBytes();
-      }
-      case ASSIGN_PRESEEDED -> {
-        var original = assignment(action, canonicalRequest, ownerRequest);
-        var response = entity.withDeadlineAfter(4, TimeUnit.SECONDS).readAssignmentReceipt(original);
-        yield OrdinaryDevPreseededAssignmentWire.committedReceipt(
-            grant, canonicalRequest, original, response);
-      }
-    };
+    byte[] terminal =
+        switch (action.kind()) {
+          case CREATE_DRAFT -> {
+            var original = draft(action, canonicalRequest, ownerRequest);
+            UUID id = UUID.randomUUID();
+            var response =
+                gds.withDeadlineAfter(4, TimeUnit.SECONDS)
+                    .readInitialDraftReceipt(
+                        DevInitialDraftCreationGrpcCodec.request(id, original));
+            var receipt = DevInitialDraftCreationGrpcCodec.verifyResponse(id, original, response);
+            if (!grant.digest().equals(receipt.originalGrantDigest())) throw invalid();
+            yield receipt.canonicalBytes();
+          }
+          case ASSIGN_PRESEEDED -> {
+            var original = assignment(action, canonicalRequest, ownerRequest);
+            var response =
+                entity.withDeadlineAfter(4, TimeUnit.SECONDS).readAssignmentReceipt(original);
+            yield OrdinaryDevPreseededAssignmentWire.committedReceipt(
+                grant, canonicalRequest, original, response);
+          }
+        };
     // Missing, malformed or ambiguous response propagates as unavailable. No negative inference.
     return new DevOperatorTerminal(action, DevOperatorCustody.Outcome.COMMITTED, terminal);
   }
@@ -79,7 +87,8 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
   private static DevInitialDraftCreationRequest draft(
       DevOperatorAction action, byte[] canonical, byte[] wire) {
     var request = DevInitialDraftCreationGrpcCodec.decodeRequest(wire);
-    if (!action.equals(request.action()) || !Arrays.equals(canonical, request.canonicalBytes())
+    if (!action.equals(request.action())
+        || !Arrays.equals(canonical, request.canonicalBytes())
         || !Arrays.equals(wire, canonical)) throw invalid();
     return request;
   }
@@ -98,6 +107,7 @@ final class AccountDevOperatorTargetReadback implements AccountDevOperatorAuthor
   }
 
   private static IllegalArgumentException invalid() {
-    return new IllegalArgumentException("Exact original developer operator owner receipt unavailable");
+    return new IllegalArgumentException(
+        "Exact original developer operator owner receipt unavailable");
   }
 }

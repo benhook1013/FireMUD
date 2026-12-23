@@ -35,9 +35,9 @@ import net.firedevops.firemud.common.publication.WorldSelectedPublicationArtifac
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldPublishedStartLocationGrpcCodec;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
+import net.firedevops.firemud.worldmanagement.v1.ApplyOriginalDraftGraphRequest;
 import net.firedevops.firemud.worldmanagement.v1.BeginVersionPublicationFreezeRequest;
 import net.firedevops.firemud.worldmanagement.v1.CompleteVersionPublicationRequest;
-import net.firedevops.firemud.worldmanagement.v1.ApplyOriginalDraftGraphRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadPublicationTerminalRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadSelectedOwnerWorldInventoryRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadSelectedPublicationArtifactInventoryRequest;
@@ -58,11 +58,15 @@ public final class WorldPlayableDevAuthoringManualFactory {
 
   private WorldPlayableDevAuthoringManualFactory() {}
 
-  /** Initial owner-issued identity inputs only, never a commit, digest, fence or publication grant. */
+  /**
+   * Initial owner-issued identity inputs only, never a commit, digest, fence or publication grant.
+   */
   public record Target(UUID tenantId, UUID versionId, long gameDesignVersionRowId) {
     public Target {
-      if (tenantId == null || versionId == null
-          || tenantId.equals(new UUID(0L, 0L)) || versionId.equals(new UUID(0L, 0L))
+      if (tenantId == null
+          || versionId == null
+          || tenantId.equals(new UUID(0L, 0L))
+          || versionId.equals(new UUID(0L, 0L))
           || gameDesignVersionRowId <= 0) {
         throw new IllegalArgumentException("Exact ordinary-dev authored target required");
       }
@@ -82,9 +86,11 @@ public final class WorldPlayableDevAuthoringManualFactory {
 
     private boolean matches(DraftAuthorizationFenceBinding account) {
       return matchesIdentity(account.tenantId(), account.versionId())
-          && matches(DraftCommitBinding.fromStored(
-              new String(account.gameDesignBinding(), StandardCharsets.UTF_8),
-              account.inputDigest()).target());
+          && matches(
+              DraftCommitBinding.fromStored(
+                      new String(account.gameDesignBinding(), StandardCharsets.UTF_8),
+                      account.inputDigest())
+                  .target());
     }
 
     private boolean matches(WorldSelectedDraftPublicationFreezeEvidence.Request request) {
@@ -94,8 +100,12 @@ public final class WorldPlayableDevAuthoringManualFactory {
     }
 
     private boolean matchesOperation(byte[] operation) {
-      return matches(GameDesignPublicationOperationBinding.fromStored(operation)
-          .account().input().selection().target());
+      return matches(
+          GameDesignPublicationOperationBinding.fromStored(operation)
+              .account()
+              .input()
+              .selection()
+              .target());
     }
   }
 
@@ -130,16 +140,26 @@ public final class WorldPlayableDevAuthoringManualFactory {
       BindableService publicationCompletion,
       BindableService publicationTerminal) {
     public List<BindableService> services() {
-      return List.of(draftGraph, draftTerminal, selectedFreezeAndInventory,
-          selectedOwnerInventory, publishedStartLocation, publicationCompletion,
+      return List.of(
+          draftGraph,
+          draftTerminal,
+          selectedFreezeAndInventory,
+          selectedOwnerInventory,
+          publishedStartLocation,
+          publicationCompletion,
           publicationTerminal);
     }
   }
 
   public static Components create(
-      boolean enabled, String namespace, Target target, DSLContext dsl,
-      PlatformTransactionManager transactions, WorldDraftDesignDigestService digest,
-      ObjectMapper mapper, OwnerClients clients) {
+      boolean enabled,
+      String namespace,
+      Target target,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      WorldDraftDesignDigestService digest,
+      ObjectMapper mapper,
+      OwnerClients clients) {
     requireEnabled(enabled, namespace, target);
     Objects.requireNonNull(dsl);
     Objects.requireNonNull(transactions);
@@ -151,69 +171,129 @@ public final class WorldPlayableDevAuthoringManualFactory {
     var fence = new WorldDesignPublicationFenceRepository(dsl, intakes);
     var topology = new WorldDraftTopologyCommitRepository(dsl, fence, mapper);
     var applications = new WorldDraftGraphApplicationRepository(dsl, fence, mapper);
-    var applicationService = new WorldDraftGraphApplicationService(
-        applications, transactions, new WorldDraftCommitOrderVerifier(clients.draftOrder(), namespace));
-    var draftGraph = new WorldOriginalDraftGraphApplyGrpcService(
-        new WorldOriginalDraftGraphApplicationService(identities, intakes, applicationService),
-        namespace);
-    var draftTerminal = new WorldDraftTerminalReadGrpcService(
-        new WorldDraftTerminalOutcomeRepository(dsl, fence, mapper), applications, namespace);
+    var applicationService =
+        new WorldDraftGraphApplicationService(
+            applications,
+            transactions,
+            new WorldDraftCommitOrderVerifier(clients.draftOrder(), namespace));
+    var draftGraph =
+        new WorldOriginalDraftGraphApplyGrpcService(
+            new WorldOriginalDraftGraphApplicationService(identities, intakes, applicationService),
+            namespace);
+    var draftTerminal =
+        new WorldDraftTerminalReadGrpcService(
+            new WorldDraftTerminalOutcomeRepository(dsl, fence, mapper), applications, namespace);
 
-    var checkpoints = new WorldSelectedDraftPublicationCheckpointRepository(
-        fence, applications, topology, digest);
+    var checkpoints =
+        new WorldSelectedDraftPublicationCheckpointRepository(
+            fence, applications, topology, digest);
     var authorizations = new WorldSelectedDraftPublicationAuthorizationRepository(dsl);
     var inventory = new WorldSelectedPublicationArtifactInventoryRepository(dsl);
-    var frozen = new WorldCanonicalFrozenTopologyRepository(
-        dsl, new WorldAuthoredGraphSnapshotRepository(dsl), topology, digest);
-    var selectorCapture = new WorldSelectedPublicationSelectorCapture(namespace,
-        new WorldCanonicalFrozenTopologyService(frozen, transactions));
-    var freeze = new WorldSelectedDraftPublicationFreezeService(
-        namespace, clients.selection(), clients.versionState(), clients.publicationOrder(),
-        intakes, fence, checkpoints, authorizations, inventory, applications, selectorCapture,
-        transactions);
-    var inventoryRead = new WorldSelectedPublicationArtifactInventoryReadService(
-        namespace, fence, authorizations, inventory);
-    var freezeAndInventory = new WorldSelectedDraftPublicationFreezeGrpcService(
-        freeze, inventoryRead, namespace);
-    var ownerInventory = new WorldSelectedOwnerInventoryReadGrpcService(namespace,
-        new WorldSelectedOwnerInventoryReadService(namespace, inventoryRead, clients.ownerClosure()));
-    var publishedStart = new WorldPublishedStartLocationReadGrpcService(
-        new WorldPublishedStartLocationRepository(dsl, frozen, applications), namespace);
+    var frozen =
+        new WorldCanonicalFrozenTopologyRepository(
+            dsl, new WorldAuthoredGraphSnapshotRepository(dsl), topology, digest);
+    var selectorCapture =
+        new WorldSelectedPublicationSelectorCapture(
+            namespace, new WorldCanonicalFrozenTopologyService(frozen, transactions));
+    var freeze =
+        new WorldSelectedDraftPublicationFreezeService(
+            namespace,
+            clients.selection(),
+            clients.versionState(),
+            clients.publicationOrder(),
+            intakes,
+            fence,
+            checkpoints,
+            authorizations,
+            inventory,
+            applications,
+            selectorCapture,
+            transactions);
+    var inventoryRead =
+        new WorldSelectedPublicationArtifactInventoryReadService(
+            namespace, fence, authorizations, inventory);
+    var freezeAndInventory =
+        new WorldSelectedDraftPublicationFreezeGrpcService(freeze, inventoryRead, namespace);
+    var ownerInventory =
+        new WorldSelectedOwnerInventoryReadGrpcService(
+            namespace,
+            new WorldSelectedOwnerInventoryReadService(
+                namespace, inventoryRead, clients.ownerClosure()));
+    var publishedStart =
+        new WorldPublishedStartLocationReadGrpcService(
+            new WorldPublishedStartLocationRepository(dsl, frozen, applications), namespace);
     var terminals = new WorldPublicationTerminalRepository(dsl, transactions);
-    var completion = new WorldPublicationTerminalCompletionGrpcService(
-        WorldPublicationTerminalService.authenticated(
-            terminals, clients.publicationTerminal(), namespace), namespace);
-    var terminalRead = new WorldPublicationTerminalReadGrpcService(
-        new WorldPublicationTerminalReadService(terminals, namespace), namespace);
+    var completion =
+        new WorldPublicationTerminalCompletionGrpcService(
+            WorldPublicationTerminalService.authenticated(
+                terminals, clients.publicationTerminal(), namespace),
+            namespace);
+    var terminalRead =
+        new WorldPublicationTerminalReadGrpcService(
+            new WorldPublicationTerminalReadService(terminals, namespace), namespace);
 
     return new Components(
-        scoped(draftGraph, Set.of(GAME_DESIGN), raw -> raw instanceof ApplyOriginalDraftGraphRequest r
-            && target.matches(WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding())),
-        scoped(draftTerminal, Set.of(ACCOUNT), raw -> raw instanceof ReadWorldDraftTerminalOutcomeRequest r
-            && target.matches(WorldDraftTerminalReadGrpcCodec.fromRequest(r).accountBinding())),
-        scoped(freezeAndInventory, Set.of(GAME_DESIGN), raw -> switch (raw) {
-          case BeginVersionPublicationFreezeRequest r ->
-              target.matches(WorldSelectedDraftPublicationFreezeGrpcCodec.fromRequest(r));
-          case ReadSelectedPublicationArtifactInventoryRequest r ->
-              target.matches(WorldSelectedPublicationArtifactInventoryGrpcCodec.fromRequest(r).request());
-          default -> false;
-        }),
-        scoped(ownerInventory, Set.of("entity-management-service", "game-logic-service"), raw ->
-            raw instanceof ReadSelectedOwnerWorldInventoryRequest r
-                && target.matches(SelectedOwnerWorldInventoryReadGrpcCodec.fromRequest(r)
-                    .freezeEvidence().request())),
-        scoped(publishedStart, Set.of(GAME_DESIGN), raw -> {
-          if (!(raw instanceof ReadWorldPublishedStartLocationRequest r)) return false;
-          var request = WorldPublishedStartLocationGrpcCodec.fromRequest(r);
-          return NAMESPACE.equals(request.targetNamespace())
-              && target.matchesIdentity(request.canonicalTenantId(), request.canonicalVersionId());
-        }),
-        scoped(completion, Set.of(GAME_DESIGN), raw -> raw instanceof CompleteVersionPublicationRequest r
-            && target.matchesOperation(WorldPublicationTerminalCompletionGrpcCodec.fromRequest(r)
-                .originalOperation())),
-        scoped(terminalRead, Set.of(ACCOUNT), raw -> raw instanceof ReadPublicationTerminalRequest r
-            && target.matchesOperation(WorldPublicationTerminalReadGrpcCodec.fromRequest(r)
-                .originalOperation())));
+        scoped(
+            draftGraph,
+            Set.of(GAME_DESIGN),
+            raw ->
+                raw instanceof ApplyOriginalDraftGraphRequest r
+                    && target.matches(
+                        WorldOriginalDraftGraphApplyGrpcCodec.fromRequest(r).accountBinding())),
+        scoped(
+            draftTerminal,
+            Set.of(ACCOUNT),
+            raw ->
+                raw instanceof ReadWorldDraftTerminalOutcomeRequest r
+                    && target.matches(
+                        WorldDraftTerminalReadGrpcCodec.fromRequest(r).accountBinding())),
+        scoped(
+            freezeAndInventory,
+            Set.of(GAME_DESIGN),
+            raw ->
+                switch (raw) {
+                  case BeginVersionPublicationFreezeRequest r ->
+                      target.matches(WorldSelectedDraftPublicationFreezeGrpcCodec.fromRequest(r));
+                  case ReadSelectedPublicationArtifactInventoryRequest r ->
+                      target.matches(
+                          WorldSelectedPublicationArtifactInventoryGrpcCodec.fromRequest(r)
+                              .request());
+                  default -> false;
+                }),
+        scoped(
+            ownerInventory,
+            Set.of("entity-management-service", "game-logic-service"),
+            raw ->
+                raw instanceof ReadSelectedOwnerWorldInventoryRequest r
+                    && target.matches(
+                        SelectedOwnerWorldInventoryReadGrpcCodec.fromRequest(r)
+                            .freezeEvidence()
+                            .request())),
+        scoped(
+            publishedStart,
+            Set.of(GAME_DESIGN),
+            raw -> {
+              if (!(raw instanceof ReadWorldPublishedStartLocationRequest r)) return false;
+              var request = WorldPublishedStartLocationGrpcCodec.fromRequest(r);
+              return NAMESPACE.equals(request.targetNamespace())
+                  && target.matchesIdentity(
+                      request.canonicalTenantId(), request.canonicalVersionId());
+            }),
+        scoped(
+            completion,
+            Set.of(GAME_DESIGN),
+            raw ->
+                raw instanceof CompleteVersionPublicationRequest r
+                    && target.matchesOperation(
+                        WorldPublicationTerminalCompletionGrpcCodec.fromRequest(r)
+                            .originalOperation())),
+        scoped(
+            terminalRead,
+            Set.of(ACCOUNT),
+            raw ->
+                raw instanceof ReadPublicationTerminalRequest r
+                    && target.matchesOperation(
+                        WorldPublicationTerminalReadGrpcCodec.fromRequest(r).originalOperation())));
   }
 
   static void requireEnabled(boolean enabled, String namespace, Target target) {
@@ -224,45 +304,50 @@ public final class WorldPlayableDevAuthoringManualFactory {
 
   static BindableService scoped(
       BindableService delegate, Set<String> allowedPeers, Predicate<Object> exactTarget) {
-    return () -> ServerInterceptors.intercept(delegate, new ServerInterceptor() {
-      @Override
-      public <Q, R> ServerCall.Listener<Q> interceptCall(
-          ServerCall<Q, R> call, Metadata headers, ServerCallHandler<Q, R> next) {
-        var peer = GrpcPeerIdentity.current();
-        if (peer == null || !NAMESPACE.equals(peer.namespace())
-            || !allowedPeers.contains(peer.service())
-            || !("spiffe://firemud/ns/" + NAMESPACE + "/sa/" + peer.service()).equals(peer.uri())
-            || SessionContext.hasAuthenticatedCallerContext()) {
-          call.close(Status.PERMISSION_DENIED, new Metadata());
-          return new ServerCall.Listener<>() {};
-        }
-        return new ForwardingServerCallListener.SimpleForwardingServerCallListener<>(
-            next.startCall(call, headers)) {
-          private boolean refused;
+    return () ->
+        ServerInterceptors.intercept(
+            delegate,
+            new ServerInterceptor() {
+              @Override
+              public <Q, R> ServerCall.Listener<Q> interceptCall(
+                  ServerCall<Q, R> call, Metadata headers, ServerCallHandler<Q, R> next) {
+                var peer = GrpcPeerIdentity.current();
+                if (peer == null
+                    || !NAMESPACE.equals(peer.namespace())
+                    || !allowedPeers.contains(peer.service())
+                    || !("spiffe://firemud/ns/" + NAMESPACE + "/sa/" + peer.service())
+                        .equals(peer.uri())
+                    || SessionContext.hasAuthenticatedCallerContext()) {
+                  call.close(Status.PERMISSION_DENIED, new Metadata());
+                  return new ServerCall.Listener<>() {};
+                }
+                return new ForwardingServerCallListener.SimpleForwardingServerCallListener<>(
+                    next.startCall(call, headers)) {
+                  private boolean refused;
 
-          @Override
-          public void onMessage(Q message) {
-            if (refused) return;
-            boolean allowed;
-            try {
-              allowed = exactTarget.test(message);
-            } catch (RuntimeException invalid) {
-              allowed = false;
-            }
-            if (allowed) {
-              super.onMessage(message);
-            } else {
-              refused = true;
-              call.close(Status.PERMISSION_DENIED, new Metadata());
-            }
-          }
+                  @Override
+                  public void onMessage(Q message) {
+                    if (refused) return;
+                    boolean allowed;
+                    try {
+                      allowed = exactTarget.test(message);
+                    } catch (RuntimeException invalid) {
+                      allowed = false;
+                    }
+                    if (allowed) {
+                      super.onMessage(message);
+                    } else {
+                      refused = true;
+                      call.close(Status.PERMISSION_DENIED, new Metadata());
+                    }
+                  }
 
-          @Override
-          public void onHalfClose() {
-            if (!refused) super.onHalfClose();
-          }
-        };
-      }
-    });
+                  @Override
+                  public void onHalfClose() {
+                    if (!refused) super.onHalfClose();
+                  }
+                };
+              }
+            });
   }
 }

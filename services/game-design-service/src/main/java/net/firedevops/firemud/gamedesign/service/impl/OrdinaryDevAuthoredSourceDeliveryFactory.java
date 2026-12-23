@@ -7,8 +7,8 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
 import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.SSLException;
+import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
@@ -40,56 +40,102 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
 
   /** Explicit owner-local handoff after Account has actually settled the original initial Draft. */
   public static WorldAuthoredVersionIdentityEvidence.Result deliverOriginal(
-      boolean enabled, String namespace, String worldEndpoint, CommonGrpcClientProperties tls,
-      DSLContext dsl, PlatformTransactionManager transactions, ManagedChannel accountChannel,
-      DevInitialDraftCreationReceipt requested) throws IOException {
-    try (var components = open(enabled, namespace, worldEndpoint, tls, dsl, transactions, accountChannel)) {
+      boolean enabled,
+      String namespace,
+      String worldEndpoint,
+      CommonGrpcClientProperties tls,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      ManagedChannel accountChannel,
+      DevInitialDraftCreationReceipt requested)
+      throws IOException {
+    try (var components =
+        open(enabled, namespace, worldEndpoint, tls, dsl, transactions, accountChannel)) {
       var original = Objects.requireNonNull(requested).request();
-      var initial = components.drafts().readCommitted(original)
-          .orElseThrow(() -> new IllegalStateException("Committed original initial Draft unavailable"));
+      var initial =
+          components
+              .drafts()
+              .readCommitted(original)
+              .orElseThrow(
+                  () -> new IllegalStateException("Committed original initial Draft unavailable"));
       requireExactOriginal(requested, initial);
       var action = original.action();
-      var custody = new GrpcDevOperatorCustodyClient(accountChannel).readCustody(
-          action.kind(), action.targetOperationId(), action.requestDigest());
+      var custody =
+          new GrpcDevOperatorCustodyClient(accountChannel)
+              .readCustody(action.kind(), action.targetOperationId(), action.requestDigest());
       requireSettled(original, initial, custody);
-      return components.delivery().deliver(original,
-          DevInitialDraftSourceDeliveryGrpcCodec.sourceReadId(initial),
-          DevInitialDraftSourceDeliveryGrpcCodec.versionReadId(initial));
+      return components
+          .delivery()
+          .deliver(
+              original,
+              DevInitialDraftSourceDeliveryGrpcCodec.sourceReadId(initial),
+              DevInitialDraftSourceDeliveryGrpcCodec.versionReadId(initial));
     }
   }
 
   public static Server createUnstartedDelivery(
-      boolean enabled, String namespace, String address, KeyManagerFactory keys,
-      TrustManagerFactory trust, LoggingInterceptor logging, MetricsInterceptor metrics,
-      TracingInterceptor tracing, String worldEndpoint, CommonGrpcClientProperties tls,
-      DSLContext dsl, PlatformTransactionManager transactions, ManagedChannel accountChannel) {
+      boolean enabled,
+      String namespace,
+      String address,
+      KeyManagerFactory keys,
+      TrustManagerFactory trust,
+      LoggingInterceptor logging,
+      MetricsInterceptor metrics,
+      TracingInterceptor tracing,
+      String worldEndpoint,
+      CommonGrpcClientProperties tls,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      ManagedChannel accountChannel) {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
     requireWorldEndpoint(worldEndpoint);
     var requiredTls = FileBackedMtls.require(tls, "Ordinary dev authored source");
     Objects.requireNonNull(dsl);
     Objects.requireNonNull(transactions);
     Objects.requireNonNull(accountChannel);
-    var receiver = new DevInitialDraftSourceDeliveryGrpcService(
-        original -> deliverOriginal(true, namespace, worldEndpoint, requiredTls, dsl, transactions,
-            accountChannel, original));
+    var receiver =
+        new DevInitialDraftSourceDeliveryGrpcService(original ->
+            deliverOriginal(
+                true,
+                namespace,
+                worldEndpoint,
+                requiredTls,
+                dsl,
+                transactions,
+                accountChannel,
+                original));
     return OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
-        true, namespace, address,
+        true,
+        namespace,
+        address,
         OrdinaryDevAuthoringPrivateServerFactory.Purpose.GDS_DRAFT_SOURCE_DELIVERY,
-        keys, trust, logging, metrics, tracing,
-        List.of(ServerInterceptors.interceptForward(receiver, new OrdinaryDevGdsReadRoleGuard("account-service"))));
+        keys,
+        trust,
+        logging,
+        metrics,
+        tracing,
+        List.of(
+            ServerInterceptors.interceptForward(
+                receiver, new OrdinaryDevGdsReadRoleGuard("account-service"))));
   }
 
-  static void requireExactOriginal(DevInitialDraftCreationReceipt requested,
-      DevInitialDraftCreationReceipt retained) {
-    if (requested == null || retained == null || requested.schemaVersion() != 2
+  static void requireExactOriginal(
+      DevInitialDraftCreationReceipt requested, DevInitialDraftCreationReceipt retained) {
+    if (requested == null
+        || retained == null
+        || requested.schemaVersion() != 2
         || !java.util.Arrays.equals(requested.canonicalBytes(), retained.canonicalBytes())) {
       throw new IllegalStateException("Exact retained original initial Draft receipt required");
     }
   }
 
-  static void requireSettled(DevInitialDraftCreationRequest original,
-      DevInitialDraftCreationReceipt initial, DevOperatorCustody custody) {
-    if (original.schemaVersion() != 2 || !original.equals(initial.request()) || custody == null
+  static void requireSettled(
+      DevInitialDraftCreationRequest original,
+      DevInitialDraftCreationReceipt initial,
+      DevOperatorCustody custody) {
+    if (original.schemaVersion() != 2
+        || !original.equals(initial.request())
+        || custody == null
         || custody.outcome() != DevOperatorCustody.Outcome.COMMITTED
         || !original.action().equals(custody.grant().action())
         || !initial.originalGrantDigest().equals(custody.grant().digest())
@@ -116,20 +162,26 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
     Objects.requireNonNull(transactions);
     var drafts =
         DevInitialDraftCreationManualFactory.createOwner(
-            true, NAMESPACE, dsl, transactions,
-            new GrpcDevOperatorCustodyClient(Objects.requireNonNull(existingPrivateAccountChannel)));
+            true,
+            NAMESPACE,
+            dsl,
+            transactions,
+            new GrpcDevOperatorCustodyClient(
+                Objects.requireNonNull(existingPrivateAccountChannel)));
     var endpoints = new ServiceEndpointsProperties();
     endpoints.setWorldManagementService(worldEndpoint);
-    var channels = new GrpcChannelFactory() {
-      @Override
-      public ManagedChannel buildChannel(
-          String target, int defaultPort, CommonGrpcClientProperties props, boolean keepAlive)
-          throws SSLException {
-        return buildChannelWithoutRetries(target, defaultPort, props, keepAlive);
-      }
-    };
+    var channels =
+        new GrpcChannelFactory() {
+          @Override
+          public ManagedChannel buildChannel(
+              String target, int defaultPort, CommonGrpcClientProperties props, boolean keepAlive)
+              throws SSLException {
+            return buildChannelWithoutRetries(target, defaultPort, props, keepAlive);
+          }
+        };
     var source = new WorldAuthoredSourceIntakeClient(endpoints, requiredTls, channels, NAMESPACE);
-    var version = new WorldAuthoredVersionIdentityClient(endpoints, requiredTls, channels, NAMESPACE);
+    var version =
+        new WorldAuthoredVersionIdentityClient(endpoints, requiredTls, channels, NAMESPACE);
     var mount = new WorldMountedAuthoringTargetClient(endpoints, requiredTls, channels);
     try {
       source.init();
@@ -137,8 +189,15 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
       mount.init();
       return new Components(
           new OrdinaryDevAuthoredSourceDelivery(
-              true, NAMESPACE, drafts, new GameAuthoredWorldSourceRepository(dsl),
-              new GameAuthoredWorldSourceDeliveryRepository(dsl), source, version, mount, transactions),
+              true,
+              NAMESPACE,
+              drafts,
+              new GameAuthoredWorldSourceRepository(dsl),
+              new GameAuthoredWorldSourceDeliveryRepository(dsl),
+              source,
+              version,
+              mount,
+              transactions),
           source,
           version,
           mount,
@@ -155,15 +214,19 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
 
   private static void requireWorldEndpoint(String worldEndpoint) {
     if (worldEndpoint == null
-        || !worldEndpoint.matches("(?:localhost|127\\.0\\.0\\.1|world-management-service"
-            + "(?:\\.playable-dev(?:\\.svc(?:\\.cluster\\.local)?)?)?):[1-9][0-9]{0,4}")
+        || !worldEndpoint.matches(
+            "(?:localhost|127\\.0\\.0\\.1|world-management-service"
+                + "(?:\\.playable-dev(?:\\.svc(?:\\.cluster\\.local)?)?)?):[1-9][0-9]{0,4}")
         || Integer.parseInt(worldEndpoint.substring(worldEndpoint.lastIndexOf(':') + 1)) > 65535) {
-      throw new IllegalArgumentException("An explicit private World authoring endpoint is required");
+      throw new IllegalArgumentException(
+          "An explicit private World authoring endpoint is required");
     }
   }
 
-  private static void close(WorldMountedAuthoringTargetClient mount,
-      WorldAuthoredVersionIdentityClient version, WorldAuthoredSourceIntakeClient source)
+  private static void close(
+      WorldMountedAuthoringTargetClient mount,
+      WorldAuthoredVersionIdentityClient version,
+      WorldAuthoredSourceIntakeClient source)
       throws IOException {
     try {
       mount.close();
@@ -178,8 +241,9 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
     closeVersionAndSource(version, source);
   }
 
-  private static void closeVersionAndSource(WorldAuthoredVersionIdentityClient version,
-      WorldAuthoredSourceIntakeClient source) throws IOException {
+  private static void closeVersionAndSource(
+      WorldAuthoredVersionIdentityClient version, WorldAuthoredSourceIntakeClient source)
+      throws IOException {
     try {
       version.close();
     } catch (IOException failure) {

@@ -21,12 +21,30 @@ class AccountDevOperatorAuthorityTest {
     var fences = mock(DraftAuthorizationFenceRepository.class);
     var readback = mock(AccountDevOperatorAuthority.TargetReadback.class);
     var manager = mock(PlatformTransactionManager.class);
-    assertThatThrownBy(() -> new AccountDevOperatorAuthority(false, "playable-dev", dsl,
-        actors, fences, readback, manager, Clock.systemUTC(), 30000))
+    assertThatThrownBy(() ->
+            new AccountDevOperatorAuthority(
+                false,
+                "playable-dev",
+                dsl,
+                actors,
+                fences,
+                readback,
+                manager,
+                Clock.systemUTC(),
+                30000))
         .isInstanceOf(IllegalStateException.class);
     for (String namespace : List.of("prod", "production", "dev")) {
-      assertThatThrownBy(() -> new AccountDevOperatorAuthority(true, namespace, dsl,
-          actors, fences, readback, manager, Clock.systemUTC(), 30000))
+      assertThatThrownBy(() ->
+              new AccountDevOperatorAuthority(
+                  true,
+                  namespace,
+                  dsl,
+                  actors,
+                  fences,
+                  readback,
+                  manager,
+                  Clock.systemUTC(),
+                  30000))
           .isInstanceOf(IllegalStateException.class);
     }
     verifyNoInteractions(dsl, actors, fences, readback, manager);
@@ -39,14 +57,26 @@ class AccountDevOperatorAuthorityTest {
     var fences = mock(DraftAuthorizationFenceRepository.class);
     var readback = mock(AccountDevOperatorAuthority.TargetReadback.class);
     var manager = mock(PlatformTransactionManager.class);
-    var owner = new AccountDevOperatorAuthority(true, "playable-dev", dsl,
-        actors, fences, readback, manager, Clock.systemUTC(), 30000);
-    var action = new DevOperatorAction(DevOperatorAction.Kind.CREATE_DRAFT,
-        UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
-        UUID.randomUUID(), null, null, "sha256:" + "a".repeat(64), "sha256:" + "b".repeat(64));
-    assertThatThrownBy(() -> owner.readCustody(action.kind(), action.targetOperationId(),
-        action.requestDigest())).isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> owner.requireCurrent(action, null)).isInstanceOf(IllegalStateException.class);
+    var owner =
+        new AccountDevOperatorAuthority(
+            true, "playable-dev", dsl, actors, fences, readback, manager, Clock.systemUTC(), 30000);
+    var action =
+        new DevOperatorAction(
+            DevOperatorAction.Kind.CREATE_DRAFT,
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            null,
+            null,
+            "sha256:" + "a".repeat(64),
+            "sha256:" + "b".repeat(64));
+    assertThatThrownBy(() ->
+            owner.readCustody(action.kind(), action.targetOperationId(), action.requestDigest()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> owner.requireCurrent(action, null))
+        .isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> owner.settle(action)).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(dsl, actors, fences, readback, manager);
   }

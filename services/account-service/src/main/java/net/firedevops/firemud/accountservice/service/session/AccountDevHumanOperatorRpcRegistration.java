@@ -22,8 +22,8 @@ import net.firedevops.firemud.account.v1.DevHumanPrimary;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
-import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
+import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
@@ -36,21 +36,37 @@ import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
  */
 final class AccountDevHumanOperatorRpcRegistration {
   static final int MAX_REQUEST_BYTES = 32 * 1024;
+
   private AccountDevHumanOperatorRpcRegistration() {}
 
-  static Server createUnstarted(boolean enabled, String namespace, String privateAddress,
-      KeyManagerFactory accountServerKeys, TrustManagerFactory operatorOnlyTrust,
+  static Server createUnstarted(
+      boolean enabled,
+      String namespace,
+      String privateAddress,
+      KeyManagerFactory accountServerKeys,
+      TrustManagerFactory operatorOnlyTrust,
       AccountDevHumanAuthoringPhaseRunner runner) {
-    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, privateAddress);
+    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(
+        enabled, namespace, privateAddress);
     var service = new OperatorService(Objects.requireNonNull(runner));
     var policy = GrpcRequestBytePolicy.ordinary();
-    var factory = new BoundedGrpcServerFactory(privateAddress, List.of(),
-        Objects.requireNonNull(accountServerKeys), Objects.requireNonNull(operatorOnlyTrust),
-        TlsServerCredentials.ClientAuth.REQUIRE, policy, MAX_REQUEST_BYTES);
-    var gate = new AccountDevOperatorInvocation(Set.of(
-        DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod().getFullMethodName(),
-        DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod().getFullMethodName(),
-        DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod().getFullMethodName()));
+    var factory =
+        new BoundedGrpcServerFactory(
+            privateAddress,
+            List.of(),
+            Objects.requireNonNull(accountServerKeys),
+            Objects.requireNonNull(operatorOnlyTrust),
+            TlsServerCredentials.ClientAuth.REQUIRE,
+            policy,
+            MAX_REQUEST_BYTES);
+    var gate =
+        new AccountDevOperatorInvocation(
+            Set.of(
+                DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod().getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod()
+                    .getFullMethodName()));
     factory.addService(ServerInterceptors.interceptForward(service, gate));
     return factory.createServer();
   }
@@ -58,10 +74,14 @@ final class AccountDevHumanOperatorRpcRegistration {
   private static final class OperatorService
       extends DevHumanAuthoringOperatorServiceGrpc.DevHumanAuthoringOperatorServiceImplBase {
     private final AccountDevHumanAuthoringPhaseRunner runner;
-    OperatorService(AccountDevHumanAuthoringPhaseRunner runner) { this.runner = runner; }
+
+    OperatorService(AccountDevHumanAuthoringPhaseRunner runner) {
+      this.runner = runner;
+    }
 
     @Override
-    public void createTenant(DevHumanTenantRequest wire, StreamObserver<DevHumanTenantResponse> out) {
+    public void createTenant(
+        DevHumanTenantRequest wire, StreamObserver<DevHumanTenantResponse> out) {
       if (!authorized(out)) return;
       final AccountControlUiIssuanceService.AccountSignInRequest primary;
       final AccountDevHumanAuthoringPhaseRunner.TenantInputs original;
@@ -70,17 +90,29 @@ final class AccountDevHumanOperatorRpcRegistration {
       try {
         envelope(wire, wire.getSchemaVersionList());
         var p = primary(single(wire.getPrimaryList()));
-        primary = new AccountControlUiIssuanceService.AccountSignInRequest(
-            p.id(), p.email(), p.secret(), p.context(), AccountDevOperatorInvocation.requireCurrent());
+        primary =
+            new AccountControlUiIssuanceService.AccountSignInRequest(
+                p.id(),
+                p.email(),
+                p.secret(),
+                p.context(),
+                AccountDevOperatorInvocation.requireCurrent());
         recentSecret = secret(single(wire.getReauthenticationSecretList()));
-        original = new AccountDevHumanAuthoringPhaseRunner.TenantInputs(
-            uuid(single(wire.getRequestIdList())), uuid(single(wire.getCreationOperationIdList())),
-            uuid(single(wire.getGameDesignCreationRequestIdList())), uuid(single(wire.getPolicyOperationIdList())),
-            uuid(single(wire.getReauthenticationRequestIdList())), uuid(single(wire.getExpectedCreatorAccountIdList())),
-            single(wire.getSourceGameTenantKeyList()), single(wire.getNameList()),
-            optional(wire.getDescriptionList()), uuid(single(wire.getCreatorPartyIdList())),
-            uuid(single(wire.getConsentOperationIdList())), single(wire.getConsentStatementVersionList()),
-            single(wire.getAffirmativeConsentList()));
+        original =
+            new AccountDevHumanAuthoringPhaseRunner.TenantInputs(
+                uuid(single(wire.getRequestIdList())),
+                uuid(single(wire.getCreationOperationIdList())),
+                uuid(single(wire.getGameDesignCreationRequestIdList())),
+                uuid(single(wire.getPolicyOperationIdList())),
+                uuid(single(wire.getReauthenticationRequestIdList())),
+                uuid(single(wire.getExpectedCreatorAccountIdList())),
+                single(wire.getSourceGameTenantKeyList()),
+                single(wire.getNameList()),
+                optional(wire.getDescriptionList()),
+                uuid(single(wire.getCreatorPartyIdList())),
+                uuid(single(wire.getConsentOperationIdList())),
+                single(wire.getConsentStatementVersionList()),
+                single(wire.getAffirmativeConsentList()));
         operatorId = uuid(single(wire.getDraftOperatorOperationIdList()));
         targetId = uuid(single(wire.getDraftTargetOperationIdList()));
         notes = single(wire.getDraftNotesList());
@@ -93,10 +125,12 @@ final class AccountDevHumanOperatorRpcRegistration {
         net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest.requestDigest(
             "playable-dev", registrationId, operatorId, tenantSlug, worldSlug, worldDisplayName);
         if (!net.firedevops.firemud.common.publication.RealmEntryPolicy.isCanonicalSlug(worldSlug)
-            || registrationId.equals(operatorId) || registrationId.equals(targetId)
+            || registrationId.equals(operatorId)
+            || registrationId.equals(targetId)
             || registrationId.equals(original.gameDesignCreationRequestId())
             || registrationId.equals(original.creationOperationId())) throw invalid();
-        if (operatorId.equals(targetId) || notes.codePointCount(0, notes.length()) > 255
+        if (operatorId.equals(targetId)
+            || notes.codePointCount(0, notes.length()) > 255
             || notes.indexOf(0) != -1) throw invalid();
         GameTenantCreationDigest.utf8ByteLength(notes);
       } catch (RuntimeException malformed) {
@@ -105,13 +139,25 @@ final class AccountDevHumanOperatorRpcRegistration {
       }
       try {
         var phase = runner.createTenant(primary, original, recentSecret);
-        var response = DevHumanTenantResponse.newBuilder().addSchemaVersion(1)
-            .addCreationOperationId(original.creationOperationId().toString()).addState(phase.state().name());
+        var response =
+            DevHumanTenantResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addCreationOperationId(original.creationOperationId().toString())
+                .addState(phase.state().name());
         if (phase.state() == AccountTenantCreationCoordinator.State.COMPLETED) {
           var birth = Objects.requireNonNull(phase.birth());
-          var exact = new DevInitialDraftCreationRequest(operatorId, targetId, birth.original(),
-              birth.receipt(), birth.accountCompletionDigest(), notes, registrationId,
-              tenantSlug, worldSlug, worldDisplayName);
+          var exact =
+              new DevInitialDraftCreationRequest(
+                  operatorId,
+                  targetId,
+                  birth.original(),
+                  birth.receipt(),
+                  birth.accountCompletionDigest(),
+                  notes,
+                  registrationId,
+                  tenantSlug,
+                  worldSlug,
+                  worldDisplayName);
           response.addInitialDraftRequest(ByteString.copyFrom(exact.canonicalBytes()));
         }
         out.onNext(response.build());
@@ -122,8 +168,8 @@ final class AccountDevHumanOperatorRpcRegistration {
     }
 
     @Override
-    public void createInitialDraft(DevHumanInitialDraftRequest wire,
-        StreamObserver<DevHumanInitialDraftResponse> out) {
+    public void createInitialDraft(
+        DevHumanInitialDraftRequest wire, StreamObserver<DevHumanInitialDraftResponse> out) {
       if (!authorized(out)) return;
       final DevInitialDraftCreationRequest original;
       final AccountControlUiIssuanceService.Request login;
@@ -137,8 +183,11 @@ final class AccountDevHumanOperatorRpcRegistration {
       }
       try {
         var receipt = runner.resumeInitialDraft(login, original);
-        out.onNext(DevHumanInitialDraftResponse.newBuilder().addSchemaVersion(1)
-            .addInitialDraftReceipt(ByteString.copyFrom(receipt.canonicalBytes())).build());
+        out.onNext(
+            DevHumanInitialDraftResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addInitialDraftReceipt(ByteString.copyFrom(receipt.canonicalBytes()))
+                .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
         unavailable(out);
@@ -146,7 +195,8 @@ final class AccountDevHumanOperatorRpcRegistration {
     }
 
     @Override
-    public void deliverInitialDraftSource(DevHumanDeliverInitialDraftSourceRequest wire,
+    public void deliverInitialDraftSource(
+        DevHumanDeliverInitialDraftSourceRequest wire,
         StreamObserver<DevHumanDeliverInitialDraftSourceResponse> out) {
       if (!authorized(out)) return;
       final DevInitialDraftCreationReceipt initial;
@@ -162,16 +212,24 @@ final class AccountDevHumanOperatorRpcRegistration {
       try {
         var result = runner.deliverInitialDraftSource(login, initial);
         byte[] receipt = WorldAuthoredVersionIdentityGrpcCodec.toResponse(result).toByteArray();
-        if (receipt.length == 0 || receipt.length > WorldAuthoredVersionIdentityGrpcCodec.MAX_RESPONSE_WIRE_BYTES) {
+        if (receipt.length == 0
+            || receipt.length > WorldAuthoredVersionIdentityGrpcCodec.MAX_RESPONSE_WIRE_BYTES) {
           throw invalid();
         }
-        out.onNext(DevHumanDeliverInitialDraftSourceResponse.newBuilder().addSchemaVersion(1)
-            .addWorldIdentityReceipt(ByteString.copyFrom(receipt)).build());
+        out.onNext(
+            DevHumanDeliverInitialDraftSourceResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addWorldIdentityReceipt(ByteString.copyFrom(receipt))
+                .build());
         out.onCompleted();
       } catch (RuntimeException unresolved) {
-        // No local success or new source claim on uncertainty; retry the same retained initial receipt.
-        out.onError(Status.UNAVAILABLE.withDescription(
-            "Exact initial Draft source delivery unavailable; retain original receipt and World target").asRuntimeException());
+        // No local success or new source claim on uncertainty; retry the same retained initial
+        // receipt.
+        out.onError(
+            Status.UNAVAILABLE
+                .withDescription(
+                    "Exact initial Draft source delivery unavailable; retain original receipt and World target")
+                .asRuntimeException());
       }
     }
 
@@ -190,54 +248,80 @@ final class AccountDevHumanOperatorRpcRegistration {
         return false;
       }
     }
+
     private static void envelope(Message wire, List<Integer> schema) {
-      if (wire == null || wire.getSerializedSize() > MAX_REQUEST_BYTES
-          || !wire.getUnknownFields().asMap().isEmpty() || single(schema) != 1) throw invalid();
+      if (wire == null
+          || wire.getSerializedSize() > MAX_REQUEST_BYTES
+          || !wire.getUnknownFields().asMap().isEmpty()
+          || single(schema) != 1) throw invalid();
     }
+
     private static Primary primary(DevHumanPrimary wire) {
       if (!wire.getUnknownFields().asMap().isEmpty()) throw invalid();
       String email = single(wire.getEmailList());
       if (email.isBlank() || email.length() > 254) throw invalid();
-      return new Primary(uuid(single(wire.getRequestIdList())),
-          uuid(single(wire.getCallerContextIdList())), email, secret(single(wire.getSecretList())));
+      return new Primary(
+          uuid(single(wire.getRequestIdList())),
+          uuid(single(wire.getCallerContextIdList())),
+          email,
+          secret(single(wire.getSecretList())));
     }
+
     private record Primary(UUID id, UUID context, String email, String secret) {
-      @Override public String toString() { return "DevHumanPrimary[redacted]"; }
+      @Override
+      public String toString() {
+        return "DevHumanPrimary[redacted]";
+      }
     }
+
     private static String secret(String value) {
       if (value.isEmpty() || value.length() > 1024) throw invalid();
       return value;
     }
+
     private static AccountControlUiIssuanceService.Request selected(
         Primary p, DevInitialDraftCreationRequest original) {
       return new AccountControlUiIssuanceService.Request(
           p.id(), p.email(), p.secret(), original.action().tenantId(), p.context());
     }
+
     private static DevInitialDraftCreationRequest initial(ByteString bytes) {
       return DevInitialDraftCreationGrpcCodec.decodeRequest(bytes.toByteArray());
     }
+
     private static UUID uuid(String text) {
       UUID id = UUID.fromString(text);
       if (id.equals(new UUID(0, 0)) || !id.toString().equals(text)) throw invalid();
       return id;
     }
+
     private static <T> T single(List<T> values) {
       if (values.size() != 1) throw invalid();
       return values.getFirst();
     }
+
     private static <T> T optional(List<T> values) {
       if (values.size() > 1) throw invalid();
       return values.isEmpty() ? null : values.getFirst();
     }
+
     private static IllegalArgumentException invalid() {
       return new IllegalArgumentException("Exact bounded developer authoring request required");
     }
+
     private static void invalid(StreamObserver<?> out) {
-      out.onError(Status.INVALID_ARGUMENT.withDescription("Exact bounded developer authoring request required").asRuntimeException());
+      out.onError(
+          Status.INVALID_ARGUMENT
+              .withDescription("Exact bounded developer authoring request required")
+              .asRuntimeException());
     }
+
     private static void unavailable(StreamObserver<?> out) {
       // Never relay secrets, owner exception text or claim a terminal outcome on uncertainty.
-      out.onError(Status.UNAVAILABLE.withDescription("Exact developer authoring phase unavailable").asRuntimeException());
+      out.onError(
+          Status.UNAVAILABLE
+              .withDescription("Exact developer authoring phase unavailable")
+              .asRuntimeException());
     }
   }
 }

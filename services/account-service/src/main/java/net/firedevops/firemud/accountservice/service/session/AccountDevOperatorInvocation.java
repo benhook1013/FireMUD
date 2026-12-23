@@ -19,8 +19,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /** Dedicated non-workload operator identity; never impersonates or mints a Gateway context. */
 final class AccountDevOperatorInvocation implements ServerInterceptor {
-  static final String URI = "spiffe://firemud/ns/playable-dev/sa/playable-dev-installation-operator";
-  private static final Context.Key<Call> VERIFIED = Context.key("account-dev-operator-verified-tls");
+  static final String URI =
+      "spiffe://firemud/ns/playable-dev/sa/playable-dev-installation-operator";
+  private static final Context.Key<Call> VERIFIED =
+      Context.key("account-dev-operator-verified-tls");
   private static final Metadata.Key<String> AUTH =
       Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
   private final Set<String> methods;
@@ -35,9 +37,12 @@ final class AccountDevOperatorInvocation implements ServerInterceptor {
 
   static SourceContext requireCurrent() {
     Call call = VERIFIED.get();
-    if (call == null || GrpcPeerIdentity.current() != null
-        || SessionContext.hasAuthenticatedCallerContext() || SessionContext.isInternalService()
-        || SessionContext.getServiceName() != null || SessionContext.getServiceInstanceId() != null
+    if (call == null
+        || GrpcPeerIdentity.current() != null
+        || SessionContext.hasAuthenticatedCallerContext()
+        || SessionContext.isInternalService()
+        || SessionContext.getServiceName() != null
+        || SessionContext.getServiceInstanceId() != null
         || TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) throw unavailable();
     return call.source();
@@ -64,7 +69,9 @@ final class AccountDevOperatorInvocation implements ServerInterceptor {
     if (session == null) return false;
     try {
       var peer = session.getPeerCertificates();
-      return peer != null && peer.length > 0 && peer[0] instanceof X509Certificate leaf
+      return peer != null
+          && peer.length > 0
+          && peer[0] instanceof X509Certificate leaf
           && exactOperator(leaf);
     } catch (javax.net.ssl.SSLPeerUnverifiedException | RuntimeException denied) {
       return false;
@@ -77,13 +84,18 @@ final class AccountDevOperatorInvocation implements ServerInterceptor {
     if (!methods.contains(call.getMethodDescriptor().getFullMethodName())
         || headers.containsKey(AUTH)
         || !exactOperator(call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION))
-        || !(call.getAttributes().get(Grpc.TRANSPORT_ATTR_REMOTE_ADDR) instanceof InetSocketAddress remote)
-        || remote.getAddress() == null || GrpcPeerIdentity.current() != null
-        || SessionContext.hasAuthenticatedCallerContext() || SessionContext.isInternalService()
-        || SessionContext.getServiceName() != null || SessionContext.getServiceInstanceId() != null
+        || !(call.getAttributes().get(Grpc.TRANSPORT_ATTR_REMOTE_ADDR)
+            instanceof InetSocketAddress remote)
+        || remote.getAddress() == null
+        || GrpcPeerIdentity.current() != null
+        || SessionContext.hasAuthenticatedCallerContext()
+        || SessionContext.isInternalService()
+        || SessionContext.getServiceName() != null
+        || SessionContext.getServiceInstanceId() != null
         || TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()) {
-      call.close(Status.PERMISSION_DENIED.withDescription("Exact dedicated operator mTLS required"),
+      call.close(
+          Status.PERMISSION_DENIED.withDescription("Exact dedicated operator mTLS required"),
           new Metadata());
       return new ServerCall.Listener<>() {};
     }
@@ -96,8 +108,8 @@ final class AccountDevOperatorInvocation implements ServerInterceptor {
       call.close(Status.PERMISSION_DENIED, new Metadata());
       return new ServerCall.Listener<>() {};
     }
-    return Contexts.interceptCall(Context.current().withValue(VERIFIED, new Call(source)),
-        call, headers, next);
+    return Contexts.interceptCall(
+        Context.current().withValue(VERIFIED, new Call(source)), call, headers, next);
   }
 
   private static IllegalStateException unavailable() {

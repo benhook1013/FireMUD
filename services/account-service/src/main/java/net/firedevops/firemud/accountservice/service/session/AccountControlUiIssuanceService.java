@@ -177,25 +177,41 @@ public final class AccountControlUiIssuanceService {
     requireDevOperatorComposition();
     if (!source.equals(request.sourceContext())) throw denied();
     return issueInternal(
-        new Invocation(request.requestId, request.email, request.secret, request.callerContextId,
-            AccountControlUiAuthority.ScopeKind.ACCOUNT, java.util.Optional.empty(),
-            java.util.Optional.empty(), java.util.Optional.of(source)), true);
+        new Invocation(
+            request.requestId,
+            request.email,
+            request.secret,
+            request.callerContextId,
+            AccountControlUiAuthority.ScopeKind.ACCOUNT,
+            java.util.Optional.empty(),
+            java.util.Optional.empty(),
+            java.util.Optional.of(source)),
+        true);
   }
 
-  IssuedCredential issueDevOperatorTenant(Request request, CapturedEnvironmentBoundary environment) {
+  IssuedCredential issueDevOperatorTenant(
+      Request request, CapturedEnvironmentBoundary environment) {
     Objects.requireNonNull(request);
     AccountDevOperatorInvocation.requireCurrent();
     requireDevOperatorComposition();
     return issueInternal(
-        new Invocation(request.requestId, request.email, request.secret, request.callerContextId,
-            AccountControlUiAuthority.ScopeKind.TENANT, java.util.Optional.of(request.tenantId),
-            java.util.Optional.of(Objects.requireNonNull(environment)), java.util.Optional.empty()), true);
+        new Invocation(
+            request.requestId,
+            request.email,
+            request.secret,
+            request.callerContextId,
+            AccountControlUiAuthority.ScopeKind.TENANT,
+            java.util.Optional.of(request.tenantId),
+            java.util.Optional.of(Objects.requireNonNull(environment)),
+            java.util.Optional.empty()),
+        true);
   }
 
   void requireDevOperatorComposition() {
     if (!"spiffe://firemud/ns/playable-dev/sa/spring-cloud-gateway".equals(protectedCallerUri)
         || !(authority instanceof AccountControlUiAuthority)
-        || credentialAbuse == null || subjectCustody == null) throw denied();
+        || credentialAbuse == null
+        || subjectCustody == null) throw denied();
   }
 
   private void completeVerificationWithoutFailure(GuardedAdmission admission) {

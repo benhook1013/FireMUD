@@ -328,7 +328,8 @@ public class WorldDesignPublicationFenceRepository {
 
   /** Exact current selected freeze read for the private ordinary digest route; no recomputation. */
   Optional<FrozenAttempt> readCurrentSelectedDigestAttempt(
-      OwnerBinding owner, net.firedevops.firemud.common.publication.PublicationDigestRequestBinding binding) {
+      OwnerBinding owner,
+      net.firedevops.firemud.common.publication.PublicationDigestRequestBinding binding) {
     if (TransactionSynchronizationManager.isActualTransactionActive()
         || TransactionSynchronizationManager.isSynchronizationActive()
         || !owner.canonicalTenantId().toString().equals(binding.tenantId())
@@ -336,27 +337,37 @@ public class WorldDesignPublicationFenceRepository {
       throw new ConflictException("Selected World digest requires the exact committed target");
     }
     var resolved = resolveVersion(owner, IntakeReadIntent.COMMITTED_READ);
-    var attemptRow = dsl.selectFrom(ATTEMPT)
-        .where(TARGET_NAMESPACE.eq(owner.targetNamespace())
-            .and(CANONICAL_TENANT_ID.eq(owner.canonicalTenantId()))
-            .and(VERSION_ID.eq(resolved.localVersionKey()))
-            .and(PUBLICATION_REQUEST_ID.eq(binding.publishRequestId())))
-        .fetchOne();
+    var attemptRow =
+        dsl.selectFrom(ATTEMPT)
+            .where(
+                TARGET_NAMESPACE
+                    .eq(owner.targetNamespace())
+                    .and(CANONICAL_TENANT_ID.eq(owner.canonicalTenantId()))
+                    .and(VERSION_ID.eq(resolved.localVersionKey()))
+                    .and(PUBLICATION_REQUEST_ID.eq(binding.publishRequestId())))
+            .fetchOne();
     if (attemptRow == null) return Optional.empty();
     var attempt = toFrozenAttempt(attemptRow);
     if (!owner.equals(attempt.request().ownerBinding())
         || !binding.derivedWorkflowIdentity().equals(attempt.request().publishWorkflowId())
-        || !binding.requestDigest().equals(attempt.request().publicationBinding().requestDigest())) {
-      throw new ConflictException("Selected World digest differs from the retained original freeze");
+        || !binding
+            .requestDigest()
+            .equals(attempt.request().publicationBinding().requestDigest())) {
+      throw new ConflictException(
+          "Selected World digest differs from the retained original freeze");
     }
-    var live = dsl.select(OWNER_FREEZE_PHASE, CURRENT_PUBLICATION_FENCE)
-        .from(OWNER)
-        .where(TARGET_NAMESPACE.eq(owner.targetNamespace())
-            .and(CANONICAL_TENANT_ID.eq(owner.canonicalTenantId()))
-            .and(LOCAL_TENANT_KEY.eq(resolved.receipt().localTenantKey()))
-            .and(VERSION_ID.eq(resolved.localVersionKey())))
-        .fetchOne();
-    if (live == null || !FROZEN.equals(live.get(OWNER_FREEZE_PHASE))
+    var live =
+        dsl.select(OWNER_FREEZE_PHASE, CURRENT_PUBLICATION_FENCE)
+            .from(OWNER)
+            .where(
+                TARGET_NAMESPACE
+                    .eq(owner.targetNamespace())
+                    .and(CANONICAL_TENANT_ID.eq(owner.canonicalTenantId()))
+                    .and(LOCAL_TENANT_KEY.eq(resolved.receipt().localTenantKey()))
+                    .and(VERSION_ID.eq(resolved.localVersionKey())))
+            .fetchOne();
+    if (live == null
+        || !FROZEN.equals(live.get(OWNER_FREEZE_PHASE))
         || !attempt.publicationFence().equals(live.get(CURRENT_PUBLICATION_FENCE))) {
       throw new ConflictException("Selected World digest lacks its current exact freeze");
     }

@@ -15,8 +15,8 @@ import net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryRespons
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc;
 
 /** Separate explicitly configured private operation; no mutation of original Draft ownership. */
-final class DevInitialDraftSourceDeliveryGrpcService extends
-    DevInitialDraftSourceDeliveryServiceGrpc.DevInitialDraftSourceDeliveryServiceImplBase {
+final class DevInitialDraftSourceDeliveryGrpcService
+    extends DevInitialDraftSourceDeliveryServiceGrpc.DevInitialDraftSourceDeliveryServiceImplBase {
   @FunctionalInterface
   interface Delivery {
     WorldAuthoredVersionIdentityEvidence.Result deliver(DevInitialDraftCreationReceipt original)
@@ -30,12 +30,16 @@ final class DevInitialDraftSourceDeliveryGrpcService extends
   }
 
   @Override
-  public void deliverInitialDraftSource(DevInitialDraftSourceDeliveryRequest request,
+  public void deliverInitialDraftSource(
+      DevInitialDraftSourceDeliveryRequest request,
       StreamObserver<DevInitialDraftSourceDeliveryResponse> observer) {
     var peer = GrpcPeerIdentity.current();
-    if (peer == null || !"spiffe://firemud/ns/playable-dev/sa/account-service".equals(peer.uri())
-        || SessionContext.hasAuthenticatedCallerContext() || SessionContext.isInternalService()
-        || SessionContext.getServiceName() != null || SessionContext.getServiceInstanceId() != null) {
+    if (peer == null
+        || !"spiffe://firemud/ns/playable-dev/sa/account-service".equals(peer.uri())
+        || SessionContext.hasAuthenticatedCallerContext()
+        || SessionContext.isInternalService()
+        || SessionContext.getServiceName() != null
+        || SessionContext.getServiceInstanceId() != null) {
       observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
       return;
     }
@@ -53,8 +57,10 @@ final class DevInitialDraftSourceDeliveryGrpcService extends
     } catch (StatusRuntimeException failure) {
       observer.onError(Status.fromCode(failure.getStatus().getCode()).asRuntimeException());
     } catch (IllegalArgumentException | IllegalStateException unavailable) {
-      observer.onError(Status.FAILED_PRECONDITION.withDescription(
-          "Exact settled original source delivery unavailable").asRuntimeException());
+      observer.onError(
+          Status.FAILED_PRECONDITION
+              .withDescription("Exact settled original source delivery unavailable")
+              .asRuntimeException());
     } catch (IOException | RuntimeException unavailable) {
       observer.onError(Status.UNAVAILABLE.asRuntimeException());
     }

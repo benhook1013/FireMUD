@@ -16,9 +16,10 @@ final class OrdinaryDevGdsReadRoleGuard implements ServerInterceptor {
   private final Set<String> peers;
 
   OrdinaryDevGdsReadRoleGuard(String... services) {
-    peers = Arrays.stream(services)
-        .map(service -> "spiffe://firemud/ns/" + DevOperatorAction.NAMESPACE + "/sa/" + service)
-        .collect(Collectors.toUnmodifiableSet());
+    peers =
+        Arrays.stream(services)
+            .map(service -> "spiffe://firemud/ns/" + DevOperatorAction.NAMESPACE + "/sa/" + service)
+            .collect(Collectors.toUnmodifiableSet());
   }
 
   @Override

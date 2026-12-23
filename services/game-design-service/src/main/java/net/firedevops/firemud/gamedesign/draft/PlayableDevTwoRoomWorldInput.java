@@ -41,7 +41,12 @@ public final class PlayableDevTwoRoomWorldInput {
    * These are not runtime IDs or already-applied owner allocations.
    */
   public record InputIds(
-      UUID region, UUID zone, UUID startRoom, UUID eastRoom, UUID eastExit, UUID westExit,
+      UUID region,
+      UUID zone,
+      UUID startRoom,
+      UUID eastRoom,
+      UUID eastExit,
+      UUID westExit,
       List<UUID> logicalRevisions) {
     public InputIds {
       logicalRevisions = List.copyOf(logicalRevisions);
@@ -82,41 +87,89 @@ public final class PlayableDevTwoRoomWorldInput {
         || reviewedBase.reference().kind() != DraftBaseReference.Kind.GENESIS
         || isNil(commitId)
         || ids.logicalRevisions().contains(commitId)
-        || List.of(ids.region(), ids.zone(), ids.startRoom(), ids.eastRoom(),
-            ids.eastExit(), ids.westExit()).contains(commitId)
-        || firstRevisionOrder < 0 || firstRevisionOrder > Integer.MAX_VALUE - 5) {
+        || List.of(
+                ids.region(),
+                ids.zone(),
+                ids.startRoom(),
+                ids.eastRoom(),
+                ids.eastExit(),
+                ids.westExit())
+            .contains(commitId)
+        || firstRevisionOrder < 0
+        || firstRevisionOrder > Integer.MAX_VALUE - 5) {
       throw invalid();
     }
     var declaration = declaration(target, ids.startRoom());
-    var mutations = List.of(
-        mutation(commitId, ids, 0, ids.region(),
-            WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION)
-            .setRegion(RegionDesignMutation.newBuilder().setName("Two-room region"))
-            .setFreshGraphDeclaration(declaration).build(),
-        mutation(commitId, ids, 1, ids.zone(),
-            WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ZONE)
-            .setZone(ZoneDesignMutation.newBuilder()
-                .setRegionId(ids.region().toString()).setName("Two-room zone")).build(),
-        mutation(commitId, ids, 2, ids.startRoom(),
-            WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
-            .setRoom(RoomDesignMutation.newBuilder().setZoneId(ids.zone().toString())
-                .setName("West Room").setDescription("A quiet room with a doorway to the east."))
-            .build(),
-        mutation(commitId, ids, 3, ids.eastRoom(),
-            WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
-            .setRoom(RoomDesignMutation.newBuilder().setZoneId(ids.zone().toString())
-                .setName("East Room").setDescription("A quiet room with a doorway to the west."))
-            .build(),
-        mutation(commitId, ids, 4, ids.eastExit(),
-            WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT)
-            .setRoomExit(RoomExitDesignMutation.newBuilder()
-                .setFromRoomId(ids.startRoom().toString()).setToRoomId(ids.eastRoom().toString())
-                .setDirection("EAST")).build(),
-        mutation(commitId, ids, 5, ids.westExit(),
-            WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT)
-            .setRoomExit(RoomExitDesignMutation.newBuilder()
-                .setFromRoomId(ids.eastRoom().toString()).setToRoomId(ids.startRoom().toString())
-                .setDirection("WEST")).build());
+    var mutations =
+        List.of(
+            mutation(
+                    commitId,
+                    ids,
+                    0,
+                    ids.region(),
+                    WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION)
+                .setRegion(RegionDesignMutation.newBuilder().setName("Two-room region"))
+                .setFreshGraphDeclaration(declaration)
+                .build(),
+            mutation(
+                    commitId,
+                    ids,
+                    1,
+                    ids.zone(),
+                    WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ZONE)
+                .setZone(
+                    ZoneDesignMutation.newBuilder()
+                        .setRegionId(ids.region().toString())
+                        .setName("Two-room zone"))
+                .build(),
+            mutation(
+                    commitId,
+                    ids,
+                    2,
+                    ids.startRoom(),
+                    WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
+                .setRoom(
+                    RoomDesignMutation.newBuilder()
+                        .setZoneId(ids.zone().toString())
+                        .setName("West Room")
+                        .setDescription("A quiet room with a doorway to the east."))
+                .build(),
+            mutation(
+                    commitId,
+                    ids,
+                    3,
+                    ids.eastRoom(),
+                    WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM)
+                .setRoom(
+                    RoomDesignMutation.newBuilder()
+                        .setZoneId(ids.zone().toString())
+                        .setName("East Room")
+                        .setDescription("A quiet room with a doorway to the west."))
+                .build(),
+            mutation(
+                    commitId,
+                    ids,
+                    4,
+                    ids.eastExit(),
+                    WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT)
+                .setRoomExit(
+                    RoomExitDesignMutation.newBuilder()
+                        .setFromRoomId(ids.startRoom().toString())
+                        .setToRoomId(ids.eastRoom().toString())
+                        .setDirection("EAST"))
+                .build(),
+            mutation(
+                    commitId,
+                    ids,
+                    5,
+                    ids.westExit(),
+                    WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT)
+                .setRoomExit(
+                    RoomExitDesignMutation.newBuilder()
+                        .setFromRoomId(ids.eastRoom().toString())
+                        .setToRoomId(ids.startRoom().toString())
+                        .setDirection("WEST"))
+                .build());
 
     var revisions = new ArrayList<RevisionPayload>();
     var affected = new ArrayList<AffectedUnit>();
@@ -127,16 +180,29 @@ public final class PlayableDevTwoRoomWorldInput {
       } catch (InvalidProtocolBufferException failure) {
         throw new IllegalStateException("Typed World revision could not be serialized", failure);
       }
-      revisions.add(new RevisionPayload(
-          Integer.toString(firstRevisionOrder + revisions.size()),
-          UUID.fromString(mutation.getLogicalRevisionId()), Owner.WORLD_MANAGEMENT, payload));
+      revisions.add(
+          new RevisionPayload(
+              Integer.toString(firstRevisionOrder + revisions.size()),
+              UUID.fromString(mutation.getLogicalRevisionId()),
+              Owner.WORLD_MANAGEMENT,
+              payload));
       String family = mutation.getAggregateType().name().substring(AGGREGATE_PREFIX.length());
-      affected.add(new AffectedUnit(
-          Owner.WORLD_MANAGEMENT, family, mutation.getAggregateId(),
-          "AGGREGATE", mutation.getAggregateId(), "0"));
-      affected.add(new AffectedUnit(
-          Owner.WORLD_MANAGEMENT, family, mutation.getAggregateId(),
-          "REGION_SUBTREE", ids.region().toString(), "0"));
+      affected.add(
+          new AffectedUnit(
+              Owner.WORLD_MANAGEMENT,
+              family,
+              mutation.getAggregateId(),
+              "AGGREGATE",
+              mutation.getAggregateId(),
+              "0"));
+      affected.add(
+          new AffectedUnit(
+              Owner.WORLD_MANAGEMENT,
+              family,
+              mutation.getAggregateId(),
+              "REGION_SUBTREE",
+              ids.region().toString(),
+              "0"));
     }
     return new Input(revisions, affected);
   }
@@ -154,36 +220,42 @@ public final class PlayableDevTwoRoomWorldInput {
   }
 
   private static WorldFreshGraphDeclaration declaration(TargetProof target, UUID startRoom) {
-    var result = WorldFreshGraphDeclaration.newBuilder()
-        .setTenantId(target.canonicalTenantId().toString())
-        .setVersionId(target.canonicalVersionId().toString())
-        .setStartLocation(RoomTemplateRef.newBuilder()
+    var result =
+        WorldFreshGraphDeclaration.newBuilder()
             .setTenantId(target.canonicalTenantId().toString())
             .setVersionId(target.canonicalVersionId().toString())
-            .setRoomTemplateId(startRoom.toString()));
+            .setStartLocation(
+                RoomTemplateRef.newBuilder()
+                    .setTenantId(target.canonicalTenantId().toString())
+                    .setVersionId(target.canonicalVersionId().toString())
+                    .setRoomTemplateId(startRoom.toString()));
     count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_REGION, 1);
     count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ZONE, 1);
     count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM, 2);
     count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_ROOM_EXIT, 2);
     count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_GENERATION_RULE, 0);
-    count(result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_WORLD_ENTITY_SPAWN_BINDING, 0);
+    count(
+        result, WorldDesignAggregateType.WORLD_DESIGN_AGGREGATE_TYPE_WORLD_ENTITY_SPAWN_BINDING, 0);
     var inbound = WorldInboundSourceClosureDeclaration.newBuilder().setSchemaVersion(1);
-    for (var family : List.of(
-        WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_LOOT_REFERENCE_ROOT,
-        WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_LOOT_REFERENCE_ATTACHMENT,
-        WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_BEHAVIOR_SELECTION,
-        WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_BEHAVIOR_BINDING,
-        WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_HOOK,
-        WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_SCRIPT_REFERENCE,
-        WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_TARGET_BINDING)) {
-      inbound.addFamilyCounts(WorldInboundSourceFamilyCount.newBuilder().setFamily(family).setCount(0));
+    for (var family :
+        List.of(
+            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_LOOT_REFERENCE_ROOT,
+            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_LOOT_REFERENCE_ATTACHMENT,
+            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_BEHAVIOR_SELECTION,
+            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_BEHAVIOR_BINDING,
+            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_HOOK,
+            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_SCRIPT_REFERENCE,
+            WorldInboundSourceFamily.WORLD_INBOUND_SOURCE_FAMILY_AUTOMATION_TARGET_BINDING)) {
+      inbound.addFamilyCounts(
+          WorldInboundSourceFamilyCount.newBuilder().setFamily(family).setCount(0));
     }
     return result.setInboundSourceClosure(inbound).build();
   }
 
   private static void count(
       WorldFreshGraphDeclaration.Builder result, WorldDesignAggregateType family, int count) {
-    result.addFamilyCounts(WorldFreshGraphFamilyCount.newBuilder().setFamily(family).setCount(count));
+    result.addFamilyCounts(
+        WorldFreshGraphFamilyCount.newBuilder().setFamily(family).setCount(count));
   }
 
   private static boolean isNil(UUID id) {

@@ -308,18 +308,25 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
     // completion or a forged owner receipt. A mismatched snapshot identity
     // cannot satisfy the same equality even when the event digest matches.
     StorageContext c = storageContext();
-    String guard = c.dsl.fetchSingle(
-        "SELECT pg_get_functiondef('account_dev_nonpaid_completion_guard()'::regprocedure)")
-        .get(0, String.class);
+    String guard =
+        c.dsl
+            .fetchSingle(
+                "SELECT pg_get_functiondef('account_dev_nonpaid_completion_guard()'::regprocedure)")
+            .get(0, String.class);
     assertThat(guard).contains("demo.event_digest = result->>'entitlementSnapshotIdentity'");
     String digest = "sha256:" + "a".repeat(64);
     String other = "sha256:" + "b".repeat(64);
-    var record = c.dsl.fetchSingle(
-        "SELECT ? = (jsonb_build_object('entitlementEventDigest', ?, "
-            + "'entitlementSnapshotIdentity', ?)->>'entitlementEventDigest') AS event_matches,"
-            + " ? = (jsonb_build_object('entitlementSnapshotIdentity', ?)->>"
-            + "'entitlementSnapshotIdentity') AS snapshot_matches",
-        digest, digest, other, digest, other);
+    var record =
+        c.dsl.fetchSingle(
+            "SELECT ? = (jsonb_build_object('entitlementEventDigest', ?, "
+                + "'entitlementSnapshotIdentity', ?)->>'entitlementEventDigest') AS event_matches,"
+                + " ? = (jsonb_build_object('entitlementSnapshotIdentity', ?)->>"
+                + "'entitlementSnapshotIdentity') AS snapshot_matches",
+            digest,
+            digest,
+            other,
+            digest,
+            other);
     assertThat(record.get("event_matches", Boolean.class)).isTrue();
     assertThat(record.get("snapshot_matches", Boolean.class)).isFalse();
   }

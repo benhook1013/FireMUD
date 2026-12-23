@@ -38,18 +38,26 @@ final class AccountDevOperatorAuthority {
   /** Must use real protected owner clients, not a caller-supplied terminal assertion. */
   interface TargetReadback {
     /** Pure exact canonical target codec; must bind the actual owner request to the action. */
-    void requireExactRequest(DevOperatorAction action, byte[] canonicalRequest, byte[] ownerRequest);
+    void requireExactRequest(
+        DevOperatorAction action, byte[] canonicalRequest, byte[] ownerRequest);
 
     DevOperatorTerminal readOriginal(
         DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest);
   }
 
   AccountDevOperatorAuthority(
-      boolean enabled, String workloadNamespace, DSLContext dsl, AccountControlUiActorService actors,
-      DraftAuthorizationFenceRepository fences, TargetReadback readback,
-      PlatformTransactionManager manager, Clock clock, long lifetimeMillis) {
+      boolean enabled,
+      String workloadNamespace,
+      DSLContext dsl,
+      AccountControlUiActorService actors,
+      DraftAuthorizationFenceRepository fences,
+      TargetReadback readback,
+      PlatformTransactionManager manager,
+      Clock clock,
+      long lifetimeMillis) {
     if (!DevOperatorAction.enabledInNamespace(enabled, workloadNamespace)
-        || lifetimeMillis <= 0 || lifetimeMillis > 30_000L) throw unavailable();
+        || lifetimeMillis <= 0
+        || lifetimeMillis > 30_000L) throw unavailable();
     this.dsl = Objects.requireNonNull(dsl);
     this.actors = Objects.requireNonNull(actors);
     this.fences = Objects.requireNonNull(fences);
@@ -63,66 +71,98 @@ final class AccountDevOperatorAuthority {
 
   /** Actual original current creator token, not an actor UUID assertion. */
   DevOperatorCustody claim(
-      String compactJwt, CapturedEnvironmentBoundary environment, DevOperatorAction action,
-      byte[] canonicalRequest, byte[] ownerRequest) {
+      String compactJwt,
+      CapturedEnvironmentBoundary environment,
+      DevOperatorAction action,
+      byte[] canonicalRequest,
+      byte[] ownerRequest) {
     outsideSql();
     Objects.requireNonNull(action);
     byte[] canonical = boundedCopy(canonicalRequest);
     byte[] wire = boundedCopy(ownerRequest);
     action.requireRequestBytes(canonical);
     readback.requireExactRequest(action, canonical.clone(), wire.clone());
-    return actors.withCurrentDevOperator(compactJwt, action.tenantId(), environment, current -> {
-      requireActor(action, current);
-      requireCompletedTenant(action);
-      List<SourceEvidence> sources = current.source().sources();
-      fences.lockProducerSourcesNowait(sources);
-      Stored original = readByOperation(action.operatorOperationId());
-      if (original != null) {
-        requireExact(original, action);
-        if (!Arrays.equals(original.canonicalRequest(), canonical)
-            || !Arrays.equals(original.ownerRequest(), wire)
-            || !original.grant().tokenJti().equals(current.stored().jti)
-            || !Arrays.equals(original.authorityPayload(), current.source().evidence())
-            || !original.sources().equals(sources)) throw unavailable();
-        return custody(original);
-      }
-      requireNewAction(action);
-      // Source-order acquisition refuses a waiting source mutation or admitted disclosure.
-      fences.requirePublicationAdmission(sources);
-      byte[] authority = current.source().evidence();
-      long now = clock.millis();
-      long validBefore = Math.min(Math.addExact(now, lifetimeMillis),
-          current.stored().expiresAt.toEpochMilli());
-      if (now <= 0 || validBefore <= now) throw unavailable();
-      var grant = new DevOperatorGrant(action, current.stored().jti,
-          DevOperatorAction.sha256(authority), validBefore);
-      if (dsl.execute("""
-          INSERT INTO account_dev_operator_operations
-              (operator_operation_id, kind, target_operation_id, tenant_creation_operation_id,
-               tenant_uuid, actor_account_uuid, target_account_uuid, target_version_uuid,
-               tenant_creation_receipt_digest, request_digest, action_bytes, action_digest,
-               canonical_request, owner_request, token_jti, authority_payload, authority_digest,
-               valid_before_epoch_millis, grant_bytes, grant_digest)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          """, action.operatorOperationId(), action.kind().name(), action.targetOperationId(),
-          action.tenantCreationOperationId(), action.tenantId(), action.actorAccountId(),
-          action.targetAccountId(), action.targetVersionId(), action.tenantCreationReceiptDigest(),
-          action.requestDigest(), action.canonicalBytes(), action.digest(), canonical, wire,
-          grant.tokenJti(), authority, grant.authorityDigest(), grant.validBeforeEpochMillis(),
-          grant.canonicalBytes(), grant.digest()) != 1) throw unavailable();
-      for (SourceEvidence source : sources) {
-        if (dsl.execute("""
-            INSERT INTO account_dev_operator_sources
-                (operator_operation_id, source_key, source_evidence) VALUES (?, ?, ?)
-            """, action.operatorOperationId(), source.key(), source.canonicalBytes()) != 1) {
-          throw unavailable();
-        }
-      }
-      Stored retained = requireStored(readByOperation(action.operatorOperationId()));
-      requireExact(retained, action);
-      if (!retained.grant().equals(grant) || !retained.sources().equals(sources)) throw unavailable();
-      return custody(retained);
-    });
+    return actors.withCurrentDevOperator(
+        compactJwt,
+        action.tenantId(),
+        environment,
+        current -> {
+          requireActor(action, current);
+          requireCompletedTenant(action);
+          List<SourceEvidence> sources = current.source().sources();
+          fences.lockProducerSourcesNowait(sources);
+          Stored original = readByOperation(action.operatorOperationId());
+          if (original != null) {
+            requireExact(original, action);
+            if (!Arrays.equals(original.canonicalRequest(), canonical)
+                || !Arrays.equals(original.ownerRequest(), wire)
+                || !original.grant().tokenJti().equals(current.stored().jti)
+                || !Arrays.equals(original.authorityPayload(), current.source().evidence())
+                || !original.sources().equals(sources)) throw unavailable();
+            return custody(original);
+          }
+          requireNewAction(action);
+          // Source-order acquisition refuses a waiting source mutation or admitted disclosure.
+          fences.requirePublicationAdmission(sources);
+          byte[] authority = current.source().evidence();
+          long now = clock.millis();
+          long validBefore =
+              Math.min(
+                  Math.addExact(now, lifetimeMillis), current.stored().expiresAt.toEpochMilli());
+          if (now <= 0 || validBefore <= now) throw unavailable();
+          var grant =
+              new DevOperatorGrant(
+                  action, current.stored().jti, DevOperatorAction.sha256(authority), validBefore);
+          if (dsl.execute(
+                  """
+                  INSERT INTO account_dev_operator_operations
+                      (operator_operation_id, kind, target_operation_id, tenant_creation_operation_id,
+                       tenant_uuid, actor_account_uuid, target_account_uuid, target_version_uuid,
+                       tenant_creation_receipt_digest, request_digest, action_bytes, action_digest,
+                       canonical_request, owner_request, token_jti, authority_payload, authority_digest,
+                       valid_before_epoch_millis, grant_bytes, grant_digest)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  """,
+                  action.operatorOperationId(),
+                  action.kind().name(),
+                  action.targetOperationId(),
+                  action.tenantCreationOperationId(),
+                  action.tenantId(),
+                  action.actorAccountId(),
+                  action.targetAccountId(),
+                  action.targetVersionId(),
+                  action.tenantCreationReceiptDigest(),
+                  action.requestDigest(),
+                  action.canonicalBytes(),
+                  action.digest(),
+                  canonical,
+                  wire,
+                  grant.tokenJti(),
+                  authority,
+                  grant.authorityDigest(),
+                  grant.validBeforeEpochMillis(),
+                  grant.canonicalBytes(),
+                  grant.digest())
+              != 1) throw unavailable();
+          for (SourceEvidence source : sources) {
+            if (dsl.execute(
+                    """
+                    INSERT INTO account_dev_operator_sources
+                        (operator_operation_id, source_key, source_evidence) VALUES (?, ?, ?)
+                    """,
+                    action.operatorOperationId(),
+                    source.key(),
+                    source.canonicalBytes())
+                != 1) {
+              throw unavailable();
+            }
+          }
+          Stored retained = requireStored(readByOperation(action.operatorOperationId()));
+          requireExact(retained, action);
+          if (!retained.grant().equals(grant) || !retained.sources().equals(sources))
+            throw unavailable();
+          return custody(retained);
+        });
   }
 
   /**
@@ -130,58 +170,78 @@ final class AccountDevOperatorAuthority {
    * extends an existing grant, or releases a source hold. The target still checks currentness.
    */
   java.util.Optional<DevOperatorCustody> readLocalCustody(
-      String compactJwt, CapturedEnvironmentBoundary environment, DevOperatorAction action,
-      byte[] canonicalRequest, byte[] ownerRequest) {
+      String compactJwt,
+      CapturedEnvironmentBoundary environment,
+      DevOperatorAction action,
+      byte[] canonicalRequest,
+      byte[] ownerRequest) {
     outsideSql();
     Objects.requireNonNull(action);
     byte[] canonical = boundedCopy(canonicalRequest);
     byte[] wire = boundedCopy(ownerRequest);
     action.requireRequestBytes(canonical);
     readback.requireExactRequest(action, canonical.clone(), wire.clone());
-    return actors.withCurrentDevOperator(compactJwt, action.tenantId(), environment, current -> {
-      requireActor(action, current);
-      requireCompletedTenant(action);
-      Stored original = readByOperation(action.operatorOperationId());
-      if (original == null) return java.util.Optional.empty();
-      requireExact(original, action);
-      if (!Arrays.equals(original.canonicalRequest(), canonical)
-          || !Arrays.equals(original.ownerRequest(), wire)) throw unavailable();
-      return java.util.Optional.of(custody(original));
-    });
+    return actors.withCurrentDevOperator(
+        compactJwt,
+        action.tenantId(),
+        environment,
+        current -> {
+          requireActor(action, current);
+          requireCompletedTenant(action);
+          Stored original = readByOperation(action.operatorOperationId());
+          if (original == null) return java.util.Optional.empty();
+          requireExact(original, action);
+          if (!Arrays.equals(original.canonicalRequest(), canonical)
+              || !Arrays.equals(original.ownerRequest(), wire)) throw unavailable();
+          return java.util.Optional.of(custody(original));
+        });
   }
 
   /** Exact target-peer read; historical HELD does not authorize further dispatch. */
-  DevOperatorCustody readCustody(DevOperatorAction.Kind kind, UUID targetOperationId, String requestDigest) {
+  DevOperatorCustody readCustody(
+      DevOperatorAction.Kind kind, UUID targetOperationId, String requestDigest) {
     outsideSql();
     requireTarget(kind);
-    return Objects.requireNonNull(transactions.execute(status -> {
-      Record row = dsl.fetchOne("SELECT * FROM " + TABLE + " WHERE kind = ? AND target_operation_id = ?",
-          kind.name(), targetOperationId);
-      Stored stored = requireStored(decode(row));
-      if (!stored.grant().action().requestDigest().equals(requestDigest)) throw unavailable();
-      return custody(stored);
-    }));
+    return Objects.requireNonNull(
+        transactions.execute(status -> {
+          Record row =
+              dsl.fetchOne(
+                  "SELECT * FROM " + TABLE + " WHERE kind = ? AND target_operation_id = ?",
+                  kind.name(),
+                  targetOperationId);
+          Stored stored = requireStored(decode(row));
+          if (!stored.grant().action().requestDigest().equals(requestDigest)) throw unavailable();
+          return custody(stored);
+        }));
   }
 
   /** Existing committed source-order hold plus genuine current original token/readback. */
-  DevOperatorGrant requireCurrent(DevOperatorAction action, CapturedEnvironmentBoundary environment) {
+  DevOperatorGrant requireCurrent(
+      DevOperatorAction action, CapturedEnvironmentBoundary environment) {
     outsideSql();
     requireTarget(action.kind());
     requireNewAction(action);
-    Stored before = Objects.requireNonNull(transactions.execute(status ->
-        requireStored(readByOperation(action.operatorOperationId()))));
+    Stored before =
+        Objects.requireNonNull(
+            transactions.execute(
+                status -> requireStored(readByOperation(action.operatorOperationId()))));
     requireExact(before, action);
     if (before.terminal() != null || clock.millis() >= before.grant().validBeforeEpochMillis()) {
       throw unavailable();
     }
-    return actors.withCurrentCommitted(action.actorAccountId(), action.tenantId(),
-        before.grant().tokenJti(), environment, current -> {
+    return actors.withCurrentCommitted(
+        action.actorAccountId(),
+        action.tenantId(),
+        before.grant().tokenJti(),
+        environment,
+        current -> {
           requireActor(action, current);
           requireCompletedTenant(action);
           fences.lockProducerSourcesNowait(current.source().sources());
           Stored actual = requireStored(readByOperation(action.operatorOperationId()));
           requireExact(actual, action);
-          if (actual.terminal() != null || !before.grant().equals(actual.grant())
+          if (actual.terminal() != null
+              || !before.grant().equals(actual.grant())
               || !Arrays.equals(actual.authorityPayload(), current.source().evidence())
               || !actual.sources().equals(current.source().sources())
               || clock.millis() >= actual.grant().validBeforeEpochMillis()) throw unavailable();
@@ -196,71 +256,104 @@ final class AccountDevOperatorAuthority {
   DevOperatorCustody settle(DevOperatorAction action) {
     outsideSql();
     requireTarget(action.kind());
-    Stored before = Objects.requireNonNull(transactions.execute(status ->
-        requireStored(readByOperation(action.operatorOperationId()))));
+    Stored before =
+        Objects.requireNonNull(
+            transactions.execute(
+                status -> requireStored(readByOperation(action.operatorOperationId()))));
     requireExact(before, action);
     if (before.terminal() != null) return custody(before);
-    readback.requireExactRequest(action, before.canonicalRequest().clone(), before.ownerRequest().clone());
-    DevOperatorTerminal terminal = Objects.requireNonNull(readback.readOriginal(
-        before.grant(), before.canonicalRequest().clone(), before.ownerRequest().clone()));
+    readback.requireExactRequest(
+        action, before.canonicalRequest().clone(), before.ownerRequest().clone());
+    DevOperatorTerminal terminal =
+        Objects.requireNonNull(
+            readback.readOriginal(
+                before.grant(), before.canonicalRequest().clone(), before.ownerRequest().clone()));
     if (!action.equals(terminal.action())) throw unavailable();
-    return Objects.requireNonNull(transactions.execute(status -> {
-      fences.lockProducerSourcesNowait(before.sources());
-      Stored current = requireStored(readByOperation(action.operatorOperationId()));
-      requireExact(current, action);
-      if (!before.grant().equals(current.grant()) || !before.sources().equals(current.sources())) {
-        throw unavailable();
-      }
-      if (current.terminal() == null) {
-        if (dsl.execute("""
-            INSERT INTO account_dev_operator_settlements
-                (operator_operation_id, action_digest, outcome, receipt_bytes, receipt_digest)
-            VALUES (?, ?, ?, ?, ?)
-            """, action.operatorOperationId(), action.digest(), terminal.outcome().name(),
-            terminal.receiptBytes(), terminal.receiptDigest()) != 1) throw unavailable();
-        current = requireStored(readByOperation(action.operatorOperationId()));
-      }
-      if (!sameTerminal(current.terminal(), terminal)) throw unavailable();
-      return custody(current);
-    }));
+    return Objects.requireNonNull(
+        transactions.execute(status -> {
+          fences.lockProducerSourcesNowait(before.sources());
+          Stored current = requireStored(readByOperation(action.operatorOperationId()));
+          requireExact(current, action);
+          if (!before.grant().equals(current.grant())
+              || !before.sources().equals(current.sources())) {
+            throw unavailable();
+          }
+          if (current.terminal() == null) {
+            if (dsl.execute(
+                    """
+                    INSERT INTO account_dev_operator_settlements
+                        (operator_operation_id, action_digest, outcome, receipt_bytes, receipt_digest)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    action.operatorOperationId(),
+                    action.digest(),
+                    terminal.outcome().name(),
+                    terminal.receiptBytes(),
+                    terminal.receiptDigest())
+                != 1) throw unavailable();
+            current = requireStored(readByOperation(action.operatorOperationId()));
+          }
+          if (!sameTerminal(current.terminal(), terminal)) throw unavailable();
+          return custody(current);
+        }));
   }
 
   private void requireCompletedTenant(DevOperatorAction action) {
-    if (dsl.fetchOne("""
-        SELECT 1 FROM account_dev_nonpaid_tenant_creation_completions c
-        JOIN account_tenant_creation_original_intents i ON i.request_id = c.intent_request_id
-        WHERE c.creation_operation_id = ? AND c.tenant_uuid = ? AND c.result_digest = ?
-          AND i.initiating_account_uuid = ? AND i.target_namespace = 'playable-dev'
-        """, action.tenantCreationOperationId(), action.tenantId(),
-        action.tenantCreationReceiptDigest(), action.actorAccountId()) == null) throw unavailable();
+    if (dsl.fetchOne(
+            """
+            SELECT 1 FROM account_dev_nonpaid_tenant_creation_completions c
+            JOIN account_tenant_creation_original_intents i ON i.request_id = c.intent_request_id
+            WHERE c.creation_operation_id = ? AND c.tenant_uuid = ? AND c.result_digest = ?
+              AND i.initiating_account_uuid = ? AND i.target_namespace = 'playable-dev'
+            """,
+            action.tenantCreationOperationId(),
+            action.tenantId(),
+            action.tenantCreationReceiptDigest(),
+            action.actorAccountId())
+        == null) throw unavailable();
   }
 
-  private static void requireActor(DevOperatorAction action, AccountControlUiActorService.Current current) {
+  private static void requireActor(
+      DevOperatorAction action, AccountControlUiActorService.Current current) {
     if (!action.actorAccountId().equals(current.stored().accountId)
         || !action.tenantId().equals(current.stored().tenantId())
         || !action.actorAccountId().equals(current.source().actor())
         || !action.tenantId().equals(current.source().tenant())
-        || !current.source().scopedRoles().equals(
-            java.util.Map.of(action.tenantId().toString(), List.of("tenantAdmin")))) throw unavailable();
+        || !current
+            .source()
+            .scopedRoles()
+            .equals(java.util.Map.of(action.tenantId().toString(), List.of("tenantAdmin"))))
+      throw unavailable();
   }
 
   private Stored readByOperation(UUID operationId) {
-    return decode(dsl.fetchOne("SELECT * FROM " + TABLE + " WHERE operator_operation_id = ?", operationId));
+    return decode(
+        dsl.fetchOne("SELECT * FROM " + TABLE + " WHERE operator_operation_id = ?", operationId));
   }
 
   private Stored decode(Record row) {
     if (row == null) return null;
-    var action = new DevOperatorAction(
-        DevOperatorAction.Kind.valueOf(row.get("kind", String.class)),
-        row.get("operator_operation_id", UUID.class), row.get("target_operation_id", UUID.class),
-        row.get("tenant_creation_operation_id", UUID.class), row.get("tenant_uuid", UUID.class),
-        row.get("actor_account_uuid", UUID.class), row.get("target_account_uuid", UUID.class),
-        row.get("target_version_uuid", UUID.class), row.get("tenant_creation_receipt_digest", String.class),
-        row.get("request_digest", String.class),
-        net.firedevops.firemud.common.authoring.DevOperatorCustodyGrpcCodec
-            .decodeAction(row.get("action_bytes", byte[].class)).schemaVersion());
-    var grant = new DevOperatorGrant(action, row.get("token_jti", UUID.class),
-        row.get("authority_digest", String.class), row.get("valid_before_epoch_millis", Long.class));
+    var action =
+        new DevOperatorAction(
+            DevOperatorAction.Kind.valueOf(row.get("kind", String.class)),
+            row.get("operator_operation_id", UUID.class),
+            row.get("target_operation_id", UUID.class),
+            row.get("tenant_creation_operation_id", UUID.class),
+            row.get("tenant_uuid", UUID.class),
+            row.get("actor_account_uuid", UUID.class),
+            row.get("target_account_uuid", UUID.class),
+            row.get("target_version_uuid", UUID.class),
+            row.get("tenant_creation_receipt_digest", String.class),
+            row.get("request_digest", String.class),
+            net.firedevops.firemud.common.authoring.DevOperatorCustodyGrpcCodec.decodeAction(
+                    row.get("action_bytes", byte[].class))
+                .schemaVersion());
+    var grant =
+        new DevOperatorGrant(
+            action,
+            row.get("token_jti", UUID.class),
+            row.get("authority_digest", String.class),
+            row.get("valid_before_epoch_millis", Long.class));
     byte[] canonical = row.get("canonical_request", byte[].class);
     byte[] wire = row.get("owner_request", byte[].class);
     byte[] authority = row.get("authority_payload", byte[].class);
@@ -269,25 +362,37 @@ final class AccountDevOperatorAuthority {
         || !action.digest().equals(row.get("action_digest", String.class))
         || !Arrays.equals(grant.canonicalBytes(), row.get("grant_bytes", byte[].class))
         || !grant.digest().equals(row.get("grant_digest", String.class))
-        || !grant.authorityDigest().equals(DevOperatorAction.sha256(authority))) throw unavailable();
-    List<SourceEvidence> sources = dsl.fetch("""
-        SELECT source_key, source_evidence FROM account_dev_operator_sources
-        WHERE operator_operation_id = ? ORDER BY source_key COLLATE "C"
-        """, action.operatorOperationId()).map(sourceRow -> {
-      SourceEvidence source = SourceEvidence.fromStored(sourceRow.get("source_evidence", byte[].class));
-      if (!source.key().equals(sourceRow.get("source_key", String.class))) throw unavailable();
-      return source;
-    });
+        || !grant.authorityDigest().equals(DevOperatorAction.sha256(authority)))
+      throw unavailable();
+    List<SourceEvidence> sources =
+        dsl.fetch(
+                """
+                SELECT source_key, source_evidence FROM account_dev_operator_sources
+                WHERE operator_operation_id = ? ORDER BY source_key COLLATE "C"
+                """,
+                action.operatorOperationId())
+            .map(sourceRow -> {
+              SourceEvidence source =
+                  SourceEvidence.fromStored(sourceRow.get("source_evidence", byte[].class));
+              if (!source.key().equals(sourceRow.get("source_key", String.class)))
+                throw unavailable();
+              return source;
+            });
     if (sources.isEmpty()) throw unavailable();
-    Record settled = dsl.fetchOne("""
-        SELECT action_digest, outcome, receipt_bytes, receipt_digest
-        FROM account_dev_operator_settlements WHERE operator_operation_id = ?
-        """, action.operatorOperationId());
+    Record settled =
+        dsl.fetchOne(
+            """
+            SELECT action_digest, outcome, receipt_bytes, receipt_digest
+            FROM account_dev_operator_settlements WHERE operator_operation_id = ?
+            """,
+            action.operatorOperationId());
     DevOperatorTerminal terminal = null;
     if (settled != null) {
-      terminal = new DevOperatorTerminal(action,
-          DevOperatorCustody.Outcome.valueOf(settled.get("outcome", String.class)),
-          settled.get("receipt_bytes", byte[].class));
+      terminal =
+          new DevOperatorTerminal(
+              action,
+              DevOperatorCustody.Outcome.valueOf(settled.get("outcome", String.class)),
+              settled.get("receipt_bytes", byte[].class));
       if (!action.digest().equals(settled.get("action_digest", String.class))
           || !terminal.receiptDigest().equals(settled.get("receipt_digest", String.class))) {
         throw unavailable();
@@ -306,15 +411,17 @@ final class AccountDevOperatorAuthority {
   }
 
   private static boolean sameTerminal(DevOperatorTerminal a, DevOperatorTerminal b) {
-    return a != null && a.action().equals(b.action()) && a.outcome() == b.outcome()
+    return a != null
+        && a.action().equals(b.action())
+        && a.outcome() == b.outcome()
         && Arrays.equals(a.receiptBytes(), b.receiptBytes());
   }
 
   private static DevOperatorCustody custody(Stored stored) {
     return stored.terminal() == null
         ? new DevOperatorCustody(stored.grant(), DevOperatorCustody.Outcome.HELD, null)
-        : new DevOperatorCustody(stored.grant(), stored.terminal().outcome(),
-            stored.terminal().receiptDigest());
+        : new DevOperatorCustody(
+            stored.grant(), stored.terminal().outcome(), stored.terminal().receiptDigest());
   }
 
   private static byte[] boundedCopy(byte[] bytes) {
@@ -330,7 +437,8 @@ final class AccountDevOperatorAuthority {
 
   private static void requireTarget(DevOperatorAction.Kind kind) {
     var peer = GrpcPeerIdentity.current();
-    if (peer == null || !peer.isService(kind.targetService())
+    if (peer == null
+        || !peer.isService(kind.targetService())
         || !peer.isInNamespace(DevOperatorAction.NAMESPACE)
         || !("spiffe://firemud/ns/" + DevOperatorAction.NAMESPACE + "/sa/" + kind.targetService())
             .equals(peer.uri())
@@ -346,6 +454,10 @@ final class AccountDevOperatorAuthority {
   }
 
   private record Stored(
-      DevOperatorGrant grant, byte[] canonicalRequest, byte[] ownerRequest, byte[] authorityPayload,
-      List<SourceEvidence> sources, DevOperatorTerminal terminal) {}
+      DevOperatorGrant grant,
+      byte[] canonicalRequest,
+      byte[] ownerRequest,
+      byte[] authorityPayload,
+      List<SourceEvidence> sources,
+      DevOperatorTerminal terminal) {}
 }

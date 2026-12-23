@@ -110,11 +110,20 @@ class AccountTenantCreationDispatchRepositoryTest {
     var f = new Fixture();
     var original = f.repository.readOriginal(f.operation);
     f.repository.requireCompletionMode(original, null);
-    var policy = new AccountDevNonpaidCompletionPolicy(true, "playable-dev",
-        new net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest.Quotas(4L, 1L, 8192L),
-        16, mock(net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository.class),
-        mock(net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository.class))
-        .operation(UUID.randomUUID(), f.operation);
+    var policy =
+        new AccountDevNonpaidCompletionPolicy(
+                true,
+                "playable-dev",
+                new net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest.Quotas(
+                    4L, 1L, 8192L),
+                16,
+                mock(
+                    net.firedevops.firemud.accountservice.repository
+                        .AccountDemoTenantEntitlementRepository.class),
+                mock(
+                    net.firedevops.firemud.accountservice.repository
+                        .AccountCapacityRefusalBudgetRepository.class))
+            .operation(UUID.randomUUID(), f.operation);
     assertThatThrownBy(() -> f.repository.requireCompletionMode(original, policy))
         .isInstanceOf(IllegalStateException.class);
     assertThat(f.row).isNull();

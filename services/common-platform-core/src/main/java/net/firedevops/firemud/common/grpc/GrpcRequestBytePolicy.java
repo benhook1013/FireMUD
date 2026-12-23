@@ -78,10 +78,13 @@ public final class GrpcRequestBytePolicy {
 
   /** Dedicated Account tenant creation original authorization read, no mutation. */
   public static GrpcRequestBytePolicy ordinaryDevAccountTenantCurrentAuthorization() {
-    return new GrpcRequestBytePolicy(List.of(
-        new MethodBound(net.firedevops.firemud.account.v1.TenantCreationCurrentAuthorizationReadServiceGrpc
-            .getResolveCurrentTenantCreationAuthorizationMethod(),
-            net.firedevops.firemud.common.tenant.CurrentTenantCreationAuthorizationGrpcCodec.MAX_WIRE_BYTES)));
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.account.v1.TenantCreationCurrentAuthorizationReadServiceGrpc
+                    .getResolveCurrentTenantCreationAuthorizationMethod(),
+                net.firedevops.firemud.common.tenant.CurrentTenantCreationAuthorizationGrpcCodec
+                    .MAX_WIRE_BYTES)));
   }
 
   public static GrpcRequestBytePolicy createdRosterRetirement() {
@@ -114,55 +117,107 @@ public final class GrpcRequestBytePolicy {
 
   /** Every World authoring method is enumerated; no unrelated ordinary descriptor is registered. */
   public static GrpcRequestBytePolicy ordinaryDevWorldAuthoring() {
-    return new GrpcRequestBytePolicy(List.of(
-        new MethodBound(net.firedevops.firemud.worldmanagement.v1.WorldMountedAuthoringTargetServiceGrpc
-            .getVerifyMountedAuthoringTargetMethod(),
-            net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec.MAX_MOUNT_WIRE_BYTES),
-        new MethodBound(WorldAuthoredSourceIntakeServiceGrpc.getIntakeAuthoredWorldSourceMethod(), AUTHORING_SELECTOR_BYTES),
-        new MethodBound(WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeMethod(), AUTHORING_SELECTOR_BYTES),
-        new MethodBound(WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeByIdMethod(), AUTHORING_SELECTOR_BYTES),
-        new MethodBound(WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
-            WorldAuthoredVersionIdentityGrpcCodec.MAX_REQUEST_WIRE_BYTES),
-        new MethodBound(WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
-            WorldOriginalDraftGraphApplyGrpcCodec.MAX_REQUEST_WIRE_BYTES),
-        new MethodBound(WorldDraftTerminalReadServiceGrpc.getReadWorldDraftTerminalOutcomeMethod(),
-            DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES),
-        new MethodBound(WorldSelectedDraftPublicationFreezeServiceGrpc.getBeginVersionPublicationFreezeMethod(), ORDINARY_MAXIMUM_BYTES),
-        new MethodBound(WorldSelectedDraftPublicationFreezeServiceGrpc.getReadSelectedPublicationArtifactInventoryMethod(), ORDINARY_MAXIMUM_BYTES),
-        new MethodBound(WorldSelectedOwnerInventoryReadServiceGrpc.getReadSelectedOwnerWorldInventoryMethod(),
-            SelectedOwnerWorldInventoryReadEvidence.MAX_WIRE_BYTES),
-        new MethodBound(WorldPublishedStartLocationReadServiceGrpc.getReadWorldPublishedStartLocationMethod(), AUTHORING_SELECTOR_BYTES),
-        new MethodBound(WorldPublicationTerminalCompletionServiceGrpc.getCompleteVersionPublicationMethod(),
-            WorldPublicationTerminalCompletionGrpcCodec.MAX_MESSAGE_BYTES),
-        new MethodBound(WorldPublicationTerminalReadServiceGrpc.getReadPublicationTerminalMethod(),
-            WorldPublicationTerminalCompletionGrpcCodec.MAX_MESSAGE_BYTES),
-        new MethodBound(WorldManagementServiceGrpc.getGetDraftDesignDigestMethod(), AUTHORING_SELECTOR_BYTES)));
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.worldmanagement.v1.WorldMountedAuthoringTargetServiceGrpc
+                    .getVerifyMountedAuthoringTargetMethod(),
+                net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec
+                    .MAX_MOUNT_WIRE_BYTES),
+            new MethodBound(
+                WorldAuthoredSourceIntakeServiceGrpc.getIntakeAuthoredWorldSourceMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                WorldAuthoredSourceIntakeServiceGrpc.getReadAuthoredWorldSourceIntakeByIdMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                WorldAuthoredVersionIdentityServiceGrpc.getAssociateAuthoredWorldVersionMethod(),
+                WorldAuthoredVersionIdentityGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                WorldOriginalDraftGraphApplyServiceGrpc.getApplyOriginalDraftGraphMethod(),
+                WorldOriginalDraftGraphApplyGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                WorldDraftTerminalReadServiceGrpc.getReadWorldDraftTerminalOutcomeMethod(),
+                DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                WorldSelectedDraftPublicationFreezeServiceGrpc
+                    .getBeginVersionPublicationFreezeMethod(),
+                ORDINARY_MAXIMUM_BYTES),
+            new MethodBound(
+                WorldSelectedDraftPublicationFreezeServiceGrpc
+                    .getReadSelectedPublicationArtifactInventoryMethod(),
+                ORDINARY_MAXIMUM_BYTES),
+            new MethodBound(
+                WorldSelectedOwnerInventoryReadServiceGrpc
+                    .getReadSelectedOwnerWorldInventoryMethod(),
+                SelectedOwnerWorldInventoryReadEvidence.MAX_WIRE_BYTES),
+            new MethodBound(
+                WorldPublishedStartLocationReadServiceGrpc
+                    .getReadWorldPublishedStartLocationMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                WorldPublicationTerminalCompletionServiceGrpc.getCompleteVersionPublicationMethod(),
+                WorldPublicationTerminalCompletionGrpcCodec.MAX_MESSAGE_BYTES),
+            new MethodBound(
+                WorldPublicationTerminalReadServiceGrpc.getReadPublicationTerminalMethod(),
+                WorldPublicationTerminalCompletionGrpcCodec.MAX_MESSAGE_BYTES),
+            new MethodBound(
+                WorldManagementServiceGrpc.getGetDraftDesignDigestMethod(),
+                AUTHORING_SELECTOR_BYTES)));
   }
 
   /** Exact Account-authorized tenant creation and explicit original close. */
   public static GrpcRequestBytePolicy ordinaryDevGdsTenantCreation() {
-    return new GrpcRequestBytePolicy(4096, List.of(
-        new MethodBound(net.firedevops.firemud.gamedesign.v1.TenantCreationServiceGrpc
-            .getCreateAuthorizedTenantMethod(), 4096),
-        new MethodBound(net.firedevops.firemud.gamedesign.v1.TenantCreationServiceGrpc
-            .getCloseOriginalTenantCreationMethod(), 4096)));
+    return new GrpcRequestBytePolicy(
+        4096,
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.TenantCreationServiceGrpc
+                    .getCreateAuthorizedTenantMethod(),
+                4096),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.TenantCreationServiceGrpc
+                    .getCloseOriginalTenantCreationMethod(),
+                4096)));
   }
 
   /** Explicit private Account-only initial Draft source delivery. */
   public static GrpcRequestBytePolicy ordinaryDevGdsDraftSourceDelivery() {
-    int maximum = net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
-    return new GrpcRequestBytePolicy(maximum, List.of(
-        new MethodBound(net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc
-            .getDeliverInitialDraftSourceMethod(), maximum)));
+    int maximum =
+        net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec
+            .MAX_REQUEST_WIRE_BYTES;
+    return new GrpcRequestBytePolicy(
+        maximum,
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc
+                    .getDeliverInitialDraftSourceMethod(),
+                maximum)));
   }
 
   /** Exact private Game Design source and immutable original owner readbacks. */
   public static GrpcRequestBytePolicy ordinaryDevGdsSourceReads() {
-    return new GrpcRequestBytePolicy(List.of(
-        new MethodBound(net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc.getResolveAuthoredWorldSourceMethod(), AUTHORING_SELECTOR_BYTES),
-        new MethodBound(net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc.getGetAuthoredWorldVersionStateMethod(), AUTHORING_SELECTOR_BYTES),
-        new MethodBound(net.firedevops.firemud.gamedesign.v1.OriginalTenantCreationOutcomeReadServiceGrpc.getResolveOriginalTenantCreationOutcomeMethod(), AUTHORING_SELECTOR_BYTES),
-        new MethodBound(net.firedevops.firemud.gamedesign.v1.GameDesignDraftTerminalReadServiceGrpc.getReadGameDesignDraftTerminalOutcomeMethod(), DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES)));
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc
+                    .getResolveAuthoredWorldSourceMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc
+                    .getGetAuthoredWorldVersionStateMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.OriginalTenantCreationOutcomeReadServiceGrpc
+                    .getResolveOriginalTenantCreationOutcomeMethod(),
+                AUTHORING_SELECTOR_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamedesign.v1.GameDesignDraftTerminalReadServiceGrpc
+                    .getReadGameDesignDraftTerminalOutcomeMethod(),
+                DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES)));
   }
 
   public void requireExactlyRegistered(List<ServerServiceDefinition> services) {
@@ -176,7 +231,8 @@ public final class GrpcRequestBytePolicy {
       }
     }
     if (count != exceptions.size() || !found.equals(exceptions.keySet())) {
-      throw new IllegalArgumentException("Exact closed private authoring method descriptors required");
+      throw new IllegalArgumentException(
+          "Exact closed private authoring method descriptors required");
     }
   }
 

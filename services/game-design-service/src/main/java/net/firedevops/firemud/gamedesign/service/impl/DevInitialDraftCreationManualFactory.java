@@ -29,15 +29,19 @@ public final class DevInitialDraftCreationManualFactory {
   private DevInitialDraftCreationManualFactory() {}
 
   /**
-   * Builds the unstarted private TLS server against real local owner storage and the actual
-   * Account custody client (every call pins the Account SPIFFE peer). The installation owner
-   * retains lifecycle custody of its mutually authenticated Account channel and key managers.
-   * A separately registered actual Account source-order receiver is required; no fallback exists.
+   * Builds the unstarted private TLS server against real local owner storage and the actual Account
+   * custody client (every call pins the Account SPIFFE peer). The installation owner retains
+   * lifecycle custody of its mutually authenticated Account channel and key managers. A separately
+   * registered actual Account source-order receiver is required; no fallback exists.
    */
   public static Server createUnregisteredServer(
-      boolean enabled, String namespace, String address,
-      KeyManagerFactory keys, TrustManagerFactory trust,
-      DSLContext dsl, PlatformTransactionManager transactions,
+      boolean enabled,
+      String namespace,
+      String address,
+      KeyManagerFactory keys,
+      TrustManagerFactory trust,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
       ManagedChannel accountChannel) {
     OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
     Objects.requireNonNull(keys);
@@ -47,16 +51,28 @@ public final class DevInitialDraftCreationManualFactory {
     var account = new GrpcDevOperatorCustodyClient(Objects.requireNonNull(accountChannel));
     var owner = createOwner(enabled, namespace, dsl, transactions, account);
     var receiver = new DevInitialDraftCreationGrpcService(true, namespace, owner, account::settle);
-    var factory = new BoundedGrpcServerFactory(address, List.of(), keys, trust,
-        TlsServerCredentials.ClientAuth.REQUIRE, GrpcRequestBytePolicy.ordinary(),
-        DevInitialDraftCreationGrpcCodec.MAX_REQUEST_WIRE_BYTES);
-    factory.addService(ServerInterceptors.interceptForward(receiver,
-        new GrpcPeerIdentityInterceptor(), new DevInitialDraftCreationGrpcService.WorkloadGuard()));
+    var factory =
+        new BoundedGrpcServerFactory(
+            address,
+            List.of(),
+            keys,
+            trust,
+            TlsServerCredentials.ClientAuth.REQUIRE,
+            GrpcRequestBytePolicy.ordinary(),
+            DevInitialDraftCreationGrpcCodec.MAX_REQUEST_WIRE_BYTES);
+    factory.addService(
+        ServerInterceptors.interceptForward(
+            receiver,
+            new GrpcPeerIdentityInterceptor(),
+            new DevInitialDraftCreationGrpcService.WorkloadGuard()));
     return factory.createServer();
   }
 
   static DevInitialDraftCreationService createOwner(
-      boolean enabled, String namespace, DSLContext dsl, PlatformTransactionManager transactions,
+      boolean enabled,
+      String namespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
       GrpcDevOperatorCustodyClient account) {
     if (!enabled || !"playable-dev".equals(namespace)) {
       throw new IllegalArgumentException("Explicit dedicated dev initial Draft owner required");
@@ -67,11 +83,16 @@ public final class DevInitialDraftCreationManualFactory {
     var games = new GameRepository(dsl);
     var versions = new VersionRepository(dsl);
     var sources = new GameDesignSourceRepository(dsl);
-    return new DevInitialDraftCreationService(true, namespace,
+    return new DevInitialDraftCreationService(
+        true,
+        namespace,
         new GameTenantCreationOriginalOutcomeRepository(dsl),
         new GameTenantCreationRepository(dsl, games),
-        new AccountAuthorizedTenantCreationRepository(dsl), games, versions,
+        new AccountAuthorizedTenantCreationRepository(dsl),
+        games,
+        versions,
         new DevInitialDraftCreationRepository(dsl, versions, sources),
-        account::requireCurrent, transactions);
+        account::requireCurrent,
+        transactions);
   }
 }

@@ -47,28 +47,43 @@ class OrdinaryDevGdsSourceReadPolicyTest {
   @Test
   void tenantCreationClosedPolicyAllowsOnlyCreateAndOriginalClose() {
     var policy = GrpcRequestBytePolicy.ordinaryDevGdsTenantCreation();
-    var methods = List.of(
-        method(TenantCreationServiceGrpc.getCreateAuthorizedTenantMethod()),
-        method(TenantCreationServiceGrpc.getCloseOriginalTenantCreationMethod()));
+    var methods =
+        List.of(
+            method(TenantCreationServiceGrpc.getCreateAuthorizedTenantMethod()),
+            method(TenantCreationServiceGrpc.getCloseOriginalTenantCreationMethod()));
     policy.requireExactlyRegistered(methods);
     assertThat(policy.transportMaximumBytes()).isEqualTo(4096);
     assertThatThrownBy(() -> policy.requireExactlyRegistered(methods.subList(0, 1)))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> policy.requireExactlyRegistered(List.of(methods.get(0),
-        method(OriginalTenantCreationOutcomeReadServiceGrpc.getResolveOriginalTenantCreationOutcomeMethod()))))
+    assertThatThrownBy(() ->
+            policy.requireExactlyRegistered(
+                List.of(
+                    methods.get(0),
+                    method(
+                        OriginalTenantCreationOutcomeReadServiceGrpc
+                            .getResolveOriginalTenantCreationOutcomeMethod()))))
         .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
   void deliveryHasOnlyItsOwnExactDescriptorAndBound() {
     var policy = GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
-    var delivery = method(net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc
-        .getDeliverInitialDraftSourceMethod());
+    var delivery =
+        method(
+            net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc
+                .getDeliverInitialDraftSourceMethod());
     policy.requireExactlyRegistered(List.of(delivery));
-    assertThat(policy.transportMaximumBytes()).isEqualTo(
-        net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES);
-    assertThatThrownBy(() -> policy.requireExactlyRegistered(List.of(delivery,
-        method(net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc.getCreateInitialDraftMethod()))))
+    assertThat(policy.transportMaximumBytes())
+        .isEqualTo(
+            net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec
+                .MAX_REQUEST_WIRE_BYTES);
+    assertThatThrownBy(() ->
+            policy.requireExactlyRegistered(
+                List.of(
+                    delivery,
+                    method(
+                        net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc
+                            .getCreateInitialDraftMethod()))))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

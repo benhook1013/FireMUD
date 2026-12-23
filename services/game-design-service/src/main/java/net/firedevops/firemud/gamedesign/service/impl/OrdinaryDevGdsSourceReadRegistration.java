@@ -9,8 +9,8 @@ import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
-import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.gamedesign.draft.GameDesignDraftTerminalOutcomeRepository;
 import net.firedevops.firemud.gamedesign.draft.GameDesignDraftTerminalReadGrpcService;
 import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceRepository;
@@ -44,17 +44,27 @@ public final class OrdinaryDevGdsSourceReadRegistration {
     var worldRole = new OrdinaryDevGdsReadRoleGuard("world-management-service");
     var accountRole = new OrdinaryDevGdsReadRoleGuard("account-service");
     var sourceRead = new AuthoredWorldSourceReadGrpcService(source, NAMESPACE);
-    var versionRead = new AuthoredWorldVersionStateGrpcService(
-        new AuthoredWorldVersionStateService(transactions, source), NAMESPACE);
-    var tenantRead = new OriginalTenantCreationOutcomeReadGrpcService(
-        new GameTenantCreationOriginalOutcomeRepository(dsl),
-        new GameTenantCreationRepository(dsl, new GameRepository(dsl)), NAMESPACE);
-    var draftRead = new GameDesignDraftTerminalReadGrpcService(
-        new GameDesignDraftTerminalOutcomeRepository(dsl), NAMESPACE);
+    var versionRead =
+        new AuthoredWorldVersionStateGrpcService(
+            new AuthoredWorldVersionStateService(transactions, source), NAMESPACE);
+    var tenantRead =
+        new OriginalTenantCreationOutcomeReadGrpcService(
+            new GameTenantCreationOriginalOutcomeRepository(dsl),
+            new GameTenantCreationRepository(dsl, new GameRepository(dsl)),
+            NAMESPACE);
+    var draftRead =
+        new GameDesignDraftTerminalReadGrpcService(
+            new GameDesignDraftTerminalOutcomeRepository(dsl), NAMESPACE);
     return OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
-        true, NAMESPACE, address,
+        true,
+        NAMESPACE,
+        address,
         OrdinaryDevAuthoringPrivateServerFactory.Purpose.GDS_SOURCE_READ,
-        keys, trust, logging, metrics, tracing,
+        keys,
+        trust,
+        logging,
+        metrics,
+        tracing,
         List.of(
             ServerInterceptors.interceptForward(sourceRead, worldRole),
             ServerInterceptors.interceptForward(versionRead, worldRole),

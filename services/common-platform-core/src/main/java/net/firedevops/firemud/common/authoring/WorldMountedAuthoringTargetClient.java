@@ -13,13 +13,19 @@ import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientIntercepto
 import net.firedevops.firemud.worldmanagement.v1.WorldMountedAuthoringTargetServiceGrpc;
 
 /** Explicit file-backed mTLS read of the actual fixed ordinary-dev World authoring listener. */
-public final class WorldMountedAuthoringTargetClient extends AbstractReloadingBlockingGrpcClient<
-    WorldMountedAuthoringTargetServiceGrpc.WorldMountedAuthoringTargetServiceBlockingStub> {
+public final class WorldMountedAuthoringTargetClient
+    extends AbstractReloadingBlockingGrpcClient<
+        WorldMountedAuthoringTargetServiceGrpc.WorldMountedAuthoringTargetServiceBlockingStub> {
   private static final String PEER = "spiffe://firemud/ns/playable-dev/sa/world-management-service";
 
-  public WorldMountedAuthoringTargetClient(ServiceEndpointsProperties endpoints,
-      CommonGrpcClientProperties tls, GrpcChannelFactory channels) {
-    super(endpoints, requireFileBackedMtls(tls, "World mounted authoring target"), channels,
+  public WorldMountedAuthoringTargetClient(
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tls,
+      GrpcChannelFactory channels) {
+    super(
+        endpoints,
+        requireFileBackedMtls(tls, "World mounted authoring target"),
+        channels,
         WorldMountedAuthoringTargetClient.class);
   }
 
@@ -30,8 +36,10 @@ public final class WorldMountedAuthoringTargetClient extends AbstractReloadingBl
   public void verify(DevInitialDraftCreationReceipt original) {
     requireNoAmbientSql("World mounted target read must be independent");
     var request = DevInitialDraftSourceDeliveryGrpcCodec.mountedRequest(original);
-    var response = requireInitializedStub("World mounted target client unavailable")
-        .withDeadlineAfter(5, TimeUnit.SECONDS).verifyMountedAuthoringTarget(request);
+    var response =
+        requireInitializedStub("World mounted target client unavailable")
+            .withDeadlineAfter(5, TimeUnit.SECONDS)
+            .verifyMountedAuthoringTarget(request);
     DevInitialDraftSourceDeliveryGrpcCodec.verifyMountedResponse(request, response);
   }
 

@@ -12,32 +12,38 @@ import net.firedevops.firemud.common.grpc.GrpcServerPeerIdentityClientIntercepto
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationServiceGrpc;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** Explicit Account-only GDS initial-Draft client. Owner supplies dedicated non-retrying mTLS channel. */
+/**
+ * Explicit Account-only GDS initial-Draft client. Owner supplies dedicated non-retrying mTLS
+ * channel.
+ */
 final class AccountDevInitialDraftClient {
   private static final String PEER = "spiffe://firemud/ns/playable-dev/sa/game-design-service";
   private final DevInitialDraftCreationServiceGrpc.DevInitialDraftCreationServiceBlockingStub stub;
 
   AccountDevInitialDraftClient(ManagedChannel channel) {
-    stub = DevInitialDraftCreationServiceGrpc.newBlockingStub(Objects.requireNonNull(channel))
-        .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(PEER))
-        .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(PEER))
-        .withMaxInboundMessageSize(DevInitialDraftCreationGrpcCodec.MAX_RESPONSE_WIRE_BYTES)
-        .withMaxOutboundMessageSize(DevInitialDraftCreationGrpcCodec.MAX_REQUEST_WIRE_BYTES);
+    stub =
+        DevInitialDraftCreationServiceGrpc.newBlockingStub(Objects.requireNonNull(channel))
+            .withCallCredentials(new GrpcServerPeerIdentityCallCredentials(PEER))
+            .withInterceptors(new GrpcServerPeerIdentityClientInterceptor(PEER))
+            .withMaxInboundMessageSize(DevInitialDraftCreationGrpcCodec.MAX_RESPONSE_WIRE_BYTES)
+            .withMaxOutboundMessageSize(DevInitialDraftCreationGrpcCodec.MAX_REQUEST_WIRE_BYTES);
   }
 
   DevInitialDraftCreationReceipt create(DevInitialDraftCreationRequest original) {
     outsideSql();
     UUID id = UUID.randomUUID();
-    var response = stub.withDeadlineAfter(20, TimeUnit.SECONDS)
-        .createInitialDraft(DevInitialDraftCreationGrpcCodec.request(id, original));
+    var response =
+        stub.withDeadlineAfter(20, TimeUnit.SECONDS)
+            .createInitialDraft(DevInitialDraftCreationGrpcCodec.request(id, original));
     return DevInitialDraftCreationGrpcCodec.verifyResponse(id, original, response);
   }
 
   DevInitialDraftCreationReceipt read(DevInitialDraftCreationRequest original) {
     outsideSql();
     UUID id = UUID.randomUUID();
-    var response = stub.withDeadlineAfter(5, TimeUnit.SECONDS)
-        .readInitialDraftReceipt(DevInitialDraftCreationGrpcCodec.request(id, original));
+    var response =
+        stub.withDeadlineAfter(5, TimeUnit.SECONDS)
+            .readInitialDraftReceipt(DevInitialDraftCreationGrpcCodec.request(id, original));
     return DevInitialDraftCreationGrpcCodec.verifyResponse(id, original, response);
   }
 

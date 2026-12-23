@@ -4,9 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
 
 import com.google.protobuf.ByteString;
@@ -26,8 +26,8 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
-import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
+import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
@@ -49,31 +49,43 @@ class DevInitialDraftCreationGrpcServiceTest {
 
   @Test
   void initialDraftListenerRejectsNonPrivateBindingsBeforeOwnerConstruction() {
-    for (String address : List.of("0.0.0.0:1234", "8.8.8.8:1234", "127.0.0.1:0", "localhost:1234")) {
-      assertThrows(IllegalArgumentException.class,
-          () -> DevInitialDraftCreationManualFactory.createUnregisteredServer(
-              true, "playable-dev", address, null, null, null, null, null));
+    for (String address :
+        List.of("0.0.0.0:1234", "8.8.8.8:1234", "127.0.0.1:0", "localhost:1234")) {
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              DevInitialDraftCreationManualFactory.createUnregisteredServer(
+                  true, "playable-dev", address, null, null, null, null, null));
     }
-    assertThrows(IllegalArgumentException.class,
-        () -> DevInitialDraftCreationManualFactory.createUnregisteredServer(
-            false, "playable-dev", "127.0.0.1:1234", null, null, null, null, null));
-    assertThrows(IllegalArgumentException.class,
-        () -> DevInitialDraftCreationManualFactory.createUnregisteredServer(
-            true, "dev", "127.0.0.1:1234", null, null, null, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            DevInitialDraftCreationManualFactory.createUnregisteredServer(
+                false, "playable-dev", "127.0.0.1:1234", null, null, null, null, null));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            DevInitialDraftCreationManualFactory.createUnregisteredServer(
+                true, "dev", "127.0.0.1:1234", null, null, null, null, null));
   }
 
   @Test
   void refusesDisabledWrongNamespaceAndWrongPeerBeforeOwnerOrParse() {
-    assertThrows(IllegalArgumentException.class,
-        () -> new DevInitialDraftCreationGrpcService(false, "playable-dev", owner, account::settle));
-    assertThrows(IllegalArgumentException.class,
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new DevInitialDraftCreationGrpcService(false, "playable-dev", owner, account::settle));
+    assertThrows(
+        IllegalArgumentException.class,
         () -> new DevInitialDraftCreationGrpcService(true, "dev", owner, account::settle));
     var malformed = DevInitialDraftCreationRpcRequest.getDefaultInstance();
     var absent = new Collector();
     receiver.createInitialDraft(malformed, absent);
     assertEquals(Status.Code.PERMISSION_DENIED, absent.status);
-    for (var peer : List.of("spiffe://firemud/ns/playable-dev/sa/entity-management-service",
-        "spiffe://firemud/ns/other/sa/account-service")) {
+    for (var peer :
+        List.of(
+            "spiffe://firemud/ns/playable-dev/sa/entity-management-service",
+            "spiffe://firemud/ns/other/sa/account-service")) {
       var refused = new Collector();
       asPeer(peer, () -> receiver.readInitialDraftReceipt(malformed, refused));
       assertEquals(Status.Code.PERMISSION_DENIED, refused.status);
@@ -103,7 +115,9 @@ class DevInitialDraftCreationGrpcServiceTest {
   @Test
   void exactReceiptRoundTripReadAndMutationRemainSeparate() {
     var original = original();
-    var grant = new DevOperatorGrant(original.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
+    var grant =
+        new DevOperatorGrant(
+            original.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
     var expected = receipt(original, grant.digest());
     var callId = UUID.randomUUID();
     var request = DevInitialDraftCreationGrpcCodec.request(callId, original);
@@ -114,37 +128,53 @@ class DevInitialDraftCreationGrpcServiceTest {
     verify(owner).readCommitted(original);
     verifyNoInteractions(account);
     when(owner.create(original)).thenReturn(expected);
-    when(account.settle(original.action())).thenReturn(new DevOperatorCustody(grant, DevOperatorCustody.Outcome.COMMITTED, expected.digest()));
+    when(account.settle(original.action()))
+        .thenReturn(
+            new DevOperatorCustody(grant, DevOperatorCustody.Outcome.COMMITTED, expected.digest()));
     var committed = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.createInitialDraft(request, committed));
     verify(owner).create(original);
-    assertEquals(expected, DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, committed.value));
-    assertArrayEquals(expected.canonicalBytes(), committed.value.getCanonicalReceipt().toByteArray());
+    assertEquals(
+        expected,
+        DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, committed.value));
+    assertArrayEquals(
+        expected.canonicalBytes(), committed.value.getCanonicalReceipt().toByteArray());
     when(owner.readCommitted(original)).thenReturn(Optional.of(expected));
     var history = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.readInitialDraftReceipt(request, history));
-    assertEquals(expected, DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, history.value));
+    assertEquals(
+        expected, DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, history.value));
     verify(account).settle(original.action());
-    assertThrows(IllegalArgumentException.class,
-        () -> DevInitialDraftCreationGrpcCodec.verifyResponse(UUID.randomUUID(), original, history.value));
-    assertThrows(IllegalArgumentException.class,
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            DevInitialDraftCreationGrpcCodec.verifyResponse(
+                UUID.randomUUID(), original, history.value));
+    assertThrows(
+        IllegalArgumentException.class,
         () -> DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original(), history.value));
   }
 
   @Test
   void committedCreationResponseRequiresExactAccountSettlementEvenOnRetry() {
     var original = original();
-    var grant = new DevOperatorGrant(original.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
-    var changedGrant = new DevOperatorGrant(original.action(), UUID.randomUUID(), DIGEST, grant.validBeforeEpochMillis());
+    var grant =
+        new DevOperatorGrant(
+            original.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
+    var changedGrant =
+        new DevOperatorGrant(
+            original.action(), UUID.randomUUID(), DIGEST, grant.validBeforeEpochMillis());
     var actual = receipt(original, grant.digest());
     var callId = UUID.randomUUID();
     var request = DevInitialDraftCreationGrpcCodec.request(callId, original);
     when(owner.create(original)).thenReturn(actual);
-    when(account.settle(original.action())).thenReturn(
-        new DevOperatorCustody(grant, DevOperatorCustody.Outcome.HELD, null),
-        new DevOperatorCustody(changedGrant, DevOperatorCustody.Outcome.COMMITTED, actual.digest()),
-        new DevOperatorCustody(grant, DevOperatorCustody.Outcome.COMMITTED, DIGEST),
-        new DevOperatorCustody(grant, DevOperatorCustody.Outcome.COMMITTED, actual.digest()));
+    when(account.settle(original.action()))
+        .thenReturn(
+            new DevOperatorCustody(grant, DevOperatorCustody.Outcome.HELD, null),
+            new DevOperatorCustody(
+                changedGrant, DevOperatorCustody.Outcome.COMMITTED, actual.digest()),
+            new DevOperatorCustody(grant, DevOperatorCustody.Outcome.COMMITTED, DIGEST),
+            new DevOperatorCustody(grant, DevOperatorCustody.Outcome.COMMITTED, actual.digest()));
     for (int attempt = 0; attempt < 3; attempt++) {
       var refused = new Collector();
       asPeer(ACCOUNT_PEER, () -> receiver.createInitialDraft(request, refused));
@@ -153,7 +183,8 @@ class DevInitialDraftCreationGrpcServiceTest {
     }
     var recovered = new Collector();
     asPeer(ACCOUNT_PEER, () -> receiver.createInitialDraft(request, recovered));
-    assertEquals(actual, DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, recovered.value));
+    assertEquals(
+        actual, DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, recovered.value));
     verify(owner, times(4)).create(original);
     verify(account, times(4)).settle(original.action());
   }
@@ -161,13 +192,24 @@ class DevInitialDraftCreationGrpcServiceTest {
   @Test
   @SuppressWarnings("unchecked")
   void preparseGuardRejectsAuthorizationHeaderEvenForExactAccountPeer() {
-    ServerCall<DevInitialDraftCreationRpcRequest, DevInitialDraftCreationRpcResponse> call = mock(ServerCall.class);
-    ServerCallHandler<DevInitialDraftCreationRpcRequest, DevInitialDraftCreationRpcResponse> next = mock(ServerCallHandler.class);
-    when(call.getMethodDescriptor()).thenReturn(DevInitialDraftCreationServiceGrpc.getCreateInitialDraftMethod());
+    ServerCall<DevInitialDraftCreationRpcRequest, DevInitialDraftCreationRpcResponse> call =
+        mock(ServerCall.class);
+    ServerCallHandler<DevInitialDraftCreationRpcRequest, DevInitialDraftCreationRpcResponse> next =
+        mock(ServerCallHandler.class);
+    when(call.getMethodDescriptor())
+        .thenReturn(DevInitialDraftCreationServiceGrpc.getCreateInitialDraftMethod());
     var headers = new Metadata();
-    headers.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "not-a-credential");
-    asPeer(ACCOUNT_PEER, () -> new DevInitialDraftCreationGrpcService.WorkloadGuard().interceptCall(call, headers, next));
-    verify(call).close(org.mockito.ArgumentMatchers.eq(Status.PERMISSION_DENIED), org.mockito.ArgumentMatchers.any(Metadata.class));
+    headers.put(
+        Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "not-a-credential");
+    asPeer(
+        ACCOUNT_PEER,
+        () ->
+            new DevInitialDraftCreationGrpcService.WorkloadGuard()
+                .interceptCall(call, headers, next));
+    verify(call)
+        .close(
+            org.mockito.ArgumentMatchers.eq(Status.PERMISSION_DENIED),
+            org.mockito.ArgumentMatchers.any(Metadata.class));
     verifyNoInteractions(next, owner, account);
   }
 
@@ -177,45 +219,101 @@ class DevInitialDraftCreationGrpcServiceTest {
     var callId = UUID.randomUUID();
     byte[] bytes = original.canonicalBytes();
     assertEquals(original, DevInitialDraftCreationGrpcCodec.decodeRequest(bytes));
-    assertThrows(IllegalArgumentException.class,
-        () -> DevInitialDraftCreationGrpcCodec.decodeRequest(Arrays.copyOf(bytes, bytes.length + 1)));
-    assertThrows(IllegalArgumentException.class,
-        () -> DevInitialDraftCreationGrpcCodec.decodeReceipt(new byte[DevInitialDraftCreationGrpcCodec.MAX_RECEIPT_BYTES + 1]));
-    var invalid = DevInitialDraftCreationGrpcCodec.request(callId, original).toBuilder()
-        .setCanonicalRequest(ByteString.copyFrom(new byte[DevInitialDraftCreationGrpcCodec.MAX_REQUEST_BYTES + 1])).build();
-    assertThrows(IllegalArgumentException.class, () -> DevInitialDraftCreationGrpcCodec.fromRequest(invalid));
-    assertThrows(IllegalArgumentException.class, () -> new DevInitialDraftCreationRequest(
-        original.operatorOperationId(), original.targetOperationId(), original.tenantOriginal(),
-        original.tenantReceipt(), original.accountTenantCreationReceiptDigest(), "  "));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            DevInitialDraftCreationGrpcCodec.decodeRequest(Arrays.copyOf(bytes, bytes.length + 1)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            DevInitialDraftCreationGrpcCodec.decodeReceipt(
+                new byte[DevInitialDraftCreationGrpcCodec.MAX_RECEIPT_BYTES + 1]));
+    var invalid =
+        DevInitialDraftCreationGrpcCodec.request(callId, original).toBuilder()
+            .setCanonicalRequest(
+                ByteString.copyFrom(
+                    new byte[DevInitialDraftCreationGrpcCodec.MAX_REQUEST_BYTES + 1]))
+            .build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> DevInitialDraftCreationGrpcCodec.fromRequest(invalid));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            new DevInitialDraftCreationRequest(
+                original.operatorOperationId(),
+                original.targetOperationId(),
+                original.tenantOriginal(),
+                original.tenantReceipt(),
+                original.accountTenantCreationReceiptDigest(),
+                "  "));
   }
 
   private static DevInitialDraftCreationRequest original() {
     UUID id = UUID.randomUUID(), accountOperation = UUID.randomUUID(), actor = UUID.randomUUID();
     UUID operation = UUID.randomUUID(), tenantId = UUID.randomUUID();
-    var tenant = new FreshTenantCreationEvidence(1, "playable-dev", id, operation, DIGEST, tenantId, 1L,
-        "dev-tenant", "NEW_GAME_ROW", GameTenantCreationDigest.evidenceDigest("playable-dev", id,
-            operation, DIGEST, tenantId, 1L, "dev-tenant", "NEW_GAME_ROW"));
-    return new DevInitialDraftCreationRequest(UUID.randomUUID(), UUID.randomUUID(),
-        new Binding("playable-dev", id, accountOperation, actor, DIGEST, DIGEST), tenant, DIGEST, "Initial Draft");
+    var tenant =
+        new FreshTenantCreationEvidence(
+            1,
+            "playable-dev",
+            id,
+            operation,
+            DIGEST,
+            tenantId,
+            1L,
+            "dev-tenant",
+            "NEW_GAME_ROW",
+            GameTenantCreationDigest.evidenceDigest(
+                "playable-dev", id, operation, DIGEST, tenantId, 1L, "dev-tenant", "NEW_GAME_ROW"));
+    return new DevInitialDraftCreationRequest(
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        new Binding("playable-dev", id, accountOperation, actor, DIGEST, DIGEST),
+        tenant,
+        DIGEST,
+        "Initial Draft");
   }
 
-  private static DevInitialDraftCreationReceipt receipt(DevInitialDraftCreationRequest original, String grantDigest) {
+  private static DevInitialDraftCreationReceipt receipt(
+      DevInitialDraftCreationRequest original, String grantDigest) {
     var source = original.tenantReceipt();
-    return new DevInitialDraftCreationReceipt(original,
-        new TargetProof(source.canonicalTenantId(), UUID.randomUUID(), 2L, source.sourceGameTenantKey(),
-            source.sourceGameRowId(), source.sourceGameTenantKey(), source.provenanceKind()),
-        UUID.randomUUID(), DIGEST, grantDigest);
+    return new DevInitialDraftCreationReceipt(
+        original,
+        new TargetProof(
+            source.canonicalTenantId(),
+            UUID.randomUUID(),
+            2L,
+            source.sourceGameTenantKey(),
+            source.sourceGameRowId(),
+            source.sourceGameTenantKey(),
+            source.provenanceKind()),
+        UUID.randomUUID(),
+        DIGEST,
+        grantDigest);
   }
 
   private static void asPeer(String uri, Runnable call) {
-    Context.current().withValue(GrpcPeerIdentity.CONTEXT_KEY, GrpcPeerIdentity.parseUri(uri).orElseThrow()).run(call);
+    Context.current()
+        .withValue(GrpcPeerIdentity.CONTEXT_KEY, GrpcPeerIdentity.parseUri(uri).orElseThrow())
+        .run(call);
   }
 
-  private static final class Collector implements StreamObserver<DevInitialDraftCreationRpcResponse> {
+  private static final class Collector
+      implements StreamObserver<DevInitialDraftCreationRpcResponse> {
     private DevInitialDraftCreationRpcResponse value;
     private Status.Code status;
-    @Override public void onNext(DevInitialDraftCreationRpcResponse response) { value = response; }
-    @Override public void onError(Throwable error) { status = Status.fromThrowable(error).getCode(); }
-    @Override public void onCompleted() {}
+
+    @Override
+    public void onNext(DevInitialDraftCreationRpcResponse response) {
+      value = response;
+    }
+
+    @Override
+    public void onError(Throwable error) {
+      status = Status.fromThrowable(error).getCode();
+    }
+
+    @Override
+    public void onCompleted() {}
   }
 }

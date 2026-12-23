@@ -14,9 +14,9 @@ import net.firedevops.firemud.common.publication.AccountPublicationAuthorization
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionReadClient;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
 import org.jooq.DSLContext;
+import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
-import org.junit.jupiter.api.Test;
 
 /** Target and opt-in admission only; no owner proof, database, or mTLS listener. */
 class WorldPlayableDevAuthoringManualFactoryTest {
@@ -27,17 +27,21 @@ class WorldPlayableDevAuthoringManualFactoryTest {
 
   @Test
   void refusesDefaultOffAndNonDevBeforeConstructingAnyOwner() {
-    assertThatThrownBy(() -> WorldPlayableDevAuthoringManualFactory.create(
-        false, "playable-dev", target, null, null, null, null, null))
+    assertThatThrownBy(() ->
+            WorldPlayableDevAuthoringManualFactory.create(
+                false, "playable-dev", target, null, null, null, null, null))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> WorldPlayableDevAuthoringManualFactory.create(
-        true, "production", target, null, null, null, null, null))
+    assertThatThrownBy(() ->
+            WorldPlayableDevAuthoringManualFactory.create(
+                true, "production", target, null, null, null, null, null))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> WorldPlayableDevAuthoringManualFactory.create(
-        true, "dev", target, null, null, null, null, null))
+    assertThatThrownBy(() ->
+            WorldPlayableDevAuthoringManualFactory.create(
+                true, "dev", target, null, null, null, null, null))
         .isInstanceOf(IllegalStateException.class);
-    assertThatThrownBy(() -> WorldPlayableDevAuthoringManualFactory.create(
-        true, "playable-dev", null, null, null, null, null, null))
+    assertThatThrownBy(() ->
+            WorldPlayableDevAuthoringManualFactory.create(
+                true, "playable-dev", null, null, null, null, null, null))
         .isInstanceOf(IllegalStateException.class);
     WorldPlayableDevAuthoringManualFactory.requireEnabled(true, "playable-dev", target);
   }
@@ -55,16 +59,28 @@ class WorldPlayableDevAuthoringManualFactoryTest {
 
   @Test
   void explicitCompositionExposesOnlyTheSevenDistinctReceiversAndNoMainWorldService() {
-    var clients = new WorldPlayableDevAuthoringManualFactory.OwnerClients(
-        mock(DraftCommitOrderReadClient.class), mock(AuthoredDraftPublishSelectionReadClient.class),
-        mock(AuthoredWorldVersionStateClient.class), mock(AccountPublicationAuthorizationReadClient.class),
-        mock(AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient.class),
-        mock(GameDesignPublicationTerminalClient.class));
-    var components = WorldPlayableDevAuthoringManualFactory.create(
-        true, "playable-dev", target, mock(DSLContext.class), mock(PlatformTransactionManager.class),
-        mock(WorldDraftDesignDigestService.class), new ObjectMapper(), clients);
-    var names = components.services().stream()
-        .map(service -> service.bindService().getServiceDescriptor().getName()).toList();
+    var clients =
+        new WorldPlayableDevAuthoringManualFactory.OwnerClients(
+            mock(DraftCommitOrderReadClient.class),
+            mock(AuthoredDraftPublishSelectionReadClient.class),
+            mock(AuthoredWorldVersionStateClient.class),
+            mock(AccountPublicationAuthorizationReadClient.class),
+            mock(AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient.class),
+            mock(GameDesignPublicationTerminalClient.class));
+    var components =
+        WorldPlayableDevAuthoringManualFactory.create(
+            true,
+            "playable-dev",
+            target,
+            mock(DSLContext.class),
+            mock(PlatformTransactionManager.class),
+            mock(WorldDraftDesignDigestService.class),
+            new ObjectMapper(),
+            clients);
+    var names =
+        components.services().stream()
+            .map(service -> service.bindService().getServiceDescriptor().getName())
+            .toList();
     assertThat(names).hasSize(7).doesNotHaveDuplicates();
     assertThat(names).noneMatch(name -> name.endsWith(".WorldManagementService"));
   }

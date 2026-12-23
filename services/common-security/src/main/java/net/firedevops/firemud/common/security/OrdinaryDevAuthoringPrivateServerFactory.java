@@ -33,14 +33,16 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
   }
 
   private static final Pattern ADDRESS =
-      Pattern.compile("(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})\\."
-          + "(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2}):([1-9][0-9]{0,4})");
+      Pattern.compile(
+          "(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})\\."
+              + "(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2}):([1-9][0-9]{0,4})");
 
   private OrdinaryDevAuthoringPrivateServerFactory() {}
 
   public static void requirePrivateBinding(boolean enabled, String namespace, String address) {
     if (!enabled || !DevOperatorAction.NAMESPACE.equals(namespace) || address == null) {
-      throw new IllegalArgumentException("Explicit dedicated ordinary dev authoring listener required");
+      throw new IllegalArgumentException(
+          "Explicit dedicated ordinary dev authoring listener required");
     }
     var match = ADDRESS.matcher(address);
     if (!match.matches()) throw invalidAddress();
@@ -49,10 +51,11 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     int third = Integer.parseInt(match.group(3));
     int fourth = Integer.parseInt(match.group(4));
     int port = Integer.parseInt(match.group(5));
-    boolean privateAddress = first == 10
-        || (first == 172 && second >= 16 && second <= 31)
-        || (first == 192 && second == 168)
-        || (first == 127 && second == 0 && third == 0 && fourth == 1);
+    boolean privateAddress =
+        first == 10
+            || (first == 172 && second >= 16 && second <= 31)
+            || (first == 192 && second == 168)
+            || (first == 127 && second == 0 && third == 0 && fourth == 1);
     if (!privateAddress || second > 255 || third > 255 || fourth > 255 || port > 65535) {
       throw invalidAddress();
     }
@@ -63,9 +66,15 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
   }
 
   public static Server createUnstarted(
-      boolean enabled, String namespace, String address, Purpose purpose,
-      KeyManagerFactory keys, TrustManagerFactory trust,
-      LoggingInterceptor logging, MetricsInterceptor metrics, TracingInterceptor tracing,
+      boolean enabled,
+      String namespace,
+      String address,
+      Purpose purpose,
+      KeyManagerFactory keys,
+      TrustManagerFactory trust,
+      LoggingInterceptor logging,
+      MetricsInterceptor metrics,
+      TracingInterceptor tracing,
       List<ServerServiceDefinition> exactMethods) {
     requirePrivateBinding(enabled, namespace, address);
     Objects.requireNonNull(keys);
@@ -73,19 +82,33 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     Objects.requireNonNull(logging);
     Objects.requireNonNull(metrics);
     Objects.requireNonNull(tracing);
-    var policy = switch (Objects.requireNonNull(purpose)) {
-      case WORLD -> GrpcRequestBytePolicy.ordinaryDevWorldAuthoring();
-      case GDS_TENANT_CREATION -> GrpcRequestBytePolicy.ordinaryDevGdsTenantCreation();
-      case GDS_DRAFT_SOURCE_DELIVERY -> GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
-      case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
-    };
+    var policy =
+        switch (Objects.requireNonNull(purpose)) {
+          case WORLD -> GrpcRequestBytePolicy.ordinaryDevWorldAuthoring();
+          case GDS_TENANT_CREATION -> GrpcRequestBytePolicy.ordinaryDevGdsTenantCreation();
+          case GDS_DRAFT_SOURCE_DELIVERY ->
+              GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
+          case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
+        };
     policy.requireExactlyRegistered(exactMethods);
-    var factory = new BoundedGrpcServerFactory(
-        address, List.of(), keys, trust, TlsServerCredentials.ClientAuth.REQUIRE,
-        policy, policy.transportMaximumBytes());
+    var factory =
+        new BoundedGrpcServerFactory(
+            address,
+            List.of(),
+            keys,
+            trust,
+            TlsServerCredentials.ClientAuth.REQUIRE,
+            policy,
+            policy.transportMaximumBytes());
     for (var service : exactMethods) {
-      factory.addService(ServerInterceptors.interceptForward(
-          service, new GrpcPeerIdentityInterceptor(), new WorkloadOnly(), tracing, logging, metrics));
+      factory.addService(
+          ServerInterceptors.interceptForward(
+              service,
+              new GrpcPeerIdentityInterceptor(),
+              new WorkloadOnly(),
+              tracing,
+              logging,
+              metrics));
     }
     return factory.createServer();
   }
@@ -98,10 +121,13 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     public <Q, R> ServerCall.Listener<Q> interceptCall(
         ServerCall<Q, R> call, Metadata headers, ServerCallHandler<Q, R> next) {
       var peer = GrpcPeerIdentity.current();
-      if (peer == null || !DevOperatorAction.NAMESPACE.equals(peer.namespace())
+      if (peer == null
+          || !DevOperatorAction.NAMESPACE.equals(peer.namespace())
           || headers.containsKey(AUTHORIZATION)
-          || SessionContext.hasAuthenticatedCallerContext() || SessionContext.isInternalService()
-          || SessionContext.getServiceName() != null || SessionContext.getServiceInstanceId() != null) {
+          || SessionContext.hasAuthenticatedCallerContext()
+          || SessionContext.isInternalService()
+          || SessionContext.getServiceName() != null
+          || SessionContext.getServiceInstanceId() != null) {
         call.close(Status.PERMISSION_DENIED, new Metadata());
         return new ServerCall.Listener<>() {};
       }

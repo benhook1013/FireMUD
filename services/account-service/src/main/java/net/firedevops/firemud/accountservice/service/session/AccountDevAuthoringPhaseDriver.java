@@ -39,12 +39,18 @@ final class AccountDevAuthoringPhaseDriver {
   private final DSLContext dsl;
   private final TransactionTemplate tx;
 
-  AccountDevAuthoringPhaseDriver(boolean enabled, String namespace,
-      AccountControlUiActorService actors, AccountHostedTermsService terms,
-      AccountTenantCreationCoordinator tenants, AccountDevNonpaidCompletionPolicy policy,
+  AccountDevAuthoringPhaseDriver(
+      boolean enabled,
+      String namespace,
+      AccountControlUiActorService actors,
+      AccountHostedTermsService terms,
+      AccountTenantCreationCoordinator tenants,
+      AccountDevNonpaidCompletionPolicy policy,
       AccountTenantCreationDispatchRepository dispatches,
-      GameDesignOriginalTenantCreationOutcomeClient outcomes, AccountDevOperatorAuthority operator,
-      AccountDevInitialDraftClient drafts, AccountDevInitialDraftSourceDeliveryClient delivery,
+      GameDesignOriginalTenantCreationOutcomeClient outcomes,
+      AccountDevOperatorAuthority operator,
+      AccountDevInitialDraftClient drafts,
+      AccountDevInitialDraftSourceDeliveryClient delivery,
       DSLContext dsl,
       PlatformTransactionManager transactions) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
@@ -65,19 +71,29 @@ final class AccountDevAuthoringPhaseDriver {
   }
 
   /** Only a real committed Account completion and exact GDS original produce a tenant birth. */
-  TenantPhase createTenant(String accountJwt, Request original,
-      AccountRecentReauthenticationEvidence recent, UUID policyOperationId) {
+  TenantPhase createTenant(
+      String accountJwt,
+      Request original,
+      AccountRecentReauthenticationEvidence recent,
+      UUID policyOperationId) {
     outsideSql();
     Objects.requireNonNull(original);
     Objects.requireNonNull(recent);
     if (!DevOperatorAction.NAMESPACE.equals(original.targetNamespace())
-        || !actors.authenticateAccount(accountJwt).accountId().equals(original.initiatingAccountId())) {
+        || !actors
+            .authenticateAccount(accountJwt)
+            .accountId()
+            .equals(original.initiatingAccountId())) {
       throw unavailable();
     }
     // Authenticate even on coordinator recovery: its existing-claim branch cannot dispatch again.
-    var result = tenants.startDevNonpaid(accountJwt, original, recent,
-        terms.captureCurrentEnvironmentBoundary(),
-        policy.operation(policyOperationId, original.creationOperationId()));
+    var result =
+        tenants.startDevNonpaid(
+            accountJwt,
+            original,
+            recent,
+            terms.captureCurrentEnvironmentBoundary(),
+            policy.operation(policyOperationId, original.creationOperationId()));
     if (result.state() != AccountTenantCreationCoordinator.State.COMPLETED) {
       return new TenantPhase(result.state(), null);
     }
@@ -91,61 +107,95 @@ final class AccountDevAuthoringPhaseDriver {
         || !DevOperatorAction.NAMESPACE.equals(receipt.targetNamespace())
         || !"NEW_GAME_ROW".equals(receipt.provenanceKind())) throw unavailable();
     // No remote request runs in this read transaction. Read exact immutable Account result.
-    var birth = tx.execute(status -> {
-      var row = dsl.fetchOne("""
-          SELECT intent_request_id, tenant_uuid, policy_operation_id, terminal_payload,
-                 terminal_digest, result_payload, result_digest
-          FROM account_dev_nonpaid_tenant_creation_completions
-          WHERE creation_operation_id = ?
-          """, original.creationOperationId());
-      if (row == null || !original.requestId().equals(row.get("intent_request_id", UUID.class))
-          || !receipt.canonicalTenantId().equals(row.get("tenant_uuid", UUID.class))
-          || !policyOperationId.equals(row.get("policy_operation_id", UUID.class))
-          || !Arrays.equals(terminal.evidence().canonicalBytes(), row.get("terminal_payload", byte[].class))
-          || !terminal.evidence().evidenceDigest().equals(row.get("terminal_digest", String.class))
-          || !Arrays.equals(result.payload(), row.get("result_payload", byte[].class))
-          || !result.digest().equals(row.get("result_digest", String.class))
-          || !result.digest().equals(DevOperatorAction.sha256(result.payload()))) throw unavailable();
-      return new TenantBirth(retained.binding(), receipt, result.digest());
-    });
+    var birth =
+        tx.execute(status -> {
+          var row =
+              dsl.fetchOne(
+                  """
+                  SELECT intent_request_id, tenant_uuid, policy_operation_id, terminal_payload,
+                         terminal_digest, result_payload, result_digest
+                  FROM account_dev_nonpaid_tenant_creation_completions
+                  WHERE creation_operation_id = ?
+                  """,
+                  original.creationOperationId());
+          if (row == null
+              || !original.requestId().equals(row.get("intent_request_id", UUID.class))
+              || !receipt.canonicalTenantId().equals(row.get("tenant_uuid", UUID.class))
+              || !policyOperationId.equals(row.get("policy_operation_id", UUID.class))
+              || !Arrays.equals(
+                  terminal.evidence().canonicalBytes(), row.get("terminal_payload", byte[].class))
+              || !terminal
+                  .evidence()
+                  .evidenceDigest()
+                  .equals(row.get("terminal_digest", String.class))
+              || !Arrays.equals(result.payload(), row.get("result_payload", byte[].class))
+              || !result.digest().equals(row.get("result_digest", String.class))
+              || !result.digest().equals(DevOperatorAction.sha256(result.payload())))
+            throw unavailable();
+          return new TenantBirth(retained.binding(), receipt, result.digest());
+        });
     return new TenantPhase(result.state(), Objects.requireNonNull(birth));
   }
 
   /** A new original initial-Draft identity only after genuine nonpaid birth and current creator. */
-  DevInitialDraftCreationReceipt createInitialDraft(String selectedTenantJwt,
-      TenantBirth birth, UUID operatorOperationId, UUID targetOperationId, String notes,
-      UUID registrationRequestId, String tenantSlug, String worldSlug, String worldDisplayName) {
+  DevInitialDraftCreationReceipt createInitialDraft(
+      String selectedTenantJwt,
+      TenantBirth birth,
+      UUID operatorOperationId,
+      UUID targetOperationId,
+      String notes,
+      UUID registrationRequestId,
+      String tenantSlug,
+      String worldSlug,
+      String worldDisplayName) {
     Objects.requireNonNull(birth);
-    var request = new DevInitialDraftCreationRequest(operatorOperationId, targetOperationId,
-        birth.original(), birth.receipt(), birth.accountCompletionDigest(), notes,
-        registrationRequestId, tenantSlug, worldSlug, worldDisplayName);
+    var request =
+        new DevInitialDraftCreationRequest(
+            operatorOperationId,
+            targetOperationId,
+            birth.original(),
+            birth.receipt(),
+            birth.accountCompletionDigest(),
+            notes,
+            registrationRequestId,
+            tenantSlug,
+            worldSlug,
+            worldDisplayName);
     return resumeInitialDraft(selectedTenantJwt, request);
   }
 
-  /** Exact retry is read-only if previously settled; target alone decides whether a write is current. */
+  /**
+   * Exact retry is read-only if previously settled; target alone decides whether a write is
+   * current.
+   */
   DevInitialDraftCreationReceipt resumeInitialDraft(
       String selectedTenantJwt, DevInitialDraftCreationRequest original) {
     outsideSql();
     var action = original.action();
     var wire = original.canonicalBytes();
-    var custody = operator.readLocalCustody(selectedTenantJwt, terms.captureCurrentEnvironmentBoundary(),
-        action, wire, wire).orElseGet(() -> {
-          if (original.schemaVersion() != 2) throw unavailable();
-          requireRetainedBirth(original);
-          return operator.claim(selectedTenantJwt, terms.captureCurrentEnvironmentBoundary(),
-              action, wire, wire);
-        });
+    var custody =
+        operator
+            .readLocalCustody(
+                selectedTenantJwt, terms.captureCurrentEnvironmentBoundary(), action, wire, wire)
+            .orElseGet(() -> {
+              if (original.schemaVersion() != 2) throw unavailable();
+              requireRetainedBirth(original);
+              return operator.claim(
+                  selectedTenantJwt, terms.captureCurrentEnvironmentBoundary(), action, wire, wire);
+            });
     if (custody.outcome() == DevOperatorCustody.Outcome.NOT_APPLIED) throw unavailable();
-    var receipt = custody.outcome() == DevOperatorCustody.Outcome.COMMITTED
-        ? drafts.read(original) : drafts.create(original);
+    var receipt =
+        custody.outcome() == DevOperatorCustody.Outcome.COMMITTED
+            ? drafts.read(original)
+            : drafts.create(original);
     // GDS create only returns after independently read Account settlement. Re-read Account too.
     requireSettledInitial(selectedTenantJwt, original, receipt);
     return receipt;
   }
 
   /** Separate owner phase after target-specific World mount. No new initial source custody. */
-  WorldAuthoredVersionIdentityEvidence.Result deliverInitialDraftSource(String selectedJwt,
-      DevInitialDraftCreationReceipt supplied) {
+  WorldAuthoredVersionIdentityEvidence.Result deliverInitialDraftSource(
+      String selectedJwt, DevInitialDraftCreationReceipt supplied) {
     outsideSql();
     Objects.requireNonNull(supplied);
     var actual = readSettledInitial(selectedJwt, supplied.request());
@@ -155,11 +205,18 @@ final class AccountDevAuthoringPhaseDriver {
     return delivery.deliver(actual);
   }
 
-  private DevInitialDraftCreationReceipt readSettledInitial(String selectedJwt,
-      DevInitialDraftCreationRequest initial) {
+  private DevInitialDraftCreationReceipt readSettledInitial(
+      String selectedJwt, DevInitialDraftCreationRequest initial) {
     var wire = initial.canonicalBytes();
-    var custody = operator.readLocalCustody(selectedJwt, terms.captureCurrentEnvironmentBoundary(),
-        initial.action(), wire, wire).orElseThrow(AccountDevAuthoringPhaseDriver::unavailable);
+    var custody =
+        operator
+            .readLocalCustody(
+                selectedJwt,
+                terms.captureCurrentEnvironmentBoundary(),
+                initial.action(),
+                wire,
+                wire)
+            .orElseThrow(AccountDevAuthoringPhaseDriver::unavailable);
     if (initial.schemaVersion() != 2 || custody.outcome() != DevOperatorCustody.Outcome.COMMITTED) {
       throw unavailable();
     }
@@ -180,25 +237,41 @@ final class AccountDevAuthoringPhaseDriver {
       throw unavailable();
     }
     tx.executeWithoutResult(status -> {
-      var row = dsl.fetchOne("""
-          SELECT tenant_uuid, terminal_payload, terminal_digest, result_payload, result_digest
-          FROM account_dev_nonpaid_tenant_creation_completions
-          WHERE creation_operation_id = ?
-          """, action.tenantCreationOperationId());
-      if (row == null || !action.tenantId().equals(row.get("tenant_uuid", UUID.class))
-          || !Arrays.equals(terminal.evidence().canonicalBytes(), row.get("terminal_payload", byte[].class))
+      var row =
+          dsl.fetchOne(
+              """
+              SELECT tenant_uuid, terminal_payload, terminal_digest, result_payload, result_digest
+              FROM account_dev_nonpaid_tenant_creation_completions
+              WHERE creation_operation_id = ?
+              """,
+              action.tenantCreationOperationId());
+      if (row == null
+          || !action.tenantId().equals(row.get("tenant_uuid", UUID.class))
+          || !Arrays.equals(
+              terminal.evidence().canonicalBytes(), row.get("terminal_payload", byte[].class))
           || !terminal.evidence().evidenceDigest().equals(row.get("terminal_digest", String.class))
           || !action.tenantCreationReceiptDigest().equals(row.get("result_digest", String.class))
-          || !action.tenantCreationReceiptDigest().equals(
-              DevOperatorAction.sha256(row.get("result_payload", byte[].class)))) throw unavailable();
+          || !action
+              .tenantCreationReceiptDigest()
+              .equals(DevOperatorAction.sha256(row.get("result_payload", byte[].class))))
+        throw unavailable();
     });
   }
 
-  private void requireSettledInitial(String currentJwt, DevInitialDraftCreationRequest original,
+  private void requireSettledInitial(
+      String currentJwt,
+      DevInitialDraftCreationRequest original,
       DevInitialDraftCreationReceipt receipt) {
     var wire = original.canonicalBytes();
-    var settled = operator.readLocalCustody(currentJwt, terms.captureCurrentEnvironmentBoundary(),
-        original.action(), wire, wire).orElseThrow(AccountDevAuthoringPhaseDriver::unavailable);
+    var settled =
+        operator
+            .readLocalCustody(
+                currentJwt,
+                terms.captureCurrentEnvironmentBoundary(),
+                original.action(),
+                wire,
+                wire)
+            .orElseThrow(AccountDevAuthoringPhaseDriver::unavailable);
     if (settled.outcome() != DevOperatorCustody.Outcome.COMMITTED
         || !original.equals(receipt.request())
         || !receipt.originalGrantDigest().equals(settled.grant().digest())
@@ -221,13 +294,23 @@ final class AccountDevAuthoringPhaseDriver {
     private final Binding original;
     private final FreshTenantCreationEvidence receipt;
     private final String accountCompletionDigest;
+
     private TenantBirth(Binding original, FreshTenantCreationEvidence receipt, String digest) {
       this.original = original;
       this.receipt = receipt;
       this.accountCompletionDigest = digest;
     }
-    Binding original() { return original; }
-    FreshTenantCreationEvidence receipt() { return receipt; }
-    String accountCompletionDigest() { return accountCompletionDigest; }
+
+    Binding original() {
+      return original;
+    }
+
+    FreshTenantCreationEvidence receipt() {
+      return receipt;
+    }
+
+    String accountCompletionDigest() {
+      return accountCompletionDigest;
+    }
   }
 }
