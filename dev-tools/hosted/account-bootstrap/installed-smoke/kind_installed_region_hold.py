@@ -138,6 +138,30 @@ def _serve_tcp_readiness(scope, backing, owner, directory, require_custody):
             yield
 
 
+def _await_installed_provisional(scope, actor_grant, require_custody, stop):
+    def read_candidate():
+        actor = read_installed_fixture_actor(scope, actor_grant, post_open_read_seconds)
+        provisional = read_installed_original_new_receipt(scope, actor_grant, actor, post_open_read_seconds(8))
+        return actor, provisional
+
+    while not stop.is_set():
+        try:
+            signal = read_candidate()
+        except RuntimeError:
+            if stop.wait(0.25):
+                return None
+            continue
+        if stop.is_set():
+            return None
+        # The polling result is only a signal. Qualify the same exact candidate under
+        # fresh custody before any region proof or capacity write can use it.
+        require_custody()
+        current = read_candidate()
+        require(current == signal, "Installed original candidate changed before region qualification")
+        return None if stop.is_set() else current[0]
+    return None
+
+
 @contextmanager
 def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, require_custody):
     """Wait for the real provisional actor, then seal one exact region before it can initialize."""
@@ -153,17 +177,8 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
 
     def serve():
         try:
-            while not stop.is_set():
-                require_custody()
-                try:
-                    actor = read_installed_fixture_actor(scope, actor_grant, post_open_read_seconds)
-                    read_installed_original_new_receipt(scope, actor_grant, actor, post_open_read_seconds(8))
-                except RuntimeError:
-                    if stop.wait(0.25):
-                        return
-                    continue
-                break
-            else:
+            actor = _await_installed_provisional(scope, actor_grant, require_custody, stop)
+            if actor is None:
                 return
             requested = _requested_region(scope, actor_grant, actor)
             _require_recovery_workers_absent(backing)
