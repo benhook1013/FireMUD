@@ -40,6 +40,7 @@ def provision_entity_actor_writer(psql, directory):
         GRANT CONNECT ON DATABASE {db} TO {role};
         GRANT USAGE ON SCHEMA {db} TO {role};
         GRANT SELECT, INSERT ON {assignment}, {namespace}, {tenant}, {db}.characters TO {role};
+        GRANT UPDATE (last_login_at) ON {db}.characters TO {role};
         GRANT UPDATE (status,character_uuid,completed_at) ON {assignment} TO {role};
         GRANT UPDATE (playable_state_namespace_id) ON {namespace} TO {role};
         GRANT UPDATE (entity_tenant_row_id) ON {tenant} TO {role};
@@ -52,10 +53,22 @@ def provision_entity_actor_writer(psql, directory):
         AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member = pg_roles.oid)
         AND NOT has_schema_privilege(rolname,'{db}','CREATE')
         AND NOT has_table_privilege(rolname,'{assignment}','DELETE,TRUNCATE,TRIGGER')
+        AND has_column_privilege(rolname,'{db}.characters','last_login_at','UPDATE')
+        AND NOT has_table_privilege(rolname,'{db}.characters','UPDATE,DELETE,TRUNCATE,TRIGGER')
+        AND NOT EXISTS (
+            SELECT FROM pg_attribute
+            WHERE attrelid = '{db}.characters'::regclass AND attnum > 0 AND NOT attisdropped
+              AND attname <> 'last_login_at'
+              AND has_column_privilege(rolname, attrelid, attnum, 'UPDATE')
+        )
         AND NOT has_table_privilege(rolname,'{db}.entity_preseeded_actor_runtime_projections','UPDATE,DELETE,TRUNCATE')
         AND NOT has_column_privilege(rolname,'{assignment}','fixture_source_bytes','UPDATE')
         FROM pg_roles WHERE rolname='{role}';
         """) == "t", "Installed Entity writer exceeds the fixture SQL boundary")
+    require(psql(db, f"""BEGIN;
+        SET LOCAL ROLE {role};
+        SELECT character_uuid FROM {db}.characters WHERE FALSE FOR UPDATE;
+        ROLLBACK;""") == "", "Installed Entity writer cannot acquire the character assignment lock")
     with os.fdopen(os.open(directory / "writer.password",
                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o400), "w") as secret:
         secret.write(password)

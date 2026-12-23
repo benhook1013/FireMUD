@@ -1,4 +1,8 @@
+import os
+import sys
 import unittest
+from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 from kind_shared_backing import ACTOR_CAPABILITY_CLAIM, ENTITY_WRITER_CLAIM, declarations, verify
 from kind_world_socket_backing import world_socket_backing
@@ -30,6 +34,44 @@ class SharedBackingTest(unittest.TestCase):
         self.assertEqual(claims[ENTITY_WRITER_CLAIM], "/var/lib/firemud-fixture/dev/fixture-entity-writer")
         with self.assertRaisesRegex(ValueError, "exact disposable dev namespace"):
             declarations("fixture-one", "kind-node", actor_assignment=True)
+
+    def test_installed_actor_claims_use_only_exact_readonly_binds_and_bound_roster(self):
+        with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            import kind_native_backing as native
+        from kind_world_socket_backing import CLAIM_NAME
+
+        base = {CLAIM_NAME, "authored-world-source", "pre-v1-jwt-secret",
+                "runtime-catalog-output", "initial-login-coordination-hold"}
+        actor_paths = {
+            ACTOR_CAPABILITY_CLAIM: "actor-owner",
+            ENTITY_WRITER_CLAIM: "actor-writer",
+        }
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                scope = Mock(node="kind-node", artifacts=Path("/synthetic/run"), dock=["docker"])
+                def create(objects, _manifest):
+                    return {(o["kind"], o["metadata"]["name"]): "uid" for o in objects}
+                scope.create.side_effect = create
+                def bound(pairs, created):
+                    names = {pvc["metadata"]["name"] for _, pvc in pairs}
+                    self.assertEqual(names, base | (set(actor_paths) if enabled else set()))
+                    self.assertEqual(len(created), 2 * len(names))
+                    return {name: {"claimUid": name} for name in names}
+                scope.bound.side_effect = bound
+                scope.receipt.side_effect = lambda _name, body: body
+                with (patch.dict(os.environ, {"FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT": str(enabled).lower()}),
+                      patch.object(native.os, "geteuid", return_value=1000),
+                      patch.object(native, "run")):
+                    result = native.install_world_backing(
+                        scope, world_hold=scope.artifacts / "world-hold",
+                        coordination_hold=scope.artifacts / "coordination-hold",
+                    )
+                for claim, host in actor_paths.items():
+                    node_path = f"/var/lib/firemud-fixture/dev/{claim}"
+                    witness = call(scope.artifacts / host, node_path, 1000, readonly=True)
+                    self.assertEqual(witness in scope.observe_bind.call_args_list, enabled)
+                    self.assertFalse(any(c.args[0] == node_path for c in scope.new_directory.call_args_list))
+                    self.assertEqual(claim in result["claims"], enabled)
 
     def test_namespace_matches_manifest_and_node_remains_separately_validated(self):
         for namespace in ("a", "1-fixture", "n" * 63):

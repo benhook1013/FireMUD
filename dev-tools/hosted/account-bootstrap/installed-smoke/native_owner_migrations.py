@@ -23,7 +23,7 @@ GAME_LOGIC_MIGRATION_RECEIPT = "game-logic-migration-receipt.json"
 
 _FIRST_OPEN_OWNER_TARGETS = {
     "game-session-service": ("game_session_service", "1074.1"),
-    "world-management-service": ("world_management_service", "1070.9"),
+    "world-management-service": ("world_management_service", "1070.10"),
 }
 
 

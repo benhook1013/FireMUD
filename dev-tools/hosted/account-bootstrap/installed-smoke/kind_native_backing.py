@@ -269,8 +269,10 @@ class KindBacking:
 def install_world_backing(scope, *, world_hold, coordination_hold, coordination_owner_uid=None):
     from kind_shared_backing import (
         ACCOUNT_SIGNER_READER_GID,
+        ACTOR_CAPABILITY_CLAIM,
         CATALOG_OUTPUT_CLAIM,
         COORDINATION_HOLD_CLAIM,
+        ENTITY_WRITER_CLAIM,
         declarations,
     )
     from kind_world_socket_backing import CLAIM_NAME, NODE_SOCKET_DIR, world_socket_backing
@@ -287,10 +289,13 @@ def install_world_backing(scope, *, world_hold, coordination_hold, coordination_
         CATALOG_OUTPUT_CLAIM: (hold_uid, 10001, "0700"),
         COORDINATION_HOLD_CLAIM: (hold_uid, hold_uid, "0700"),
     }
+    actor_assignment = os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true"
+    actor_binds = {ACTOR_CAPABILITY_CLAIM: "actor-owner", ENTITY_WRITER_CLAIM: "actor-writer"} if actor_assignment else {}
     pairs = tuple(
         pair
-        for pair in declarations("dev", scope.node, catalog_output=True, coordination_hold=True)
-        if pair[1]["metadata"]["name"] in backing
+        for pair in declarations("dev", scope.node, catalog_output=True, coordination_hold=True,
+                                 actor_assignment=actor_assignment)
+        if pair[1]["metadata"]["name"] in backing or pair[1]["metadata"]["name"] in actor_binds
     )
     for pv, claim in pairs:
         name = claim["metadata"]["name"]
@@ -298,6 +303,8 @@ def install_world_backing(scope, *, world_hold, coordination_hold, coordination_
         if name == COORDINATION_HOLD_CLAIM:
             scope.observe_bind(coordination_hold, path, hold_uid, readonly=True)
             run(scope.dock + ["test", "!", "-e", path + "/expected-digest"])
+        elif name in actor_binds:
+            scope.observe_bind(scope.artifacts / actor_binds[name], path, owner_uid, readonly=True)
         else:
             scope.new_directory(path, *backing[name])
     pairs = (world_socket_backing("dev", scope.node, enabled=True), *pairs)
