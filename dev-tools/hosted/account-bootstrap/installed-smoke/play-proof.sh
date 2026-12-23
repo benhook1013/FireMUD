@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Local installed PLAY proof in two stages, so each holds the PC's heavy slot
+# for only its own part, and a failed cluster run can be repeated without
+# rebuilding:
+#
+#   play-proof.sh build RUN_DIR   bootJars, readiness tests and runtime images
+#   play-proof.sh run RUN_DIR [TRANSPORT...]
+#                                 kind cluster proof per transport (default:
+#                                 telnet then websocket), each with its own
+#                                 fresh cluster, players and clean-up check
+#
+# `run` accepts only images that `build` made from the same commit: the
+# checkout must still be clean at that commit, and every image must still have
+# the recorded ID and carry the commit as its source label.
+#
+# Environment:
+#   FIREMUD_PLAY_BASE_IMAGE   build: pinned base, ghcr.io/benhook1013/firemud-base@sha256:...
+#   FIREMUD_PLAY_BASE_SOURCE  build: commit whose docker/base.Dockerfile built that base
+#   FIREMUD_PLAY_TOOLS        kind and Python install (default ~/.local/state/firemud-gameplay/installed-smoke)
+#   FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON   run: Python with the installed-smoke gRPC packages
+#   FIREMUD_PLAY_DOCKER       Docker command (default: docker --host unix:///var/run/docker.sock)
+#   FIREMUD_PLAY_GRADLE_WORKERS  Gradle --max-workers for build (default 1)
+set -euo pipefail
+umask 077
+
+usage() {
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+[[ $# -ge 2 ]] || usage
+stage=$1
+run_directory=$2
+shift 2
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+read -r -a docker_cmd <<< "${FIREMUD_PLAY_DOCKER:-docker --host unix:///var/run/docker.sock}"
+tools=${FIREMUD_PLAY_TOOLS:-$HOME/.local/state/firemud-gameplay/installed-smoke}
+label=net.firedevops.firemud.play.source
+services=(
+    account-service automation-scripting-service entity-management-service game-design-service
+    game-logic-service game-session-service social-groups-service spring-cloud-gateway
+    tcp-proxy-service world-management-service
+)
+
+fail() {
+    printf 'play-proof: %s\n' "$1" >&2
+    exit 1
+}
+
+clean_head() {
+    [[ -z $(git status --porcelain) ]] || fail "the checkout has uncommitted changes"
+    git rev-parse HEAD
+}
+
+image_record() {
+    "${docker_cmd[@]}" image inspect "$1" --format "{{.Id}} {{index .Config.Labels \"$label\"}}"
+}
+
+# Records one built image as REF<tab>ID<tab>SOURCE after checking its label.
+record_image() {
+    local ref=$1 head=$2 id source
+    read -r id source <<< "$(image_record "$ref")"
+    [[ -n $id && $source == "$head" ]] || fail "$ref does not carry its source commit"
+    printf '%s\t%s\t%s\n' "$ref" "$id" "$source" >> "$run_directory/images.tsv.partial"
+}
+
+build() {
+    local head base_source pinned_base gradle ref driver
+    head=$(clean_head)
+    pinned_base=${FIREMUD_PLAY_BASE_IMAGE:?set FIREMUD_PLAY_BASE_IMAGE to the pinned base image}
+    base_source=${FIREMUD_PLAY_BASE_SOURCE:?set FIREMUD_PLAY_BASE_SOURCE to the commit that built the base image}
+    [[ $pinned_base == ghcr.io/benhook1013/firemud-base@sha256:* ]] || fail "the base image must be pinned by digest"
+    git show "$base_source:docker/base.Dockerfile" | cmp -s - docker/base.Dockerfile \
+        || fail "docker/base.Dockerfile differs from the one that built the base image"
+    "${docker_cmd[@]}" image inspect "$pinned_base" > /dev/null
+    [[ ! -e $run_directory/build.json ]] || fail "$run_directory already holds a build"
+    install -d -m 700 "$run_directory" "$run_directory/tmp" "$run_directory/docker-client"
+    printf '{}\n' > "$run_directory/docker-client/config.json"
+    export TMPDIR="$run_directory/tmp" DOCKER_CONFIG="$run_directory/docker-client"
+    printf 'Building player proof images for %s\n' "$head"
+    gradle=(bash dev-tools/validation/run-locked-gradle.sh --no-daemon --no-configuration-cache
+        "--max-workers=${FIREMUD_PLAY_GRADLE_WORKERS:-1}" -Dorg.gradle.jvmargs=-Xmx2560m -PincludeLoadTesting=false)
+    local boot_tasks=()
+    for service in "${services[@]}"; do boot_tasks+=(":$service:bootJar"); done
+    "${gradle[@]}" "${boot_tasks[@]}" :game-session-service:gameSessionMigrationDriverDist \
+        2>&1 | tee "$run_directory/targeted-build.log"
+    "${gradle[@]}" \
+        :common-platform-core:test --tests 'net.firedevops.firemud.common.smoke.RunOwnedFixtureOwnerHoldClientTest' \
+        :game-session-service:test --tests 'net.firedevops.firemud.gamesession.websocket.AuthenticatedGameplayListenerConfigurationTest' --tests 'net.firedevops.firemud.gamesession.data.RunOwnedFixtureFirstOpenCoordinatorTest' \
+        :spring-cloud-gateway:test --tests 'net.firedevops.firemud.springcloudgateway.config.TcpProxyTlsListenerTest' \
+        :tcp-proxy-service:test --tests 'net.firedevops.firemud.tcpproxy.health.GatewayGameplayReadinessProbeTest' \
+        2>&1 | tee "$run_directory/targeted-readiness-tests.log"
+    [[ $(clean_head) == "$head" ]] || fail "the checkout moved during the build"
+    : > "$run_directory/images.tsv.partial"
+    for service in "${services[@]}"; do
+        ref="ghcr.io/benhook1013/$service:$head"
+        "${docker_cmd[@]}" buildx build --load --platform linux/amd64 --provenance=false --sbom=false \
+            --build-context "repo_root=$root" --build-arg "BASE_IMAGE=$pinned_base" --label "$label=$head" \
+            --file "services/$service/Dockerfile" --tag "$ref" "services/$service/build/libs"
+        record_image "$ref" "$head"
+    done
+    driver="firemud-game-session-migration-driver:$head"
+    "${docker_cmd[@]}" buildx build --load --platform linux/amd64 --provenance=false --sbom=false \
+        --build-arg "BASE_IMAGE=$pinned_base" --label "$label=$head" \
+        --file k8s/game-session-migration-driver/Dockerfile --tag "$driver" "$root"
+    record_image "$driver" "$head"
+    [[ $(clean_head) == "$head" ]] || fail "the checkout moved during the image builds"
+    mv "$run_directory/images.tsv.partial" "$run_directory/images.tsv"
+    printf '%s\n' "$head" > "$run_directory/build.json.partial"
+    mv "$run_directory/build.json.partial" "$run_directory/build.json"
+    printf 'Built %s images for %s in %s\n' "$(wc -l < "$run_directory/images.tsv")" "$head" "$run_directory"
+}
+
+check_build() {
+    local head=$1 recorded ref id source actual expected=$(( ${#services[@]} + 1 ))
+    [[ -s $run_directory/build.json && -s $run_directory/images.tsv ]] || fail "$run_directory holds no finished build"
+    recorded=$(cat "$run_directory/build.json")
+    [[ $recorded == "$head" ]] || fail "the images were built from $recorded, but the checkout is at $head"
+    [[ $(wc -l < "$run_directory/images.tsv") -eq $expected ]] || fail "the build recorded the wrong number of images"
+    while IFS=$'\t' read -r ref id source; do
+        [[ $ref == *":$head" && $source == "$head" ]] || fail "$ref was not built from $head"
+        actual=$(image_record "$ref") || fail "$ref is missing"
+        [[ $actual == "$id $head" ]] || fail "$ref changed after the build"
+    done < "$run_directory/images.tsv"
+}
+
+run() {
+    local head transports=("$@") transport result python kind version digest
+    [[ ${#transports[@]} -gt 0 ]] || transports=(telnet websocket)
+    for transport in "${transports[@]}"; do
+        [[ $transport == telnet || $transport == websocket ]] || fail "unknown transport $transport"
+    done
+    head=$(clean_head)
+    check_build "$head"
+    : "${FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON:?set FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON}"
+    export TMPDIR="$run_directory/tmp" DOCKER_CONFIG="$run_directory/docker-client"
+    kind="$tools/bin/kind-0.33.0"
+    version=$(sed -n 's/^KIND_NODE_IMAGE_VERSION=//p' config/workflow-tool-versions.env)
+    digest=$(sed -n 's/^KIND_NODE_IMAGE_DIGEST=//p' config/workflow-tool-versions.env)
+    python="$tools/python-3.15.3/bin/python"
+    local python_lib
+    python_lib="$(dirname "$(readlink -f "$python")")/../lib"
+    export LD_LIBRARY_PATH="$python_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export PYTHONUNBUFFERED=1
+    export FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP=true
+    export FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT=true
+    export FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF=true
+    export FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER=true
+    export FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL=true
+    export FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_BIRTH_ENABLED=true
+    export FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK=true
+    export FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL=true
+    export FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_MAX_REFUSALS=8
+    export FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_REQUIRED_HEADROOM=1
+    # A refusal ends this attempt after its disposal is verified.
+    for transport in "${transports[@]}"; do
+        [[ -z $("${docker_cmd[@]}" ps --filter name=firemud-play --format '{{.Names}}') ]] \
+            || fail "a prior isolated fixture needs its disposal verified before starting this run"
+        [[ ! -e $run_directory/$transport ]] || fail "$run_directory/$transport already holds an attempt"
+        export FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT="$transport"
+        result=0
+        "$python" dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+            --repo "$root" --run-directory "$run_directory/$transport" --kind-binary "$kind" \
+            --node-image "kindest/node:$version@$digest" --image-tag "$head" --checkout-sha "$head" || result=$?
+        "$python" dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+            --verify-cleanup "$run_directory/$transport"
+        [[ $result -eq 0 ]] || exit "$result"
+        test -s "$run_directory/$transport/positive-$transport-player-receipt.json"
+        # The images must still be the built ones after each cluster.
+        check_build "$head"
+    done
+    printf 'Player proof passed for %s on %s\n' "$head" "${transports[*]}"
+}
+
+case $stage in
+    build) [[ $# -eq 0 ]] || usage; build ;;
+    run) run "$@" ;;
+    *) usage ;;
+esac
