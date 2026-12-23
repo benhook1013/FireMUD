@@ -79,8 +79,13 @@ class RunOwnedPreseededActorAssignmentCapabilityTest {
     var fixture =
         new PreseededActorAssignmentRequest(
             old.assignmentUuid(), old.canonicalAccountUuid(), old.corePayload(), fixtureTarget);
+    String oldDigest = PreseededActorAssignmentGrantIntentDigest.compute(old);
+    String fixtureDigest = PreseededActorAssignmentGrantIntentDigest.compute(fixture);
+    String originalGrant = validJson();
+    assertThat(originalGrant).contains("\"intentDigest\": \"" + oldDigest + "\"");
+    assertThat(fixtureDigest).isNotEqualTo(oldDigest);
     String grant =
-        validJson()
+        originalGrant
             .replace(
                 "firemud.run-owned-preseeded-actor-assignment.v3",
                 "firemud.run-owned-preseeded-actor-assignment.v4")
@@ -92,12 +97,69 @@ class RunOwnedPreseededActorAssignmentCapabilityTest {
                     + "\", \"evidenceDigest\": \""
                     + seal.evidenceDigest()
                     + "\"}")
-            .replace(old.mutationIntentDigest(), fixture.mutationIntentDigest());
-    assertThat(parse(grant).matchesRequest(fixture)).isTrue();
-    assertThat(parse(grant).matchesRequest(old)).isFalse();
+            .replace(
+                "\"intentDigest\": \"" + oldDigest + "\"",
+                "\"intentDigest\": \"" + fixtureDigest + "\"");
+    var capability = parse(grant);
+    assertThat(capability.matchesRequest(fixture)).isTrue();
+    assertThat(capability.matchesRequest(old)).isFalse();
+
+    // Only the original fixture seal operation changes; every other target field, including
+    // the seal digest and frozen policy digest, remains identical.
+    var changedOperationSeal =
+        new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+            UUID.fromString("41000000-0000-4000-8000-000000000001"), seal.evidenceDigest());
+    var changedOperation =
+        new PreseededActorAssignmentRequest(
+            fixture.assignmentUuid(),
+            fixture.canonicalAccountUuid(),
+            fixture.corePayload(),
+            withFixtureSeal(
+                fixtureTarget, fixtureTarget.frozenPolicyDigest(), changedOperationSeal));
+    assertThat(PreseededActorAssignmentGrantIntentDigest.compute(changedOperation))
+        .isNotEqualTo(fixtureDigest);
+    assertThat(capability.matchesRequest(changedOperation)).isFalse();
+
+    // The exact target constructor forbids changing only the seal digest while retaining an
+    // inconsistent frozen digest. A coherent different seal digest still must not match.
+    String changedFrozenDigest = "3".repeat(64);
+    var changedDigestSeal =
+        new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+            seal.operationUuid(), "sha256:" + changedFrozenDigest);
+    assertThatThrownBy(() ->
+            withFixtureSeal(fixtureTarget, fixtureTarget.frozenPolicyDigest(), changedDigestSeal))
+        .isInstanceOf(IllegalArgumentException.class);
+    var changedDigest =
+        new PreseededActorAssignmentRequest(
+            fixture.assignmentUuid(),
+            fixture.canonicalAccountUuid(),
+            fixture.corePayload(),
+            withFixtureSeal(fixtureTarget, changedFrozenDigest, changedDigestSeal));
+    assertThat(PreseededActorAssignmentGrantIntentDigest.compute(changedDigest))
+        .isNotEqualTo(fixtureDigest);
+    assertThat(capability.matchesRequest(changedDigest)).isFalse();
     assertInvalid(
         grant.replace(
             "INSTALLED_FIXTURE_PRESEEDED_ACTOR_ASSIGNMENT", "PRESEEDED_ACTOR_ASSIGNMENT"));
+  }
+
+  private static PreseededActorAssignmentExpectedTarget withFixtureSeal(
+      PreseededActorAssignmentExpectedTarget target,
+      String frozenDigest,
+      PreseededActorAssignmentExpectedTarget.FixturePolicySeal seal) {
+    return new PreseededActorAssignmentExpectedTarget(
+        target.canonicalTenantUuid(),
+        target.realmUuid(),
+        target.worldSlug(),
+        target.realmSlug(),
+        target.gameInstanceId(),
+        target.catalogRevision(),
+        target.canonicalVersionUuid(),
+        frozenDigest,
+        target.playableStateNamespaceId(),
+        null,
+        target.playableStateScope(),
+        seal);
   }
 
   @Test

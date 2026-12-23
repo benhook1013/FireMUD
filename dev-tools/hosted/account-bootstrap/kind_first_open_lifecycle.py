@@ -170,6 +170,7 @@ SELECT encode(evidence_bytes,'hex') FROM world_management_service.world_cleanup_
     {_WORLD_OWNER_ARGUMENTS},:'world_id'::bigint,:'private_instance'::bigint);
 """
 _READ_WORLD_PLACEMENT_CLEANUP = """
+SET LOCAL TIME ZONE 'UTC';
 SELECT jsonb_build_object(
     'ack', encode(a.evidence_bytes,'hex'), 'digest', a.evidence_digest,
     'locations', (SELECT coalesce(jsonb_agg(jsonb_build_object(

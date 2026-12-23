@@ -22,7 +22,7 @@ The default review is static and read-only.
 Unless the invoking task gives exact additional permission, do not:
 
 - edit repository or temporary files;
-- update AI observations, trackers, or working documents;
+- update trackers or working documents;
 - run tests, builds, formatters, linters, Gradle, Docker, deployments, or live checks;
 - install dependencies or invoke external providers;
 - inspect or change pull-request, review, CI, or release state; or

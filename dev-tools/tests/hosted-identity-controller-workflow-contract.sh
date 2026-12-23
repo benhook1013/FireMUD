@@ -341,7 +341,7 @@ stop_smoke_step = runtime_steps_by_name["Stop smoke stack"]
 assert "Build controller image for credential-free local validation" not in runtime_steps_by_name
 assert "Smoke controller image entrypoint and paused health" not in runtime_steps_by_name
 assert "if" not in build_runtime_step
-# A passed held-login milestone or bounded transition exception cannot export preview images.
+# A passed held-login milestone or failed runtime smoke cannot export preview images.
 artifact_gate = (
     "${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' "
     "|| (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) "
@@ -453,19 +453,6 @@ assert stop_smoke_step["if"] == (
 )
 
 assert stop_smoke_step["id"] == "runtime-cleanup"
-exception_step = runtime_steps_by_name[
-    "Known canonical transition PLAY failure with successful authenticated cleanup"
-]
-assert exception_step["id"] == "canonical-play-transition"
-for condition in (
-    "always()",
-    "github.repository == 'benhook1013/FireMUD'",
-    "needs.image-meta.outputs.runtime_smoke_required == 'true'",
-    "steps.runtime-smoke.outcome == 'failure'",
-    "steps.runtime-smoke.outputs.known_play_failure == 'direct-backend-play-entitlement-unavailable-after-login'",
-    "steps.runtime-cleanup.outcome == 'success'",
-):
-    assert condition in exception_step["if"], condition
 guard = runtime_steps_by_name["Require successful runtime smoke and authenticated cleanup"]
 assert guard["if"] == "${{ always() }}"
 assert guard["env"] == {
@@ -473,10 +460,8 @@ assert guard["env"] == {
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
     "RUNTIME_HELD_PLAY_PHASE": "${{ steps.runtime-smoke.outputs.held_play_phase }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
-    "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
-    "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",
 }
-# The guard's live-label waiver decision is exercised by play-waiver-guard-contract.sh.
+# Terminal guard behavior is exercised by the dedicated runtime smoke guard contract.
 assert "needs.pr-local-smoke.outputs.publishable == 'true'" in (
     workflow["jobs"]["dispatch-pr-runtime-publication"]["if"]
 )

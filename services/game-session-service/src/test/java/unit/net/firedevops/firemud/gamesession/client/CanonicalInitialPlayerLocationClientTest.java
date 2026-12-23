@@ -218,6 +218,31 @@ class CanonicalInitialPlayerLocationClientTest {
     assertThat(client.readInitialPlayerLocation(fixture)).isEqualTo(placement);
     assertThat(client.readInitialPlayerLocationRegion(fixture)).isEqualTo(region);
 
+    var conflict =
+        conflictResponse(fixture).toBuilder()
+            .setSchemaVersion(3)
+            .setFixturePolicySeal(seal)
+            .build();
+    when(stub.placeInitialPlayer(fixture)).thenReturn(conflict);
+    when(stub.readInitialPlayerLocation(fixture)).thenReturn(conflict);
+    assertThat(client.placeInitialPlayer(fixture)).isEqualTo(conflict);
+    assertThat(client.readInitialPlayerLocation(fixture)).isEqualTo(conflict);
+    for (var invalid :
+        List.of(
+            conflict.toBuilder().clearFixturePolicySeal().build(),
+            conflict.toBuilder()
+                .setFixturePolicySeal(seal.toBuilder().setOperationUuid(ASSIGNMENT_UUID))
+                .build(),
+            conflict.toBuilder().setSchemaVersion(1).build(),
+            conflict.toBuilder().setStartLocation(placement.getStartLocation()).build())) {
+      when(stub.placeInitialPlayer(fixture)).thenReturn(invalid);
+      when(stub.readInitialPlayerLocation(fixture)).thenReturn(invalid);
+      assertThatThrownBy(() -> client.placeInitialPlayer(fixture))
+          .isInstanceOf(IllegalStateException.class);
+      assertThatThrownBy(() -> client.readInitialPlayerLocation(fixture))
+          .isInstanceOf(IllegalStateException.class);
+    }
+
     var changedSeal =
         placement.toBuilder()
             .setFixturePolicySeal(seal.toBuilder().setOperationUuid(ASSIGNMENT_UUID))

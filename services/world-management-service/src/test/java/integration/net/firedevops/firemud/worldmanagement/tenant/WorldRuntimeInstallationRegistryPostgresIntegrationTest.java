@@ -166,6 +166,46 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     }
   }
 
+  @Test
+  void fixturePlacementRejectsEachIndividualCleanupContractMismatch() {
+    try (Fixture f = fixture(null)) {
+      var source = new ControlledInstallationSource(placementCleanupArtifact(f));
+      var registry = f.registry(source);
+      UUID validLaunch = UUID.randomUUID();
+      registry.register();
+      registry.withLaunchOwners(validLaunch, () -> true);
+      assertThat(placementCleanupAuthorized(f, validLaunch, NAMESPACE)).isTrue();
+
+      // Every negative artifact starts with the same valid six-family shape, independently
+      // changing one required property. Each generated artifact has its own registration ID.
+      for (int familyIndex = 0; familyIndex < 6; familyIndex++) {
+        for (String field :
+            List.of(
+                "missing-family", "operation", "requestIdentity", "acknowledgement", "retention")) {
+          var changed = (ObjectNode) JSON.readTree(placementCleanupArtifact(f));
+          var world = (ObjectNode) changed.path("members").get(2);
+          var families = (ArrayNode) world.path("families");
+          var family = (ObjectNode) families.get(familyIndex);
+          String familyId = family.path("familyId").asText();
+          if ("missing-family".equals(field)) {
+            families.remove(familyIndex);
+          } else {
+            var cleanup = (ObjectNode) family.path("cleanupContract");
+            cleanup.put(field, "different-contract/v1");
+          }
+          source.replace(JSON.writeValueAsBytes(changed));
+          UUID rejectedLaunch = UUID.randomUUID();
+          registry.register();
+          registry.withLaunchOwners(rejectedLaunch, () -> true);
+          assertThat(placementCleanupAuthorized(f, rejectedLaunch, NAMESPACE))
+              .as("%s/%s", familyId, field)
+              .isFalse();
+          assertThat(placementCleanupAuthorized(f, validLaunch, NAMESPACE)).isTrue();
+        }
+      }
+    }
+  }
+
   private static boolean placementCleanupAuthorized(
       Fixture fixture, UUID instance, String namespace) {
     return fixture

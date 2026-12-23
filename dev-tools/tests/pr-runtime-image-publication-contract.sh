@@ -563,13 +563,12 @@ try:
     assert f"base_ref={request['base']['ref']}\n" in output
     assert f"image_tag=pr-merge-{merge['sha']}\n" in output
     assert f"base_image=ghcr.io/benhook1013/firemud-base:{merge['sha']}\n" in output
-    # The PLAY waiver reads live labels in the smoke terminal guard, not here.
-    assert "canonical_play_transition" not in output
+    # Unrelated PR labels cannot alter the admitted immutable comparison.
     labeled_request = json.loads(json.dumps(request))
-    labeled_request["labels"] = [{"name": "canonical-play-transition"}]
+    labeled_request["labels"] = [{"name": "unrelated-label"}]
     labeled = admit(labeled_request, merge, branch)
     assert labeled.returncode == 0, labeled.stderr
-    assert "canonical_play_transition" not in Path(env["GITHUB_OUTPUT"]).read_text()
+    assert Path(env["GITHUB_OUTPUT"]).read_text() == output
     assert admit(labeled_request, merge, branch, {"EVENT_ACTION": "other"}).returncode != 0
     assert branch["object"]["sha"] not in dict(line.split("=", 1) for line in output.splitlines())["base_image"]
     literal_marker = fixture / "must-not-execute"
@@ -755,7 +754,7 @@ root, fixture = map(Path, sys.argv[1:3])
 merge_sha, feature_base_sha = sys.argv[3:5]
 workflow = yaml.load((root / ".github/workflows/runtime-images.yml").read_text(), Loader=yaml.BaseLoader)
 job = workflow["jobs"]["pr-local-smoke"]
-assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
+assert job["permissions"] == {"contents": "read"}
 assert job["env"]["SMOKE_IMAGE_LOCAL_ONLY"] == "true"
 assert job["env"]["SMOKE_MINIO_LOCAL_ONLY"] == "true"
 gradle_setup = [step for step in job["steps"] if step.get("uses", "").startswith("gradle/actions/setup-gradle@")]
