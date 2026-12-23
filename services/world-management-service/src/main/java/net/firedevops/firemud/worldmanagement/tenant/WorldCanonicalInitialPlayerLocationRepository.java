@@ -635,7 +635,8 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
                   parsed.lifecycleRequest(), parsed.lifecycleEpoch())
               .orElse(null);
       if (!parsed.fixturePlacement().equals(current)
-          || !hasExactCommittedInitialAdmissionTerminal(parsed, parsed.lifecycleRequest())) {
+          || !hasExactCommittedInitialAdmissionTerminal(parsed, parsed.lifecycleRequest())
+          || !hasFixturePlacementCleanupContract(parsed.lifecycleRequest())) {
         return null;
       }
       return current.worldInstanceId();
@@ -654,6 +655,16 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       return null;
     }
     return worldInstanceId(parsed, current.request().canonicalGameInstanceId());
+  }
+
+  private boolean hasFixturePlacementCleanupContract(
+      WorldCanonicalInstanceLifecycleEvidence.Request request) {
+    return Boolean.TRUE.equals(
+        dsl.fetchSingle(
+                "SELECT world_fixture_placement_cleanup_launch_authorized(?::uuid, ?::varchar)",
+                request.canonicalGameInstanceId(),
+                request.targetNamespace())
+            .get(0, Boolean.class));
   }
 
   private void requireConcurrentOperationBinding(Request request) {

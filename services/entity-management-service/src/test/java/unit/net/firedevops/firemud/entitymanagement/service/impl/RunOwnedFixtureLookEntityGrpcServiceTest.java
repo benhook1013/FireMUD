@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
@@ -51,6 +52,26 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
           "fixture-compose",
           "unused-capability",
           "unused-receipt");
+
+  @Test
+  void springStartsTheConfiguredFixtureService() {
+    try (var context = new AnnotationConfigApplicationContext()) {
+      context.setEnvironment(
+          new MockEnvironment()
+              .withProperty("FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED", "true")
+              .withProperty(PreV1GateWaivers.PROPERTY, "true")
+              .withProperty("firemud.grpc.workload-namespace", "test")
+              .withProperty("FIREMUD_SMOKE_RUN_ID", "fixture-run")
+              .withProperty("FIREMUD_SMOKE_COMPOSE_PROJECT_NAME", "fixture-compose"));
+      context.registerBean(DSLContext.class, () -> dsl);
+      context.registerBean("transactionManager", PlatformTransactionManager.class, () -> transactions);
+      context.register(RunOwnedFixtureLookEntityGrpcService.class);
+      context.refresh();
+
+      assertThat(context.getBeansOfType(RunOwnedFixtureLookEntityGrpcService.class)).hasSize(1);
+      verifyNoInteractions(dsl, transactions);
+    }
+  }
 
   @Test
   void expectedWorkloadReachesOrdinaryRequestHandling() {

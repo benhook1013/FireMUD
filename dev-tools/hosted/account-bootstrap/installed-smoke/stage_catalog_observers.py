@@ -35,15 +35,14 @@ def provision_entity_actor_writer(psql, directory):
     namespace = f"{db}.entity_playable_state_namespace_scopes"
     tenant = f"{db}.entity_tenant_identities"
     characters = f"{db}.characters"
-    # PostgreSQL needs a column UPDATE privilege for SELECT FOR UPDATE. The Entity
-    # trigger prevents actor_entry_policy from changing on any existing character.
+    # PostgreSQL needs one column UPDATE privilege even for a read-only assignment slot lock.
     psql(db, f"""BEGIN;
         CREATE ROLE {role} LOGIN PASSWORD '{password}' NOSUPERUSER NOCREATEROLE
             NOCREATEDB NOINHERIT NOREPLICATION NOBYPASSRLS;
         GRANT CONNECT ON DATABASE {db} TO {role};
         GRANT USAGE ON SCHEMA {db} TO {role};
         GRANT SELECT, INSERT ON {assignment}, {namespace}, {tenant}, {characters} TO {role};
-        GRANT UPDATE (actor_entry_policy) ON {characters} TO {role};
+        GRANT UPDATE (last_login_at) ON {characters} TO {role};
         GRANT UPDATE (status,character_uuid,completed_at) ON {assignment} TO {role};
         GRANT UPDATE (playable_state_namespace_id) ON {namespace} TO {role};
         GRANT UPDATE (entity_tenant_row_id) ON {tenant} TO {role};
@@ -57,11 +56,11 @@ def provision_entity_actor_writer(psql, directory):
         AND NOT has_schema_privilege(rolname,'{db}','CREATE')
         AND NOT has_table_privilege(rolname,'{assignment}','DELETE,TRUNCATE,TRIGGER')
         AND NOT has_table_privilege(rolname,'{characters}','UPDATE,DELETE,TRUNCATE,TRIGGER')
-        AND has_column_privilege(rolname,'{characters}','actor_entry_policy','UPDATE')
+        AND has_column_privilege(rolname,'{characters}','last_login_at','UPDATE')
         AND NOT EXISTS (
             SELECT FROM pg_attribute
             WHERE attrelid = '{characters}'::regclass AND attnum > 0 AND NOT attisdropped
-              AND attname <> 'actor_entry_policy'
+              AND attname <> 'last_login_at'
               AND has_column_privilege(rolname,attrelid,attnum,'UPDATE'))
         AND NOT has_table_privilege(rolname,'{db}.entity_preseeded_actor_runtime_projections','UPDATE,DELETE,TRUNCATE')
         AND NOT has_column_privilege(rolname,'{assignment}','fixture_source_bytes','UPDATE')

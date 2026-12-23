@@ -17,6 +17,7 @@ import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundReque
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundResponse;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
 import org.jooq.DSLContext;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
@@ -61,6 +62,7 @@ public final class RunOwnedFixtureLookEntityGrpcService
   private final Path capabilityPath;
   private final Path receiptPath;
 
+  @Autowired
   public RunOwnedFixtureLookEntityGrpcService(
       DSLContext dsl,
       @Qualifier("transactionManager") PlatformTransactionManager transactions,

@@ -36,7 +36,7 @@ class FirstOpenOwnerMigrationBindingTest(unittest.TestCase):
         receipt = {
             "ownerMigrations": {
                 "game-session-service": "1074.1",
-                "world-management-service": "1070.9",
+                "world-management-service": "1070.10",
             },
             "postgresPodUid": "fixture-pod",
             "fresh": True,
@@ -45,14 +45,14 @@ class FirstOpenOwnerMigrationBindingTest(unittest.TestCase):
         digest = "sha256:" + hashlib.sha256(raw).hexdigest()
         self.assertEqual(
             [
-                {"name": "world-management-service", "version": "1070.9", "digest": digest},
+                {"name": "world-management-service", "version": "1070.10", "digest": digest},
                 {"name": "game-session-service", "version": "1074.1", "digest": digest},
             ],
             first_open_migration_bindings(raw, "fixture-pod"),
         )
 
     def test_refuses_wrong_frontier_or_unqualified_receipt(self):
-        versions = {"game-session-service": "1074.1", "world-management-service": "1070.9"}
+        versions = {"game-session-service": "1074.1", "world-management-service": "1070.10"}
         receipt = {"ownerMigrations": versions, "postgresPodUid": "fixture-pod", "fresh": True}
         for invalid in (
             {**receipt, "ownerMigrations": {**versions, "game-session-service": "1074"}},
