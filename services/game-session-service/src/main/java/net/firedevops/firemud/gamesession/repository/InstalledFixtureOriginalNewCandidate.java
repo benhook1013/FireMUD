@@ -7,6 +7,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
@@ -159,6 +160,8 @@ public final class InstalledFixtureOriginalNewCandidate {
               target.admissionDecisionTarget(),
               generation);
       if (lease.state() != State.PENDING) throw unavailable();
+      long leaseReceived = System.nanoTime();
+      LOG.info("Installed fixture original NEW lease received");
       var decision =
           new CanonicalGameplayAdmissionDecision(
               attempt.transitionId(),
@@ -171,6 +174,9 @@ public final class InstalledFixtureOriginalNewCandidate {
           .installOnce(decision);
       new CanonicalGameplayAccountMemberRepairOwner(sql, redis, accountMemberScripts)
           .repair(decision.bindingDecisionId());
+      LOG.info(
+          "Installed fixture original NEW account index verified elapsed_ms={}",
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - leaseReceived));
       issuers.withCurrentIssuer((writer, current) -> {
         var progressed =
             new CanonicalGameplayIssuerBindingLocalOperationRepository(sql, current)
@@ -185,7 +191,9 @@ public final class InstalledFixtureOriginalNewCandidate {
       });
       attempt.preparedPlacement = placement;
       attempt.prepared = decision;
-      LOG.info("Installed fixture original NEW provisional candidate verified");
+      LOG.info(
+          "Installed fixture original NEW provisional candidate verified elapsed_ms={}",
+          TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - leaseReceived));
       return attempt.prepared;
     } finally {
       Arrays.fill(credential, (byte) 0);

@@ -37,6 +37,8 @@ import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocation
 import net.firedevops.firemud.gamesession.service.impl.CanonicalGameplayOriginalNewFinalAdmissionReadGrpcService;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
@@ -46,6 +48,7 @@ import tools.jackson.databind.json.JsonMapper;
     value = "DMI_HARDCODED_ABSOLUTE_FILENAME",
     justification = "The installed fixture pins its region and readiness owners to this mount.")
 public final class InstalledFixtureFinalAdmission {
+  private static final Logger LOG = LoggerFactory.getLogger(InstalledFixtureFinalAdmission.class);
   private static final JsonMapper READINESS_JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -167,6 +170,7 @@ public final class InstalledFixtureFinalAdmission {
       BooleanSupplier transportIsCurrent,
       Supplier<RuntimePlayerAdmissionEntitlementEvidence> currentEntitlement) {
     synchronized (attempt) {
+      long finishingStarted = System.nanoTime();
       requireCurrent(transportIsCurrent);
       regionSource.awaitInitialProof(transportIsCurrent);
       var installation =
@@ -174,6 +178,9 @@ public final class InstalledFixtureFinalAdmission {
               () -> bridge.installForTransition(decision.bindingDecisionId(), placement));
       bridge.bridge(installation);
       requireCurrent(transportIsCurrent);
+      LOG.info(
+          "Installed fixture original NEW region bridge verified elapsed_ms={}",
+          Duration.ofNanos(System.nanoTime() - finishingStarted).toMillis());
 
       byte[] credential = login.compactJwtBytes();
       byte[] originalLease = decision.leaseEvidenceJson().getBytes(StandardCharsets.UTF_8);
@@ -188,6 +195,9 @@ public final class InstalledFixtureFinalAdmission {
           throw unavailable();
         }
         requireCurrent(transportIsCurrent);
+        LOG.info(
+            "Installed fixture original NEW lease committed elapsed_ms={}",
+            Duration.ofNanos(System.nanoTime() - finishingStarted).toMillis());
         var result =
             issuers.withCurrentIssuer((issuerRedis, issuer) -> {
               var issuerBarrier =

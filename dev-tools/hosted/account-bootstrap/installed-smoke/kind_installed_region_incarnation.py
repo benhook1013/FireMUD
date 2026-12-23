@@ -328,8 +328,13 @@ def read_installed_region_observation(
 
     def read_scope():
         require_custody()
-        route = _read_owner(scope, "game_session_service", _GAME_SESSION_SOURCE, deadline_seconds(8), **selector)
-        actor = read_installed_fixture_actor(scope, actor_intent, deadline_seconds)
+        sources = parallel_current_reads(
+            route=lambda: _read_owner(
+                scope, "game_session_service", _GAME_SESSION_SOURCE, deadline_seconds(8), **selector,
+            ),
+            actor=lambda: read_installed_fixture_actor(scope, actor_intent, deadline_seconds),
+        )
+        route, actor = sources["route"], sources["actor"]
         location = actor["location"]
         world = _read_owner(
             scope, "world_management_service", _WORLD_REGION, deadline_seconds(8), **selector,

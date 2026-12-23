@@ -348,7 +348,10 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         r"(?:ORIGINAL_ATTEMPT_MISMATCH|INITIAL_TARGET_ABSENT|SOURCE_CONTROL_UNAVAILABLE"
         r"|TARGET_NEVER_DISPATCHED|REMOTE_OUTCOME_UNCERTAIN|PHYSICAL_VALUE_MISSING_OR_CONFLICTING"
         r"|PROTECTED_OBSERVATION_UNAVAILABLE|CURRENT_CONTROL_CHANGED)"
-        r"|Installed fixture original NEW (?:issuer registration|provisional candidate) verified)$"
+        r"|Installed fixture original NEW issuer registration verified"
+        r"|Installed fixture original NEW lease received"
+        r"|Installed fixture original NEW (?:account index|provisional candidate|region bridge) verified elapsed_ms=[0-9]{1,8}"
+        r"|Installed fixture original NEW lease committed elapsed_ms=[0-9]{1,8})$"
     )
     create_failure = re.compile(
         r"Initial Account OPEN create attempt did not complete originalRequestId=[0-9a-f-]{36}"
@@ -364,7 +367,7 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         if read_diagnostic_pod() != gs:
             return
         logs = subprocess.check_output(
-            scope.kubectl("logs", f"pod/{gs.name}", "--since=75s", "--tail=120"),
+            scope.kubectl("logs", f"pod/{gs.name}", "--since=140s", "--tail=150"),
             text=True, timeout=deadline_seconds(4), stderr=subprocess.DEVNULL,
         )
         if read_diagnostic_pod() != gs:
@@ -375,7 +378,7 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
                 matches.append(match[0])
             elif match := create_failure.search(line):
                 matches.append(f"Installed fixture initial Account OPEN create failureType={match[1]}")
-        for diagnostic in matches[-4:]:
+        for diagnostic in matches[-9:]:
             print(diagnostic, file=sys.stderr)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         print("Installed fixture command diagnostics unavailable.", file=sys.stderr)
