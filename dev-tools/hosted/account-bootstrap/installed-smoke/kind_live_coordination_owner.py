@@ -2,12 +2,16 @@
 
 import http.client
 import json
+import socket
 import ssl
+import time
 from base64 import b64decode
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
 from tempfile import NamedTemporaryFile
+from threading import Timer
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -21,16 +25,16 @@ from kind_serial_hold import (
 )
 
 
-def _api_client(scope):
-    config = json.loads(run(scope.kube + ["config", "view", "--raw", "--minify", "-o", "json"]))
+def _api_client(kube, cluster_name, artifacts):
+    config = json.loads(run(kube + ["config", "view", "--raw", "--minify", "-o", "json"]))
     (selected,) = config["contexts"]
     (cluster,) = config["clusters"]
     (user,) = config["users"]
     require(
-        selected["name"] == config["current-context"] == "kind-" + scope.cluster
+        selected["name"] == config["current-context"] == "kind-" + cluster_name
         and selected["context"]["cluster"] == cluster["name"]
         and selected["context"]["user"] == user["name"],
-        "Dry-run kubeconfig scope differs",
+        "Installed API kubeconfig scope differs",
     )
     settings = cluster["cluster"]
     address = urlsplit(settings["server"])
@@ -40,13 +44,13 @@ def _api_client(scope):
         and address.port
         and not (address.path or address.query or address.fragment or address.username or address.password)
         and not any(settings.get(option) for option in ("insecure-skip-tls-verify", "proxy-url", "tls-server-name")),
-        "Dry-run API must be the isolated loopback Kind TLS endpoint",
+        "Installed API must be the isolated loopback Kind TLS endpoint",
     )
     credentials = user["user"]
     require(set(credentials) == {"client-certificate-data", "client-key-data"}, "Expected embedded Kind mTLS only")
     ca = b64decode(settings["certificate-authority-data"], validate=True).decode("ascii")
     context = ssl.create_default_context(cadata=ca)
-    with NamedTemporaryFile(dir=scope.artifacts) as private_pem:
+    with NamedTemporaryFile(dir=artifacts) as private_pem:
         private_pem.write(
             b64decode(credentials["client-certificate-data"], validate=True)
             + b"\n"
@@ -55,6 +59,74 @@ def _api_client(scope):
         private_pem.flush()
         context.load_cert_chain(private_pem.name)
     return address.port, context
+
+
+_MAX_LIST_BYTES = 16 * 1024 * 1024
+
+
+def _api_read_seconds(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Installed API list read exceeded its deadline")
+    return current_read_seconds(remaining)
+
+
+@contextmanager
+def _bound_api_read(connection, deadline):
+    def interrupt():
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    timeout = _api_read_seconds(deadline)
+    connection.settimeout(timeout)
+    timer = Timer(timeout, interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+        _api_read_seconds(deadline)
+    finally:
+        timer.cancel()
+        timer.join()
+
+
+def read_current_kind_lists(client, paths):
+    """Read one group of fixed list paths over one authenticated Kind connection."""
+    port, context = client
+    host = "127.0.0.1"
+    group_deadline = time.monotonic() + current_read_seconds(15)
+    deadline = min(group_deadline, time.monotonic() + 8)
+    connection = http.client.HTTPSConnection(host, port, context=context)
+    documents = []
+    try:
+        with (
+            socket.create_connection((host, port), timeout=_api_read_seconds(deadline)) as raw,
+            context.wrap_socket(raw, server_hostname=host, do_handshake_on_connect=False) as tls,
+        ):
+            with _bound_api_read(tls, deadline):
+                tls.do_handshake()
+            connection.sock = tls
+            for path in paths:
+                require(connection.sock is tls, "Installed API list connection closed during its group")
+                with _bound_api_read(tls, deadline):
+                    connection.request("GET", path, headers={"Accept": "application/json"})
+                    with connection.getresponse() as response:
+                        length = response.length
+                        require(response.status == 200 and (
+                            response.chunked or type(length) is int and 0 < length <= _MAX_LIST_BYTES
+                        ), "Installed API list response status or size differs")
+                        payload = response.read(_MAX_LIST_BYTES + 1)
+                        require(0 < len(payload) <= _MAX_LIST_BYTES and (length is None or length == len(payload)),
+                                "Installed API list response is empty, oversized or incomplete")
+                    documents.append(json.loads(payload))
+                deadline = min(group_deadline, time.monotonic() + 8)
+    except (http.client.HTTPException, UnicodeError, ValueError, RecursionError):
+        raise ValueError("Installed API list response is unavailable or invalid") from None
+    finally:
+        connection.close()
+    return tuple(documents)
 
 
 def _dry_run(client, probe):
@@ -178,7 +250,7 @@ def build_coordination_owner(
     fenced_volumes = tuple(fenced_volumes)
     policy, _ = render_fence(fence_name, scope.node, fenced_volumes)
     probe = denial_probe(policy)
-    api = _api_client(scope)
+    api = _api_client(scope.kube, scope.cluster, scope.artifacts)
     native = CoordinationNativeProbe(
         installation.transport, installation.owner, primary_forward_port, replica_forward_port
     )

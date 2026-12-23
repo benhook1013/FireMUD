@@ -2525,6 +2525,120 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
                         self.assertNotIn(diagnostic, [call.args[0] for call in output.call_args_list])
 
 
+class NativeWorldListReadTest(unittest.TestCase):
+    def setUp(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        imports = patch.object(sys, "path", [str(installed_smoke), *sys.path])
+        imports.start()
+        self.addCleanup(imports.stop)
+
+    @staticmethod
+    def _list(version, kind, *members):
+        return {"apiVersion": version, "kind": f"{kind}List", "metadata": {"resourceVersion": "12"}, "items": list(members)}
+
+    def test_reads_fixed_scoped_paths_and_supplies_list_member_type(self):
+        import kind_smoke_world_hold as world
+
+        pod = {"metadata": {"name": "world", "namespace": "dev", "uid": "world-uid"}, "spec": {}}
+        deployment = {
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "game-session", "namespace": "dev", "uid": "session-uid"},
+        }
+        cluster_role = {"metadata": {"name": "owner", "uid": "owner-uid"}}
+        api = object()
+        with patch.object(world, "read_current_kind_lists", return_value=(
+            self._list("v1", "Pod", pod),
+            self._list("apps/v1", "Deployment", deployment),
+            self._list("rbac.authorization.k8s.io/v1", "ClusterRole", cluster_role),
+        )) as read:
+            self.assertEqual(world._read_current_world_objects(api, "pods,deployments,clusterroles"), [
+                {**pod, "kind": "Pod", "apiVersion": "v1"}, deployment,
+                {**cluster_role, "kind": "ClusterRole", "apiVersion": "rbac.authorization.k8s.io/v1"},
+            ])
+        read.assert_called_once_with(api, (
+            "/api/v1/namespaces/dev/pods",
+            "/apis/apps/v1/namespaces/dev/deployments",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+        ))
+        self.assertNotIn("kind", pod)
+
+    def test_rejects_incomplete_mistyped_aliased_and_foreign_lists(self):
+        import kind_smoke_world_hold as world
+
+        metadata = {"name": "world", "namespace": "dev", "uid": "world-uid"}
+        pod = {"metadata": metadata}
+        document = self._list("v1", "Pod", pod)
+        cases = {
+            "continue": {**document, "metadata": {"resourceVersion": "12", "continue": "another-page"}},
+            "remaining items": {**document, "metadata": {"resourceVersion": "12", "remainingItemCount": 1}},
+            "missing resource version": {**document, "metadata": {}},
+            "wrong list type": self._list("v1", "Service", pod),
+            "wrong member type": self._list("v1", "Pod", {**pod, "kind": "Service"}),
+            "wrong member version": self._list("v1", "Pod", {**pod, "apiVersion": "apps/v1"}),
+            "duplicate name": self._list("v1", "Pod", pod, pod),
+            "wrong namespace": self._list("v1", "Pod", {"metadata": {**metadata, "namespace": "other"}}),
+            "invalid UID": self._list("v1", "Pod", {"metadata": {**metadata, "uid": 123}}),
+        }
+        for name, document in cases.items():
+            with self.subTest(name=name), patch.object(world, "read_current_kind_lists", return_value=(document,)):
+                with self.assertRaises(ValueError):
+                    world._read_current_world_objects(object(), "pods")
+
+    def test_group_uses_one_pinned_connection_and_refuses_a_closed_connection(self):
+        import kind_live_coordination_owner as native
+
+        paths = ("/api/v1/namespaces/dev/pods", "/api/v1/namespaces/dev/services")
+        raw = object()
+        tls = Mock()
+        context = Mock(wrap_socket=Mock(return_value=nullcontext(tls)))
+        payload = b'{"items":[]}'
+        response = Mock(status=200, chunked=False, length=len(payload), read=Mock(return_value=payload))
+        connection = Mock()
+
+        def read_response():
+            connection.sock = None
+            return nullcontext(response)
+
+        for close in (False, True):
+            connection.reset_mock()
+            connection.getresponse.side_effect = read_response if close else None
+            connection.getresponse.return_value = nullcontext(response)
+            with (
+                self.subTest(close=close),
+                patch.object(native.socket, "create_connection", return_value=nullcontext(raw)) as dial,
+                patch.object(native.http.client, "HTTPSConnection", return_value=connection) as create,
+            ):
+                if close:
+                    with self.assertRaisesRegex(RuntimeError, "connection closed"):
+                        native.read_current_kind_lists((6443, context), paths)
+                else:
+                    self.assertEqual(native.read_current_kind_lists((6443, context), paths), ({"items": []},) * 2)
+                dial.assert_called_once()
+                self.assertEqual(dial.call_args.args, (("127.0.0.1", 6443),))
+                create.assert_called_once_with("127.0.0.1", 6443, context=context)
+                expected_paths = paths[:1] if close else paths
+                self.assertEqual([call.args for call in connection.request.call_args_list], [
+                    ("GET", path) for path in expected_paths
+                ])
+                connection.close.assert_called_once()
+        context.wrap_socket.assert_called_with(raw, server_hostname="127.0.0.1", do_handshake_on_connect=False)
+
+    def test_expired_current_deadline_refuses_before_connect(self):
+        import kind_live_coordination_owner as native
+        import kind_serial_hold
+
+        def serve(_connection, *, idle_seconds):
+            native.read_current_kind_lists((6443, object()), ("/api/v1/namespaces/dev/pods",))
+
+        with (
+            patch.object(kind_serial_hold.time, "monotonic", return_value=10),
+            patch.object(native.socket, "create_connection") as connect,
+            self.assertRaises(kind_serial_hold.TerminalHoldUnavailable),
+        ):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 2, 10)
+        connect.assert_not_called()
+
+
 class NativeCurrentReadDeadlineTest(unittest.TestCase):
     def test_parallel_owner_reads_keep_current_and_post_open_context(self):
         import kind_serial_hold

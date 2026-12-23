@@ -23,6 +23,7 @@ from kind_endpoint_readback import _complete_items
 from kind_first_open_lifecycle import first_open_owner_families
 from kind_first_open_storage import FIRST_OPEN_DATABASE_ROLE, FIRST_OPEN_LIFECYCLE_PASSWORD, FIRST_OPEN_LIFECYCLE_ROLE
 from kind_installed_play_manifest import InstalledPlayManifest, serve_installed_play_fixture
+from kind_live_coordination_owner import _api_client, read_current_kind_lists
 from kind_play_mutation_fence import FenceIdentity, denial_probe, render_fence, verify_fence
 from kind_receiver_lineage import VerifiedGameSessionPod
 from kind_serial_hold import current_read_deadline, current_read_seconds, parallel_current_reads, terminal_read_seconds
@@ -42,6 +43,23 @@ from native_owner_migrations import GAME_LOGIC_MIGRATION_RECEIPT, first_open_mig
 from stage_game_logic import GAME_LOGIC, GAME_LOGIC_STAGE_RECEIPT
 
 _HELD_GRPC_SERVICES = ("account-service", "game-design-service", "game-session-service", "world-management-service")
+_WORLD_LIST_RESOURCES = {
+    "pods": ("v1", "Pod", "dev"),
+    "deployments": ("apps/v1", "Deployment", "dev"),
+    "replicasets": ("apps/v1", "ReplicaSet", "dev"),
+    "services": ("v1", "Service", "dev"),
+    "configmaps": ("v1", "ConfigMap", "dev"),
+    "secrets": ("v1", "Secret", "dev"),
+    "persistentvolumeclaims": ("v1", "PersistentVolumeClaim", "dev"),
+    "serviceaccounts": ("v1", "ServiceAccount", "dev"),
+    "roles": ("rbac.authorization.k8s.io/v1", "Role", "dev"),
+    "rolebindings": ("rbac.authorization.k8s.io/v1", "RoleBinding", "dev"),
+    "nodes": ("v1", "Node", None),
+    "persistentvolumes": ("v1", "PersistentVolume", None),
+    "namespaces": ("v1", "Namespace", None),
+    "clusterroles": ("rbac.authorization.k8s.io/v1", "ClusterRole", None),
+    "clusterrolebindings": ("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", None),
+}
 
 
 def _read_current_kube_json(kube, *args):
@@ -58,6 +76,37 @@ def _read_current_kube_json(kube, *args):
 
 def _read_current_resource_list(kube, resources):
     return _read_current_kube_json(kube, *resources, "-o", "json")
+
+
+def _read_current_world_objects(api, resources):
+    selections = [(resource, *_WORLD_LIST_RESOURCES[resource]) for resource in resources.split(",")]
+    paths = tuple(
+        f"/{'api' if version == 'v1' else 'apis'}/{version}"
+        f"{'/namespaces/dev' if namespace else ''}/{resource}"
+        for resource, version, _, namespace in selections
+    )
+    objects = []
+    for (_, version, kind, namespace), document in zip(selections, read_current_kind_lists(api, paths), strict=True):
+        members = _complete_items(document, version, f"{kind}List")
+        list_meta = document["metadata"]
+        remaining = list_meta.get("remainingItemCount", 0)
+        if list_meta.get("continue", "") != "" or type(remaining) is not int or remaining != 0:
+            raise ValueError("Installed World API read requires a complete list")
+        names = set()
+        for member in members:
+            metadata = member.get("metadata") if type(member) is dict else None
+            if (
+                type(metadata) is not dict
+                or type(metadata.get("name")) is not str or not metadata["name"] or metadata["name"] in names
+                or type(metadata.get("uid")) is not str or not metadata["uid"]
+                or metadata.get("namespace") != namespace
+                or member.get("apiVersion", version) != version
+                or member.get("kind", kind) != kind
+            ):
+                raise ValueError("Installed World API list member differs from its kind or scope")
+            names.add(metadata["name"])
+            objects.append({**member, "apiVersion": version, "kind": kind})
+    return objects
 
 
 def _read_owned_content(command):
@@ -178,6 +227,7 @@ def hold_installed_world(
     if (home / "expected-digest").exists():
         raise RuntimeError("This run already issued an immutable World installation hold")
     kube = ["kubectl", "--kubeconfig", str(root / "kubeconfig"), "-n", "dev", "--request-timeout=8s"]
+    current_api = _api_client(kube, scope["cluster"], root)
     node_exec = [*DOCKER_ARGV_PREFIX, "exec", scope["containerId"]]
     head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     assert re.fullmatch(r"[0-9a-f]{40}", head)
@@ -250,20 +300,26 @@ def hold_installed_world(
             )
         return expected == live
 
-    def actual_objects(*, current_scope=False):
+    def actual_objects(*, current_scope=False, native_api=None):
         # The fixture administrator owns this one cluster. No returned payload is printed.
         workload_resources = "pods,deployments,replicasets,services,configmaps"
         namespace_resources = "secrets,persistentvolumeclaims,serviceaccounts,roles,rolebindings"
         cluster_resources = "nodes,persistentvolumes,namespaces,clusterroles,clusterrolebindings"
         if current_scope:
-            snapshots = parallel_current_reads(
-                workloads=lambda: _read_current_resource_list(kube, (workload_resources,)),
-                namespace=lambda: _read_current_resource_list(kube, (namespace_resources,)),
-                cluster=lambda: _read_current_resource_list(kube, (cluster_resources,)),
+            def read_group(resources):
+                if native_api is not None:
+                    return _read_current_world_objects(native_api, resources)
+                return _read_current_resource_list(kube, (resources,))["items"]
+
+            groups = parallel_current_reads(
+                workloads=lambda: read_group(workload_resources),
+                namespace=lambda: read_group(namespace_resources),
+                cluster=lambda: read_group(cluster_resources),
             ).values()
         else:
             snapshots = (read(f"{workload_resources},{namespace_resources}"), read(cluster_resources))
-        return {oid(item): item for snapshot in snapshots for item in snapshot["items"]}
+            groups = (snapshot["items"] for snapshot in snapshots)
+        return {oid(item): item for group in groups for item in group}
 
     @lru_cache(maxsize=32)
     def image_chain(root_digest):
@@ -875,7 +931,7 @@ def hold_installed_world(
         def verify_installation(artifact, path):
             assert path == home / SOCKET_NAME
             check_fence(current_scope=True)
-            observed = actual_objects(current_scope=True)
+            observed = actual_objects(current_scope=True, native_api=current_api)
             assert installed_identity(observed) == lineage, "Installed owner changed under the hold"
 
             def read_current_socket(node_uid, node_path, socket):
