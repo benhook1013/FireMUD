@@ -8,6 +8,8 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
 import net.firedevops.firemud.common.account.authority.RuntimePlayerAdmissionEntitlementEvidence;
 import net.firedevops.firemud.common.account.capacity.OriginalNewCapacityExecution;
@@ -74,7 +76,7 @@ public final class OrdinaryGameplayAdmissionOwner {
       Supplier<TenantCapacityAdmission.Request> capacityRequest) {}
 
   public Attempt begin(CurrentJoin join) {
-    return new Attempt(join);
+    return new Attempt(this, join);
   }
 
   public Admitted admit(
@@ -109,14 +111,7 @@ public final class OrdinaryGameplayAdmissionOwner {
         var decision = prepared.decision();
         if (!attempt.leaseObserved) {
           var committed = leases.finalizeLease(jwt, originalLease, decision.bindingDecisionId());
-          if (committed.state() != State.COMMITTED
-              || !committed
-                  .originalLeaseEvidence()
-                  .canonicalJson()
-                  .equals(decision.leaseEvidenceJson())) {
-            throw unavailable();
-          }
-          attempt.leaseObserved = true;
+          attempt.retainFinalizedLeaseBound(decision, committed);
         }
         requireCurrent(attempt, join, login, current);
         if (attempt.capacity == null) {
@@ -139,6 +134,31 @@ public final class OrdinaryGameplayAdmissionOwner {
         Arrays.fill(credential, (byte) 0);
         Arrays.fill(originalLease, (byte) 0);
       }
+    }
+  }
+
+  /**
+   * Permits replacing only the local transport latch after its original session cannot still be
+   * current. This neither closes the durable original nor grants a new gameplay admission;
+   * the fresh preparation owner must independently resolve all existing owner fences.
+   */
+  public boolean mayReplaceExpiredLocalAttempt(Attempt attempt) {
+    Objects.requireNonNull(attempt);
+    synchronized (attempt) {
+      if (attempt.owner != this || !attempt.leaseObserved) return false;
+      long now = clock.millis();
+      if (now <= 0) return false;
+      long upperBound = attempt.latestPossibleContinuityExpiry;
+      if (attempt.result != null) {
+        long actualExpiry = attempt.result.continuityExpiresAtMillis();
+        if (!attempt.transitionId.equals(attempt.result.transitionId())
+            || actualExpiry <= 0 || actualExpiry > upperBound) return false;
+        return now >= actualExpiry;
+      }
+      // No guessed FINAL status: every valid eventual original FINAL admits strictly before its
+      // immutable lease expires, and its canonical continuity duration is at most 300 seconds.
+      // Use that maximum, not this instance's configured duration, to cover an exact owner retry.
+      return now >= upperBound;
     }
   }
 
@@ -246,6 +266,7 @@ public final class OrdinaryGameplayAdmissionOwner {
 
   /** One in-flight original, retained by the exact connection; identifiers are not authority. */
   public static final class Attempt {
+    private final OrdinaryGameplayAdmissionOwner owner;
     private final UUID requestId = UUID.randomUUID();
     private final UUID transitionId = UUID.randomUUID();
     private final UUID sessionId = UUID.randomUUID();
@@ -260,7 +281,35 @@ public final class OrdinaryGameplayAdmissionOwner {
     // coordinator independently rechecks the actual Account/issuer/region owners.
     private boolean bridgeObserved;
     private boolean leaseObserved;
+    private long latestPossibleContinuityExpiry;
     private CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult result;
+
+    // Only an exact actually committed original lease supplies this temporal upper bound.
+    // It proves expiration, not durable cleanup, lack of admission or an Account rollback.
+    void retainFinalizedLeaseBound(
+        CanonicalGameplayAdmissionDecision decision, OperationEvidence committed) {
+      if (!transitionId.equals(decision.bindingDecisionId())
+          || !requestId.equals(decision.requestId())
+          || decision.leaseKind() != LeaseKind.NEW_BINDING
+          || committed.state() != State.COMMITTED
+          || !transitionId.equals(committed.bindingDecisionId())
+          || !committed.originalLeaseEvidence().canonicalJson().equals(decision.leaseEvidenceJson())) {
+        throw unavailable();
+      }
+      final long latest;
+      try {
+        long leaseExpiry = decision.leaseExpiresAtEpochMillis().longValueExact();
+        if (leaseExpiry <= 0) throw unavailable();
+        latest = Math.addExact(
+            leaseExpiry,
+            CanonicalGameplayOriginalNewAuthenticatedSession.MAX_CANONICAL_SESSION_DURATION_MILLIS);
+      } catch (ArithmeticException invalid) {
+        throw unavailable();
+      }
+      if (leaseObserved && latest != latestPossibleContinuityExpiry) throw unavailable();
+      latestPossibleContinuityExpiry = latest;
+      leaseObserved = true;
+    }
     private boolean finalDispatchStarted;
 
     // A SQL/Redis FINAL receipt may precede Account confirmation. Until the actual
@@ -283,7 +332,8 @@ public final class OrdinaryGameplayAdmissionOwner {
       }
     }
 
-    private Attempt(CurrentJoin join) {
+    private Attempt(OrdinaryGameplayAdmissionOwner owner, CurrentJoin join) {
+      this.owner = Objects.requireNonNull(owner);
       scopeRecordId = join.scope().recordId();
       joinRequestId = join.requestId();
       accountId = join.scope().evidence().accountId();

@@ -160,7 +160,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
               yield failure("INVALID_ARGUMENT", "Usage: LOGIN <email> <password>");
             }
             var owner = required(logins);
-            connection.login(owner, email, credentials.password().toCharArray());
+            connection.login(owner, ordinary, email, credentials.password().toCharArray());
             yield connection.withLogin((original, result) -> success("Logged in as " + email));
           }
           case WORLDS -> {

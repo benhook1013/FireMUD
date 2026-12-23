@@ -139,13 +139,28 @@ public final class AuthenticatedDirectTextSessions {
 
     /** Each original outcome is installed only on the exact still-live receiving connection. */
     public void login(InitialGameplayLoginOwner owner, String email, char[] ownedSecret) {
+      login(owner, null, email, ownedSecret);
+    }
+
+    void login(
+        InitialGameplayLoginOwner owner, OrdinaryGameplayAdmissionOwner ordinary,
+        String email, char[] ownedSecret) {
       if (!lifetime.writeLock().tryLock()) {
         java.util.Arrays.fill(ownedSecret, '\0');
         throw unavailable();
       }
       try {
         requireLive();
-        requireNoOrdinaryAttempt();
+        if (ordinaryAttempt != null || admittedOrdinary != null) {
+          if (!command.isHeldByCurrentThread()
+              || ordinary == null
+              || ordinaryAttempt == null
+              || !ordinary.mayReplaceExpiredLocalAttempt(ordinaryAttempt)) {
+            throw unavailable();
+          }
+          // This is only local expiry: the fresh login is non-admitting and the fresh
+          // gameplay owner must reconcile any older durable operation before admission.
+        }
         if (outcome != null) {
           outcome.close();
           outcome = null;

@@ -6,9 +6,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.math.BigInteger;
 import java.time.Clock;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence;
+import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.State;
 import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
@@ -118,6 +123,88 @@ class OrdinaryGameplayAdmissionOwnerTest {
     assertThat(attempt.transitionId()).isEqualTo(transition);
     assertThat(attempt.sessionId()).isEqualTo(session);
     assertThat(attempt.requestId()).isEqualTo(request);
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+  }
+
+  @Test
+  void unknownFinalCanReleaseOnlyLocalLatchAfterProvedMaximumContinuity() {
+    var f = new Fixture();
+    var clock = mock(Clock.class);
+    var owner = new OrdinaryGameplayAdmissionOwner(
+        (attempt, join, login, current) -> { throw new AssertionError(); },
+        f.bridge, f.leases, f.coordinator, f.reader, clock, 60_000);
+    var attempt = owner.begin(f.join);
+    long leaseExpiry = 10_000L;
+    var decision = mock(CanonicalGameplayAdmissionDecision.class);
+    var lease = mock(AccountGameplayAdmissionLeaseEvidence.class);
+    var committed = mock(OperationEvidence.class);
+    when(decision.bindingDecisionId()).thenReturn(attempt.transitionId());
+    when(decision.requestId()).thenReturn(attempt.requestId());
+    when(decision.leaseKind()).thenReturn(LeaseKind.NEW_BINDING);
+    when(decision.leaseEvidenceJson()).thenReturn("controlled-exact-lease");
+    when(decision.leaseExpiresAtEpochMillis()).thenReturn(BigInteger.valueOf(leaseExpiry));
+    when(lease.canonicalJson()).thenReturn("controlled-exact-lease");
+    when(committed.originalLeaseEvidence()).thenReturn(lease);
+    when(committed.bindingDecisionId()).thenReturn(attempt.transitionId());
+
+    when(clock.millis()).thenReturn(1_000_000L);
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    when(committed.state()).thenReturn(State.COMMITTED);
+    when(committed.bindingDecisionId()).thenReturn(UUID.randomUUID());
+    assertThatThrownBy(() -> attempt.retainFinalizedLeaseBound(decision, committed))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    when(committed.bindingDecisionId()).thenReturn(attempt.transitionId());
+    attempt.retainFinalizedLeaseBound(decision, committed);
+    assertThatThrownBy(() -> attempt.completeOnce(() -> {
+      throw new IllegalStateException("FINAL reply lost");
+    })).isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
+
+    when(clock.millis()).thenReturn(leaseExpiry);
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    when(clock.millis()).thenReturn(leaseExpiry + 60_000L);
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    when(clock.millis()).thenReturn(leaseExpiry + 300_000L - 1L);
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    when(clock.millis()).thenReturn(leaseExpiry + 300_000L);
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
+    assertThatThrownBy(() -> owner.recoverAdmitted(
+        attempt, f.scope, f.join.requestId(), f.login, () -> true))
+        .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
+    assertThat(f.owner((a, j, l, c) -> { throw new AssertionError(); })
+        .mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+  }
+
+  @Test
+  void knownFinalMayReleaseOnlyAfterItsActualContinuityExpiry() {
+    var f = new Fixture();
+    var clock = mock(Clock.class);
+    var owner = new OrdinaryGameplayAdmissionOwner(
+        (attempt, join, login, current) -> { throw new AssertionError(); },
+        f.bridge, f.leases, f.coordinator, f.reader, clock, 60_000);
+    var attempt = owner.begin(f.join);
+    var decision = mock(CanonicalGameplayAdmissionDecision.class);
+    var lease = mock(AccountGameplayAdmissionLeaseEvidence.class);
+    var committed = mock(OperationEvidence.class);
+    when(decision.bindingDecisionId()).thenReturn(attempt.transitionId());
+    when(decision.requestId()).thenReturn(attempt.requestId());
+    when(decision.leaseKind()).thenReturn(LeaseKind.NEW_BINDING);
+    when(decision.leaseEvidenceJson()).thenReturn("controlled-exact-lease");
+    when(decision.leaseExpiresAtEpochMillis()).thenReturn(BigInteger.valueOf(10_000L));
+    when(lease.canonicalJson()).thenReturn("controlled-exact-lease");
+    when(committed.originalLeaseEvidence()).thenReturn(lease);
+    when(committed.bindingDecisionId()).thenReturn(attempt.transitionId());
+    when(committed.state()).thenReturn(State.COMMITTED);
+    attempt.retainFinalizedLeaseBound(decision, committed);
+    var finalResult = mock(CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult.class);
+    when(finalResult.transitionId()).thenReturn(attempt.transitionId());
+    when(finalResult.continuityExpiresAtMillis()).thenReturn(65_000L);
+    attempt.completeOnce(() -> finalResult);
+    when(clock.millis()).thenReturn(64_999L);
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    when(clock.millis()).thenReturn(65_000L);
+    assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
   }
 
