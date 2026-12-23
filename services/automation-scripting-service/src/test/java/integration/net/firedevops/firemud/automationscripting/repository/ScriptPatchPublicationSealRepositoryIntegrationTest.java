@@ -85,6 +85,14 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
             inTransaction(transactionDsl ->
                 seal(transactionDsl, 7L, "2b".repeat(32), "{\"definitions\":[1]}")))
         .isInstanceOf(ScriptPatchAlreadySealedException.class);
+    // The independent immutable snapshot comparison must refuse a changed snapshot even when
+    // the base, manifest, schema and claimed content digest are all exactly unchanged.
+    assertThatThrownBy(() ->
+            inTransaction(transactionDsl ->
+                seal(transactionDsl, 7L, "1a".repeat(32), "{\"definitions\":[1]}")))
+        .isInstanceOf(ScriptPatchAlreadySealedException.class);
+    var unchanged = inTransaction(tx -> seal(tx, 7L, "1a".repeat(32), "{\"definitions\":[]}"));
+    assertThat(unchanged).isEqualTo(first);
     assertThat(
             dsl.fetchValue("SELECT count(*) FROM script_patch_publication_seals WHERE is_sealed"))
         .isEqualTo(1L);
@@ -184,18 +192,67 @@ class ScriptPatchPublicationSealRepositoryIntegrationTest {
             "DELETE FROM script_event_bindings WHERE tenant_id=23",
             "UPDATE script_patch_base_bindings SET base_version_id=8 WHERE tenant_id='23'",
             "DELETE FROM script_patch_base_bindings WHERE tenant_id='23'",
+            "INSERT INTO scripts(tenant_id,name,version,base_version_id,definition) VALUES(23,'beta','patch-7',7,'{}')",
+            "INSERT INTO script_event_bindings(tenant_id,script_patch_version,base_version_id,event_type,event_schema_version,script_id,binding_id,target_scope_type,target_scope_id) VALUES(23,'patch-7',7,'onEnter','1','alpha','new-binding','ROOM','')",
+            "INSERT INTO script_patch_base_bindings(tenant_id,script_patch_version,base_version_id) VALUES('23','patch-7',7)")) {
+      assertSealGuard(sql, "Authored script patch is sealed");
+    }
+    for (String table :
+        java.util.List.of("scripts", "script_event_bindings", "script_patch_base_bindings")) {
+      assertSealGuard("TRUNCATE TABLE " + table, "Sealed authored patch rows cannot be truncated");
+    }
+    for (String sql :
+        java.util.List.of(
             "DELETE FROM script_patch_publication_seals",
             "UPDATE script_patch_publication_seals SET snapshot_json='{\"changed\":true}'",
-            "TRUNCATE TABLE scripts",
             "TRUNCATE TABLE script_patch_publication_seals")) {
-      assertThatThrownBy(() -> dsl.execute(sql))
-          .isInstanceOf(org.jooq.exception.DataAccessException.class);
+      assertSealGuard(sql, "Immutable script patch seal cannot be replaced or removed");
     }
     assertThat(dsl.fetchValue("SELECT definition FROM scripts WHERE tenant_id=23")).isEqualTo("{}");
     assertThat(
             dsl.fetchValue(
                 "SELECT snapshot_json FROM script_patch_publication_seals WHERE tenant_id=23"))
         .isEqualTo("{}");
+  }
+
+  @Test
+  void unsealedAuthoredRowsCannotMoveIntoSealedPatch() {
+    inTransaction(tx -> seal(tx, 7L, "1a".repeat(32), "{}"));
+    dsl.execute(
+        "INSERT INTO script_patch_base_bindings(tenant_id,script_patch_version,base_version_id) VALUES('23','patch-open',7)");
+    dsl.execute(
+        "INSERT INTO scripts(tenant_id,name,version,base_version_id,definition) VALUES(23,'open','patch-open',7,'{}')");
+    dsl.execute(
+        "INSERT INTO script_event_bindings(tenant_id,script_patch_version,base_version_id,event_type,event_schema_version,script_id,binding_id,target_scope_type,target_scope_id) VALUES(23,'patch-open',7,'onEnter','1','open','open-binding','ROOM','')");
+    assertSealGuard(
+        "UPDATE scripts SET version='patch-7' WHERE tenant_id=23 AND version='patch-open'",
+        "Authored script patch is sealed");
+    assertSealGuard(
+        "UPDATE script_event_bindings SET script_patch_version='patch-7' WHERE tenant_id=23 AND script_patch_version='patch-open'",
+        "Authored script patch is sealed");
+    assertSealGuard(
+        "UPDATE script_patch_base_bindings SET script_patch_version='patch-7' WHERE tenant_id='23' AND script_patch_version='patch-open'",
+        "Authored script patch is sealed");
+    assertThat(dsl.fetchValue("SELECT count(*) FROM scripts WHERE version='patch-open'"))
+        .isEqualTo(1L);
+    assertThat(
+            dsl.fetchValue(
+                "SELECT count(*) FROM script_event_bindings WHERE script_patch_version='patch-open'"))
+        .isEqualTo(1L);
+    assertThat(
+            dsl.fetchValue(
+                "SELECT count(*) FROM script_patch_base_bindings WHERE script_patch_version='patch-open'"))
+        .isEqualTo(1L);
+  }
+
+  private void assertSealGuard(String sql, String message) {
+    assertThatThrownBy(() -> dsl.execute(sql))
+        .as(sql)
+        .isInstanceOf(org.jooq.exception.DataAccessException.class)
+        .hasMessageContaining(message)
+        .satisfies(failure ->
+            assertThat(((org.jooq.exception.DataAccessException) failure).sqlState())
+                .isEqualTo("23514"));
   }
 
   @Test

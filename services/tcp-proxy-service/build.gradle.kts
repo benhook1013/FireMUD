@@ -22,7 +22,7 @@ import org.gradle.language.jvm.tasks.ProcessResources
 apply(from = "${rootDir}/gradle/proto-convention.gradle")
 
 dependencies {
-    implementation("io.netty:netty-all:4.2.21.Final") {
+    implementation("io.netty:netty-all:4.2.22.Final") {
         // Reactor Netty 1.4 prefers io_uring whenever its native library is present, and its
         // shutdown path corrupted the native heap (glibc tcache abort, exit 134). Keep epoll.
         exclude(group = "io.netty", module = "netty-transport-native-io_uring")
