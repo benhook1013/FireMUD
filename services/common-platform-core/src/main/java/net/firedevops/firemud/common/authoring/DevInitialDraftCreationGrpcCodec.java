@@ -12,7 +12,9 @@ import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvi
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcRequest;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcResponse;
 
-/** Strict bounded canonical owner wire codec. Authentication is the caller's transport obligation. */
+/**
+ * Strict bounded canonical owner wire codec. Authentication is the caller's transport obligation.
+ */
 public final class DevInitialDraftCreationGrpcCodec {
   public static final int MAX_REQUEST_BYTES = 8192;
   public static final int MAX_RECEIPT_BYTES = 16384;
@@ -41,10 +43,13 @@ public final class DevInitialDraftCreationGrpcCodec {
   }
 
   public static RpcRequest fromRequest(DevInitialDraftCreationRpcRequest message) {
-    if (message == null || message.getSchemaVersion() != 1
+    if (message == null
+        || message.getSchemaVersion() != 1
         || !message.getUnknownFields().asMap().isEmpty()
         || message.getSerializedSize() > MAX_REQUEST_WIRE_BYTES) throw invalid();
-    return new RpcRequest(uuid(message.getRpcRequestId()), decodeRequest(message.getCanonicalRequest().toByteArray()));
+    return new RpcRequest(
+        uuid(message.getRpcRequestId()),
+        decodeRequest(message.getCanonicalRequest().toByteArray()));
   }
 
   public static DevInitialDraftCreationRpcResponse response(
@@ -64,7 +69,8 @@ public final class DevInitialDraftCreationGrpcCodec {
       DevInitialDraftCreationRequest original,
       DevInitialDraftCreationRpcResponse response) {
     DraftAuthorizationFenceBinding.requireUuid(rpcRequestId);
-    if (response == null || response.getSchemaVersion() != 1
+    if (response == null
+        || response.getSchemaVersion() != 1
         || !response.getUnknownFields().asMap().isEmpty()
         || response.getSerializedSize() > MAX_RESPONSE_WIRE_BYTES
         || !rpcRequestId.toString().equals(response.getRpcRequestId())) throw invalid();
@@ -79,18 +85,43 @@ public final class DevInitialDraftCreationGrpcCodec {
     int version = version(reader.text(), "dev-initial-draft-creation-request/v");
     var operatorId = uuid(reader.text());
     var targetId = uuid(reader.text());
-    var binding = new Binding(reader.text(), uuid(reader.text()), uuid(reader.text()),
-        uuid(reader.text()), reader.text(), reader.text());
+    var binding =
+        new Binding(
+            reader.text(),
+            uuid(reader.text()),
+            uuid(reader.text()),
+            uuid(reader.text()),
+            reader.text(),
+            reader.text());
     reader.expect("1");
-    var tenant = new FreshTenantCreationEvidence(
-        1, reader.text(), uuid(reader.text()),
-        uuid(reader.text()), reader.text(), uuid(reader.text()), positive(reader.text()),
-        reader.text(), reader.text(), reader.text());
+    var tenant =
+        new FreshTenantCreationEvidence(
+            1,
+            reader.text(),
+            uuid(reader.text()),
+            uuid(reader.text()),
+            reader.text(),
+            uuid(reader.text()),
+            positive(reader.text()),
+            reader.text(),
+            reader.text(),
+            reader.text());
     String digest = reader.text(), notes = reader.text();
-    var request = version == 1
-        ? new DevInitialDraftCreationRequest(operatorId, targetId, binding, tenant, digest, notes)
-        : new DevInitialDraftCreationRequest(operatorId, targetId, binding, tenant, digest, notes,
-            uuid(reader.text()), reader.text(), reader.text(), reader.text());
+    var request =
+        version == 1
+            ? new DevInitialDraftCreationRequest(
+                operatorId, targetId, binding, tenant, digest, notes)
+            : new DevInitialDraftCreationRequest(
+                operatorId,
+                targetId,
+                binding,
+                tenant,
+                digest,
+                notes,
+                uuid(reader.text()),
+                reader.text(),
+                reader.text(),
+                reader.text());
     reader.requireEnd();
     if (!Arrays.equals(canonical, request.canonicalBytes())) throw invalid();
     return request;
@@ -102,8 +133,15 @@ public final class DevInitialDraftCreationGrpcCodec {
     int version = version(reader.text(), "dev-initial-draft-creation-receipt/v");
     var request = decodeRequest(reader.bytes());
     if (request.schemaVersion() != version) throw invalid();
-    var target = new TargetProof(uuid(reader.text()), uuid(reader.text()), positive(reader.text()),
-        reader.text(), positive(reader.text()), reader.text(), reader.text());
+    var target =
+        new TargetProof(
+            uuid(reader.text()),
+            uuid(reader.text()),
+            positive(reader.text()),
+            reader.text(),
+            positive(reader.text()),
+            reader.text(),
+            reader.text());
     UUID genesis = uuid(reader.text());
     String reviewed = reader.text(), grant = reader.text();
     DevInitialDraftCreationReceipt receipt;
@@ -111,11 +149,24 @@ public final class DevInitialDraftCreationGrpcCodec {
       receipt = new DevInitialDraftCreationReceipt(request, target, genesis, reviewed, grant);
     } else {
       reader.expect("1");
-      var source = new AuthoredWorldSourceEvidence(1, reader.text(), uuid(reader.text()),
-          uuid(reader.text()), reader.text(), uuid(reader.text()), reader.text(), reader.text(),
-          reader.text(), positive(reader.text()), reader.text(), reader.text(), reader.text());
-      receipt = new DevInitialDraftCreationReceipt(request, target, genesis, reviewed, grant,
-          source, uuid(reader.text()));
+      var source =
+          new AuthoredWorldSourceEvidence(
+              1,
+              reader.text(),
+              uuid(reader.text()),
+              uuid(reader.text()),
+              reader.text(),
+              uuid(reader.text()),
+              reader.text(),
+              reader.text(),
+              reader.text(),
+              positive(reader.text()),
+              reader.text(),
+              reader.text(),
+              reader.text());
+      receipt =
+          new DevInitialDraftCreationReceipt(
+              request, target, genesis, reviewed, grant, source, uuid(reader.text()));
     }
     reader.requireEnd();
     if (!Arrays.equals(canonical, receipt.canonicalBytes())) throw invalid();

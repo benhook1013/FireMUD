@@ -18,28 +18,71 @@ class DevOperatorActionTest {
 
   @Test
   void exactActionAndGrantBindDistinctModeIdentityAndCanonicalRequest() {
-    var action = new DevOperatorAction(DevOperatorAction.Kind.CREATE_DRAFT, OP, TARGET, CREATION,
-        TENANT, CREATOR, null, null, RECEIPT, DevOperatorAction.sha256(REQUEST));
+    var action =
+        new DevOperatorAction(
+            DevOperatorAction.Kind.CREATE_DRAFT,
+            OP,
+            TARGET,
+            CREATION,
+            TENANT,
+            CREATOR,
+            null,
+            null,
+            RECEIPT,
+            DevOperatorAction.sha256(REQUEST));
     action.requireRequestBytes(REQUEST);
     assertThatThrownBy(() -> action.requireRequestBytes(new byte[] {1}))
         .isInstanceOf(IllegalArgumentException.class);
-    var assignment = new DevOperatorAction(DevOperatorAction.Kind.ASSIGN_PRESEEDED, OP, TARGET,
-        CREATION, TENANT, CREATOR, CREATOR, UUID.randomUUID(), RECEIPT, action.requestDigest());
+    var assignment =
+        new DevOperatorAction(
+            DevOperatorAction.Kind.ASSIGN_PRESEEDED,
+            OP,
+            TARGET,
+            CREATION,
+            TENANT,
+            CREATOR,
+            CREATOR,
+            UUID.randomUUID(),
+            RECEIPT,
+            action.requestDigest());
     assertThat(assignment.digest()).isNotEqualTo(action.digest());
     var token = UUID.randomUUID();
     var grant = new DevOperatorGrant(action, token, RECEIPT, 3000);
-    assertThat(grant.digest()).isNotEqualTo(new DevOperatorGrant(action, token, RECEIPT, 3001).digest());
-    assertThatThrownBy(() -> new DevOperatorAction(DevOperatorAction.Kind.CREATE_DRAFT, OP, OP,
-        CREATION, TENANT, CREATOR, null, null, RECEIPT, action.requestDigest()))
+    assertThat(grant.digest())
+        .isNotEqualTo(new DevOperatorGrant(action, token, RECEIPT, 3001).digest());
+    assertThatThrownBy(() ->
+            new DevOperatorAction(
+                DevOperatorAction.Kind.CREATE_DRAFT,
+                OP,
+                OP,
+                CREATION,
+                TENANT,
+                CREATOR,
+                null,
+                null,
+                RECEIPT,
+                action.requestDigest()))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new DevOperatorAction(DevOperatorAction.Kind.ASSIGN_PRESEEDED, OP,
-        TARGET, CREATION, TENANT, CREATOR, null, null, RECEIPT, action.requestDigest()))
+    assertThatThrownBy(() ->
+            new DevOperatorAction(
+                DevOperatorAction.Kind.ASSIGN_PRESEEDED,
+                OP,
+                TARGET,
+                CREATION,
+                TENANT,
+                CREATOR,
+                null,
+                null,
+                RECEIPT,
+                action.requestDigest()))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> new DevOperatorGrant(action, token, RECEIPT, 0))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new DevOperatorCustody(grant, DevOperatorCustody.Outcome.HELD, RECEIPT))
+    assertThatThrownBy(
+            () -> new DevOperatorCustody(grant, DevOperatorCustody.Outcome.HELD, RECEIPT))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new DevOperatorTerminal(action, DevOperatorCustody.Outcome.HELD, REQUEST))
+    assertThatThrownBy(
+            () -> new DevOperatorTerminal(action, DevOperatorCustody.Outcome.HELD, REQUEST))
         .isInstanceOf(IllegalArgumentException.class);
     var terminal = new DevOperatorTerminal(action, DevOperatorCustody.Outcome.COMMITTED, REQUEST);
     byte[] exposed = terminal.receiptBytes();

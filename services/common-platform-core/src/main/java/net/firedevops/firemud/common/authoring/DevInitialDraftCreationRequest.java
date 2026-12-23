@@ -16,19 +16,36 @@ public record DevInitialDraftCreationRequest(
     Binding tenantOriginal,
     FreshTenantCreationEvidence tenantReceipt,
     String accountTenantCreationReceiptDigest,
-    String notes, UUID registrationRequestId, String tenantSlug, String worldSlug,
+    String notes,
+    UUID registrationRequestId,
+    String tenantSlug,
+    String worldSlug,
     String worldDisplayName) {
   /** Historical v1 only: never authorize a new source registration. */
-  public DevInitialDraftCreationRequest(UUID operatorOperationId, UUID targetOperationId,
-      Binding tenantOriginal, FreshTenantCreationEvidence tenantReceipt,
-      String accountTenantCreationReceiptDigest, String notes) {
-    this(operatorOperationId, targetOperationId, tenantOriginal, tenantReceipt,
-        accountTenantCreationReceiptDigest, notes, null, null, null, null);
+  public DevInitialDraftCreationRequest(
+      UUID operatorOperationId,
+      UUID targetOperationId,
+      Binding tenantOriginal,
+      FreshTenantCreationEvidence tenantReceipt,
+      String accountTenantCreationReceiptDigest,
+      String notes) {
+    this(
+        operatorOperationId,
+        targetOperationId,
+        tenantOriginal,
+        tenantReceipt,
+        accountTenantCreationReceiptDigest,
+        notes,
+        null,
+        null,
+        null,
+        null);
   }
 
   public int schemaVersion() {
     return registrationRequestId == null ? 1 : 2;
   }
+
   public DevInitialDraftCreationRequest {
     DraftAuthorizationFenceBinding.requireUuid(operatorOperationId);
     DraftAuthorizationFenceBinding.requireUuid(targetOperationId);
@@ -43,7 +60,9 @@ public record DevInitialDraftCreationRequest(
       throw new IllegalArgumentException("Exact genuine initial dev tenant creation required");
     }
     Objects.requireNonNull(notes);
-    if (notes.isBlank() || notes.codePointCount(0, notes.length()) > 255 || notes.indexOf('\0') >= 0) {
+    if (notes.isBlank()
+        || notes.codePointCount(0, notes.length()) > 255
+        || notes.indexOf('\0') >= 0) {
       throw new IllegalArgumentException("Initial Draft notes exceed owner bounds");
     }
     GameTenantCreationDigest.utf8ByteLength(notes);
@@ -61,8 +80,13 @@ public record DevInitialDraftCreationRequest(
           || registrationRequestId.equals(tenantReceipt.operationId())) {
         throw new IllegalArgumentException("Exact new-game source registration required");
       }
-      AuthoredWorldSourceDigest.requestDigest(tenantOriginal.targetNamespace(), registrationRequestId,
-          tenantReceipt.canonicalTenantId(), tenantSlug, worldSlug, worldDisplayName);
+      AuthoredWorldSourceDigest.requestDigest(
+          tenantOriginal.targetNamespace(),
+          registrationRequestId,
+          tenantReceipt.canonicalTenantId(),
+          tenantSlug,
+          worldSlug,
+          worldDisplayName);
     }
   }
 
@@ -77,29 +101,43 @@ public record DevInitialDraftCreationRequest(
         null,
         null,
         accountTenantCreationReceiptDigest,
-        digest(), schemaVersion());
+        digest(),
+        schemaVersion());
   }
 
   public byte[] canonicalBytes() {
     var out = new ByteArrayOutputStream();
-    for (String value : new String[] {
-        "dev-initial-draft-creation-request/v" + schemaVersion(),
-        operatorOperationId.toString(), targetOperationId.toString(),
-        tenantOriginal.targetNamespace(), tenantOriginal.creationRequestId().toString(),
-        tenantOriginal.accountAuthorizationOperationId().toString(),
-        tenantOriginal.initiatingAccountId().toString(), tenantOriginal.creationRequestDigest(),
-        tenantOriginal.accountAuthorizationDigest(),
-        Integer.toString(tenantReceipt.schemaVersion()), tenantReceipt.targetNamespace(),
-        tenantReceipt.creationRequestId().toString(), tenantReceipt.operationId().toString(),
-        tenantReceipt.requestDigest(), tenantReceipt.canonicalTenantId().toString(),
-        Long.toString(tenantReceipt.sourceGameRowId()), tenantReceipt.sourceGameTenantKey(),
-        tenantReceipt.provenanceKind(), tenantReceipt.evidenceDigest(),
-        accountTenantCreationReceiptDigest, notes}) {
+    for (String value :
+        new String[] {
+          "dev-initial-draft-creation-request/v" + schemaVersion(),
+          operatorOperationId.toString(),
+          targetOperationId.toString(),
+          tenantOriginal.targetNamespace(),
+          tenantOriginal.creationRequestId().toString(),
+          tenantOriginal.accountAuthorizationOperationId().toString(),
+          tenantOriginal.initiatingAccountId().toString(),
+          tenantOriginal.creationRequestDigest(),
+          tenantOriginal.accountAuthorizationDigest(),
+          Integer.toString(tenantReceipt.schemaVersion()),
+          tenantReceipt.targetNamespace(),
+          tenantReceipt.creationRequestId().toString(),
+          tenantReceipt.operationId().toString(),
+          tenantReceipt.requestDigest(),
+          tenantReceipt.canonicalTenantId().toString(),
+          Long.toString(tenantReceipt.sourceGameRowId()),
+          tenantReceipt.sourceGameTenantKey(),
+          tenantReceipt.provenanceKind(),
+          tenantReceipt.evidenceDigest(),
+          accountTenantCreationReceiptDigest,
+          notes
+        }) {
       DraftAuthorizationFenceBinding.frame(out, value);
     }
     if (schemaVersion() == 2) {
-      for (String value : new String[] {
-          registrationRequestId.toString(), tenantSlug, worldSlug, worldDisplayName}) {
+      for (String value :
+          new String[] {
+            registrationRequestId.toString(), tenantSlug, worldSlug, worldDisplayName
+          }) {
         DraftAuthorizationFenceBinding.frame(out, value);
       }
     }

@@ -1,7 +1,7 @@
 -- Explicit ordinary developer-owner custody. No operation, grant, or deployment is enabled.
 CREATE TABLE account_dev_operator_operations (
     operator_operation_id UUID PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('CREATE_DRAFT','ASSIGN_PRESEEDED')),
+    kind VARCHAR(16) NOT NULL CHECK (kind IN ('CREATE_DRAFT','ASSIGN_PRESEEDED')),
     target_operation_id UUID NOT NULL,
     tenant_creation_operation_id UUID NOT NULL
         REFERENCES account_dev_nonpaid_tenant_creation_completions(creation_operation_id) ON DELETE RESTRICT,
@@ -32,7 +32,7 @@ CREATE TABLE account_dev_operator_operations (
 
 CREATE TABLE account_dev_operator_sources (
     operator_operation_id UUID NOT NULL REFERENCES account_dev_operator_operations(operator_operation_id),
-    source_key TEXT NOT NULL REFERENCES account_draft_authorization_source_locks(source_key),
+    source_key VARCHAR(2048) NOT NULL REFERENCES account_draft_authorization_source_locks(source_key),
     source_evidence BYTEA NOT NULL CHECK (octet_length(source_evidence) BETWEEN 1 AND 131072),
     PRIMARY KEY(operator_operation_id, source_key)
 );

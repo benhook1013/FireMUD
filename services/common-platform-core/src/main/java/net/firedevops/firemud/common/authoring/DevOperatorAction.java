@@ -19,14 +19,33 @@ public record DevOperatorAction(
     UUID targetAccountId,
     UUID targetVersionId,
     String tenantCreationReceiptDigest,
-    String requestDigest, int schemaVersion) {
-  public DevOperatorAction(Kind kind, UUID operatorOperationId, UUID targetOperationId,
-      UUID tenantCreationOperationId, UUID tenantId, UUID actorAccountId, UUID targetAccountId,
-      UUID targetVersionId, String tenantCreationReceiptDigest, String requestDigest) {
-    this(kind, operatorOperationId, targetOperationId, tenantCreationOperationId, tenantId,
-        actorAccountId, targetAccountId, targetVersionId, tenantCreationReceiptDigest,
-        requestDigest, 1);
+    String requestDigest,
+    int schemaVersion) {
+  public DevOperatorAction(
+      Kind kind,
+      UUID operatorOperationId,
+      UUID targetOperationId,
+      UUID tenantCreationOperationId,
+      UUID tenantId,
+      UUID actorAccountId,
+      UUID targetAccountId,
+      UUID targetVersionId,
+      String tenantCreationReceiptDigest,
+      String requestDigest) {
+    this(
+        kind,
+        operatorOperationId,
+        targetOperationId,
+        tenantCreationOperationId,
+        tenantId,
+        actorAccountId,
+        targetAccountId,
+        targetVersionId,
+        tenantCreationReceiptDigest,
+        requestDigest,
+        1);
   }
+
   public static final String NAMESPACE = "playable-dev";
   private static final UUID NIL = new UUID(0L, 0L);
 
@@ -48,8 +67,13 @@ public record DevOperatorAction(
   public DevOperatorAction {
     Objects.requireNonNull(kind);
     if (schemaVersion != 1 && (schemaVersion != 2 || kind != Kind.CREATE_DRAFT)) throw invalid();
-    for (UUID id : List.of(operatorOperationId, targetOperationId, tenantCreationOperationId,
-        tenantId, actorAccountId)) requireId(id);
+    for (UUID id :
+        List.of(
+            operatorOperationId,
+            targetOperationId,
+            tenantCreationOperationId,
+            tenantId,
+            actorAccountId)) requireId(id);
     if (operatorOperationId.equals(targetOperationId)) throw invalid();
     if (kind == Kind.CREATE_DRAFT) {
       if (targetAccountId != null || targetVersionId != null) throw invalid();
@@ -68,11 +92,18 @@ public record DevOperatorAction(
 
   public byte[] canonicalBytes() {
     return frame(
-        "firemud/dev-operator-action/v" + schemaVersion, NAMESPACE, kind.name(), operatorOperationId.toString(),
-        targetOperationId.toString(), tenantCreationOperationId.toString(), tenantId.toString(),
-        actorAccountId.toString(), targetAccountId == null ? "-" : targetAccountId.toString(),
+        "firemud/dev-operator-action/v" + schemaVersion,
+        NAMESPACE,
+        kind.name(),
+        operatorOperationId.toString(),
+        targetOperationId.toString(),
+        tenantCreationOperationId.toString(),
+        tenantId.toString(),
+        actorAccountId.toString(),
+        targetAccountId == null ? "-" : targetAccountId.toString(),
         targetVersionId == null ? "-" : targetVersionId.toString(),
-        tenantCreationReceiptDigest, requestDigest);
+        tenantCreationReceiptDigest,
+        requestDigest);
   }
 
   public String digest() {
@@ -80,15 +111,18 @@ public record DevOperatorAction(
   }
 
   public void requireRequestBytes(byte[] canonicalRequest) {
-    if (canonicalRequest == null || canonicalRequest.length == 0
-        || canonicalRequest.length > 128 * 1024 || !requestDigest.equals(sha256(canonicalRequest))) {
+    if (canonicalRequest == null
+        || canonicalRequest.length == 0
+        || canonicalRequest.length > 128 * 1024
+        || !requestDigest.equals(sha256(canonicalRequest))) {
       throw invalid();
     }
   }
 
   public static String sha256(byte[] bytes) {
     try {
-      return "sha256:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+      return "sha256:"
+          + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     } catch (NoSuchAlgorithmException impossible) {
       throw new IllegalStateException("SHA-256 unavailable", impossible);
     }

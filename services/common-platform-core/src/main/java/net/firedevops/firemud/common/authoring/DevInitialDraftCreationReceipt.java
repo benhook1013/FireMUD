@@ -13,13 +13,22 @@ public record DevInitialDraftCreationReceipt(
     TargetProof target,
     UUID genesisReceiptId,
     String reviewedBaseDigest,
-    String originalGrantDigest, AuthoredWorldSourceEvidence source, UUID worldIntakeRequestId) {
-  public DevInitialDraftCreationReceipt(DevInitialDraftCreationRequest request, TargetProof target,
-      UUID genesisReceiptId, String reviewedBaseDigest, String originalGrantDigest) {
+    String originalGrantDigest,
+    AuthoredWorldSourceEvidence source,
+    UUID worldIntakeRequestId) {
+  public DevInitialDraftCreationReceipt(
+      DevInitialDraftCreationRequest request,
+      TargetProof target,
+      UUID genesisReceiptId,
+      String reviewedBaseDigest,
+      String originalGrantDigest) {
     this(request, target, genesisReceiptId, reviewedBaseDigest, originalGrantDigest, null, null);
   }
 
-  public int schemaVersion() { return request.schemaVersion(); }
+  public int schemaVersion() {
+    return request.schemaVersion();
+  }
+
   public DevInitialDraftCreationReceipt {
     Objects.requireNonNull(request);
     Objects.requireNonNull(target);
@@ -59,24 +68,42 @@ public record DevInitialDraftCreationReceipt(
 
   public byte[] canonicalBytes() {
     var out = new ByteArrayOutputStream();
-    DraftAuthorizationFenceBinding.frame(out, "dev-initial-draft-creation-receipt/v" + schemaVersion());
+    DraftAuthorizationFenceBinding.frame(
+        out, "dev-initial-draft-creation-receipt/v" + schemaVersion());
     DraftAuthorizationFenceBinding.frame(out, request.canonicalBytes());
-    for (String value : new String[] {
-        target.canonicalTenantId().toString(), target.canonicalVersionId().toString(),
-        Long.toString(target.gameDesignVersionRowId()), target.gameDesignVersionTenantKey(),
-        Long.toString(target.sourceGameRowId()), target.sourceGameTenantKey(),
-        target.sourceProvenanceKind(), genesisReceiptId.toString(), reviewedBaseDigest,
-        originalGrantDigest}) {
+    for (String value :
+        new String[] {
+          target.canonicalTenantId().toString(),
+          target.canonicalVersionId().toString(),
+          Long.toString(target.gameDesignVersionRowId()),
+          target.gameDesignVersionTenantKey(),
+          Long.toString(target.sourceGameRowId()),
+          target.sourceGameTenantKey(),
+          target.sourceProvenanceKind(),
+          genesisReceiptId.toString(),
+          reviewedBaseDigest,
+          originalGrantDigest
+        }) {
       DraftAuthorizationFenceBinding.frame(out, value);
     }
     if (schemaVersion() == 2) {
-      for (String value : new String[] {
-          Integer.toString(source.schemaVersion()), source.targetNamespace(),
-          source.registrationRequestId().toString(), source.operationId().toString(),
-          source.requestDigest(), source.canonicalTenantId().toString(), source.tenantSlug(),
-          source.worldSlug(), source.worldDisplayName(), Long.toString(source.sourceGameRowId()),
-          source.sourceGameTenantKey(), source.provenanceKind(), source.evidenceDigest(),
-          worldIntakeRequestId.toString()}) {
+      for (String value :
+          new String[] {
+            Integer.toString(source.schemaVersion()),
+            source.targetNamespace(),
+            source.registrationRequestId().toString(),
+            source.operationId().toString(),
+            source.requestDigest(),
+            source.canonicalTenantId().toString(),
+            source.tenantSlug(),
+            source.worldSlug(),
+            source.worldDisplayName(),
+            Long.toString(source.sourceGameRowId()),
+            source.sourceGameTenantKey(),
+            source.provenanceKind(),
+            source.evidenceDigest(),
+            worldIntakeRequestId.toString()
+          }) {
         DraftAuthorizationFenceBinding.frame(out, value);
       }
     }
