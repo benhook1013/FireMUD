@@ -2276,9 +2276,11 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             patch.object(self.scope_module, "delete_completed_smoke_scope"),
             patch.object(self.scope_module, "verify_smoke_scope_disposed", side_effect=disposed),
         ):
-            finish(Path("/fixture"), self.scope, Mock(), Mock())
+            cleanup = Mock()
+            cleanup.handoff.side_effect = lambda: events.append("handoff")
+            finish(Path("/fixture"), self.scope, Mock(), Mock(), cleanup=cleanup)
 
-        expected = ["WORLDS", "OPEN", "held-clients", "authenticated-cleanup"]
+        expected = ["WORLDS", "handoff", "OPEN", "held-clients", "authenticated-cleanup"]
         if outcome == "empty":
             expected.append("diagnostic-success")
         if outcome == "upstream-refusal":

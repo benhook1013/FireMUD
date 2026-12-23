@@ -629,15 +629,49 @@ def pinned_postgres_source(compose):
     return candidates[0]
 
 
-def stage_installed_postgres(repo, scope, backing, install_postgres):
-    """Dispose a failed staging scope only while this runner is its sole owner."""
-    try:
-        postgres_source = pinned_postgres_source((repo / "docker/docker-compose.yml").read_text())
-        postgres_tag = f"{scope.name}-postgres:pinned"
-        return install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
-    except Exception as staging_error:
-        # Synchronous setup is still before any World workload can start.
-        # This is not a recovery path and does not produce authenticated receipts.
+def retain_pre_open_logs(scope, *, budget_seconds=60):
+    """Keep bounded Pod evidence in the private run directory before its cluster is deleted."""
+    deadline = time.monotonic() + budget_seconds
+
+    def read(*command):
+        return subprocess.run(
+            scope.kubectl(*command), check=False, timeout=max(0.1, min(12, deadline - time.monotonic())),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        ).stdout
+
+    # Raw messages can contain run-owned credentials: never print them.
+    descriptor = os.open(scope.root / "pre-open-pod-logs.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as retained:
+        retained.write(read("get", "pods", "-o", "wide"))
+        for pod in read("get", "pods", "-o", "name").decode().splitlines():
+            for history in ((), ("--previous",)):
+                retained.write(f"\n== {pod} {' '.join(history)}\n".encode())
+                retained.write(read("logs", pod, "--all-containers", "--tail=2000", "--limit-bytes=1048576", *history))
+
+
+class PreOpenCleanup:
+    """Dispose only the exact runner-owned scope before the World hold can publish."""
+
+    def __init__(self, scope):
+        self.scope = scope
+        self.backing = None
+        self.handed_off = False
+
+    def __enter__(self):
+        return self
+
+    def handoff(self):
+        # The hold may publish even if its call fails. Never infer sole ownership
+        # from absent receipts after this boundary.
+        self.handed_off = True
+
+    def __exit__(self, _type, failure, _traceback):
+        if failure is None or self.handed_off:
+            return
+        try:
+            retain_pre_open_logs(self.scope)
+        except Exception as log_error:  # noqa: BLE001 - missing logs must not leave the cluster running
+            failure.add_note(f"Pre-OPEN Pod logs could not be fully retained ({type(log_error).__name__}).")
         try:
             from kind_smoke_scope import (
                 capture_cleanup_volume,
@@ -645,24 +679,24 @@ def stage_installed_postgres(repo, scope, backing, install_postgres):
                 verify_smoke_scope_disposed,
             )
 
-            backing.check_scope()
-            owner = {"cluster": scope.name, "node": scope.node, "containerId": scope.container_id}
+            if self.backing is not None:
+                self.backing.check_scope()
+            owner = {"cluster": self.scope.name, "node": self.scope.node, "containerId": self.scope.container_id}
+            # If backing construction failed, the returned scope still pins the
+            # native node. Capture independently checks that exact node and volume.
             volume = capture_cleanup_volume(owner)
             delete_completed_smoke_scope(owner, volume)
             verify_smoke_scope_disposed(owner, volume)
-        except (
-            ImportError,
-            LookupError,
-            OSError,
-            RuntimeError,
-            TypeError,
-            ValueError,
-            subprocess.SubprocessError,
-        ) as cleanup_error:
-            staging_error.add_note(f"Pre-OPEN fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
+        except Exception as cleanup_error:  # noqa: BLE001 - retain the original qualification failure
+            failure.add_note(f"Pre-OPEN fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
         else:
-            staging_error.add_note("The runner-owned fixture was disposed before World startup.")
-        raise
+            failure.add_note("The runner-owned fixture was disposed before World owner hold.")
+
+
+def stage_installed_postgres(repo, scope, backing, install_postgres):
+    postgres_source = pinned_postgres_source((repo / "docker/docker-compose.yml").read_text())
+    postgres_tag = f"{scope.name}-postgres:pinned"
+    return install_postgres(backing, image_tag=postgres_tag, image_id=local_backing_image(postgres_source, postgres_tag))
 
 
 def install_smoke_storage(scope, backing, head, *, image_tag, image_id, include_game_logic=False):
@@ -732,123 +766,127 @@ def qualify_installed_smoke(repo, root, kind, node_image, tag, head):
 
         installed_account_capacity_policy(os.environ)
     scope = create_installed_smoke_scope(root, kind, node_image)
-    anchor = subprocess.check_output(scope.kubectl("get", "namespace", "kube-system", "-o", "json"), timeout=12)
-    backing = KindBacking(
-        repo,
-        root,
-        cluster=scope.name,
-        cluster_uid=json.loads(anchor)["metadata"]["uid"],
-        namespace_uid=scope.namespace_uid,
-        node_uid=scope.node_uid,
-        docker_node_id=scope.container_id,
-    )
-    install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
-    storage = partial(install_smoke_storage, scope, head=head, include_game_logic=include_game_logic)
-    redis_installation = stage_installed_postgres(repo, scope, backing, storage)
+    with PreOpenCleanup(scope) as cleanup:
+        anchor = subprocess.check_output(scope.kubectl("get", "namespace", "kube-system", "-o", "json"), timeout=12)
+        backing = KindBacking(
+            repo,
+            root,
+            cluster=scope.name,
+            cluster_uid=json.loads(anchor)["metadata"]["uid"],
+            namespace_uid=scope.namespace_uid,
+            node_uid=scope.node_uid,
+            docker_node_id=scope.container_id,
+        )
+        cleanup.backing = backing
+        install_world_backing(scope=backing, world_hold=root / "world-hold", coordination_hold=root / "coordination-hold")
+        storage = partial(install_smoke_storage, scope, head=head, include_game_logic=include_game_logic)
+        redis_installation = stage_installed_postgres(repo, scope, backing, storage)
 
-    migrate_first_open_owners(repo, root)
-    migrate_observer_owners(repo, root)
-    if include_game_logic:
-        migrate_game_logic_owner(repo, root)
-    provision_restricted_first_open_role(backing)
-    enable_held_login_storage(backing, positive_join=final_admission)
-    provision_first_open_lifecycle_role(backing)
-    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
-        from kind_installed_issuer_storage import provision_issuer_storage
+        migrate_first_open_owners(repo, root)
+        migrate_observer_owners(repo, root)
+        if include_game_logic:
+            migrate_game_logic_owner(repo, root)
+        provision_restricted_first_open_role(backing)
+        enable_held_login_storage(backing, positive_join=final_admission)
+        provision_first_open_lifecycle_role(backing)
+        if os.environ.get("FIREMUD_SMOKE_INSTALLED_ISSUER_BOOTSTRAP") == "true":
+            from kind_installed_issuer_storage import provision_issuer_storage
 
-        provision_issuer_storage(backing)
-    if os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true":
-        from kind_installed_initial_account_storage import provision_initial_account_storage
+            provision_issuer_storage(backing)
+        if os.environ.get("FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER") == "true":
+            from kind_installed_initial_account_storage import provision_initial_account_storage
 
-        provision_initial_account_storage(backing)
-    if os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL") == "true":
-        from kind_installed_original_new_storage import provision_original_new_storage
+            provision_initial_account_storage(backing)
+        if os.environ.get("FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL") == "true":
+            from kind_installed_original_new_storage import provision_original_new_storage
 
-        provision_original_new_storage(backing)
-    if final_admission:
-        from kind_installed_final_admission_storage import provision_final_admission_storage
+            provision_original_new_storage(backing)
+        if final_admission:
+            from kind_installed_final_admission_storage import provision_final_admission_storage
 
-        provision_final_admission_storage(backing)
-    stage_script(repo, root, "kind_smoke_owner_inputs.py", receipt="owner-inputs-receipt.json")
-    (root / "catalog-request").write_text(__import__("uuid").uuid4().hex + "\n")
-    images = {}
-    workloads = (*WORKLOADS, "game-logic-service") if include_game_logic else WORKLOADS
-    for service in workloads:
-        pin = install_smoke_image(scope, runtime_image_tag(tag, service), head)
-        key = {"world-management-service": "world", "game-session-service": "game-session"}.get(service, service)
-        (root / key).mkdir(mode=0o700, exist_ok=True)
-        write_json(root / key / "coherent-image-pin.json", pin)
-        images[service] = pin
-    install_materializer(repo, scope, head, install_smoke_image)
+            provision_final_admission_storage(backing)
+        stage_script(repo, root, "kind_smoke_owner_inputs.py", receipt="owner-inputs-receipt.json")
+        (root / "catalog-request").write_text(__import__("uuid").uuid4().hex + "\n")
+        images = {}
+        workloads = (*WORKLOADS, "game-logic-service") if include_game_logic else WORKLOADS
+        for service in workloads:
+            pin = install_smoke_image(scope, runtime_image_tag(tag, service), head)
+            key = {"world-management-service": "world", "game-session-service": "game-session"}.get(service, service)
+            (root / key).mkdir(mode=0o700, exist_ok=True)
+            write_json(root / key / "coherent-image-pin.json", pin)
+            images[service] = pin
+        install_materializer(repo, scope, head, install_smoke_image)
 
-    stage_game_design(repo, root, head)
-    require_installed_game_design_ready(scope)
-    wait_for(
-        lambda: (
-            subprocess.run(
-                (*backing.dock, "test", "-s", "/var/lib/firemud-fixture/dev/authored-world-source/source-receipt.json"),
-                check=False,
-                timeout=8,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            ).returncode
-            == 0
-        ),
-        45,
-        "the authentic authored World receipt",
-    )
-    world = stage_world(repo, root, head)
-    stage_catalog_observers(repo, root, head)
-    if include_game_logic:
-        stage_game_logic(backing, head)
-    require_installed_world_ready(scope, world)
-    install_held_ingress(repo, scope, backing, images)
-    stage_script(repo, root, "kind_smoke_receivers.py", "apply")
-    staged = {}
-    for workload in ("account-service", "game-session-service"):
-        stage = InitialReceiverStage(workload)
-        stage_deadline = time.monotonic() + _POD_BUDGET
-        deployment, pod = wait_for(
-            lambda workload=workload, stage=stage, deadline=stage_deadline: initial_receiver_observation(
-                scope, workload, stage, deadline,
+        stage_game_design(repo, root, head)
+        require_installed_game_design_ready(scope)
+        wait_for(
+            lambda: (
+                subprocess.run(
+                    (*backing.dock, "test", "-s", "/var/lib/firemud-fixture/dev/authored-world-source/source-receipt.json"),
+                    check=False,
+                    timeout=8,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                == 0
             ),
-            _POD_BUDGET,
-            f"the staged {workload} receiver",
+            45,
+            "the authentic authored World receipt",
         )
-        staged[workload] = receiver_staging_pin(deployment, pod, workload)
-    stage_script(repo, root, "kind_smoke_receivers.py", "qualify", json.dumps(staged))
-    pods_ready(scope, "deployment/account-service")
-    stage_script(repo, root, "kind_smoke_receivers.py", "materializer")
+        world = stage_world(repo, root, head)
+        stage_catalog_observers(repo, root, head)
+        if include_game_logic:
+            stage_game_logic(backing, head)
+        require_installed_world_ready(scope, world)
+        install_held_ingress(repo, scope, backing, images)
+        stage_script(repo, root, "kind_smoke_receivers.py", "apply")
+        staged = {}
+        for workload in ("account-service", "game-session-service"):
+            stage = InitialReceiverStage(workload)
+            stage_deadline = time.monotonic() + _POD_BUDGET
+            deployment, pod = wait_for(
+                lambda workload=workload, stage=stage, deadline=stage_deadline: initial_receiver_observation(
+                    scope, workload, stage, deadline,
+                ),
+                _POD_BUDGET,
+                f"the staged {workload} receiver",
+            )
+            staged[workload] = receiver_staging_pin(deployment, pod, workload)
+        stage_script(repo, root, "kind_smoke_receivers.py", "qualify", json.dumps(staged))
+        pods_ready(scope, "deployment/account-service")
+        stage_script(repo, root, "kind_smoke_receivers.py", "materializer")
 
-    def account_prepublished():
-        snapshot = subprocess.check_output(
-            scope.kubectl("get", "configmap", "jwt-jwks", "-o", "json"),
-            timeout=10,
+        def account_prepublished():
+            snapshot = subprocess.check_output(
+                scope.kubectl("get", "configmap", "jwt-jwks", "-o", "json"),
+                timeout=10,
+            )
+            return bool(json.loads(json.loads(snapshot)["data"]["jwks.json"])["keys"])
+
+        wait_for(account_prepublished, 90, "the real Account signer prepublication")
+        stage_script(repo, root, "kind_smoke_receivers.py", "release-game-session", seconds=575)
+        pods_ready(scope, "deployment/game-session-service")
+
+        def matured_plan():
+            try:
+                plan = capture_signer_plan(scope)
+            except subprocess.TimeoutExpired:
+                print("Installed signer plan read timed out; waiting for fresh owner evidence.", file=sys.stderr)
+                return False
+            return (
+                plan
+                and plan["validator_inventory_complete"]
+                and (plan["not_before_epoch_seconds"] <= time.time() < plan["expires_at_epoch_seconds"])
+            )
+
+        wait_for(matured_plan, 410, "Account's exact readiness plan and its cache-age interval")
+        stage_script(repo, root, "kind_smoke_receivers.py", "deliver", seconds=150)
+        finish_installed_smoke(
+            repo, scope, backing, redis_installation, cleanup=cleanup, include_game_logic=include_game_logic,
         )
-        return bool(json.loads(json.loads(snapshot)["data"]["jwks.json"])["keys"])
-
-    wait_for(account_prepublished, 90, "the real Account signer prepublication")
-    stage_script(repo, root, "kind_smoke_receivers.py", "release-game-session", seconds=575)
-    pods_ready(scope, "deployment/game-session-service")
-
-    def matured_plan():
-        try:
-            plan = capture_signer_plan(scope)
-        except subprocess.TimeoutExpired:
-            print("Installed signer plan read timed out; waiting for fresh owner evidence.", file=sys.stderr)
-            return False
-        return (
-            plan
-            and plan["validator_inventory_complete"]
-            and (plan["not_before_epoch_seconds"] <= time.time() < plan["expires_at_epoch_seconds"])
-        )
-
-    wait_for(matured_plan, 410, "Account's exact readiness plan and its cache-age interval")
-    stage_script(repo, root, "kind_smoke_receivers.py", "deliver", seconds=150)
-    finish_installed_smoke(repo, scope, backing, redis_installation, include_game_logic=include_game_logic)
 
 
-def finish_installed_smoke(repo, scope, backing, redis_installation, *, include_game_logic=False):
+def finish_installed_smoke(repo, scope, backing, redis_installation, *, cleanup, include_game_logic=False):
     from kind_coordination_tls import REDIS_PORT
     from kind_live_coordination_owner import build_coordination_owner
     from kind_login_coordination_hold import private_coordination_socket
@@ -934,6 +972,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation, *, include_
                     return prove_held_clients(scope, gateway, proxy, gs)
                 return prove_held_clients(scope, gateway, proxy, gs, serve_initial_account, serve_final_region)
 
+            cleanup.handoff()
             hold_installed_world(
                 repo,
                 root,

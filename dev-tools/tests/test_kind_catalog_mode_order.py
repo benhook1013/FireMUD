@@ -40,8 +40,9 @@ def has_call(statement, name, arg=None):
 class InstalledCatalogueModeOrderTest(unittest.TestCase):
     def test_staged_catalogue_mode_precedes_startup_marker_release(self):
         launcher = function(source("run_installed_smoke.py"), "qualify_installed_smoke")
-        qualify = statement_index(launcher.body, lambda stmt: has_call(stmt, "stage_script", "qualify"))
-        release = statement_index(launcher.body, lambda stmt: has_call(stmt, "stage_script", "release-game-session"))
+        (runner_owned,) = (statement for statement in launcher.body if isinstance(statement, ast.With))
+        qualify = statement_index(runner_owned.body, lambda stmt: has_call(stmt, "stage_script", "qualify"))
+        release = statement_index(runner_owned.body, lambda stmt: has_call(stmt, "stage_script", "release-game-session"))
         self.assertLess(qualify, release)
 
         receiver = source("kind_smoke_receivers.py")
