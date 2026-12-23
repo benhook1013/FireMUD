@@ -110,17 +110,16 @@ def read_installed_issuer_deployment(scope, owner, registry_digest):
     require(owner.issuer_ops_digest is not None, "Issuer ops policy has no verified observation")
     current = owner.read_verified_current()
     members = []
-    for name, redis_run_id in (
-        ("redis-coord", current.native.primary_run_id),
-        ("redis-coord-replica", current.native.replica_run_id),
-    ):
-        pin = owner.members[name]
+    pins = (owner.members["redis-coord"], owner.members["redis-coord-replica"])
+    run_ids = (current.native.primary_run_id, current.native.replica_run_id)
+    paths = [pin.backing_path + "/appendonlydir" for pin in pins]
+    rows = run(
+        scope.dock + ["stat", "-c", "%F:%d:%i:%u:%g", "--", *paths],
+        timeout=current_read_seconds(5),
+    ).splitlines()
+    for pin, redis_run_id, row in zip(pins, run_ids, rows, strict=True):
         device, inode = pin.backing_identity
-        aof_path = pin.backing_path + "/appendonlydir"
-        metadata = run(
-            scope.dock + ["stat", "-c", "%F:%d:%i:%u:%g", aof_path],
-            timeout=current_read_seconds(5),
-        ).strip().split(":")
+        metadata = row.split(":")
         require(len(metadata) == 5 and metadata[0] == "directory" and metadata[-2:] == ["999", "999"],
                 "The retained Redis AOF directory is not on the expected owner backing")
         members.append(IssuerStorageMember(

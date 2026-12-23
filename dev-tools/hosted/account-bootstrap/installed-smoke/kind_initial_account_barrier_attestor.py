@@ -184,6 +184,8 @@ class InstalledInitialAccountAttestor:
             reply = self._reply(challenge, stop_admission, mark)
             mark("RESPONSE_WRITE")
             connection.sendall(reply + b"\n")
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            print(f"Installed INITIAL Account attestor replied elapsed_ms={elapsed_ms}", flush=True)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, TimeoutExpired):
             # Close without attestation and report only the fixed stage, never owner inputs.
             stopped = time.monotonic()

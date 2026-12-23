@@ -342,7 +342,15 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         r"|Installed INITIAL Account observation transport failed reason="
         r"(?:REQUEST_EXPIRED|SOCKET_OPEN|SOCKET_METADATA|SOCKET_CONNECT|PEER_CREDENTIAL"
         r"|REQUEST_ENCODING|REQUEST_WRITE|RESPONSE_READ|RESPONSE_EOF|RESPONSE_ENVELOPE)"
-        r"(?: deadlineExpired=(?:true|false))?)$"
+        r"(?: deadlineExpired=(?:true|false))?"
+        r"|Installed fixture initial Account barrier was refused reason="
+        r"(?:ORIGINAL_ATTEMPT_MISMATCH|INITIAL_TARGET_ABSENT|SOURCE_CONTROL_UNAVAILABLE"
+        r"|TARGET_NEVER_DISPATCHED|REMOTE_OUTCOME_UNCERTAIN|PHYSICAL_VALUE_MISSING_OR_CONFLICTING"
+        r"|PROTECTED_OBSERVATION_UNAVAILABLE|CURRENT_CONTROL_CHANGED))$"
+    )
+    create_failure = re.compile(
+        r"Initial Account OPEN create attempt did not complete originalRequestId=[0-9a-f-]{36}"
+        r" initializerId=[0-9a-f-]{36} failureType=([A-Za-z][A-Za-z0-9_.$]{0,127})$"
     )
     def read_diagnostic_pod():
         try:
@@ -359,9 +367,14 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         )
         if read_diagnostic_pod() != gs:
             return
-        matches = [match[0] for line in logs.splitlines() if (match := signature.search(line))]
-        for match in matches[-4:]:
-            print(match, file=sys.stderr)
+        matches = []
+        for line in logs.splitlines():
+            if match := signature.search(line):
+                matches.append(match[0])
+            elif match := create_failure.search(line):
+                matches.append(f"Installed fixture initial Account OPEN create failureType={match[1]}")
+        for diagnostic in matches[-4:]:
+            print(diagnostic, file=sys.stderr)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         print("Installed fixture command diagnostics unavailable.", file=sys.stderr)
 

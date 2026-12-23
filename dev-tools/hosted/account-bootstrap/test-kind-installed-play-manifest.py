@@ -2407,18 +2407,29 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
             "Installed INITIAL Account observation transport failed reason=RESPONSE_EOF "
             "deadlineExpired=false"
         )
+        refusal = "Installed fixture initial Account barrier was refused reason=PROTECTED_OBSERVATION_UNAVAILABLE"
+        create_failure = (
+            "Initial Account OPEN create attempt did not complete"
+            " originalRequestId=11111111-1111-1111-1111-111111111111"
+            " initializerId=22222222-2222-2222-2222-222222222222 failureType=java.lang.IllegalStateException"
+        )
+        create_diagnostic = "Installed fixture initial Account OPEN create failureType=java.lang.IllegalStateException"
         with (
             patch.object(scope_module.RetainedPod, "read", return_value=pod) as read,
             patch.object(subprocess, "check_output", return_value=(
                 f"private test text\nWARN {diagnostic}\nWARN {observation}\n"
-                f"WARN {observation} private suffix\n"
+                f"WARN {observation} private suffix\nWARN {refusal}\n"
+                f"WARN {refusal} private suffix\nWARN {create_failure}\n"
             )),
             patch("builtins.print") as output,
         ):
             runner["report_installed_fixture_command_failure"](scope, pod, lambda value: value)
 
         self.assertEqual(read.call_count, 2)
-        self.assertEqual([record.args[0] for record in output.call_args_list], [diagnostic, observation])
+        self.assertEqual(
+            [record.args[0] for record in output.call_args_list],
+            [diagnostic, observation, refusal, create_diagnostic],
+        )
 
 
     def test_malformed_diagnostic_pod_does_not_mask_the_original_command_failure(self):

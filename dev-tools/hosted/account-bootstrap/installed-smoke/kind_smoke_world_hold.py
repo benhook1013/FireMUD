@@ -627,8 +627,12 @@ def hold_installed_world(
         assert local[0].st_uid == local[1].st_uid == os.getuid()
         args = ["stat", "-c", "%d:%i:%u:%a", "--"]
         world_exec = kube + ["exec", "world-management-service", "--"]
-        node_rows = invoke(node_exec + args + [node_path, f"{node_path}/{socket}"]).splitlines()
-        pod_rows = invoke(world_exec + args + [WORLD_SOCKET_DIR, f"{WORLD_SOCKET_DIR}/{socket}"]).splitlines()
+        observed = parallel_current_reads(
+            node=lambda: invoke(node_exec + args + [node_path, f"{node_path}/{socket}"]).splitlines(),
+            pod=lambda: invoke(world_exec + args + [WORLD_SOCKET_DIR, f"{WORLD_SOCKET_DIR}/{socket}"]).splitlines(),
+            uid=lambda: int(invoke(world_exec + ["id", "-u"]).strip()),
+        )
+        node_rows, pod_rows = observed["node"], observed["pod"]
         assert node_rows == pod_rows
         quantities = []
         for row, original in zip(node_rows, local, strict=True):
@@ -636,8 +640,9 @@ def hold_installed_world(
             assert (int(ino), int(uid)) == (original.st_ino, os.getuid())
             quantities.append(((int(dev), int(ino)), int(mode, 8)))
         [(directory, directory_mode), (socket_identity, socket_mode)] = quantities
-        uid = int(invoke(world_exec + ["id", "-u"]).strip())
-        return OwnerSocketWitness(node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, uid)
+        return OwnerSocketWitness(
+            node_uid, directory, socket_identity, os.getuid(), directory_mode, socket_mode, observed["uid"],
+        )
 
     def pg(owner, statement, fields, *, restricted=False, read_only=True, deadline=None):
         if deadline is not None:
@@ -752,8 +757,15 @@ def hold_installed_world(
                     return _read_current_resource_list(kube, resources)
                 return read(*resources)
 
-            observed = tuple(read_fence_object(item) for item in fence)
-            verify_fence(fence, observed, *fence_identities, fence_probe(fence[0], current_scope=current_scope))
+            policy, binding = fence
+            observed = parallel_current_reads(
+                policy=lambda: read_fence_object(policy),
+                binding=lambda: read_fence_object(binding),
+                denied=lambda: fence_probe(policy, current_scope=current_scope),
+            )
+            verify_fence(
+                fence, (observed["policy"], observed["binding"]), *fence_identities, observed["denied"],
+            )
 
         check_fence()
         observed = actual_objects()

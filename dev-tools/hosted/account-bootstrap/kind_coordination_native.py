@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from kind_coordination_live_readback import LiveRedisState, RetainedAofReceipt, expected_installed_configuration
 from kind_coordination_ops_policy import OPS_PRINCIPAL, AclDecision, verify_held_ops_acl
 from kind_coordination_tls import OWNER_PRINCIPAL, PRIMARY_HOST, REPLICA_HOST, CoordinationTransport, OwnerProbeInput
-from kind_serial_hold import bound_post_open_socket, post_open_read_deadline, post_open_read_seconds
+from kind_serial_hold import bound_post_open_socket, parallel_current_reads, post_open_read_deadline, post_open_read_seconds
 
 _MAX_REPLY = 64 * 1024
 
@@ -310,12 +310,17 @@ class CoordinationNativeProbe:
         )
 
     def read_current(self) -> LiveRedisState:
-        with self._connected(PRIMARY_HOST) as (connection, stream, primary_cert):
-            primary = _read_info(connection, stream)
-            primary_config = _read_configuration(connection, stream) if self.transport.installed_issuer_bootstrap else ()
-        with self._connected(REPLICA_HOST) as (connection, stream, replica_cert):
-            replica = _read_info(connection, stream)
-            replica_config = _read_configuration(connection, stream) if self.transport.installed_issuer_bootstrap else ()
+        def observe(host):
+            with self._connected(host) as (connection, stream, cert):
+                info = _read_info(connection, stream)
+                config = _read_configuration(connection, stream) if self.transport.installed_issuer_bootstrap else ()
+                return info, cert, config
+
+        snapshots = parallel_current_reads(
+            primary=lambda: observe(PRIMARY_HOST), replica=lambda: observe(REPLICA_HOST),
+        )
+        primary, primary_cert, primary_config = snapshots["primary"]
+        replica, replica_cert, replica_config = snapshots["replica"]
         try:
             connected_replicas = int(primary["connected_slaves"])
             follower = dict(field.split("=", 1) for field in primary["slave0"].split(","))
