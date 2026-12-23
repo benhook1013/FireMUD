@@ -86,3 +86,14 @@
       grant rights or change the terms.
     declared_license_mapping:
       Gatling Highcharts: LicenseRef-Gatling-Highcharts-3.16.0
+- id: Maven:io.gatling.highcharts:gatling-charts-highcharts:3.17.0
+  curations:
+    comment: >-
+      The exact published 3.17.0 JAR (SHA-256
+      0bc0197590d0413fa49c7c015f2c6114e16c0f10af6acd0e36ac2fd9d67bdbae)
+      contains the byte-identical META-INF/LICENSE (SHA-256
+      cadfc4af543cb6702bbf3aeedbf896c372b923f6ce7bf4d5e79cc40feb3c9681).
+      Reuse the verbatim existing LicenseRef text. This metadata does not
+      grant rights or change the terms.
+    declared_license_mapping:
+      Gatling Highcharts: LicenseRef-Gatling-Highcharts-3.16.0

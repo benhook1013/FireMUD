@@ -461,16 +461,6 @@
       ]
     },
     {
-      "description": "Hold Gatling below 3.17 until the user approves the Highcharts licence exception (FireController job job_fd62ececdac7027dde12b59dbb8bedd4)",
-      "matchManagers": [
-        "gradle"
-      ],
-      "matchPackageNames": [
-        "/^io\\.gatling[.:]/"
-      ],
-      "allowedVersions": "<3.17.0"
-    },
-    {
       "description": "Hold the BSR protocolbuffers/java plugin on v36 until it moves together with protobuf-java; v37 generates code the 4.36 runtime cannot compile (FireController job job_fa17245e9a6d27e07dafec843703fcd9)",
       "matchPackageNames": [
         "buf.build/protocolbuffers/java"
