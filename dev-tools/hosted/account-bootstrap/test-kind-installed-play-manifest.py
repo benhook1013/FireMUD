@@ -2692,6 +2692,40 @@ class NativeWorldListReadTest(unittest.TestCase):
                 connection.close.assert_called_once()
         context.wrap_socket.assert_called_with(raw, server_hostname="127.0.0.1", do_handshake_on_connect=False)
 
+    def test_coordination_reads_every_exact_native_resource_in_one_group(self):
+        import kind_live_coordination_owner as native
+
+        def member(name):
+            return Mock(secret_name=f"{name}-tls", claim_name=f"{name}-data",
+                        claim=Mock(volume_name=f"{name}-volume"))
+
+        api = object()
+        members = (member("primary"), member("replica"))
+        dev = "/api/v1/namespaces/dev"
+        policies = "/apis/admissionregistration.k8s.io/v1"
+        paths = (
+            "/api/v1/namespaces/kube-system", dev, "/api/v1/nodes/fixture-node",
+            f"{dev}/pods", "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices",
+            f"{dev}/services/redis-coord", f"{policies}/validatingadmissionpolicies/fixture-fence",
+            f"{policies}/validatingadmissionpolicybindings/fixture-fence",
+            f"{dev}/secrets/primary-tls", f"{dev}/secrets/replica-tls",
+            f"{dev}/persistentvolumeclaims/primary-data", f"{dev}/persistentvolumeclaims/replica-data",
+            "/api/v1/persistentvolumes/primary-volume", "/api/v1/persistentvolumes/replica-volume",
+        )
+        documents = tuple({"witness": path} for path in paths)
+        with patch.object(native, "read_current_kind_lists", return_value=documents) as read:
+            current = native._read_coordination_resources(api, "fixture-node", members, "fixture-fence")
+            read.assert_called_once_with(api, paths)
+            self.assertEqual(current["anchor"], documents[0])
+            self.assertEqual(current["endpoint_slices"], documents[4])
+            self.assertEqual(current["fence_binding"], documents[7])
+            self.assertEqual(current["secrets"], dict(zip(("primary-tls", "replica-tls"), documents[8:10], strict=True)))
+            self.assertEqual(current["claims"]["replica-data"], documents[11])
+            self.assertEqual(current["volumes"]["primary-volume"], documents[12])
+            read.return_value = documents[:-1]
+            with self.assertRaises(ValueError):
+                native._read_coordination_resources(api, "fixture-node", members, "fixture-fence")
+
     def test_expired_current_deadline_refuses_before_connect(self):
         import kind_live_coordination_owner as native
         import kind_serial_hold

@@ -8,11 +8,10 @@ import time
 from base64 import b64decode
 from contextlib import contextmanager
 from dataclasses import replace
-from functools import partial
 from hashlib import sha256
 from tempfile import NamedTemporaryFile
 from threading import Timer
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
 from kind_native_backing import require, run, write_private
@@ -93,7 +92,7 @@ def _bound_api_read(connection, deadline):
 
 
 def read_current_kind_lists(client, paths):
-    """Read one group of fixed list paths over one authenticated Kind connection."""
+    """Read one group of fixed resource and list paths over one authenticated Kind connection."""
     port, context = client
     host = "127.0.0.1"
     group_deadline = time.monotonic() + current_read_seconds(15)
@@ -127,6 +126,42 @@ def read_current_kind_lists(client, paths):
     finally:
         connection.close()
     return tuple(documents)
+
+
+def _read_coordination_resources(api, node, members, fence):
+    core = "/api/v1"
+    dev = f"{core}/namespaces/dev"
+    policy = "/apis/admissionregistration.k8s.io/v1"
+    selectors = {
+        "anchor": f"{core}/namespaces/kube-system",
+        "namespace": dev,
+        "node": f"{core}/nodes/{quote(node, safe='')}",
+        "pods": f"{dev}/pods",
+        "endpoint_slices": "/apis/discovery.k8s.io/v1/namespaces/dev/endpointslices",
+        "primary_service": f"{dev}/services/redis-coord",
+        "fence_policy": f"{policy}/validatingadmissionpolicies/{quote(fence, safe='')}",
+        "fence_binding": f"{policy}/validatingadmissionpolicybindings/{quote(fence, safe='')}",
+    }
+    grouped = {
+        "secrets": {
+            pin.secret_name: f"{dev}/secrets/{quote(pin.secret_name, safe='')}" for pin in members
+        },
+        "claims": {
+            pin.claim_name: f"{dev}/persistentvolumeclaims/{quote(pin.claim_name, safe='')}"
+            for pin in members
+        },
+        "volumes": {
+            pin.claim.volume_name: f"{core}/persistentvolumes/{quote(pin.claim.volume_name, safe='')}"
+            for pin in members
+        },
+    }
+    paths = (*selectors.values(), *(path for group in grouped.values() for path in group.values()))
+    responses = dict(zip(paths, read_current_kind_lists(api, paths), strict=True))
+    current = {name: responses[path] for name, path in selectors.items()}
+    current.update({
+        name: {key: responses[path] for key, path in group.items()} for name, group in grouped.items()
+    })
+    return current
 
 
 def _dry_run(client, probe):
@@ -277,28 +312,18 @@ def build_coordination_owner(
 
     def read_current(challenge):
         # The owner invokes held immediately before and after this private readback.
-        get = partial(scope.get, cap_timeout=current_read_seconds)
-        get_list = partial(scope.get_list, cap_timeout=current_read_seconds)
         observed = parallel_current_reads(
-            anchor=lambda: get("namespace", "kube-system"),
-            namespace=lambda: get("namespace", "dev"),
-            node=lambda: get("node", scope.node),
-            pods=lambda: get_list("pods"),
-            endpoint_slices=lambda: get_list("endpointslices"),
-            primary_service=lambda: get("service", "redis-coord"),
-            secrets=lambda: {pin.secret_name: get("secret", pin.secret_name) for pin in members.values()},
-            claims=lambda: {pin.claim_name: get("pvc", pin.claim_name) for pin in members.values()},
-            volumes=lambda: {pin.claim.volume_name: get("pv", pin.claim.volume_name) for pin in members.values()},
-            fence_policy=lambda: get("validatingadmissionpolicy", fence_name),
-            fence_binding=lambda: get("validatingadmissionpolicybinding", fence_name),
+            resources=lambda: _read_coordination_resources(api, scope.node, members.values(), fence_name),
             fence_denial=lambda: _dry_run(api, probe),
             native=native.read_current,
         )
-        anchor = observed.pop("anchor")
+        resources = observed.pop("resources")
+        anchor = resources.pop("anchor")
         return CoordinationReadback(
             challenge,
             dispatch_epoch,
             UUID(anchor["metadata"]["uid"]),
+            **resources,
             **observed,
         )
 
