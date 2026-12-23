@@ -7,6 +7,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -75,6 +76,8 @@ class VersionServiceImplTest {
   private static final String PUBLISH_REQUEST_ID = "publish-request-1";
   private static final String PARTICIPANT_DEPENDENCY_FAILURE_CODE =
       "PARTICIPANT_DEPENDENCY_UNAVAILABLE";
+  private static final String LIVE_ABILITY_DIGEST = "sha256:" + "b".repeat(64);
+  private static final String REQUESTED_ABILITY_DIGEST = "sha256:" + "c".repeat(64);
   private static final String MANIFEST_HASH = "sha256:" + "a".repeat(64);
   private static final UUID CANONICAL_TENANT_ID =
       UUID.fromString("12345678-1234-4234-8234-123456789abc");
@@ -1403,23 +1406,26 @@ class VersionServiceImplTest {
         .assertGatePassed(any(VersionDto.class), any(List.class));
   }
 
-  @Test
-  void publishPluginVersionRequiresPublishedBaseVersionAbilityDigestMatch() {
+  @ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+  void publishPluginVersionRequiresPublishedBaseVersionAbilityDigestMatch(
+      boolean hasOwnerEvidence) {
     Version version = new Version();
     version.setId(7L);
     version.setTenantId("tenant-1");
     when(versionRepository.findByTenantIdAndId("tenant-1", 7L)).thenReturn(Optional.of(version));
     PublishedPluginVersion uploaded = uploadedPluginVersion("tenant-1", "plugin-1", "plugin-v1");
-    uploaded.setAbilitySchemaDigest("digest-requested");
+    uploaded.setAbilitySchemaDigest(REQUESTED_ABILITY_DIGEST);
     when(publishedPluginVersionRepository.findByTenantIdAndPluginIdAndPluginVersionId(
             "tenant-1", "plugin-1", "plugin-v1"))
         .thenReturn(Optional.of(uploaded));
     when(pluginBundleStorageService.loadPluginBundle("tenant-1", "plugin-1", "plugin-v1"))
         .thenReturn(new byte[] {1, 2, 3});
     when(pluginBundleIntakeService.parseAndVerify(any()))
-        .thenReturn(parsedPluginBundle("plugin-1", "plugin-v1", 7L, "digest-requested"));
+        .thenReturn(parsedPluginBundle("plugin-1", "plugin-v1", 7L, REQUESTED_ABILITY_DIGEST));
     when(publishedReleaseBundleService.getPublishedReleaseBundle("tenant-1", 7L))
-        .thenReturn(publishedReleaseBundle("tenant-1", 7L, "digest-live"));
+        .thenReturn(
+            publishedReleaseBundle("tenant-1", 7L, hasOwnerEvidence ? LIVE_ABILITY_DIGEST : null));
 
     IllegalArgumentException thrown =
         assertThrows(
@@ -1430,7 +1436,7 @@ class VersionServiceImplTest {
                     "plugin-1",
                     "plugin-v1",
                     7L,
-                    "digest-requested",
+                    REQUESTED_ABILITY_DIGEST,
                     "bundle-1",
                     1,
                     null,
@@ -1440,7 +1446,11 @@ class VersionServiceImplTest {
                     "ALLOWED",
                     "notes"));
 
-    assertTrue(thrown.getMessage().contains("VALIDATION_FAILED_DESIGN"));
+    assertTrue(
+        thrown
+            .getMessage()
+            .contains(hasOwnerEvidence ? "VALIDATION_FAILED_DESIGN" : "lacks exact Game Logic"));
+    verify(pluginBundleStorageService, never()).exportPluginAssets(any(), any(), any(), any());
   }
 
   @Test
@@ -1462,7 +1472,7 @@ class VersionServiceImplTest {
                     "plugin-1",
                     "plugin-v1",
                     7L,
-                    "digest-live",
+                    LIVE_ABILITY_DIGEST,
                     "bundle-1",
                     1,
                     null,
@@ -1494,7 +1504,7 @@ class VersionServiceImplTest {
                     "plugin-1",
                     "plugin-v1",
                     7L,
-                    "digest-live",
+                    LIVE_ABILITY_DIGEST,
                     "bundle-1",
                     1,
                     null,
@@ -1519,9 +1529,9 @@ class VersionServiceImplTest {
     when(pluginBundleStorageService.loadPluginBundle("tenant-1", "plugin-1", "plugin-v1"))
         .thenReturn(new byte[] {1, 2, 3});
     when(pluginBundleIntakeService.parseAndVerify(any()))
-        .thenReturn(parsedPluginBundle("plugin-1", "plugin-v1", 7L, "digest-live"));
+        .thenReturn(parsedPluginBundle("plugin-1", "plugin-v1", 7L, LIVE_ABILITY_DIGEST));
     when(publishedReleaseBundleService.getPublishedReleaseBundle("tenant-1", 7L))
-        .thenReturn(publishedReleaseBundle("tenant-1", 7L, "digest-live"));
+        .thenReturn(publishedReleaseBundle("tenant-1", 7L, LIVE_ABILITY_DIGEST));
     when(pluginBundleStorageService.exportPluginAssets(
             org.mockito.ArgumentMatchers.eq("tenant-1"),
             any(ParsedPluginBundle.class),
@@ -1538,7 +1548,7 @@ class VersionServiceImplTest {
                     "plugin-1",
                     "plugin-v1",
                     7L,
-                    "digest-live",
+                    LIVE_ABILITY_DIGEST,
                     "bundle-1",
                     1,
                     "",
@@ -1552,61 +1562,130 @@ class VersionServiceImplTest {
   }
 
   @Test
-  void publishPluginVersionSupersedesOlderPublishedVersionsForSamePlugin() {
+  void uploadedBundleRetryLocksBeforeLookupAndCannotOverwritePublishedObject() {
+    var retained = uploadedPluginVersion("tenant-1", "plugin-1", "plugin-v1");
+    retained.setPublicationState(VersionLifecycleState.PUBLISHED);
+    when(pluginBundleIntakeService.parseAndVerify(any()))
+        .thenReturn(parsedPluginBundle("plugin-1", "plugin-v1", 7L, LIVE_ABILITY_DIGEST));
+    when(publishedPluginVersionRepository.findByTenantIdAndPluginIdAndPluginVersionId(
+            "tenant-1", "plugin-1", "plugin-v1"))
+        .thenReturn(Optional.of(retained));
+    assertEquals(
+        VersionLifecycleState.PUBLISHED,
+        service.uploadPluginBundle("tenant-1", new byte[] {1}, "notes").publicationState());
+    var order = org.mockito.Mockito.inOrder(publishedPluginVersionRepository);
+    order.verify(publishedPluginVersionRepository).lockPublication("tenant-1", "plugin-1");
+    order
+        .verify(publishedPluginVersionRepository)
+        .findByTenantIdAndPluginIdAndPluginVersionId("tenant-1", "plugin-1", "plugin-v1");
+    retained.setBundleDigest("different-original-digest");
+    var refused =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> service.uploadPluginBundle("tenant-1", new byte[] {1}, "notes"));
+    assertTrue(refused.getMessage().startsWith("PLUGIN_VERSION_IMMUTABLE:"));
+    assertEquals(VersionLifecycleState.PUBLISHED, retained.getPublicationState());
+    verify(publishedPluginVersionRepository, times(2)).lockPublication("tenant-1", "plugin-1");
+    org.mockito.Mockito.verifyNoInteractions(pluginBundleStorageService);
+    verify(publishedPluginVersionRepository, never()).save(any());
+    verify(pluginVersionStatusEventRepository, never()).save(any());
+  }
+
+  @Test
+  void replacementPublicationIsHeldBeforeAnyExportOrPredecessorMutation() {
+    PublishedPluginVersion uploaded = uploadedPluginVersion("tenant-1", "plugin-1", "plugin-v2");
+    uploaded.setId(15L);
+    PublishedPluginVersion predecessor = uploadedPluginVersion("tenant-1", "plugin-1", "plugin-v1");
+    predecessor.setId(14L);
+    predecessor.setPublicationState(VersionLifecycleState.PUBLISHED);
+    when(publishedPluginVersionRepository.findByTenantIdAndPluginIdAndPluginVersionId(
+            "tenant-1", "plugin-1", "plugin-v2"))
+        .thenReturn(Optional.of(uploaded));
+    when(publishedPluginVersionRepository.findAllByTenantIdAndPluginIdAndPublicationState(
+            "tenant-1", "plugin-1", VersionLifecycleState.PUBLISHED))
+        .thenReturn(List.of(predecessor));
+    var failure =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                service.publishPluginVersion(
+                    "tenant-1",
+                    "plugin-1",
+                    "plugin-v2",
+                    7L,
+                    LIVE_ABILITY_DIGEST,
+                    "bundle-1",
+                    1,
+                    "",
+                    "",
+                    "signer-1",
+                    false,
+                    "ALLOWED",
+                    "notes"));
+    assertTrue(failure.getMessage().startsWith("PLUGIN_VERSION_IMMUTABLE:"));
+    assertEquals(VersionLifecycleState.PUBLISHED, predecessor.getPublicationState());
+    var order = org.mockito.Mockito.inOrder(publishedPluginVersionRepository);
+    order.verify(publishedPluginVersionRepository).lockPublication("tenant-1", "plugin-1");
+    order
+        .verify(publishedPluginVersionRepository)
+        .findByTenantIdAndPluginIdAndPluginVersionId("tenant-1", "plugin-1", "plugin-v2");
+    order
+        .verify(publishedPluginVersionRepository)
+        .findAllByTenantIdAndPluginIdAndPublicationState(
+            "tenant-1", "plugin-1", VersionLifecycleState.PUBLISHED);
+    verify(publishedPluginVersionRepository, org.mockito.Mockito.never()).save(any());
+    verify(pluginVersionStatusEventRepository, org.mockito.Mockito.never()).save(any());
+    org.mockito.Mockito.verifyNoInteractions(pluginBundleStorageService);
+  }
+
+  @Test
+  void firstPublicationAndExactCompletedRetryStillWorkDuringHold() {
     Version version = new Version();
     version.setId(7L);
     version.setTenantId("tenant-1");
     when(versionRepository.findByTenantIdAndId("tenant-1", 7L)).thenReturn(Optional.of(version));
-
     PublishedPluginVersion uploaded = uploadedPluginVersion("tenant-1", "plugin-1", "plugin-v2");
     uploaded.setId(15L);
-    PublishedPluginVersion olderPublished =
-        uploadedPluginVersion("tenant-1", "plugin-1", "plugin-v1");
-    olderPublished.setId(14L);
-    olderPublished.setPublicationState(VersionLifecycleState.PUBLISHED);
-    olderPublished.setComponentPolicyDecision("ALLOWED");
-
     when(publishedPluginVersionRepository.findByTenantIdAndPluginIdAndPluginVersionId(
             "tenant-1", "plugin-1", "plugin-v2"))
         .thenReturn(Optional.of(uploaded));
     when(pluginBundleStorageService.loadPluginBundle("tenant-1", "plugin-1", "plugin-v2"))
         .thenReturn(new byte[] {1, 2, 3});
     when(pluginBundleIntakeService.parseAndVerify(any()))
-        .thenReturn(parsedPluginBundle("plugin-1", "plugin-v2", 7L, "digest-live"));
+        .thenReturn(parsedPluginBundle("plugin-1", "plugin-v2", 7L, LIVE_ABILITY_DIGEST));
     when(publishedReleaseBundleService.getPublishedReleaseBundle("tenant-1", 7L))
-        .thenReturn(publishedReleaseBundle("tenant-1", 7L, "digest-live"));
+        .thenReturn(publishedReleaseBundle("tenant-1", 7L, LIVE_ABILITY_DIGEST));
     when(pluginBundleStorageService.exportPluginAssets(
-            org.mockito.ArgumentMatchers.eq("tenant-1"),
-            any(ParsedPluginBundle.class),
+            org.mockito.ArgumentMatchers.eq("tenant-1"), any(ParsedPluginBundle.class),
             org.mockito.ArgumentMatchers.eq("signer-1"),
-            org.mockito.ArgumentMatchers.eq("bundle-1")))
-        .thenReturn(new PluginDistributionManifest("", ""));
+                org.mockito.ArgumentMatchers.eq("bundle-1")))
+        .thenReturn(new PluginDistributionManifest("manifest-hash", "manifest-path"));
     when(publishedPluginVersionRepository.findAllByTenantIdAndPluginIdAndPublicationState(
             "tenant-1", "plugin-1", VersionLifecycleState.PUBLISHED))
-        .thenReturn(List.of(olderPublished));
+        .thenReturn(List.of());
     when(publishedPluginVersionRepository.save(any(PublishedPluginVersion.class)))
         .thenAnswer(invocation -> invocation.getArgument(0));
-
-    PublishedPluginVersionDto published =
-        service.publishPluginVersion(
-            "tenant-1",
-            "plugin-1",
-            "plugin-v2",
-            7L,
-            "digest-live",
-            "bundle-1",
-            1,
-            "",
-            "",
-            "signer-1",
-            false,
-            "ALLOWED",
-            "notes");
-
-    assertEquals(VersionLifecycleState.PUBLISHED, published.publicationState());
-    assertEquals(VersionLifecycleState.SUPERSEDED, olderPublished.getPublicationState());
-    assertEquals("superseded_by:plugin-v2", olderPublished.getStatusReason());
-    verify(pluginVersionStatusEventRepository, times(2)).save(any());
+    for (int attempt = 0; attempt < 2; attempt++) {
+      var published =
+          service.publishPluginVersion(
+              "tenant-1",
+              "plugin-1",
+              "plugin-v2",
+              7L,
+              LIVE_ABILITY_DIGEST,
+              "bundle-1",
+              1,
+              "",
+              "",
+              "signer-1",
+              false,
+              "ALLOWED",
+              "notes");
+      assertEquals(VersionLifecycleState.PUBLISHED, published.publicationState());
+      assertEquals("manifest-hash", published.distributionManifestHash());
+    }
+    verify(pluginBundleStorageService, times(1)).exportPluginAssets(any(), any(), any(), any());
+    verify(pluginVersionStatusEventRepository, times(1)).save(any());
   }
 
   @Test
@@ -1628,7 +1707,7 @@ class VersionServiceImplTest {
                       "plugin-1",
                       "plugin-v1",
                       7L,
-                      "digest-live",
+                      LIVE_ABILITY_DIGEST,
                       "bundle-1",
                       1,
                       "",
@@ -2014,7 +2093,7 @@ class VersionServiceImplTest {
   }
 
   private PublishedReleaseBundleDto publishedReleaseBundle(
-      String tenantId, long versionId, String automationDigest) {
+      String tenantId, long versionId, String gameLogicAbilityDigest) {
     return new PublishedReleaseBundleDto(
         1L,
         tenantId,
@@ -2029,8 +2108,18 @@ class VersionServiceImplTest {
                 "AUTOMATION_SCRIPTING",
                 String.valueOf(versionId),
                 "version:" + versionId,
-                automationDigest,
+                REQUESTED_ABILITY_DIGEST,
+                6,
+                null,
+                null),
+            new PublishParticipantDigestDto(
+                "GAME_LOGIC",
+                String.valueOf(versionId),
+                null,
+                "version:" + versionId,
+                "a".repeat(64),
                 1,
+                gameLogicAbilityDigest,
                 null,
                 null)),
         "genrev-1",
@@ -2060,7 +2149,7 @@ class VersionServiceImplTest {
     entity.setPluginVersionId(pluginVersionId);
     entity.setBaseVersionId(7L);
     entity.setPublicationState(VersionLifecycleState.SIGNATURE_VERIFIED);
-    entity.setAbilitySchemaDigest("digest-live");
+    entity.setAbilitySchemaDigest(LIVE_ABILITY_DIGEST);
     entity.setBundleDigest("bundle-1");
     entity.setManifestSchemaVersion(1);
     entity.setDistributionManifestHash("");

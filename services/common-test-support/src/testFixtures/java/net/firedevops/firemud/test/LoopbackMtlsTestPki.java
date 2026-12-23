@@ -141,15 +141,18 @@ public final class LoopbackMtlsTestPki {
           false,
           new ExtendedKeyUsage(
               spec.server() ? KeyPurposeId.id_kp_serverAuth : KeyPurposeId.id_kp_clientAuth));
+      var subjectAltNames = new ArrayList<GeneralName>();
+      if (spec.workloadUri() != null) {
+        subjectAltNames.add(
+            new GeneralName(GeneralName.uniformResourceIdentifier, spec.workloadUri()));
+      }
+      subjectAltNames.add(
+          new GeneralName(GeneralName.dNSName, spec.server() ? serverAuthority : "localhost"));
+      subjectAltNames.add(new GeneralName(GeneralName.iPAddress, "127.0.0.1"));
       leaf.addExtension(
           Extension.subjectAlternativeName,
           false,
-          new GeneralNames(
-              new GeneralName[] {
-                new GeneralName(GeneralName.uniformResourceIdentifier, spec.workloadUri()),
-                new GeneralName(GeneralName.dNSName, spec.server() ? serverAuthority : "localhost"),
-                new GeneralName(GeneralName.iPAddress, "127.0.0.1")
-              }));
+          new GeneralNames(subjectAltNames.toArray(GeneralName[]::new)));
       leaf.addExtension(
           Extension.subjectKeyIdentifier,
           false,
@@ -374,7 +377,12 @@ public final class LoopbackMtlsTestPki {
     return tls;
   }
 
-  public record IdentitySpec(String alias, String workloadUri, boolean server) {}
+  /** A null URI deliberately issues only DNS/IP SANs, for missing-workload-identity proofs. */
+  public record IdentitySpec(String alias, String workloadUri, boolean server) {
+    public static IdentitySpec withoutWorkloadUri(String alias, boolean server) {
+      return new IdentitySpec(alias, null, server);
+    }
+  }
 
   public record Identity(PrivateKey privateKey, X509Certificate certificate) {}
 
@@ -453,7 +461,9 @@ public final class LoopbackMtlsTestPki {
       boolean readSignedLeafDirectly)
       throws Exception {
     String alias = identity.alias();
-    String san = "URI:" + identity.workloadUri() + ",DNS:localhost,IP:127.0.0.1";
+    String san =
+        (identity.workloadUri() == null ? "" : "URI:" + identity.workloadUri() + ",")
+            + "DNS:localhost,IP:127.0.0.1";
     Path store = directory.resolve(alias + ".p12");
     Path request = directory.resolve(alias + ".csr");
     Path certificate = directory.resolve(alias + ".crt");

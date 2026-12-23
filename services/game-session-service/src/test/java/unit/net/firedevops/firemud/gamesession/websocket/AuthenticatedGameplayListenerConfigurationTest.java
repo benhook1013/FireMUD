@@ -52,6 +52,8 @@ class AuthenticatedGameplayListenerConfigurationTest {
             new LoopbackMtlsTestPki.IdentitySpec(
                 "wrong-service", "spiffe://firemud/ns/test/sa/account-service", false),
             new LoopbackMtlsTestPki.IdentitySpec(
+                "wrong-service-dev", "spiffe://firemud/ns/dev/sa/account-service", false),
+            new LoopbackMtlsTestPki.IdentitySpec(
                 "wrong-namespace", "spiffe://firemud/ns/other/sa/spring-cloud-gateway", false));
   }
 
@@ -129,6 +131,7 @@ class AuthenticatedGameplayListenerConfigurationTest {
       String readiness = "/internal/gameplay/tcp/readiness";
       assertThat(call("gateway", port, readiness).statusCode()).isEqualTo(404);
       assertThat(call("wrong-service", port, readiness).statusCode()).isEqualTo(404);
+      assertThat(call("wrong-service-dev", port, readiness).statusCode()).isEqualTo(404);
       assertThat(call("gateway-dev", port, readiness).statusCode()).isEqualTo(204);
       assertThat(call("gateway-dev", port, readiness).statusCode()).isEqualTo(503);
       assertThatThrownBy(() -> call(null, port, "/ws/game/tcp"))
