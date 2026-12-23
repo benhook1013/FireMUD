@@ -2488,7 +2488,7 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
                 custody.assert_called_once()
                 self.assertEqual(receipt.call_count, 3)
 
-    def test_initial_account_parallel_readbacks_keep_both_custody_checks_and_sql_reread(self):
+    def test_initial_account_owner_reads_overlap_between_custody_and_sql_rereads(self):
         installed_smoke = Path(__file__).with_name("installed-smoke")
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             module = importlib.import_module("kind_initial_account_barrier_attestor")
@@ -2499,9 +2499,8 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         attestor = module.InstalledInitialAccountAttestor(
             Mock(), {}, private_key, "key", lambda: exact_binding, lambda: None, Mock(),
         )
-        deployment_and_custody = Barrier(2)
-        permissions_and_custody = Barrier(2)
-        custody_calls = iter((None, deployment_and_custody, permissions_and_custody))
+        owner_reads = Barrier(3)
+        custody_calls = iter((None, owner_reads))
         owner = {"originalRequestId": "request", "accountId": "account"}
         target = {"tenantGameplayTag": "tenant", "playableStateNamespaceId": "namespace"}
         original_owner = Mock(return_value=(owner, target))
@@ -2513,13 +2512,13 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
 
         def deployment():
             original_owner.assert_called_once()
-            deployment_and_custody.wait(2)
+            owner_reads.wait(2)
             return exact_binding
 
         def permissions(*identity):
-            self.assertEqual(original_owner.call_count, 2)
+            original_owner.assert_called_once()
             self.assertEqual(identity, ("tenant", "account", "namespace"))
-            permissions_and_custody.wait(2)
+            owner_reads.wait(2)
 
         attestor.require_current = custody
         attestor.read_current_binding = deployment
@@ -2532,6 +2531,7 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         }
         with patch.object(module, "read_original_initial_account_context", original_owner):
             attestor._reply(challenge, Event(), lambda phase: None)
+        self.assertEqual(original_owner.call_count, 2)
         private_key.sign.assert_called_once()
         self.assertEqual(attestor.original_request_id, "request")
         self.assertEqual(list(custody_calls), [])

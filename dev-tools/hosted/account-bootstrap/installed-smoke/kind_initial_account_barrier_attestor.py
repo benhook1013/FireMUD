@@ -258,19 +258,17 @@ class InstalledInitialAccountAttestor:
             require(context == self.answered_context, "The INITIAL Account SQL owner changed")
             self.window.require_open()
         else:
-            mark("REDIS_DEPLOYMENT")
-            # Both observations are read-only, and the SQL reread follows both results.
-            current = parallel_current_reads(deployment=self.read_current_binding, custody=self.require_current)
+            mark("REDIS_OWNERS")
+            # These observations are read-only, and the SQL reread follows all of their results.
+            current = parallel_current_reads(
+                deployment=self.read_current_binding, custody=self.require_current,
+                permissions=lambda: self._require_access(context),
+            )
             require(current["deployment"] == self.binding, "The held INITIAL deployment changed")
             mark("INITIAL_SQL_REREAD")
             require(
                 read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
                 == context, "The INITIAL Account SQL owner changed")
-            mark("REDIS_PERMISSIONS")
-            remaining_seconds()
-            parallel_current_reads(
-                custody=self.require_current, permissions=lambda: self._require_access(context),
-            )
         owner, target = context
         remaining_seconds()
         mark("SIGN_RESPONSE")
