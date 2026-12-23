@@ -117,12 +117,15 @@ public final class GameSessionPreseededActorAssignmentOwnerReadClient
           "Fixture actor assignment source belongs to another namespace");
     }
     var response =
-        requireInitializedStub("Game Session actor assignment owner read client is not initialized")
-            .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
-            .withMaxInboundMessageSize(
-                CanonicalGameplayRunOwnedFixtureSourceEvidence.MAX_CANONICAL_BYTES + 2048)
-            .getPreseededActorAssignmentOwnerRead(
-                PreseededActorAssignmentOwnerReadGrpcCodec.toFixtureRequest(request));
+        withPublishedInitializedStub(
+            "Game Session actor assignment owner read client is not initialized",
+            currentStub ->
+                currentStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .withMaxInboundMessageSize(
+                        CanonicalGameplayRunOwnedFixtureSourceEvidence.MAX_CANONICAL_BYTES + 2048)
+                    .getPreseededActorAssignmentOwnerRead(
+                        PreseededActorAssignmentOwnerReadGrpcCodec.toFixtureRequest(request)));
     return PreseededActorAssignmentOwnerReadGrpcCodec.fromFixtureResponse(request, response);
   }
 }
