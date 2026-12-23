@@ -90,7 +90,7 @@ root
 - `.gitignore` – Git ignore rules for build outputs, IDE files, and dependencies.
 - `.lycheeignore` – Ignore rules for the lychee link checker.
 - `.pre-commit-config.yaml` – Configuration for lightweight pre-commit formatting and file-scoped lint checks.
-- `AGENTS.md` – Always-on AI contributor intent, safety, and roles, with links to conditional developer workflows.
+- `AGENTS.md` – Always-on AI contributor intent and safety, with links to conditional developer workflows.
 - `build.gradle.kts` – Root Gradle build file that aggregates all modules.
 - `CLAUDE.md` – Claude Code entry point; imports `AGENTS.md`.
 - `CODE_OF_CONDUCT.md` – Community conduct expectations.

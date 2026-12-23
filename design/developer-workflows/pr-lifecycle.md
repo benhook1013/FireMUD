@@ -61,9 +61,8 @@ GitHub `CLEAN`, zero threads, or green CI alone is not readiness. Do not describ
 
 Merge authority:
 
-- Implementing agents report readiness and never merge, enable auto-merge, or close PRs.
-- The Overseer may merge, or enable auto-merge on, a specific product PR only on a traceable, explicit human instruction to do so for that PR, after checking the criteria above. GitHub requires no approving review, so a push after auto-merge is armed can merge unreviewed: disable auto-merge before pushing new functionality, and re-check the criteria on the new head before enabling it again.
-- Standing exceptions, for the Overseer or merge-train operator only: separately authorized FireController and private-website maintenance merges, and separately authorized closing of a PR verified as superseded, after recording its replacement and checking it preserves the intended work.
+- The human merges. An agent merges, or enables auto-merge on, a PR only when the human asks for that PR, directly or through the project coordinator, after checking the criteria above. GitHub requires no approving review, so a push after auto-merge is armed can merge unreviewed: disable auto-merge before pushing new functionality, and re-check the criteria on the new head before enabling it again.
+- An agent closes a PR only when the human asks, or when it is superseded, after recording its replacement and checking it preserves the intended work.
 - Merging or closing a PR never removes it from the FireController queue. Queue removal needs explicit human authorization and a recorded reason.
 
 ## Change And Merge Policy
