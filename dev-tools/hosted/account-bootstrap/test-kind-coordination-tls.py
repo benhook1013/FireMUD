@@ -199,6 +199,8 @@ class CoordinationTransportTest(unittest.TestCase):
         old = held.redis_files["users.acl"].decode().splitlines()[2]
         new = final.redis_files["users.acl"].decode().splitlines()[2]
         self.assertTrue(new.startswith(old))
+        # A rule outside parentheses would widen the principal's root permissions.
+        self.assertRegex(new[len(old):], r"\A(?: \([^()]*\))+\Z")
         self.assertRegex(old, r"\(~session:game:account-admission:[^()]* \+hlen \+hgetall \+hset\)")
         selectors = [rule.split() for rule in re.findall(r"\(([^()]*)\)", new[len(old):])]
 
