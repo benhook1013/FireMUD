@@ -14,14 +14,14 @@ require_cmd grpcurl
 
 echo "Checking REST /ping"
 resp=$(curl -fsSL "$HTTP_URL/ping")
-if ! echo "$resp" | grep -q '"SUCCESS"'; then
+if ! grep -q '"SUCCESS"' <<<"$resp"; then
   echo "REST ping failed" >&2
   exit 1
 fi
 
 echo "Checking gRPC Ping"
 resp=$(grpcurl -plaintext "$GRPC_ADDR" automation_scripting.v1.AutomationScriptingService/Ping)
-if ! echo "$resp" | grep -q 'pong'; then
+if ! grep -q 'pong' <<<"$resp"; then
   echo "gRPC ping failed" >&2
   exit 1
 fi

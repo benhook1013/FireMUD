@@ -2049,7 +2049,7 @@ unittest.main(argv=["distribution-recovery"], exit=True)
 PY_DISTRIBUTION_TEST
 GRADLE_COMMAND_PATTERN='^[[:space:]]*(-[[:space:]]+)?(run:[[:space:]]+)?\./gradlew([[:space:]]|$)'
 for command_form in '- run: ./gradlew :check' './gradlew'; do
-  printf '%s\n' "$command_form" | grep -Eq "$GRADLE_COMMAND_PATTERN" || fail "Gradle wrapper command form was not detected: $command_form"
+  grep -Eq "$GRADLE_COMMAND_PATTERN" <<<"$command_form" || fail "Gradle wrapper command form was not detected: $command_form"
 done
 
 for workflow in "$ROOT_DIR/.github/workflows/ci.yml" "$ROOT_DIR/.github/workflows/runtime-images.yml" \

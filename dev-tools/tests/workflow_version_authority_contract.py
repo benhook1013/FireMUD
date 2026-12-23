@@ -1718,7 +1718,7 @@ def main() -> int:
         fail("Local Velero AWS plugin must pin the official image by exact tag and digest")
     plugin_tag, plugin_minor, plugin_digest = plugin_pin.groups()
     # Upstream AWS plugin compatibility is defined per minor; patch pins stay in the values file.
-    compatible_plugin_minors = {"1.18": "1.14"}
+    compatible_plugin_minors = {"1.18": "1.14", "1.19": "1.15"}
     if plugin_minor != compatible_plugin_minors.get(a["VELERO_VERSION"].rsplit(".", 1)[0]):
         fail("Local Velero and AWS plugin must select a known compatible minor pair")
 
