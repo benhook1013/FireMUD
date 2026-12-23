@@ -135,6 +135,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "tick_batch",
               "tick_effect",
               "game_session_movement_root",
+              "game_session_canonical_movement_batch",
               "game_session_pickup_barrier",
               "remote_followup_result",
               "script_pin_operation",
@@ -282,6 +283,7 @@ class GameSessionRuntimeFamilyCatalogPostgresIntegrationTest {
               "tick_batch",
               "tick_effect",
               "game_session_movement_root",
+              "game_session_canonical_movement_batch",
               "game_session_pickup_barrier")) {
         assertThat(f.count(table)).as(table).isZero();
       }

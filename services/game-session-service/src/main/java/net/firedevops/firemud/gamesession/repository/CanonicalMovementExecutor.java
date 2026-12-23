@@ -3,11 +3,18 @@ package net.firedevops.firemud.gamesession.repository;
 import java.math.BigInteger;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
 import net.firedevops.firemud.gamelogic.v1.PlanCanonicalMoveRequest;
+import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Phase;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionLeaseRedisOwner.PendingObservation;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.Batch;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.CommandRef;
+import net.firedevops.firemud.gamesession.repository.CanonicalMovementBatchRepository.State;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayOriginalNewFinalAdmissionReadRepository.MovementBinding;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.CommandActor;
 import net.firedevops.firemud.gamesession.repository.CanonicalMovementRootRepository.RetainedMove;
@@ -115,6 +122,150 @@ final class CanonicalMovementExecutor {
       return recoverPriorFence(plan, installation, world);
     }
     return executePlan(plan, world, () -> installation.requireMovementExecutor(plan));
+  }
+
+  /**
+   * Ordinary work uses one durable batch/root and its exact physical projection. Only this call's
+   * actual PREPARED-to-STAGED transition permits a new send. A retained STAGED batch is read-only
+   * reconciliation, including same-fence retry after an ambiguous send.
+   */
+  WorldReceipt executeOrdinaryAdmitted(
+      MovementBinding binding,
+      CanonicalGameplayRegionLeaseOwner.Installation installation,
+      String commandId,
+      String direction,
+      String workloadNamespace,
+      GameLogicClient planner,
+      CanonicalWorldMovementClient world,
+      CanonicalMovementBatchRepository batches,
+      CommandRef commandRef,
+      String exactCommandText,
+      OperationDeadline deadline,
+      BiFunction<Batch, RetainedMove, WorldReceipt> dispatch) {
+    var identity = binding.identity();
+    var actor = new CommandActor(identity.tenantId(), identity.gameInstanceId(), commandId,
+        identity.playableStateNamespaceId(), identity.playableStateScope(), identity.characterId());
+    var checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
+    var owner = checked.owner();
+    if (!owner.tenantId().equals(identity.tenantId())
+        || !owner.gameInstanceId().equals(identity.gameInstanceId())
+        || !owner.regionId().equals(identity.regionId())
+        || owner.regionEpoch() != identity.regionEpoch().longValueExact()) throw unavailable();
+    var retained = installation.withMovementBudget(deadline,
+        budget -> batches.forBudget(budget).readRoot(owner, actor));
+    CanonicalMovementPlan plan;
+    Batch batch;
+    if (retained.isPresent()) {
+      plan = retained.orElseThrow().plan();
+      if (!owner.matches(plan)) throw unavailable();
+      batch = installation.withMovementBudget(deadline,
+          budget -> batches.forBudget(budget).readRetained(owner, plan, commandRef));
+      requireExactRoot(batch, retained.orElseThrow());
+      if (batch.cleared()) {
+        if (batch.state() != State.COMMITTED || !retained.orElseThrow().root().applied()) {
+          throw unavailable();
+        }
+        // Historical receipt read does not alter the current pending batch or heartbeat.
+        requireLiveDeadline(deadline);
+        var receipt = world.readReceipt(retained.orElseThrow()).orElseThrow(
+            CanonicalMovementExecutor::unavailable);
+        installation.observeMovementLedger(batches, Phase.READ, deadline);
+        return receipt;
+      }
+      checked.requireSameActive(batch);
+    } else {
+      checked.requireClear();
+      requireLiveDeadline(deadline);
+      var scope = switch (identity.playableStateScope()) {
+        case "SHARED" -> PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED;
+        case "ISOLATED" -> PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED;
+        default -> throw unavailable();
+      };
+      var route = world.readRoute(binding.requirePlacementRequest(), identity.regionId(), direction)
+          .orElseThrow(CanonicalMovementExecutor::unavailable);
+      requireLiveDeadline(deadline);
+      long destination = planner.planCanonicalMove(workloadNamespace, PlanCanonicalMoveRequest.newBuilder()
+          .setSchemaVersion(1).setCanonicalTenantUuid(identity.tenantId().toString())
+          .setCanonicalGameInstanceUuid(identity.gameInstanceId().toString())
+          .setPlayableStateNamespaceUuid(identity.playableStateNamespaceId().toString())
+          .setPlayableStateScope(scope).setCharacterUuid(identity.characterId().toString())
+          .setOperationalRegionUuid(identity.regionId().toString()).setDirection(direction)
+          .setRoute(route).build());
+      if (destination != route.getToRoomInstanceId()) throw unavailable();
+      plan = new CanonicalMovementPlan(actor.tenantId(), actor.gameInstanceId(), actor.namespaceId(),
+          actor.playableStateScope(), actor.characterId(), identity.regionId(),
+          owner.regionEpoch(), owner.executorFence(), actor.commandId(),
+          route.getFromRoomInstanceId(), route.getFromLocationVersion(), destination);
+      checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
+      if (!owner.equals(checked.owner())) throw unavailable();
+      checked.requireClear();
+      batch = installation.withMovementBudget(deadline,
+          budget -> batches.forBudget(budget).prepare(owner, plan, commandRef, exactCommandText));
+    }
+    var move = installation.withMovementBudget(deadline,
+        budget -> batches.forBudget(budget).readRoot(owner, actor))
+        .orElseThrow(CanonicalMovementExecutor::unavailable);
+    if (!plan.equals(move.plan())) throw unavailable();
+    requireExactRoot(batch, move);
+    boolean newDispatch = false;
+    if (batch.state() == State.PREPARED) {
+      if (!batch.matches(owner)) throw unavailable();
+      var projected = installation.observeMovementLedger(batches, Phase.STAGE, batch, deadline);
+      projected.requireSameActive(batch);
+      if (!owner.equals(projected.owner()) || projected.pending() != PendingObservation.STAGED) {
+        throw unavailable();
+      }
+      Batch prepared = batch;
+      var staged = installation.withMovementBudget(deadline,
+          budget -> batches.forBudget(budget).markStaged(owner, prepared));
+      batch = staged.batch();
+      newDispatch = staged.advanced();
+    }
+    checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
+    if (!owner.equals(checked.owner())) throw unavailable();
+    checked.requireSameActive(batch);
+    requireLiveDeadline(deadline);
+    var receipt = world.readReceipt(move);
+    if (receipt.isEmpty()) {
+      if (!newDispatch) throw unavailable();
+      checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
+      checked.requireDispatch(batch, move);
+      requireLiveDeadline(deadline);
+      receipt = Optional.of(dispatch.apply(batch, move));
+    }
+    checked = installation.observeMovementLedger(batches, Phase.READ, deadline);
+    if (!owner.equals(checked.owner())) throw unavailable();
+    checked.requireSameActive(batch);
+    // Root + command outcome + batch + watermark commit under one durable owner transaction.
+    Batch toCommit = batch;
+    WorldReceipt exactReceipt = receipt.orElseThrow();
+    var committed = installation.withMovementBudget(deadline,
+        budget -> batches.forBudget(budget).commit(owner, toCommit, plan, exactReceipt));
+    var cleaned = installation.observeMovementLedger(batches, Phase.CLEANUP, committed, deadline);
+    cleaned.requireSameActive(committed);
+    if (!owner.equals(cleaned.owner()) || cleaned.pending() != PendingObservation.APPLIED) {
+      throw unavailable();
+    }
+    installation.withMovementBudget(deadline, budget -> {
+      batches.forBudget(budget).markCleared(owner, committed);
+      return null;
+    });
+    return receipt.orElseThrow();
+  }
+
+  private static void requireExactRoot(Batch batch, RetainedMove move) {
+    if (!batch.effectId().equals(move.root().effectId())
+        || !batch.requestDigest().equals(move.root().requestDigest())
+        || !batch.requestDigest().equals(move.plan().digest())
+        || (batch.state() == State.COMMITTED) != move.root().applied()) throw unavailable();
+  }
+
+  private static void requireLiveDeadline(OperationDeadline deadline) {
+    if (deadline.isExpired()) throw unavailable();
+  }
+
+  private static IllegalStateException unavailable() {
+    return new IllegalStateException("Exact ordinary movement reconciliation unavailable");
   }
 
   /**

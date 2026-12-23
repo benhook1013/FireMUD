@@ -31,6 +31,9 @@ class CanonicalGameplayRegionRedisKeysTest {
             "r1-11111111111141118111111111111111-22222222222242228222222222222222-44444444444444448444444444444444");
     assertThat(exactRetry).isEqualTo(first);
     assertThat(secondGame).isNotEqualTo(first);
+    assertThat(CanonicalGameplayRegionRedisKeys.pendingMovement(
+            TENANT_ID, FIRST_GAME_INSTANCE_ID, REGION_ID))
+        .isEqualTo("tick:{" + first + "}:pending-movement");
     assertThat(CanonicalGameplayRegionRedisKeys.lease(TENANT_ID, FIRST_GAME_INSTANCE_ID, REGION_ID))
         .isEqualTo("tick-executor-lease:{" + first + "}");
   }

@@ -33,6 +33,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.runtime.RuntimeIdentity;
 import net.firedevops.firemud.gamesession.OperationDeadline;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAccountIndexMember;
+import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIssuerIndexObligation;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingTransitionSnapshot;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
@@ -1567,41 +1568,24 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
                 "missing-" + stored.getCommandId(),
                 stagedAt))
         .isFalse();
-    assertThat(
-            commands.markAcceptedCommandStaged(
-                stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId(), stagedAt))
-        .isTrue();
-    assertThat(
-            commands.markAcceptedCommandStaged(
-                stored.getTenantId(),
-                stored.getGameInstanceId(),
-                stored.getCommandId(),
-                stagedAt.plusMillis(1)))
-        .isFalse();
-    var staged =
-        commands
-            .findByTenantIdAndGameInstanceIdAndCommandId(
-                stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId())
-            .orElseThrow();
-    assertThat(staged.getExecutionOutcome()).isEqualTo("STAGED");
-    assertThat(staged.getGameplayResult()).isEqualTo("PENDING");
-    assertThat(staged.getStagedAt()).isEqualTo(stagedAt);
-    assertThat(staged.getLastAttemptAt()).isEqualTo(stagedAt);
-    assertThat(staged.getOriginalMoveTransitionId()).isEqualTo(transitionId);
-    assertThat(staged.getOriginalMoveFinalSessionSha256()).isEqualTo(sessionSha256);
-
-    Instant completedAt = stagedAt.plusMillis(1);
-    staged.setExecutionOutcome("APPLIED");
-    staged.setGameplayResult("SUCCESS");
-    staged.setCompletedAt(completedAt);
-    staged.setLastAttemptAt(completedAt);
-    var completed = commands.save(staged);
+    assertThatThrownBy(() -> commands.markAcceptedCommandStaged(
+            stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId(), stagedAt))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertThatThrownBy(() -> fixture.dsl().execute(
+            "UPDATE gameplay_command SET execution_outcome = 'APPLIED', gameplay_result = 'SUCCESS'"
+                + " WHERE id = ?", stored.getId()))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    assertCanonicalBatchCustody(identity, stored, transitionId, sessionSha256);
+    var completed = commands.findByTenantIdAndGameInstanceIdAndCommandId(
+        stored.getTenantId(), stored.getGameInstanceId(), stored.getCommandId()).orElseThrow();
     assertThat(completed.getExecutionOutcome()).isEqualTo("APPLIED");
     assertThat(completed.getGameplayResult()).isEqualTo("SUCCESS");
-    assertThat(completed.getStagedAt()).isEqualTo(stagedAt);
-    assertThat(completed.getCompletedAt()).isEqualTo(completedAt);
+    assertThat(completed.getStagedAt()).isNotNull();
+    assertThat(completed.getCompletedAt()).isNotNull();
     assertThat(completed.getOriginalMoveTransitionId()).isEqualTo(transitionId);
     assertThat(completed.getOriginalMoveFinalSessionSha256()).isEqualTo(sessionSha256);
+    Instant recordedStagedAt = completed.getStagedAt();
+    Instant recordedCompletedAt = completed.getCompletedAt();
 
     completed.setOriginalMoveFinalSessionSha256("0".repeat(64));
     assertThatThrownBy(() -> commands.save(completed))
@@ -1630,8 +1614,8 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
             .orElseThrow();
     assertThat(retained.getExecutionOutcome()).isEqualTo("APPLIED");
     assertThat(retained.getGameplayResult()).isEqualTo("SUCCESS");
-    assertThat(retained.getStagedAt()).isEqualTo(stagedAt);
-    assertThat(retained.getCompletedAt()).isEqualTo(completedAt);
+    assertThat(retained.getStagedAt()).isEqualTo(recordedStagedAt);
+    assertThat(retained.getCompletedAt()).isEqualTo(recordedCompletedAt);
     assertThat(retained.getRegionId()).isEqualTo(identity.regionId().toString());
     assertThat(retained.getOriginalMoveTransitionId()).isEqualTo(transitionId);
     assertThat(retained.getOriginalMoveFinalSessionSha256()).isEqualTo(sessionSha256);
@@ -1654,6 +1638,103 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     assertThatThrownBy(() -> commands.save(command))
         .isInstanceOf(org.jooq.exception.DataAccessException.class)
         .hasMessageContaining("Numeric-only tenant scope cannot use a fresh source-bound key");
+
+  }
+
+  /** Database-only crash cuts; typed receipt values are inert fixtures, not native World proof. */
+  private void assertCanonicalBatchCustody(
+      CanonicalGameplayBindingIdentity identity,
+      GameplayCommand command,
+      UUID transitionId,
+      String sessionSha256) {
+    var dsl = fixture.dsl();
+    var region = dsl.fetchSingle(
+        """
+        SELECT executor_fence, lease_token_correlation, owner_service, owner_instance_id
+        FROM game_session_region_runtime_status
+        WHERE tenant_id = ? AND game_instance_id = ? AND region_id = ?
+        """,
+        identity.tenantId(), identity.gameInstanceId(), identity.regionId());
+    var owner = new CanonicalMovementBatchRepository.Owner(
+        identity.tenantId(), identity.gameInstanceId(), identity.regionId(),
+        identity.regionEpoch().longValueExact(), region.get("executor_fence", Long.class),
+        region.get("lease_token_correlation", String.class),
+        region.get("owner_service", String.class), region.get("owner_instance_id", String.class));
+    var ref = new CanonicalMovementBatchRepository.CommandRef(
+        command.getId(), transitionId, sessionSha256);
+    var plan = new CanonicalMovementPlan(
+        owner.tenantId(), owner.gameInstanceId(), identity.playableStateNamespaceId(),
+        identity.playableStateScope(), identity.characterId(), owner.regionId(),
+        owner.regionEpoch(), owner.executorFence(), command.getCommandId(), 101, 4, 102);
+    var batches = new CanonicalMovementBatchRepository(dsl);
+    var roots = new CanonicalMovementRootRepository(dsl);
+    assertThat(batches.read(owner).lastCommittedTickId()).isEqualTo(-1L);
+    assertThat(batches.read(owner).active()).isNull();
+    var wrongRef = new CanonicalMovementBatchRepository.CommandRef(
+        command.getId(), transitionId, "0".repeat(64));
+    assertThatThrownBy(() -> batches.prepare(owner, plan, wrongRef, command.getCommandText()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(roots.readRetained(plan)).isEmpty();
+    assertThatThrownBy(() -> batches.prepare(owner, plan, ref, "move south"))
+        .isInstanceOf(IllegalStateException.class);
+    var prepared = batches.prepare(owner, plan, ref, command.getCommandText());
+    assertThat(prepared.state()).isEqualTo(CanonicalMovementBatchRepository.State.PREPARED);
+    assertThat(prepared.tickId()).isZero();
+    assertThat(roots.readRetained(plan).orElseThrow().effectId()).isEqualTo(prepared.effectId());
+    assertThat(batches.read(owner).active()).isEqualTo(prepared);
+    assertThat(batches.prepare(owner, plan, ref, command.getCommandText())).isEqualTo(prepared);
+    assertThatThrownBy(() -> dsl.execute("DELETE FROM gameplay_command WHERE id = ?", command.getId()))
+        .isInstanceOf(org.jooq.exception.DataAccessException.class);
+    var receipt = new CanonicalMovementRootRepository.WorldReceipt(
+        prepared.effectId(), prepared.requestDigest(), 102, 5);
+    assertThatThrownBy(() -> batches.commit(owner, prepared, plan, receipt))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> batches.markCleared(owner, prepared))
+        .isInstanceOf(IllegalStateException.class);
+    var wrongOwner = new CanonicalMovementBatchRepository.Owner(
+        owner.tenantId(), owner.gameInstanceId(), owner.regionId(), owner.regionEpoch(),
+        owner.executorFence(), "0".repeat(64), owner.ownerService(), owner.ownerInstanceId());
+    assertThatThrownBy(() -> batches.read(wrongOwner)).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> dsl.execute(
+            "UPDATE game_session_canonical_movement_batch SET state='STAGED' WHERE batch_id=?",
+            prepared.batchId())).isInstanceOf(org.jooq.exception.DataAccessException.class);
+    var stage = batches.markStaged(owner, prepared);
+    assertThat(stage.advanced()).isTrue();
+    var staged = stage.batch();
+    assertThat(batches.markStaged(owner, prepared).advanced()).isFalse();
+    assertThat(staged.state()).isEqualTo(CanonicalMovementBatchRepository.State.STAGED);
+    assertThat(dsl.fetchSingle("SELECT execution_outcome FROM gameplay_command WHERE id = ?",
+        command.getId()).get(0, String.class)).isEqualTo("STAGED");
+    var wrongReceipt = new CanonicalMovementRootRepository.WorldReceipt(
+        prepared.effectId(), prepared.requestDigest(), 103, 5);
+    assertThatThrownBy(() -> batches.commit(owner, staged, plan, wrongReceipt))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(roots.readRetained(plan).orElseThrow().applied()).isFalse();
+    assertThat(batches.read(owner).lastCommittedTickId()).isEqualTo(-1L);
+    var committed = batches.commit(owner, staged, plan, receipt);
+    assertThat(committed.state()).isEqualTo(CanonicalMovementBatchRepository.State.COMMITTED);
+    assertThat(dsl.fetchSingle("SELECT execution_outcome FROM gameplay_command WHERE id = ?",
+        command.getId()).get(0, String.class)).isEqualTo("APPLIED");
+    assertThat(roots.readRetained(plan).orElseThrow().applied()).isTrue();
+    var snapshot = batches.read(owner);
+    assertThat(snapshot.lastCommittedTickId()).isZero();
+    assertThat(snapshot.lastCommittedBatchId()).isEqualTo(prepared.batchId());
+    assertThat(snapshot.active()).isEqualTo(committed);
+    assertThat(snapshot.owner()).isEqualTo(owner);
+    assertThat(snapshot.lastCommitted()).isEqualTo(committed);
+    assertThatThrownBy(() -> batches.prepare(owner, plan, ref, command.getCommandText()))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(batches.commit(owner, staged, plan, receipt)).isEqualTo(committed);
+    // The actual Redis owner must prove this cleanup outside this isolated database test.
+    batches.markCleared(owner, committed);
+    batches.markCleared(owner, committed);
+    var cleared = batches.read(owner);
+    assertThat(cleared.active()).isNull();
+    assertThat(cleared.lastCommitted().cleared()).isTrue();
+    assertThat(cleared.lastCommitted().requestDigest()).isEqualTo(plan.digest());
+    assertThat(batches.readRetained(owner, plan, ref)).isEqualTo(cleared.lastCommitted());
+    assertThatThrownBy(() -> batches.prepare(owner, plan, ref, command.getCommandText()))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @Test

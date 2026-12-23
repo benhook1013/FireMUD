@@ -66,6 +66,15 @@ public final class CanonicalInitialPlayerLocationRegionResolver {
     return new ResolvedRegion(observed, current);
   }
 
+  /** Reads live region assignment independently of the actor's original or current room. */
+  public CanonicalRegionBootstrapAssignmentResolver.Assignment resolveCurrentRegion(
+      WorldCanonicalInstanceLifecycleEvidence.Request request,
+      UUID canonicalRegionId,
+      Deadline operationDeadline) {
+    return lifecycleResolver.resolve(
+        request, canonicalRegionId, Objects.requireNonNull(operationDeadline, "operationDeadline"));
+  }
+
   /** Immutable resolved observation; consumers must still revalidate at their binding gate. */
   public static final class ResolvedRegion {
     /**

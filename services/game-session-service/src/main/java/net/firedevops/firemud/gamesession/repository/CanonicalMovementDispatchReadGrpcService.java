@@ -6,6 +6,7 @@ import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
@@ -20,19 +21,42 @@ final class CanonicalMovementDispatchReadGrpcService
     extends CanonicalMovementDispatchReadServiceGrpc.CanonicalMovementDispatchReadServiceImplBase {
   private static final String WORLD_SERVICE = "world-management-service";
   private final String namespace;
-  private final CanonicalMovementRootRepository roots;
-  private final Function<CanonicalMovementPlan, Optional<Installation>> installations;
+  private final Consumer<RetainedMove> requireActiveDispatch;
 
   CanonicalMovementDispatchReadGrpcService(
       String namespace,
       CanonicalMovementRootRepository roots,
       Function<CanonicalMovementPlan, Optional<Installation>> installations) {
+    this(namespace, componentVerification(roots, installations));
+  }
+
+  /** Held ordinary callback; do not register until the ordinary live owner is installed. */
+  static CanonicalMovementDispatchReadGrpcService forOrdinary(
+      String namespace, CanonicalMovementReceivingOwner receivingOwner) {
+    return new CanonicalMovementDispatchReadGrpcService(
+        namespace, Objects.requireNonNull(receivingOwner)::requireOrdinaryDispatch);
+  }
+
+  private static Consumer<RetainedMove> componentVerification(
+      CanonicalMovementRootRepository roots,
+      Function<CanonicalMovementPlan, Optional<Installation>> installations) {
+    Objects.requireNonNull(roots, "roots");
+    Objects.requireNonNull(installations, "installations");
+    return move -> {
+      roots.requirePendingDispatch(move);
+      installations.apply(move.plan())
+          .orElseThrow(() -> new IllegalStateException("Region executor unavailable"))
+          .requireMovementExecutor(move.plan());
+    };
+  }
+
+  private CanonicalMovementDispatchReadGrpcService(
+      String namespace, Consumer<RetainedMove> requireActiveDispatch) {
     if (!GrpcPeerIdentity.isValidNamespace(namespace)) {
       throw new IllegalArgumentException("Expected a canonical workload namespace");
     }
     this.namespace = namespace;
-    this.roots = Objects.requireNonNull(roots, "roots");
-    this.installations = Objects.requireNonNull(installations, "installations");
+    this.requireActiveDispatch = Objects.requireNonNull(requireActiveDispatch);
   }
 
   @Override
@@ -58,12 +82,7 @@ final class CanonicalMovementDispatchReadGrpcService
     }
 
     try {
-      roots.requirePendingDispatch(move);
-      var installation =
-          installations
-              .apply(move.plan())
-              .orElseThrow(() -> new IllegalStateException("Region executor unavailable"));
-      installation.requireMovementExecutor(move.plan());
+      requireActiveDispatch.accept(move);
     } catch (IllegalStateException rejected) {
       observer.onError(
           Status.FAILED_PRECONDITION

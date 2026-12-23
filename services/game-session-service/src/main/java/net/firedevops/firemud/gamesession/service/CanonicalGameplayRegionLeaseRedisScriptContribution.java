@@ -25,6 +25,9 @@ public final class CanonicalGameplayRegionLeaseRedisScriptContribution
   public static final String READ_PATH = "redis/lua/game-session-region-lease-read.lua";
   public static final String TIMELINE_INITIALIZE_PATH =
       "redis/lua/game-session-region-timeline-initialize.lua";
+  public static final String MOVEMENT_PENDING_ID = "game-session.region-movement-pending.v1";
+  public static final String MOVEMENT_PENDING_PATH =
+      "redis/lua/game-session-region-movement-pending.lua";
   private static final JsonMapper JSON =
       JsonMapper.builder()
           .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -45,7 +48,8 @@ public final class CanonicalGameplayRegionLeaseRedisScriptContribution
         read("/redis/scripts/game-session-region-lease-renew.json", RENEW_ID),
         read("/redis/scripts/game-session-region-lease-read.json", READ_ID),
         read(
-            "/redis/scripts/game-session-region-timeline-initialize.json", TIMELINE_INITIALIZE_ID));
+            "/redis/scripts/game-session-region-timeline-initialize.json", TIMELINE_INITIALIZE_ID),
+        read("/redis/scripts/game-session-region-movement-pending.json", MOVEMENT_PENDING_ID));
   }
 
   private RedisScriptDescriptor read(String path, String id) {
