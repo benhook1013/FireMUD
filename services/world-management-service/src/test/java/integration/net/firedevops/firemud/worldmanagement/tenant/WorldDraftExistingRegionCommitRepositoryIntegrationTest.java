@@ -157,8 +157,9 @@ class WorldDraftExistingRegionCommitRepositoryIntegrationTest {
     var context = DSL.using(new TransactionAwareDataSourceProxy(isolated), SQLDialect.POSTGRES);
     var transaction = new TransactionTemplate(new DataSourceTransactionManager(isolated));
     List<String> inherited =
-        List.of("1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6", "1070.7",
-            "1070.8", "1070.9", "1070.10");
+        List.of(
+            "1070.1", "1070.2", "1070.3", "1070.4", "1070.5", "1070.6", "1070.7", "1070.8",
+            "1070.9", "1070.10");
 
     for (String frontier :
         List.of("1070.10", "1071", "1072", "1073", "1074", "1076", "1077", "1078")) {
