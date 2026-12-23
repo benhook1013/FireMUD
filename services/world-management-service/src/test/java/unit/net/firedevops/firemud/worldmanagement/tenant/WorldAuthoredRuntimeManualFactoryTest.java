@@ -39,10 +39,19 @@ class WorldAuthoredRuntimeManualFactoryTest {
     assertThat(components.initialHold()).isNotNull();
     assertThat(components.holdOwner()).isNotNull();
     verifyNoInteractions(
-        dsl, tx, topologies, registry,
-        clients.authoredSource(), clients.versionState(), clients.launchDescriptor(),
-        clients.gameSessionLaunch(), clients.accountParticipation(), clients.historicalParticipation(),
-        clients.historicalGameSession(), clients.activationProtection(), clients.initialAdmissionOwner());
+        dsl,
+        tx,
+        topologies,
+        registry,
+        clients.authoredSource(),
+        clients.versionState(),
+        clients.launchDescriptor(),
+        clients.gameSessionLaunch(),
+        clients.accountParticipation(),
+        clients.historicalParticipation(),
+        clients.historicalGameSession(),
+        clients.activationProtection(),
+        clients.initialAdmissionOwner());
   }
 
   @Test
@@ -52,19 +61,29 @@ class WorldAuthoredRuntimeManualFactoryTest {
     var topologies = mock(WorldCanonicalFrozenTopologyRepository.class);
     var registry = mock(WorldRuntimeInstallationRegistry.class);
     var clients = clients();
-    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.create(
-        "test", dsl, tx, Duration.ofSeconds(2), topologies, null, clients))
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.create(
+                "test", dsl, tx, Duration.ofSeconds(2), topologies, null, clients))
         .isInstanceOf(NullPointerException.class);
-    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.create(
-        "test", dsl, tx, Duration.ofSeconds(2), topologies, registry, null))
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.create(
+                "test", dsl, tx, Duration.ofSeconds(2), topologies, registry, null))
         .isInstanceOf(NullPointerException.class);
-    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.create(
-        "not/namespaced", dsl, tx, Duration.ofSeconds(2), topologies, registry, clients))
+    assertThatThrownBy(() ->
+            WorldAuthoredRuntimeManualFactory.create(
+                "not/namespaced", dsl, tx, Duration.ofSeconds(2), topologies, registry, clients))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> new WorldAuthoredRuntimeManualFactory.OwnerClients(
-        clients.authoredSource(), clients.versionState(), clients.launchDescriptor(),
-        clients.gameSessionLaunch(), null, clients.historicalParticipation(),
-        clients.historicalGameSession(), clients.activationProtection(), clients.initialAdmissionOwner()))
+    assertThatThrownBy(() ->
+            new WorldAuthoredRuntimeManualFactory.OwnerClients(
+                clients.authoredSource(),
+                clients.versionState(),
+                clients.launchDescriptor(),
+                clients.gameSessionLaunch(),
+                null,
+                clients.historicalParticipation(),
+                clients.historicalGameSession(),
+                clients.activationProtection(),
+                clients.initialAdmissionOwner()))
         .isInstanceOf(NullPointerException.class);
     verifyNoInteractions(dsl, tx, topologies, registry);
   }

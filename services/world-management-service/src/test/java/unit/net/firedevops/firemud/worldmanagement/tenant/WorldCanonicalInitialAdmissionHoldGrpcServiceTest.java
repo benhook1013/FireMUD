@@ -200,8 +200,7 @@ class WorldCanonicalInitialAdmissionHoldGrpcServiceTest {
     var request =
         AcquireCanonicalInitialAdmissionHoldRequest.newBuilder()
             .setCanonicalHoldRequestBytes(ByteString.copyFrom(hold.canonicalRequestBytes()))
-            .setCanonicalLifecycleReadRequestBytes(
-                ByteString.copyFrom(lifecycle.canonicalBytes()))
+            .setCanonicalLifecycleReadRequestBytes(ByteString.copyFrom(lifecycle.canonicalBytes()))
             .build();
     for (int attempt = 0; attempt < 2; attempt++) {
       var result = callAcquire(service, request, peer("game-session-service", NAMESPACE));

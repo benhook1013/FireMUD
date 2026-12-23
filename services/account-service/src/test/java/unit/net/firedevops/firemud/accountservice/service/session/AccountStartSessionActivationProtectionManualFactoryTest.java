@@ -75,51 +75,68 @@ class AccountStartSessionActivationProtectionManualFactoryTest {
       GrpcWorldOriginalStartSessionActivationTerminalReadClient terminalClient,
       String namespace) {
     return AccountStartSessionActivationProtectionManualFactory.createUnregisteredReceivers(
-        issuer, participation, attempts, protections, launchClient, currentAttemptClient,
-        terminalClient, transactions, namespace);
+        issuer,
+        participation,
+        attempts,
+        protections,
+        launchClient,
+        currentAttemptClient,
+        terminalClient,
+        transactions,
+        namespace);
   }
 
   private static void assertBothDenied(
       AccountStartSessionActivationProtectionManualFactory.Receivers pair, Status.Code expected) {
     assertDenied(
         (StreamObserver<AcquireOriginalStartSessionActivationProtectionResponse> observer) ->
-            pair.acquisition().acquireOriginalStartSessionActivationProtection(
-                AcquireOriginalStartSessionActivationProtectionRequest.getDefaultInstance(),
-                observer),
+            pair.acquisition()
+                .acquireOriginalStartSessionActivationProtection(
+                    AcquireOriginalStartSessionActivationProtectionRequest.getDefaultInstance(),
+                    observer),
         expected);
     assertDenied(
         (StreamObserver<SettleOriginalStartSessionActivationProtectionResponse> observer) ->
-            pair.settlement().settleOriginalStartSessionActivationProtection(
-                SettleOriginalStartSessionActivationProtectionRequest.getDefaultInstance(),
-                observer),
+            pair.settlement()
+                .settleOriginalStartSessionActivationProtection(
+                    SettleOriginalStartSessionActivationProtectionRequest.getDefaultInstance(),
+                    observer),
         expected);
   }
 
   private static <T> void assertDenied(Consumer<StreamObserver<T>> invoke, Status.Code expected) {
     java.util.concurrent.atomic.AtomicReference<Throwable> failure =
         new java.util.concurrent.atomic.AtomicReference<>();
-    invoke.accept(new StreamObserver<T>() {
-      @Override
-      public void onNext(T value) {
-        throw new AssertionError("Unexpected successful activation protection reply");
-      }
+    invoke.accept(
+        new StreamObserver<T>() {
+          @Override
+          public void onNext(T value) {
+            throw new AssertionError("Unexpected successful activation protection reply");
+          }
 
-      @Override
-      public void onError(Throwable error) {
-        failure.set(error);
-      }
+          @Override
+          public void onError(Throwable error) {
+            failure.set(error);
+          }
 
-      @Override
-      public void onCompleted() {
-        throw new AssertionError("Unexpected successful activation protection completion");
-      }
-    });
+          @Override
+          public void onCompleted() {
+            throw new AssertionError("Unexpected successful activation protection completion");
+          }
+        });
     assertThat(failure.get()).isNotNull();
     assertThat(Status.fromThrowable(failure.get()).getCode()).isEqualTo(expected);
   }
 
   private void requireNoOwnerCalls() {
-    verifyNoInteractions(issuer, participation, attempts, protections, launches, currentAttempts,
-        terminals, transactions);
+    verifyNoInteractions(
+        issuer,
+        participation,
+        attempts,
+        protections,
+        launches,
+        currentAttempts,
+        terminals,
+        transactions);
   }
 }

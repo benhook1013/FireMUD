@@ -97,8 +97,17 @@ public final class AuthenticatedDirectTextCommandReceiver {
       ObjectProvider<InstalledFixtureFinalAdmission> fixtureFinalAdmission,
       ObjectProvider<InstalledFixtureLookClient> fixtureLook) {
     this(
-        sessions, logins, selections, lobbies, fixturePlacements, fixtureEntitlements,
-        fixtureInitialAccount, fixtureOriginalNew, fixtureFinalAdmission, fixtureLook, null);
+        sessions,
+        logins,
+        selections,
+        lobbies,
+        fixturePlacements,
+        fixtureEntitlements,
+        fixtureInitialAccount,
+        fixtureOriginalNew,
+        fixtureFinalAdmission,
+        fixtureLook,
+        null);
   }
 
   @Autowired
@@ -184,7 +193,8 @@ public final class AuthenticatedDirectTextCommandReceiver {
               connection.joinedOrdinary = null;
               connection.selectedScope =
                   required(lobbies)
-                      .realms(original, result, connection, connection.menu, request.worldSelector());
+                      .realms(
+                          original, result, connection, connection.menu, request.worldSelector());
               return success(connection.selectedScope.publicTarget().realmDisplayName());
             });
           }
@@ -254,14 +264,14 @@ public final class AuthenticatedDirectTextCommandReceiver {
             }
             yield failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
           }
-          case LOOK -> ordinary != null || connection.joinedOrdinary != null
-              ? failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable")
-              : lookInstalledFixture(connection, command);
+          case LOOK ->
+              ordinary != null || connection.joinedOrdinary != null
+                  ? failure("FEATURE_UNAVAILABLE", "Canonical gameplay command owner unavailable")
+                  : lookInstalledFixture(connection, command);
           case LOGOUT -> {
             if (connection.ordinaryAttempt != null || connection.admittedOrdinary != null) {
               yield failure(
-                  "ADMISSION_UNAVAILABLE",
-                  "Canonical gameplay logout requires its actual owner");
+                  "ADMISSION_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
             }
             if (ordinary != null || connection.joinedOrdinary != null) {
               connection.logoutUnadmittedOrdinary();
@@ -370,9 +380,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
     }
     return connection.withLogin((original, login) -> {
       var joined = connection.joinedOrdinary;
-      if (joined == null
-          || joined.scope() != connection.selectedScope
-          || connection.menu == null) {
+      if (joined == null || joined.scope() != connection.selectedScope || connection.menu == null) {
         return failure("INVALID_ARGUMENT", "Run JOIN <world> before PLAY <world>");
       }
       BooleanSupplier current =
@@ -410,7 +418,11 @@ public final class AuthenticatedDirectTextCommandReceiver {
       var admitted =
           required(lobbies)
               .withCurrentCompletedJoin(
-                  original, login, connection, joined.scope().recordId(), joined.joinRequestId(),
+                  original,
+                  login,
+                  connection,
+                  joined.scope().recordId(),
+                  joined.joinRequestId(),
                   currentJoin -> {
                     if (connection.ordinaryAttempt == null) {
                       connection.ordinaryAttempt = owner.begin(currentJoin);

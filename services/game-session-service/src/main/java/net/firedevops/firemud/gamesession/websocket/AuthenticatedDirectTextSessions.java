@@ -9,8 +9,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
@@ -143,8 +143,10 @@ public final class AuthenticatedDirectTextSessions {
     }
 
     void login(
-        InitialGameplayLoginOwner owner, OrdinaryGameplayAdmissionOwner ordinary,
-        String email, char[] ownedSecret) {
+        InitialGameplayLoginOwner owner,
+        OrdinaryGameplayAdmissionOwner ordinary,
+        String email,
+        char[] ownedSecret) {
       if (!lifetime.writeLock().tryLock()) {
         java.util.Arrays.fill(ownedSecret, '\0');
         throw unavailable();
@@ -302,9 +304,15 @@ public final class AuthenticatedDirectTextSessions {
           throw unavailable();
         }
         return owner.requireAdmitted(
-            admitted, joined.scope(), joined.joinRequestId(), login,
-            () -> isCurrent() && joinedOrdinary == joined
-                && selectedScope == joined.scope() && admittedOrdinary == admitted);
+            admitted,
+            joined.scope(),
+            joined.joinRequestId(),
+            login,
+            () ->
+                isCurrent()
+                    && joinedOrdinary == joined
+                    && selectedScope == joined.scope()
+                    && admittedOrdinary == admitted);
       });
     }
 

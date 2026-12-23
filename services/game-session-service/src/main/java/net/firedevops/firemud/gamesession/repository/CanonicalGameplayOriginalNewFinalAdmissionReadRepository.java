@@ -107,8 +107,7 @@ public final class CanonicalGameplayOriginalNewFinalAdmissionReadRepository {
     return readExactAdmission(selector, requestedNamespace, true);
   }
 
-  record OrdinaryAdmissionRead(
-      FinalResult result, CanonicalGameplayBindingIdentity identity) {}
+  record OrdinaryAdmissionRead(FinalResult result, CanonicalGameplayBindingIdentity identity) {}
 
   private OrdinaryAdmissionRead readExactAdmission(
       Selector selector, String requestedNamespace, boolean ordinaryOnly) {

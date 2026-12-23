@@ -34,7 +34,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
     final CanonicalPlayableTarget target = mock(CanonicalPlayableTarget.class);
     final CanonicalGameplayRegionBindingBridgeOwner bridge =
         mock(CanonicalGameplayRegionBindingBridgeOwner.class);
-    final AccountGameplayAdmissionLeaseClient leases = mock(AccountGameplayAdmissionLeaseClient.class);
+    final AccountGameplayAdmissionLeaseClient leases =
+        mock(AccountGameplayAdmissionLeaseClient.class);
     final CanonicalGameplayOriginalNewFinalAdmissionCoordinator coordinator =
         mock(CanonicalGameplayOriginalNewFinalAdmissionCoordinator.class);
     final CanonicalGameplayOriginalNewFinalAdmissionReadRepository reader =
@@ -77,9 +78,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
       assertThat(attempt.requestId()).isEqualTo(request);
       assertThat(attempt.transitionId()).isEqualTo(transition);
       assertThat(attempt.sessionId()).isEqualTo(session);
-      assertThat(
-              owner.recoverAdmitted(
-                  attempt, f.scope, f.join.requestId(), f.login, () -> true))
+      assertThat(owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true))
           .isEmpty();
     }
     assertThat(calls.get()).isEqualTo(2);
@@ -92,33 +91,38 @@ class OrdinaryGameplayAdmissionOwnerTest {
   @Test
   void lostFinalReplyRetainsOriginalAndRefusesRedispatchOrMenuRecoveryAfterExpiry() {
     var f = new Fixture();
-    var owner = f.owner((attempt, join, login, current) -> {
-      throw new AssertionError("Original preparation cannot be restarted");
-    });
+    var owner =
+        f.owner((attempt, join, login, current) -> {
+          throw new AssertionError("Original preparation cannot be restarted");
+        });
     var attempt = owner.begin(f.join);
     var transition = attempt.transitionId();
     var session = attempt.sessionId();
     var request = attempt.requestId();
     var dispatches = new AtomicInteger();
     var lostReply = new IllegalStateException("Final owner reply lost");
-    assertThatThrownBy(() -> attempt.completeOnce(() -> {
-      dispatches.incrementAndGet();
-      throw lostReply;
-    })).isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class)
+    assertThatThrownBy(() ->
+            attempt.completeOnce(() -> {
+              dispatches.incrementAndGet();
+              throw lostReply;
+            }))
+        .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class)
         .hasCause(lostReply);
 
     // Once the original lobby authority has expired, recovery may not recreate it,
     // redispatch the operation, or treat an earlier local FINAL as Account confirmation.
     when(f.scope.original()).thenThrow(new IllegalStateException("Original authority expired"));
-    assertThatThrownBy(() ->
-        owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true))
+    assertThatThrownBy(
+            () -> owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true))
         .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
     assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
         .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
-    assertThatThrownBy(() -> attempt.completeOnce(() -> {
-      dispatches.incrementAndGet();
-      throw new AssertionError("Uncertain original must not redispatch");
-    })).isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
+    assertThatThrownBy(() ->
+            attempt.completeOnce(() -> {
+              dispatches.incrementAndGet();
+              throw new AssertionError("Uncertain original must not redispatch");
+            }))
+        .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
     assertThat(dispatches.get()).isEqualTo(1);
     assertThat(attempt.transitionId()).isEqualTo(transition);
     assertThat(attempt.sessionId()).isEqualTo(session);
@@ -130,9 +134,17 @@ class OrdinaryGameplayAdmissionOwnerTest {
   void unknownFinalCanReleaseOnlyLocalLatchAfterProvedMaximumContinuity() {
     var f = new Fixture();
     var clock = mock(Clock.class);
-    var owner = new OrdinaryGameplayAdmissionOwner(
-        (attempt, join, login, current) -> { throw new AssertionError(); },
-        f.bridge, f.leases, f.coordinator, f.reader, clock, 60_000);
+    var owner =
+        new OrdinaryGameplayAdmissionOwner(
+            (attempt, join, login, current) -> {
+              throw new AssertionError();
+            },
+            f.bridge,
+            f.leases,
+            f.coordinator,
+            f.reader,
+            clock,
+            60_000);
     var attempt = owner.begin(f.join);
     long leaseExpiry = 10_000L;
     var decision = mock(CanonicalGameplayAdmissionDecision.class);
@@ -156,9 +168,11 @@ class OrdinaryGameplayAdmissionOwnerTest {
     assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
     when(committed.bindingDecisionId()).thenReturn(attempt.transitionId());
     attempt.retainFinalizedLeaseBound(decision, committed);
-    assertThatThrownBy(() -> attempt.completeOnce(() -> {
-      throw new IllegalStateException("FINAL reply lost");
-    })).isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
+    assertThatThrownBy(() ->
+            attempt.completeOnce(() -> {
+              throw new IllegalStateException("FINAL reply lost");
+            }))
+        .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
 
     when(clock.millis()).thenReturn(leaseExpiry);
     assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
@@ -168,11 +182,16 @@ class OrdinaryGameplayAdmissionOwnerTest {
     assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isFalse();
     when(clock.millis()).thenReturn(leaseExpiry + 300_000L);
     assertThat(owner.mayReplaceExpiredLocalAttempt(attempt)).isTrue();
-    assertThatThrownBy(() -> owner.recoverAdmitted(
-        attempt, f.scope, f.join.requestId(), f.login, () -> true))
+    assertThatThrownBy(
+            () -> owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true))
         .isInstanceOf(OrdinaryGameplayAdmissionOwner.RecoveryRequiredException.class);
-    assertThat(f.owner((a, j, l, c) -> { throw new AssertionError(); })
-        .mayReplaceExpiredLocalAttempt(attempt)).isFalse();
+    assertThat(
+            f.owner(
+                    (a, j, l, c) -> {
+                      throw new AssertionError();
+                    })
+                .mayReplaceExpiredLocalAttempt(attempt))
+        .isFalse();
     verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
   }
 
@@ -180,9 +199,17 @@ class OrdinaryGameplayAdmissionOwnerTest {
   void knownFinalMayReleaseOnlyAfterItsActualContinuityExpiry() {
     var f = new Fixture();
     var clock = mock(Clock.class);
-    var owner = new OrdinaryGameplayAdmissionOwner(
-        (attempt, join, login, current) -> { throw new AssertionError(); },
-        f.bridge, f.leases, f.coordinator, f.reader, clock, 60_000);
+    var owner =
+        new OrdinaryGameplayAdmissionOwner(
+            (attempt, join, login, current) -> {
+              throw new AssertionError();
+            },
+            f.bridge,
+            f.leases,
+            f.coordinator,
+            f.reader,
+            clock,
+            60_000);
     var attempt = owner.begin(f.join);
     var decision = mock(CanonicalGameplayAdmissionDecision.class);
     var lease = mock(AccountGameplayAdmissionLeaseEvidence.class);
@@ -197,7 +224,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
     when(committed.bindingDecisionId()).thenReturn(attempt.transitionId());
     when(committed.state()).thenReturn(State.COMMITTED);
     attempt.retainFinalizedLeaseBound(decision, committed);
-    var finalResult = mock(CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult.class);
+    var finalResult =
+        mock(CanonicalGameplayOriginalNewFinalAdmissionCoordinator.FinalAdmissionResult.class);
     when(finalResult.transitionId()).thenReturn(attempt.transitionId());
     when(finalResult.continuityExpiresAtMillis()).thenReturn(65_000L);
     attempt.completeOnce(() -> finalResult);

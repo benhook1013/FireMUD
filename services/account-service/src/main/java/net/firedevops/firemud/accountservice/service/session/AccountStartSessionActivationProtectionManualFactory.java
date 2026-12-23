@@ -1,5 +1,6 @@
 package net.firedevops.firemud.accountservice.service.session;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionActivationProtectionRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldOriginalAttemptEvidenceRepository;
 import net.firedevops.firemud.accountservice.repository.AccountStartSessionWorldParticipationRepository;
@@ -48,6 +49,9 @@ public final class AccountStartSessionActivationProtectionManualFactory {
             settlement, workloadNamespace));
   }
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Hands the caller the composed receivers, which cannot be copied.")
   public static final class Receivers {
     private final AccountStartSessionActivationProtectionAcquisitionGrpcService acquisition;
     private final AccountStartSessionActivationProtectionSettlementGrpcService settlement;

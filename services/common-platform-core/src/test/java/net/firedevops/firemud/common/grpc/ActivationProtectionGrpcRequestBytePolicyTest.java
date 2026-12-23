@@ -33,12 +33,14 @@ class ActivationProtectionGrpcRequestBytePolicyTest {
       AccountStartSessionActivationProtectionAcquisitionGrpcCodec.MAX_REQUEST_WIRE_BYTES;
   private static final int SETTLE =
       AccountStartSessionActivationProtectionSettlementGrpcCodec.MAX_REQUEST_WIRE_BYTES;
-  private static final MethodDescriptor<AcquireOriginalStartSessionActivationProtectionRequest,
+  private static final MethodDescriptor<
+          AcquireOriginalStartSessionActivationProtectionRequest,
           AcquireOriginalStartSessionActivationProtectionResponse>
       ACQUISITION_METHOD =
           AccountStartSessionActivationProtectionAcquisitionServiceGrpc
               .getAcquireOriginalStartSessionActivationProtectionMethod();
-  private static final MethodDescriptor<SettleOriginalStartSessionActivationProtectionRequest,
+  private static final MethodDescriptor<
+          SettleOriginalStartSessionActivationProtectionRequest,
           SettleOriginalStartSessionActivationProtectionResponse>
       SETTLEMENT_METHOD =
           AccountStartSessionActivationProtectionSettlementServiceGrpc
@@ -128,8 +130,10 @@ class ActivationProtectionGrpcRequestBytePolicyTest {
   }
 
   private ServerServiceDefinition acquisition(
-      MethodDescriptor<AcquireOriginalStartSessionActivationProtectionRequest,
-          AcquireOriginalStartSessionActivationProtectionResponse> method) {
+      MethodDescriptor<
+              AcquireOriginalStartSessionActivationProtectionRequest,
+              AcquireOriginalStartSessionActivationProtectionResponse>
+          method) {
     return service(
         method,
         acquisitions,
@@ -137,8 +141,10 @@ class ActivationProtectionGrpcRequestBytePolicyTest {
   }
 
   private ServerServiceDefinition settlement(
-      MethodDescriptor<SettleOriginalStartSessionActivationProtectionRequest,
-          SettleOriginalStartSessionActivationProtectionResponse> method) {
+      MethodDescriptor<
+              SettleOriginalStartSessionActivationProtectionRequest,
+              SettleOriginalStartSessionActivationProtectionResponse>
+          method) {
     return service(
         method,
         settlements,

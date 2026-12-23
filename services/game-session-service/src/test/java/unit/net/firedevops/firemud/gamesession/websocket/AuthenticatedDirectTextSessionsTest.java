@@ -192,7 +192,8 @@ class AuthenticatedDirectTextSessionsTest {
     assertThat(connection.beginCommand()).isTrue();
     try {
       char[] denied = "fresh-secret".toCharArray();
-      assertThatThrownBy(() -> connection.login(fresh.owner(), ordinary, "player@example.test", denied))
+      assertThatThrownBy(
+              () -> connection.login(fresh.owner(), ordinary, "player@example.test", denied))
           .isInstanceOf(IllegalStateException.class);
       assertThat(denied).containsOnly('\0');
       assertThat(connection.ordinaryAttempt).isSameAs(pending);
@@ -200,10 +201,12 @@ class AuthenticatedDirectTextSessionsTest {
       verify(previous.cleanup(), never()).abandonAndRetire(previous.original());
 
       when(ordinary.mayReplaceExpiredLocalAttempt(pending)).thenReturn(true);
-      connection.login(fresh.owner(), ordinary, "player@example.test", "fresh-secret".toCharArray());
+      connection.login(
+          fresh.owner(), ordinary, "player@example.test", "fresh-secret".toCharArray());
       assertThat(connection.ordinaryAttempt).isNull();
       assertThat(connection.admittedOrdinary).isNull();
-      assertThat(connection.<Boolean>withLogin((original, result) -> result == fresh.result())).isTrue();
+      assertThat(connection.<Boolean>withLogin((original, result) -> result == fresh.result()))
+          .isTrue();
       verify(fresh.owner()).receive(any());
       verify(previous.cleanup()).abandonAndRetire(previous.original());
     } finally {
@@ -228,7 +231,8 @@ class AuthenticatedDirectTextSessionsTest {
     var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
     assertThat(newConnection.beginCommand()).isTrue();
     try {
-      newConnection.login(fresh.owner(), ordinary, "player@example.test", "fresh-secret".toCharArray());
+      newConnection.login(
+          fresh.owner(), ordinary, "player@example.test", "fresh-secret".toCharArray());
       assertThat(oldConnection.ordinaryAttempt).isSameAs(pending);
       assertThat(newConnection.ordinaryAttempt).isNull();
       assertThat(newConnection.admittedOrdinary).isNull();

@@ -182,10 +182,9 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
     var room = new Collector<ReadRunOwnedFixtureStartRoomResponse>();
     Context.current()
         .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-session-service", "test"))
-        .run(
-            () ->
-                service.readRunOwnedFixtureStartRoom(
-                    ReadRunOwnedFixtureStartRoomRequest.getDefaultInstance(), room));
+        .run(() ->
+            service.readRunOwnedFixtureStartRoom(
+                ReadRunOwnedFixtureStartRoomRequest.getDefaultInstance(), room));
     assertThat(room.error).isEqualTo(Status.Code.UNIMPLEMENTED);
     verify(repository).read(read);
     verifyNoMoreInteractions(repository);

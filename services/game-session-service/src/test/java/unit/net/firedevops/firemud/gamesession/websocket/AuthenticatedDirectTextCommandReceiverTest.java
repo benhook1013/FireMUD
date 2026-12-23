@@ -268,7 +268,8 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var sessions = mock(AuthenticatedDirectTextSessions.class);
     var connection = mock(AuthenticatedDirectTextSessions.Connection.class);
     when(sessions.require(socket)).thenReturn(connection);
-    var ordinary = mock(net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner.class);
+    var ordinary =
+        mock(net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner.class);
     var beans = new StaticListableBeanFactory(Map.of("ordinary", ordinary));
     var receiver =
         new AuthenticatedDirectTextCommandReceiver(
@@ -276,8 +277,15 @@ class AuthenticatedDirectTextCommandReceiverTest {
             beans.getBeanProvider(InitialGameplayLoginOwner.class),
             beans.getBeanProvider(DirectTextWorldSelectionService.class),
             beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class),
-            null, null, null, null, null, null,
-            beans.getBeanProvider(net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner.class));
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            beans.getBeanProvider(
+                net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner
+                    .class));
     var command = new TextCommand(TextCommandType.PLAY, List.of("demo"), "PLAY demo");
     when(connection.isOrdinaryTransport()).thenReturn(false);
     assertThat(receiver.receive(socket, command).commandResult().errorCode())

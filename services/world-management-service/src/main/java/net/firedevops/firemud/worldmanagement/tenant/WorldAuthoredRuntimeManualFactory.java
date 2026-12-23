@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.Objects;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionClient;
@@ -48,6 +49,9 @@ public final class WorldAuthoredRuntimeManualFactory {
   }
 
   /** Explicitly constructed adapters; none is discovered or bound by Spring. */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Hands the caller the composed service owners, which cannot be copied.")
   public record Components(
       WorldAuthoredSourceIntakeGrpcService authoredSource,
       WorldAuthoredVersionIdentityGrpcService versionIdentity,
@@ -126,7 +130,8 @@ public final class WorldAuthoredRuntimeManualFactory {
         new WorldOriginalStartSessionProtectedActivationService(
             activation, activationOwner, clients.activationProtection(), namespace);
     var holds =
-        new WorldCanonicalInitialAdmissionHoldRepository(dsl, transactions, associations, lifecycle);
+        new WorldCanonicalInitialAdmissionHoldRepository(
+            dsl, transactions, associations, lifecycle);
     var holdOwner =
         new WorldCanonicalInitialAdmissionHoldOwner(holds, clients.initialAdmissionOwner());
     return new Components(
@@ -137,7 +142,8 @@ public final class WorldAuthoredRuntimeManualFactory {
         new WorldOriginalStartSessionProtectedActivationGrpcService(protectedActivation, namespace),
         new WorldOriginalStartSessionActivationTerminalReadGrpcService(activationOwner, namespace),
         WorldCanonicalInstanceLifecycleReadGrpcService.authoredOnly(lifecycle, namespace),
-        WorldCanonicalInitialAdmissionHoldGrpcService.forAuthored(holdOwner, associations, namespace),
+        WorldCanonicalInitialAdmissionHoldGrpcService.forAuthored(
+            holdOwner, associations, namespace),
         holdOwner);
   }
 }

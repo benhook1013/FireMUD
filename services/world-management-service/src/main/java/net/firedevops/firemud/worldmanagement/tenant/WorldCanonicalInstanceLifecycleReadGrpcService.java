@@ -25,6 +25,7 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
         .WorldCanonicalInstanceLifecycleReadServiceImplBase {
   private final WorldCanonicalInstanceLifecycleReadRepository repository;
   private final String trustedNamespace;
+
   private enum Mode {
     ALL,
     FIXTURE_ONLY,
@@ -104,12 +105,15 @@ public final class WorldCanonicalInstanceLifecycleReadGrpcService
             case FIXTURE_ONLY ->
                 repository
                     .readRunOwnedFixture(readRequest)
-                    .map(WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture::new)
+                    .map(
+                        WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Fixture::new)
                     .orElse(null);
             case AUTHORED_ONLY ->
                 repository
                     .read(readRequest)
-                    .map(WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Authored::new)
+                    .map(
+                        WorldCanonicalInstanceLifecycleReadRepository.LifecycleVariant.Authored
+                            ::new)
                     .orElse(null);
             case ALL -> repository.readLifecycleVariant(readRequest).orElse(null);
           };
