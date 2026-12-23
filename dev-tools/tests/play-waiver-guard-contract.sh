@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Behaviour test: the PR Full-Stack Smoke terminal guard waives a failed smoke
-# only for the exact known PLAY failure with successful cleanup, and only while
-# a live API read shows the canonical-play-transition label.
+# Behaviour test: the PR Full-Stack Smoke terminal guard requires successful
+# full runtime smoke and authenticated cleanup; partial milestones never qualify.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -12,7 +11,7 @@ python3 - "$ROOT_DIR/.github/workflows/runtime-images.yml" "$work" <<'PY'
 import sys
 # The wiring checks below are assertions; optimized Python would drop them.
 if sys.flags.optimize:
-    raise SystemExit("play-waiver guard contract must not run with PYTHONOPTIMIZE")
+    raise SystemExit("runtime smoke guard contract must not run with PYTHONOPTIMIZE")
 from pathlib import Path
 import yaml
 
@@ -27,12 +26,9 @@ assert guard["env"] == {
     "RUNTIME_SMOKE_OUTCOME": "${{ steps.runtime-smoke.outcome }}",
     "RUNTIME_HELD_PLAY_PHASE": "${{ steps.runtime-smoke.outputs.held_play_phase }}",
     "RUNTIME_CLEANUP_OUTCOME": "${{ steps.runtime-cleanup.outcome }}",
-    "KNOWN_PLAY_EXCEPTION_OUTCOME": "${{ steps.canonical-play-transition.outcome }}",
-    "PR_NUMBER": "${{ needs.image-meta.outputs.pr_number }}",
 }, guard["env"]
-marker, = (s for s in steps if s.get("id") == "canonical-play-transition")
+assert workflow["jobs"]["pr-local-smoke"]["permissions"] == {"contents": "read"}
 Path(sys.argv[2], "guard.js").write_text(guard["with"]["script"])
-Path(sys.argv[2], "marker.txt").write_text(marker["if"])
 gate, = (s for s in workflow["jobs"]["smoke-gate"]["steps"] if s.get("name") == "Require this run's runtime smoke")
 # GitHub supplies needs.<job>.result only for direct dependencies.
 if set(workflow["jobs"]["smoke-gate"]["needs"]) != {"changes", "image-meta", "pr-local-smoke", "pr-controller-smoke"}:
@@ -76,21 +72,6 @@ for job_id in ("pr-local-smoke", "pr-controller-smoke"):
     assert "(github.event_name == 'repository_dispatch' && needs.image-meta.outputs.skip_build == 'false')" in condition
 Path(sys.argv[2], "smoke-admission.js").write_text(election["with"]["script"])
 PY
-
-# The marker attests only the exact failure code and cleanup; labels are not read there.
-for clause in "steps.runtime-smoke.outputs.known_play_failure == 'direct-backend-play-entitlement-unavailable-after-login'" \
-  "steps.runtime-cleanup.outcome == 'success'" "steps.runtime-smoke.outcome == 'failure'"; do
-  grep -Fq "$clause" "$work/marker.txt" || { echo "PLAY marker lacks: $clause" >&2; exit 1; }
-done
-# Every clause is required: no alternative branch can set the marker.
-if grep -Fq '||' "$work/marker.txt"; then
-  echo "PLAY marker clauses must all be required" >&2
-  exit 1
-fi
-if grep -Fq 'labels' "$work/marker.txt"; then
-  echo "PLAY marker must not read event-payload labels; the guard reads them live" >&2
-  exit 1
-fi
 
 # Smoke Gate passes only on this run's successful smoke jobs.
 gate() {
@@ -203,15 +184,14 @@ async function decide(options = {}) {
     live: changedRef})).owner, undefined, "case-only aliases must not share proof");
   assert.equal((await decide({...second, context: {...context, payload: {...context.payload, action: "edited"}}})).owner,
     undefined, "different raw actions must not share proof");
-  for (const live of [{...pr, merge_commit_sha: head.sha}, {...pr, state: "closed"},
-    {...pr, labels: [{name: "canonical-play-transition"}]}]) {
-    assert.equal((await decide({...second, live})).owner, undefined, "stale comparison or changed PLAY label");
+  for (const live of [{...pr, merge_commit_sha: head.sha}, {...pr, state: "closed"}]) {
+    assert.equal((await decide({...second, live})).owner, undefined, "stale comparison");
   }
-  const labelled = {...pr, labels: [{name: "canonical-play-transition"}]};
-  const {identity: labelledIdentity} = await decide({live: labelled});
-  const eligible = {...second, jobs: {[earlier.id]: [attested(earlier, labelledIdentity)]}};
-  assert.equal((await decide({...eligible, live: labelled})).owner, "90");
-  assert.equal((await decide(eligible)).owner, undefined, "live label removal requires fresh proof");
+  for (const labels of [[{name: "unrelated-label"}], [], undefined]) {
+    const result = await decide({...second, live: {...pr, labels}});
+    assert.equal(result.identity, identity, "live labels do not change proof identity");
+    assert.equal(result.owner, "90", "live labels do not change an eligible proof owner");
+  }
 })().catch(error => { console.error(error); process.exitCode = 1; });
 NODE
 
@@ -221,50 +201,35 @@ const fs = require("node:fs");
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const guard = new AsyncFunction("github", "context", "core", "process", fs.readFileSync(process.argv[2], "utf8"));
 
-async function run(env, labels) {
+async function run(env) {
   const failures = [], warnings = [], reads = [];
   const github = {rest: {pulls: {get: async args => {
     reads.push(args.pull_number);
-    if (labels instanceof Error) throw labels;
-    return {data: {labels}};
+    throw new Error("terminal guard must not read PR labels");
   }}}};
   await guard(github, {repo: {owner: "o", repo: "r"}},
     {setFailed: m => failures.push(m), warning: m => warnings.push(m)},
-    {env: {RUNTIME_SMOKE_REQUIRED: "true", RUNTIME_CLEANUP_OUTCOME: "success", PR_NUMBER: "42", ...env}});
-  return {failures, warnings, reads};
+    {env: {RUNTIME_SMOKE_REQUIRED: "true", RUNTIME_CLEANUP_OUTCOME: "success", ...env}});
+  assert.deepEqual(reads, [], "terminal guard must not read PR labels");
+  assert.deepEqual(warnings, [], "terminal guard does not waive failures");
+  return failures;
 }
-const waiver = {RUNTIME_SMOKE_OUTCOME: "failure", KNOWN_PLAY_EXCEPTION_OUTCOME: "success"};
-const label = [{name: "canonical-play-transition"}];
 
 (async () => {
-  let r = await run({RUNTIME_SMOKE_OUTCOME: "success"}, []);
-  assert.deepEqual([r.failures, r.reads], [[], []], "passing smoke needs no label read");
-  r = await run({RUNTIME_SMOKE_REQUIRED: "false"}, []);
-  assert.deepEqual(r.failures, [], "out-of-scope smoke passes");
-  r = await run({RUNTIME_SMOKE_REQUIRED: ""}, []);
-  assert.equal(r.failures.length, 1, "unknown scope fails");
+  assert.deepEqual(await run({RUNTIME_SMOKE_OUTCOME: "success"}), [], "passing smoke qualifies");
+  assert.deepEqual(await run({RUNTIME_SMOKE_REQUIRED: "false"}), [], "out-of-scope smoke passes");
+  assert.equal((await run({RUNTIME_SMOKE_REQUIRED: ""})).length, 1, "unknown scope fails");
   for (const phase of ["before-first-open", "login"]) {
-    r = await run({RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: phase}, label);
-    assert.equal(r.failures.length, 1, `partial ${phase} phase cannot qualify full Smoke`);
-    assert.deepEqual(r.reads, [], "a partial phase does not consult waiver labels");
+    assert.equal((await run({RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_HELD_PLAY_PHASE: phase})).length,
+      1, `partial ${phase} phase cannot qualify full Smoke`);
   }
-
-
-  r = await run(waiver, label);
-  assert.deepEqual([r.failures, r.reads, r.warnings.length], [[], [42], 1], "labelled exact PLAY failure is waived");
-  for (const labels of [[], [{name: "preview:priority"}], null, new Error("HTTP 503")]) {
-    r = await run(waiver, labels);
-    assert.equal(r.failures.length, 1, `no waiver without a readable live label: ${labels}`);
+  for (const outcome of ["failure", "cancelled", "skipped", ""]) {
+    assert.equal((await run({RUNTIME_SMOKE_OUTCOME: outcome})).length, 1, `unqualified ${outcome} fails`);
   }
-  for (const env of [
-    {...waiver, KNOWN_PLAY_EXCEPTION_OUTCOME: "skipped"},
-    {...waiver, RUNTIME_CLEANUP_OUTCOME: "failure"},
-    {...waiver, RUNTIME_SMOKE_OUTCOME: "cancelled"},
-    {RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_CLEANUP_OUTCOME: "skipped"},
-  ]) {
-    r = await run(env, label);
-    assert.equal(r.failures.length, 1, `must fail: ${JSON.stringify(env)}`);
+  for (const cleanup of ["failure", "cancelled", "skipped", ""]) {
+    assert.equal((await run({RUNTIME_SMOKE_OUTCOME: "success", RUNTIME_CLEANUP_OUTCOME: cleanup})).length,
+      1, `non-successful cleanup ${cleanup} fails`);
   }
-  console.log("PLAY waiver guard contract passed");
+  console.log("Runtime Smoke guard contract passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });
 NODE

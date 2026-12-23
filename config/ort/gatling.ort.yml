@@ -16,3 +16,10 @@ resolutions:
         license text, limited to internal use of the delivered, unchanged
         Gatling Highcharts 3.16.1 report generator. No distributing, copying,
         reusing, or modifying its code or generated components.
+    - message: '^The license LicenseRef-Gatling-Highcharts-3\.16\.0 is currently not covered by policy rules\. The license was declared in package ''Maven:io\.gatling\.highcharts:gatling-charts-highcharts:3\.17\.0''\.$'
+      reason: NOT_MODIFIED_EXCEPTION
+      comment: >-
+        User-approved exception (23 Dec 2026) for this exact artifact and
+        byte-identical license text, limited to internal use of the delivered,
+        unchanged Gatling Highcharts 3.17.0 report generator. No distributing,
+        copying, reusing, or modifying its code or generated components.
