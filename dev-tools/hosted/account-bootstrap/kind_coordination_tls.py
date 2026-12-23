@@ -343,6 +343,8 @@ def render(scope: RunScope, pins: PinnedInputs, *, replica: ReplicaInput, client
                 # hash operations for that key family in this disposable Redis.
                 acl[-1] += f" (~{_INITIAL_ACCOUNT_BARRIER_GLOB} +evalsha +type +pttl +hlen +hgetall +hset)"
             if installed_original_new_provisional:
+                # The local issuer projection reads the target fields inside its mutation script.
+                acl[-1] += f" (~{installed_issuer_partition_key()} +hget)"
                 string_keys = " ".join(_ORIGINAL_NEW_STRING_KEYS)
                 tenant_set_keys = " ".join(_ORIGINAL_NEW_TENANT_SET_KEYS)
                 # EVALSHA must cover all four candidate keys in one selector.

@@ -155,6 +155,7 @@ class CoordinationTransportTest(unittest.TestCase):
         self.assertEqual(
             enabled_acl[2],
             held_acl[2] + (
+                f" (~{installed_issuer_partition_key()} +hget)"
                 f" ({strings} {tenant_sets} +evalsha)"
                 f" ({strings} +type +pttl +get +set)"
                 f" ({tenant_sets} +type +pttl +sismember +sadd)"
