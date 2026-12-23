@@ -2130,7 +2130,7 @@ jobs:
 
       - name: Run credential-free full-stack smoke
         id: runtime-smoke
-        # The terminal guard admits only the classified, labeled transition failure.
+        # The terminal guard checks smoke outcome and authenticated cleanup.
         continue-on-error: true
         if: ${{ needs.image-meta.outputs.runtime_smoke_required == 'true' }}
         env:
