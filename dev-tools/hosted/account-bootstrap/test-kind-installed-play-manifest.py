@@ -2509,8 +2509,8 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
         pod = scope_module.RetainedPod("game-session", "uid", "container")
         scope = Mock()
         diagnostic = (
-            "Installed fixture command unavailable command=JOIN "
-            "type=IllegalStateException origin=net.firedevops.firemud.gamesession.Owner.ensure:34"
+            "Installed fixture command unavailable command=PLAY "
+            "type=DataAccessException origin=net.firedevops.firemud.gamesession.Owner.ensure:34 sqlState=42501"
         )
         observation = (
             "Installed INITIAL Account observation transport failed reason=RESPONSE_EOF "
@@ -2527,6 +2527,7 @@ class PostOpenStageDiagnosticTest(unittest.TestCase):
             patch.object(scope_module.RetainedPod, "read", return_value=pod) as read,
             patch.object(subprocess, "check_output", return_value=(
                 f"private test text\nWARN {diagnostic}\nWARN {observation}\n"
+                f"WARN {diagnostic} private suffix\n"
                 f"WARN {observation} private suffix\nWARN {refusal}\n"
                 f"WARN {refusal} private suffix\nWARN {create_failure}\n"
             )),
@@ -2759,6 +2760,30 @@ class NativeWorldListReadTest(unittest.TestCase):
             read.return_value = documents[:-1]
             with self.assertRaises(ValueError):
                 native._read_coordination_resources(api, "fixture-node", members, "fixture-fence")
+
+    def test_batched_scope_identity_still_checks_the_exact_node_and_namespace(self):
+        import kind_native_backing as native
+
+        scope = native.KindBacking.__new__(native.KindBacking)
+        scope.cluster = "fixture-run"
+        scope.node = "fixture-run-control-plane"
+        scope.docker_node_id = "a" * 64
+        scope.cluster_uid, scope.namespace_uid, scope.node_uid = (str(UUID(int=i)) for i in (1, 2, 3))
+        docker_node = {
+            "Id": scope.docker_node_id, "Name": f"/{scope.node}", "State": {"Running": True},
+            "Config": {"Labels": {"io.x-k8s.kind.cluster": scope.cluster, "io.x-k8s.kind.role": "control-plane"}},
+        }
+        anchor = {"metadata": {"name": "kube-system", "uid": scope.cluster_uid}, "status": {"phase": "Active"}}
+        namespace = {"metadata": {"name": "dev", "uid": scope.namespace_uid}, "status": {"phase": "Active"}}
+        node = {"metadata": {"name": scope.node, "uid": scope.node_uid, "labels": {"kubernetes.io/hostname": scope.node}}}
+        identities = Mock(return_value=(anchor, namespace, node))
+        with patch.object(native, "run", return_value=json.dumps([docker_node])) as inspect:
+            scope.check_scope(read_identities=identities)
+            identities.assert_called_once_with()
+            self.assertEqual(inspect.call_args.args[0][-3:], ["--type", "container", scope.docker_node_id])
+            namespace["metadata"]["uid"] = str(UUID(int=4))
+            with self.assertRaisesRegex(RuntimeError, "native Kubernetes identity changed"):
+                scope.check_scope(read_identities=identities)
 
     def test_expired_current_deadline_refuses_before_connect(self):
         import kind_live_coordination_owner as native

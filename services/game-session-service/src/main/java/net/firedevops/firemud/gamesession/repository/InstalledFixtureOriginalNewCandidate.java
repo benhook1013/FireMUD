@@ -26,9 +26,13 @@ import net.firedevops.firemud.gamesession.service.CanonicalInitialPlayerLocation
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.jooq.DSLContext;
 import org.jooq.impl.DSL;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Advances one exact installed fixture attempt through the existing provisional owners. */
 public final class InstalledFixtureOriginalNewCandidate {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(InstalledFixtureOriginalNewCandidate.class);
   private final DSLContext sql;
   private final RunOwnedIssuerBootstrap issuers;
   private final AccountGameplayAdmissionLeaseClient leases;
@@ -134,6 +138,7 @@ public final class InstalledFixtureOriginalNewCandidate {
                   .beginOrResumeOrdinaryNew(
                       new CanonicalGameplayIssuerBindingLocalOperation.Request(
                           attempt.requestId(), attempt.transitionId(), identity, null, null));
+          LOG.info("Installed fixture original NEW issuer registration verified");
           var projection =
               new CanonicalGameplayIssuerBindingLocalProjectionRepository(sql, current);
           new CanonicalGameplayIssuerBindingLocalRedisOwner(
@@ -180,6 +185,7 @@ public final class InstalledFixtureOriginalNewCandidate {
       });
       attempt.preparedPlacement = placement;
       attempt.prepared = decision;
+      LOG.info("Installed fixture original NEW provisional candidate verified");
       return attempt.prepared;
     } finally {
       Arrays.fill(credential, (byte) 0);

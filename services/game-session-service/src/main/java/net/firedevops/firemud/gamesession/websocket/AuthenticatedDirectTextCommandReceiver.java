@@ -104,6 +104,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
   }
 
   public TextCommandInterpretationResult receive(WebSocketSession socket, TextCommand command) {
+    boolean fixturePlay = false;
     try {
       var connection = sessions.require(socket);
       return switch (command.type()) {
@@ -189,8 +190,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
         case PLAY -> {
           if (fixtureEntitlements != null) {
             var entitlements = fixtureEntitlements.getIfAvailable();
-            if (entitlements != null)
+            if (entitlements != null) {
+              fixturePlay = true;
               yield verifyInstalledFixtureEntitlement(connection, command, entitlements);
+            }
           }
           yield failure("ADMISSION_UNAVAILABLE", "Canonical gameplay admission unavailable");
         }
@@ -226,11 +229,13 @@ public final class AuthenticatedDirectTextCommandReceiver {
         default -> failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
       };
     } catch (RuntimeException unavailable) {
-      if (socket.getAttributes().get(AuthenticatedDirectTextIngress.ATTRIBUTE)
-              instanceof AuthenticatedDirectTextIngress ingress
-          && ingress.loginTransport()
-              == GameplayLoginTransportClass
-                  .GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET) {
+      boolean fixtureWebSocket =
+          socket.getAttributes().get(AuthenticatedDirectTextIngress.ATTRIBUTE)
+                  instanceof AuthenticatedDirectTextIngress ingress
+              && ingress.loginTransport()
+                  == GameplayLoginTransportClass
+                      .GAMEPLAY_LOGIN_TRANSPORT_CLASS_RUN_OWNED_FIXTURE_WEBSOCKET;
+      if (fixturePlay || fixtureWebSocket) {
         String origin =
             Arrays.stream(unavailable.getStackTrace())
                 .filter(frame -> frame.getClassName().startsWith("net.firedevops.firemud."))
@@ -242,11 +247,16 @@ public final class AuthenticatedDirectTextCommandReceiver {
                         + ":"
                         + frame.getLineNumber())
                 .orElse("unavailable");
+        String sqlState =
+            unavailable instanceof org.jooq.exception.DataAccessException databaseFailure
+                ? databaseFailure.sqlState()
+                : "";
         LOG.warn(
-            "Installed fixture command unavailable command={} type={} origin={}",
+            "Installed fixture command unavailable command={} type={} origin={} sqlState={}",
             command.type(),
             unavailable.getClass().getSimpleName(),
-            origin);
+            origin,
+            sqlState != null && sqlState.matches("[0-9A-Z]{5}") ? sqlState : "unavailable");
       }
       return failure("UNAVAILABLE", "Authenticated gameplay authority unavailable");
     }

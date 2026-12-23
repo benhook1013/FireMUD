@@ -268,9 +268,21 @@ def build_coordination_owner(
     from kind_login_coordination_hold import CoordinationProtection
     from kind_play_mutation_fence import denial_probe, render_fence
 
+    api = _api_client(scope.kube, scope.cluster, scope.artifacts)
+    identity_paths = (
+        "/api/v1/namespaces/kube-system",
+        "/api/v1/namespaces/dev",
+        f"/api/v1/nodes/{quote(scope.node, safe='')}",
+    )
+
     def held():
-        require_exclusion()
-        scope.check_scope(cap_timeout=current_read_seconds)
+        parallel_current_reads(
+            exclusion=require_exclusion,
+            scope=lambda: scope.check_scope(
+                cap_timeout=current_read_seconds,
+                read_identities=lambda: read_current_kind_lists(api, identity_paths),
+            ),
+        )
 
     held()
     run_scope = installation.run_scope
@@ -285,7 +297,6 @@ def build_coordination_owner(
     fenced_volumes = tuple(fenced_volumes)
     policy, _ = render_fence(fence_name, scope.node, fenced_volumes)
     probe = denial_probe(policy)
-    api = _api_client(scope.kube, scope.cluster, scope.artifacts)
     native = CoordinationNativeProbe(
         installation.transport, installation.owner, primary_forward_port, replica_forward_port
     )

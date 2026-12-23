@@ -339,6 +339,7 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
     signature = re.compile(
         r"(?:Installed fixture command unavailable command=[A-Z_]+ type=[A-Za-z0-9_]+"
         r" origin=(?:net\.firedevops\.firemud\.[A-Za-z0-9_.$<>]+:-?[0-9]+|unavailable)"
+        r"(?: sqlState=(?:[0-9A-Z]{5}|unavailable))?"
         r"|Installed INITIAL Account observation transport failed reason="
         r"(?:REQUEST_EXPIRED|SOCKET_OPEN|SOCKET_METADATA|SOCKET_CONNECT|PEER_CREDENTIAL"
         r"|REQUEST_ENCODING|REQUEST_WRITE|RESPONSE_READ|RESPONSE_EOF|RESPONSE_ENVELOPE)"
@@ -346,7 +347,8 @@ def report_installed_fixture_command_failure(scope, gs, deadline_seconds):
         r"|Installed fixture initial Account barrier was refused reason="
         r"(?:ORIGINAL_ATTEMPT_MISMATCH|INITIAL_TARGET_ABSENT|SOURCE_CONTROL_UNAVAILABLE"
         r"|TARGET_NEVER_DISPATCHED|REMOTE_OUTCOME_UNCERTAIN|PHYSICAL_VALUE_MISSING_OR_CONFLICTING"
-        r"|PROTECTED_OBSERVATION_UNAVAILABLE|CURRENT_CONTROL_CHANGED))$"
+        r"|PROTECTED_OBSERVATION_UNAVAILABLE|CURRENT_CONTROL_CHANGED)"
+        r"|Installed fixture original NEW (?:issuer registration|provisional candidate) verified)$"
     )
     create_failure = re.compile(
         r"Initial Account OPEN create attempt did not complete originalRequestId=[0-9a-f-]{36}"

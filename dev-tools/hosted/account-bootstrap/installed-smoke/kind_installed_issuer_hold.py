@@ -289,13 +289,24 @@ def serve_installed_issuer_hold(scope, owner, repo, root, require_custody):
 
     def read_current():
         started = time.monotonic()
+        first_custody = deployment = None
         try:
             require_custody()
+            first_custody = time.monotonic()
             observation = read_installed_issuer_deployment(scope, owner, registry)
+            deployment = time.monotonic()
             require_custody()
             return observation
         finally:
-            print(f"Installed issuer owner recheck took {time.monotonic() - started:.3f}s",
+            ended = time.monotonic()
+            details = ""
+            if first_custody is not None and deployment is not None:
+                details = (
+                    f" custody_before_ms={int((first_custody - started) * 1000)}"
+                    f" deployment_ms={int((deployment - first_custody) * 1000)}"
+                    f" custody_after_ms={int((ended - deployment) * 1000)}"
+                )
+            print(f"Installed issuer owner recheck took {ended - started:.3f}s{details}",
                   file=sys.stderr, flush=True)
 
     with private_coordination_socket(directory / "coordination.sock") as endpoint:

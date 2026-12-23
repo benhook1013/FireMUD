@@ -123,7 +123,7 @@ class KindBacking:
         options = {} if cap_timeout is None else {"timeout": cap_timeout(50)}
         return json.loads(run(self.kube + ["get", "--raw", f"{groups[resource]}/namespaces/dev/{resource}"], **options))
 
-    def check_scope(self, *, cap_timeout=None):
+    def check_scope(self, *, cap_timeout=None, read_identities=None):
         options = {} if cap_timeout is None else {"timeout": cap_timeout(50)}
         node = json.loads(run([*DOCKER_ARGV_PREFIX, "inspect", "--type", "container", self.docker_node_id], **options))
         require(
@@ -135,15 +135,18 @@ class KindBacking:
             and node[0]["Config"]["Labels"].get("io.x-k8s.kind.role") == "control-plane",
             "Run-owned Kind Docker node changed",
         )
-        read_options = {} if cap_timeout is None else {"cap_timeout": cap_timeout}
-        from kind_serial_hold import parallel_current_reads
+        if read_identities is None:
+            from kind_serial_hold import parallel_current_reads
 
-        observed = parallel_current_reads(
-            anchor=lambda: self.get("namespace", "kube-system", **read_options),
-            namespace=lambda: self.get("namespace", "dev", **read_options),
-            native=lambda: self.get("node", self.node, **read_options),
-        )
-        anchor, namespace, native = (observed[key] for key in ("anchor", "namespace", "native"))
+            read_options = {} if cap_timeout is None else {"cap_timeout": cap_timeout}
+            observed = parallel_current_reads(
+                anchor=lambda: self.get("namespace", "kube-system", **read_options),
+                namespace=lambda: self.get("namespace", "dev", **read_options),
+                native=lambda: self.get("node", self.node, **read_options),
+            )
+            anchor, namespace, native = (observed[key] for key in ("anchor", "namespace", "native"))
+        else:
+            anchor, namespace, native = read_identities()
         for actual, name, expected in (
             (anchor, "kube-system", self.cluster_uid),
             (namespace, "dev", self.namespace_uid),

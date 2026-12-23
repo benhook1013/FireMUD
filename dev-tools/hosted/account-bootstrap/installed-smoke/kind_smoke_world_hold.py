@@ -807,20 +807,27 @@ def hold_installed_world(
             time.sleep(0.25)
 
         def check_fence(*, current_scope=False):
-            def read_fence_object(item):
-                resources = item["kind"].lower(), item["metadata"]["name"]
-                if current_scope:
-                    return _read_current_resource_list(kube, resources)
-                return read(*resources)
-
             policy, binding = fence
+
+            def read_fence_objects():
+                if current_scope:
+                    api = "/apis/admissionregistration.k8s.io/v1"
+                    return read_current_kind_lists(current_api, (
+                        f"{api}/validatingadmissionpolicies/{policy['metadata']['name']}",
+                        f"{api}/validatingadmissionpolicybindings/{binding['metadata']['name']}",
+                    ))
+                observed = parallel_current_reads(
+                    policy=lambda: read("validatingadmissionpolicy", policy["metadata"]["name"]),
+                    binding=lambda: read("validatingadmissionpolicybinding", binding["metadata"]["name"]),
+                )
+                return observed["policy"], observed["binding"]
+
             observed = parallel_current_reads(
-                policy=lambda: read_fence_object(policy),
-                binding=lambda: read_fence_object(binding),
+                objects=read_fence_objects,
                 denied=lambda: fence_probe(policy, current_scope=current_scope),
             )
             verify_fence(
-                fence, (observed["policy"], observed["binding"]), *fence_identities, observed["denied"],
+                fence, observed["objects"], *fence_identities, observed["denied"],
             )
 
         check_fence()
