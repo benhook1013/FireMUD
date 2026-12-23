@@ -138,13 +138,18 @@ class WorldCanonicalInstanceLifecycleClientMtlsTest {
     assertThat(defaultRead.lifecycle().lifecycleEpoch()).isEqualTo(7L);
     assertThat(defaultRead.worldInstanceId()).isEqualTo(91L);
     assertThat(defaultRead.runtimeRoomInstanceId()).isEqualTo(92L);
-    assertThat(fixtureDeadlineNanos.get()).isPositive().isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
+    assertThat(fixtureDeadlineNanos.get())
+        .isPositive()
+        .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(5));
     assertThat(receivedPeerUri).hasValue(GAME_SESSION_URI);
 
-    var boundedRead = client.readRunOwnedFixtureStartRegion(
-        expected.request(), 7L, Deadline.after(3, TimeUnit.SECONDS));
+    var boundedRead =
+        client.readRunOwnedFixtureStartRegion(
+            expected.request(), 7L, Deadline.after(3, TimeUnit.SECONDS));
     assertThat(boundedRead).isEqualTo(defaultRead);
-    assertThat(fixtureDeadlineNanos.get()).isPositive().isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(3));
+    assertThat(fixtureDeadlineNanos.get())
+        .isPositive()
+        .isLessThanOrEqualTo(TimeUnit.SECONDS.toNanos(3));
     assertThat(applicationCalls).hasValue(2);
   }
 
@@ -343,20 +348,31 @@ class WorldCanonicalInstanceLifecycleClientMtlsTest {
             var peer = GrpcPeerIdentity.current();
             receivedPeerUri.set(peer == null ? null : peer.uri());
             var deadline = Context.current().getDeadline();
-            fixtureDeadlineNanos.set(deadline == null ? -1 : deadline.timeRemaining(TimeUnit.NANOSECONDS));
-            var decoded = WorldCanonicalInstanceLifecycleGrpcCodec.fromRequest(request.getLifecycle());
-            var fixture = new WorldRunOwnedFixtureLifecycleEvidence(
-                decoded, decoded.expectedReleaseAttestationDigest(), expected.preparationInputDigest(),
-                "ACTIVE", request.getExpectedRegionLifecycleEpoch(), expected.rowVersion());
-            observer.onNext(ReadRunOwnedFixtureStartRoomResponse.newBuilder()
-                .setLifecycle(WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(decoded, fixture))
-                .setRoomInstanceKey("R-92")
-                .setRegion(FixtureStartRegion.newBuilder()
-                    .setPrivateWorldInstanceKey(91L)
-                    .setRoomTemplateUuid("11111111-1111-4111-8111-111111111111")
-                    .setCanonicalRegionInstanceUuid("22222222-2222-4222-8222-222222222222")
-                    .setOperationalRegionUuid("33333333-3333-4333-8333-333333333333"))
-                .build());
+            fixtureDeadlineNanos.set(
+                deadline == null ? -1 : deadline.timeRemaining(TimeUnit.NANOSECONDS));
+            var decoded =
+                WorldCanonicalInstanceLifecycleGrpcCodec.fromRequest(request.getLifecycle());
+            var fixture =
+                new WorldRunOwnedFixtureLifecycleEvidence(
+                    decoded,
+                    decoded.expectedReleaseAttestationDigest(),
+                    expected.preparationInputDigest(),
+                    "ACTIVE",
+                    request.getExpectedRegionLifecycleEpoch(),
+                    expected.rowVersion());
+            observer.onNext(
+                ReadRunOwnedFixtureStartRoomResponse.newBuilder()
+                    .setLifecycle(
+                        WorldCanonicalInstanceLifecycleGrpcCodec.toFixtureResponse(
+                            decoded, fixture))
+                    .setRoomInstanceKey("R-92")
+                    .setRegion(
+                        FixtureStartRegion.newBuilder()
+                            .setPrivateWorldInstanceKey(91L)
+                            .setRoomTemplateUuid("11111111-1111-4111-8111-111111111111")
+                            .setCanonicalRegionInstanceUuid("22222222-2222-4222-8222-222222222222")
+                            .setOperationalRegionUuid("33333333-3333-4333-8333-333333333333"))
+                    .build());
             observer.onCompleted();
           }
         };
