@@ -13,6 +13,7 @@ import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import net.firedevops.firemud.gamedesign.publication.GameDesignSourceRepository;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
 import net.firedevops.firemud.gamedesign.repository.DevInitialDraftCreationRepository;
@@ -38,10 +39,7 @@ public final class DevInitialDraftCreationManualFactory {
       KeyManagerFactory keys, TrustManagerFactory trust,
       DSLContext dsl, PlatformTransactionManager transactions,
       ManagedChannel accountChannel) {
-    if (!enabled || !"playable-dev".equals(namespace)) {
-      throw new IllegalArgumentException("Explicit dedicated dev initial Draft receiver required");
-    }
-    Objects.requireNonNull(address);
+    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
     Objects.requireNonNull(keys);
     Objects.requireNonNull(trust);
     Objects.requireNonNull(dsl);

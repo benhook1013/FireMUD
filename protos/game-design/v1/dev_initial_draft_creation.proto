@@ -26,3 +26,18 @@ message DevInitialDraftCreationRpcResponse {
   string rpc_request_id = 2;
   bytes canonical_receipt = 3;
 }
+
+// Separate explicitly enabled Account-workload source delivery. No new Draft or grant is created.
+service DevInitialDraftSourceDeliveryService {
+  rpc DeliverInitialDraftSource(DevInitialDraftSourceDeliveryRequest)
+      returns (DevInitialDraftSourceDeliveryResponse);
+}
+message DevInitialDraftSourceDeliveryRequest {
+  int32 schema_version = 1;
+  bytes canonical_initial_receipt = 2;
+}
+message DevInitialDraftSourceDeliveryResponse {
+  int32 schema_version = 1;
+  string initial_receipt_digest = 2;
+  bytes world_association = 3;
+}

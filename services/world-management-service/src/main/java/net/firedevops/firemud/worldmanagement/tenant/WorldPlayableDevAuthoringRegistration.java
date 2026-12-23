@@ -1,6 +1,9 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import io.grpc.BindableService;
 import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
 import io.grpc.ServerServiceDefinition;
 import java.util.ArrayList;
 import java.util.List;
@@ -9,6 +12,7 @@ import java.util.Set;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
@@ -21,6 +25,9 @@ import net.firedevops.firemud.worldmanagement.v1.AssociateAuthoredWorldVersionRe
 import net.firedevops.firemud.worldmanagement.v1.IntakeAuthoredWorldSourceRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadAuthoredWorldSourceIntakeByIdRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadAuthoredWorldSourceIntakeRequest;
+import net.firedevops.firemud.worldmanagement.v1.VerifyMountedAuthoringTargetRequest;
+import net.firedevops.firemud.worldmanagement.v1.VerifyMountedAuthoringTargetResponse;
+import net.firedevops.firemud.worldmanagement.v1.WorldMountedAuthoringTargetServiceGrpc;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 import tools.jackson.databind.ObjectMapper;
@@ -85,6 +92,7 @@ public final class WorldPlayableDevAuthoringRegistration {
         new WorldDesignPublicationFenceRepository(dsl, sources),
         new WorldSelectedDraftPublicationAuthorizationRepository(dsl));
     List<ServerServiceDefinition> exact = new ArrayList<>();
+    exact.add(mountedTarget(target, worldSlug).bindService());
     exact.add(sourceScoped.bindService());
     exact.add(identityScoped.bindService());
     components.services().forEach(service -> exact.add(service.bindService()));
@@ -92,6 +100,29 @@ public final class WorldPlayableDevAuthoringRegistration {
     return OrdinaryDevAuthoringPrivateServerFactory.createUnstarted(
         enabled, namespace, address, OrdinaryDevAuthoringPrivateServerFactory.Purpose.WORLD,
         keys, trust, logging, metrics, tracing, List.copyOf(exact));
+  }
+
+  static BindableService mountedTarget(WorldPlayableDevAuthoringManualFactory.Target target,
+      String worldSlug) {
+    Objects.requireNonNull(target);
+    if (!RealmEntryPolicy.isCanonicalSlug(worldSlug)) throw new IllegalArgumentException("Exact mounted World slug required");
+    var receiver = new WorldMountedAuthoringTargetServiceGrpc.WorldMountedAuthoringTargetServiceImplBase() {
+      @Override
+      public void verifyMountedAuthoringTarget(VerifyMountedAuthoringTargetRequest request,
+          StreamObserver<VerifyMountedAuthoringTargetResponse> observer) {
+        // The enclosing method-scoped owner guard already checked actual peer and exact target.
+        observer.onNext(VerifyMountedAuthoringTargetResponse.newBuilder().setRequest(request).build());
+        observer.onCompleted();
+      }
+    };
+    return WorldPlayableDevAuthoringManualFactory.scoped(receiver, GD, raw -> {
+      if (!(raw instanceof VerifyMountedAuthoringTargetRequest request)) return false;
+      DevInitialDraftSourceDeliveryGrpcCodec.requireMountedRequest(request);
+      return target.tenantId().toString().equals(request.getCanonicalTenantId())
+          && target.versionId().toString().equals(request.getCanonicalVersionId())
+          && target.gameDesignVersionRowId() == request.getGameDesignVersionId()
+          && worldSlug.equals(request.getWorldSlug());
+    });
   }
 
   private static boolean matches(WorldAuthoredSourceIntakeGrpcCodec.IntakeRequest request,

@@ -1,6 +1,7 @@
 package net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.grpc.Context;
 import net.firedevops.firemud.account.v1.DevOperatorCustodyServiceGrpc;
@@ -33,6 +34,13 @@ class AccountDevOperatorCustodyGrpcServiceTest {
     });
     withPeer("dev", "game-design-service", () ->
         assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.CREATE_DRAFT)).isFalse());
+  }
+
+  @Test
+  void privateCustodyFactoryRefusesWildcardBeforeOwnerConstruction() {
+    assertThatThrownBy(() -> AccountDevOperatorManualFactory.create(
+        true, "playable-dev", "0.0.0.0:6565", null, null, null, null, null, null,
+        null, null, 1000L, null, null)).isInstanceOf(IllegalArgumentException.class);
   }
 
   private static void withPeer(String namespace, String service, Runnable test) {

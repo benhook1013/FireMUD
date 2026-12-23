@@ -48,6 +48,21 @@ class DevInitialDraftCreationGrpcServiceTest {
       new DevInitialDraftCreationGrpcService(true, "playable-dev", owner, account::settle);
 
   @Test
+  void initialDraftListenerRejectsNonPrivateBindingsBeforeOwnerConstruction() {
+    for (String address : List.of("0.0.0.0:1234", "8.8.8.8:1234", "127.0.0.1:0", "localhost:1234")) {
+      assertThrows(IllegalArgumentException.class,
+          () -> DevInitialDraftCreationManualFactory.createUnregisteredServer(
+              true, "playable-dev", address, null, null, null, null, null));
+    }
+    assertThrows(IllegalArgumentException.class,
+        () -> DevInitialDraftCreationManualFactory.createUnregisteredServer(
+            false, "playable-dev", "127.0.0.1:1234", null, null, null, null, null));
+    assertThrows(IllegalArgumentException.class,
+        () -> DevInitialDraftCreationManualFactory.createUnregisteredServer(
+            true, "dev", "127.0.0.1:1234", null, null, null, null, null));
+  }
+
+  @Test
   void refusesDisabledWrongNamespaceAndWrongPeerBeforeOwnerOrParse() {
     assertThrows(IllegalArgumentException.class,
         () -> new DevInitialDraftCreationGrpcService(false, "playable-dev", owner, account::settle));

@@ -1,12 +1,16 @@
 package net.firedevops.firemud.gamedesign.service.impl;
 
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import java.util.Objects;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityClient;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
+import net.firedevops.firemud.common.authoring.WorldMountedAuthoringTargetClient;
 import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeClient;
+import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec;
 import net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec.ReadRequest;
 import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceDeliveryRepository;
 import net.firedevops.firemud.gamedesign.repository.GameAuthoredWorldSourceRepository;
@@ -23,6 +27,7 @@ final class OrdinaryDevAuthoredSourceDelivery {
   private final GameAuthoredWorldSourceDeliveryRepository deliveries;
   private final WorldAuthoredSourceIntakeClient worldSource;
   private final WorldAuthoredVersionIdentityClient worldVersion;
+  private final WorldMountedAuthoringTargetClient worldMount;
   private final TransactionTemplate write;
 
   OrdinaryDevAuthoredSourceDelivery(
@@ -33,7 +38,7 @@ final class OrdinaryDevAuthoredSourceDelivery {
       GameAuthoredWorldSourceDeliveryRepository deliveries,
       WorldAuthoredSourceIntakeClient worldSource,
       WorldAuthoredVersionIdentityClient worldVersion,
-      PlatformTransactionManager transactions) {
+      WorldMountedAuthoringTargetClient worldMount, PlatformTransactionManager transactions) {
     if (!enabled || !NAMESPACE.equals(namespace)) {
       throw new IllegalArgumentException("Explicit ordinary playable-dev source delivery required");
     }
@@ -42,6 +47,7 @@ final class OrdinaryDevAuthoredSourceDelivery {
     this.deliveries = Objects.requireNonNull(deliveries);
     this.worldSource = Objects.requireNonNull(worldSource);
     this.worldVersion = Objects.requireNonNull(worldVersion);
+    this.worldMount = Objects.requireNonNull(worldMount);
     write = new TransactionTemplate(Objects.requireNonNull(transactions));
     write.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     write.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -104,13 +110,31 @@ final class OrdinaryDevAuthoredSourceDelivery {
         1, NAMESPACE, target.canonicalTenantId(), source.worldSlug(), source.operationId(),
         source.evidenceDigest(), target.canonicalVersionId(), target.gameDesignVersionRowId(),
         versionReadId);
-    var expected = claim.acknowledgedReceipt().orElseGet(() -> worldSource.intake(claim.request()));
-    var confirmed = worldSource.read(read);
+    // Authenticate the complete configured World target before any source or ACK effect.
+    worldMount.verify(initial);
+    // First authenticate the exact source scope at its real target. A lost reply may
+    // already have committed; recover its original receipt instead of redispatching.
+    var priorAck = claim.acknowledgedReceipt();
+    net.firedevops.firemud.common.tenant.WorldAuthoredSourceIntakeGrpcCodec.CommittedReceipt confirmed;
+    try {
+      confirmed = worldSource.read(read);
+    } catch (StatusRuntimeException absent) {
+      if (absent.getStatus().getCode() != Status.Code.NOT_FOUND || priorAck.isPresent()) throw absent;
+      var dispatched = worldSource.intake(claim.request());
+      confirmed = worldSource.read(read);
+      if (!dispatched.equals(confirmed)) {
+        throw new IllegalStateException("World source confirmation differs from original intake");
+      }
+    }
+    // Recheck the full immutable owner binding before retaining the acknowledgement.
+    WorldAuthoredSourceIntakeGrpcCodec.toIntakeResponse(claim.request(), confirmed);
+    var expected = priorAck.orElse(confirmed);
     if (!expected.equals(confirmed)) {
       throw new IllegalStateException("World source confirmation differs from original intake");
     }
     if (claim.acknowledgedReceipt().isEmpty()) {
-      Objects.requireNonNull(write.execute(ignored -> deliveries.acknowledge(claim, confirmed)));
+      var exactConfirmed = confirmed;
+      Objects.requireNonNull(write.execute(ignored -> deliveries.acknowledge(claim, exactConfirmed)));
     }
     var acknowledged = deliveries.read(source.operationId())
         .orElseThrow(() -> new IllegalStateException("Committed source delivery unavailable"));

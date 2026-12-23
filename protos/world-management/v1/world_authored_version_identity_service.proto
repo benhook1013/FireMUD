@@ -29,3 +29,22 @@ message AssociateAuthoredWorldVersionResponse {
   // Original committed proof, including its historical read correlation on retry.
   gamedesign.v1.GetAuthoredWorldVersionStateResponse version_state_evidence = 4;
 }
+
+// Read-only proof of this explicit ordinary-dev listener's fixed configured authoring target.
+// No source/Version lookup, allocation, mutation or authorization grant.
+service WorldMountedAuthoringTargetService {
+  rpc VerifyMountedAuthoringTarget(VerifyMountedAuthoringTargetRequest)
+      returns (VerifyMountedAuthoringTargetResponse);
+}
+message VerifyMountedAuthoringTargetRequest {
+  int32 schema_version = 1;
+  string target_namespace = 2;
+  string canonical_tenant_id = 3;
+  string world_slug = 4;
+  string canonical_version_id = 5;
+  int64 game_design_version_id = 6;
+  string read_request_id = 7;
+}
+message VerifyMountedAuthoringTargetResponse {
+  VerifyMountedAuthoringTargetRequest request = 1;
+}

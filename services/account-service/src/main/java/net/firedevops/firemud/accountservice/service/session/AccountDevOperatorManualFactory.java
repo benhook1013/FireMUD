@@ -16,6 +16,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustodyGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
 import org.jooq.DSLContext;
 import org.springframework.transaction.PlatformTransactionManager;
 
@@ -34,6 +35,7 @@ final class AccountDevOperatorManualFactory {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) {
       throw new IllegalStateException("Explicit playable-dev operator policy required");
     }
+    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(enabled, namespace, address);
     var readback = new AccountDevOperatorTargetReadback(gdsChannel, entityChannel);
     var owner = new AccountDevOperatorAuthority(enabled, namespace, dsl, actors, fences,
         readback, manager, clock, lifetimeMillis);
