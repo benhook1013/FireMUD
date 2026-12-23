@@ -11,6 +11,7 @@ FireMUD is a MUD game platform.
 
 - **Stops:** when the user says stop, stop what they're replying to at once and carry on with the rest. If unsure, pause and ask.
 - **Merging:** the user merges. Don't merge, or arm auto-merge, unless they ask for that PR, directly or through the coordinator. Close a PR only when they ask, or it's superseded and you record the replacement.
+- **Draft means not ready for review.** Put your PR back in draft when you start adding something new to it. Fixing review findings, however big, doesn't count. Mark it ready once everything it's meant to do is in; passing checks alone don't make it ready.
 - **Shared PC:** work in your own worktree. Once its work is on `develop` or in a PR, a finished job leaves nothing behind: delete its worktree, scratch files and any branch an open PR doesn't need. Before you clean up after others, check that nobody is using it and no unsaved work would be lost. Otherwise leave it alone.
 - **Servers and live data:** use the machines and tools your work needs, remote ones included. Don't do anything that would lose live data for good without the user's OK. Clearing old backups is fine while a newer good one exists.
 - **Privacy:** no credentials, private messages, runtime state or provider captures in Git.
