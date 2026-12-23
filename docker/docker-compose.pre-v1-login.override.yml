@@ -74,7 +74,7 @@ services:
 
   # Account LOGIN requires one replica AOF acknowledgement (WAITAOF), so Compose runs a replica.
   redis-coord-replica:
-    image: redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed
+    image: redis:8.12.2@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
     command: ["redis-server", "--replicaof", "redis-coord", "6379", "--appendonly", "yes",
               "--appendfsync", "always", "--save", ""]
     depends_on:
@@ -82,7 +82,7 @@ services:
         condition: service_healthy
 
   pre-v1-kube-api:
-    image: python:3.12-slim@sha256:31a416db24bd8ade7dac5fd5999ba6c234d7fa79d4add8781e95f41b187f4c9a
+    image: python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
     command:
       - python3
       - /pre-v1/pre-v1-kube-api-standin.py
@@ -118,7 +118,7 @@ services:
   pre-v1-jwt-materializer:
     environment:
       FIREMUD_PRE_V1_SIGNER_READER_GID: *pre-v1-signer-reader-gid
-    image: python:3.12-slim@sha256:31a416db24bd8ade7dac5fd5999ba6c234d7fa79d4add8781e95f41b187f4c9a
+    image: python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >-
