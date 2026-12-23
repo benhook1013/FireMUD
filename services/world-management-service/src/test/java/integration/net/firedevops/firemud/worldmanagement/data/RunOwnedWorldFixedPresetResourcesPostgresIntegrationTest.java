@@ -46,6 +46,7 @@ import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateEvidenc
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.json.Rfc8785CanonicalJson;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
@@ -82,6 +83,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentit
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldOwner;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialAdmissionHoldRepository;
+import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociation;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceAssociationRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInstanceLifecycleReadRepository;
@@ -126,6 +128,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Native PostgreSQL PREPARING-only World owner proof with controlled upstream wire inputs.
@@ -1913,6 +1916,100 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                 "SELECT row_version FROM initial_admission_bind_hold WHERE hold_id = ?",
                 hold.holdId()))
         .isEqualTo(rowVersion);
+  }
+
+  @Test
+  void fixturePlacementRejectsAnotherOperationAndRetainsOriginalLocation() throws Exception {
+    controlledInstallation = registerControlledInstallation(true);
+    var fixture = prepareActiveFixtureHold();
+    var request = fixture.holdRequest();
+    var hold = fixture.holds().acquire(request, fixture.lifecycleRequest());
+    var terminal =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            hold,
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            1L,
+            91L,
+            "sha256:" + "d".repeat(64),
+            false,
+            Instant.parse("2026-10-24T01:02:03Z"));
+    // Substitute only Game Session's read. World settles the hold and writes actual native rows.
+    var holdOwner =
+        new WorldCanonicalInitialAdmissionHoldOwner(fixture.holds(), ignored -> terminal);
+    assertThat(holdOwner.settleFromAuthenticatedOwnerRead(hold)).isEqualTo(terminal);
+    var topology =
+        ownerTransaction()
+            .execute(status ->
+                fixture
+                    .lifecycleRepository()
+                    .readFixturePlacementTopologyInOwnerTransaction(
+                        fixture.lifecycleRequest(), request.activeLifecycleEpoch()))
+            .orElseThrow();
+    byte[] lifecycle = topology.lifecycle().canonicalBytes();
+    var json = objectMapper.createObjectNode();
+    json.put("schema", "world-canonical-initial-player-location-request/v3");
+    json.put("canonicalTenantId", request.canonicalTenantId().toString());
+    json.put("playableStateNamespaceId", request.playableStateNamespaceId().toString());
+    json.put("canonicalGameInstanceId", request.canonicalGameInstanceId().toString());
+    json.put("canonicalAccountId", UUID.randomUUID().toString());
+    json.put("characterId", UUID.randomUUID().toString());
+    json.put("entityAssignmentOperationId", UUID.randomUUID().toString());
+    json.put("entityAssignmentDigest", "b".repeat(64));
+    json.put("realmId", request.realmId().toString());
+    json.put("worldSlug", request.worldSlug());
+    json.put("playableStateScope", request.playableStateScope());
+    json.put("initialAdmissionHoldId", hold.holdId().toString());
+    json.put("initialAdmissionHoldFence", hold.holdFence().toString());
+    json.put("initialAdmissionOrigin", request.initialAdmissionOrigin().name());
+    json.put("initialAdmissionRequestId", request.initialAdmissionRequestId());
+    json.put("initialAdmissionRequestDigest", request.initialAdmissionRequestDigest());
+    json.put("catalogRevision", Long.toString(request.expectedCatalogRevision()));
+    json.put("initialAdmissionOwnerProofId", request.initialAdmissionRequestId());
+    json.put(
+        "initialAdmissionOwnerProofDigest", terminal.proofDigest().substring("sha256:".length()));
+    json.put("pointerAuditId", Long.toString(terminal.auditEventId()));
+    json.put("pointerVersion", Long.toString(terminal.committedPointerVersion()));
+    var seal = json.putObject("fixturePolicySeal");
+    seal.put(
+        "operationUuid", fixture.association().runOwnedFixture().fixtureOperationId().toString());
+    seal.put("evidenceDigest", fixture.association().runOwnedFixture().fixtureProvenanceDigest());
+    var room = json.putObject("fixtureInitialRoom");
+    room.put("worldInstanceId", Long.toString(topology.worldInstanceId()));
+    room.put("roomTemplateId", topology.roomTemplateId().toString());
+    room.put("roomRowId", Long.toString(topology.roomRowId()));
+    room.put("runtimeRoomInstanceId", Long.toString(topology.runtimeRoomInstanceId()));
+    room.put("canonicalRegionId", topology.canonicalRegionId().toString());
+    room.put("operationalRegionId", topology.operationalRegionId().toString());
+    json.set("activeLifecycleEvidence", objectMapper.readTree(lifecycle));
+
+    var placements =
+        new WorldCanonicalInitialPlayerLocationRepository(
+            dsl, transactionManager, fixture.lifecycleRepository());
+    var original = fixturePlacementRequest(json, UUID.randomUUID(), lifecycle);
+    var applied = placements.store(original);
+    assertThat(applied.outcome())
+        .isEqualTo(WorldCanonicalInitialPlayerLocationRepository.Outcome.APPLIED);
+    var retainedRows = allRows(dsl);
+
+    var other = fixturePlacementRequest(json, UUID.randomUUID(), lifecycle);
+    assertThatThrownBy(() -> placements.store(other))
+        .isInstanceOf(
+            WorldCanonicalInitialPlayerLocationRepository.OperationBindingConflictException.class)
+        .hasMessage("Installed fixture already owns a different initial-location operation");
+    assertThat(placements.read(other)).isEmpty();
+    assertThat(placements.store(original).resultBytes()).containsExactly(applied.resultBytes());
+    assertThat(allRows(dsl)).isEqualTo(retainedRows);
+  }
+
+  private WorldCanonicalInitialPlayerLocationRepository.Request fixturePlacementRequest(
+      ObjectNode json, UUID operation, byte[] lifecycle) throws Exception {
+    json.put("operationId", operation.toString());
+    byte[] canonical = Rfc8785CanonicalJson.canonicalizeUtf8(objectMapper.writeValueAsString(json));
+    String digest =
+        "sha256:"
+            + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(canonical));
+    return new WorldCanonicalInitialPlayerLocationRepository.Request(
+        operation, digest, canonical, lifecycle);
   }
 
   @Test

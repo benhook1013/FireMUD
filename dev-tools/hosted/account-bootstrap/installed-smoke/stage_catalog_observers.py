@@ -334,9 +334,13 @@ def stage_catalog_observers(repo, root, head):
             "metadata": metadata,
             "spec": {"selector": metadata["labels"], "ports": [{"name": "grpc", "port": 6565, "targetPort": "grpc"}]},
         }
-        receipts[service] = {"readOnlyRuntimeRoles": True, "soleWrite": effective, "pinnedRelations": len(relations)}
+        receipt = {"readOnlyRuntimeRoles": True, "soleWrite": effective, "pinnedRelations": len(relations)}
         if label == "entity" and actor_writer_enabled:
             provision_entity_actor_writer(psql, root / "actor-writer")
+            receipt["readOnlyRuntimeRoles"] = False
+            receipt["observerSoleWrite"] = receipt.pop("soleWrite")
+            receipt["actorWriterRole"] = _ACTOR_WRITER_ROLE
+        receipts[service] = receipt
     stage = stage_fixed_demo_observers(pods, services, inputs, node, request, include_entity=True)
     if actor_writer_enabled:
         stage_entity_actor_writer(pods["entity-management-service"])
