@@ -162,7 +162,7 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
-    issuer_backing=None,
+    issuer_backing=None, include_actor_placement=False,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -748,7 +748,9 @@ def hold_installed_world(
                             "digest": source["catalogDigest"],
                         }
                     ],
-                    families=first_open_owner_families(service, identifier),
+                    families=first_open_owner_families(
+                        service, identifier, include_actor_placement=include_actor_placement,
+                    ),
                 )
             else:
                 payload.update(ownership="NO_INSTANCE_STATE", ownerId="", catalogSources=[], families=[])
@@ -808,7 +810,10 @@ def hold_installed_world(
         declared_bytes = encoded(declarations)
         (root / "qualified-first-open-declarations.json").write_bytes(declared_bytes)
         stages = tuple(authored.values())
-        manifest = InstalledPlayManifest(stages[:-1], stages[-1], {}, request, first_open_only=True)
+        manifest = InstalledPlayManifest(
+            stages[:-1], stages[-1], {}, request, first_open_only=True,
+            include_actor_placement=include_actor_placement,
+        )
         pins = {k: world_socket[k] for k in ("nodeUid", "pvUid", "claimUid")}
         pins.update(
             namespaceUid=owner_input["namespaceUid"], worldUid=lineage[("active", "world-management-service")][0]
@@ -897,6 +902,8 @@ def hold_installed_world(
                     print("Installed catalog provenance receipt unavailable.", file=sys.stderr)
             print(f"Installed World first OPEN {terminal[2]}: {terminal[0]} ({terminal[1]})", file=sys.stderr)
 
+        placement_cleanup_results = []
+
         def serve(check_clients):
             return serve_installed_play_fixture(
                 custody,
@@ -921,6 +928,7 @@ def hold_installed_world(
                 coordination_exchange_seconds=90,
                 termination_request_id=uuid4(),
                 execute_owner_sql=lambda *args: pg(*args, read_only=False),
+                placement_cleanup_result=placement_cleanup_results.append if include_actor_placement else None,
             )
 
         def check_installed_clients(terminal):
@@ -945,6 +953,8 @@ def hold_installed_world(
                 "fixture": scope["cluster"],
             }
             (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
+            if placement_cleanup_results and placement_cleanup_results[0] is not None:
+                raise RuntimeError("Installed World placement cleanup evidence did not verify") from placement_cleanup_results[0]
             return termination
 
         return _complete_with_held_client_check(

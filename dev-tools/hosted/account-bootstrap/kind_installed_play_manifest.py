@@ -305,6 +305,7 @@ def serve_installed_play_fixture(
     post_open_seconds=None,
     termination_request_id=None,
     execute_owner_sql=None,
+    placement_cleanup_result=None,
 ):
     """Seal an exact applied installation and hold its World operation through terminal readback.
 
@@ -415,6 +416,7 @@ def serve_installed_play_fixture(
             termination_result = terminate_installed_first_open(
                 read_first_open_sql, execute_owner_sql, custody.require_current,
                 operation_id=operation_id, digest=digest, termination_request_id=termination_request_id,
+                placement_cleanup_result=placement_cleanup_result,
             )
 
     first_open = serve_late_pinned_installation(

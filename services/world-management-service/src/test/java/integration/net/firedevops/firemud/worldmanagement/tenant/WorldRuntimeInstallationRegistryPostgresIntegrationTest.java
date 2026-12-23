@@ -166,8 +166,10 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     }
   }
 
-  private static boolean placementCleanupAuthorized(Fixture fixture, UUID instance, String namespace) {
-    return fixture.dsl
+  private static boolean placementCleanupAuthorized(
+      Fixture fixture, UUID instance, String namespace) {
+    return fixture
+        .dsl
         .fetchSingle(
             "SELECT world_fixture_placement_cleanup_launch_authorized(?::uuid, ?::varchar)",
             instance,
@@ -176,9 +178,10 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
   }
 
   private static byte[] placementCleanupArtifact(Fixture fixture) {
-    var catalog = fixture.dsl.fetchSingle(
-        "SELECT catalog_epoch,catalog_digest FROM world_runtime_family_catalog_epoch "
-            + "ORDER BY catalog_epoch DESC LIMIT 1");
+    var catalog =
+        fixture.dsl.fetchSingle(
+            "SELECT catalog_epoch,catalog_digest FROM world_runtime_family_catalog_epoch "
+                + "ORDER BY catalog_epoch DESC LIMIT 1");
     byte[] original = artifact();
     var installation = (ObjectNode) JSON.readTree(original);
     var members = (ArrayNode) installation.path("members");
@@ -191,9 +194,14 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
     source.put("epoch", catalog.get("catalog_epoch", Long.class).toString());
     source.put("digest", catalog.get("catalog_digest", String.class));
     var families = world.putArray("families");
-    for (String name : List.of(
-        "character_location", "region_instance", "room_instance", "room_instance_exit",
-        "world_instance", "zone_instance")) {
+    for (String name :
+        List.of(
+            "character_location",
+            "region_instance",
+            "room_instance",
+            "room_instance_exit",
+            "world_instance",
+            "zone_instance")) {
       var family = families.addObject();
       family.put("familyId", name);
       family.put("catalogSourceId", source.path("sourceId").asText());

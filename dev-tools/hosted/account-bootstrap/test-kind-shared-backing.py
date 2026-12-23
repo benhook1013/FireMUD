@@ -52,9 +52,9 @@ class SharedBackingTest(unittest.TestCase):
                 def create(objects, _manifest):
                     return {(o["kind"], o["metadata"]["name"]): "uid" for o in objects}
                 scope.create.side_effect = create
-                def bound(pairs, created):
+                def bound(pairs, created, *, actor_claims_enabled=enabled):
                     names = {pvc["metadata"]["name"] for _, pvc in pairs}
-                    self.assertEqual(names, base | (set(actor_paths) if enabled else set()))
+                    self.assertEqual(names, base | (set(actor_paths) if actor_claims_enabled else set()))
                     self.assertEqual(len(created), 2 * len(names))
                     return {name: {"claimUid": name} for name in names}
                 scope.bound.side_effect = bound

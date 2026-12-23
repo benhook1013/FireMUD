@@ -11,11 +11,13 @@ import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
+import java.security.cert.X509Certificate;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
@@ -387,6 +389,12 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
         });
     assertThat(admitted.error).isNull();
     assertThat(admitted.value.getRoomInstanceKey()).isEqualTo("R-37");
+    assertThat(admitted.completed).isTrue();
+    assertThat(admitted.value.hasRegion()).isTrue();
+    assertThat(
+            WorldCanonicalInstanceLifecycleGrpcCodec.fromFixtureResponse(
+                selector, admitted.value.getLifecycle()))
+        .isEqualTo(fixture);
     assertThat(admitted.value.getRegion().getPrivateWorldInstanceKey()).isEqualTo(21);
     assertThat(admitted.value.getRegion().getRoomTemplateUuid()).isEqualTo(template.toString());
     assertThat(admitted.value.getRegion().getCanonicalRegionInstanceUuid())
@@ -397,22 +405,38 @@ class WorldCanonicalInstanceLifecycleReadGrpcServiceTest {
   }
 
   @Test
-  void installedFixtureLookRequiresThePinnedGameLogicLeaf() {
+  void installedFixtureLookRequiresThePinnedGameLogicLeaf() throws Exception {
     var repository = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
     var rooms = mock(RoomService.class);
     var placements = mock(CanonicalInitialPlayerLocationService.class);
+    var pinnedLeaf = mock(X509Certificate.class);
+    when(pinnedLeaf.getEncoded()).thenReturn(new byte[] {1});
+    var pinned = GrpcPeerCertificateEvidence.fromCertificate(pinnedLeaf).orElseThrow();
+    var otherLeaf = mock(X509Certificate.class);
+    when(otherLeaf.getEncoded()).thenReturn(new byte[] {2});
+    var other = GrpcPeerCertificateEvidence.fromCertificate(otherLeaf).orElseThrow();
     var look =
         RunOwnedFixtureLookWorldGrpcService.installed(
-            repository, rooms, "dev", placements, "a".repeat(64));
-    var result = new Collector<ReadRunOwnedFixtureLookRoomResponse>();
+            repository, rooms, "dev", placements, pinned.leafSha256());
+    var request = ReadRunOwnedFixtureLookRoomRequest.getDefaultInstance();
+    var peerContext =
+        Context.current()
+            .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-logic-service", "dev"));
+    var absent = new Collector<ReadRunOwnedFixtureLookRoomResponse>();
+    var rejected = new Collector<ReadRunOwnedFixtureLookRoomResponse>();
+    var admitted = new Collector<ReadRunOwnedFixtureLookRoomResponse>();
 
-    Context.current()
-        .withValue(GrpcPeerIdentity.CONTEXT_KEY, peer("game-logic-service", "dev"))
-        .run(() ->
-            look.readRunOwnedFixtureLookRoom(
-                ReadRunOwnedFixtureLookRoomRequest.getDefaultInstance(), result));
+    peerContext.run(() -> look.readRunOwnedFixtureLookRoom(request, absent));
+    peerContext
+        .withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, other)
+        .run(() -> look.readRunOwnedFixtureLookRoom(request, rejected));
+    peerContext
+        .withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, pinned)
+        .run(() -> look.readRunOwnedFixtureLookRoom(request, admitted));
 
-    assertThat(result.error).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(absent.error).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(rejected.error).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(admitted.error).isEqualTo(Status.Code.INVALID_ARGUMENT);
     verifyNoInteractions(repository, rooms, placements);
   }
 

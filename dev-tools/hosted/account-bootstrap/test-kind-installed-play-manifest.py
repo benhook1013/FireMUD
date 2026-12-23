@@ -41,6 +41,7 @@ from kind_coordination_tls import (
     receiver_coordination_reference,
 )
 from kind_first_open_lifecycle import (
+    _verified_placement_cleanup,
     first_open_owner_families,
     read_committed_first_open,
     terminate_installed_first_open,
@@ -1075,6 +1076,36 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
+    def test_placement_cleanup_replay_matches_the_independent_owner_read(self):
+        operation_id = str(UUID(int=71))
+        for placed in (False, True):
+            with self.subTest(placed=placed):
+                location = {"operationId": operation_id, "locationRowDigest": "sha256:" + "a" * 64}
+                operation = {
+                    "operationId": operation_id, "requestDigest": "sha256:" + "b" * 64,
+                    "resultDigest": "sha256:" + "c" * 64, "outcome": "APPLIED",
+                }
+                disposition = "RETAINED_FENCED_INITIAL_LOCATION" if placed else "ABSENT"
+                location_evidence = {"disposition": disposition}
+                if placed:
+                    location_evidence.update(
+                        location, requestDigest=operation["requestDigest"], resultDigest=operation["resultDigest"],
+                    )
+                ack = json.dumps({
+                    "schema": "world-run-owned-fixed-preset-cleanup-ack/v2",
+                    "characterLocation": location_evidence,
+                }).encode()
+                current = {
+                    "ack": ack.hex(), "digest": "sha256:" + sha256(ack).hexdigest(),
+                    "locations": [location] if placed else [], "operations": [operation] if placed else [],
+                }
+                self.assertEqual(_verified_placement_cleanup(json.dumps(current), ack.hex()), disposition)
+                with self.assertRaisesRegex(ValueError, "acknowledgement bytes changed"):
+                    _verified_placement_cleanup(json.dumps(current), b"different replay".hex())
+                current["locations"] = [location, location]
+                with self.assertRaisesRegex(ValueError, "unexpected location history"):
+                    _verified_placement_cleanup(json.dumps(current), ack.hex())
+
     def test_first_open_cleanup_rechecks_each_owner_and_committed_terminal(self):
         operation = UUID("11111111-1111-4111-8111-111111111111")
         request = UUID("22222222-2222-4222-8222-222222222222")

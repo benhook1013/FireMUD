@@ -678,6 +678,7 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
                 coordinate=bind_coordination,
                 held_login_storage=True,
                 issuer_backing=backing,
+                include_actor_placement=os.environ.get("FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT") == "true",
                 after_terminal=lambda _: prove_held_clients(scope, gateway, proxy, gs),
             )
     finally:

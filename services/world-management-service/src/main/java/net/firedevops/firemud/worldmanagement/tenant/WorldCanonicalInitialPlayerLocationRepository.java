@@ -596,6 +596,18 @@ public final class WorldCanonicalInitialPlayerLocationRepository {
       requireSameOperationBinding(prior, request);
       return true;
     }
+    if (parsed.fixturePlacement() != null
+        && dsl.fetchOne(
+                "SELECT 1 FROM world_canonical_initial_player_location_operation "
+                    + "WHERE world_instance_id=? OR canonical_game_instance_id=? LIMIT 1",
+                worldInstanceId,
+                parsed.canonicalGameInstanceId())
+            != null) {
+      // A placement-aware installed run owns at most one original placement and its exact replay.
+      // Retaining a second operation, including a conflict, would prevent authenticated cleanup.
+      throw new OperationBindingConflictException(
+          "Installed fixture already owns a different initial-location operation");
+    }
     Record existingLocation =
         dsl.fetchOne(
             "SELECT initial_location_operation_id FROM character_location "
