@@ -1,6 +1,7 @@
 """SQL privileges for the installed ordinary first original-NEW admission owner."""
 
 from kind_installed_initial_account_storage import ORIGINAL_ACTOR_VALIDATORS, provision_pinned_game_session_storage
+from kind_installed_original_new_storage import FIXTURE_RUNTIME_COMPLETION_SELECT
 
 ROLE = "game_session_fixture_final_admission"
 PASSWORD = "game-session/final-admission-runtime.password"
@@ -118,6 +119,7 @@ _INSERT = {
 }
 
 _SELECT = {
+    **FIXTURE_RUNTIME_COMPLETION_SELECT,
     _PREFIX + "issuer_bootstrap_coverage_counter": ("issuer_id", "last_issued_coverage_generation"),
     # Every final-source read checks the retained issuer acknowledgement against its counter.
     _PREFIX + "issuer_binding_local_ack_gen_counter": (

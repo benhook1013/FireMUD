@@ -24,6 +24,19 @@ _CANONICAL_READS = (
     "issuer_partition_mutation", "issuer_partition_mutation_head", "issuer_partition_reservation",
     "realm_catalog", "tenant_gameplay_tag",
 )
+# On a run-owned fixture world the transition's runtime fence (V1073) proves the completed runtime as
+# the calling role. It compares exactly these columns when a transition becomes provisional and again
+# when it commits, so the final admission role needs the same read.
+FIXTURE_RUNTIME_COMPLETION_SELECT = {
+    "game_session_run_owned_fixture_runtime_completion": (
+        "target_namespace", "initial_admission_request_id", "request_digest", "fixture_provenance_digest",
+        "canonical_tenant_id", "world_slug", "realm_id", "playable_state_namespace_id", "playable_state_scope",
+        "canonical_game_instance_id", "canonical_version_id", "expected_catalog_revision",
+        "active_lifecycle_epoch", "origin_kind", "expected_prior_pointer_version", "hold_id", "hold_fence",
+        "hold_binding_digest", "game_session_tenant_id", "game_instance_id", "control_plane_request_id",
+        "captured_starting_row_version", "completed_running_row_version",
+    ),
+}
 _TABLE_SELECT = (
     *(_PREFIX + name for name in _CANONICAL_READS),
     "game_instances",
@@ -217,6 +230,7 @@ def provision_original_new_storage(scope):
         column_grants={
             "SELECT": {
                 "game_session_tenant_scope_reservation": ("game_session_tenant_id", "reservation_kind"),
+                **FIXTURE_RUNTIME_COMPLETION_SELECT,
             },
             "INSERT": {_PREFIX + name: columns for name, columns in _INSERT.items()},
             "UPDATE": {

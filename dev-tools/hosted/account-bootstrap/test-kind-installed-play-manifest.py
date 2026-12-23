@@ -4,6 +4,7 @@
 import importlib
 import json
 import os
+import re
 import runpy
 import socket
 import struct
@@ -2015,6 +2016,32 @@ class InstalledFinalAdmissionStorageTest(unittest.TestCase):
         cutoff = prefix + "issuer_admission_cutoff_target"
         self.assertNotIn(cutoff, grants["table_select"])
         self.assertFalse(any(cutoff in tables for tables in grants["column_grants"].values()))
+
+    def test_both_admission_owners_read_only_the_fence_columns_of_the_fixture_completion(self):
+        installed_smoke = Path(__file__).with_name("installed-smoke")
+        completion = "game_session_run_owned_fixture_runtime_completion"
+        migration = (
+            Path(__file__).resolve().parents[3]
+            / "services/game-session-service/src/main/resources/db/migration"
+            / "V1073__run_owned_fixture_binding_runtime_fence.sql"
+        ).read_text(encoding="utf-8")
+        compared = set(re.findall(r"\bcompletion\.([a-z_]+)", migration))
+        self.assertTrue(compared)
+        for module, provision_name in (
+            ("kind_installed_original_new_storage", "provision_original_new_storage"),
+            ("kind_installed_final_admission_storage", "provision_final_admission_storage"),
+        ):
+            with self.subTest(module=module):
+                with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
+                    storage = importlib.import_module(module)
+                with patch.object(storage, "provision_pinned_game_session_storage") as provision:
+                    getattr(storage, provision_name)(Mock())
+                grants = provision.call_args.kwargs
+                columns = grants["column_grants"]
+                self.assertEqual(set(columns["SELECT"][completion]), compared)
+                self.assertNotIn(completion, grants["table_select"])
+                self.assertNotIn(completion, columns["INSERT"])
+                self.assertNotIn(completion, columns["UPDATE"])
 
 
 class InstalledFenceCleanupTest(unittest.TestCase):
