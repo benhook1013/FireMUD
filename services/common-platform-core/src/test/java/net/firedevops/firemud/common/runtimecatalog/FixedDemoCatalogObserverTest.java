@@ -215,8 +215,7 @@ class FixedDemoCatalogObserverTest {
                         .setEvidenceDigest(digest('1'))))
         .setCorePayload(
             PreseededActorAssignmentCorePayload.newBuilder()
-                .setActorKind(
-                    CanonicalGameplayRosterActorKind.CANONICAL_GAMEPLAY_ROSTER_ACTOR_KIND_PLAYER)
+                .setActorKind(CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
                 .setDisplayName("\uD83D\uDE00".repeat(100)))
         .setMutationIntentDigest("9abebfb807bd7df54757cb97eabac6685294caac90940fe28f94f64b61604b6a")
         .build();
