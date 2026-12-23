@@ -7,17 +7,15 @@ import io.grpc.ServerCallHandler;
 import io.grpc.Status;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.runtimecatalog.RunOwnedRuntimeCatalogTransport;
 import net.firedevops.firemud.common.security.AuthTokenInterceptor;
 import net.firedevops.firemud.common.security.GrpcAuthProperties;
 import net.firedevops.firemud.common.security.JwtUtil;
-import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider;
 import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldRuntimeFamilyCatalogReadServiceGrpc;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -49,32 +47,20 @@ public class WorldLifecycleGrpcAuthenticationConfiguration {
       @Qualifier("jwtUtil") JwtUtil jwt,
       GrpcAuthProperties auth,
       Environment environment,
-      ObjectProvider<RunOwnedCanonicalWorldLaunchEvidenceProvider> fixtureEvidence,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
     Set<String> ordinary = Set.copyOf(auth.getPublicMethods());
     if (environment.matchesProfiles(RunOwnedRuntimeCatalogTransport.PROFILE)
         && environment.getProperty(
             "firemud.smoke.kind-runtime-catalog.enabled", Boolean.class, false)) {
-      // Preserve the existing run-owned catalog transport and fixture-only method scope.
-      boolean installedLifecycle =
-          environment.matchesProfiles(
-                  "installed-play-kind & run-owned-kind-world-installation & !production")
-              && fixtureEvidence.stream()
-                  .anyMatch(RunOwnedCanonicalWorldLaunchEvidenceProvider::isEnabled);
+      // The fixture transport applies the same peer-only rule to the lifecycle methods.
       return new RunOwnedRuntimeCatalogTransport(
           jwt,
           ordinary,
           WorldRuntimeFamilyCatalogReadServiceGrpc.getReadWorldRuntimeFamilyCatalogMethod()
               .getFullMethodName(),
           namespace,
-          installedLifecycle
-              ? Map.of(
-                  WorldManagementServiceGrpc.getPrepareWorldInstanceMethod().getFullMethodName(),
-                  "game-session-service",
-                  WorldManagementServiceGrpc.getActivatePreparedWorldInstanceMethod()
-                      .getFullMethodName(),
-                  "game-session-service")
-              : Map.of());
+          LIFECYCLE_METHODS.stream()
+              .collect(Collectors.toMap(method -> method, method -> "game-session-service")));
     }
     return ordinaryTransport(jwt, ordinary, namespace);
   }
