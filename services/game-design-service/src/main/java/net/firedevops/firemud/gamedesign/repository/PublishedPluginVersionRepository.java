@@ -201,7 +201,7 @@ public class PublishedPluginVersionRepository {
     entity.setComponentPolicyDecision(record.get(COMPONENT_POLICY_DECISION));
     entity.setNotes(record.get(NOTES));
     entity.setStatusReason(record.get(STATUS_REASON));
-    entity.setLastChangedAt(record.get(LAST_CHANGED_AT));
+    entity.setLastChangedAt(record.get(LAST_CHANGED_AT, LocalDateTime.class));
     return entity;
   }
 }
