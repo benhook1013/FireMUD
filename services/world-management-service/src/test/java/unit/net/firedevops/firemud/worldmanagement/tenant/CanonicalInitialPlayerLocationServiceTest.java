@@ -302,6 +302,60 @@ class CanonicalInitialPlayerLocationServiceTest {
   }
 
   @Test
+  void installedLookKeepsWorldLocalPlacementRegionAndActorChecksWithoutNestedEntityRead() {
+    var fixture = request().toBuilder().setSchemaVersion(3);
+    fixture.setExpectedTarget(fixture.getExpectedTarget().toBuilder()
+        .clearPublishedReleaseBundleRef()
+        .setFixturePolicySeal(
+            net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal
+                .newBuilder().setOperationUuid("abababab-abab-4bab-8bab-abababababab")
+                .setEvidenceDigest("sha256:" + "d".repeat(64))));
+    var wire = fixture.build();
+    var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRegionRequest(wire);
+    var placement = new Result(
+        Outcome.APPLIED, null,
+        new RoomTemplateRef(TENANT, VERSION, uuid("abababab-abab-4bab-8bab-abababababab")),
+        9182L, new byte[] {1}, "sha256:" + "a".repeat(64),
+        new byte[] {2}, "sha256:" + "b".repeat(64), true);
+    var location = mock(WorldCanonicalInitialPlayerLocationRepository.class);
+    var seal = selection.expectedTarget().getFixturePolicySeal();
+    when(location.readByOperationId(
+        eq(selection.placementOperationId()), any(RequestSelector.class), eq(seal)))
+        .thenReturn(Optional.of(placement));
+    var region = mock(WorldCanonicalInitialPlayerLocationRepository.RegionResult.class);
+    when(region.runtimeRoomInstanceKey()).thenReturn(9182L);
+    when(location.readInitialPlayerLocationRegion(any(RequestSelector.class), eq(seal)))
+        .thenReturn(Optional.of(region));
+    var lifecycleRequest = mock(Request.class);
+    when(lifecycleRequest.canonicalTenantId()).thenReturn(TENANT);
+    when(lifecycleRequest.canonicalGameInstanceId()).thenReturn(GAME_INSTANCE);
+    when(lifecycleRequest.worldSlug()).thenReturn(selection.worldSlug());
+    when(lifecycleRequest.canonicalVersionId()).thenReturn(VERSION);
+    when(lifecycleRequest.playableStateNamespaceId()).thenReturn(PLAYABLE_NAMESPACE);
+    when(lifecycleRequest.playableStateScope()).thenReturn("SHARED");
+    var lifecycle = mock(WorldCanonicalInstanceLifecycleReadRepository.class);
+    var rooms = mock(net.firedevops.firemud.worldmanagement.service.RoomService.class);
+    var entity = mock(CanonicalInitialPlayerLocationService.EntityReceiptReader.class);
+    var holds = mock(WorldCanonicalInitialAdmissionHoldRepository.class);
+    var gameSession = mock(GameSessionCanonicalInitialAdmissionOwnerClient.class);
+    var service = service(selection, location, holds, gameSession, entity);
+    // An absent local World view must stay absent even with a matching retained placement.
+    when(lifecycle.readRunOwnedFixtureStartRoomView(
+        lifecycleRequest, "R-9182", "en", rooms, selection)).thenReturn(Optional.empty());
+    assertThat(service.readInstalledFixtureLookRoom(
+        lifecycleRequest, wire, "R-9182", "en", lifecycle, rooms)).isEmpty();
+    verify(location).readInitialPlayerLocationRegion(any(RequestSelector.class), eq(seal));
+    verify(lifecycle).readRunOwnedFixtureStartRoomView(
+        lifecycleRequest, "R-9182", "en", rooms, selection);
+    verifyNoInteractions(entity, holds, gameSession);
+
+    // The separate placement/region proof path still requires its own authenticated Entity read.
+    assertThatThrownBy(() -> service.readRegion(selection))
+        .isInstanceOf(StatusRuntimeException.class);
+    verify(entity).read(any());
+  }
+
+  @Test
   void regionReadWithAbsentPlacementReturnsEmptyWithoutReadingRegion() {
     var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request());
     var location = emptyLocation(selection);
