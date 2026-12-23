@@ -217,6 +217,45 @@ class WorldDraftTerminalOutcomePostgresIntegrationTest {
   }
 
   @Test
+  void exactTerminalReadbackPreservesDistinctCommittedOutcomesAndRetainedRows() throws Exception {
+    var appliedApplication = currentGraphApplication(fixture());
+    var abortedApplication = currentGraphApplication(fixture());
+    var applications = controlledGraphApplicationService();
+    var terminals = terminalService();
+    var applied = applications.apply(appliedApplication);
+    var abortedOperation = abortedApplication.operation();
+    var aborted = terminals.recordDefinitiveAbort(abortedOperation);
+    assertThat(aborted.observedEpochs())
+        .extracting(WorldDraftTerminalOutcome.ObservedEpoch::epoch)
+        .isNotEmpty()
+        .containsOnly("0");
+
+    var appliedOperation = appliedApplication.operation();
+    var retainedBefore =
+        List.of(
+            retainedTerminalSourceFenceAndEpochSnapshot(appliedOperation),
+            retainedTerminalSourceFenceAndEpochSnapshot(abortedOperation));
+    assertThat(terminals.readDefinitiveAbort(appliedOperation)).isEmpty();
+    var retainedAbort = terminals.readDefinitiveAbort(abortedOperation).orElseThrow();
+    assertThat(retainedAbort.canonicalBytes()).containsExactly(aborted.canonicalBytes());
+    assertThat(retainedAbort.observedEpochs()).containsExactlyElementsOf(aborted.observedEpochs());
+    assertThat(retainedAbort.recordedAt()).isEqualTo(aborted.recordedAt());
+    assertThat(
+            applications
+                .readCommitted(NAMESPACE, appliedOperation.accountBindingBytes())
+                .orElseThrow()
+                .canonicalBytes())
+        .containsExactly(applied.canonicalBytes());
+    assertThat(count("world_draft_graph_application", appliedOperation.requestId())).isEqualTo(1L);
+    assertThat(count("world_draft_graph_application", abortedOperation.requestId())).isZero();
+    assertThat(
+            List.of(
+                retainedTerminalSourceFenceAndEpochSnapshot(appliedOperation),
+                retainedTerminalSourceFenceAndEpochSnapshot(abortedOperation)))
+        .containsExactlyElementsOf(retainedBefore);
+  }
+
+  @Test
   void committedGraphApplicationCannotBeRelabeledAsAborted() throws Exception {
     WorldDraftGraphApplication application = currentGraphApplication(fixture());
     var applicationService = controlledGraphApplicationService();
@@ -1206,4 +1245,66 @@ class WorldDraftTerminalOutcomePostgresIntegrationTest {
       WorldAuthoredSourceIntakeReceipt intake,
       WorldAuthoredVersionIdentityReceipt version,
       OwnerBinding owner) {}
+
+  private String retainedTerminalSourceFenceAndEpochSnapshot(
+      WorldDraftTerminalOperation operation) {
+    String snapshot =
+        Objects.requireNonNull(
+                dsl.fetchOne(
+                    """
+                    SELECT jsonb_build_object(
+                        'intake', to_jsonb(intake),
+                        'identity', to_jsonb(version_identity),
+                        'owner', to_jsonb(owner_row),
+                        'terminal', (
+                            SELECT to_jsonb(terminal)
+                            FROM world_draft_terminal_outcome terminal
+                            WHERE terminal.operation_id = ?
+                        ),
+                        'application', (
+                            SELECT to_jsonb(application)
+                            FROM world_draft_graph_application application
+                            WHERE application.operation_id = ?
+                        ),
+                        'terminal_identity', (
+                            SELECT to_jsonb(terminal_identity)
+                            FROM world_draft_graph_terminal_identity terminal_identity
+                            WHERE terminal_identity.operation_id = ?
+                        ),
+                        'aggregate_epochs', COALESCE((
+                            SELECT jsonb_agg(
+                                to_jsonb(epoch) ORDER BY epoch.aggregate_type, epoch.aggregate_id
+                            )
+                            FROM world_design_aggregate_epoch epoch
+                            WHERE epoch.tenant_id = version_identity.local_tenant_key
+                              AND epoch.version_id = version_identity.local_version_key
+                        ), '[]'::jsonb),
+                        'scope_epochs', COALESCE((
+                            SELECT jsonb_agg(
+                                to_jsonb(epoch) ORDER BY epoch.scope_type, epoch.scope_id
+                            )
+                            FROM world_design_scope_epoch epoch
+                            WHERE epoch.tenant_id = version_identity.local_tenant_key
+                              AND epoch.version_id = version_identity.local_version_key
+                        ), '[]'::jsonb)
+                    )::text
+                    FROM world_authored_version_identity version_identity
+                    JOIN world_authored_source_intake intake
+                      ON intake.operation_id = version_identity.intake_operation_id
+                    JOIN world_design_publication_fence_owner owner_row
+                      ON owner_row.target_namespace = version_identity.target_namespace
+                     AND owner_row.canonical_tenant_id = version_identity.canonical_tenant_id
+                     AND owner_row.local_tenant_key = version_identity.local_tenant_key
+                     AND owner_row.version_id = version_identity.local_version_key
+                    WHERE version_identity.operation_id = ?
+                    """,
+                    operation.operationId(),
+                    operation.operationId(),
+                    operation.operationId(),
+                    operation.ownerBinding().versionIdentityOperationId()),
+                "retained World source/fence/outcome rows must exist")
+            .get(0, String.class);
+    // PostgreSQL to_jsonb retains BYTEA columns as their complete hexadecimal values.
+    return Objects.requireNonNull(snapshot, "retained World snapshot must exist");
+  }
 }
