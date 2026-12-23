@@ -9,7 +9,9 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -41,6 +43,7 @@ import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.domain.Pageable;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
 import org.springframework.transaction.TransactionDefinition;
@@ -153,7 +156,16 @@ class PluginPublicationHoldPostgresIntegrationTest {
             Optional.empty());
     var executor = Executors.newFixedThreadPool(2);
     try {
-      var first = executor.submit(() -> tx.execute(status -> publish(service, "plugin-v1")));
+      var first =
+          executor.submit(() -> {
+            try {
+              return tx.execute(status -> publish(service, "plugin-v1"));
+            } catch (RuntimeException failure) {
+              // Report the real cause instead of a timeout when publication stops before export.
+              firstBackend.completeExceptionally(failure);
+              throw failure;
+            }
+          });
       int owner = firstBackend.get(10, TimeUnit.SECONDS);
       var second =
           executor.submit(() ->
@@ -183,6 +195,18 @@ class PluginPublicationHoldPostgresIntegrationTest {
       assertThat(refused.getPublicationState()).isEqualTo(VersionLifecycleState.SIGNATURE_VERIFIED);
       assertThat(refused.getDistributionManifestHash()).isEmpty();
       assertThat(dsl.fetchCount(DSL.table(DSL.name("plugin_version_status_events")))).isEqualTo(1);
+      Instant changedAt = retained.getLastChangedAt().toInstant(ZoneOffset.UTC);
+      assertThat(
+              events.findEvents(
+                  TENANT,
+                  PLUGIN,
+                  "plugin-v1",
+                  null,
+                  changedAt.minusSeconds(1),
+                  changedAt.plusSeconds(1),
+                  Pageable.unpaged()))
+          .singleElement()
+          .satisfies(event -> assertThat(event.getObservedAt()).isEqualTo(changedAt));
       verify(storage, times(1)).exportPluginAssets(any(), any(), any(), any());
       verify(storage, times(0)).loadPluginBundle(TENANT, PLUGIN, "plugin-v2");
     } finally {

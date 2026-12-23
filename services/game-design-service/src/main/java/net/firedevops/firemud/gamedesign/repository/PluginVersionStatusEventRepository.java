@@ -124,7 +124,7 @@ public class PluginVersionStatusEventRepository {
         VersionLifecycleState.valueOf(record.get(PREVIOUS_PUBLICATION_STATE)));
     event.setNewPublicationState(VersionLifecycleState.valueOf(record.get(NEW_PUBLICATION_STATE)));
     event.setStatusReason(record.get(STATUS_REASON));
-    event.setObservedAt(record.get(OBSERVED_AT));
+    event.setObservedAt(record.get(OBSERVED_AT, Instant.class));
     Integer rowVersion = record.get(ROW_VERSION);
     event.setRowVersion(rowVersion == null ? 0 : rowVersion);
     return event;
