@@ -373,6 +373,9 @@ class AccountCredentialAbuseRedisIntegrationTest {
         earliestExpiry = Math.min(earliestExpiry, expiry);
       }
       long before = metric(inspector.sync().info("stats"), "evicted_keys");
+      // Redis tracks key age in whole seconds. Let the seeded keys become older than the fillers,
+      // otherwise eviction can pick only fillers.
+      TimeUnit.MILLISECONDS.sleep(1_200);
       byte[] payload = new byte[64 * 1024];
       List<byte[]> fillers = new ArrayList<>();
       // At most 32 MiB is sent to the 16 MiB evictable run-owned cache, never a shared store.
