@@ -56,6 +56,9 @@ class AuthoredDraftPublishSelectionBindingTest {
       assertThat(digest).isNotEqualTo(original.digest());
       assertThat(AuthoredDraftPublishSelectionBinding.fromStored(changed, digest).canonicalJson())
           .isEqualTo(changed);
+      assertThatThrownBy(
+              () -> AuthoredDraftPublishSelectionBinding.fromStored(changed, original.digest()))
+          .isInstanceOf(IllegalArgumentException.class);
     }
     for (String field :
         List.of(
