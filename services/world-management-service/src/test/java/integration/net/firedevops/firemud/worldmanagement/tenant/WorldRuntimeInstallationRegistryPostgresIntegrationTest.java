@@ -181,9 +181,11 @@ class WorldRuntimeInstallationRegistryPostgresIntegrationTest {
             + "ORDER BY catalog_epoch DESC LIMIT 1");
     byte[] original = artifact();
     var installation = (ObjectNode) JSON.readTree(original);
-    var world = (ObjectNode) installation.path("members").get(1);
+    var members = (ArrayNode) installation.path("members");
+    var world = (ObjectNode) members.remove(1);
     world.put("workloadName", "world-management-service");
     world.put("containerName", "world-management-service");
+    members.add(world);
     var source = (ObjectNode) world.path("catalogSources").get(0);
     source.put("contract", "world-runtime-family-catalog/v1");
     source.put("epoch", catalog.get("catalog_epoch", Long.class).toString());
