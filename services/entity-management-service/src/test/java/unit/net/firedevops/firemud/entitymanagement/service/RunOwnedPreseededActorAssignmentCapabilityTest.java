@@ -111,8 +111,11 @@ class RunOwnedPreseededActorAssignmentCapabilityTest {
             UUID.fromString("41000000-0000-4000-8000-000000000001"), seal.evidenceDigest());
     var changedOperation =
         new PreseededActorAssignmentRequest(
-            fixture.assignmentUuid(), fixture.canonicalAccountUuid(), fixture.corePayload(),
-            withFixtureSeal(fixtureTarget, fixtureTarget.frozenPolicyDigest(), changedOperationSeal));
+            fixture.assignmentUuid(),
+            fixture.canonicalAccountUuid(),
+            fixture.corePayload(),
+            withFixtureSeal(
+                fixtureTarget, fixtureTarget.frozenPolicyDigest(), changedOperationSeal));
     assertThat(PreseededActorAssignmentGrantIntentDigest.compute(changedOperation))
         .isNotEqualTo(fixtureDigest);
     assertThat(capability.matchesRequest(changedOperation)).isFalse();
@@ -124,11 +127,13 @@ class RunOwnedPreseededActorAssignmentCapabilityTest {
         new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
             seal.operationUuid(), "sha256:" + changedFrozenDigest);
     assertThatThrownBy(() ->
-        withFixtureSeal(fixtureTarget, fixtureTarget.frozenPolicyDigest(), changedDigestSeal))
+            withFixtureSeal(fixtureTarget, fixtureTarget.frozenPolicyDigest(), changedDigestSeal))
         .isInstanceOf(IllegalArgumentException.class);
     var changedDigest =
         new PreseededActorAssignmentRequest(
-            fixture.assignmentUuid(), fixture.canonicalAccountUuid(), fixture.corePayload(),
+            fixture.assignmentUuid(),
+            fixture.canonicalAccountUuid(),
+            fixture.corePayload(),
             withFixtureSeal(fixtureTarget, changedFrozenDigest, changedDigestSeal));
     assertThat(PreseededActorAssignmentGrantIntentDigest.compute(changedDigest))
         .isNotEqualTo(fixtureDigest);
@@ -139,12 +144,22 @@ class RunOwnedPreseededActorAssignmentCapabilityTest {
   }
 
   private static PreseededActorAssignmentExpectedTarget withFixtureSeal(
-      PreseededActorAssignmentExpectedTarget target, String frozenDigest,
+      PreseededActorAssignmentExpectedTarget target,
+      String frozenDigest,
       PreseededActorAssignmentExpectedTarget.FixturePolicySeal seal) {
     return new PreseededActorAssignmentExpectedTarget(
-        target.canonicalTenantUuid(), target.realmUuid(), target.worldSlug(), target.realmSlug(),
-        target.gameInstanceId(), target.catalogRevision(), target.canonicalVersionUuid(), frozenDigest,
-        target.playableStateNamespaceId(), null, target.playableStateScope(), seal);
+        target.canonicalTenantUuid(),
+        target.realmUuid(),
+        target.worldSlug(),
+        target.realmSlug(),
+        target.gameInstanceId(),
+        target.catalogRevision(),
+        target.canonicalVersionUuid(),
+        frozenDigest,
+        target.playableStateNamespaceId(),
+        null,
+        target.playableStateScope(),
+        seal);
   }
 
   @Test
