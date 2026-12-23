@@ -45,6 +45,9 @@ public final class GameSessionPreseededActorAssignmentOwnerEvidenceAdapter
     if (expected.playableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED) {
       throw new OwnerEvidenceUnavailableException();
     }
+    if (expected.fixturePolicySeal() != null) {
+      return readFixtureSource(request, stagingEligibilityEvidence);
+    }
     var ownerReadRequest =
         new PreseededActorAssignmentOwnerReadEvidence.Request(
             request.assignmentUuid(),
@@ -77,6 +80,56 @@ public final class GameSessionPreseededActorAssignmentOwnerEvidenceAdapter
       if (invalid instanceof OwnerEvidenceUnavailableException unavailable) {
         throw unavailable;
       }
+      throw new OwnerEvidenceUnavailableException(invalid);
+    }
+  }
+
+  private PreseededActorAssignmentOwnerEvidence readFixtureSource(
+      PreseededActorAssignmentRequest request, AccountActorStagingEligibilityEvidence staging) {
+    var expected = request.expectedTarget();
+    var seal = expected.fixturePolicySeal();
+    try {
+      var selector =
+          new PreseededActorAssignmentOwnerReadEvidence.FixtureRequest(
+              request.assignmentUuid(),
+              request.canonicalAccountUuid(),
+              workloadNamespace,
+              expected.canonicalTenantUuid(),
+              expected.worldSlug(),
+              expected.realmUuid(),
+              expected.realmSlug(),
+              expected.playableStateNamespaceId(),
+              canonicalUuid(expected.gameInstanceId(), "gameInstanceId"),
+              expected.canonicalVersionUuid(),
+              expected.catalogRevision(),
+              seal.operationUuid(),
+              seal.evidenceDigest());
+      var source = gameSessionClient.getFixtureAssignmentOwnerRead(selector);
+      return new PreseededActorAssignmentOwnerEvidence(
+          request.assignmentUuid(),
+          request.canonicalAccountUuid(),
+          PreseededActorAssignmentOwnerEvidence.Eligibility.ELIGIBLE,
+          staging.observedAt(),
+          staging.membershipAuthorityGeneration(),
+          staging.eligibilityDecisionDigest(),
+          expected.canonicalTenantUuid(),
+          expected.realmUuid(),
+          expected.worldSlug(),
+          expected.realmSlug(),
+          expected.gameInstanceId(),
+          expected.catalogRevision(),
+          expected.canonicalVersionUuid(),
+          expected.frozenPolicyDigest(),
+          expected.playableStateNamespaceId(),
+          expected.playableStateScope(),
+          PreseededActorAssignmentOwnerEvidence.PublishedEntryPolicy.PRESEEDED_ONLY,
+          PreseededActorAssignmentOwnerEvidence.AccountPurpose.PRESEEDED_ACTOR_STAGING,
+          PreseededActorAssignmentOwnerEvidence.AccountCurrentness.CURRENT_AT_REVALIDATION,
+          staging.authoritySnapshotDigest(),
+          null,
+          null,
+          source);
+    } catch (RuntimeException invalid) {
       throw new OwnerEvidenceUnavailableException(invalid);
     }
   }

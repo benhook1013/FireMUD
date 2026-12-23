@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -12,11 +13,11 @@ import static org.mockito.Mockito.when;
 
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorEvidence;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldReleaseAttestationEvidence;
 import net.firedevops.firemud.common.gamedesign.CompleteLaunchBindingEvidence;
@@ -38,6 +39,8 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayer
 import net.firedevops.firemud.worldmanagement.tenant.WorldCanonicalInitialPlayerLocationRepository.Result;
 import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class CanonicalInitialPlayerLocationServiceTest {
   private static final String NAMESPACE = "firemud";
@@ -106,13 +109,14 @@ class CanonicalInitialPlayerLocationServiceTest {
                       .build());
           return verified;
         });
-    when(location.readByOperationId(eq(selection.placementOperationId()), any()))
-        .thenReturn(Optional.empty());
     var service =
         new CanonicalInitialPlayerLocationService(
             NAMESPACE, association, holds, location, gameSession, preseeded, created);
     assertThat(service.read(selection)).isEmpty();
     verify(created).read(any());
+    verify(location)
+        .readByOperationId(
+            eq(selection.placementOperationId()), any(RequestSelector.class), isNull());
     verifyNoInteractions(association, holds, gameSession, preseeded);
   }
 
@@ -161,10 +165,7 @@ class CanonicalInitialPlayerLocationServiceTest {
   void unavailableEntityReceiptStopsBeforeHoldOrPlacementWrite() {
     var request = request();
     var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request);
-    var location = mock(WorldCanonicalInitialPlayerLocationRepository.class);
-    when(location.readByOperationId(
-            eq(selection.placementOperationId()), any(RequestSelector.class)))
-        .thenReturn(Optional.empty());
+    var location = emptyLocation(selection);
     var holds = mock(WorldCanonicalInitialAdmissionHoldRepository.class);
     var gameSession = mock(GameSessionCanonicalInitialAdmissionOwnerClient.class);
     var service =
@@ -228,7 +229,7 @@ class CanonicalInitialPlayerLocationServiceTest {
             true);
     var location = mock(WorldCanonicalInitialPlayerLocationRepository.class);
     when(location.readByOperationId(
-            eq(selection.placementOperationId()), any(RequestSelector.class)))
+            eq(selection.placementOperationId()), any(RequestSelector.class), isNull()))
         .thenReturn(Optional.of(retained));
     var associations = mock(WorldCanonicalInstanceAssociationRepository.class);
     var holds = mock(WorldCanonicalInitialAdmissionHoldRepository.class);
@@ -267,7 +268,7 @@ class CanonicalInitialPlayerLocationServiceTest {
             true);
     var location = mock(WorldCanonicalInitialPlayerLocationRepository.class);
     when(location.readByOperationId(
-            eq(selection.placementOperationId()), any(RequestSelector.class)))
+            eq(selection.placementOperationId()), any(RequestSelector.class), isNull()))
         .thenReturn(Optional.of(placement));
     UUID canonicalRegion = uuid("abababab-abab-4bab-8bab-abababababac");
     UUID operationalRegion = uuid("abababab-abab-4bab-8bab-abababababaf");
@@ -277,7 +278,7 @@ class CanonicalInitialPlayerLocationServiceTest {
     var region =
         new WorldCanonicalInitialPlayerLocationRepository.RegionResult(
             placement, 77L, 9182L, canonicalRegion, operationalRegion, lifecycle);
-    when(location.readInitialPlayerLocationRegion(any(RequestSelector.class)))
+    when(location.readInitialPlayerLocationRegion(any(RequestSelector.class), isNull()))
         .thenReturn(Optional.of(region));
     var holds = mock(WorldCanonicalInitialAdmissionHoldRepository.class);
     var gameSession = mock(GameSessionCanonicalInitialAdmissionOwnerClient.class);
@@ -295,7 +296,7 @@ class CanonicalInitialPlayerLocationServiceTest {
 
     assertThat(service.readRegion(selection)).contains(region);
     assertThat(entityReads.get()).isEqualTo(1);
-    verify(location).readInitialPlayerLocationRegion(any(RequestSelector.class));
+    verify(location).readInitialPlayerLocationRegion(any(RequestSelector.class), isNull());
     verifyNoInteractions(holds, gameSession);
   }
 
@@ -319,7 +320,7 @@ class CanonicalInitialPlayerLocationServiceTest {
 
     assertThat(service.readRegion(selection)).isEmpty();
     assertThat(entityReads.get()).isZero();
-    verify(location, never()).readInitialPlayerLocationRegion(any(RequestSelector.class));
+    verify(location, never()).readInitialPlayerLocationRegion(any(RequestSelector.class), any());
     verify(location, never()).store(any());
     verifyNoInteractions(holds, gameSession);
   }
@@ -340,7 +341,7 @@ class CanonicalInitialPlayerLocationServiceTest {
             true);
     var location = mock(WorldCanonicalInitialPlayerLocationRepository.class);
     when(location.readByOperationId(
-            eq(selection.placementOperationId()), any(RequestSelector.class)))
+            eq(selection.placementOperationId()), any(RequestSelector.class), isNull()))
         .thenReturn(Optional.of(conflict));
     var holds = mock(WorldCanonicalInitialAdmissionHoldRepository.class);
     var gameSession = mock(GameSessionCanonicalInitialAdmissionOwnerClient.class);
@@ -363,7 +364,7 @@ class CanonicalInitialPlayerLocationServiceTest {
                 .isEqualTo(Status.Code.FAILED_PRECONDITION));
 
     assertThat(entityReads.get()).isZero();
-    verify(location, never()).readInitialPlayerLocationRegion(any(RequestSelector.class));
+    verify(location, never()).readInitialPlayerLocationRegion(any(RequestSelector.class), any());
     verify(location, never()).store(any());
     verifyNoInteractions(holds, gameSession);
   }
@@ -384,7 +385,7 @@ class CanonicalInitialPlayerLocationServiceTest {
             true);
     var location = mock(WorldCanonicalInitialPlayerLocationRepository.class);
     when(location.readByOperationId(
-            eq(selection.placementOperationId()), any(RequestSelector.class)))
+            eq(selection.placementOperationId()), any(RequestSelector.class), isNull()))
         .thenReturn(Optional.of(placement));
     var holds = mock(WorldCanonicalInitialAdmissionHoldRepository.class);
     var gameSession = mock(GameSessionCanonicalInitialAdmissionOwnerClient.class);
@@ -407,7 +408,7 @@ class CanonicalInitialPlayerLocationServiceTest {
                 .isEqualTo(Status.Code.FAILED_PRECONDITION));
 
     assertThat(entityReads.get()).isEqualTo(1);
-    verify(location, never()).readInitialPlayerLocationRegion(any(RequestSelector.class));
+    verify(location, never()).readInitialPlayerLocationRegion(any(RequestSelector.class), any());
     verify(location, never()).store(any());
     verifyNoInteractions(holds, gameSession);
   }
@@ -465,10 +466,9 @@ class CanonicalInitialPlayerLocationServiceTest {
                   requested.request(),
                   requested.holdId(),
                   uuid("12121212-1212-4212-8212-121212121212"));
-          var state = mock(WorldCanonicalInitialAdmissionHoldState.class);
-          when(state.holdIdentity()).thenReturn(mismatchedIdentity);
-          when(state.holdStatus()).thenReturn(HoldStatus.COMMITTED);
-          return Optional.of(state);
+          return Optional.of(
+              committedHold(
+                  mismatchedIdentity, invocation.getArgument(1), selection.activeLifecycleEpoch()));
         });
     var gameSession = mock(GameSessionCanonicalInitialAdmissionOwnerClient.class);
     var service =
@@ -490,16 +490,12 @@ class CanonicalInitialPlayerLocationServiceTest {
     var location = emptyLocation(selection);
     var holds = mock(WorldCanonicalInitialAdmissionHoldRepository.class);
     when(holds.readState(any(), any()))
-        .thenAnswer(invocation -> {
-          var state = mock(WorldCanonicalInitialAdmissionHoldState.class);
-          when(state.holdIdentity()).thenReturn(invocation.getArgument(0));
-          when(state.holdStatus()).thenReturn(HoldStatus.COMMITTED);
-          var lifecycle = mock(WorldCanonicalInstanceLifecycleEvidence.class);
-          when(lifecycle.lifecycleStatus()).thenReturn("ACTIVE");
-          when(lifecycle.lifecycleEpoch()).thenReturn(selection.activeLifecycleEpoch() - 1);
-          when(state.lifecycleEvidence()).thenReturn(lifecycle);
-          return Optional.of(state);
-        });
+        .thenAnswer(invocation ->
+            Optional.of(
+                committedHold(
+                    invocation.getArgument(0),
+                    invocation.getArgument(1),
+                    selection.activeLifecycleEpoch() - 1)));
     var gameSession = mock(GameSessionCanonicalInitialAdmissionOwnerClient.class);
     var service =
         service(selection, location, holds, gameSession, ignored -> entityReceipt(selection));
@@ -514,8 +510,17 @@ class CanonicalInitialPlayerLocationServiceTest {
     verify(location, never()).store(any());
   }
 
-  @Test
-  void nonCommittedGameSessionTerminalStopsBeforePlacementWrite() {
+  @ParameterizedTest
+  @CsvSource({
+    "PENDING,false,false",
+    "ABORTED,false,false",
+    "COMMITTED,true,false",
+    "COMMITTED,false,true"
+  })
+  void nonCommittedOrInexactGameSessionProofStopsBeforePlacementWrite(
+      GameSessionCanonicalInitialAdmissionOwnerProof.Outcome outcome,
+      boolean changedDigest,
+      boolean changedAuditEvent) {
     var selection = CanonicalInitialPlayerLocationGrpcCodec.fromRequest(request());
     var location = emptyLocation(selection);
     var holds = mock(WorldCanonicalInitialAdmissionHoldRepository.class);
@@ -523,60 +528,67 @@ class CanonicalInitialPlayerLocationServiceTest {
     when(holds.readState(any(), any()))
         .thenAnswer(invocation -> {
           readIdentity.set(invocation.getArgument(0));
-          var lifecycleRequest = mock(Request.class);
-          when(lifecycleRequest.canonicalGameInstanceId()).thenReturn(GAME_INSTANCE);
-          when(lifecycleRequest.canonicalTenantId()).thenReturn(TENANT);
-          when(lifecycleRequest.canonicalVersionId()).thenReturn(VERSION);
-          when(lifecycleRequest.playableStateNamespaceId()).thenReturn(PLAYABLE_NAMESPACE);
-          var start = mock(RoomTemplateRef.class);
-          when(start.tenantId()).thenReturn(TENANT);
-          when(start.versionId()).thenReturn(VERSION);
-          var lifecycle = mock(WorldCanonicalInstanceLifecycleEvidence.class);
-          when(lifecycle.lifecycleStatus()).thenReturn("ACTIVE");
-          when(lifecycle.lifecycleEpoch()).thenReturn(selection.activeLifecycleEpoch());
-          when(lifecycle.request()).thenReturn(lifecycleRequest);
-          when(lifecycle.startLocation()).thenReturn(start);
-          var state = mock(WorldCanonicalInitialAdmissionHoldState.class);
-          when(state.holdIdentity()).thenReturn(invocation.getArgument(0));
-          when(state.holdStatus()).thenReturn(HoldStatus.COMMITTED);
-          when(state.lifecycleEvidence()).thenReturn(lifecycle);
-          return Optional.of(state);
+          return Optional.of(
+              committedHold(
+                  readIdentity.get(), invocation.getArgument(1), selection.activeLifecycleEpoch()));
         });
-    var terminal = mock(GameSessionCanonicalInitialAdmissionOwnerProof.class);
-    when(terminal.holdIdentity()).thenAnswer(invocation -> readIdentity.get());
-    when(terminal.outcome())
-        .thenReturn(GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.PENDING);
     var gameSession = mock(GameSessionCanonicalInitialAdmissionOwnerClient.class);
-    when(gameSession.read(any())).thenReturn(terminal);
-
-    var descriptor = mock(AuthoredWorldLaunchDescriptorEvidence.class);
-    when(descriptor.requestDigest()).thenReturn("sha256:" + "a".repeat(64));
-    when(descriptor.resultDigest()).thenReturn("sha256:" + "b".repeat(64));
-    var release = mock(AuthoredWorldReleaseAttestationEvidence.class);
-    when(release.evidenceDigest()).thenReturn("sha256:" + "c".repeat(64));
-    var bindingEvidence = mock(CompleteLaunchBindingEvidence.class);
-    when(bindingEvidence.releaseAttestation()).thenReturn(release);
-    var binding = mock(WorldCompleteLaunchBindingReceipt.class);
-    when(binding.descriptor()).thenReturn(descriptor);
-    when(binding.evidence()).thenReturn(bindingEvidence);
-    var association = association(binding);
+    var terminalAt = Instant.parse("2026-10-07T00:00:00Z");
+    when(gameSession.read(any()))
+        .thenAnswer(invocation -> {
+          HoldIdentity identity = invocation.getArgument(0);
+          return switch (outcome) {
+            case PENDING ->
+                new GameSessionCanonicalInitialAdmissionOwnerProof(
+                    identity, outcome, null, null, null, false, null);
+            case ABORTED ->
+                new GameSessionCanonicalInitialAdmissionOwnerProof(
+                    identity,
+                    outcome,
+                    null,
+                    null,
+                    selection.terminalProofDigest(),
+                    true,
+                    terminalAt);
+            case COMMITTED ->
+                new GameSessionCanonicalInitialAdmissionOwnerProof(
+                    identity,
+                    outcome,
+                    selection.committedPointerVersion(),
+                    changedAuditEvent ? selection.auditEventId() + 1 : selection.auditEventId(),
+                    changedDigest ? "sha256:" + "0".repeat(64) : selection.terminalProofDigest(),
+                    false,
+                    terminalAt);
+          };
+        });
     var service =
-        service(
-            selection,
-            location,
-            holds,
-            gameSession,
-            ignored -> entityReceipt(selection),
-            association);
+        service(selection, location, holds, gameSession, ignored -> entityReceipt(selection));
 
     assertThatThrownBy(() -> service.place(selection))
         .isInstanceOf(StatusRuntimeException.class)
+        .hasMessageContaining("exact authenticated COMMITTED pointer and audit terminal")
         .satisfies(failure ->
-            org.assertj.core.api.Assertions.assertThat(Status.fromThrowable(failure).getCode())
+            assertThat(Status.fromThrowable(failure).getCode())
                 .isEqualTo(Status.Code.FAILED_PRECONDITION));
 
-    verify(gameSession).read(any());
+    verify(gameSession).read(readIdentity.get());
     verify(location, never()).store(any());
+  }
+
+  private static WorldCanonicalInitialAdmissionHoldState committedHold(
+      HoldIdentity identity, Request lifecycleRequest, long activeEpoch) {
+    var lifecycle = mock(WorldCanonicalInstanceLifecycleEvidence.class);
+    when(lifecycle.startLocation())
+        .thenReturn(
+            new RoomTemplateRef(TENANT, VERSION, uuid("abababab-abab-4bab-8bab-abababababab")));
+    var state = mock(WorldCanonicalInitialAdmissionHoldState.class);
+    when(state.holdIdentity()).thenReturn(identity);
+    when(state.holdStatus()).thenReturn(HoldStatus.COMMITTED);
+    when(state.lifecycleRequest()).thenReturn(lifecycleRequest);
+    when(state.lifecycleStatus()).thenReturn("ACTIVE");
+    when(state.lifecycleEpoch()).thenReturn(activeEpoch);
+    when(state.lifecycleEvidence()).thenReturn(lifecycle);
+    return state;
   }
 
   private static CanonicalInitialPlayerLocationService service(
@@ -606,7 +618,7 @@ class CanonicalInitialPlayerLocationServiceTest {
       CanonicalInitialPlayerLocationGrpcCodec.Selection selection) {
     var location = mock(WorldCanonicalInitialPlayerLocationRepository.class);
     when(location.readByOperationId(
-            eq(selection.placementOperationId()), any(RequestSelector.class)))
+            eq(selection.placementOperationId()), any(RequestSelector.class), isNull()))
         .thenReturn(Optional.empty());
     return location;
   }

@@ -94,11 +94,10 @@ public final class CanonicalPreseededActorAssignmentClient
 
   private static void requireRequest(AssignPreseededActorRequest request) {
     Objects.requireNonNull(request, "request");
-    if (request.getSchemaVersion() != SCHEMA_VERSION
-        || !request.getUnknownFields().asMap().isEmpty()
+    if (!request.getUnknownFields().asMap().isEmpty()
         || !request.hasExpectedTarget()
         || !request.hasCorePayload()) {
-      throw new IllegalArgumentException("Closed complete schema-1 assignment request required");
+      throw new IllegalArgumentException("Closed complete assignment request required");
     }
     var target = request.getExpectedTarget();
     var core = request.getCorePayload();
@@ -123,10 +122,25 @@ public final class CanonicalPreseededActorAssignmentClient
       throw new IllegalArgumentException("catalog_revision must be positive");
     }
     requireDigest(target.getFrozenPolicyDigest(), "frozen_policy_digest");
-    requireBoundedText(
-        target.getPublishedReleaseBundleRef(),
-        "published_release_bundle_ref",
-        MAX_RELEASE_REF_LENGTH);
+    if (target.hasFixturePolicySeal()) {
+      var seal = target.getFixturePolicySeal();
+      if (request.getSchemaVersion() != 2
+          || !target.getPublishedReleaseBundleRef().isEmpty()
+          || !seal.getUnknownFields().asMap().isEmpty()
+          || !seal.getEvidenceDigest().equals("sha256:" + target.getFrozenPolicyDigest())
+          || target.getPlayableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED) {
+        throw new IllegalArgumentException("Closed installed fixture assignment target required");
+      }
+      requireCanonicalNonNilUuid(seal.getOperationUuid(), "fixture_policy_seal.operation_uuid");
+    } else {
+      if (request.getSchemaVersion() != SCHEMA_VERSION) {
+        throw new IllegalArgumentException("Published assignment requires schema 1");
+      }
+      requireBoundedText(
+          target.getPublishedReleaseBundleRef(),
+          "published_release_bundle_ref",
+          MAX_RELEASE_REF_LENGTH);
+    }
     if (target.getPlayableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED
         && target.getPlayableStateScope() != PlayableStateScope.PLAYABLE_STATE_SCOPE_ISOLATED) {
       throw new IllegalArgumentException("playable_state_scope must be SHARED or ISOLATED");
@@ -142,7 +156,7 @@ public final class CanonicalPreseededActorAssignmentClient
   private static void requireResponse(
       AssignPreseededActorRequest request, AssignPreseededActorResponse response) {
     if (response == null
-        || response.getSchemaVersion() != SCHEMA_VERSION
+        || response.getSchemaVersion() != request.getSchemaVersion()
         || !response.getUnknownFields().asMap().isEmpty()
         || !request.getAssignmentUuid().equals(response.getAssignmentUuid())
         || !request.getMutationIntentDigest().equals(response.getIntentDigest())) {

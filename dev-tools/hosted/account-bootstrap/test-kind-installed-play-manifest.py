@@ -41,6 +41,7 @@ from kind_coordination_tls import (
     receiver_coordination_reference,
 )
 from kind_first_open_lifecycle import (
+    _verified_placement_cleanup,
     first_open_owner_families,
     read_committed_first_open,
     terminate_installed_first_open,
@@ -1075,6 +1076,41 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
+    def test_placement_cleanup_read_pins_the_owner_hash_timezone(self):
+        from kind_first_open_lifecycle import _READ_WORLD_PLACEMENT_CLEANUP
+        self.assertTrue(_READ_WORLD_PLACEMENT_CLEANUP.lstrip().startswith("SET LOCAL TIME ZONE 'UTC';"))
+        self.assertIn("to_jsonb(l)::text", _READ_WORLD_PLACEMENT_CLEANUP)
+
+    def test_placement_cleanup_replay_matches_the_independent_owner_read(self):
+        operation_id = str(UUID(int=71))
+        for placed in (False, True):
+            with self.subTest(placed=placed):
+                location = {"operationId": operation_id, "locationRowDigest": "sha256:" + "a" * 64}
+                operation = {
+                    "operationId": operation_id, "requestDigest": "sha256:" + "b" * 64,
+                    "resultDigest": "sha256:" + "c" * 64, "outcome": "APPLIED",
+                }
+                disposition = "RETAINED_FENCED_INITIAL_LOCATION" if placed else "ABSENT"
+                location_evidence = {"disposition": disposition}
+                if placed:
+                    location_evidence.update(
+                        location, requestDigest=operation["requestDigest"], resultDigest=operation["resultDigest"],
+                    )
+                ack = json.dumps({
+                    "schema": "world-run-owned-fixed-preset-cleanup-ack/v2",
+                    "characterLocation": location_evidence,
+                }).encode()
+                current = {
+                    "ack": ack.hex(), "digest": "sha256:" + sha256(ack).hexdigest(),
+                    "locations": [location] if placed else [], "operations": [operation] if placed else [],
+                }
+                self.assertEqual(_verified_placement_cleanup(json.dumps(current), ack.hex()), disposition)
+                with self.assertRaisesRegex(ValueError, "acknowledgement bytes changed"):
+                    _verified_placement_cleanup(json.dumps(current), b"different replay".hex())
+                current["locations"] = [location, location]
+                with self.assertRaisesRegex(ValueError, "unexpected location history"):
+                    _verified_placement_cleanup(json.dumps(current), ack.hex())
+
     def test_first_open_cleanup_rechecks_each_owner_and_committed_terminal(self):
         operation = UUID("11111111-1111-4111-8111-111111111111")
         request = UUID("22222222-2222-4222-8222-222222222222")
@@ -1220,9 +1256,51 @@ class ProtectedPlayFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "world-management-service first-OPEN cleanup contract"):
             _verify_catalog_bindings(installation, request, capture, first_open_only=True)
         family["replacementClass"] = "S3"
+        with self.assertRaisesRegex(ValueError, "world-management-service first-OPEN cleanup contract"):
+            _verify_catalog_bindings(
+                installation, request, capture, first_open_only=True, include_actor_placement=True,
+            )
+        v1_world = installation["members"][-1]["families"]
+        installation["members"][-1]["families"] = first_open_owner_families(
+            "world-management-service", "native-sql", include_actor_placement=True,
+        )
+        _verify_catalog_bindings(
+            installation, request, capture, first_open_only=True, include_actor_placement=True,
+        )
+        with self.assertRaisesRegex(ValueError, "world-management-service first-OPEN cleanup contract"):
+            _verify_catalog_bindings(installation, request, capture, first_open_only=True)
+        installation["members"][-1]["families"] = v1_world
         installation["members"][-1]["catalogSources"][0]["epoch"] = "3"
         with self.assertRaisesRegex(ValueError, "world-management-service catalog"):
             _verify_catalog_bindings(installation, request, capture, first_open_only=True)
+
+    def test_first_open_placement_manifest_adds_only_the_exact_world_location_family(self):
+        world = "world-management-service"
+        gs = "game-session-service"
+        source = "world-native-postgresql"
+        v1 = first_open_owner_families(world, source)
+        placed = first_open_owner_families(world, source, include_actor_placement=True)
+        self.assertNotIn("character_location", {family["familyId"] for family in v1})
+        self.assertEqual(
+            {family["familyId"] for family in placed},
+            {family["familyId"] for family in v1} | {"character_location"},
+        )
+        location = next(family for family in placed if family["familyId"] == "character_location")
+        self.assertEqual(location, {
+            "familyId": "character_location",
+            "catalogSourceId": source,
+            "replacementClass": "S3",
+            "cleanupContract": {
+                "operation": "world-cleanup-run-owned-fixed-preset/v2",
+                "requestIdentity": "world-runtime-termination-snapshot/v1",
+                "acknowledgement": "world-run-owned-fixed-preset-cleanup-ack/v2",
+                "retention": "world-run-owned-fixed-preset-retain-fenced-placement/v2",
+            },
+        })
+        self.assertEqual(
+            first_open_owner_families(gs, "gs-native-postgresql", include_actor_placement=True),
+            first_open_owner_families(gs, "gs-native-postgresql"),
+        )
 
     def captured_installation(
         self, *, entity_state="S2", entity_disposition="TEMPLATE_MAPPING_REQUIRED",
@@ -1959,6 +2037,45 @@ class InstalledFenceCleanupTest(unittest.TestCase):
                         )
                 self.assertEqual(events, ["first-open", "held-client", "terminate", "retain-termination"])
 
+    def test_held_client_and_termination_retention_failures_preserve_both(self):
+        with patch.object(sys, "path", [str(Path(__file__).with_name("installed-smoke")), *sys.path]):
+            from kind_smoke_world_hold import _complete_with_held_client_check
+
+        first_open, terminated = object(), object()
+        cleanup_failure = RuntimeError("synthetic placement cleanup proof failure")
+        for refuses in (False, True):
+            with self.subTest(refuses=refuses):
+                events = []
+                original = RuntimeError("synthetic held client refusal")
+
+                def record_first_open(result, events=events):
+                    self.assertIs(result, first_open)
+                    events.append("first-open")
+
+                def held_client(result, events=events, refuses=refuses, original=original):
+                    self.assertIs(result, first_open)
+                    events.append("held-client")
+                    if refuses:
+                        raise original
+
+                def serve(check_clients, events=events):
+                    check_clients(first_open)
+                    events.append("terminate")
+                    return terminated
+
+                def retain_termination(result, events=events):
+                    self.assertIs(result, terminated)
+                    events.append("retain-termination")
+                    # The actual owner can retain logical termination before placement proof fails.
+                    raise cleanup_failure
+
+                with patch("builtins.print"), self.assertRaises(RuntimeError) as caught:
+                    _complete_with_held_client_check(serve, record_first_open, held_client, retain_termination)
+                self.assertIs(caught.exception, original if refuses else cleanup_failure)
+                if refuses:
+                    self.assertIs(caught.exception.__cause__, cleanup_failure)
+                self.assertEqual(events, ["first-open", "held-client", "terminate", "retain-termination"])
+
 
 class InstalledSmokeCleanupTest(unittest.TestCase):
     def setUp(self):
@@ -1995,7 +2112,8 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             "artifactDigest": "sha256:" + "d" * 64,
             "operation": str(UUID(int=3)),
         }
-        self.terminated = {**self.opened, "operation": str(UUID(int=4)), "outcome": "terminated"}
+        self.terminated = {**self.opened, "operation": str(UUID(int=4)), "outcome": "terminated",
+                           "placementCleanupRequired": False}
         self.volume = {
             "Name": "a" * 64,
             "Driver": "local",
@@ -2080,7 +2198,7 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
                 patch.object(self.scope_module, "port_forward", return_value=nullcontext(Mock(port=6380))),
                 patch.object(coordination, "private_coordination_socket", return_value=nullcontext(Mock())),
             ):
-                for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal"):
+                for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal", "placement-failure"):
                     with self.subTest(outcome=outcome):
                         self._check_before_open_diagnostic(finish, smoke_world, outcome)
 
@@ -2092,6 +2210,7 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             "tenantSlug": "fixture", "worldSlug": "exact-world",
         }})
         events = []
+        placement_failure = RuntimeError("original placement replay failed")
 
         def probe(scope, pod, plan, *, timeout):
             events.append("WORLDS")
@@ -2117,6 +2236,11 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             events.append("OPEN")
             self.seal("first-open-terminal-receipt.json", self.opened)
             after_terminal(self.opened)
+            if outcome == "placement-failure":
+                self.seal("first-open-termination-receipt.json", {
+                    **self.terminated, "placementCleanupRequired": True,
+                })
+                raise placement_failure
             self.seal("first-open-termination-receipt.json", self.terminated)
 
         def disposed(_scope, _volume):
@@ -2142,6 +2266,14 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             patch.object(self.scope_module, "delete_completed_smoke_scope"),
             patch.object(self.scope_module, "verify_smoke_scope_disposed", side_effect=disposed),
         ):
+            if outcome == "placement-failure":
+                with self.assertRaises(RuntimeError) as caught:
+                    finish(Path("/fixture"), self.scope, Mock(), Mock())
+                self.assertIs(caught.exception, placement_failure)
+                self.assertFalse((self.root / "smoke-cleanup-intent.json").exists())
+                self.assertTrue((self.root / "first-open-termination-receipt.json").exists())
+                self.assertEqual(events, ["WORLDS", "OPEN", "held-clients"])
+                return
             finish(Path("/fixture"), self.scope, Mock(), Mock())
 
         expected = ["WORLDS", "OPEN", "held-clients", "authenticated-cleanup"]
@@ -2201,6 +2333,82 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
                 "disposed": True,
             },
         )
+
+    def test_placement_proof_pending_never_creates_or_reuses_disposal_intent(self):
+        terminal = {**self.terminated, "placementCleanupRequired": True}
+        self.seal("first-open-termination-receipt.json", terminal)
+        complete = self.runner["complete_cleanup"]
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume", return_value=self.volume) as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+        ):
+            for live in (self.scope, None):
+                with self.assertRaisesRegex(ValueError, "placement cleanup proof is pending"):
+                    complete(self.root, live_scope=live)
+            capture.assert_not_called()
+            delete.assert_not_called()
+            self.assertFalse((self.root / "smoke-cleanup-intent.json").exists())
+            self.seal("first-open-placement-cleanup-receipt.json", {
+                "operation": str(UUID(int=9)), "artifactDigest": terminal["artifactDigest"],
+                "fixture": terminal["fixture"], "outcome": "verified",
+            })
+            with self.assertRaisesRegex(ValueError, "placement cleanup proof differs"):
+                complete(self.root, live_scope=self.scope)
+            delete.assert_not_called()
+            self.seal("first-open-placement-cleanup-receipt.json", {
+                "operation": terminal["operation"], "artifactDigest": terminal["artifactDigest"],
+                "fixture": terminal["fixture"], "outcome": "verified",
+            })
+            with patch.object(self.scope_module, "verify_smoke_scope_disposed"):
+                complete(self.root, live_scope=self.scope)
+            delete.assert_called_once_with(self.scope_record, self.volume)
+
+    def test_legacy_termination_without_placement_requirement_refuses_disposal(self):
+        self.seal("first-open-termination-receipt.json", {
+            key: value for key, value in self.terminated.items() if key != "placementCleanupRequired"
+        })
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume") as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            self.assertRaisesRegex(ValueError, "lacks the retained placement cleanup requirement"),
+        ):
+            self.runner["complete_cleanup"](self.root, live_scope=self.scope)
+        capture.assert_not_called()
+        delete.assert_not_called()
+
+    def test_legacy_disposed_cleanup_verification_is_read_only(self):
+        terminal = {key: value for key, value in self.terminated.items() if key != "placementCleanupRequired"}
+        intent = {"scope": self.scope_record, "firstOpen": self.opened, "world": terminal, "volume": self.volume}
+        receipt = {"world": terminal, "node": self.scope.node, "container": self.scope.container_id, "disposed": True}
+        self.seal("first-open-termination-receipt.json", terminal)
+        self.seal("smoke-cleanup-intent.json", intent)
+        self.seal("smoke-cleanup-receipt.json", receipt)
+        original = {path: path.read_bytes() for path in self.root.iterdir() if path.is_file()}
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume") as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            patch.object(self.scope_module, "verify_smoke_scope_disposed") as verify,
+        ):
+            self.runner["verify_cleanup"](self.root)
+            verify.assert_called_once_with(self.scope_record, self.volume)
+            for live in (self.scope, None):
+                with self.assertRaisesRegex(ValueError, "lacks the retained placement cleanup requirement"):
+                    self.runner["complete_cleanup"](self.root, live_scope=live)
+            self.assertEqual({path: path.read_bytes() for path in original}, original)
+            self.seal("smoke-cleanup-receipt.json", {**receipt, "disposed": False})
+            with self.assertRaisesRegex(ValueError, "cleanup evidence differs"):
+                self.runner["verify_cleanup"](self.root)
+            self.seal("smoke-cleanup-receipt.json", receipt)
+            self.seal("smoke-cleanup-intent.json", {**intent, "world": self.terminated})
+            with self.assertRaisesRegex(ValueError, "cleanup intent differs"):
+                self.runner["verify_cleanup"](self.root)
+            self.seal("smoke-cleanup-intent.json", intent)
+            self.seal("first-open-termination-receipt.json", {**terminal, "placementCleanupRequired": None})
+            with self.assertRaisesRegex(ValueError, "lacks the retained placement cleanup requirement"):
+                self.runner["verify_cleanup"](self.root)
+            verify.assert_called_once()
+            capture.assert_not_called()
+            delete.assert_not_called()
 
     def test_recovery_cannot_recreate_the_original_cleanup_authority(self):
         with (
@@ -2470,13 +2678,13 @@ class NativeOwnerMigrationDeadlineTest(unittest.TestCase):
         with patch.object(sys, "path", [str(installed_smoke), *sys.path]):
             migrations = importlib.import_module("native_owner_migrations")
         receipt = {
-            "ownerMigrations": {"game-session-service": "1074.1", "world-management-service": "1070.7"},
+            "ownerMigrations": {"game-session-service": "1074.1", "world-management-service": "1077"},
             "postgresPodUid": "fixture-pod", "fresh": True,
         }
         raw = json.dumps(receipt).encode()
         digest = "sha256:" + sha256(raw).hexdigest()
         self.assertEqual(migrations.first_open_migration_bindings(raw, "fixture-pod"), [
-            {"name": "world-management-service", "version": "1070.7", "digest": digest},
+            {"name": "world-management-service", "version": "1077", "digest": digest},
             {"name": "game-session-service", "version": "1074.1", "digest": digest},
         ])
         with self.assertRaisesRegex(ValueError, "differ from the installed PostgreSQL receipt"):

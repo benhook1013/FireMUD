@@ -104,7 +104,7 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
       fresh.migrate();
       fresh.validate();
       assertThat(fresh.info().pending()).isEmpty();
-      assertThat(fresh.info().current().getVersion().getVersion()).isEqualTo("1070.7");
+      assertThat(fresh.info().current().getVersion().getVersion()).isEqualTo("1077");
 
       FunctionMetadata graph = functionMetadata(freshDsl, freshSchema, GRAPH_GUARD);
       FunctionMetadata receipt = functionMetadata(freshDsl, freshSchema, RECEIPT_GUARD);
@@ -337,10 +337,10 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
       tx.execute(
           "INSERT INTO "
               + identityTable
-              + " (target_namespace, canonical_tenant_id, canonical_version_id, family, "
-              + "template_id, private_row_key, tenant_id, version_id, "
-              + "version_identity_operation_id, request_id, commit_id, revision_id, revision_order) "
-              + "VALUES ('dev', ?, ?, 'ROOM', ?, ?, ?, ?, ?, ?, ?, ?, '0')",
+              + " (target_namespace, canonical_tenant_id, canonical_version_id, family,"
+              + " template_id, private_row_key, tenant_id, version_id,"
+              + " version_identity_operation_id, request_id, commit_id, revision_id,"
+              + " revision_order) VALUES ('dev', ?, ?, 'ROOM', ?, ?, ?, ?, ?, ?, ?, ?, '0')",
           fixture.tenantId(),
           fixture.versionId(),
           fixture.roomTemplateId(),
@@ -554,14 +554,13 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
   private static FunctionMetadata functionMetadata(DSLContext dsl, String schema, String function) {
     var row =
         dsl.fetchSingle(
-            "SELECT p.oid::bigint, pg_get_userbyid(p.proowner), COALESCE(p.proacl::text, ''), "
-                + "EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl, "
-                + "pg_catalog.acldefault('f', p.proowner))) acl "
-                + "WHERE acl.grantee=0::oid AND acl.privilege_type='EXECUTE'), "
-                + "p.prosecdef, COALESCE(p.proconfig::text, ''), pg_get_functiondef(p.oid) "
-                + "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace "
-                + "WHERE n.nspname=? AND p.proname=? "
-                + "AND pg_get_function_identity_arguments(p.oid)=''",
+            "SELECT p.oid::bigint, pg_get_userbyid(p.proowner), COALESCE(p.proacl::text, ''),"
+                + " EXISTS (SELECT 1 FROM pg_catalog.aclexplode(COALESCE(p.proacl,"
+                + " pg_catalog.acldefault('f', p.proowner))) acl WHERE acl.grantee=0::oid AND"
+                + " acl.privilege_type='EXECUTE'), p.prosecdef, COALESCE(p.proconfig::text, ''),"
+                + " pg_get_functiondef(p.oid) FROM pg_catalog.pg_proc p JOIN"
+                + " pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=? AND"
+                + " p.proname=? AND pg_get_function_identity_arguments(p.oid)=''",
             schema,
             function);
     return new FunctionMetadata(
@@ -576,12 +575,12 @@ class WorldGraphApplicationReceiptDigestPostgresIntegrationTest {
 
   private static List<String> triggerMetadata(DSLContext dsl, String schema, String table) {
     return dsl.fetch(
-            "SELECT t.tgname || ':' || t.oid::text || ':' || t.tgfoid::text || ':' "
-                + "|| t.tgtype::text || ':' || t.tgenabled::text || ':' || t.tgdeferrable::text || ':' "
-                + "|| t.tginitdeferred::text || ':' || pg_get_triggerdef(t.oid) "
-                + "FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid "
-                + "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-                + "WHERE n.nspname=? AND c.relname=? AND NOT t.tgisinternal ORDER BY t.tgname",
+            "SELECT t.tgname || ':' || t.oid::text || ':' || t.tgfoid::text || ':' ||"
+                + " t.tgtype::text || ':' || t.tgenabled::text || ':' || t.tgdeferrable::text ||"
+                + " ':' || t.tginitdeferred::text || ':' || pg_get_triggerdef(t.oid) FROM"
+                + " pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid=t.tgrelid JOIN"
+                + " pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=? AND"
+                + " c.relname=? AND NOT t.tgisinternal ORDER BY t.tgname",
             schema,
             table)
         .getValues(0, String.class);

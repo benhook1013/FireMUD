@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.RuntimeAccountIdentityEvidence;
+import net.firedevops.firemud.common.world.CanonicalGameplayRunOwnedFixtureSourceEvidence;
 import net.firedevops.firemud.entitymanagement.entity.ActorIdentityStatus;
 import net.firedevops.firemud.entitymanagement.entity.Character;
 import net.firedevops.firemud.entitymanagement.entity.InventoryEntry;
@@ -83,6 +84,11 @@ public class CharacterRepository {
       stringField("account_authority_snapshot_digest");
   private static final Field<String> ACCOUNT_PURPOSE = stringField("account_purpose");
   private static final Field<String> ACCOUNT_CURRENTNESS = stringField("account_currentness");
+  private static final Field<byte[]> FIXTURE_SOURCE_BYTES =
+      DSL.field(DSL.name("fixture_source_bytes"), byte[].class);
+  private static final Field<String> FIXTURE_OWNER_PROOF_DIGEST =
+      stringField("fixture_owner_proof_digest");
+  private static final String FIXTURE_EVIDENCE_FORMAT = "RUN_OWNED_FIXTURE";
   private static final Field<String> PUBLISHED_OWNER_PROOF_DIGEST =
       stringField("published_owner_proof_digest");
   private static final Field<String> PUBLISHED_RELEASE_BUNDLE_REF =
@@ -395,7 +401,19 @@ public class CharacterRepository {
         .set(GAME_INSTANCE_ID, evidence.gameInstanceId())
         .set(CATALOG_REVISION, evidence.catalogRevision())
         .set(CANONICAL_VERSION_UUID, evidence.canonicalVersionUuid())
-        .set(PUBLICATION_EVIDENCE_FORMAT, CURRENT_PUBLICATION_EVIDENCE_FORMAT)
+        .set(
+            PUBLICATION_EVIDENCE_FORMAT,
+            evidence.fixtureSource() == null
+                ? CURRENT_PUBLICATION_EVIDENCE_FORMAT
+                : FIXTURE_EVIDENCE_FORMAT)
+        .set(
+            FIXTURE_SOURCE_BYTES,
+            evidence.fixtureSource() == null ? null : evidence.fixtureSource().canonicalBytes())
+        .set(
+            FIXTURE_OWNER_PROOF_DIGEST,
+            evidence.fixtureSource() == null
+                ? null
+                : evidence.fixtureSource().gameSessionOwnerProof().proofDigest())
         .set(FROZEN_POLICY_DIGEST, evidence.frozenPolicyDigest())
         .set(NAMESPACE_UUID, evidence.playableStateNamespaceId())
         .set(PLAYABLE_STATE_SCOPE, evidence.playableStateScope().name())
@@ -434,7 +452,8 @@ public class CharacterRepository {
                 DISPLAY_NAME,
                 ASSIGNMENT_STATUS,
                 ASSIGNED_CHARACTER_UUID,
-                PUBLISHED_RELEASE_BUNDLE_REF)
+                PUBLISHED_RELEASE_BUNDLE_REF,
+                FIXTURE_SOURCE_BYTES)
             .from(ASSIGNMENT_OPERATIONS)
             .where(ASSIGNMENT_UUID.eq(evidence.assignmentUuid()))
             .forUpdate()
@@ -442,7 +461,8 @@ public class CharacterRepository {
     if (stored == null) {
       throw new IllegalStateException("PRESEEDED_ASSIGNMENT_REPLAY_GUARD_UNAVAILABLE");
     }
-    if (!CURRENT_PUBLICATION_EVIDENCE_FORMAT.equals(stored.get(PUBLICATION_EVIDENCE_FORMAT))) {
+    if (!CURRENT_PUBLICATION_EVIDENCE_FORMAT.equals(stored.get(PUBLICATION_EVIDENCE_FORMAT))
+        && !FIXTURE_EVIDENCE_FORMAT.equals(stored.get(PUBLICATION_EVIDENCE_FORMAT))) {
       throw new IllegalStateException("PRESEEDED_ASSIGNMENT_LEGACY_PUBLICATION_EVIDENCE");
     }
     if (!requestedDigest.equals(stored.get(INTENT_DIGEST))) {
@@ -483,7 +503,9 @@ public class CharacterRepository {
             && evidence.playableStateNamespaceId().equals(stored.get(NAMESPACE_UUID))
             && evidence.playableStateScope().name().equals(stored.get(PLAYABLE_STATE_SCOPE))
             && evidence.entryPolicy().name().equals(stored.get(ENTRY_POLICY))
-            && evidence.publishedReleaseBundleRef().equals(stored.get(PUBLISHED_RELEASE_BUNDLE_REF))
+            && Objects.equals(
+                evidence.publishedReleaseBundleRef(), stored.get(PUBLISHED_RELEASE_BUNDLE_REF))
+            && Objects.equals(evidence.fixtureSource(), readFixtureSource(stored))
             && request.corePayload().actorKind().name().equals(stored.get(ACTOR_KIND))
             && request.corePayload().displayName().equals(stored.get(DISPLAY_NAME));
     if (!sameIntent) {
@@ -521,6 +543,8 @@ public class CharacterRepository {
                 ACCOUNT_CURRENTNESS,
                 PUBLISHED_OWNER_PROOF_DIGEST,
                 PUBLISHED_RELEASE_BUNDLE_REF,
+                FIXTURE_SOURCE_BYTES,
+                FIXTURE_OWNER_PROOF_DIGEST,
                 TENANT_UUID,
                 REALM_UUID,
                 WORLD_SLUG,
@@ -554,11 +578,13 @@ public class CharacterRepository {
         || operation.get(REALM_SLUG) == null
         || operation.get(GAME_INSTANCE_ID) == null
         || operation.get(CATALOG_REVISION) == null
-        || !CURRENT_PUBLICATION_EVIDENCE_FORMAT.equals(operation.get(PUBLICATION_EVIDENCE_FORMAT))
+        || !(request.expectedTarget().fixturePolicySeal() == null
+                ? CURRENT_PUBLICATION_EVIDENCE_FORMAT
+                : FIXTURE_EVIDENCE_FORMAT)
+            .equals(operation.get(PUBLICATION_EVIDENCE_FORMAT))
         || operation.get(CANONICAL_VERSION_UUID) == null
         || operation.get(FROZEN_POLICY_DIGEST) == null
         || operation.get(NAMESPACE_UUID) == null
-        || operation.get(PUBLISHED_RELEASE_BUNDLE_REF) == null
         || operation.get(PLAYABLE_STATE_SCOPE) == null
         || operation.get(DISPLAY_NAME) == null
         || !"ELIGIBLE".equals(operation.get(ELIGIBILITY))
@@ -601,6 +627,7 @@ public class CharacterRepository {
     }
 
     try {
+      var fixtureSource = readFixtureSource(operation);
       var target =
           new PreseededActorAssignmentExpectedTarget(
               operation.get(TENANT_UUID),
@@ -614,7 +641,8 @@ public class CharacterRepository {
               operation.get(NAMESPACE_UUID),
               operation.get(PUBLISHED_RELEASE_BUNDLE_REF),
               net.firedevops.firemud.entitymanagement.v1.PlayableStateScope.valueOf(
-                  operation.get(PLAYABLE_STATE_SCOPE)));
+                  operation.get(PLAYABLE_STATE_SCOPE)),
+              fixtureSeal(fixtureSource));
       if (!request.expectedTarget().equals(target)) {
         return Optional.empty();
       }
@@ -632,8 +660,12 @@ public class CharacterRepository {
           || generation <= 0
           || evidenceDigest == null
           || authorityDigest == null
-          || ownerProofDigest == null
-          || releaseRef == null
+          || (fixtureSource == null && (ownerProofDigest == null || releaseRef == null))
+          || (fixtureSource != null
+              && !fixtureSource
+                  .gameSessionOwnerProof()
+                  .proofDigest()
+                  .equals(operation.get(FIXTURE_OWNER_PROOF_DIGEST)))
           || purpose == null
           || currentness == null
           || !"PRESEEDED_ACTOR_STAGING".equals(purpose)
@@ -666,7 +698,8 @@ public class CharacterRepository {
               ownerProofDigest,
               releaseRef,
               entryPolicy,
-              operation.get(ASSIGNMENT_STATUS)));
+              operation.get(ASSIGNMENT_STATUS),
+              fixtureSource));
     } catch (IllegalArgumentException invalidStoredReceipt) {
       return Optional.empty();
     }
@@ -780,6 +813,7 @@ public class CharacterRepository {
                 NAMESPACE_UUID,
                 PLAYABLE_STATE_SCOPE,
                 PUBLISHED_RELEASE_BUNDLE_REF,
+                FIXTURE_SOURCE_BYTES,
                 ASSIGNED_CHARACTER_UUID)
             .from(ASSIGNMENT_OPERATIONS)
             .where(ASSIGNMENT_UUID.eq(assignmentUuid))
@@ -814,13 +848,27 @@ public class CharacterRepository {
               operation.get(NAMESPACE_UUID),
               operation.get(PUBLISHED_RELEASE_BUNDLE_REF),
               net.firedevops.firemud.entitymanagement.v1.PlayableStateScope.valueOf(
-                  operation.get(PLAYABLE_STATE_SCOPE)));
+                  operation.get(PLAYABLE_STATE_SCOPE)),
+              fixtureSeal(readFixtureSource(operation)));
       return readPreseededActorAssignmentReceipt(
           new PreseededActorAssignmentReceiptRequest(
               assignmentUuid, canonicalAccountUuid, characterUuid, intentDigest, target));
     } catch (IllegalArgumentException invalidStoredTarget) {
       return Optional.empty();
     }
+  }
+
+  private static CanonicalGameplayRunOwnedFixtureSourceEvidence readFixtureSource(Record row) {
+    byte[] bytes = row.get(FIXTURE_SOURCE_BYTES);
+    return bytes == null ? null : CanonicalGameplayRunOwnedFixtureSourceEvidence.fromStored(bytes);
+  }
+
+  private static PreseededActorAssignmentExpectedTarget.FixturePolicySeal fixtureSeal(
+      CanonicalGameplayRunOwnedFixtureSourceEvidence source) {
+    return source == null
+        ? null
+        : new PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+            source.fixturePolicySealOperationId(), source.fixturePolicySealEvidenceDigest());
   }
 
   private void enrollNamespace(PreseededActorAssignmentOwnerEvidence evidence) {

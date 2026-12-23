@@ -1,9 +1,11 @@
 package net.firedevops.firemud.worldmanagement.config;
 
+import io.grpc.BindableService;
 import io.grpc.Metadata;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
+import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.io.IOException;
@@ -12,8 +14,10 @@ import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
 import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.worldmanagement.client.GrpcGameSessionCanonicalInitialAdmissionOwnerClient;
+import net.firedevops.firemud.worldmanagement.data.RunOwnedCanonicalWorldLaunchEvidenceProvider;
 import net.firedevops.firemud.worldmanagement.service.RoomService;
 import net.firedevops.firemud.worldmanagement.service.impl.RunOwnedFixtureLookWorldGrpcService;
+import net.firedevops.firemud.worldmanagement.tenant.CanonicalInitialPlayerLocationManualFactory;
 import net.firedevops.firemud.worldmanagement.tenant.RunOwnedFixturePendingHoldReconciler;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredSourceIntakeRepository;
 import net.firedevops.firemud.worldmanagement.tenant.WorldAuthoredVersionIdentityRepository;
@@ -33,6 +37,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.grpc.server.GlobalServerInterceptor;
 import org.springframework.transaction.PlatformTransactionManager;
 
@@ -133,6 +138,34 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
     return WorldCanonicalInstanceLifecycleReadGrpcService.fixtureOnly(lifecycle, namespace);
   }
 
+  @Bean(destroyMethod = "close")
+  @ConditionalOnProperty(name = "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT", havingValue = "true")
+  CanonicalInitialPlayerLocationManualFactory.Components installedFixtureLocationComponents(
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      WorldCanonicalInstanceAssociationRepository associations,
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tls,
+      GrpcChannelFactory channels,
+      Environment environment,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace)
+      throws IOException {
+    if (!environment.acceptsProfiles(Profiles.of("installed-play-kind"))
+        || PreV1GateWaivers.from(environment).enabled()) {
+      throw new IllegalStateException(
+          "Fixture placement requires the protected installed smoke profile");
+    }
+    return CanonicalInitialPlayerLocationManualFactory.create(
+        namespace, dsl, transactions, associations, endpoints, tls, channels, true);
+  }
+
+  @Bean
+  @ConditionalOnProperty(name = "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT", havingValue = "true")
+  BindableService installedFixtureLocation(
+      CanonicalInitialPlayerLocationManualFactory.Components components) {
+    return () -> ServerInterceptors.intercept(components.service(), components.peerInterceptor());
+  }
+
   @Bean
   @ConditionalOnProperty(name = PreV1GateWaivers.PROPERTY, havingValue = "true")
   RunOwnedFixtureLookWorldGrpcService runOwnedFixtureLookWorldGrpcService(
@@ -144,6 +177,23 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
       throw new IllegalStateException("Run-owned fixture LOOK requires pre-v1 gate waivers");
     }
     return new RunOwnedFixtureLookWorldGrpcService(lifecycle, rooms, namespace);
+  }
+
+  @Bean
+  @ConditionalOnProperty(name = "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK", havingValue = "true")
+  RunOwnedFixtureLookWorldGrpcService installedFixtureLookWorldGrpcService(
+      WorldCanonicalInstanceLifecycleReadRepository lifecycle,
+      RoomService rooms,
+      CanonicalInitialPlayerLocationManualFactory.Components components,
+      Environment environment,
+      @Value("${firemud.grpc.workload-namespace:}") String namespace,
+      @Value("${FIREMUD_SMOKE_GAME_LOGIC_LEAF_SHA256:}") String gameLogicLeaf) {
+    if (PreV1GateWaivers.from(environment).enabled()
+        || !environment.acceptsProfiles(Profiles.of("installed-play-kind"))) {
+      throw new IllegalStateException("World LOOK requires the protected installed smoke profile");
+    }
+    return RunOwnedFixtureLookWorldGrpcService.installed(
+        lifecycle, rooms, namespace, components.locationOwner(), gameLogicLeaf);
   }
 
   @Bean
@@ -179,8 +229,9 @@ public class RunOwnedFixtureInitialAdmissionHoldConfiguration {
   WorldCanonicalInitialAdmissionHoldGrpcService runOwnedFixtureInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       WorldCanonicalInstanceAssociationRepository associations,
+      RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources,
       @Value("${firemud.grpc.workload-namespace:}") String namespace) {
     return WorldCanonicalInitialAdmissionHoldGrpcService.forRunOwnedFixture(
-        owner, associations, namespace);
+        owner, associations, namespace, fixtureSources);
   }
 }

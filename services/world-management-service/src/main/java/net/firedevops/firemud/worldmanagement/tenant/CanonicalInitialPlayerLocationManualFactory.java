@@ -25,6 +25,27 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       CommonGrpcClientProperties tlsProperties,
       GrpcChannelFactory channelFactory)
       throws SSLException, IOException {
+    return create(
+        trustedNamespace,
+        dsl,
+        transactionManager,
+        associationRepository,
+        endpoints,
+        tlsProperties,
+        channelFactory,
+        false);
+  }
+
+  public static Components create(
+      String trustedNamespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldCanonicalInstanceAssociationRepository associationRepository,
+      ServiceEndpointsProperties endpoints,
+      CommonGrpcClientProperties tlsProperties,
+      GrpcChannelFactory channelFactory,
+      boolean fixtureOnly)
+      throws SSLException, IOException {
     Objects.requireNonNull(dsl, "dsl");
     Objects.requireNonNull(transactionManager, "transactionManager");
     Objects.requireNonNull(associationRepository, "associationRepository");
@@ -62,10 +83,11 @@ public final class CanonicalInitialPlayerLocationManualFactory {
               gameSessionClient,
               entityClient,
               createdClient);
-      var grpcService = new CanonicalInitialPlayerLocationGrpcService(trustedNamespace, service);
+      var grpcService =
+          new CanonicalInitialPlayerLocationGrpcService(trustedNamespace, service, fixtureOnly);
       var interceptor = new CanonicalInitialPlayerLocationPeerInterceptor(trustedNamespace);
       return new Components(
-          grpcService, interceptor, entityClient, gameSessionClient, createdClient);
+          grpcService, interceptor, entityClient, gameSessionClient, createdClient, service);
     } catch (IOException | RuntimeException failure) {
       try {
         createdClient.close();
@@ -92,7 +114,8 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       CanonicalInitialPlayerLocationPeerInterceptor peerInterceptor,
       EntityPreseededActorAssignmentReceiptClient entityClient,
       GrpcGameSessionCanonicalInitialAdmissionOwnerClient gameSessionClient,
-      EntityPlayerCreatedActorPlacementReceiptClient createdClient)
+      EntityPlayerCreatedActorPlacementReceiptClient createdClient,
+      CanonicalInitialPlayerLocationService locationOwner)
       implements AutoCloseable {
     public Components {
       Objects.requireNonNull(service, "service");
@@ -100,6 +123,7 @@ public final class CanonicalInitialPlayerLocationManualFactory {
       Objects.requireNonNull(entityClient, "entityClient");
       Objects.requireNonNull(gameSessionClient, "gameSessionClient");
       Objects.requireNonNull(createdClient, "createdClient");
+      Objects.requireNonNull(locationOwner, "locationOwner");
     }
 
     @Override

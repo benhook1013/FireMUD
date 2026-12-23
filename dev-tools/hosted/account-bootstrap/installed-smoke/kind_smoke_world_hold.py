@@ -154,7 +154,13 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
             client_failure = failure
             print(f"Installed held client failed: {type(failure).__name__}: {failure}", flush=True)
 
-    termination = retain_termination(serve(check_clients))
+    result = serve(check_clients)
+    try:
+        termination = retain_termination(result)
+    except Exception as cleanup_failure:
+        if client_failure is not None:
+            raise client_failure from cleanup_failure
+        raise
     if client_failure is not None:
         raise client_failure
     return termination
@@ -162,7 +168,7 @@ def _complete_with_held_client_check(serve, before_check_clients, after_terminal
 
 def hold_installed_world(
     repo, root, *, coordination_endpoint=None, coordinate=None, after_terminal=None, held_login_storage=False,
-    issuer_backing=None,
+    issuer_backing=None, include_actor_placement=False,
 ):
     """Use actual installed owner evidence from this fresh run through first OPEN."""
     scope = json.loads((root / "scope.json").read_bytes())
@@ -748,7 +754,9 @@ def hold_installed_world(
                             "digest": source["catalogDigest"],
                         }
                     ],
-                    families=first_open_owner_families(service, identifier),
+                    families=first_open_owner_families(
+                        service, identifier, include_actor_placement=include_actor_placement,
+                    ),
                 )
             else:
                 payload.update(ownership="NO_INSTANCE_STATE", ownerId="", catalogSources=[], families=[])
@@ -808,7 +816,10 @@ def hold_installed_world(
         declared_bytes = encoded(declarations)
         (root / "qualified-first-open-declarations.json").write_bytes(declared_bytes)
         stages = tuple(authored.values())
-        manifest = InstalledPlayManifest(stages[:-1], stages[-1], {}, request, first_open_only=True)
+        manifest = InstalledPlayManifest(
+            stages[:-1], stages[-1], {}, request, first_open_only=True,
+            include_actor_placement=include_actor_placement,
+        )
         pins = {k: world_socket[k] for k in ("nodeUid", "pvUid", "claimUid")}
         pins.update(
             namespaceUid=owner_input["namespaceUid"], worldUid=lineage[("active", "world-management-service")][0]
@@ -897,6 +908,8 @@ def hold_installed_world(
                     print("Installed catalog provenance receipt unavailable.", file=sys.stderr)
             print(f"Installed World first OPEN {terminal[2]}: {terminal[0]} ({terminal[1]})", file=sys.stderr)
 
+        placement_cleanup_results = []
+
         def serve(check_clients):
             return serve_installed_play_fixture(
                 custody,
@@ -921,6 +934,7 @@ def hold_installed_world(
                 coordination_exchange_seconds=90,
                 termination_request_id=uuid4(),
                 execute_owner_sql=lambda *args: pg(*args, read_only=False),
+                placement_cleanup_result=placement_cleanup_results.append if include_actor_placement else None,
             )
 
         def check_installed_clients(terminal):
@@ -943,8 +957,20 @@ def hold_installed_world(
                 "artifactDigest": result[1],
                 "outcome": result[2],
                 "fixture": scope["cluster"],
+                "placementCleanupRequired": include_actor_placement,
             }
-            (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
+            # Logical termination remains independently retained. A placement proof failure must
+            # not authorize disposal of the only backing that can prove/recover the receipt.
+            from run_installed_smoke import publish_cleanup_record
+            publish_cleanup_record(root / "first-open-termination-receipt.json", termination)
+            if include_actor_placement:
+                if placement_cleanup_results != [None]:
+                    failure = placement_cleanup_results[0] if placement_cleanup_results else None
+                    raise RuntimeError("Installed World placement cleanup evidence did not verify") from failure
+                publish_cleanup_record(root / "first-open-placement-cleanup-receipt.json", {
+                    "operation": termination["operation"], "artifactDigest": termination["artifactDigest"],
+                    "fixture": termination["fixture"], "outcome": "verified",
+                })
             return termination
 
         return _complete_with_held_client_check(
