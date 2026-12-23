@@ -1,13 +1,19 @@
 """Read original INITIAL Account ownership independently in installed Kind smoke."""
 
 import json
+import os
 import re
+import select
+import subprocess
+import time
 from hashlib import sha256
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from kind_native_backing import require, run
+from kind_serial_hold import post_open_read_seconds
 
 _DATABASE = "game_session_service"
+_MAX_SQL_OUTPUT = 64 * 1024
 _NO_ACTIVE = "NO_ACTIVE_ACCOUNT_WIDE_FLOW"
 _READ_CURRENT = """
 SET LOCAL search_path = game_session_service, pg_catalog;
@@ -69,7 +75,57 @@ def _uuid(value):
     return value
 
 
-def _read_original_initial_account(scope, request_id, actor_grant, seconds):
+class OpenSqlSession:
+    """Run one caller's read-only statements in turn on one open psql, in place of ``run``.
+
+    Every call sends its own transaction, so it reads current rows. A failed call ends the session.
+    """
+
+    def __init__(self):
+        self._command = None
+        self._process = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        process, self._process, self._command = self._process, None, None
+        if process is None:
+            return
+        process.kill()
+        process.stdin.close()
+        process.stdout.close()
+        process.wait(timeout=5)
+
+    def __call__(self, command, body, *, timeout):
+        deadline = time.monotonic() + post_open_read_seconds(timeout)
+        marker = uuid4().hex
+        try:
+            if self._process is None:
+                self._process = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                self._command = list(command)
+            require(self._command == list(command), "The open SQL session belongs to another read")
+            self._process.stdin.write(f"{body}SELECT '{marker}';\n".encode("ascii"))
+            end, raw = f"{marker}\n".encode("ascii"), b""
+            while not raw.endswith(end):
+                remaining = deadline - time.monotonic()
+                require(remaining > 0 and len(raw) <= _MAX_SQL_OUTPUT, "The SQL reply did not arrive in its limits")
+                if select.select([self._process.stdout], [], [], remaining)[0]:
+                    chunk = os.read(self._process.stdout.fileno(), 65536)
+                    require(chunk, "The open SQL session ended")
+                    raw += chunk
+            post_open_read_seconds(timeout)
+            return raw[:-len(end)].decode("utf-8")
+        except BaseException:
+            self.close()
+            raise
+
+
+def _read_original_initial_account(scope, request_id, actor_grant, seconds, query=run):
     require(actor_grant["runId"] == scope.name and actor_grant["trustedGameSessionNamespace"] == "dev",
             "INITIAL Account read requires the current installed actor scope")
     target = actor_grant["expectedTarget"]
@@ -81,8 +137,8 @@ def _read_original_initial_account(scope, request_id, actor_grant, seconds):
                                  "-d", _DATABASE, "-v", "ON_ERROR_STOP=1"))
     for key, value in variables.items():
         command.extend(("-v", f"{key}={value}"))
-    raw = run(command, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n" + _READ_CURRENT + "COMMIT;\n",
-              timeout=seconds).strip()
+    raw = query(command, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n" + _READ_CURRENT + "COMMIT;\n",
+                timeout=seconds).strip()
     require(len(raw.splitlines()) == 1, "No exact current installed INITIAL Account owner")
     row = json.loads(raw)
     owner = row["owner"]
@@ -102,9 +158,9 @@ def _read_original_initial_account(scope, request_id, actor_grant, seconds):
     return owner, target, row["installation"]
 
 
-def read_original_initial_account_context(scope, request_id, actor_grant, seconds):
+def read_original_initial_account_context(scope, request_id, actor_grant, seconds, query=run):
     """Bind the challenge locator to the installed account, claim, control row and target."""
-    owner, target, _ = _read_original_initial_account(scope, request_id, actor_grant, seconds)
+    owner, target, _ = _read_original_initial_account(scope, request_id, actor_grant, seconds, query)
     return owner, target
 
 

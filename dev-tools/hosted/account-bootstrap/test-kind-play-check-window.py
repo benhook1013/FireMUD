@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 
 import kind_initial_account_barrier_attestor as attestation
 import kind_installed_region_hold as region
+from kind_initial_account_barrier_owner import OpenSqlSession
 from kind_installation_hold import KindInstallationHold
 from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
 from kind_play_check_window import RECEIPT, PlayCheckWindow, read_passed_play_window
@@ -130,6 +131,31 @@ class PlayCheckWindowTest(unittest.TestCase):
             send("CLOSE")
         with self.assertRaises(RuntimeError):
             read_passed_play_window(self.root)
+
+    def test_open_sql_session_repeats_whole_statements_and_ends_after_any_failure(self):
+        answer = (
+            "import os, sys\n"
+            "for line in sys.stdin:\n"
+            "    if line.startswith('EXIT'): sys.exit(1)\n"
+            "    if line.startswith('SELECT'): print(line.split(\"'\")[1], flush=True)\n"
+            "    if line.startswith('PID'): print(os.getpid(), flush=True)\n"
+        )
+        command = [sys.executable, "-c", answer]
+        with OpenSqlSession() as sql:
+            first = sql(command, "PID\n", timeout=10)
+            self.assertEqual(sql(command, "PID\n", timeout=10), first)
+            self.assertEqual(sql(command, "\n", timeout=10), "")
+            with self.assertRaisesRegex(RuntimeError, "session ended"):
+                sql(command, "EXIT\n", timeout=10)
+            self.assertNotEqual(sql(command, "PID\n", timeout=10), first)
+            with self.assertRaisesRegex(RuntimeError, "another read"):
+                sql([*command, "other"], "PID\n", timeout=10)
+            silent = [sys.executable, "-c", "import time; time.sleep(30)"]
+            with self.assertRaisesRegex(RuntimeError, "did not arrive"):
+                sql(silent, "PID\n", timeout=0.2)
+            sql(command, "PID\n", timeout=10)
+            process = sql._process
+        self.assertIsNotNone(process.poll())
 
     def test_account_reply_uses_the_window_only_after_a_complete_reply(self):
         binding = {name: name for name in attestation._BINDING_FIELDS}

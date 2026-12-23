@@ -16,11 +16,12 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from kind_initial_account_barrier_owner import (
+    OpenSqlSession,
     read_installed_initial_account_receipt,
     read_original_initial_account_context,
 )
 from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
-from kind_native_backing import require
+from kind_native_backing import require, run
 from kind_serial_hold import parallel_current_reads
 
 _REQUEST = "firemud-kind-initial-account-barrier-observation-request/v1"
@@ -97,7 +98,7 @@ def serve_installed_initial_account_observations(scope, actor_grant, backing, ow
     directory.mkdir(mode=0o700)
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     key_id = sha256(key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).hexdigest()
-    with private_coordination_socket(directory / "coordination.sock") as endpoint:
+    with OpenSqlSession() as sql, private_coordination_socket(directory / "coordination.sock") as endpoint:
         def require_current():
             endpoint.require_current()
             require_custody()
@@ -107,7 +108,7 @@ def serve_installed_initial_account_observations(scope, actor_grant, backing, ow
             bind_post_open_owner_read(read_current_binding),
             bind_post_open_owner_read(require_current),
             bind_post_open_owner_read(access),
-            window=window, require_local_current=endpoint.require_current,
+            window=window, require_local_current=endpoint.require_current, query=sql,
         )
         trust = attestor.trust_bytes()
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
@@ -124,7 +125,7 @@ class InstalledInitialAccountAttestor:
     """Accept only one scoped request at a time within the independent installer hold."""
 
     def __init__(self, scope, actor_grant, private_key, key_id, read_current_binding, require_current,
-                 require_initial_account_access, *, window=None, require_local_current=None):
+                 require_initial_account_access, *, window=None, require_local_current=None, query=run):
         self.scope = scope
         self.actor_grant = actor_grant
         self.private_key = private_key
@@ -134,6 +135,7 @@ class InstalledInitialAccountAttestor:
         self.require_initial_account_access = require_initial_account_access
         self.window = window
         self.require_local_current = require_local_current
+        self.query = query
         self.answered_context = None
         self.original_request_id = None
         self.require_current()
@@ -206,6 +208,10 @@ class InstalledInitialAccountAttestor:
             print(f"Installed INITIAL Account attestor refused phase={phase} elapsed_ms={elapsed_ms} "
                   f"phase_ms={phase_ms} deadline_expired={expired}", file=sys.stderr, flush=True)
 
+    def _read_sql_owner(self, request_id, seconds):
+        return read_original_initial_account_context(
+            self.scope, request_id, self.actor_grant, seconds, self.query)
+
     def _require_access(self, context):
         owner, target = context
         self.require_initial_account_access(
@@ -252,7 +258,7 @@ class InstalledInitialAccountAttestor:
         request_id = challenge["owner"]["originalRequestId"]
         require(self.original_request_id in (None, request_id), "The installed INITIAL request changed")
         mark("INITIAL_SQL_OWNER")
-        context = read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
+        context = self._read_sql_owner(request_id, remaining_seconds())
         require(context == (challenge["owner"], challenge["target"]), "INITIAL challenge differs from actual SQL owner")
         if bracketed:
             require(context == self.answered_context, "The INITIAL Account SQL owner changed")
@@ -267,8 +273,7 @@ class InstalledInitialAccountAttestor:
             require(current["deployment"] == self.binding, "The held INITIAL deployment changed")
             mark("INITIAL_SQL_REREAD")
             require(
-                read_original_initial_account_context(self.scope, request_id, self.actor_grant, remaining_seconds())
-                == context, "The INITIAL Account SQL owner changed")
+                self._read_sql_owner(request_id, remaining_seconds()) == context, "The INITIAL Account SQL owner changed")
         owner, target = context
         remaining_seconds()
         mark("SIGN_RESPONSE")

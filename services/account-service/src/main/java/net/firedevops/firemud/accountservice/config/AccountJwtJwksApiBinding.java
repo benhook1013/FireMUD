@@ -269,16 +269,10 @@ public final class AccountJwtJwksApiBinding {
     }
   }
 
-  private ApiResponse send(ProtectedState credentialSnapshot, ApiCall call, byte[] requestBody) {
-    return send(credentialSnapshot, call, requestBody, null);
-  }
-
   private ApiResponse send(
-      ProtectedState credentialSnapshot,
-      ApiCall call,
-      byte[] requestBody,
-      String protectedInventoryPath) {
+      ApiOperation operation, ApiCall call, byte[] requestBody, String protectedInventoryPath) {
     Objects.requireNonNull(call, "Kubernetes API call is required");
+    ProtectedState credentialSnapshot = operation.credentialSnapshot;
     if (!enabled || protectedBindingPath.isBlank() || credentialSnapshot == null) {
       throw new BindingRejectedException();
     }
@@ -293,13 +287,16 @@ public final class AccountJwtJwksApiBinding {
       throw new BindingRejectedException();
     }
 
+    // The only write never risks a connection the server may already have closed.
+    if (call == ApiCall.PATCH_JWKS_CONFIG_MAP) operation.closeClient();
     HttpClient client;
     try {
-      client = createHttpClient(credentialSnapshot.caBytes());
+      client = operation.client();
     } catch (Exception ex) {
       throw new BindingRejectedException();
     }
-    try (client) {
+    boolean answered = false;
+    try {
       if ((call == ApiCall.READ_VALIDATOR_DEPLOYMENT
               || call == ApiCall.LIST_VALIDATOR_PODS
               || call == ApiCall.READ_VALIDATOR_REPLICA_SET)
@@ -354,8 +351,11 @@ public final class AccountJwtJwksApiBinding {
             if (remainingNanos <= 0L) {
               throw new TimeoutException();
             }
-            return new ApiResponse(
-                response.statusCode(), bodyFuture.get(remainingNanos, TimeUnit.NANOSECONDS));
+            ApiResponse complete =
+                new ApiResponse(
+                    response.statusCode(), bodyFuture.get(remainingNanos, TimeUnit.NANOSECONDS));
+            answered = true;
+            return complete;
           } catch (TimeoutException ex) {
             bodyFuture.cancel(true);
             throw new IOException("Kubernetes API response exceeded its deadline");
@@ -369,6 +369,8 @@ public final class AccountJwtJwksApiBinding {
       } catch (Exception ex) {
         throw new ApiTransportException();
       }
+    } finally {
+      if (!answered) operation.closeClient();
     }
   }
 
@@ -1077,9 +1079,13 @@ public final class AccountJwtJwksApiBinding {
       String expectedApiUsername,
       String bindingDigest) {}
 
-  /** One operation-scoped credential lease; all its API calls use the same bearer snapshot. */
+  /**
+   * One operation-scoped credential lease. Its API calls run in order with the same bearer snapshot
+   * and may share one verified TLS connection, which never outlives the operation or a failed call.
+   */
   public final class ApiOperation implements AutoCloseable {
     private ProtectedState credentialSnapshot;
+    private HttpClient client;
 
     private ApiOperation(ProtectedState credentialSnapshot) {
       this.credentialSnapshot = credentialSnapshot;
@@ -1093,7 +1099,18 @@ public final class AccountJwtJwksApiBinding {
     }
 
     public ApiResponse send(ApiCall call, byte[] requestBody) {
-      return AccountJwtJwksApiBinding.this.send(credentialSnapshot, call, requestBody);
+      return AccountJwtJwksApiBinding.this.send(this, call, requestBody, null);
+    }
+
+    private HttpClient client() throws Exception {
+      if (client == null) client = createHttpClient(credentialSnapshot.caBytes());
+      return client;
+    }
+
+    private void closeClient() {
+      HttpClient closing = client;
+      client = null;
+      if (closing != null) closing.close();
     }
 
     /** Reads one Deployment named by the independently protected validator inventory only. */
@@ -1101,7 +1118,7 @@ public final class AccountJwtJwksApiBinding {
         AccountJwtValidatorInventoryBinding.ProtectedInventory inventory,
         AccountJwtValidatorInventoryBinding.ValidatorExpectation validator) {
       return AccountJwtJwksApiBinding.this.sendInventoryRead(
-          credentialSnapshot, ApiCall.READ_VALIDATOR_DEPLOYMENT, inventory, validator, null);
+          this, ApiCall.READ_VALIDATOR_DEPLOYMENT, inventory, validator, null);
     }
 
     /** Lists Pods only by the protected validator selector in the pinned namespace. */
@@ -1110,7 +1127,7 @@ public final class AccountJwtJwksApiBinding {
         AccountJwtValidatorInventoryBinding.ValidatorExpectation validator,
         String continuationToken) {
       return AccountJwtJwksApiBinding.this.sendInventoryRead(
-          credentialSnapshot, ApiCall.LIST_VALIDATOR_PODS, inventory, validator, continuationToken);
+          this, ApiCall.LIST_VALIDATOR_PODS, inventory, validator, continuationToken);
     }
 
     /** Reads one ReplicaSet named by an observed Pod owner reference in the pinned namespace. */
@@ -1119,37 +1136,33 @@ public final class AccountJwtJwksApiBinding {
         AccountJwtValidatorInventoryBinding.ValidatorExpectation validator,
         String replicaSetName) {
       return AccountJwtJwksApiBinding.this.sendInventoryRead(
-          credentialSnapshot,
-          ApiCall.READ_VALIDATOR_REPLICA_SET,
-          inventory,
-          validator,
-          null,
-          replicaSetName);
+          this, ApiCall.READ_VALIDATOR_REPLICA_SET, inventory, validator, null, replicaSetName);
     }
 
     @Override
     public void close() {
       credentialSnapshot = null;
+      closeClient();
     }
   }
 
   private ApiResponse sendInventoryRead(
-      ProtectedState credentialSnapshot,
+      ApiOperation operation,
       ApiCall call,
       AccountJwtValidatorInventoryBinding.ProtectedInventory inventory,
       AccountJwtValidatorInventoryBinding.ValidatorExpectation validator,
       String continuationToken) {
-    return sendInventoryRead(
-        credentialSnapshot, call, inventory, validator, continuationToken, null);
+    return sendInventoryRead(operation, call, inventory, validator, continuationToken, null);
   }
 
   private ApiResponse sendInventoryRead(
-      ProtectedState credentialSnapshot,
+      ApiOperation operation,
       ApiCall call,
       AccountJwtValidatorInventoryBinding.ProtectedInventory inventory,
       AccountJwtValidatorInventoryBinding.ValidatorExpectation validator,
       String continuationToken,
       String replicaSetName) {
+    ProtectedState credentialSnapshot = operation.credentialSnapshot;
     if (credentialSnapshot == null
         || inventory == null
         || validator == null
@@ -1196,7 +1209,7 @@ public final class AccountJwtJwksApiBinding {
     } else {
       throw new BindingRejectedException();
     }
-    return send(credentialSnapshot, call, null, path);
+    return send(operation, call, null, path);
   }
 
   private static String queryEncode(String value) {
