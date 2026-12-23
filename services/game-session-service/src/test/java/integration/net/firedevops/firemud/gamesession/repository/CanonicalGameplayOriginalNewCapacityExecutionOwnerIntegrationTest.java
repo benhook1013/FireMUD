@@ -1959,7 +1959,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
   }
 
   @Test
-  void sqlOpenOriginWithoutFirstInitRemainsHeldOnExactRetry() throws Exception {
+  void retainedOpenOriginWithoutRedisMarkerIsRefusedAndNotRepaired() throws Exception {
     repairAccountMember();
     bridge(false);
     var source = inventory.readOriginalNewFinalAdmissionSource(decision);
@@ -1982,7 +1982,7 @@ class CanonicalGameplayOriginalNewCapacityExecutionOwnerIntegrationTest
     assertThat(before.get("physical_marker_installed", Boolean.class)).isFalse();
     assertThat(admin.pttl(ascii(origin.redisKey()))).isEqualTo(-2L);
     // The controlled request has no Account-evaluated authority tuple, so it cannot pass through
-    // prepareOrigin. Run the two steps that an exact retry takes there instead.
+    // prepareOrigin. This covers only the repeated SQL prepare and the exact Redis read.
     var retry = repository.prepare(origin);
     assertThat(retry.insertedByThisCall()).isFalse();
     assertThat(retry.retained().state()).isEqualTo(CanonicalGameplayCapacityOrigin.State.OPEN);
