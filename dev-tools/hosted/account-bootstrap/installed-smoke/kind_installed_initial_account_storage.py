@@ -80,13 +80,27 @@ _COLUMN_GRANTS = {
 }
 
 
+# Invoker-only validation called by the original actor CHECK and deferred bridge trigger.
+ORIGINAL_ACTOR_VALIDATORS = (
+    ("gs_original_actor_origin_valid(uuid,text,jsonb)", "i"),
+    ("gs_player_created_origin_valid(jsonb)", "i"),
+    (
+        (
+            "gs_region_bridge_original_preparation_matches("
+            "game_session_service.game_session_canonical_binding_region_bridge_obligation)"
+        ),
+        "s",
+    ),
+)
+
+
 def _grants(role, table_select, column_grants, sequence_usage=(), function_execute=()):
     return "\n".join((
         f"GRANT CONNECT ON DATABASE {SCHEMA} TO {role};",
         f"GRANT USAGE ON SCHEMA {SCHEMA} TO {role};",
         *(f"GRANT SELECT ON {SCHEMA}.{table} TO {role};" for table in table_select),
         *(f"GRANT USAGE ON SEQUENCE {SCHEMA}.{sequence} TO {role};" for sequence in sequence_usage),
-        *(f"GRANT EXECUTE ON FUNCTION {SCHEMA}.{function} TO {role};" for function in function_execute),
+        *(f"GRANT EXECUTE ON FUNCTION {SCHEMA}.{function} TO {role};" for function, _ in function_execute),
         *(
             f"GRANT {privilege} ({', '.join(columns)}) ON {SCHEMA}.{table} TO {role};"
             for privilege, tables in column_grants.items()
@@ -108,13 +122,15 @@ def _role_readback(role, table_select, column_grants, sequence_usage=(), functio
         if sequence_usage else "SELECT NULL::text WHERE false"
     )
     function_execute_query = (
-        "VALUES " + ", ".join(f"('{SCHEMA}.{function}')" for function in function_execute)
-        if function_execute else "SELECT NULL::text WHERE false"
+        "VALUES " + ", ".join(
+            f"('{SCHEMA}.{function}', '{volatility}')" for function, volatility in function_execute
+        )
+        if function_execute else "SELECT NULL::text, NULL::text WHERE false"
     )
     return f"""
 WITH table_select(table_name) AS (VALUES {table_select_values}),
 sequence_usage(sequence_name) AS ({sequence_usage_query}),
-function_execute(signature) AS ({function_execute_query}),
+function_execute(signature, volatility) AS ({function_execute_query}),
 column_grants(table_name, column_name, privilege) AS (VALUES
     {column_grant_values}
 ), relations AS (
@@ -144,7 +160,7 @@ SELECT current_database() = '{SCHEMA}' AND current_user = '{role}' AND session_u
     )
     AND NOT EXISTS (
         SELECT FROM function_execute f LEFT JOIN pg_proc p ON p.oid = to_regprocedure(f.signature)
-        WHERE p.oid IS NULL OR p.prosecdef OR p.provolatile <> 'i'
+        WHERE p.oid IS NULL OR p.prosecdef OR p.provolatile::text <> f.volatility
           OR NOT has_function_privilege(p.oid, 'EXECUTE')
           OR has_function_privilege(p.oid, 'EXECUTE WITH GRANT OPTION')
     )

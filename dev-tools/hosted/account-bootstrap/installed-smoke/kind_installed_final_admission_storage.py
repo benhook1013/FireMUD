@@ -1,6 +1,6 @@
 """SQL privileges for the installed ordinary first original-NEW admission owner."""
 
-from kind_installed_initial_account_storage import provision_pinned_game_session_storage
+from kind_installed_initial_account_storage import ORIGINAL_ACTOR_VALIDATORS, provision_pinned_game_session_storage
 
 ROLE = "game_session_fixture_final_admission"
 PASSWORD = "game-session/final-admission-runtime.password"
@@ -190,4 +190,5 @@ def provision_final_admission_storage(scope):
         table_select=_TABLE_SELECT,
         column_grants={"SELECT": _SELECT, "INSERT": _INSERT, "UPDATE": _UPDATE},
         sequence_usage=("game_session_region_executor_fence_seq",),
+        function_execute=ORIGINAL_ACTOR_VALIDATORS,
     )

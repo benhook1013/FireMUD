@@ -1,6 +1,6 @@
 """Provision the disposable SQL owner for provisional original NEW and index acknowledgements."""
 
-from kind_installed_initial_account_storage import provision_pinned_game_session_storage
+from kind_installed_initial_account_storage import ORIGINAL_ACTOR_VALIDATORS, provision_pinned_game_session_storage
 
 ROLE = "game_session_fixture_original_new"
 PASSWORD = "game-session/original-new-runtime.password"
@@ -185,6 +185,7 @@ _UPDATE = {
 _LOCK_COLUMNS = {
     "account_coverage_control": "account_id",
     "binding_legacy_disposition": "singleton_id",
+    "initial_admission_attempt": "initial_admission_request_id",
     "issuer_admission_control": "issuer_id",
     "issuer_admission_epoch_counter": "issuer_id",
     "issuer_admission_operation": "operation_id",
@@ -195,6 +196,7 @@ _LOCK_COLUMNS = {
     "issuer_layout_bootstrap_control": "issuer_id",
     "issuer_layout_bootstrap_intent": "operation_id",
     "issuer_partition_build_plan": "bootstrap_operation_id",
+    "realm_catalog": "realm_id",
     "tenant_gameplay_tag": "tenant_id",
 }
 
@@ -207,17 +209,14 @@ def provision_original_new_storage(scope):
         password_path=PASSWORD,
         receipt_path="game-session/original-new-runtime-role.json",
         table_select=_TABLE_SELECT,
-        # The region bridge CHECK uses the original-actor validator and its immutable helper.
-        function_execute=(
-            "gs_original_actor_origin_valid(uuid,text,jsonb)",
-            "gs_player_created_origin_valid(jsonb)",
-        ),
+        function_execute=ORIGINAL_ACTOR_VALIDATORS,
         column_grants={
             "INSERT": {_PREFIX + name: columns for name, columns in _INSERT.items()},
             "UPDATE": {
                 **{_PREFIX + name: columns for name, columns in _UPDATE.items()},
                 **{_PREFIX + name: (column,) for name, column in _LOCK_COLUMNS.items()},
                 "game_instances": ("id",),
+                "gameplay_admission_pointer": ("realm_id",),
             },
         },
     )
