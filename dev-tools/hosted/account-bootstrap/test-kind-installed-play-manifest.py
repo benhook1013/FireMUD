@@ -1076,6 +1076,11 @@ class InstalledPlayManifestTest(unittest.TestCase):
 
 
 class ProtectedPlayFixtureTest(unittest.TestCase):
+    def test_placement_cleanup_read_pins_the_owner_hash_timezone(self):
+        from kind_first_open_lifecycle import _READ_WORLD_PLACEMENT_CLEANUP
+        self.assertTrue(_READ_WORLD_PLACEMENT_CLEANUP.lstrip().startswith("SET LOCAL TIME ZONE 'UTC';"))
+        self.assertIn("to_jsonb(l)::text", _READ_WORLD_PLACEMENT_CLEANUP)
+
     def test_placement_cleanup_replay_matches_the_independent_owner_read(self):
         operation_id = str(UUID(int=71))
         for placed in (False, True):
@@ -2068,7 +2073,8 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             "artifactDigest": "sha256:" + "d" * 64,
             "operation": str(UUID(int=3)),
         }
-        self.terminated = {**self.opened, "operation": str(UUID(int=4)), "outcome": "terminated"}
+        self.terminated = {**self.opened, "operation": str(UUID(int=4)), "outcome": "terminated",
+                           "placementCleanupRequired": False}
         self.volume = {
             "Name": "a" * 64,
             "Driver": "local",
@@ -2153,7 +2159,7 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
                 patch.object(self.scope_module, "port_forward", return_value=nullcontext(Mock(port=6380))),
                 patch.object(coordination, "private_coordination_socket", return_value=nullcontext(Mock())),
             ):
-                for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal"):
+                for outcome in ("empty", "visible", "receiver-mismatch", "upstream-refusal", "placement-failure"):
                     with self.subTest(outcome=outcome):
                         self._check_before_open_diagnostic(finish, smoke_world, outcome)
 
@@ -2165,6 +2171,7 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             "tenantSlug": "fixture", "worldSlug": "exact-world",
         }})
         events = []
+        placement_failure = RuntimeError("original placement replay failed")
 
         def probe(scope, pod, plan, *, timeout):
             events.append("WORLDS")
@@ -2190,6 +2197,11 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             events.append("OPEN")
             self.seal("first-open-terminal-receipt.json", self.opened)
             after_terminal(self.opened)
+            if outcome == "placement-failure":
+                self.seal("first-open-termination-receipt.json", {
+                    **self.terminated, "placementCleanupRequired": True,
+                })
+                raise placement_failure
             self.seal("first-open-termination-receipt.json", self.terminated)
 
         def disposed(_scope, _volume):
@@ -2215,6 +2227,14 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
             patch.object(self.scope_module, "delete_completed_smoke_scope"),
             patch.object(self.scope_module, "verify_smoke_scope_disposed", side_effect=disposed),
         ):
+            if outcome == "placement-failure":
+                with self.assertRaises(RuntimeError) as caught:
+                    finish(Path("/fixture"), self.scope, Mock(), Mock())
+                self.assertIs(caught.exception, placement_failure)
+                self.assertFalse((self.root / "smoke-cleanup-intent.json").exists())
+                self.assertTrue((self.root / "first-open-termination-receipt.json").exists())
+                self.assertEqual(events, ["WORLDS", "OPEN", "held-clients"])
+                return
             finish(Path("/fixture"), self.scope, Mock(), Mock())
 
         expected = ["WORLDS", "OPEN", "held-clients", "authenticated-cleanup"]
@@ -2274,6 +2294,48 @@ class InstalledSmokeCleanupTest(unittest.TestCase):
                 "disposed": True,
             },
         )
+
+    def test_placement_proof_pending_never_creates_or_reuses_disposal_intent(self):
+        terminal = {**self.terminated, "placementCleanupRequired": True}
+        self.seal("first-open-termination-receipt.json", terminal)
+        complete = self.runner["complete_cleanup"]
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume", return_value=self.volume) as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+        ):
+            for live in (self.scope, None):
+                with self.assertRaisesRegex(ValueError, "placement cleanup proof is pending"):
+                    complete(self.root, live_scope=live)
+            capture.assert_not_called()
+            delete.assert_not_called()
+            self.assertFalse((self.root / "smoke-cleanup-intent.json").exists())
+            self.seal("first-open-placement-cleanup-receipt.json", {
+                "operation": str(UUID(int=9)), "artifactDigest": terminal["artifactDigest"],
+                "fixture": terminal["fixture"], "outcome": "verified",
+            })
+            with self.assertRaisesRegex(ValueError, "placement cleanup proof differs"):
+                complete(self.root, live_scope=self.scope)
+            delete.assert_not_called()
+            self.seal("first-open-placement-cleanup-receipt.json", {
+                "operation": terminal["operation"], "artifactDigest": terminal["artifactDigest"],
+                "fixture": terminal["fixture"], "outcome": "verified",
+            })
+            with patch.object(self.scope_module, "verify_smoke_scope_disposed"):
+                complete(self.root, live_scope=self.scope)
+            delete.assert_called_once_with(self.scope_record, self.volume)
+
+    def test_legacy_termination_without_placement_requirement_refuses_disposal(self):
+        self.seal("first-open-termination-receipt.json", {
+            key: value for key, value in self.terminated.items() if key != "placementCleanupRequired"
+        })
+        with (
+            patch.object(self.scope_module, "capture_cleanup_volume") as capture,
+            patch.object(self.scope_module, "delete_completed_smoke_scope") as delete,
+            self.assertRaisesRegex(ValueError, "lacks the retained placement cleanup requirement"),
+        ):
+            self.runner["complete_cleanup"](self.root, live_scope=self.scope)
+        capture.assert_not_called()
+        delete.assert_not_called()
 
     def test_recovery_cannot_recreate_the_original_cleanup_authority(self):
         with (

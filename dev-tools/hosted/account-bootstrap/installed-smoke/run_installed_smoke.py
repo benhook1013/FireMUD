@@ -683,13 +683,22 @@ def finish_installed_smoke(repo, scope, backing, redis_installation):
             )
     finally:
         if terminal_receipt.is_file():
-            complete_cleanup(root, live_scope=scope)
-            if before_open is not None:
-                print(
-                    "Unqualified installed before-first-OPEN diagnostic: "
-                    + json.dumps({**before_open, "fixture": scope.name, "cleanup": "authenticated"}, sort_keys=True),
-                    file=sys.stderr,
-                )
+            active_failure = sys.exc_info()[0] is not None
+            try:
+                complete_cleanup(root, live_scope=scope)
+            except PlacementCleanupPending:
+                # Preserve backing for independent owner proof/recovery. Do not mask the
+                # original placement verification failure with a cleanup-only failure.
+                print("Installed World placement cleanup proof pending; retaining exact backing.", file=sys.stderr)
+                if not active_failure:
+                    raise
+            else:
+                if before_open is not None:
+                    print(
+                        "Unqualified installed before-first-OPEN diagnostic: "
+                        + json.dumps({**before_open, "fixture": scope.name, "cleanup": "authenticated"}, sort_keys=True),
+                        file=sys.stderr,
+                    )
 
 
 def read_cleanup_record(path):
@@ -724,6 +733,10 @@ def publish_cleanup_record(path, record):
         os.close(directory)
 
 
+class PlacementCleanupPending(ValueError):
+    """Logical termination is retained but physical disposal is not yet authorized."""
+
+
 def cleanup_owner(root):
     directory = root.lstat()
     if (
@@ -744,7 +757,7 @@ def cleanup_owner(root):
         or scope["node"] != scope["cluster"] + "-control-plane"
         or not re.fullmatch(r"[0-9a-f]{64}", scope["containerId"])
         or set(opened) != fields
-        or set(terminal) != fields
+        or set(terminal) not in (fields, fields | {"placementCleanupRequired"})
         or opened["fixture"] != scope["cluster"]
         or terminal["fixture"] != scope["cluster"]
         or opened["outcome"] != "committed"
@@ -759,6 +772,20 @@ def cleanup_owner(root):
         or scope["nodeUid"] == scope["namespaceUid"]
     ):
         raise ValueError("Installed Smoke lost its exact authenticated termination or owner scope")
+    required = terminal.get("placementCleanupRequired")
+    if type(required) is not bool:
+        # Old receipt shape cannot prove placement wasn't selected. Do not guess or dispose.
+        raise PlacementCleanupPending("Installed Smoke lacks the retained placement cleanup requirement")
+    if required:
+        try:
+            placement = read_cleanup_record(root / "first-open-placement-cleanup-receipt.json")
+        except (OSError, ValueError, TypeError):
+            raise PlacementCleanupPending("Installed Smoke placement cleanup proof is pending") from None
+        if placement != {
+            "operation": terminal["operation"], "artifactDigest": terminal["artifactDigest"],
+            "fixture": terminal["fixture"], "outcome": "verified",
+        }:
+            raise PlacementCleanupPending("Installed Smoke placement cleanup proof differs from its termination")
     return {"scope": scope, "firstOpen": opened, "world": terminal}
 
 

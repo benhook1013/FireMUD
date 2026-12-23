@@ -951,10 +951,20 @@ def hold_installed_world(
                 "artifactDigest": result[1],
                 "outcome": result[2],
                 "fixture": scope["cluster"],
+                "placementCleanupRequired": include_actor_placement,
             }
-            (root / "first-open-termination-receipt.json").write_bytes(encoded(termination))
-            if placement_cleanup_results and placement_cleanup_results[0] is not None:
-                raise RuntimeError("Installed World placement cleanup evidence did not verify") from placement_cleanup_results[0]
+            # Logical termination remains independently retained. A placement proof failure must
+            # not authorize disposal of the only backing that can prove/recover the receipt.
+            from run_installed_smoke import publish_cleanup_record
+            publish_cleanup_record(root / "first-open-termination-receipt.json", termination)
+            if include_actor_placement:
+                if placement_cleanup_results != [None]:
+                    failure = placement_cleanup_results[0] if placement_cleanup_results else None
+                    raise RuntimeError("Installed World placement cleanup evidence did not verify") from failure
+                publish_cleanup_record(root / "first-open-placement-cleanup-receipt.json", {
+                    "operation": termination["operation"], "artifactDigest": termination["artifactDigest"],
+                    "fixture": termination["fixture"], "outcome": "verified",
+                })
             return termination
 
         return _complete_with_held_client_check(
