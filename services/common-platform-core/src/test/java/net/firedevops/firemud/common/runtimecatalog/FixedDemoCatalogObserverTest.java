@@ -28,7 +28,15 @@ import net.firedevops.firemud.common.entity.EntityRuntimeFamilyCatalogCodec;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorRequest;
+import net.firedevops.firemud.entitymanagement.v1.AssignPreseededActorResponse;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.EntityRuntimeFamilyCatalogReadServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal;
 import net.firedevops.firemud.entitymanagement.v1.ReadEntityRuntimeFamilyCatalogRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadEntityRuntimeFamilyCatalogResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureGroundRequest;
@@ -42,6 +50,7 @@ import org.junit.jupiter.api.Test;
 
 class FixedDemoCatalogObserverTest {
   private static final int CATALOG_LIMIT = 1024;
+  private static final int ASSIGNMENT_LIMIT = 2048;
   private static final int LOOK_LIMIT =
       WorldRunOwnedFixtureLifecycleEvidence.MAX_CANONICAL_BYTES + 128;
   private static final String LOOPBACK = "127.0.0.1";
@@ -120,6 +129,96 @@ class FixedDemoCatalogObserverTest {
   void listenerWithoutLookRetainsTheCatalogTransportLimit() throws Exception {
     startObserver(List.of(catalog));
     verifyCatalogBound();
+  }
+
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+  void installedAssignmentKeepsItsOwnBoundWithOrWithoutLook(boolean withLook) throws Exception {
+    var assignmentCalls = new AtomicInteger();
+    var assignment =
+        new CanonicalPreseededActorAssignmentServiceGrpc
+            .CanonicalPreseededActorAssignmentServiceImplBase() {
+          @Override
+          public void assignPreseededActor(
+              AssignPreseededActorRequest request,
+              StreamObserver<AssignPreseededActorResponse> observer) {
+            assignmentCalls.incrementAndGet();
+            observer.onNext(AssignPreseededActorResponse.getDefaultInstance());
+            observer.onCompleted();
+          }
+        };
+    var look =
+        new RunOwnedFixtureLookEntityServiceGrpc.RunOwnedFixtureLookEntityServiceImplBase() {};
+    startObserver(withLook ? List.of(catalog, assignment, look) : List.of(catalog, assignment));
+    var client = CanonicalPreseededActorAssignmentServiceGrpc.newBlockingStub(channel);
+    var request = maximumFixtureAssignment();
+    assertThat(request.getSerializedSize()).isEqualTo(1798);
+    assertThat(request.getSerializedSize())
+        .isGreaterThan(CATALOG_LIMIT)
+        .isLessThan(ASSIGNMENT_LIMIT);
+    assertThat(client.withDeadlineAfter(5, TimeUnit.SECONDS).assignPreseededActor(request))
+        .isEqualTo(AssignPreseededActorResponse.getDefaultInstance());
+
+    // Even a canonical UUID instance with the full display/slug bounds exceeds the old limit.
+    var canonicalInstance =
+        request.toBuilder()
+            .setExpectedTarget(
+                request.getExpectedTarget().toBuilder()
+                    .setGameInstanceId(request.getAssignmentUuid()))
+            .setMutationIntentDigest(
+                "84f1f2a69357325687a48540fab7eb24b187ac0754649c4e3718164dc65eec9d")
+            .build();
+    assertThat(canonicalInstance.getSerializedSize()).isEqualTo(1068);
+    assertThat(
+            client.withDeadlineAfter(5, TimeUnit.SECONDS).assignPreseededActor(canonicalInstance))
+        .isEqualTo(AssignPreseededActorResponse.getDefaultInstance());
+
+    // Exercise the raw preparse method limit even when LOOK raises the transport ceiling.
+    var oversized =
+        request.toBuilder()
+            .setCorePayload(
+                request.getCorePayload().toBuilder()
+                    .setDisplayName(
+                        request.getCorePayload().getDisplayName()
+                            + "x".repeat(ASSIGNMENT_LIMIT + 1 - request.getSerializedSize())))
+            .build();
+    assertThat(oversized.getSerializedSize()).isEqualTo(ASSIGNMENT_LIMIT + 1);
+    assertStatus(
+        () -> client.withDeadlineAfter(5, TimeUnit.SECONDS).assignPreseededActor(oversized),
+        Status.Code.RESOURCE_EXHAUSTED);
+    assertThat(assignmentCalls).hasValue(2);
+    verifyCatalogBound();
+  }
+
+  // Maximum closed fixture shape accepted by the Entity request codec (not an authority grant).
+  private static AssignPreseededActorRequest maximumFixtureAssignment() {
+    String id = "41000000-0000-4000-8000-000000000001";
+    return AssignPreseededActorRequest.newBuilder()
+        .setSchemaVersion(2)
+        .setAssignmentUuid(id)
+        .setCanonicalAccountUuid(id)
+        .setExpectedTarget(
+            PreseededActorAssignmentExpectedTarget.newBuilder()
+                .setCanonicalTenantUuid(id)
+                .setRealmUuid(id)
+                .setWorldSlug("w".repeat(64))
+                .setRealmSlug("r".repeat(64))
+                .setGameInstanceId("界".repeat(255))
+                .setCatalogRevision(Long.MAX_VALUE)
+                .setCanonicalVersionUuid(id)
+                .setFrozenPolicyDigest("1".repeat(64))
+                .setPlayableStateNamespaceUuid(id)
+                .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+                .setFixturePolicySeal(
+                    PreseededActorAssignmentFixturePolicySeal.newBuilder()
+                        .setOperationUuid(id)
+                        .setEvidenceDigest(digest('1'))))
+        .setCorePayload(
+            PreseededActorAssignmentCorePayload.newBuilder()
+                .setActorKind(CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
+                .setDisplayName("\uD83D\uDE00".repeat(100)))
+        .setMutationIntentDigest("9abebfb807bd7df54757cb97eabac6685294caac90940fe28f94f64b61604b6a")
+        .build();
   }
 
   private void verifyCatalogBound() {

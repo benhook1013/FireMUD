@@ -5,6 +5,7 @@ import io.grpc.ServerMethodDefinition;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import java.io.InputStream;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -15,6 +16,7 @@ import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionS
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionAcquisitionGrpcCodec;
 import net.firedevops.firemud.common.world.CanonicalGameplayRosterRetirementEvidence;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
 
@@ -22,6 +24,8 @@ import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadSer
 public final class GrpcRequestBytePolicy {
   public static final int ORDINARY_MAXIMUM_BYTES = 4 * 1024 * 1024;
   private static final int FIXED_DEMO_CATALOG_MAXIMUM_BYTES = 1024;
+  // The fixture target and actor display name have bounded UTF-8 fields plus proto framing.
+  private static final int FIXED_DEMO_ASSIGNMENT_MAXIMUM_BYTES = 2 * 1024;
   // The canonical World evidence is accompanied by the bounded room reference and proto framing.
   private static final int FIXED_DEMO_LOOK_MAXIMUM_BYTES =
       WorldRunOwnedFixtureLifecycleEvidence.MAX_CANONICAL_BYTES + 128;
@@ -80,23 +84,27 @@ public final class GrpcRequestBytePolicy {
                     .MAX_REQUEST_WIRE_BYTES)));
   }
 
-  /** Retains the catalog ceiling when the installed fixture also mounts its Entity LOOK RPC. */
+  /** Retains the catalog ceiling for the installed fixture assignment and LOOK RPCs. */
   public static void configureFixedDemoObserver(
       NettyServerBuilder builder, List<ServerServiceDefinition> services) {
     var look = RunOwnedFixtureLookEntityServiceGrpc.getReadRunOwnedFixtureGroundMethod();
-    boolean lookMounted =
-        services.stream()
-            .flatMap(service -> service.getMethods().stream())
-            .anyMatch(method -> method.getMethodDescriptor() == look);
-    if (!lookMounted) {
+    var assign = CanonicalPreseededActorAssignmentServiceGrpc.getAssignPreseededActorMethod();
+    var bounds = new ArrayList<MethodBound>();
+    for (ServerServiceDefinition service : services) {
+      for (ServerMethodDefinition<?, ?> method : service.getMethods()) {
+        if (method.getMethodDescriptor() == look) {
+          bounds.add(new MethodBound(look, FIXED_DEMO_LOOK_MAXIMUM_BYTES));
+        } else if (method.getMethodDescriptor() == assign) {
+          bounds.add(new MethodBound(assign, FIXED_DEMO_ASSIGNMENT_MAXIMUM_BYTES));
+        }
+      }
+    }
+    if (bounds.isEmpty()) {
       builder.maxInboundMessageSize(FIXED_DEMO_CATALOG_MAXIMUM_BYTES);
       services.forEach(builder::addService);
       return;
     }
-    var policy =
-        new GrpcRequestBytePolicy(
-            FIXED_DEMO_CATALOG_MAXIMUM_BYTES,
-            List.of(new MethodBound(look, FIXED_DEMO_LOOK_MAXIMUM_BYTES)));
+    var policy = new GrpcRequestBytePolicy(FIXED_DEMO_CATALOG_MAXIMUM_BYTES, bounds);
     int transportMaximum = policy.transportMaximumBytes();
     builder.maxInboundMessageSize(transportMaximum);
     services.forEach(service -> builder.addService(policy.guard(service, transportMaximum)));
