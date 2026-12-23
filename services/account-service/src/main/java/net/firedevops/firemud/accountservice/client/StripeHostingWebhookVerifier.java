@@ -95,7 +95,9 @@ public final class StripeHostingWebhookVerifier {
         requiredEventValue(envelope.path("id").textValue(), "event ID"),
         eventType,
         envelope.path("created").longValue(),
-        apiVersion != null && apiVersion.isTextual() ? apiVersion.textValue() : null,
+        storageSafeEventValue(
+            apiVersion != null && apiVersion.isTextual() ? apiVersion.textValue() : null,
+            "API version"),
         envelope.path("livemode").booleanValue(),
         receivedAt,
         "payment_intent.succeeded".equals(eventType)
@@ -106,6 +108,14 @@ public final class StripeHostingWebhookVerifier {
   private static String requiredEventValue(String value, String label) {
     if (value == null || value.isBlank()) {
       throw new IllegalArgumentException("Verified Stripe " + label + " must not be blank");
+    }
+    return storageSafeEventValue(value, label);
+  }
+
+  private static String storageSafeEventValue(String value, String label) {
+    if (value != null && value.indexOf(0) >= 0) {
+      // PostgreSQL text cannot retain an embedded NUL; refuse before inbox projection.
+      throw new IllegalArgumentException("Verified Stripe " + label + " contains NUL");
     }
     return value;
   }

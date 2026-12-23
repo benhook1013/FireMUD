@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.repository;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -2464,11 +2465,14 @@ class CanonicalGameplayRegionLeaseOwnerIntegrationTest {
                     initializing,
                     "replacement"))
             .isInstanceOf(IllegalStateException.class);
+        // PROBE, then the INITIALIZE itself, which refuses (0) without the original grant.
+        // Lettuce wakes the caller just before it reports the command to listeners.
+        await()
+            .atMost(Duration.ofSeconds(5))
+            .untilAsserted(() -> assertThat(evalshaResults).containsExactly(0L, 0L));
       } finally {
         redis.ownerClient().removeListener(evalshaObserver);
       }
-      // PROBE, then the INITIALIZE itself, which refuses (0) without the original grant.
-      assertThat(evalshaResults).containsExactly(0L, 0L);
       assertThat(redis.admin().type(leaseKey)).isEqualTo("none");
       assertThat(redis.admin().dump(metaKey)).containsExactly(originalMetadata);
       assertThat(redis.admin().pttl(metaKey)).isEqualTo(-1L);

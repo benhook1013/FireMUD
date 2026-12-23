@@ -2,9 +2,10 @@
 
 import unittest
 from base64 import b64encode
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from hashlib import sha256
 from io import BytesIO
 from unittest import mock
 from uuid import UUID
@@ -50,6 +51,79 @@ def resource(kind, name, object_uid, *, namespaced=False, **fields):
     if namespaced:
         metadata["namespace"] = SCOPE.namespace
     return {"apiVersion": "v1", "kind": kind, "metadata": metadata, **fields}
+
+
+class CoordinationNativeAofCaptureTest(unittest.TestCase):
+    def test_refused_ack_and_live_probe_key_cannot_supply_a_fresh_receipt(self):
+        owner = OwnerProbeInput(SCOPE, "1" * 64, "2" * 64)
+        transport = CoordinationTransport(
+            REDIS_IMAGE, COMMAND, "a" * 64, "b" * 64, "c" * 64, {}, {}, {}, owner.key,
+        )
+        probe = CoordinationNativeProbe(transport, owner, 1234, 2345)
+        primary, replica = {"run_id": "1" * 40, "master_replid": "3" * 40}, {
+            "run_id": "2" * 40, "master_replid": "3" * 40,
+        }
+        connections = []
+        requests = []
+
+        @contextmanager
+        def connected(_self, host):
+            connection = object()
+            stream = object()
+            connections.append((host, connection, stream))
+            yield connection, stream, "a" * 64
+
+        def info(connection, stream):
+            host, active_connection, active_stream = connections[-1]
+            self.assertIs(connection, active_connection)
+            self.assertIs(stream, active_stream)
+            return primary if host == PRIMARY_HOST else replica
+
+        values = [UUID(int=index).hex for index in (10, 11, 12)]
+        responses = iter((
+            12, b"OK", (1, 0),  # Initial write was not durably acknowledged.
+            13, None,             # Redis still retains the expiring NX key.
+            14, b"OK", (1, 1), values[2].encode("ascii"), 14,
+        ))
+
+        def request(connection, stream, *arguments):
+            host, active_connection, active_stream = connections[-1]
+            self.assertEqual(PRIMARY_HOST, host)
+            self.assertIs(connection, active_connection)
+            self.assertIs(stream, active_stream)
+            requests.append((connection, arguments))
+            return next(responses)
+
+        with (
+            mock.patch.object(CoordinationNativeProbe, "_connected", connected),
+            mock.patch("kind_coordination_native._read_info", side_effect=info),
+            mock.patch("kind_coordination_native._request", side_effect=request),
+            mock.patch("kind_coordination_native.uuid4", side_effect=[UUID(int=index) for index in (10, 11, 12)]),
+        ):
+            with self.assertRaisesRegex(ValueError, "native observation unavailable"):
+                probe.capture_retained_aof(EPOCH, primary["run_id"])
+            with self.assertRaisesRegex(ValueError, "native observation unavailable"):
+                probe.capture_retained_aof(EPOCH, primary["run_id"])
+            # Only a genuinely fresh NX write after the previous key expires earns a receipt.
+            receipt = probe.capture_retained_aof(EPOCH, primary["run_id"])
+
+        self.assertEqual([
+            REPLICA_HOST, PRIMARY_HOST, REPLICA_HOST, PRIMARY_HOST, REPLICA_HOST, PRIMARY_HOST,
+        ], [host for host, _, _ in connections])
+        self.assertEqual([
+            ("CLIENT", "ID"), ("SET", owner.key, values[0], "NX", "PX", "30000"), ("WAITAOF", "1", "1", "2000"),
+            ("CLIENT", "ID"), ("SET", owner.key, values[1], "NX", "PX", "30000"),
+            ("CLIENT", "ID"), ("SET", owner.key, values[2], "NX", "PX", "30000"),
+            ("WAITAOF", "1", "1", "2000"), ("GET", owner.key), ("CLIENT", "ID"),
+        ], [arguments for _, arguments in requests])
+        self.assertEqual([connections[1][1]] * 3 + [connections[3][1]] * 2 + [connections[5][1]] * 5,
+                         [connection for connection, _ in requests])
+        digest = sha256(values[2].encode("ascii")).hexdigest()
+        self.assertEqual(
+            RetainedAofReceipt(EPOCH, primary["run_id"], replica["run_id"], "3" * 40,
+                               14, 14, (1, 1), digest, digest),
+            receipt,
+        )
 
 
 class KindCoordinationLiveReadbackTest(unittest.TestCase):

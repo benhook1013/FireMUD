@@ -16,6 +16,10 @@ try {
         )
       ),
       `http://${host}:${port}/index.html`,
+      ...(process.env.CHROMEDRIVER_PATH
+        ? ['--chromedriver-path', process.env.CHROMEDRIVER_PATH]
+        : []),
+      ...(process.env.CHROME_PATH ? ['--chrome-path', process.env.CHROME_PATH] : []),
       '--chrome-options=--no-sandbox',
       '--exit',
     ],

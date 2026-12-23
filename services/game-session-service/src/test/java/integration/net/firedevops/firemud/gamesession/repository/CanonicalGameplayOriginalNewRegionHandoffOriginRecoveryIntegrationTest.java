@@ -156,7 +156,10 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
         CanonicalGameplayOriginalNewFinalAdmissionTestFixture.ControlledRegionSources.WorldRead
             .LIFECYCLE;
     long started = System.nanoTime();
-    assertThatThrownBy(() -> successor.resumeFrozenTransfer(frozenFailure, CLOCK.millis() + 1500))
+    long cutoff = CLOCK.millis() + 1500;
+    var latestDispatchedDeadline =
+        io.grpc.Deadline.after(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+    assertThatThrownBy(() -> successor.resumeFrozenTransfer(frozenFailure, cutoff))
         .isInstanceOf(CanonicalGameplayRegionLeaseOwner.FrozenTransferUnconfirmed.class)
         .rootCause()
         .isInstanceOfSatisfying(
@@ -165,6 +168,9 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
                 assertThat(timeout.getStatus().getCode())
                     .isEqualTo(io.grpc.Status.Code.DEADLINE_EXCEEDED));
     assertThat(sources.withheldReadEntered.getCount()).isZero();
+    assertThat(sources.dispatchedWorldReadDeadline).isNotNull();
+    assertThat(sources.dispatchedWorldReadDeadline.compareTo(latestDispatchedDeadline))
+        .isLessThanOrEqualTo(0);
     assertThat(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started))
         .isLessThan(3500);
     assertThat(sqlImage()).isEqualTo(frozenSql);
@@ -235,7 +241,7 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
             String statement = context.sql();
             if (statement == null) return;
             boolean atCaptureBoundary =
-                abortPhase == HandoffAbortPhase.AFTER_CAPTURE
+                abortPhase != HandoffAbortPhase.BEFORE_CAPTURE
                     ? statement.contains("UPDATE game_session_region_owner_transfer_item")
                         && statement.contains("SET fence_readback=?")
                     : statement.contains("INSERT INTO game_session_region_owner_transfer_item");
@@ -320,7 +326,7 @@ class CanonicalGameplayOriginalNewRegionHandoffOriginRecoveryIntegrationTest
                         + " transfer_id=?",
                     transferId)
                 .get(0, Long.class))
-        .isEqualTo(abortPhase == HandoffAbortPhase.AFTER_CAPTURE ? 1L : 0L);
+        .isEqualTo(abortPhase == HandoffAbortPhase.BEFORE_CAPTURE ? 0L : 1L);
     byte[] frozenGrant = admin.get(leaseKey);
     assertThat(frozenGrant).isNotEmpty();
     String grantCorrelation =

@@ -11,7 +11,6 @@ The tree and summary below follow a Windows Explorer style sort: directories app
 root
 ├── .agents/
 ├── .claude/
-├── .codex/
 ├── .github/
 ├── buildSrc/
 ├── charts/
@@ -73,7 +72,6 @@ root
 
 - `.agents/` – Repository agent skills under `.agents/skills/`.
 - `.claude/` – Claude Code skills link (`.claude/skills` points to `.agents/skills/`).
-- `.codex/` – Project-scoped Codex settings.
 - `.github/` – GitHub Actions workflows, composite actions and scripts, and issue and pull request templates.
 - `buildSrc/` – Shared Gradle convention plugins and build logic applied across modules.
 - `charts/` – Umbrella Helm chart for deploying all services together.

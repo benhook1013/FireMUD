@@ -28,6 +28,8 @@ require_contains "for attempt in \$(seq 1 \"\$POSTGRES_READY_ATTEMPTS\"); do"
 require_contains "-Atqc 'SELECT 1'"
 require_contains 'PostgreSQL did not pass stable SQL readiness probes'
 require_contains "docker logs --tail 100 \"\$POSTGRES_CONTAINER\""
+require_contains '-Dflyway.placeholders.serviceSchema=public'
+require_contains "filesystem:\$PWD/services/common-saga/src/main/resources/db/migration/saga"
 require_workflow_contains 'timeout-minutes: 30'
 
 sql_probe_count=$(grep -Fc -- "-Atqc 'SELECT 1'" "$SCRIPT" || true)
