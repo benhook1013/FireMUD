@@ -41,6 +41,26 @@ import net.firedevops.firemud.worldmanagement.v1.WorldPublicationTerminalReadSer
 import net.firedevops.firemud.worldmanagement.v1.WorldPublishedStartLocationReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldSelectedDraftPublicationFreezeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldSelectedOwnerInventoryReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionAcquisitionServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionSettlementServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionSettlementServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountStartSessionWorldParticipationAcquisitionServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountStartSessionWorldParticipationHistoricalReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountStartSessionWorldParticipationSettlementServiceGrpc;
+import net.firedevops.firemud.common.account.startsession.AccountInitialAdmissionSettlementReadGrpcCodec;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionGrpcCodec;
+import net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionLaunchDescriptorServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionTemplateAssociationReadServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.AccountInitialAdmissionSettlementReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.CanonicalInitialAdmissionOwnerProofReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc;
+import net.firedevops.firemud.gamesession.v1.OriginalStartSessionCurrentAttemptReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkInstanceReadServiceGrpc;
+import net.firedevops.firemud.worldmanagement.v1.WorldFirstWalkIssuerCohortReadServiceGrpc;
 import org.junit.jupiter.api.Test;
 
 class OrdinaryDevAuthoringPrivateServerFactoryTest {
@@ -53,8 +73,7 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
       var unrelated = new ArrayList<>(exact);
       unrelated.set(
           0,
-          AccountStartSessionAdmissionProtectionServiceGrpc
-              .getAcquireStartSessionAdmissionProtectionMethod());
+          WorldManagementServiceGrpc.getPingMethod());
       var sameName = new ArrayList<>(exact);
       sameName.set(0, exact.getFirst().toBuilder().build());
       var server = mock(Server.class);
@@ -72,6 +91,13 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GDS_DRAFT_SOURCE_DELIVERY ->
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                       case GDS_SOURCE_READ -> DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES;
+                      case WORLD_FIRST_WALK_READ, GDS_FIRST_WALK_LAUNCH_READ ->
+                          GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
+                      case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
+                          AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES;
+                      case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
+                          AccountStartSessionActivationProtectionAcquisitionGrpcCodec
+                              .MAX_REQUEST_WIRE_BYTES;
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
@@ -127,6 +153,53 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
               OriginalTenantCreationOutcomeReadServiceGrpc
                   .getResolveOriginalTenantCreationOutcomeMethod(),
               GameDesignDraftTerminalReadServiceGrpc.getReadGameDesignDraftTerminalOutcomeMethod());
+      case WORLD_FIRST_WALK_READ ->
+          List.of(
+              WorldFirstWalkInstanceReadServiceGrpc.getReadCurrentFirstWalkInstanceMethod(),
+              WorldFirstWalkIssuerCohortReadServiceGrpc
+                  .getReadCurrentFirstWalkIssuerCohortMethod());
+      case GDS_FIRST_WALK_LAUNCH_READ ->
+          List.of(
+              AuthoredWorldSourceReadServiceGrpc.getResolveAuthoredWorldSourceMethod(),
+              TenantIdentityServiceGrpc.getResolveFreshTenantCreationMethod(),
+              PublishedRealmEntryPolicyServiceGrpc.getResolvePublishedRealmEntryPolicyMethod(),
+              PublishedRealmEntryPolicyServiceGrpc.getListPublishedRealmEntryPoliciesMethod(),
+              GameDesignStartSessionTemplateAssociationReadServiceGrpc
+                  .getReadStartSessionTemplateAssociationMethod(),
+              GameDesignStartSessionLaunchDescriptorServiceGrpc
+                  .getResolveStartSessionLaunchDescriptorMethod(),
+              GameDesignServiceGrpc.getResolveLaunchDescriptorMethod(),
+              GameDesignServiceGrpc.getGetLaunchDescriptorMethod(),
+              GameDesignServiceGrpc.getGetCompleteLaunchBindingMethod());
+      case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
+          List.of(
+              HistoricalOriginalStartSessionOwnerEvidenceReadServiceGrpc
+                  .getReadHistoricalOriginalStartSessionOwnerEvidenceMethod(),
+              OriginalStartSessionCurrentAttemptReadServiceGrpc
+                  .getReadOriginalStartSessionCurrentAttemptMethod(),
+              GameSessionControlPlaneServiceGrpc
+                  .getGetCanonicalGameInstanceLaunchAssociationMethod(),
+              GameSessionControlPlaneServiceGrpc.getVerifyPendingWorldLaunchReadMethod(),
+              CanonicalInitialAdmissionOwnerProofReadServiceGrpc
+                  .getGetCanonicalInitialAdmissionOwnerProofMethod(),
+              AccountInitialAdmissionSettlementReadServiceGrpc
+                  .getGetAccountInitialAdmissionSettlementMethod());
+      case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
+          List.of(
+              AccountStartSessionWorldParticipationAcquisitionServiceGrpc
+                  .getAcquireStartSessionWorldParticipationMethod(),
+              AccountStartSessionWorldParticipationSettlementServiceGrpc
+                  .getSettleOriginalStartSessionWorldParticipationMethod(),
+              AccountStartSessionWorldParticipationHistoricalReadServiceGrpc
+                  .getReadHistoricalStartSessionWorldParticipationMethod(),
+              AccountStartSessionActivationProtectionAcquisitionServiceGrpc
+                  .getAcquireOriginalStartSessionActivationProtectionMethod(),
+              AccountStartSessionActivationProtectionSettlementServiceGrpc
+                  .getSettleOriginalStartSessionActivationProtectionMethod(),
+              AccountStartSessionAdmissionProtectionServiceGrpc
+                  .getAcquireStartSessionAdmissionProtectionMethod(),
+              AccountStartSessionAdmissionProtectionSettlementServiceGrpc
+                  .getSettleOriginalStartSessionAdmissionProtectionMethod());
     };
   }
 

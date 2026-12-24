@@ -30,7 +30,10 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     GDS_TENANT_CREATION,
     GDS_DRAFT_SOURCE_DELIVERY,
     GDS_SOURCE_READ,
-    WORLD_FIRST_WALK_READ
+    WORLD_FIRST_WALK_READ,
+    GDS_FIRST_WALK_LAUNCH_READ,
+    GAME_SESSION_FIRST_WALK_LAUNCH_READ,
+    ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION
   }
 
   private static final Pattern ADDRESS =
@@ -91,6 +94,12 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
               GrpcRequestBytePolicy.ordinaryDevGdsDraftSourceDelivery();
           case GDS_SOURCE_READ -> GrpcRequestBytePolicy.ordinaryDevGdsSourceReads();
           case WORLD_FIRST_WALK_READ -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldReads();
+          case GDS_FIRST_WALK_LAUNCH_READ ->
+              GrpcRequestBytePolicy.ordinaryFirstWalkGameDesignLaunchReads();
+          case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
+              GrpcRequestBytePolicy.ordinaryFirstWalkGameSessionLaunchReads();
+          case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
+              GrpcRequestBytePolicy.ordinaryFirstWalkAccountLaunchProtections();
         };
     policy.requireExactlyRegistered(exactMethods);
     var factory =

@@ -12,24 +12,24 @@ import net.firedevops.firemud.common.account.startsession.AccountStartSessionAct
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionRequest;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionSettlementInput;
+import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadClient;
 import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationReadEvidence;
 import net.firedevops.firemud.common.gamesession.OriginalStartSessionCurrentAttemptEvidence;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
-import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
-import net.firedevops.firemud.common.publication.GameDesignPublishedRealmPolicyClient;
+import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceGrpcCodec;
-import net.firedevops.firemud.common.tenant.GameDesignFreshTenantCreationClient;
+import net.firedevops.firemud.gamesession.client.GameDesignFreshTenantCreationClient;
 import net.firedevops.firemud.common.world.CanonicalWorldInstancePreparationClient;
 import net.firedevops.firemud.common.world.CanonicalWorldInstancePreparationGrpcCodec;
 import net.firedevops.firemud.common.world.FirstWalkIssuerCohortSourceCodec;
 import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold;
-import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldClient;
+import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceActivation;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldOriginalStartSessionActivationTerminalEvidence;
@@ -212,7 +212,8 @@ public final class OrdinaryDevLaunchOwner {
     var pinned =
         repositories
             .templates()
-            .readHistoricalPinnedAssociation(original.tuple(), original.attemptId(), original.fence());
+            .readHistoricalPinnedAssociation(
+                original.tuple(), original.attemptId(), original.fence());
     if (pinned.isPresent()) {
       requireRequestedTemplate(pinned.orElseThrow().result(), request);
       return;
@@ -233,8 +234,8 @@ public final class OrdinaryDevLaunchOwner {
                     original.fence(),
                     new StartSessionTemplateAssociationReadEvidence.InitialConfigured()));
     requireRequestedTemplate(selected, request);
-    inOwnerTransaction(() ->
-        repositories.templates().pinInitialOrValidateExactReplay(claim, selected));
+    inOwnerTransaction(
+        () -> repositories.templates().pinInitialOrValidateExactReplay(claim, selected));
   }
 
   private static void requireRequestedTemplate(
@@ -260,8 +261,7 @@ public final class OrdinaryDevLaunchOwner {
         clients
             .registration()
             .readCurrent(
-                UUID.randomUUID(),
-                Deadline.after(REGISTRATION_READ_SECONDS, TimeUnit.SECONDS));
+                UUID.randomUUID(), Deadline.after(REGISTRATION_READ_SECONDS, TimeUnit.SECONDS));
     var prepared =
         repositories
             .catalogs()
@@ -414,7 +414,8 @@ public final class OrdinaryDevLaunchOwner {
   }
 
   private WorldOriginalStartSessionActivationTerminalEvidence activate(
-      HumanLaunchAssociation launch, AccountStartSessionActivationProtectionAcquisitionInput input) {
+      HumanLaunchAssociation launch,
+      AccountStartSessionActivationProtectionAcquisitionInput input) {
     var association = launch.association();
     var preparing = input.worldActivationRequest().preparing();
     var expected =
@@ -478,16 +479,16 @@ public final class OrdinaryDevLaunchOwner {
     var intent =
         retained.isPresent()
             ? retained.orElseThrow()
-            : inOwnerTransaction(() ->
-                repositories.intents().reserveHumanStarting(holdRequest, lifecycleRequest));
+            : inOwnerTransaction(
+                () -> repositories.intents().reserveHumanStarting(holdRequest, lifecycleRequest));
     if (!Arrays.equals(
         holdRequest.canonicalRequestBytes(), intent.holdRequest().canonicalRequestBytes())) {
       throw unavailable("retained first OPEN intent differs");
     }
     if (intent.holdIdentity() != null) return intent.holdIdentity();
     var identity = clients.worldHold().acquire(holdRequest, lifecycleRequest);
-    return inOwnerTransaction(() ->
-            repositories.intents().attachHumanStarting(holdRequest, identity))
+    return inOwnerTransaction(
+            () -> repositories.intents().attachHumanStarting(holdRequest, identity))
         .holdIdentity();
   }
 

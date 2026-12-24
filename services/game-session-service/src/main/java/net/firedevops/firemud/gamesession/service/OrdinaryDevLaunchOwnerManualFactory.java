@@ -13,14 +13,14 @@ import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationR
 import net.firedevops.firemud.common.grpc.AbstractReloadingBlockingGrpcClient;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 import net.firedevops.firemud.common.grpc.GrpcChannelFactory;
-import net.firedevops.firemud.common.grpc.ServiceEndpointsProperties;
-import net.firedevops.firemud.common.publication.GameDesignPublishedRealmPolicyClient;
+import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
+import net.firedevops.firemud.gamesession.client.GameDesignPublishedRealmPolicyClient;
 import net.firedevops.firemud.common.tenant.AuthoredWorldSourceClient;
-import net.firedevops.firemud.common.tenant.GameDesignFreshTenantCreationClient;
+import net.firedevops.firemud.gamesession.client.GameDesignFreshTenantCreationClient;
 import net.firedevops.firemud.common.world.CanonicalWorldInstancePreparationClient;
 import net.firedevops.firemud.common.world.GrpcFirstWalkIssuerCohortSourceClient;
 import net.firedevops.firemud.common.world.GrpcWorldOriginalStartSessionProtectedActivationClient;
-import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHoldClient;
+import net.firedevops.firemud.gamesession.client.WorldCanonicalInitialAdmissionHoldClient;
 import net.firedevops.firemud.gamesession.client.GrpcAccountStartSessionAdmissionProtectionClient;
 import net.firedevops.firemud.gamesession.repository.AccountInitialAdmissionProtectionBindingRepository;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
@@ -115,8 +115,7 @@ public final class OrdinaryDevLaunchOwnerManualFactory {
     var components = new Components();
     try {
       components.owner =
-          compose(
-              components, namespace, dsl, transactions, attempts, endpoints, tls, channels);
+          compose(components, namespace, dsl, transactions, attempts, endpoints, tls, channels);
       return components;
     } catch (IOException | RuntimeException failure) {
       try {
@@ -138,8 +137,7 @@ public final class OrdinaryDevLaunchOwnerManualFactory {
       CommonGrpcClientProperties tls,
       GrpcChannelFactory channels)
       throws IOException {
-    var sources =
-        new AuthoredWorldSourceClient(endpoints.gameDesign(), tls, channels, namespace);
+    var sources = new AuthoredWorldSourceClient(endpoints.gameDesign(), tls, channels, namespace);
     components.opened.push(sources);
     sources.init();
     var tenants =

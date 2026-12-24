@@ -4,8 +4,8 @@ import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
-import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 
 /**
  * Canonical terminal receipt of one ordinary first-walk launch: the instance that is RUNNING, the
