@@ -1,5 +1,8 @@
 package net.firedevops.firemud.common.authoring;
 
+import static net.firedevops.firemud.worldmanagement.v1.AuthoredWorldVersionAssociationMode.AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_RETAINED_ONLY;
+import static net.firedevops.firemud.worldmanagement.v1.AuthoredWorldVersionAssociationMode.AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_UNSPECIFIED;
+
 import com.google.protobuf.Message;
 import java.util.Objects;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateGrpcCodec;
@@ -28,6 +31,10 @@ public final class WorldAuthoredVersionIdentityGrpcCodec {
             .setExpectedCanonicalVersionId(request.expectedCanonicalVersionId().toString())
             .setGameDesignVersionId(request.gameDesignVersionId())
             .setReadRequestId(request.readRequestId().toString())
+            .setAssociationMode(
+                request.retainedOnly()
+                    ? AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_RETAINED_ONLY
+                    : AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_UNSPECIFIED)
             .build();
     requireClosed(wire, MAX_REQUEST_WIRE_BYTES);
     return wire;
@@ -36,6 +43,13 @@ public final class WorldAuthoredVersionIdentityGrpcCodec {
   public static WorldAuthoredVersionIdentityEvidence.Request fromRequest(
       AssociateAuthoredWorldVersionRequest wire) {
     requireClosed(wire, MAX_REQUEST_WIRE_BYTES);
+    boolean retainedOnly =
+        switch (wire.getAssociationMode()) {
+          case AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_UNSPECIFIED -> false;
+          case AUTHORED_WORLD_VERSION_ASSOCIATION_MODE_RETAINED_ONLY -> true;
+          case UNRECOGNIZED ->
+              throw new IllegalArgumentException("Unsupported World Version association mode");
+        };
     return new WorldAuthoredVersionIdentityEvidence.Request(
         wire.getSchemaVersion(),
         wire.getTargetNamespace(),
@@ -45,7 +59,8 @@ public final class WorldAuthoredVersionIdentityGrpcCodec {
         wire.getSourceEvidenceDigest(),
         WorldAuthoredVersionIdentityEvidence.parseUuid(wire.getExpectedCanonicalVersionId()),
         wire.getGameDesignVersionId(),
-        WorldAuthoredVersionIdentityEvidence.parseUuid(wire.getReadRequestId()));
+        WorldAuthoredVersionIdentityEvidence.parseUuid(wire.getReadRequestId()),
+        retainedOnly);
   }
 
   public static AssociateAuthoredWorldVersionResponse toResponse(

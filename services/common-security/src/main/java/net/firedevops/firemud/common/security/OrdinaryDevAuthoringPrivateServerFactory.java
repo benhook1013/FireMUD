@@ -9,19 +9,23 @@ import io.grpc.ServerInterceptors;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.TlsServerCredentials;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import java.util.List;
 import java.util.Objects;
 import java.util.regex.Pattern;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftPhaseCredentials;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.OrdinaryDevPublicationRequestPolicies;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import org.springframework.grpc.server.ServerBuilderCustomizer;
 
 /** Explicit default-off private authoring listener; no public discovery or listener startup. */
 public final class OrdinaryDevAuthoringPrivateServerFactory {
@@ -33,7 +37,14 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     WORLD_FIRST_WALK_READ,
     GDS_FIRST_WALK_LAUNCH_READ,
     GAME_SESSION_FIRST_WALK_LAUNCH_READ,
-    ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION
+    ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION,
+    GDS_REVIEWED_DRAFT,
+    ACCOUNT_DRAFT_ORDER,
+    ACCOUNT_PUBLICATION,
+    GDS_PUBLICATION,
+    GAME_LOGIC_PUBLICATION,
+    ENTITY_PUBLICATION,
+    AUTOMATION_PUBLICATION
   }
 
   private static final Pattern ADDRESS =
@@ -100,12 +111,29 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
               GrpcRequestBytePolicy.ordinaryFirstWalkGameSessionLaunchReads();
           case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
               GrpcRequestBytePolicy.ordinaryFirstWalkAccountLaunchProtections();
+          case GDS_REVIEWED_DRAFT -> GrpcRequestBytePolicy.ordinaryDevGdsReviewedDraft();
+          case ACCOUNT_DRAFT_ORDER -> GrpcRequestBytePolicy.ordinaryDevAccountDraftOrder();
+          case ACCOUNT_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.account();
+          case GDS_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.gameDesign();
+          case GAME_LOGIC_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.gameLogic();
+          case ENTITY_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.entity();
+          case AUTOMATION_PUBLICATION -> OrdinaryDevPublicationRequestPolicies.automation();
+        };
+    // Only these purposes carry a creator credential in protected metadata; every other
+    // private listener keeps the transport's smaller default.
+    List<ServerBuilderCustomizer<NettyServerBuilder>> customizers =
+        switch (purpose) {
+          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION ->
+              List.of(builder ->
+                  builder.maxInboundMetadataSize(
+                      DevReviewedDraftPhaseCredentials.MAX_METADATA_BYTES));
+          default -> List.of();
         };
     policy.requireExactlyRegistered(exactMethods);
     var factory =
         new BoundedGrpcServerFactory(
             address,
-            List.of(),
+            customizers,
             keys,
             trust,
             TlsServerCredentials.ClientAuth.REQUIRE,

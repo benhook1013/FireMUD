@@ -10,6 +10,7 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
@@ -36,6 +37,7 @@ final class AccountDevAuthoringPhaseDriver {
   private final AccountDevOperatorAuthority operator;
   private final AccountDevInitialDraftClient drafts;
   private final AccountDevInitialDraftSourceDeliveryClient delivery;
+  private final AccountDevReviewedDraftPhase reviewedDraft;
   private final DSLContext dsl;
   private final TransactionTemplate tx;
 
@@ -51,6 +53,7 @@ final class AccountDevAuthoringPhaseDriver {
       AccountDevOperatorAuthority operator,
       AccountDevInitialDraftClient drafts,
       AccountDevInitialDraftSourceDeliveryClient delivery,
+      AccountDevReviewedDraftPhase reviewedDraft,
       DSLContext dsl,
       PlatformTransactionManager transactions) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
@@ -63,6 +66,7 @@ final class AccountDevAuthoringPhaseDriver {
     this.operator = Objects.requireNonNull(operator);
     this.drafts = Objects.requireNonNull(drafts);
     this.delivery = Objects.requireNonNull(delivery);
+    this.reviewedDraft = Objects.requireNonNull(reviewedDraft);
     this.dsl = Objects.requireNonNull(dsl);
     tx = new TransactionTemplate(Objects.requireNonNull(transactions));
     tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -196,13 +200,48 @@ final class AccountDevAuthoringPhaseDriver {
   /** Separate owner phase after target-specific World mount. No new initial source custody. */
   WorldAuthoredVersionIdentityEvidence.Result deliverInitialDraftSource(
       String selectedJwt, DevInitialDraftCreationReceipt supplied) {
+    var actual = requireExactSettled(selectedJwt, supplied);
+    // readSettledInitial independently rechecks the current selected actor and exact committed
+    // Account custody after the GDS receipt read. The GDS delivery endpoint receives no bearer.
+    return delivery.deliver(actual);
+  }
+
+  /** Review step: returns the complete proposal and reserves nothing. */
+  DraftCommitBinding prepareReviewedDraft(
+      String selectedJwt, DevInitialDraftCreationReceipt supplied, UUID commitOperationId) {
+    return reviewedDraft.prepare(requireExactSettled(selectedJwt, supplied), commitOperationId);
+  }
+
+  /** Commits only the proposal the person reviewed. Never publishes. */
+  AccountDevReviewedDraftPhase.Result commitReviewedDraft(
+      String selectedJwt,
+      DevInitialDraftCreationReceipt supplied,
+      UUID commitOperationId,
+      String reviewedDigest) {
+    return reviewedDraft.commit(
+        selectedJwt, requireExactSettled(selectedJwt, supplied), commitOperationId, reviewedDigest);
+  }
+
+  /** A separate decision after commit, with its own operation. */
+  AccountDevReviewedDraftPhase.PublishResult publishCommittedDraft(
+      String selectedJwt,
+      DevInitialDraftCreationReceipt supplied,
+      UUID commitOperationId,
+      UUID publishOperationId) {
+    return reviewedDraft.publish(
+        selectedJwt,
+        requireExactSettled(selectedJwt, supplied),
+        commitOperationId,
+        publishOperationId);
+  }
+
+  private DevInitialDraftCreationReceipt requireExactSettled(
+      String selectedJwt, DevInitialDraftCreationReceipt supplied) {
     outsideSql();
     Objects.requireNonNull(supplied);
     var actual = readSettledInitial(selectedJwt, supplied.request());
     if (!Arrays.equals(supplied.canonicalBytes(), actual.canonicalBytes())) throw unavailable();
-    // readSettledInitial independently rechecks the current selected actor and exact committed
-    // Account custody after the GDS receipt read. The GDS delivery endpoint receives no bearer.
-    return delivery.deliver(actual);
+    return actual;
   }
 
   private DevInitialDraftCreationReceipt readSettledInitial(

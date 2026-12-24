@@ -14,20 +14,28 @@ import java.util.UUID;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
+import net.firedevops.firemud.account.v1.DevHumanCommitReviewedDraftRequest;
+import net.firedevops.firemud.account.v1.DevHumanCommitReviewedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanDeliverInitialDraftSourceRequest;
 import net.firedevops.firemud.account.v1.DevHumanDeliverInitialDraftSourceResponse;
 import net.firedevops.firemud.account.v1.DevHumanInitialDraftRequest;
 import net.firedevops.firemud.account.v1.DevHumanInitialDraftResponse;
+import net.firedevops.firemud.account.v1.DevHumanPrepareReviewedDraftRequest;
+import net.firedevops.firemud.account.v1.DevHumanPrepareReviewedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
+import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftRequest;
+import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
+import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 
 /**
  * Explicit private human phase listener using the dedicated operator-only CA. No startup,
@@ -65,6 +73,12 @@ final class AccountDevHumanOperatorRpcRegistration {
                 DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod()
                     .getFullMethodName(),
                 DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getPrepareReviewedDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getCommitReviewedDraftMethod()
+                    .getFullMethodName(),
+                DevHumanAuthoringOperatorServiceGrpc.getPublishCommittedDraftMethod()
                     .getFullMethodName()));
     factory.addService(ServerInterceptors.interceptForward(service, gate));
     return factory.createServer();
@@ -227,6 +241,112 @@ final class AccountDevHumanOperatorRpcRegistration {
                     "Exact initial Draft source delivery unavailable; retain original receipt and World target")
                 .asRuntimeException());
       }
+    }
+
+    @Override
+    public void prepareReviewedDraft(
+        DevHumanPrepareReviewedDraftRequest wire,
+        StreamObserver<DevHumanPrepareReviewedDraftResponse> out) {
+      if (!authorized(out)) return;
+      final DevInitialDraftCreationReceipt initial;
+      final AccountControlUiIssuanceService.Request login;
+      final UUID operation;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
+        operation = commitOperation(single(wire.getCommitOperationIdList()), initial);
+        login = selected(primary(single(wire.getPrimaryList())), initial.request());
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var reviewed = runner.prepareReviewedDraft(login, initial, operation);
+        out.onNext(
+            DevHumanPrepareReviewedDraftResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addCommitOperationId(operation.toString())
+                .addReviewedDraft(ByteString.copyFrom(reviewed.canonicalBytes()))
+                .addReviewedDraftDigest(reviewed.digest())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
+    }
+
+    @Override
+    public void commitReviewedDraft(
+        DevHumanCommitReviewedDraftRequest wire,
+        StreamObserver<DevHumanCommitReviewedDraftResponse> out) {
+      if (!authorized(out)) return;
+      final DevInitialDraftCreationReceipt initial;
+      final AccountControlUiIssuanceService.Request login;
+      final UUID operation;
+      final String reviewedDigest;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
+        operation = commitOperation(single(wire.getCommitOperationIdList()), initial);
+        reviewedDigest = single(wire.getReviewedDraftDigestList());
+        if (!GameTenantCreationDigest.isDigest(reviewedDigest)) throw invalid();
+        login = selected(primary(single(wire.getPrimaryList())), initial.request());
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var result = runner.commitReviewedDraft(login, initial, operation, reviewedDigest);
+        out.onNext(
+            DevHumanCommitReviewedDraftResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addCommitOperationId(result.commitOperationId().toString())
+                .addOutcome(result.outcome().name())
+                .addCommitId(result.commitId().toString())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
+    }
+
+    @Override
+    public void publishCommittedDraft(
+        DevHumanPublishCommittedDraftRequest wire,
+        StreamObserver<DevHumanPublishCommittedDraftResponse> out) {
+      if (!authorized(out)) return;
+      final DevInitialDraftCreationReceipt initial;
+      final AccountControlUiIssuanceService.Request login;
+      final UUID commit;
+      final UUID publish;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        initial = initialReceipt(single(wire.getInitialDraftReceiptList()));
+        commit = commitOperation(single(wire.getCommitOperationIdList()), initial);
+        publish = uuid(single(wire.getPublishOperationIdList()));
+        if (publish.equals(commit)) throw invalid();
+        login = selected(primary(single(wire.getPrimaryList())), initial.request());
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var result = runner.publishCommittedDraft(login, initial, commit, publish);
+        out.onNext(
+            DevHumanPublishCommittedDraftResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addPublishOperationId(result.publishOperationId().toString())
+                .addOutcome(result.outcome().name())
+                .addPublishRequestId(result.publishRequestId())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
+    }
+
+    private static UUID commitOperation(String text, DevInitialDraftCreationReceipt initial) {
+      return new DevReviewedDraftGrpcCodec.ProposalRequest(uuid(text), initial).commitOperationId();
     }
 
     private static DevInitialDraftCreationReceipt initialReceipt(ByteString bytes) {

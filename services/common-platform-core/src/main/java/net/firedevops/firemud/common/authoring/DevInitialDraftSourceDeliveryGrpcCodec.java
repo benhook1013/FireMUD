@@ -183,10 +183,25 @@ public final class DevInitialDraftSourceDeliveryGrpcCodec {
     }
   }
 
+  /**
+   * Checks World's already committed association against this receipt's full source and Version.
+   */
+  public static void requireRetainedAssociation(
+      DevInitialDraftCreationReceipt receipt, WorldAuthoredVersionIdentityEvidence.Result result) {
+    requireAssociation(receipt, associationRequest(receipt).asRetainedOnly(), result);
+  }
+
   private static void requireAssociation(
       DevInitialDraftCreationReceipt receipt, WorldAuthoredVersionIdentityEvidence.Result result) {
+    requireAssociation(receipt, associationRequest(receipt), result);
+  }
+
+  private static void requireAssociation(
+      DevInitialDraftCreationReceipt receipt,
+      WorldAuthoredVersionIdentityEvidence.Request expected,
+      WorldAuthoredVersionIdentityEvidence.Result result) {
     if (result == null
-        || !associationRequest(receipt).equals(result.request())
+        || !expected.equals(result.request())
         || !receipt.worldIntakeRequestId().equals(result.sourceIntakeReceipt().intakeRequestId())
         || !receipt.source().equals(result.versionStateEvidence().sourceEvidence()))
       throw invalid();

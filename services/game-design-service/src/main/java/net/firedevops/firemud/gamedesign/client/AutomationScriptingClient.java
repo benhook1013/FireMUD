@@ -30,7 +30,7 @@ public class AutomationScriptingClient
   }
 
   @PostConstruct
-  void init() throws SSLException, IOException {
+  public void init() throws SSLException, IOException {
     initReloadingClient();
   }
 

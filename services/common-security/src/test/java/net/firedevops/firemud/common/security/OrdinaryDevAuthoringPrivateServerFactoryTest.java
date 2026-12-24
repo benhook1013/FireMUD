@@ -15,6 +15,20 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.account.v1.AccountDraftCommitOrderReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountGameLogicIntakeAuthorizationReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountGameLogicIntakeAuthorizationServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountGameLogicIntakeSettlementServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountGameLogicIntakeSourceReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountOriginalDraftOrderServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountPublicationAuthorizationReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountSelectedOwnerIntakeAuthorizationProducerServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountSelectedOwnerIntakeAuthorizationReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountSelectedOwnerIntakeSettlementServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountSelectedOwnerIntakeSourceReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountSelectedOwnerIntakeWorldClosureAuthorizationReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountSelectedPublicationOrderServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountSelectedPublicationSettlementServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionAcquisitionServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionSettlementServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionServiceGrpc;
@@ -22,20 +36,38 @@ import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionS
 import net.firedevops.firemud.account.v1.AccountStartSessionWorldParticipationAcquisitionServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionWorldParticipationHistoricalReadServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionWorldParticipationSettlementServiceGrpc;
+import net.firedevops.firemud.automationscripting.v1.AutomationScriptingServiceGrpc;
+import net.firedevops.firemud.automationscripting.v1.AutomationSelectedSourceIntakeCommandServiceGrpc;
+import net.firedevops.firemud.automationscripting.v1.AutomationSelectedSourceIntakeTerminalReadServiceGrpc;
 import net.firedevops.firemud.common.account.startsession.AccountInitialAdmissionSettlementReadGrpcCodec;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftSourceDeliveryGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
+import net.firedevops.firemud.common.automation.sourceintake.AutomationSelectedSourceIntakeCommandGrpcCodec;
+import net.firedevops.firemud.common.entity.sourceintake.EntitySelectedSourceIntakeCommandGrpcCodec;
+import net.firedevops.firemud.common.gamelogic.GameLogicIntakeRetainProtoCodec;
+import net.firedevops.firemud.common.gamelogic.GameplayRuleSourceReadGrpcCodec;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.grpc.LoggingInterceptor;
 import net.firedevops.firemud.common.grpc.MetricsInterceptor;
 import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.publication.AccountSelectedPublicationSettlementGrpcCodec;
 import net.firedevops.firemud.common.publication.SelectedOwnerWorldInventoryReadEvidence;
+import net.firedevops.firemud.entitymanagement.v1.EntityManagementServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeCommandServiceGrpc;
+import net.firedevops.firemud.entitymanagement.v1.EntitySelectedSourceIntakeTerminalReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldSourceReadServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.AuthoredWorldVersionStateServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GameDesignDraftTerminalReadServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignGameplayRuleSourceReadServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignPublicationTerminalReadServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignSelectedDraftPublicationReadServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.GameDesignSelectedOwnerIntakeSourceServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GameDesignServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionLaunchDescriptorServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.GameDesignStartSessionTemplateAssociationReadServiceGrpc;
@@ -43,6 +75,9 @@ import net.firedevops.firemud.gamedesign.v1.OriginalTenantCreationOutcomeReadSer
 import net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.TenantCreationServiceGrpc;
 import net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc;
+import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeServiceGrpc;
+import net.firedevops.firemud.gamelogic.v1.GameLogicGameplayRuleIntakeTerminalReadServiceGrpc;
+import net.firedevops.firemud.gamelogic.v1.GameLogicServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.AccountInitialAdmissionSettlementReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalInitialAdmissionOwnerProofReadServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
@@ -88,7 +123,6 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GDS_TENANT_CREATION -> 4096;
                       case GDS_DRAFT_SOURCE_DELIVERY ->
                           DevInitialDraftSourceDeliveryGrpcCodec.MAX_REQUEST_WIRE_BYTES;
-                      case GDS_SOURCE_READ -> DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES;
                       case WORLD_FIRST_WALK_READ, GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
                       case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
@@ -96,9 +130,28 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION ->
                           AccountStartSessionActivationProtectionAcquisitionGrpcCodec
                               .MAX_REQUEST_WIRE_BYTES;
+                      case GDS_SOURCE_READ, ACCOUNT_DRAFT_ORDER ->
+                          DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES;
+                      case GDS_REVIEWED_DRAFT ->
+                          DevReviewedDraftGrpcCodec.MAX_PUBLISH_REQUEST_WIRE_BYTES;
+                      case ACCOUNT_PUBLICATION ->
+                          AccountSelectedPublicationSettlementGrpcCodec.MAX_MESSAGE_BYTES;
+                      case GDS_PUBLICATION -> GameplayRuleSourceReadGrpcCodec.MAX_WIRE_BYTES;
+                      case GAME_LOGIC_PUBLICATION -> GameLogicIntakeRetainProtoCodec.MAX_WIRE_BYTES;
+                      case ENTITY_PUBLICATION ->
+                          EntitySelectedSourceIntakeCommandGrpcCodec.MAX_REQUEST_WIRE_BYTES;
+                      case AUTOMATION_PUBLICATION ->
+                          AutomationSelectedSourceIntakeCommandGrpcCodec.MAX_REQUEST_WIRE_BYTES;
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
+                // Only the creator-credential listeners widen the transport's metadata bound.
+                assertThat((List<?>) arguments.get(1))
+                    .hasSize(
+                        switch (purpose) {
+                          case GDS_REVIEWED_DRAFT, ACCOUNT_DRAFT_ORDER, ACCOUNT_PUBLICATION -> 1;
+                          default -> 0;
+                        });
                 when(factory.createServer()).thenReturn(server);
               })) {
         assertThat(create(purpose, definitions(exact))).isSameAs(server);
@@ -198,6 +251,63 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                   .getAcquireStartSessionAdmissionProtectionMethod(),
               AccountStartSessionAdmissionProtectionSettlementServiceGrpc
                   .getSettleOriginalStartSessionAdmissionProtectionMethod());
+      case GDS_REVIEWED_DRAFT ->
+          List.of(
+              DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
+              DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
+              DevReviewedDraftPhaseServiceGrpc.getPublishCommittedDraftMethod());
+      case ACCOUNT_DRAFT_ORDER ->
+          List.of(
+              AccountOriginalDraftOrderServiceGrpc.getClaimOriginalDraftMethod(),
+              AccountDraftCommitOrderReadServiceGrpc.getReadHeldOriginalCommitOrderMethod());
+      case ACCOUNT_PUBLICATION ->
+          List.of(
+              AccountGameLogicIntakeAuthorizationServiceGrpc.getAuthorizeIntakeMethod(),
+              AccountGameLogicIntakeAuthorizationServiceGrpc.getRecoverIntakeMethod(),
+              AccountGameLogicIntakeAuthorizationServiceGrpc.getAbortIntakeMethod(),
+              AccountGameLogicIntakeSourceReadServiceGrpc.getReadSourceScopeMethod(),
+              AccountGameLogicIntakeSourceReadServiceGrpc.getReadFinalizedIntakeMethod(),
+              AccountGameLogicIntakeAuthorizationReadServiceGrpc
+                  .getReadHeldGameLogicIntakeAuthorizationMethod(),
+              AccountGameLogicIntakeSettlementServiceGrpc.getSettleGameLogicIntakeMethod(),
+              AccountSelectedPublicationOrderServiceGrpc.getAuthorizeSelectedPublicationMethod(),
+              AccountPublicationAuthorizationReadServiceGrpc
+                  .getReadHeldPublicationAuthorizationMethod(),
+              AccountSelectedPublicationSettlementServiceGrpc.getSettleSelectedPublicationMethod(),
+              AccountSelectedOwnerIntakeAuthorizationProducerServiceGrpc
+                  .getAuthorizeSelectedOwnerIntakeMethod(),
+              AccountSelectedOwnerIntakeSourceReadServiceGrpc.getReadSourceScopeMethod(),
+              AccountSelectedOwnerIntakeAuthorizationReadServiceGrpc
+                  .getReadHeldSelectedOwnerIntakeAuthorizationMethod(),
+              AccountSelectedOwnerIntakeWorldClosureAuthorizationReadServiceGrpc
+                  .getReadHeldSelectedOwnerWorldClosureAuthorizationMethod(),
+              AccountSelectedOwnerIntakeSettlementServiceGrpc.getSettleSelectedOwnerIntakeMethod());
+      case GDS_PUBLICATION ->
+          List.of(
+              GameDesignSelectedDraftPublicationReadServiceGrpc
+                  .getReadSelectedDraftPublicationMethod(),
+              GameDesignPublicationTerminalReadServiceGrpc
+                  .getReadGameDesignPublicationTerminalMethod(),
+              GameDesignGameplayRuleSourceReadServiceGrpc.getReadSelectedGameplayRuleSourceMethod(),
+              GameDesignSelectedOwnerIntakeSourceServiceGrpc.getReadSelectedSourceMethod());
+      case GAME_LOGIC_PUBLICATION ->
+          List.of(
+              GameLogicGameplayRuleIntakeServiceGrpc.getRetainGameplayRuleIntakeMethod(),
+              GameLogicGameplayRuleIntakeTerminalReadServiceGrpc
+                  .getReadGameplayRuleIntakeTerminalMethod(),
+              GameLogicServiceGrpc.getGetDraftDesignDigestMethod());
+      case ENTITY_PUBLICATION ->
+          List.of(
+              EntitySelectedSourceIntakeCommandServiceGrpc.getRetainSelectedEntitySourceMethod(),
+              EntitySelectedSourceIntakeTerminalReadServiceGrpc
+                  .getReadSelectedSourceIntakeTerminalMethod(),
+              EntityManagementServiceGrpc.getGetDraftDesignDigestMethod());
+      case AUTOMATION_PUBLICATION ->
+          List.of(
+              AutomationSelectedSourceIntakeCommandServiceGrpc.getRetainSelectedSourceMethod(),
+              AutomationSelectedSourceIntakeTerminalReadServiceGrpc
+                  .getReadSelectedSourceIntakeTerminalMethod(),
+              AutomationScriptingServiceGrpc.getGetDraftDesignDigestMethod());
     };
   }
 

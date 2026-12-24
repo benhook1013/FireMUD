@@ -8,13 +8,16 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAccountAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.DraftAuthorizationFenceRepository;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
+import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.security.AccountAsymmetricJwtVerifier;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache;
 import net.firedevops.firemud.common.security.AccountPublicJwksCache.SourceIdentity;
@@ -30,6 +33,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * closed.
  */
 public final class AccountControlUiActorService {
+  private static final String INITIAL_DRAFT_EPOCH = "0";
   private static final AccountAsymmetricJwtVerifier.ExplicitRouteProfilePolicy POLICY =
       new AccountAsymmetricJwtVerifier.ExplicitRouteProfilePolicy(
           "account-internal-creator-draft",
@@ -144,6 +148,9 @@ public final class AccountControlUiActorService {
           if (!Arrays.equals(retained.get().canonicalBytes(), original.canonicalBytes()))
             throw io.grpc.Status.FAILED_PRECONDITION.asRuntimeException();
           var order = fences.read(original);
+          // Account may reserve before dispatch. That grants no order, so the current creator must
+          // still claim it.
+          if (order.ordering() == DraftAuthorizationFenceRepository.Ordering.RESERVED) return false;
           if (order.ordering() != DraftAuthorizationFenceRepository.Ordering.COMMIT_ORDER
               || order.reservedAt() == null
               || order.orderedAt() == null
@@ -153,6 +160,54 @@ public final class AccountControlUiActorService {
             throw io.grpc.Status.FAILED_PRECONDITION.asRuntimeException();
           return true;
         }));
+  }
+
+  /** The exact original operation already retained under this ID; absence proves no reservation. */
+  Optional<DraftAuthorizationFenceBinding> readRetainedOriginalDraft(UUID operationId) {
+    outsideSql();
+    return Objects.requireNonNull(
+        transaction.execute(ignored -> fences.readOriginalBinding(operationId)));
+  }
+
+  /**
+   * Builds and reserves one original Draft operation from the current creator's own Account sources
+   * in the transaction that captured them. The complete dispatch is checked before it can commit,
+   * so an operation that could never be sent is never reserved. The operation is only reserved
+   * here; its commit order is claimed later by the authenticated Game Design owner.
+   */
+  DevReviewedDraftGrpcCodec.CommitRequest reserveReviewedDraft(
+      String compactJwt,
+      DevReviewedDraftGrpcCodec.ProposalRequest proposal,
+      DraftCommitBinding reviewed,
+      CapturedEnvironmentBoundary environment) {
+    Objects.requireNonNull(proposal);
+    Objects.requireNonNull(reviewed);
+    return withCurrent(
+        compactJwt,
+        reviewed.target().canonicalTenantId(),
+        environment,
+        current -> {
+          var original =
+              new DraftAuthorizationFenceBinding(
+                      proposal.commitOperationId(),
+                      reviewed.requestId(),
+                      reviewed.commitId(),
+                      UUID.randomUUID(),
+                      current.stored.accountId,
+                      reviewed.target().canonicalTenantId(),
+                      reviewed.target().canonicalVersionId(),
+                      reviewed.baseCommitId(),
+                      INITIAL_DRAFT_EPOCH,
+                      reviewed.canonicalBytes(),
+                      reviewed.canonicalBytes(),
+                      reviewed.digest(),
+                      current.source.sources())
+                  .withRequiredOwners();
+          var dispatch = new DevReviewedDraftGrpcCodec.CommitRequest(proposal.initial(), original);
+          fences.lockProducerSourcesNowait(current.source.sources());
+          fences.reserve(original);
+          return dispatch;
+        });
   }
 
   /** No transport or World mutation: original Account reservation/order is the only effect. */

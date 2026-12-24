@@ -3,6 +3,7 @@ package net.firedevops.firemud.accountservice.service.session;
 import java.sql.Connection;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalEvidence;
@@ -83,6 +84,21 @@ public final class AccountPublicationAuthorizationRepository {
             binding.operationId());
     requireExact(retained, binding, input, current);
     return binding;
+  }
+
+  /**
+   * The outcome Account settled for this publication after reading both owners' terminals, or empty
+   * while it is open. The settlement table admits only matching Game Design and World outcomes.
+   */
+  Optional<String> readSettledWorldOutcome(UUID tenantId, String publishRequestId) {
+    return dsl.fetchOptional(
+            "SELECT s.world_outcome FROM account_selected_publication_authorizations a"
+                + " JOIN account_selected_publication_settlements s"
+                + " ON s.operation_id = a.operation_id AND s.account_binding = a.binding"
+                + " WHERE a.tenant_uuid = ? AND a.publish_request_id = ?",
+            tenantId,
+            publishRequestId)
+        .map(row -> row.get("world_outcome", String.class));
   }
 
   /** Exact owner read; caller-carried structure alone can never establish HELD. */

@@ -11,6 +11,16 @@ service DevHumanAuthoringOperatorService {
   // After exact World target mount; never creates a Draft, grant or Version.
   rpc DeliverInitialDraftSource(DevHumanDeliverInitialDraftSourceRequest)
       returns (DevHumanDeliverInitialDraftSourceResponse);
+  // Returns the complete proposal for review. Reserves nothing and changes no owner.
+  rpc PrepareReviewedDraft(DevHumanPrepareReviewedDraftRequest)
+      returns (DevHumanPrepareReviewedDraftResponse);
+  // Commits only the exact reviewed proposal. The same operation id recovers its original result.
+  rpc CommitReviewedDraft(DevHumanCommitReviewedDraftRequest)
+      returns (DevHumanCommitReviewedDraftResponse);
+  // Publishes a committed Draft; never implied by a commit. The same operation id and the same
+  // primary request id continue an interrupted publication.
+  rpc PublishCommittedDraft(DevHumanPublishCommittedDraftRequest)
+      returns (DevHumanPublishCommittedDraftResponse);
 }
 
 // Repeated fields retain duplicate occurrence visibility. Human primary inputs are transient.
@@ -73,4 +83,47 @@ message DevHumanDeliverInitialDraftSourceRequest {
 message DevHumanDeliverInitialDraftSourceResponse {
   repeated int32 schema_version = 1;
   repeated bytes world_identity_receipt = 2;
+}
+
+message DevHumanPrepareReviewedDraftRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated bytes initial_draft_receipt = 3;
+  repeated string commit_operation_id = 4;
+}
+message DevHumanPrepareReviewedDraftResponse {
+  repeated int32 schema_version = 1;
+  repeated string commit_operation_id = 2;
+  // Exact canonical Draft commit binding, including every room, exit and entry rule.
+  repeated bytes reviewed_draft = 3;
+  repeated string reviewed_draft_digest = 4;
+}
+message DevHumanCommitReviewedDraftRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated bytes initial_draft_receipt = 3;
+  repeated string commit_operation_id = 4;
+  repeated string reviewed_draft_digest = 5;
+}
+message DevHumanCommitReviewedDraftResponse {
+  repeated int32 schema_version = 1;
+  repeated string commit_operation_id = 2;
+  // COMMITTED, ABORTED, or UNRESOLVED. Retry UNRESOLVED with the same operation id.
+  repeated string outcome = 3;
+  repeated string commit_id = 4;
+}
+
+message DevHumanPublishCommittedDraftRequest {
+  repeated int32 schema_version = 1;
+  repeated DevHumanPrimary primary = 2;
+  repeated bytes initial_draft_receipt = 3;
+  repeated string commit_operation_id = 4;
+  repeated string publish_operation_id = 5;
+}
+message DevHumanPublishCommittedDraftResponse {
+  repeated int32 schema_version = 1;
+  repeated string publish_operation_id = 2;
+  // PUBLISHED, ABORTED, or UNRESOLVED. Retry UNRESOLVED with the same operation id.
+  repeated string outcome = 3;
+  repeated string publish_request_id = 4;
 }

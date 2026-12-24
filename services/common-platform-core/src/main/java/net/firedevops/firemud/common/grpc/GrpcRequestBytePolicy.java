@@ -12,12 +12,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import net.firedevops.firemud.account.v1.AccountDraftCommitOrderReadServiceGrpc;
+import net.firedevops.firemud.account.v1.AccountOriginalDraftOrderServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionAcquisitionServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionActivationProtectionSettlementServiceGrpc;
 import net.firedevops.firemud.account.v1.AccountStartSessionAdmissionProtectionServiceGrpc;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionGrpcCodec;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementGrpcCodec;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionAcquisitionGrpcCodec;
+import net.firedevops.firemud.common.authoring.AccountOriginalDraftOrderGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevReviewedDraftGrpcCodec;
 import net.firedevops.firemud.common.authoring.DraftTerminalReadGrpcLimits;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcCodec;
 import net.firedevops.firemud.common.authoring.WorldOriginalDraftGraphApplyGrpcCodec;
@@ -27,6 +31,8 @@ import net.firedevops.firemud.common.world.CanonicalGameplayRosterRetirementEvid
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
 import net.firedevops.firemud.entitymanagement.v1.CanonicalPreseededActorAssignmentServiceGrpc;
 import net.firedevops.firemud.entitymanagement.v1.RunOwnedFixtureLookEntityServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftPhaseServiceGrpc;
+import net.firedevops.firemud.gamedesign.v1.DevReviewedDraftProposalServiceGrpc;
 import net.firedevops.firemud.gamesession.v1.CanonicalGameplayRosterOwnerReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredSourceIntakeServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldAuthoredVersionIdentityServiceGrpc;
@@ -200,6 +206,34 @@ public final class GrpcRequestBytePolicy {
                 net.firedevops.firemud.gamedesign.v1.DevInitialDraftSourceDeliveryServiceGrpc
                     .getDeliverInitialDraftSourceMethod(),
                 maximum)));
+  }
+
+  /** Private Account-only reviewed Draft proposal and its credential-bound commit and publish. */
+  public static GrpcRequestBytePolicy ordinaryDevGdsReviewedDraft() {
+    return new GrpcRequestBytePolicy(
+        DevReviewedDraftGrpcCodec.MAX_PUBLISH_REQUEST_WIRE_BYTES,
+        List.of(
+            new MethodBound(
+                DevReviewedDraftProposalServiceGrpc.getPrepareReviewedDraftMethod(),
+                DevReviewedDraftGrpcCodec.MAX_PROPOSAL_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                DevReviewedDraftPhaseServiceGrpc.getCommitReviewedDraftMethod(),
+                DevReviewedDraftGrpcCodec.MAX_COMMIT_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                DevReviewedDraftPhaseServiceGrpc.getPublishCommittedDraftMethod(),
+                DevReviewedDraftGrpcCodec.MAX_PUBLISH_REQUEST_WIRE_BYTES)));
+  }
+
+  /** Original Draft order callbacks: Game Design claims it and World reads the held order. */
+  public static GrpcRequestBytePolicy ordinaryDevAccountDraftOrder() {
+    return new GrpcRequestBytePolicy(
+        List.of(
+            new MethodBound(
+                AccountOriginalDraftOrderServiceGrpc.getClaimOriginalDraftMethod(),
+                AccountOriginalDraftOrderGrpcCodec.MAX_WIRE_BYTES),
+            new MethodBound(
+                AccountDraftCommitOrderReadServiceGrpc.getReadHeldOriginalCommitOrderMethod(),
+                DraftTerminalReadGrpcLimits.MAX_REQUEST_WIRE_BYTES)));
   }
 
   /** Exact private Game Design source and immutable original owner readbacks. */
