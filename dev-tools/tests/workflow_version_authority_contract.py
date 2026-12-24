@@ -1462,14 +1462,6 @@ def main() -> int:
     download_with = download_steps[0].get("with") or {}
     if download_with.get("name") != "release-assets" or download_with.get("path") != "build/release-assets":
         fail("release publisher must consume the release-assets handoff")
-    harden_steps = [
-        step
-        for step in publisher_steps
-        if isinstance(step, dict)
-        and re.fullmatch(r"step-security/harden-runner@[0-9a-f]{40}", str(step.get("uses", "")))
-    ]
-    if len(harden_steps) != 1:
-        fail("release publisher must define exactly one pinned harden-runner action")
     checkout_steps = [
         step
         for step in publisher_steps

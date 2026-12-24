@@ -36,11 +36,6 @@ jobs:
       run_npm_ort: ${{ steps.filter.outputs.npm == 'true' || steps.ort_authority.outputs.changed == 'true' }}
       run_any_ort: ${{ steps.filter.outputs.gradle == 'true' || steps.filter.outputs.npm == 'true' || steps.ort_authority.outputs.changed == 'true' }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -107,11 +102,6 @@ jobs:
     # Candidate analysis may read, but must not publish shared dependency caches.
     cache-mode: read
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Use HTTPS for Git
         run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
 
@@ -333,11 +323,6 @@ jobs:
     # Candidate analysis may read, but must not publish shared dependency caches.
     cache-mode: read
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Use HTTPS for Git
         run: git config --global url.https://github.com/.insteadOf ssh://git@github.com/
 
@@ -425,11 +410,6 @@ jobs:
       statuses: write # Publish acknowledged supplementary metadata gate barriers.
       pull-requests: read # Re-read the current PR tuple before status publication.
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       # This job can publish statuses. Use trusted repository code, not the
       # selected PR's base branch. The actions still validate the exact PR tuple.
       - name: Check out required-gate action

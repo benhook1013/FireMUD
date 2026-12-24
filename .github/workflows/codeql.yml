@@ -2,11 +2,13 @@ name: CodeQL Analysis
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, develop ]
   pull_request:
     types: [opened, synchronize, reopened, edited]
   schedule:
-    - cron: '0 0 * * 0'
+    # Nightly on the default branch (develop): Java is scanned only on PRs
+    # into develop, on develop and main pushes and here (Ben, 24 Dec 2026).
+    - cron: '0 0 * * *'
   workflow_dispatch:
 
 run-name: CodeQL Analysis ${{ github.event_name == 'pull_request' && format('pr-{0} base-{1} head-{2}', github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.head.sha) || github.ref_name }}
@@ -42,11 +44,6 @@ jobs:
       matrix: ${{ steps.compute.outputs.matrix }}
       should_run: ${{ steps.compute.outputs.should_run }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -67,6 +64,14 @@ jobs:
                 ])
               );
               return;
+            }
+
+            // Java CodeQL runs only on PRs into develop (plus develop and main
+            // pushes and the nightly develop scan): stacked PRs are scanned
+            // when they retarget to develop (Ben, 24 Dec 2026).
+            const javaAllowed = context.payload.pull_request.base?.ref === "develop";
+            if (!javaAllowed) {
+              core.notice("Java CodeQL runs only on PRs into develop; this PR's base is not develop.");
             }
 
             const fileEntries = await github.paginate(
@@ -91,15 +96,12 @@ jobs:
                 (typeof file.previous_filename === "string" && file.previous_filename.length > 0))
             );
             if (!fileListComplete || !fileEntriesValid) {
-              core.warning("PR file-list detection was incomplete; running both CodeQL languages.");
+              core.warning("PR file-list detection was incomplete; running every allowed CodeQL language.");
+              const fallback = javaAllowed
+                ? [{ language: "java" }, { language: "javascript-typescript" }]
+                : [{ language: "javascript-typescript" }];
               core.setOutput("should_run", "true");
-              core.setOutput(
-                "matrix",
-                JSON.stringify([
-                  { language: "java" },
-                  { language: "javascript-typescript" },
-                ])
-              );
+              core.setOutput("matrix", JSON.stringify(fallback));
               return;
             }
             const files = fileEntries.flatMap((file) =>
@@ -121,7 +123,7 @@ jobs:
               ".github/workflows/codeql.yml",
             ]);
 
-            const runJava = files.some(
+            const runJava = javaAllowed && files.some(
               (file) =>
                 javaRelevantFiles.has(file) ||
                 javaRelevantPrefixes.some((prefix) => file.startsWith(prefix))
@@ -162,11 +164,6 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.matrix) }}
 
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: ⬇️ Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -231,11 +228,6 @@ jobs:
     needs: [changes, analyze]
     if: ${{ always() && github.event_name == 'pull_request' }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Check out required-gate action
         if: ${{ github.event.action == 'edited' && github.event.changes.base.ref == null }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

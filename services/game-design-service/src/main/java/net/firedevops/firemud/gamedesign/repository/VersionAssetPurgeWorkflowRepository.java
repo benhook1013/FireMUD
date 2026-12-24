@@ -32,11 +32,11 @@ public class VersionAssetPurgeWorkflowRepository {
   private static final Field<String> LAST_ERROR_MESSAGE =
       DSL.field(DSL.name("last_error_message"), String.class);
   private static final Field<LocalDateTime> REQUESTED_AT =
-      DSL.field(DSL.name("requested_at"), LocalDateTime.class);
+      DSL.field(DSL.name("requested_at"), PostgresLocalDateTimeBinding.DATA_TYPE);
   private static final Field<LocalDateTime> UPDATED_AT =
-      DSL.field(DSL.name("updated_at"), LocalDateTime.class);
+      DSL.field(DSL.name("updated_at"), PostgresLocalDateTimeBinding.DATA_TYPE);
   private static final Field<LocalDateTime> COMPLETED_AT =
-      DSL.field(DSL.name("completed_at"), LocalDateTime.class);
+      DSL.field(DSL.name("completed_at"), PostgresLocalDateTimeBinding.DATA_TYPE);
 
   private final DSLContext dsl;
 
@@ -47,7 +47,19 @@ public class VersionAssetPurgeWorkflowRepository {
   public Optional<VersionAssetPurgeWorkflow> findByTenantIdAndVersionIdAndPurgeWorkflowId(
       String tenantId, Long versionId, String purgeWorkflowId) {
     return Optional.ofNullable(
-        dsl.selectFrom(TABLE_REF)
+        dsl.select(
+                ID,
+                TENANT_ID,
+                VERSION_ID,
+                PURGE_WORKFLOW_ID,
+                WORKFLOW_STATUS,
+                STARTED_FROM_STATE_EPOCH,
+                LAST_ERROR_CODE,
+                LAST_ERROR_MESSAGE,
+                REQUESTED_AT,
+                UPDATED_AT,
+                COMPLETED_AT)
+            .from(TABLE_REF)
             .where(
                 TENANT_ID
                     .eq(tenantId)
@@ -118,9 +130,9 @@ public class VersionAssetPurgeWorkflowRepository {
     workflow.setStartedFromStateEpoch(startedEpoch == null ? 0L : startedEpoch);
     workflow.setLastErrorCode(record.get(LAST_ERROR_CODE));
     workflow.setLastErrorMessage(record.get(LAST_ERROR_MESSAGE));
-    workflow.setRequestedAt(record.get(REQUESTED_AT, LocalDateTime.class));
-    workflow.setUpdatedAt(record.get(UPDATED_AT, LocalDateTime.class));
-    workflow.setCompletedAt(record.get(COMPLETED_AT, LocalDateTime.class));
+    workflow.setRequestedAt(record.get(REQUESTED_AT));
+    workflow.setUpdatedAt(record.get(UPDATED_AT));
+    workflow.setCompletedAt(record.get(COMPLETED_AT));
     return workflow;
   }
 }

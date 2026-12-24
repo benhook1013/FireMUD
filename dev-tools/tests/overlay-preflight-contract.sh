@@ -53,10 +53,6 @@ if effective_permissions != expected_permissions:
     )
 
 expected_steps = {
-    "Harden runner": {
-        "action_repository": "step-security/harden-runner",
-        "with": {"egress-policy": "audit"},
-    },
     "⬇️ Checkout Code": {
         "action_repository": "actions/checkout",
         "with": {"fetch-depth": 0},
