@@ -6,7 +6,7 @@ Use the workflow that matches the current contribution, validation, review, or m
 
 ## Development Process And Repository Stewardship
 
-- [pr-lifecycle.md](./pr-lifecycle.md) – FireMUD's own rules for reviews, findings, merge readiness, splitting, Renovate, and PR hygiene.
+- [pr-lifecycle.md](./pr-lifecycle.md) – FireMUD's own PR rules: the stack and queue, the PR template and LOC report, Renovate, and merge readiness.
 - [repository-health-check.md](./repository-health-check.md) – Human-requested bounded check of observations, unattended automation, hosted environments, aged Renovate work, and recurring operational friction.
 - [validation-and-runtime-proof.md](./validation-and-runtime-proof.md) – Formatting, scoped checks, documentation hygiene, and canonical runtime/smoke proof selection.
 - [ai-delegation-and-review.md](./ai-delegation-and-review.md) – Delegation boundaries, the Overseer arrangement, and independent review.
