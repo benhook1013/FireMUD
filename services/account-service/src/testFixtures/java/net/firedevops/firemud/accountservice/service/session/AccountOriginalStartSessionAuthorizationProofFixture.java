@@ -365,6 +365,11 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
         clients);
   }
 
+  /** The same real issuer, for tests of the held first-walk launch path. */
+  AccountStartSessionOperatorAuthorizationService authorizationService() {
+    return authorizationService;
+  }
+
   /** Existing fixture SQL context for independent test-only retained-row inspection. */
   public DSLContext sourceDsl() {
     return accountSources.dsl;

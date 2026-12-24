@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.grpc.Context;
 import net.firedevops.firemud.account.v1.DevOperatorCustodyServiceGrpc;
+import net.firedevops.firemud.account.v1.FirstWalkLaunchAuthorizationServiceGrpc;
 import net.firedevops.firemud.common.authoring.DevOperatorAction.Kind;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import org.junit.jupiter.api.Test;
@@ -21,12 +22,19 @@ class AccountDevOperatorCustodyGrpcServiceTest {
                 DevOperatorCustodyServiceGrpc.getCurrentPreseededMethod().getFullMethodName()))
         .isEqualTo(Kind.ASSIGN_PRESEEDED);
     assertThat(AccountDevOperatorCustodyGrpcService.WorkloadGuard.kind("other/Method")).isNull();
+    for (var method : FirstWalkLaunchAuthorizationServiceGrpc.getServiceDescriptor().getMethods()) {
+      assertThat(
+              AccountDevOperatorCustodyGrpcService.WorkloadGuard.kind(method.getFullMethodName()))
+          .isEqualTo(Kind.LAUNCH_FIRST_WALK);
+    }
     assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.CREATE_DRAFT)).isFalse();
     withPeer(
         "playable-dev",
         "game-design-service",
         () -> {
           assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.CREATE_DRAFT)).isTrue();
+          assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.LAUNCH_FIRST_WALK))
+              .isFalse();
           assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.ASSIGN_PRESEEDED)).isFalse();
         });
     withPeer(
@@ -42,6 +50,7 @@ class AccountDevOperatorCustodyGrpcServiceTest {
         () -> {
           assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.CREATE_DRAFT)).isFalse();
           assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.ASSIGN_PRESEEDED)).isFalse();
+          assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.LAUNCH_FIRST_WALK)).isTrue();
         });
     withPeer(
         "dev",
@@ -66,6 +75,8 @@ class AccountDevOperatorCustodyGrpcServiceTest {
                 null,
                 null,
                 1000L,
+                null,
+                null,
                 null,
                 null))
         .isInstanceOf(IllegalArgumentException.class);
