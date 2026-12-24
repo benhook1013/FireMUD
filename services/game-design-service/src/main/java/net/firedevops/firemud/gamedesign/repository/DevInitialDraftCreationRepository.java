@@ -78,6 +78,45 @@ public final class DevInitialDraftCreationRepository {
     return Optional.of(result);
   }
 
+  /**
+   * The caller must hold the exact Game row for this request. A different winner is evidence of
+   * non-application only for an independently authenticated, expired, disjoint original. The
+   * refusal insert guard independently serializes with creation and rejects either ID alias.
+   */
+  public Optional<DevInitialDraftCreationReceipt> readForExpiredResolution(
+      DevInitialDraftCreationRequest request) {
+    if (!TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isCurrentTransactionReadOnly()) {
+      throw new IllegalStateException(
+          "Initial Draft resolution requires its Game owner transaction");
+    }
+    try {
+      return read(request);
+    } catch (OriginalDraftConflictException conflict) {
+      var winner =
+          dsl.fetchOne(
+              "SELECT target_operation_id, operator_operation_id"
+                  + " FROM game_design_dev_initial_draft_creation WHERE canonical_tenant_id = ?",
+              request.tenantReceipt().canonicalTenantId());
+      if (winner == null) throw conflict;
+      UUID target = winner.get("target_operation_id", UUID.class);
+      UUID operator = winner.get("operator_operation_id", UUID.class);
+      if (target == null
+          || operator == null
+          || request.targetOperationId().equals(target)
+          || request.operatorOperationId().equals(operator)
+          || !dsl.fetch(
+                  "SELECT 1 FROM game_design_dev_initial_draft_creation"
+                      + " WHERE target_operation_id = ? OR operator_operation_id = ? LIMIT 1",
+                  request.targetOperationId(),
+                  request.operatorOperationId())
+              .isEmpty()) {
+        throw conflict;
+      }
+      return Optional.empty();
+    }
+  }
+
   /** Only the selected tenant's different immutable original, not a storage/readback failure. */
   public static final class OriginalDraftConflictException extends IllegalStateException {
     private static final long serialVersionUID = 1L;

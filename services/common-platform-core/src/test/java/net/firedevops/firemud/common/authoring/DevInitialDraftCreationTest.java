@@ -107,6 +107,65 @@ class DevInitialDraftCreationTest {
   }
 
   @Test
+  void initialDraftSourceKeyMustFitTheDownstreamTargetProofByteBound() {
+    for (String key : new String[] {"界".repeat(12), "é".repeat(18)}) {
+      var request = initialDraftForSourceKey(key);
+      assertThat(GameTenantCreationDigest.utf8ByteLength(key)).isEqualTo(36);
+      assertThat(DevInitialDraftCreationGrpcCodec.decodeRequest(request.canonicalBytes()))
+          .isEqualTo(request);
+      var target =
+          new TargetProof(
+              request.tenantReceipt().canonicalTenantId(),
+              UUID.randomUUID(),
+              2L,
+              key,
+              request.tenantReceipt().sourceGameRowId(),
+              key,
+              "NEW_GAME_ROW");
+      assertThat(target.sourceGameTenantKey()).isEqualTo(key);
+    }
+    for (String key : new String[] {"界".repeat(13), "é".repeat(19), " padded ", "key\0with-nul"}) {
+      // The generic tenant owner accepts these candidates, but the initial-Draft
+      // workflow must reject them before Account can claim immutable custody.
+      GameTenantCreationDigest.validateCandidateInputs(key, "Dev Tenant", null);
+      assertThatThrownBy(() -> initialDraftForSourceKey(key))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  private static DevInitialDraftCreationRequest initialDraftForSourceKey(String key) {
+    UUID tenant = UUID.randomUUID(), request = UUID.randomUUID(), op = UUID.randomUUID();
+    String digest =
+        GameTenantCreationDigest.requestDigest("playable-dev", request, key, "Dev Tenant", null);
+    var original =
+        new Binding("playable-dev", request, UUID.randomUUID(), UUID.randomUUID(), digest, DIGEST);
+    var birth =
+        new FreshTenantCreationEvidence(
+            1,
+            "playable-dev",
+            request,
+            op,
+            digest,
+            tenant,
+            1L,
+            key,
+            "NEW_GAME_ROW",
+            GameTenantCreationDigest.evidenceDigest(
+                "playable-dev", request, op, digest, tenant, 1L, key, "NEW_GAME_ROW"));
+    return new DevInitialDraftCreationRequest(
+        UUID.randomUUID(),
+        UUID.randomUUID(),
+        original,
+        birth,
+        DIGEST,
+        "Draft",
+        UUID.randomUUID(),
+        "tenant",
+        "two-room",
+        "Two Room");
+  }
+
+  @Test
   void outcomeCarriesExactlyOneResultOfTheOriginalRequest() {
     var receipt = validReceipt();
     var original = receipt.request();
