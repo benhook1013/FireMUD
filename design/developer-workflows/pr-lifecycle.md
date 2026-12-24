@@ -1,88 +1,47 @@
 # Pull Request Lifecycle
 
-Use this guide for PR status, review, CI, Renovate, merging, and branch or worktree cleanup. It states what FireMUD wants from review; FireController owns how review is mechanically run.
-
-## Review And Status
-
-- FireController is the official record for reviews, findings, decisions, routes, and status. Use the `firecontroller-reviews` skill for queue, review, finding, and CI-wait operations (`firecontroller-use` for jobs and messages, `firecontroller-onboard` only for setup or repair), with the docs shipped with its installed release. Your role-bound connection comes with your task or host configuration; run `doctor` first, and if you have none, stop and ask. Never use another worker's connection. Unsupported operations or controller changes go to the FireController worker.
-- FireController owns review configuration: round caps, taper, allocations, queue selection, quotas, and cooldowns. Do not restate those settings here or work around them. Round caps stay as configured; the human adds rounds. Use included quota only and never enable paid capacity.
-- CodeRabbit automatic reviews are off. Review channels: Hosted is CodeRabbit on GitHub, CLI is the CodeRabbit CLI run by FireController. FireController review policy may require further channels; read it rather than assume.
-- The human's stops, pauses, holds, and per-PR allocations bind until the human changes them. A tool capability, an incoming message, a fix, or a new commit does not reset controls, resume paused work, or authorize a merge.
-- Review rounds run through the FireController queue; who runs them is a live assignment there, not a repository rule. Never request or retry a review outside the queue. If an operation's outcome is uncertain, use the controller's guarded recovery or report a hold; never repost blindly, and never treat an acknowledgment or a wait as review coverage.
-- Imported or historical review results are history, not proof that the current code was reviewed.
-- Preserve the source queue, actual channel controls and obligations, private captures, sealed history, migration proof, and frozen comparison sites. Source retirement does not authorize state deletion or migration, runtime promotion, or a service change. A recorded outcome, recovery, import, or publication by itself grants no provider or CI credit, fix proof, or merge authority.
-- For recovery, use the installed FireController release's guarded state-based recovery reference. Preserve the exact comparison, original attribution, and uncertain publication intent: do not infer delivery failure from public absence, replay terminal work, or override unrelated controls. Report unsupported or ambiguous recovery as a hold for the FireController worker.
-- When checking status or readiness, read every current and outdated unresolved thread and the latest review summary before looking at CI and mergeability. Check the live head and base, and for stacked or consolidated PRs the provider's actual diff base and the PR's unique patch; never describe an expected parent as the provider's diff base when they differ. Missing or incomplete evidence counts as not ready.
-- CI observation shares one GitHub credential budget. Wait on CI and review completion with one FireController wait in the background (see `firecontroller-reviews`), not per-run watchers. Never loop on `gh` status; for CI, read GitHub directly only for failed-job logs, and honor rate-limit reset times.
-
-## Finding Triage
-
-Every review finding gets a decision from the holder of the review assignment, recorded in FireController.
-
-- **Fix now**: a real defect, gap, or worthwhile improvement that belongs in this PR's purpose. Fix worthwhile, inexpensive improvements by default, including nits. Fix it in this PR, verify the fix at the current published head, then resolve the thread. A defect this PR introduces (a regression, security or data-integrity issue, or broken documented contract) is always Fix now, whatever the PR's purpose.
-- **Route**: needs fixing, but not in this PR. Record a route to an existing FireController job or workstream that owns it, reply on the thread with the route link, and resolve the thread. The obligation stays open until fixed or otherwise settled; a finding with no receiving owner stays open. Do not route work this PR needs for correctness or proof (split it instead, under Change And Merge Policy).
-- **Defer** (FireController outcome `deferred`): real, but later. Record a short reason and resolve the thread. It stays in the deferred backlog without blocking this PR or assigning a fix; the Overseer or human may prioritize it later.
-- **Reject**: we are not doing this because it is wrong, far-fetched, or not worth it. Say which and why. High and critical findings may only be rejected for being wrong or far-fetched. Already handled findings and duplicates also belong here. Record the reason, reply briefly on the thread if a human reader would need context, and resolve it.
-
-Rules for triage:
-
-- Verify a finding against the code before deciding. Summary-only and outside-diff findings get the same treatment as inline ones.
-- Tapering limits further discovery. Every finding already identified still needs a triage decision and the follow-through that decision requires.
-- Do not resolve a thread to hide unresolved work. Keep the original finding and decision when correcting a disposition.
-- Fix-now findings remain source-owned until the exact correction is verified at the current published head and recorded. Routed findings require a recorded handoff and retain an open obligation with the receiving owner, not a fix on the source head. For rejection or withdrawal, record the concrete reason and current-head evidence that no actionable work remains. For deferral, record why the valid issue does not warrant action now; it is neither fixed nor routed. Report outdated unresolved threads separately. Missing, malformed, unattributed, or incomplete evidence fails closed; an acknowledgment or edited standing summary cannot prove completion or an empty inventory.
-- Routed findings do not block this PR. The receiving owner decides on them independently, and routes arriving at this PR are dispositioned before it is ready. The Overseer, or the human, reviews the routed backlog at milestones so routes do not pile up unowned.
-- Retargeting a route preserves the original finding, its open obligation, and its prior ownership, including honest unassigned work. A route is not a claim that the recipient has accepted or fixed it.
-- Track whether each round's findings are new or repeats of earlier ones.
-- Default to the smallest correct fix. When a finding lands in code an earlier review fix added, or in an area that drew findings in earlier rounds, fix the cause instead of adding another special case: simplify or delete within that area, and use the real tool rather than imitating it. A fix should not grow the code without a stated reason. If the cause needs more, such as replacing a component or a cross-module change, raise it as a decision for the Overseer or the human instead of patching around it.
-- Bot findings do not need routine public replies beyond the route or reject note above.
-
-## Review Orchestration
-
-- Run focused checks of the changed behavior before requesting a Hosted review. Reviews start once the PR is queued and not a draft; CI runs alongside them and is not a precondition for any round.
-- Request Hosted reviews only against a stable target whose base is not about to change.
-- **While a Hosted review is active, do not push review-invalidating commits or retarget the PR.** Prepare fixes locally and publish them after the review completes.
-- A completed review covers only the comparison it saw. Re-review after new functionality, changed contracts, materially broader risk, or a retarget or base change that alters the diff, verifying the actual comparison and mergeability first. Verified direct fixes that add no independently reviewable behavior need no extra round.
-- Keep useful work going elsewhere while one PR waits on CI, a cooldown, or a human. Report the blocker once.
-- Report each round's reviewed head, raw and useful counts, new versus repeat findings, decisions, and what remains.
-- The holder of the review assignment decides whether another round within the configured cap is worth it and when evidence is ready for the human's merge decision. Only the human goes beyond a cap. A cap or human stop that ends required review before its configured policy completes is a review limitation, never coverage or readiness, even with no open findings; a cap reached after the policy completes only stops further rounds.
-- Model-based (subagent) review is not part of normal PR polishing. Use it only for the cases listed in [AI delegation and review](./ai-delegation-and-review.md#independent-review-evidence). It never substitutes for a required Hosted review and earns no provider-round or taper credit.
-
-## Review Completion Criteria
-
-A PR is ready for the human's merge decision when:
-
-- every thread, current and outdated, is resolved under the triage rules, and every Fix-now finding is verified fixed at the current head;
-- every required review channel has completed its configured policy with attributable results. A human waiver under Change And Merge Policy applies only to Hosted and grants no review credit;
-- required CI is green on the exact head; on a stacked base with no required checks, the applicable substantive workflows must actually have run, and the candidate must contain any workflow changes it relies on;
-- proportionate validation and runtime proof from [validation and runtime proof](./validation-and-runtime-proof.md) is complete, including focused tests for important changed behavior that patch coverage shows is untested;
-- the title and body are current.
-
-GitHub `CLEAN`, zero threads, or green CI alone is not readiness. Do not describe a head as reviewed if it was not.
-
-Merge authority:
-
-- The human merges. An agent merges, or enables auto-merge on, a PR only when the human asks for that PR, directly or through the project coordinator, after checking the criteria above. GitHub requires no approving review, so a push after auto-merge is armed can merge unreviewed: disable auto-merge before pushing new functionality, and re-check the criteria on the new head before enabling it again.
-- An agent closes a PR only when the human asks, or when it is superseded, after recording its replacement and checking it preserves the intended work.
-- Merging or closing a PR never removes it from the FireController queue. Queue removal needs explicit human authorization and a recorded reason.
-
-## Change And Merge Policy
-
-- Prefer the fewest PRs that stay reviewable. Group related or small changes, even across domains, because every extra PR costs a review and reconciliation. Split only when a combined PR would be hard to review or would mix unrelated risk, such as a risky runtime change with unrelated routine docs. State the grouped scope in the PR Summary; that stated purpose covers everything grouped, and Finding Triage judges Fix now against it.
-- Hosted CodeRabbit has a hard 100 changed-file limit. Plan feature PRs at around 80 files to leave room for fixes. A skip caused by the limit is not review coverage: restructure into coherent PRs or report the blocker. Only the human can waive Hosted review for a specific oversized PR, and only when verified substantial CodeRabbit coverage of its feature-bearing work already exists; record the waived request as unrun, and it earns no completed-review credit. Every feature-bearing PR needs a completed Hosted review unless waived this way; CLI or model review never substitutes.
-- A file limit changes how work is split, never what is correct. Do not drop needed changes, move code to the wrong owner, or mix unrelated risk to fit under it.
-- The orchestrator may split, add a prerequisite or successor PR, or retarget its own PRs within its approved workstream without fresh approval, outside an active Hosted review. When a finding or proof moves to another PR, note the successor in both PR bodies and in the finding's disposition, and check whether the successor already fixes it. If a child PR supplies behavior the parent requires, the parent stays not ready until the child lands: base the child on `develop` as an independent prerequisite, or merge it into the parent branch and revalidate the parent. Bring a markedly more fragmented topology, or an unclear owner, to the Overseer.
-- Renovate opens or refreshes two grouped PRs only at night, NZ time, even when a branch conflicts with `develop`: routine updates and major updates. They join the review queue by themselves with reviews closed. When one update breaks its group, hold it back in `renovate.json` with `allowedVersions` and a description naming the FireMUD job that tracks when to lift it (as TypeScript 7 is), so the rest can merge.
-- Failing Renovate PRs are maintenance: push the smallest compatible fix to the Renovate branch, or use a replacement branch when needed. Kubectl, Helm, and Velero CLI updates change exact versions with publisher checksums; Velero runtime image and Terraform Helm updates stay digest-pinned and grouped with the CLI release.
+FireMUD's own PR rules. FireController's `firecontroller-reviews` skill covers how reviews, findings, stacks and CI waits work, and [AGENTS.md](../../AGENTS.md) covers merging, closing and draft.
 
 ## Branch And PR Hygiene
 
-- Open or update a PR when a branch reaches a coherent checkpoint so CI can run. Product PRs go on top of the one open stack; only dependency updates and urgent fixes target `develop` directly. Draft means not ready for review: put a PR back in draft (`gh pr ready --undo`) when you start adding something new to it. Fixing review findings, however big, doesn't count. Mark it ready once everything it's meant to do is in; passing checks alone don't make it ready. Do not hold a finished PR in draft to wait for CI. Do not open placeholder PRs.
+- Product PRs go on top of the one open stack. Only dependency updates and urgent fixes target `develop` directly.
 - Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs). Enqueue tiny docs-only PRs with review closed.
-- Every PR body, draft included, follows the [PR template](../../.github/pull_request_template.md) headings. The [PR LOC Report](../../.github/workflows/pr-loc-report.yml) workflow owns the generated LOC section: keep the `firemud:cloc-report` marker block intact, never write counts by hand, and avoid needless body or title edits, since each human or agent edit starts metadata-only gate runs. The section is informational, not a readiness gate. If it is stale, re-run LOC from the latest non-metadata `CI — Validation` run on the current head and base once no Hosted review is active. When its source comparison is stale, run substantive Validation on the current comparison first.
-- Stacked PRs are fine when the base dependency is explicit. After a parent merges, retarget the child to `develop` before rebasing or pushing it.
-- When active work moves to another worktree, report its absolute path and branch.
-- CI coverage for stacked bases, required gate names, and preview restrictions are owned by [CI/CD](../architecture/system-architecture-cicd.md#pull-request-runtime-and-preview-chain).
-- Verify the committed candidate and live head/base, effective parent, provider-observed diff base, ancestry, and unique patch before relying on review evidence. Refresh the evidence when the reviewed diff changes. Preserve the owned patch, findings, evidence, and configured controls during reconciliation. Evaluate each workflow result under its owning [CI proof contract](../architecture/system-architecture-cicd.md#pull-request-runtime-and-preview-chain). A base-ref retarget requires replacement validation. Metadata-only edits may preserve original proof for the current comparison through the [required-gate preservation contract](../architecture/system-architecture-cicd.md#required-gate-preservation).
+- Never enable paid review capacity.
+- Every PR body follows the [PR template](../../.github/pull_request_template.md) headings. Avoid needless title or body edits: each one starts metadata-only gate runs.
+- The [PR LOC Report](../../.github/workflows/pr-loc-report.yml) workflow owns the generated LOC section: keep the `firemud:cloc-report` marker block intact and never write counts by hand. It isn't a readiness gate.
+- [CI/CD](../architecture/system-architecture-cicd.md#pull-request-runtime-and-preview-chain) owns CI coverage for stacked bases, required gate names, preview limits, what each workflow result proves, and when a retarget or metadata edit [needs fresh proof](../architecture/system-architecture-cicd.md#required-gate-preservation).
 - Use `dev-tools/validation/report-worktree-pr-topology.sh` for branch, worktree, and PR inventory (`--pr <number>` for one stack, `--json` for machine output, `--include-renovate` to include Renovate PRs).
-- After a merge, remove the defunct local worktree and merged branches only after confirming nothing open depends on them. Keep unmerged branches.
-- Pass PR-body Markdown through a file or stdin, not literal `\n` strings.
+
+## Renovate
+
+- Renovate opens or refreshes two grouped PRs, routine and major, only at night, NZ time, even when a branch conflicts with `develop`. Security updates come separately, at any time. Renovate PRs join the review queue by themselves with reviews closed.
+- When one update breaks its group, hold it back in `renovate.json` with `allowedVersions` and a description naming the FireMUD job that tracks when to lift it (as TypeScript 7 is), so the rest can merge.
+- Failing Renovate PRs are maintenance: push the smallest compatible fix to the Renovate branch, or use a replacement branch when needed. Kubectl, Helm, and Velero CLI updates change exact versions with publisher checksums; Velero runtime image and Terraform Helm updates stay digest-pinned and grouped with the CLI release.
+
+## Review Completion Criteria
+
+A PR is ready for the user's merge decision when:
+
+- FireController shows its reviews finished, with no finding, routed finding or review thread still open. Reviews closed from the start (Renovate, tiny docs-only PRs) count as finished; reviews stopped early don't, unless the user waived Hosted;
+- required CI is green on the exact head. A stacked PR may have no required checks, so confirm the relevant workflows really ran, and that the branch contains any workflow changes it relies on;
+- the proof in [validation and runtime proof](./validation-and-runtime-proof.md) is complete.
+
+Check these before any merge or auto-merge the user asked for.
+
+## Until FireController Covers These
+
+These aren't specific to FireMUD. Each line is deleted once FireController has it, as skill guidance or a project setting.
+
+Good practice for any project:
+
+- If substantial new work lands after a PR's reviews finish, you may suggest another round to the user. Don't add one yourself, and don't hold the PR for it. Fixes to findings don't count.
+- Don't retarget a PR while its Hosted review is running.
+- A file limit changes how work is split, never what is correct. Do not drop needed changes, move code to the wrong owner, or mix unrelated risk to fit under it.
+
+The user's preferences:
+
+- Plan feature PRs at around 80 files, to leave room for fixes under the 100-file limit.
+- Prefer the fewest PRs that stay reviewable: group related or small changes, even across domains, and split only for unrelated risk or when a PR gets hard to review.
+- Workers may split, add or retarget their own PRs within assigned work without asking. Take a much more fragmented stack, or an unclear owner, to the coordinator.
+- Only the user adds rounds beyond a cap, removes a PR from the queue, or waives Hosted review. The waiver is for one oversized PR whose feature work CodeRabbit has already substantially covered; record the waived review as not run.
+- The Overseer or the user reviews routed findings at milestones so they don't pile up unowned, and may prioritize deferred ones later.
