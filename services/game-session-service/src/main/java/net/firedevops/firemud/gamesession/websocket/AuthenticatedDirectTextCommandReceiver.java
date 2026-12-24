@@ -145,11 +145,12 @@ public final class AuthenticatedDirectTextCommandReceiver {
           yield connection.withLogin((original, result) -> {
             if (connection.menu == null)
               return failure("INVALID_ARGUMENT", "Run WORLDS before REALMS <world>");
-            connection.joinedFixture = null;
-            connection.admittedFixture = null;
-            connection.selectedScope =
+            var replacement =
                 required(lobbies)
                     .realms(original, result, connection, connection.menu, request.worldSelector());
+            connection.joinedFixture = null;
+            connection.admittedFixture = null;
+            connection.selectedScope = replacement;
             return success(connection.selectedScope.publicTarget().realmDisplayName());
           });
         }
