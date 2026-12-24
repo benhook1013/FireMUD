@@ -1,0 +1,269 @@
+package net.firedevops.firemud.common.firstwalk;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
+import net.firedevops.firemud.common.grpc.FileBackedMtls;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.grpc.LoggingInterceptor;
+import net.firedevops.firemud.common.grpc.MetricsInterceptor;
+import net.firedevops.firemud.common.grpc.TracingInterceptor;
+import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
+import org.springframework.boot.ssl.SslBundle;
+import org.springframework.boot.ssl.pem.PemSslStoreBundle;
+import org.springframework.boot.ssl.pem.PemSslStoreDetails;
+import org.springframework.core.env.Environment;
+
+/**
+ * One service's validated first-walk settings: its own mounted workload identity, its Pod address
+ * and the mount root. Creating it refuses anything but an ordinary playable-dev installation.
+ */
+public final class FirstWalkWorkload {
+  public static final String NAMESPACE = DevOperatorAction.NAMESPACE;
+  public static final String PREFIX = "firemud.first-walk";
+  public static final String ENABLED = PREFIX + ".enabled";
+  private static final String FIXTURE = "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED";
+  private static final int MAX_CERTIFICATE_BYTES = 64 * 1024;
+  private final Environment environment;
+  private final String service;
+  private final String podIp;
+  private final Path root;
+  private final CommonGrpcClientProperties tls;
+  private final KeyManagerFactory keys;
+  private final TrustManagerFactory trust;
+  private final X509Certificate workloadCa;
+  private final LoggingInterceptor logging;
+  private final MetricsInterceptor metrics;
+  private final TracingInterceptor tracing;
+
+  private FirstWalkWorkload(
+      Environment environment,
+      String service,
+      CommonGrpcClientProperties clientTls,
+      LoggingInterceptor logging,
+      MetricsInterceptor metrics,
+      TracingInterceptor tracing) {
+    this.environment = environment;
+    this.service = service;
+    this.logging = Objects.requireNonNull(logging, "logging");
+    this.metrics = Objects.requireNonNull(metrics, "metrics");
+    this.tracing = Objects.requireNonNull(tracing, "tracing");
+    podIp = setting("pod-ip");
+    OrdinaryDevAuthoringPrivateServerFactory.requirePrivateBinding(true, NAMESPACE, podIp + ":1");
+    root = Path.of(environment.getProperty(PREFIX + ".mount-root", "/run/firemud/first-walk"));
+    if (!root.isAbsolute()) throw refused("mount-root must be absolute");
+    tls = FileBackedMtls.require(clientTls, "First-walk " + service).copy();
+    try {
+      workloadCa = single(Files.readAllBytes(Path.of(tls.getCaCert())));
+      requireOwnLeaf();
+      var managers =
+          SslBundle.of(
+                  new PemSslStoreBundle(
+                      PemSslStoreDetails.forCertificate(uri(tls.getCertChain()))
+                          .withPrivateKey(uri(tls.getPrivateKey())),
+                      PemSslStoreDetails.forCertificate(uri(tls.getCaCert()))))
+              .getManagers();
+      keys = managers.getKeyManagerFactory();
+      trust = managers.getTrustManagerFactory();
+    } catch (IOException | GeneralSecurityException | RuntimeException invalid) {
+      // The cause can quote key material, so only the reason is kept.
+      throw refused("the mounted workload certificate, key and CA do not match this service");
+    }
+  }
+
+  /** Validates everything common to every service; the caller asks for its own files afterwards. */
+  public static FirstWalkWorkload require(
+      Environment environment,
+      String service,
+      CommonGrpcClientProperties clientTls,
+      LoggingInterceptor logging,
+      MetricsInterceptor metrics,
+      TracingInterceptor tracing) {
+    if (!environment.getProperty(ENABLED, Boolean.class, false)) throw refused("it is not enabled");
+    if (!NAMESPACE.equals(environment.getProperty("firemud.grpc.workload-namespace"))) {
+      throw refused("the workload namespace is not " + NAMESPACE);
+    }
+    if (environment.getProperty(FIXTURE, Boolean.class, false)
+        || Arrays.stream(environment.getActiveProfiles())
+            .anyMatch(profile ->
+                profile.contains("run-owned-kind") || profile.contains("installed-play-kind"))) {
+      throw refused("the run-owned fixture is also enabled");
+    }
+    for (var seeder : List.of("seed-demo-account", "seed-demo-runtime")) {
+      if (environment.getProperty("firemud.smoke." + seeder + ".enabled", Boolean.class, false)) {
+        throw refused("the test data seeder " + seeder + " is also enabled");
+      }
+    }
+    return new FirstWalkWorkload(environment, service, clientTls, logging, metrics, tracing);
+  }
+
+  /** This Pod's own private listener address for one of {@link FirstWalkPorts}. */
+  public String address(int port) {
+    return podIp + ":" + port;
+  }
+
+  /** Install-tool listeners stay inside the Pod and are reached by port-forward. */
+  public static String operatorAddress(int port) {
+    return "127.0.0.1:" + port;
+  }
+
+  /** Another owner's private listener, by the DNS name in its certificate. */
+  public static String endpoint(String service, int port) {
+    return service + "." + NAMESPACE + ".svc.cluster.local:" + port;
+  }
+
+  public CommonGrpcClientProperties tls() {
+    return tls.copy();
+  }
+
+  public KeyManagerFactory keys() {
+    return keys;
+  }
+
+  public TrustManagerFactory trust() {
+    return trust;
+  }
+
+  public LoggingInterceptor logging() {
+    return logging;
+  }
+
+  public MetricsInterceptor metrics() {
+    return metrics;
+  }
+
+  public TracingInterceptor tracing() {
+    return tracing;
+  }
+
+  /** Trust in only the install tool's CA, which must not be the workload CA. */
+  public TrustManagerFactory operatorTrust() {
+    try {
+      var ca = single(FirstWalkFiles.read(root, "operator", "ca.crt", MAX_CERTIFICATE_BYTES));
+      requireCa(ca);
+      if (ca.getPublicKey().equals(workloadCa.getPublicKey())) {
+        throw refused("the operator CA is the workload CA");
+      }
+      var store = KeyStore.getInstance(KeyStore.getDefaultType());
+      store.load(null, null);
+      store.setCertificateEntry("first-walk-operator", ca);
+      var operator = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+      operator.init(store);
+      return operator;
+    } catch (IOException | GeneralSecurityException invalid) {
+      throw refused("operator/ca.crt is not one valid CA certificate");
+    }
+  }
+
+  /** The mounted authored target, checked against this installation's own scope. */
+  public FirstWalkAuthoredTarget target() {
+    var target =
+        FirstWalkAuthoredTarget.parse(
+            FirstWalkFiles.read(
+                root, "target", "target.json", FirstWalkAuthoredTarget.MAX_BYTES),
+            setting("target-sha256"));
+    if (!target.clusterUid().equals(uuidSetting("cluster-uid"))
+        || !target.namespaceUid().equals(uuidSetting("namespace-uid"))
+        || !target.generation().equals(setting("generation"))) {
+      throw refused("the authored target belongs to another installation");
+    }
+    return target;
+  }
+
+  /** A required {@code firemud.first-walk.*} setting. */
+  public String setting(String name) {
+    var value = environment.getProperty(PREFIX + "." + name);
+    if (value == null || value.isBlank() || !value.equals(value.strip())) {
+      throw refused(PREFIX + "." + name + " is missing");
+    }
+    return value;
+  }
+
+  public UUID uuidSetting(String name) {
+    return uuid(setting(name), PREFIX + "." + name);
+  }
+
+  /** A mounted file of at most {@code maximumBytes}, never followed out of its directory. */
+  public byte[] file(String directory, String name, int maximumBytes) {
+    return FirstWalkFiles.read(root, directory, name, maximumBytes);
+  }
+
+  public Path path(String directory, String name) {
+    return FirstWalkFiles.require(root, directory, name);
+  }
+
+  /** A mounted directory that is not itself a link. */
+  public Path directory(String name) {
+    var directory = root.resolve(name);
+    if (!Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+      throw refused("directory " + name + " is not mounted");
+    }
+    return directory;
+  }
+
+  /** This Pod's UID from the Downward API. */
+  public UUID podUid() {
+    return uuid(new String(file("pod", "uid", 36), StandardCharsets.US_ASCII), "pod/uid");
+  }
+
+  static UUID uuid(String text, String what) {
+    try {
+      var value = UUID.fromString(text);
+      if (value.toString().equals(text) && !value.equals(new UUID(0L, 0L))) return value;
+    } catch (IllegalArgumentException malformed) {
+      // Reported below without the value.
+    }
+    throw refused(what + " is not a canonical UUID");
+  }
+
+  private void requireOwnLeaf() throws GeneralSecurityException, IOException {
+    requireCa(workloadCa);
+    var leaf = single(Files.readAllBytes(Path.of(tls.getCertChain())));
+    leaf.checkValidity();
+    leaf.verify(workloadCa.getPublicKey());
+    if (GrpcPeerIdentity.fromCertificate(leaf)
+        .filter(peer -> peer.isInNamespace(NAMESPACE) && peer.isService(service))
+        .isEmpty()) {
+      throw new GeneralSecurityException("Another workload's certificate");
+    }
+  }
+
+  private static void requireCa(X509Certificate ca) throws GeneralSecurityException {
+    ca.checkValidity();
+    ca.verify(ca.getPublicKey());
+    if (ca.getBasicConstraints() < 0) throw new GeneralSecurityException("Not a CA certificate");
+  }
+
+  private static X509Certificate single(byte[] pem) throws GeneralSecurityException {
+    var certificates =
+        CertificateFactory.getInstance("X.509")
+            .generateCertificates(new ByteArrayInputStream(pem));
+    if (certificates.size() != 1
+        || !(certificates.iterator().next() instanceof X509Certificate certificate)) {
+      throw new GeneralSecurityException("Exactly one certificate required");
+    }
+    return certificate;
+  }
+
+  private static String uri(String path) {
+    return Path.of(path.trim()).toUri().toString();
+  }
+
+  public static IllegalStateException refused(String reason) {
+    return new IllegalStateException("First walk refuses to start: " + reason);
+  }
+}

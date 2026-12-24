@@ -404,6 +404,33 @@ public final class GrpcRequestBytePolicy {
                     .MAX_REQUEST_WIRE_BYTES)));
   }
 
+  /** World's player placement and movement owners for Game Session in the first walk. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkWorldPlayer() {
+    var bounds = new java.util.ArrayList<MethodBound>();
+    for (var service :
+        List.of(
+            net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationServiceGrpc
+                .getServiceDescriptor(),
+            net.firedevops.firemud.worldmanagement.v1.CanonicalPlayerMovementServiceGrpc
+                .getServiceDescriptor())) {
+      for (var method : service.getMethods()) {
+        bounds.add(new MethodBound(method, ORDINARY_MAXIMUM_BYTES));
+      }
+    }
+    return new GrpcRequestBytePolicy(bounds);
+  }
+
+  /** Game Session's read of the original movement dispatch, asked for by World before a move. */
+  public static GrpcRequestBytePolicy ordinaryFirstWalkGameSessionMovementDispatch() {
+    return new GrpcRequestBytePolicy(
+        net.firedevops.firemud.gamesession.v1.CanonicalMovementDispatchReadServiceGrpc
+            .getServiceDescriptor()
+            .getMethods()
+            .stream()
+            .map(method -> new MethodBound(method, ORDINARY_MAXIMUM_BYTES))
+            .toList());
+  }
+
   public void requireExactlyRegistered(List<ServerServiceDefinition> services) {
     Set<MethodDescriptor<?, ?>> found =
         java.util.Collections.newSetFromMap(new IdentityHashMap<>());
