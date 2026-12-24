@@ -8,6 +8,7 @@ import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsServi
 import net.firedevops.firemud.accountservice.service.session.AccountTenantCreationIntentRepository.Request;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
@@ -169,6 +170,11 @@ final class AccountDevAuthoringPhaseDriver {
     return resumeInitialDraft(selectedTenantJwt, request);
   }
 
+  /** The original request will never create a Draft. A new request needs new operation ids. */
+  static final class InitialDraftNotApplied extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+  }
+
   /**
    * Exact retry is read-only if previously settled; target alone decides whether a write is
    * current.
@@ -183,16 +189,26 @@ final class AccountDevAuthoringPhaseDriver {
             .readLocalCustody(
                 selectedTenantJwt, terms.captureCurrentEnvironmentBoundary(), action, wire, wire)
             .orElseGet(() -> {
-              if (original.schemaVersion() != 2) throw unavailable();
               requireRetainedBirth(original);
               return operator.claim(
                   selectedTenantJwt, terms.captureCurrentEnvironmentBoundary(), action, wire, wire);
             });
-    if (custody.outcome() == DevOperatorCustody.Outcome.NOT_APPLIED) throw unavailable();
-    var receipt =
-        custody.outcome() == DevOperatorCustody.Outcome.COMMITTED
-            ? drafts.read(original)
-            : drafts.create(original);
+    if (custody.outcome() == DevOperatorCustody.Outcome.NOT_APPLIED) {
+      throw new InitialDraftNotApplied();
+    }
+    final DevInitialDraftCreationReceipt receipt;
+    if (custody.outcome() == DevOperatorCustody.Outcome.COMMITTED) {
+      receipt = drafts.read(original);
+    } else if (System.currentTimeMillis() < custody.grant().validBeforeEpochMillis()) {
+      receipt = drafts.create(original);
+    } else {
+      // The grant ran out while its result was unknown. Game Design decides, never this clock.
+      receipt =
+          switch (drafts.resolveExpired(original)) {
+            case DevInitialDraftOutcome.Created created -> created.receipt();
+            case DevInitialDraftOutcome.Refused refused -> throw new InitialDraftNotApplied();
+          };
+    }
     // GDS create only returns after independently read Account settlement. Re-read Account too.
     requireSettledInitial(selectedTenantJwt, original, receipt);
     return receipt;
@@ -285,7 +301,7 @@ final class AccountDevAuthoringPhaseDriver {
                 wire,
                 wire)
             .orElseThrow(AccountDevAuthoringPhaseDriver::unavailable);
-    if (initial.schemaVersion() != 2 || custody.outcome() != DevOperatorCustody.Outcome.COMMITTED) {
+    if (custody.outcome() != DevOperatorCustody.Outcome.COMMITTED) {
       throw unavailable();
     }
     var receipt = drafts.read(initial);

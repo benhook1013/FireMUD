@@ -16,9 +16,15 @@ The #3065 authored-source read proof is separately received against the current 
 
 The #3097 receiving slice passed fifteen hosted-terms service and environment-binding unit cases during initial preparation. Creator head `9a07a18a2d` over Player base `465a9623a9` subsequently passed all 34 required PostgreSQL cases with zero failures, errors or skips. The physical proof covers 26 required-owner cases, five hosted-terms cases and three environment-binding cases. Historical migration assertions cover the current V75–V76 and V84–V85 boundaries, and operational fixtures use the current schema. The donor’s other mixed-owner JOIN, issuer, tenant, logout and reset proof obligations and runtime activation remain open. [Creator Account coverage aggregate](https://github.com/benhook1013/FireMUD/actions/runs/46035099192/job/140669431934)
 
-### Playable-dev reviewed Draft commit
+### Playable-dev reviewed Draft commit and publication
 
-The private [`playable-dev` operator path](../../architecture/microservices/account-service/runtime-and-data.md) can now propose and commit one reviewed two-room world. `DevReviewedDraftCommitPostgresIntegrationTest` runs the actual Account, Game Design and World listeners over mTLS against real PostgreSQL and Redis. It covers the exact commit and its repeats, a lost reply, World stopping mid-commit, refusals that leave no rows, and the credential and peer checks. The creator, legal, signer and initial-Draft grant inputs are controlled test values. The listeners are not installed anywhere, and nothing here publishes.
+The private [`playable-dev` operator path](../../architecture/microservices/account-service/runtime-and-data.md#explicit-non-paid-developer-world-completion) can now show and record the installer's creator terms, commit one reviewed two-room world and publish it in a separate step. The listeners are not installed anywhere, and nothing here starts a world.
+
+- `DevReviewedDraftPhasesPostgresIntegrationTest` runs the actual Account, Game Design, World, Game Logic, Entity and Automation listeners over mTLS against real PostgreSQL and Redis. It covers the exact commit and its repeats, lost commit and publish replies, World stopping mid-commit, publishing only when asked and only once, and continuing an interrupted publication. The creator, legal, signer and initial-Draft grant inputs are controlled test values.
+- `AccountDevCreatorTermsInstallationPostgresIntegrationTest` covers installing, showing and accepting the terms against real PostgreSQL.
+- `DevInitialDraftCreationPostgresIntegrationTest` and `AccountDevOperatorAuthorityPostgresIntegrationTest` each cover one side of an expired initial-Draft request: Game Design's permanent refusal that blocks a late write, and Account keeping its hold until that refusal is read. No test drives both sides together.
+
+The sign-in and operator calls are not proven end to end. An interrupted publication can't be finished after its original sign-in ends.
 
 ### Selected Entity and Automation intake prerequisite
 

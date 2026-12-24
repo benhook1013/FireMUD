@@ -11,6 +11,7 @@ import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcRequest;
 import net.firedevops.firemud.gamedesign.v1.DevInitialDraftCreationRpcResponse;
+import net.firedevops.firemud.gamedesign.v1.DevInitialDraftOutcomeRpcResponse;
 
 /**
  * Strict bounded canonical owner wire codec. Authentication is the caller's transport obligation.
@@ -82,7 +83,7 @@ public final class DevInitialDraftCreationGrpcCodec {
   public static DevInitialDraftCreationRequest decodeRequest(byte[] canonical) {
     requireBound(canonical, MAX_REQUEST_BYTES);
     var reader = new FrameReader(canonical);
-    int version = version(reader.text(), "dev-initial-draft-creation-request/v");
+    reader.expect(DevInitialDraftCreationRequest.CANONICAL_DOMAIN);
     var operatorId = uuid(reader.text());
     var targetId = uuid(reader.text());
     var binding =
@@ -108,20 +109,17 @@ public final class DevInitialDraftCreationGrpcCodec {
             reader.text());
     String digest = reader.text(), notes = reader.text();
     var request =
-        version == 1
-            ? new DevInitialDraftCreationRequest(
-                operatorId, targetId, binding, tenant, digest, notes)
-            : new DevInitialDraftCreationRequest(
-                operatorId,
-                targetId,
-                binding,
-                tenant,
-                digest,
-                notes,
-                uuid(reader.text()),
-                reader.text(),
-                reader.text(),
-                reader.text());
+        new DevInitialDraftCreationRequest(
+            operatorId,
+            targetId,
+            binding,
+            tenant,
+            digest,
+            notes,
+            uuid(reader.text()),
+            reader.text(),
+            reader.text(),
+            reader.text());
     reader.requireEnd();
     if (!Arrays.equals(canonical, request.canonicalBytes())) throw invalid();
     return request;
@@ -130,9 +128,8 @@ public final class DevInitialDraftCreationGrpcCodec {
   public static DevInitialDraftCreationReceipt decodeReceipt(byte[] canonical) {
     requireBound(canonical, MAX_RECEIPT_BYTES);
     var reader = new FrameReader(canonical);
-    int version = version(reader.text(), "dev-initial-draft-creation-receipt/v");
+    reader.expect(DevInitialDraftCreationReceipt.CANONICAL_DOMAIN);
     var request = decodeRequest(reader.bytes());
-    if (request.schemaVersion() != version) throw invalid();
     var target =
         new TargetProof(
             uuid(reader.text()),
@@ -144,39 +141,80 @@ public final class DevInitialDraftCreationGrpcCodec {
             reader.text());
     UUID genesis = uuid(reader.text());
     String reviewed = reader.text(), grant = reader.text();
-    DevInitialDraftCreationReceipt receipt;
-    if (version == 1) {
-      receipt = new DevInitialDraftCreationReceipt(request, target, genesis, reviewed, grant);
-    } else {
-      reader.expect("1");
-      var source =
-          new AuthoredWorldSourceEvidence(
-              1,
-              reader.text(),
-              uuid(reader.text()),
-              uuid(reader.text()),
-              reader.text(),
-              uuid(reader.text()),
-              reader.text(),
-              reader.text(),
-              reader.text(),
-              positive(reader.text()),
-              reader.text(),
-              reader.text(),
-              reader.text());
-      receipt =
-          new DevInitialDraftCreationReceipt(
-              request, target, genesis, reviewed, grant, source, uuid(reader.text()));
-    }
+    reader.expect("1");
+    var source =
+        new AuthoredWorldSourceEvidence(
+            1,
+            reader.text(),
+            uuid(reader.text()),
+            uuid(reader.text()),
+            reader.text(),
+            uuid(reader.text()),
+            reader.text(),
+            reader.text(),
+            reader.text(),
+            positive(reader.text()),
+            reader.text(),
+            reader.text(),
+            reader.text());
+    var receipt =
+        new DevInitialDraftCreationReceipt(
+            request, target, genesis, reviewed, grant, source, uuid(reader.text()));
     reader.requireEnd();
     if (!Arrays.equals(canonical, receipt.canonicalBytes())) throw invalid();
     return receipt;
   }
 
-  private static int version(String domain, String prefix) {
-    if ((prefix + "1").equals(domain)) return 1;
-    if ((prefix + "2").equals(domain)) return 2;
-    throw invalid();
+  public static DevInitialDraftOutcomeRpcResponse outcomeResponse(
+      RpcRequest request, DevInitialDraftOutcome outcome) {
+    if (!request.original().equals(outcome.request())) throw invalid();
+    byte[] canonical = outcome.canonicalBytes();
+    requireBound(canonical, MAX_RECEIPT_BYTES);
+    var response =
+        DevInitialDraftOutcomeRpcResponse.newBuilder()
+            .setSchemaVersion(1)
+            .setRpcRequestId(request.rpcRequestId().toString());
+    switch (outcome) {
+      case DevInitialDraftOutcome.Created ignored ->
+          response.setCanonicalReceipt(ByteString.copyFrom(canonical));
+      case DevInitialDraftOutcome.Refused ignored ->
+          response.setCanonicalRefusal(ByteString.copyFrom(canonical));
+    }
+    return response.build();
+  }
+
+  public static DevInitialDraftOutcome verifyOutcome(
+      UUID rpcRequestId,
+      DevInitialDraftCreationRequest original,
+      DevInitialDraftOutcomeRpcResponse response) {
+    DraftAuthorizationFenceBinding.requireUuid(rpcRequestId);
+    if (response == null
+        || response.getSchemaVersion() != 1
+        || !response.getUnknownFields().asMap().isEmpty()
+        || response.getSerializedSize() > MAX_RESPONSE_WIRE_BYTES
+        || !rpcRequestId.toString().equals(response.getRpcRequestId())
+        || response.getCanonicalReceipt().isEmpty() == response.getCanonicalRefusal().isEmpty()) {
+      throw invalid();
+    }
+    DevInitialDraftOutcome outcome =
+        response.getCanonicalRefusal().isEmpty()
+            ? new DevInitialDraftOutcome.Created(
+                decodeReceipt(response.getCanonicalReceipt().toByteArray()))
+            : decodeRefusal(response.getCanonicalRefusal().toByteArray());
+    if (!original.equals(outcome.request())) throw invalid();
+    return outcome;
+  }
+
+  public static DevInitialDraftOutcome.Refused decodeRefusal(byte[] canonical) {
+    requireBound(canonical, MAX_RECEIPT_BYTES);
+    var reader = new FrameReader(canonical);
+    reader.expect(DevInitialDraftOutcome.Refused.CANONICAL_DOMAIN);
+    var refusal =
+        new DevInitialDraftOutcome.Refused(
+            decodeRequest(reader.bytes()), reader.text(), positive(reader.text()));
+    reader.requireEnd();
+    if (!Arrays.equals(canonical, refusal.canonicalBytes())) throw invalid();
+    return refusal;
   }
 
   private static UUID uuid(String value) {

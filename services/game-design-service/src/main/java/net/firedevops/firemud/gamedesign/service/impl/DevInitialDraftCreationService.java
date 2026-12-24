@@ -5,7 +5,9 @@ import java.util.Objects;
 import java.util.Optional;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.gamedesign.entity.Version;
 import net.firedevops.firemud.gamedesign.repository.AccountAuthorizedTenantCreationRepository;
@@ -32,6 +34,11 @@ public final class DevInitialDraftCreationService {
    */
   public interface ProtectedCurrentOrderReader {
     DevOperatorGrant readCurrent(DevOperatorAction action);
+
+    /** The original grant and its hold, also after expiry. It never permits a write. */
+    default DevOperatorCustody readOriginal(DevOperatorAction action) {
+      throw new IllegalStateException("Original Account order reader required");
+    }
   }
 
   private final GameTenantCreationOriginalOutcomeRepository originals;
@@ -79,8 +86,8 @@ public final class DevInitialDraftCreationService {
     var retained = readCommitted(request);
     var source = request.tenantReceipt();
     if (retained.isPresent()) return retained.orElseThrow();
-    if (request.schemaVersion() != 2) {
-      throw new IllegalArgumentException("New initial Draft requires a v2 source-bound request");
+    if (drafts.readRefusal(request).isPresent()) {
+      throw new IllegalStateException("Initial Draft request was already refused");
     }
     // Actual Account order read outside SQL, whose durable source custody remains held
     // through this finite owner-write window; the SQL deferred guard also checks its deadline.
@@ -121,6 +128,45 @@ public final class DevInitialDraftCreationService {
     return readCommitted(request)
         .orElseThrow(
             () -> new IllegalStateException("Committed initial Draft receipt unavailable"));
+  }
+
+  /**
+   * Settles a request whose Account grant ran out. The Game row lock orders this against any
+   * creation still in progress. If none committed, a retained refusal blocks every later write.
+   */
+  public DevInitialDraftOutcome resolveExpired(DevInitialDraftCreationRequest request) {
+    var retained = readOutcome(request);
+    if (retained.isPresent()) return retained.orElseThrow();
+    var custody =
+        Objects.requireNonNull(
+            account.readOriginal(request.action()), "Original Account order required");
+    var grant = custody.grant();
+    if (custody.outcome() != DevOperatorCustody.Outcome.HELD
+        || !request.action().equals(grant.action())) {
+      throw new IllegalStateException("Exact held initial Draft Account order required");
+    }
+    write.executeWithoutResult(ignored -> {
+      authorizedDispatches.applyLocalWriteTimeouts();
+      var source = request.tenantReceipt();
+      var game = games.findByTenantIdForUpdate(source.sourceGameTenantKey());
+      if (game == null || !source.canonicalTenantId().equals(game.getCanonicalTenantId())) {
+        throw new IllegalStateException("Exact genuine Game owner row required");
+      }
+      if (drafts.read(request).isEmpty() && drafts.readRefusal(request).isEmpty()) {
+        drafts.refuse(request, grant);
+      }
+    });
+    return readOutcome(request)
+        .orElseThrow(() -> new IllegalStateException("Initial Draft outcome unavailable"));
+  }
+
+  /** The retained receipt or refusal. Absence is unresolved. */
+  public Optional<DevInitialDraftOutcome> readOutcome(DevInitialDraftCreationRequest request) {
+    Optional<DevInitialDraftOutcome> created =
+        readCommitted(request).map(DevInitialDraftOutcome.Created::new);
+    return created.isPresent()
+        ? created
+        : drafts.readRefusal(request).map(DevInitialDraftOutcome.class::cast);
   }
 
   /** Read-only exact target for future authenticated Account settlement. Absence is unresolved. */

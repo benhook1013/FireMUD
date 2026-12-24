@@ -127,7 +127,7 @@ final class AccountDevHumanIssuerManualFactory {
       KeyManagerFactory keys,
       TrustManagerFactory dedicatedOperatorOnlyTrust,
       Owners owners,
-      AccountHostedTermsService terms,
+      AccountDevCreatorTermsInstallation creatorTerms,
       AccountTenantCreationCoordinator tenants,
       AccountDevNonpaidCompletionPolicy policy,
       AccountTenantCreationDispatchRepository dispatches,
@@ -148,6 +148,7 @@ final class AccountDevHumanIssuerManualFactory {
     OrdinaryDevPrivateListener.requireOwnerEndpoint("game-design-service", deliveryEndpoint);
     OrdinaryDevPrivateListener.requireOwnerEndpoint("game-design-service", reviewedDraftEndpoint);
     Objects.requireNonNull(reconciliation);
+    AccountHostedTermsService terms = Objects.requireNonNull(creatorTerms).hostedTerms();
     var mtls =
         FileBackedGrpcMtlsPolicy.require(
             accountWorkloadMtls,
@@ -188,7 +189,7 @@ final class AccountDevHumanIssuerManualFactory {
               transactions);
       var runner =
           new AccountDevHumanAuthoringPhaseRunner(
-              enabled, namespace, owners.issuer(), owners.reauthentication(), terms, driver);
+              enabled, namespace, owners.issuer(), owners.reauthentication(), creatorTerms, driver);
       var server =
           AccountDevHumanOperatorRpcRegistration.createUnstarted(
               enabled, namespace, privateAddress, keys, dedicatedOperatorOnlyTrust, runner);

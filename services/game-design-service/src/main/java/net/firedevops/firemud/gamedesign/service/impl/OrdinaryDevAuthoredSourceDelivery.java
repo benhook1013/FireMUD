@@ -70,8 +70,7 @@ final class OrdinaryDevAuthoredSourceDelivery {
         drafts
             .readCommitted(Objects.requireNonNull(original))
             .orElseThrow(() -> new IllegalStateException("Committed initial Draft unavailable"));
-    if (original.schemaVersion() != 2
-        || !original.equals(initial.request())
+    if (!original.equals(initial.request())
         || initial.source() == null
         || initial.worldIntakeRequestId() == null) {
       throw new IllegalStateException("Initial Draft receipt differs from original request");

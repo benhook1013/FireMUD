@@ -1,5 +1,4 @@
--- Version-2 initial Draft creation binds the actual new source and delivery in one transaction.
--- No history is updated or backfilled; a retained v1 result can only be read as v1.
+-- Initial Draft creation binds the actual new source and delivery in one transaction.
 CREATE TABLE game_design_dev_initial_draft_source (
     canonical_tenant_id UUID PRIMARY KEY REFERENCES game_design_dev_initial_draft_creation(canonical_tenant_id) ON DELETE RESTRICT,
     initial_receipt_digest VARCHAR(71) NOT NULL,
