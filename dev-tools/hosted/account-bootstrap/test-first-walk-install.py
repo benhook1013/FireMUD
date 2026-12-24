@@ -18,7 +18,6 @@ from contextlib import contextmanager, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -976,6 +975,24 @@ class InstallOrderTest(unittest.TestCase):
         self.run_tool()
         self.assertEqual(self.events.count("create databases"), 1)
 
+    def test_a_refused_draft_asks_again_with_new_operations_for_the_same_tenant(self):
+        original, requests = self.bind, []
+
+        def refusing(tool=None):
+            fresh = self.operators is None
+            result = original(tool)
+            if fresh:
+                created = self.operators.create_initial_draft
+                self.operators.create_initial_draft = lambda request: requests.append(request) or (
+                    created(request) if len(requests) > 1 else None)
+            return result
+
+        self.bind = refusing
+        with self.assertRaisesRegex(RuntimeError, "never will create one"):
+            self.run_tool()
+        self.run_tool()
+        self.assertEqual((len(requests), self.events.count("tenant"), self.events.count("draft")), (2, 2, 1))
+
     def test_lost_launch_permission_is_a_named_stop(self):
         original = self.bind
 
@@ -1528,15 +1545,6 @@ class ProtectedFilesTest(unittest.TestCase):
 class OverlayAgainstSourcesTest(unittest.TestCase):
     """Every setting, mount and port of the overlay must be one that the Java sources really read."""
 
-    # Agreed with lanes whose code is not merged here yet. Remove each name once its lane is.
-    waiting: ClassVar = {
-        **{f"/run/firemud/first-walk/{name}": "account" for name in (
-            "account-abuse-cache", "account-abuse-hmac", "creator-terms", "start-session-fingerprint")},
-        "FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED": "account",
-        **{f"FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_{name}": "account" for name in ("ENABLED", "POD_IP", "POD_UID")},
-        **dict.fromkeys(("17614", "17632", "17651"), "look"), **dict.fromkeys(("17631", "17672", "17673"), "admission"),
-    }
-
     @classmethod
     def setUpClass(cls):
         import yaml
@@ -1569,11 +1577,7 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
             r'@ConfigurationProperties\(\s*(?:prefix\s*=\s*)?"([a-z0-9.-]+)"', text))
 
     def settle(self, missing, what):
-        unknown = sorted(missing - self.waiting.keys())
-        self.assertFalse(unknown, f"{what} that no Java source reads")
-        if missing:
-            self.skipTest(f"{what} waiting for another lane's merge: " + ", ".join(
-                f"{name} ({self.waiting[name]})" for name in sorted(missing)))
+        self.assertFalse(sorted(missing), f"{what} that no Java source reads")
 
     def test_settings(self):
         used = {row["name"] for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES
