@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import de.mkammerer.argon2.Argon2Factory;
@@ -36,6 +37,8 @@ import net.firedevops.firemud.accountservice.client.GameDesignOriginalTenantCrea
 import net.firedevops.firemud.accountservice.creatorparty.CreatorPartyEncoding;
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartyRepository;
 import net.firedevops.firemud.accountservice.creatorparty.IndividualCreatorPartySource;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementRequest;
+import net.firedevops.firemud.accountservice.dto.DemoTenantEntitlementSnapshot;
 import net.firedevops.firemud.accountservice.entity.Account;
 import net.firedevops.firemud.accountservice.entity.AccountLifecycleState;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService.CapturedEnvironmentBoundary;
@@ -44,6 +47,8 @@ import net.firedevops.firemud.accountservice.repository.AccountAuditOutboxReposi
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityGenerationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthorityOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountAuthoritySourceEvidenceRepository;
+import net.firedevops.firemud.accountservice.repository.AccountCapacityRefusalBudgetRepository;
+import net.firedevops.firemud.accountservice.repository.AccountDemoTenantEntitlementRepository;
 import net.firedevops.firemud.accountservice.repository.AccountEmailLoginChallengeRepository;
 import net.firedevops.firemud.accountservice.repository.AccountInitialTenantBillingOwnerRepository;
 import net.firedevops.firemud.accountservice.repository.AccountJoinOperationRepository;
@@ -52,7 +57,9 @@ import net.firedevops.firemud.accountservice.repository.AccountMembershipPairAut
 import net.firedevops.firemud.accountservice.repository.AccountPasswordResetOperationRepository;
 import net.firedevops.firemud.accountservice.repository.AccountRepository;
 import net.firedevops.firemud.accountservice.repository.AccountSecurityStateOperationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantAuthorityEventRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantCreationBootstrapOperationRepository;
+import net.firedevops.firemud.accountservice.repository.AccountTenantEntitlementOutboxRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRepository;
 import net.firedevops.firemud.accountservice.repository.AccountTenantMembershipRoleSnapshotRepository;
 import net.firedevops.firemud.accountservice.repository.FreshTenantIdentityAssociationRepository;
@@ -303,32 +310,106 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
   }
 
   @Test
-  void devNonpaidCompletionSchemaChecksOriginalEntitlementSnapshotIdentity() {
-    // Native installed-schema predicate proof only, not an end-to-end dev
-    // completion or a forged owner receipt. A mismatched snapshot identity
-    // cannot satisfy the same equality even when the event digest matches.
+  void devNonpaidCompletionRejectsMismatchedSnapshotAndRollsBackAllOwnerWrites() {
     StorageContext c = storageContext();
-    String guard =
-        c.dsl
-            .fetchSingle(
-                "SELECT pg_get_functiondef('account_dev_nonpaid_completion_guard()'::regprocedure)")
-            .get(0, String.class);
-    assertThat(guard).contains("demo.event_digest = result->>'entitlementSnapshotIdentity'");
-    String digest = "sha256:" + "a".repeat(64);
-    String other = "sha256:" + "b".repeat(64);
-    var record =
-        c.dsl.fetchSingle(
-            "SELECT ? = (jsonb_build_object('entitlementEventDigest', ?, "
-                + "'entitlementSnapshotIdentity', ?)->>'entitlementEventDigest') AS event_matches,"
-                + " ? = (jsonb_build_object('entitlementSnapshotIdentity', ?)->>"
-                + "'entitlementSnapshotIdentity') AS snapshot_matches",
-            digest,
-            digest,
-            other,
-            digest,
-            other);
-    assertThat(record.get("event_matches", Boolean.class)).isTrue();
-    assertThat(record.get("snapshot_matches", Boolean.class)).isFalse();
+    var fixture = storageFixture(c, c.account(), UUID.randomUUID(), "playable-dev");
+    var assembled = assembleStoredOwner(c, fixture, new AccountAuditOutboxRepository(c.dsl));
+    UUID operationId = fixture.intent.creationOperationId();
+    var identities = new FreshTenantIdentityAssociationRepository(c.dsl, "playable-dev");
+    var generations = new AccountAuthorityGenerationRepository(c.dsl);
+    var authorityOutbox = new AccountAuthorityOutboxRepository(c.dsl);
+    var entitlementOutbox = new AccountTenantEntitlementOutboxRepository(c.dsl);
+    var authorityEvents =
+        new AccountTenantAuthorityEventRepository(
+            c.dsl, authorityOutbox, entitlementOutbox, identities, generations);
+    var demos =
+        new AccountDemoTenantEntitlementRepository(
+            c.dsl, identities, generations, entitlementOutbox, authorityEvents);
+    var policy =
+        new AccountDevNonpaidCompletionPolicy(
+                true,
+                "playable-dev",
+                new DemoTenantEntitlementRequest.Quotas(2, 1, 1024),
+                2,
+                demos,
+                new AccountCapacityRefusalBudgetRepository(c.dsl))
+            .operation(UUID.randomUUID(), operationId);
+    assertThat(assembled.dispatches.claim(
+            assembled.prepared, assembled.environment, assembled.recent, policy))
+        .isPresent();
+    String policyQuery =
+        "SELECT * FROM account_dev_nonpaid_tenant_creation_policies WHERE creation_operation_id = ?";
+    String dispatchQuery =
+        "SELECT * FROM account_tenant_creation_dispatch_intents WHERE creation_operation_id = ?";
+    var retainedPolicy = c.dsl.fetchSingle(policyQuery, operationId);
+    var retainedDispatch = c.dsl.fetchSingle(dispatchQuery, operationId);
+    int auditCount = c.dsl.fetchCount(DSL.table("account_audit_outbox"));
+
+    // The real policy provisions and validates its own durable entitlement and receipts.
+    // Inject only a bad returned snapshot identity; the real completion owner computes
+    // consistent result/audit bytes and digests from that field.
+    var mismatched = spy(policy);
+    doAnswer(invocation -> {
+          var actual = (DemoTenantEntitlementSnapshot) invocation.callRealMethod();
+          assertThat(actual.snapshotIdentity()).isEqualTo(actual.eventDigest());
+          var changed = spy(actual);
+          String other = "sha256:" + "a".repeat(64);
+          if (other.equals(actual.eventDigest())) other = "sha256:" + "b".repeat(64);
+          when(changed.snapshotIdentity()).thenReturn(other);
+          return changed;
+        })
+        .when(mismatched)
+        .provision(any(), any(), any());
+    assertThatThrownBy(() ->
+            assembled.owner.completeDevNonpaid(
+                operationId, assembled.terminal, assembled.environment, assembled.recent, mismatched))
+        .satisfies(failure -> {
+          Throwable root = failure;
+          while (root.getCause() != null) root = root.getCause();
+          assertThat(root).isInstanceOf(java.sql.SQLException.class);
+          assertThat(((java.sql.SQLException) root).getSQLState()).isEqualTo("23514");
+          assertThat(root).hasMessageContaining(
+              "Dev nonpaid completion lacks exact atomic original and policy receipts");
+        });
+    assertAtomicRows(c, 0);
+    for (String table : List.of(
+        "account_dev_nonpaid_tenant_creation_completions",
+        "account_demo_tenant_entitlement_operations",
+        "account_demo_tenant_entitlements",
+        "account_capacity_origin_refusal_budget",
+        "account_recent_reauthentication_consumptions",
+        "account_tenant_creation_source_order_settlements")) {
+      assertThat(c.dsl.fetchCount(DSL.table(table))).as(table).isZero();
+    }
+    assertThat(c.dsl.fetchCount(DSL.table("account_audit_outbox"))).isEqualTo(auditCount);
+    assertThat(c.dsl.fetchSingle(policyQuery, operationId)).isEqualTo(retainedPolicy);
+    assertThat(c.dsl.fetchSingle(dispatchQuery, operationId)).isEqualTo(retainedDispatch);
+
+    // Positive control: the same original claim and unmodified owner-produced identity,
+    // without another send or a different policy.
+    var completed = assembled.owner.completeDevNonpaid(
+        operationId, assembled.terminal, assembled.environment, assembled.recent, policy);
+    assertThat(completed.state()).isEqualTo(AccountTenantCreationCompletionOwner.State.COMPLETED);
+    var row = c.dsl.fetchSingle(
+        """
+        SELECT completion.result_payload, completion.result_digest,
+          demo.event_digest,
+          convert_from(completion.result_payload, 'UTF8')::jsonb->>'entitlementEventDigest' AS event,
+          convert_from(completion.result_payload, 'UTF8')::jsonb->>'entitlementSnapshotIdentity' AS snapshot
+        FROM account_dev_nonpaid_tenant_creation_completions completion
+        JOIN account_demo_tenant_entitlements demo USING (tenant_uuid)
+        WHERE completion.creation_operation_id = ?
+        """,
+        operationId);
+    assertThat(row.get("result_payload", byte[].class)).isEqualTo(completed.payload());
+    assertThat(row.get("result_digest", String.class)).isEqualTo(completed.digest());
+    assertThat(row.get("event", String.class)).isEqualTo(row.get("event_digest", String.class));
+    assertThat(row.get("snapshot", String.class)).isEqualTo(row.get("event_digest", String.class));
+    assertThat(c.dsl.fetchCount(DSL.table("account_tenant_capacity_usage"))).isEqualTo(2);
+    assertThat(c.dsl.fetchCount(DSL.table("account_initial_tenant_billing_owner_operations"))).isZero();
+    assertThat(c.dsl.fetchCount(DSL.table("account_recent_reauthentication_consumptions"))).isEqualTo(1);
+    assertThat(c.dsl.fetchCount(DSL.table("account_tenant_creation_source_order_settlements"))).isEqualTo(1);
+    assertThat(c.dsl.fetchCount(DSL.table("account_dev_nonpaid_tenant_creation_completions"))).isEqualTo(1);
   }
 
   @Test
@@ -1680,6 +1761,11 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
 
   private static StorageFixture storageFixture(
       StorageContext context, Account account, UUID creatorPartyId) {
+    return storageFixture(context, account, creatorPartyId, "test-game");
+  }
+
+  private static StorageFixture storageFixture(
+      StorageContext context, Account account, UUID creatorPartyId, String namespace) {
     UUID creationOperationId = UUID.randomUUID();
     var reauthentication =
         context.service.reauthenticate(
@@ -1693,7 +1779,7 @@ class AccountTenantCreationCompletionPostgresIntegrationTest {
                         creationOperationId,
                         UUID.randomUUID(),
                         account.getAccountUuid(),
-                        "test-game",
+                        namespace,
                         "source-game",
                         "Game",
                         "controlled source-order test",
