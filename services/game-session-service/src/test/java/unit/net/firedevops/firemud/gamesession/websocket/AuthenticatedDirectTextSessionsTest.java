@@ -364,6 +364,91 @@ class AuthenticatedDirectTextSessionsTest {
   }
 
   @Test
+  void admittedFixtureReloginRefusesBeforeRetiringCurrentLoginOrDispatchingAnother()
+      throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var first = fixture();
+    var replacement = fixture();
+    var connection = sessions.require(socket);
+    connection.login(first.owner(), "player@example.test", "secret".toCharArray());
+    connection.menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    var selection = mock(DirectTextAuthenticatedLobbyScope.class);
+    when(selection.publicTarget()).thenReturn(mock(CanonicalPlayableTarget.class));
+    connection.selectedScope = selection;
+    connection.joinedFixture =
+        new AuthenticatedDirectTextSessions.JoinedFixture(
+            selection, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
+    var attempt = connection.fixtureAttempt(connection.joinedFixture);
+    connection.admittedFixture = mock(InstalledFixtureFinalAdmission.Admitted.class);
+    var retainedMenu = connection.menu;
+    var retainedJoin = connection.joinedFixture;
+    var retainedAdmission = connection.admittedFixture;
+
+    char[] secret = "replacement-secret".toCharArray();
+    assertThatThrownBy(() -> connection.login(replacement.owner(), "other@example.test", secret))
+        .isInstanceOf(AuthenticatedDirectTextSessions.GameplayReloginUnavailableException.class);
+    assertThat(secret).containsOnly('\0');
+    var beans = new StaticListableBeanFactory(Map.of("login", replacement.owner()));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    var refused =
+        receiver
+            .receive(
+                socket,
+                new TextCommand(
+                    TextCommandType.LOGIN,
+                    List.of("player@example.test", "replacement-secret"),
+                    "LOGIN player@example.test replacement-secret"))
+            .commandResult();
+    assertThat(refused.accepted()).isFalse();
+    assertThat(refused.errorCode()).isEqualTo("LOGIN_UNAVAILABLE");
+    assertThat(refused.errorMessage())
+        .contains("termination owner")
+        .doesNotContain("replacement-secret");
+    assertThat(sessions.require(socket)).isSameAs(connection);
+    assertThat(connection.menu).isSameAs(retainedMenu);
+    assertThat(connection.selectedScope).isSameAs(selection);
+    assertThat(connection.joinedFixture).isSameAs(retainedJoin);
+    assertThat(connection.admittedFixture).isSameAs(retainedAdmission);
+    assertThat(connection.hasFixtureAttempt()).isTrue();
+    assertThat(connection.fixtureAttempt(retainedJoin)).isSameAs(attempt);
+    assertThat(
+            connection.<Boolean>withLogin((original, result) ->
+                original.equals(first.original()) && result == first.result()))
+        .isTrue();
+    verify(first.cleanup(), never()).abandonAndRetire(first.original());
+    verify(replacement.owner(), never()).receive(any());
+    sessions.close(socket, CloseStatus.NORMAL);
+    verify(first.cleanup()).abandonAndRetire(first.original());
+  }
+
+  @Test
+  void nonAdmittingReloginRetiresPreviousLoginAndInstallsNewOriginal() throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var first = fixture();
+    var replacement = fixture();
+    var connection = sessions.require(socket);
+    connection.login(first.owner(), "player@example.test", "secret".toCharArray());
+    connection.menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    connection.login(replacement.owner(), "other@example.test", "new-secret".toCharArray());
+    verify(first.cleanup()).abandonAndRetire(first.original());
+    verify(replacement.owner()).receive(any());
+    assertThat(connection.menu).isNull();
+    assertThat(
+            connection.<Boolean>withLogin((original, result) ->
+                original.equals(replacement.original()) && result == replacement.result()))
+        .isTrue();
+    sessions.close(socket, CloseStatus.NORMAL);
+    verify(replacement.cleanup()).abandonAndRetire(replacement.original());
+  }
+
+  @Test
   void logoutRevokesNonAdmittingLoginAndSelectionUntilAnotherLogin() throws Exception {
     var socket = socket();
     sessions.open(socket);

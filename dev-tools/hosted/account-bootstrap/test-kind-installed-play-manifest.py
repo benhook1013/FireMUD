@@ -2687,10 +2687,12 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
         observed = []
 
         def successful_read():
+            self.assertEqual(kind_serial_hold.current_read_seconds(9), 5)
             finished.set()
             return "partial-value"
 
         def failed_read():
+            self.assertEqual(kind_serial_hold.current_read_seconds(9), 5)
             observed.append(finished.wait(timeout=5))
             raise failure
 
@@ -2702,7 +2704,8 @@ class NativeCurrentReadDeadlineTest(unittest.TestCase):
                 )
             self.assertIs(caught.exception, failure)
 
-        kind_serial_hold._serve_current(Mock(serve=serve), None, 4, 10)
+        with patch.object(kind_serial_hold.time, "monotonic", return_value=5):
+            kind_serial_hold._serve_current(Mock(serve=serve), None, 4, 10)
         self.assertEqual(observed, [True])
 
     def test_scoped_kubectl_read_caps_and_refuses_prelaunch_at_expiry(self):

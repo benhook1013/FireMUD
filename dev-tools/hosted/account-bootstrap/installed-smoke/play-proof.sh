@@ -161,7 +161,7 @@ check_build() {
 }
 
 run() {
-    local head transports=("$@") transport result cleanup_result python kind version digest prior attempt number
+    local head transports=("$@") transport result cleanup_result python kind version digest prior attempt number attempt_bytes
     [[ ${#transports[@]} -gt 0 ]] || transports=(telnet websocket)
     head=$(clean_head)
     check_build "$head"
@@ -205,7 +205,9 @@ run() {
             attempt=$run_directory/$transport.$number
             number=$((number + 1))
         done
-        [[ ${#attempt} -le 54 ]] || fail "$run_directory is too long for the proof's sockets; use a shorter RUN_DIR"
+        # AF_UNIX counts pathname bytes even when the invoking locale is UTF-8.
+        attempt_bytes=$(printf '%s' "$attempt" | wc -c) || fail "cannot measure RUN_DIR socket pathname"
+        [[ $attempt_bytes -le 54 ]] || fail "$run_directory is too long for the proof's sockets; use a shorter RUN_DIR"
         [[ $(clean_head) == "$head" ]] || fail "the checkout moved before starting a player proof attempt"
         printf 'Player proof attempt for %s: %s\n' "$transport" "$attempt"
         export FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT="$transport"
