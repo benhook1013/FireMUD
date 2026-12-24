@@ -32,7 +32,7 @@ The capacity-bound FINAL changes the exact schema-2 COMPLETE payload by requirin
 
 ### Finalized capacity usage retirement
 
-The contract below applies to every admitted binding. `CanonicalGameplayAdmittedTeardownOwner` implements it for one admitted original NEW, for LOGOUT, a closed connection and ended session continuity. It is not registered: until it is composed with its Account client and its periodic `resumeUnfinished()` run, an admitted character stays occupied.
+The contract below applies to every admitted binding. `CanonicalGameplayAdmittedTeardownOwner` implements it for one admitted original NEW, for LOGOUT, a closed connection and ended session continuity. Its [registration](./configuration.md#authenticated-tcp-receiving), with the periodic `resumeUnfinished()` run, is off by default; where it is off, an admitted character stays occupied.
 
 [V1079](../../../../services/game-session-service/src/main/resources/db/migration/V1079__original_new_admitted_teardown.sql) retains the progress. Each step is repeatable, so any process can continue from the retained rows:
 
@@ -43,6 +43,17 @@ The contract below applies to every admitted binding. `CanonicalGameplayAdmitted
 5. The region session binding and the account member are removed by exact generation and read back. The existing issuer release and retirement owners settle the issuer index, with the logout identity in place of an abort's cleanup identity.
 6. One transaction retains the terminal receipt and moves the inventory to `TERMINAL`. The character can now PLAY again. The new admission does not wait for Account: until step 7 completes, the old units still count against the tenant's quota.
 7. The retained receipt is delivered until Account acknowledges it exactly, which ends the teardown (`RETIRED`).
+
+The same owner settles an ordinary original whose caller, connection or process was lost. It works only from the retained original transition; it never adopts an attempt by account or target, and it holds no LOGIN credential:
+
+| Where it was lost | What settles it |
+| --- | --- |
+| FINAL committed in PostgreSQL | LOGOUT, connection close or ended continuity tears it down as above. |
+| FINAL applied in Redis, receipt never committed | The sweep, or `end` from LOGOUT, commits the exact observed FINAL. It is then an ordinary admission and is torn down the same way. |
+| FINAL authorized, outcome unknown | Nothing is decided while the original Account lease or capacity reservation lives. After both end, the irreversible close runs in Redis. It refuses if FINAL ran, and its retained `CLOSED` proof stops any delayed FINAL. |
+| Before FINAL was authorized | The existing definitive aborts, which Account accepts only from a caller presenting the original LOGIN credential. |
+
+A `CLOSED` proof and an unauthorized original are never treated as an admission, but neither frees the character. The provisional binding stays fenced until Account definitively aborts the original lease. That abort is bound to the original LOGIN credential, which is not retained after its connection is lost, so today such a character stays fenced. Freeing it needs an Account-owned settlement of an expired lease that the Game Session workload can request; expiry, a missing row or a missing key is not a substitute.
 
 An ended original remains readable as region topology, because other players' region custody can still name it. If Coordination Redis lost the committed session before an intent was retained, no logout intent can be formed and the binding stays occupied; that reset case has no owner yet. Resume transcripts are not part of the ordinary path and are not settled here.
 
