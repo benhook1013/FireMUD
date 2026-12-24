@@ -51,7 +51,8 @@ WHERE i.original_request_id = :'request'::uuid AND i.account_id = :'account'::uu
     AND t.target_state IN ('NEVER_DISPATCHED', 'DISPATCH_POSSIBLE', 'OPEN_INSTALLED')
     AND fresh.association_kind = 'FRESH_SOURCE_BOUND'
     AND login.caller_context_id = i.original_caller_context_id
-    AND login.expected_attempt_fence = i.original_attempt_fence AND NOT login.abandoned
+    AND login.expected_attempt_fence = i.original_attempt_fence
+    AND (t.target_state = 'OPEN_INSTALLED' OR NOT login.abandoned)
     AND login.verified_token_jti IS NOT NULL AND login.verified_token_sha256 IS NOT NULL
     AND login.verified_token_generation IS NOT NULL AND login.verified_issuance_fence IS NOT NULL
     AND control.state = 'NO_ACTIVE_ACCOUNT_WIDE_FLOW' AND i.source_control_state = control.state
