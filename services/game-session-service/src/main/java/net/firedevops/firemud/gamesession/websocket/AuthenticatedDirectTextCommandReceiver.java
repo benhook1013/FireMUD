@@ -214,8 +214,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
         }
         case LOOK -> lookInstalledFixture(connection, command);
         case LOGOUT -> {
-          connection.joinedFixture = null;
-          connection.admittedFixture = null;
+          connection.logout();
           yield success("Logged out");
         }
         default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");

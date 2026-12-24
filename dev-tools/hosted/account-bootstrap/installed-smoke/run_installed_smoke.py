@@ -1188,8 +1188,8 @@ def read_cleanup_volume(intent, owner):
 def complete_cleanup(root, *, live_scope=None):
     from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
 
-    owner = cleanup_owner(root, entity_proof_pending=True)
-    scope = owner["scope"]
+    pending_owner = cleanup_owner(root, entity_proof_pending=True)
+    scope = pending_owner["scope"]
     path = root / "smoke-cleanup-intent.json"
     if live_scope is not None and scope != {
         "cluster": live_scope.name,
@@ -1203,8 +1203,6 @@ def complete_cleanup(root, *, live_scope=None):
     if os.path.lexists(root / "entity-actor-state-intent.json"):
         state_intent = read_cleanup_record(root / "entity-actor-state-intent.json")
         if not os.path.lexists(root / "entity-actor-cleanup-proof.json"):
-            if live_scope is None:
-                raise PlacementCleanupPending("Installed Entity actor proof must be completed on its retained live owner")
             from kind_entity_actor_cleanup import fence_entity
 
             end = time.monotonic() + 60
@@ -1214,6 +1212,10 @@ def complete_cleanup(root, *, live_scope=None):
                     raise PlacementCleanupPending("Installed Entity writer sessions did not drain")
                 return min(cap, budget)
             try:
+                if live_scope is None:
+                    from kind_entity_actor_cleanup import recover_entity_cleanup_scope
+
+                    live_scope = recover_entity_cleanup_scope(root, scope, state_intent, remaining)
                 proof = fence_entity(live_scope, state_intent, remaining)
                 publish_cleanup_record(root / "entity-actor-cleanup-proof.json", proof)
             except PlacementCleanupPending:
@@ -1221,11 +1223,33 @@ def complete_cleanup(root, *, live_scope=None):
             except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as failure:
                 raise PlacementCleanupPending("Installed Entity actor cleanup proof is pending") from failure
     owner = cleanup_owner(root)
+    if any(owner[key] != pending_owner[key] for key in ("scope", "firstOpen", "world")):
+        raise PlacementCleanupPending("Installed Smoke cleanup owner changed during its proof")
     try:
         intent = read_cleanup_record(path)
     except FileNotFoundError:
         if live_scope is None:
-            raise ValueError("Installed Smoke recovery requires a retained cleanup-only intent") from None
+            # A previous invocation may have published the Entity proof just
+            # before interruption. Re-observe the exact live owner before the
+            # first volume capture; an already-pinned volume needs no live node.
+            if "entity" not in owner:
+                raise ValueError("Installed Smoke recovery requires a retained cleanup-only intent") from None
+            from kind_entity_actor_cleanup import recover_entity_cleanup_scope
+
+            end = time.monotonic() + 60
+
+            def remaining(cap):
+                budget = end - time.monotonic()
+                if budget <= 0:
+                    raise PlacementCleanupPending("Installed Entity cleanup owner read exceeded its budget")
+                return min(cap, budget)
+
+            try:
+                live_scope = recover_entity_cleanup_scope(root, scope, owner["entity"]["intent"], remaining)
+            except PlacementCleanupPending:
+                raise
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as failure:
+                raise PlacementCleanupPending("Installed Entity actor cleanup owner is unavailable") from failure
         intent = {**owner, "volume": capture_cleanup_volume(scope)}
         publish_cleanup_record(path, intent)
     volume = read_cleanup_volume(intent, owner)
@@ -1349,6 +1373,8 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] in {"--verify-cleanup", "--resume-cleanup"}:
         root = Path(sys.argv[2]).resolve(strict=True)
         if sys.argv[1] == "--resume-cleanup":
+            # The same source-local owner modules as normal installed Smoke.
+            sys.path[:0] = [str(HERE.parent), str(HERE.parents[2] / "smoke")]
             complete_cleanup(root)
         else:
             verify_cleanup(root)

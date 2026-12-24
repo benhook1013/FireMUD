@@ -23,10 +23,14 @@ import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionS
 import net.firedevops.firemud.gamesession.command.text.TextCommand;
 import net.firedevops.firemud.gamesession.command.text.TextCommandType;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
+import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
+import net.firedevops.firemud.worldmanagement.v1.CanonicalInitialPlayerLocationRequest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -175,6 +179,77 @@ class AuthenticatedDirectTextSessionsTest {
     verify(fixture.cleanup()).abandonAndRetire(fixture.original());
     assertThatThrownBy(fixture.result()::compactJwtBytes).isInstanceOf(IllegalStateException.class);
     assertThatThrownBy(() -> sessions.require(socket)).isInstanceOf(IllegalStateException.class);
+  }
+
+  @Test
+  void logoutRevokesExactLoginAndSelectionUntilAnotherLogin() throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var first = fixture();
+    var next = fixture();
+    var connection = sessions.require(socket);
+    connection.login(first.owner(), "player@example.test", "secret".toCharArray());
+    connection.menu = mock(DirectTextWorldSelectionService.SelectionSnapshot.class);
+    var selection = mock(DirectTextAuthenticatedLobbyScope.class);
+    when(selection.publicTarget()).thenReturn(mock(CanonicalPlayableTarget.class));
+    connection.selectedScope = selection;
+    connection.joinedFixture =
+        new AuthenticatedDirectTextSessions.JoinedFixture(
+            selection, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
+    connection.fixtureAttempt(connection.joinedFixture);
+    connection.admittedFixture = mock(InstalledFixtureFinalAdmission.Admitted.class);
+    var beans = new StaticListableBeanFactory(Map.of("login", next.owner()));
+    var receiver =
+        new AuthenticatedDirectTextCommandReceiver(
+            sessions,
+            beans.getBeanProvider(InitialGameplayLoginOwner.class),
+            beans.getBeanProvider(DirectTextWorldSelectionService.class),
+            beans.getBeanProvider(DirectTextAuthenticatedLobbyOwner.class));
+    var logout = new TextCommand(TextCommandType.LOGOUT, List.of(), "LOGOUT");
+    assertThat(
+            connection.<Boolean>withLogin((original, result) -> {
+              assertThat(receiver.receive(socket, logout).commandResult().errorCode())
+                  .isEqualTo("UNAVAILABLE");
+              assertThat(connection.hasFixtureAttempt()).isTrue();
+              assertThat(connection.<Boolean>withCurrent(original, result, transport -> true))
+                  .isTrue();
+              return result == first.result();
+            }))
+        .isTrue();
+    verify(first.cleanup(), never()).abandonAndRetire(first.original());
+    assertThat(receiver.receive(socket, logout).commandResult().accepted()).isTrue();
+    assertThat(sessions.require(socket)).isSameAs(connection);
+    assertThat(connection.menu).isNull();
+    assertThat(connection.selectedScope).isNull();
+    assertThat(connection.joinedFixture).isNull();
+    assertThat(connection.admittedFixture).isNull();
+    assertThat(connection.hasFixtureAttempt()).isFalse();
+    verify(first.cleanup()).abandonAndRetire(first.original());
+    assertThatThrownBy(first.result()::compactJwtBytes).isInstanceOf(IllegalStateException.class);
+    for (var type : List.of(TextCommandType.REALMS, TextCommandType.JOIN)) {
+      assertThat(
+              receiver.receive(socket, new TextCommand(type, List.of("demo"), type + " demo"))
+                  .commandResult().errorCode())
+          .isEqualTo("LOGIN_REQUIRED");
+    }
+    assertThat(receiver.receive(socket, logout).commandResult().accepted()).isTrue();
+    verify(first.cleanup()).abandonAndRetire(first.original());
+    assertThat(
+            receiver.receive(
+                    socket,
+                    new TextCommand(
+                        TextCommandType.LOGIN,
+                        List.of("player@example.test", "new-secret"),
+                        "LOGIN player@example.test new-secret"))
+                .commandResult().accepted())
+        .isTrue();
+    assertThat(
+            connection.<Boolean>withLogin((original, result) ->
+                original.equals(next.original()) && result == next.result()))
+        .isTrue();
+    sessions.close(socket, CloseStatus.NORMAL);
+    verify(next.cleanup()).abandonAndRetire(next.original());
+    verify(first.cleanup()).abandonAndRetire(first.original());
   }
 
   @Test
