@@ -35,7 +35,6 @@ import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcC
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
-import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 
 /**
  * Explicit private human phase listener using the dedicated operator-only CA. No startup,
@@ -84,7 +83,7 @@ final class AccountDevHumanOperatorRpcRegistration {
     return factory.createServer();
   }
 
-  private static final class OperatorService
+  static final class OperatorService
       extends DevHumanAuthoringOperatorServiceGrpc.DevHumanAuthoringOperatorServiceImplBase {
     private final AccountDevHumanAuthoringPhaseRunner runner;
 
@@ -135,17 +134,14 @@ final class AccountDevHumanOperatorRpcRegistration {
         worldDisplayName = single(wire.getWorldDisplayNameList());
         // Validate the original selector before starting tenant creation. The real tenant UUID
         // is assigned by the owner, so this preflight uses only the already non-nil request ID.
-        net.firedevops.firemud.common.tenant.AuthoredWorldSourceDigest.requestDigest(
+        DevInitialDraftCreationRequest.requireDraftNotes(notes);
+        DevInitialDraftCreationRequest.requireSourceRegistrationInputs(
             "playable-dev", registrationId, operatorId, tenantSlug, worldSlug, worldDisplayName);
-        if (!net.firedevops.firemud.common.publication.RealmEntryPolicy.isCanonicalSlug(worldSlug)
-            || registrationId.equals(operatorId)
+        if (registrationId.equals(operatorId)
             || registrationId.equals(targetId)
             || registrationId.equals(original.gameDesignCreationRequestId())
             || registrationId.equals(original.creationOperationId())) throw invalid();
-        if (operatorId.equals(targetId)
-            || notes.codePointCount(0, notes.length()) > 255
-            || notes.indexOf(0) != -1) throw invalid();
-        GameTenantCreationDigest.utf8ByteLength(notes);
+        if (operatorId.equals(targetId)) throw invalid();
       } catch (RuntimeException malformed) {
         invalid(out);
         return;

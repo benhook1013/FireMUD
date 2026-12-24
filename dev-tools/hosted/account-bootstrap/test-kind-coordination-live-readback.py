@@ -365,7 +365,27 @@ class KindCoordinationLiveReadbackTest(unittest.TestCase):
                 connect.assert_called_once_with(PRIMARY_HOST)
                 connection.sendall.assert_called_once()
                 frames = connection.sendall.call_args.args[0]
-                self.assertEqual(frames.count(b"$3\r\nACL\r\n$6\r\nDRYRUN\r\n"), 9)
+                key = f"session:game:account-admission:{{g1-{'1' * 32}}}:{uid(51)}:{uid(52)}"
+                principal = "gamesession_coord_app"
+                expected = (
+                    (principal, "TYPE", key),
+                    (principal, "PTTL", key),
+                    (principal, "HLEN", key),
+                    (principal, "HGETALL", key),
+                    (principal, "HSET", key, "schema", "probe"),
+                    (principal, "EVALSHA", "0" * 40, "1", key),
+                    (principal, "DEL", key),
+                    (principal, "HSET", key + ":other-purpose", "schema", "probe"),
+                    ("account_coord_app", "HGETALL", key),
+                )
+                expected_frames = bytearray()
+                for arguments in expected:
+                    command = ("ACL", "DRYRUN", *arguments)
+                    expected_frames.extend(f"*{len(command)}\r\n".encode("ascii"))
+                    for argument in command:
+                        raw = argument.encode("ascii")
+                        expected_frames.extend(f"${len(raw)}\r\n".encode("ascii") + raw + b"\r\n")
+                self.assertEqual(frames, bytes(expected_frames))
                 self.assertEqual(info.call_count, 2 if label in ("exact", "replacement") else 1)
                 self.assertTrue(all(call.args == (connection, stream) for call in info.call_args_list))
 

@@ -64,7 +64,11 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
         self.steps = Mock()
         self.volume = {"Name": "volume"}
         self.steps.capture.return_value = self.volume
-        self.backing = SimpleNamespace(check_scope=self.steps.check)
+        self.backing = SimpleNamespace(
+            check_scope=self.steps.check, artifacts=root, cluster=self.scope.name, node=self.scope.node,
+            docker_node_id=self.scope.container_id, node_uid=self.scope.node_uid,
+            namespace_uid=self.scope.namespace_uid, cluster_uid="00000000-0000-0000-0000-000000000003",
+        )
         cleanup = ModuleType("kind_smoke_scope")
         cleanup.capture_cleanup_volume = self.steps.capture
         cleanup.delete_completed_smoke_scope = self.steps.remove
@@ -180,8 +184,13 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
                 setattr(module, key, value)
             modules[name] = module
         held = modules["kind_smoke_world_hold"].hold_installed_world
-        if phase == "hold":
-            held.side_effect = original
+        if phase in ("prepublication", "publication"):
+            def fail_hold(*_args, **kwargs):
+                if phase == "publication":
+                    kwargs["before_publication"]()
+                raise original
+
+            held.side_effect = fail_hold
         scope_module = sys.modules["kind_smoke_scope"]
         scope_module.RetainedPod = SimpleNamespace(read=Mock())
         scope_module.port_forward = Mock(
@@ -204,11 +213,16 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
             )
         self.assertIs(original, caught.exception)
         authenticated.assert_not_called()
-        if phase == "hold":
+        if phase in ("prepublication", "publication"):
             held.assert_called_once()
             self.assertIs(held.call_args.kwargs["include_actor_placement"], include_actor_placement)
-            self.assertEqual([], self.steps.mock_calls)
-            self.assertFalse(hasattr(original, "__notes__"))
+            if phase == "prepublication":
+                self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
+            else:
+                self.assertEqual([], self.steps.mock_calls)
+                self.assertFalse(hasattr(original, "__notes__"))
+                self.assertFalse((self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT).exists())
+                self.assertFalse((self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME).exists())
         else:
             held.assert_not_called()
             self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
@@ -219,12 +233,15 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
     def test_pre_hold_transport_failure_disposes_exact_scope(self):
         self.finish_failure("transport")
 
+    def test_world_hold_prepublication_failure_disposes_exact_scope(self):
+        self.finish_failure("prepublication")
+
     def test_uncertain_hold_publication_retains_custody(self):
-        self.finish_failure("hold")
+        self.finish_failure("publication")
 
     def test_actor_join_grant_selection_reaches_the_world_hold(self):
         # The verifier uses this same retained selection, not a second environment lookup.
-        self.finish_failure("hold", include_actor_placement=True)
+        self.finish_failure("publication", include_actor_placement=True)
 
     def stage(self, install):
         with run_installed_smoke.PreOpenCleanup(self.scope) as cleanup:
@@ -257,11 +274,85 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
         self.assertEqual(self.expected_cleanup, self.steps.mock_calls)
         self.assertIn("disposed before World owner hold", original.__notes__[0])
 
+    def test_backing_api_failure_retains_eligibility_and_resumes_same_backing(self):
+        original = ValueError("synthetic staging failure")
+        marker = self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT
+        volume = self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME
+        scope = run_installed_smoke.read_cleanup_record(self.scope.root / "scope.json")
+        expected = {"scope": scope, "eligible": True, "backingClusterUid": self.backing.cluster_uid}
+
+        def unavailable():
+            self.assertEqual(run_installed_smoke.read_cleanup_record(marker), expected)
+            self.assertFalse(volume.exists())
+            raise RuntimeError("synthetic Kubernetes API outage")
+
+        self.steps.check.side_effect = unavailable
+        with self.assertRaises(ValueError) as caught:
+            self.stage(Mock(side_effect=original))
+        self.assertIs(original, caught.exception)
+        self.assertEqual(run_installed_smoke.read_cleanup_record(marker), expected)
+        self.steps.capture.assert_not_called()
+        self.steps.remove.assert_not_called()
+
+        # Resume must reconstruct the same backing, not trust a missing pin.
+        module = ModuleType("kind_native_backing")
+        module.KindBacking = Mock(side_effect=RuntimeError("synthetic retained API still unavailable"))
+        with patch.dict(sys.modules, {module.__name__: module}):
+            with self.assertRaises(RuntimeError):
+                run_installed_smoke.resume_cleanup(self.scope.root)
+            self.steps.capture.assert_not_called()
+            self.steps.remove.assert_not_called()
+            self.assertFalse(volume.exists())
+            with self.assertRaises(FileNotFoundError):
+                run_installed_smoke.verify_cleanup(self.scope.root)
+            module.KindBacking.assert_called_once_with(
+                run_installed_smoke.HERE.parents[3], self.scope.root,
+                cluster=self.scope.name, cluster_uid=self.backing.cluster_uid,
+                namespace_uid=self.scope.namespace_uid, node_uid=self.scope.node_uid,
+                docker_node_id=self.scope.container_id,
+            )
+            module.KindBacking.reset_mock()
+            module.KindBacking.side_effect = RuntimeError("synthetic replacement cluster UID")
+            with self.assertRaises(RuntimeError):
+                run_installed_smoke.resume_cleanup(self.scope.root)
+            self.steps.capture.assert_not_called()
+            self.steps.remove.assert_not_called()
+            module.KindBacking.side_effect = None
+            module.KindBacking.return_value = self.backing
+            module.KindBacking.reset_mock()
+            run_installed_smoke.resume_cleanup(self.scope.root)
+            module.KindBacking.assert_called_once_with(
+                run_installed_smoke.HERE.parents[3], self.scope.root,
+                cluster=self.scope.name, cluster_uid=self.backing.cluster_uid,
+                namespace_uid=self.scope.namespace_uid, node_uid=self.scope.node_uid,
+                docker_node_id=self.scope.container_id,
+            )
+            self.steps.capture.assert_called_once_with(self.owner)
+            self.steps.remove.assert_called_once_with(self.owner, self.volume)
+            self.assertEqual(run_installed_smoke.read_cleanup_record(volume),
+                             {"intent": expected, "volume": self.volume})
+            # Already-pinned disposal replay requires no new live API access.
+            module.KindBacking.reset_mock()
+            run_installed_smoke.resume_cleanup(self.scope.root)
+            module.KindBacking.assert_not_called()
+
+    def test_changed_backing_identity_never_records_eligibility(self):
+        self.backing.cluster = "different-cluster"
+        original = ValueError("synthetic staging failure")
+        with self.assertRaises(ValueError) as caught:
+            self.stage(Mock(side_effect=original))
+        self.assertIs(original, caught.exception)
+        self.assertFalse((self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT).exists())
+        self.steps.check.assert_not_called()
+        self.steps.capture.assert_not_called()
+        self.steps.remove.assert_not_called()
+
     def test_disposal_stops_on_each_refusal_and_retains_the_staging_error(self):
         for count, step in enumerate(("check", "capture", "remove", "verify"), 1):
             with self.subTest(step=step):
                 self.steps.reset_mock()
-                (self.scope.root / "pre-open-cleanup-intent.json").unlink(missing_ok=True)
+                (self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT).unlink(missing_ok=True)
+                (self.scope.root / run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME).unlink(missing_ok=True)
                 original = ValueError("synthetic staging failure")
                 target = getattr(self.steps, step)
                 target.side_effect = RuntimeError("synthetic refusal")
@@ -323,11 +414,14 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         receipt = self.root / run_installed_smoke.PRE_OPEN_CLEANUP_RECEIPT
         scope_record = run_installed_smoke.read_cleanup_record(self.root / "scope.json")
         volume = {"Name": "volume"}
-        expected = {"scope": scope_record, "volume": volume}
+        expected = {"scope": scope_record, "eligible": True}
+        volume_path = self.root / run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME
 
         def failed_delete(owner, pin):
             self.assertEqual((owner, pin), (self.owner, volume))
             self.assertEqual(run_installed_smoke.read_cleanup_record(marker), expected)
+            self.assertEqual(run_installed_smoke.read_cleanup_record(volume_path),
+                             {"intent": expected, "volume": volume})
             raise RuntimeError("synthetic node removed but volume deletion interrupted")
 
         delete_completed_smoke_scope.side_effect = failed_delete
@@ -377,6 +471,113 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         run_installed_smoke.resume_cleanup(self.root)
         delete_completed_smoke_scope.assert_not_called()
         self.assertEqual(self.verify.call_count, 2)
+
+    def test_interruption_before_volume_pin_preserves_exact_cleanup_eligibility(self):
+        from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope
+
+        scope_record = run_installed_smoke.read_cleanup_record(self.root / "scope.json")
+        scope = SimpleNamespace(
+            root=self.root, name=self.owner["cluster"], node=self.owner["node"],
+            container_id=self.owner["containerId"], node_uid=scope_record["nodeUid"],
+            namespace_uid=scope_record["namespaceUid"],
+        )
+        for stopped in (False, True):
+            for interrupted in ("logs", "capture"):
+                with self.subTest(stopped=stopped, interrupted=interrupted):
+                    for name in (
+                        run_installed_smoke.PRE_OPEN_CLEANUP_INTENT, run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME,
+                        run_installed_smoke.PRE_OPEN_CLEANUP_RECEIPT, run_installed_smoke.STOPPED_CLEANUP_INTENT,
+                        run_installed_smoke.STOPPED_CLEANUP_VOLUME, run_installed_smoke.STOPPED_CLEANUP_RECEIPT,
+                        "first-open-terminal-receipt.json",
+                    ):
+                        (self.root / name).unlink(missing_ok=True)
+                    capture_cleanup_volume.reset_mock()
+                    delete_completed_smoke_scope.reset_mock()
+                    self.verify.reset_mock()
+                    if stopped:
+                        opened = {"fixture": scope.name, "operation": "00000000-0000-0000-0000-000000000003",
+                                  "artifactDigest": "sha256:" + "a" * 64, "outcome": "committed"}
+                        run_installed_smoke.publish_cleanup_record(self.root / "first-open-terminal-receipt.json", opened)
+                        intent_path = self.root / run_installed_smoke.STOPPED_CLEANUP_INTENT
+                        pin_path = self.root / run_installed_smoke.STOPPED_CLEANUP_VOLUME
+                        expected = {"scope": scope_record, "firstOpen": opened, "eligible": True}
+                    else:
+                        intent_path = self.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT
+                        pin_path = self.root / run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME
+                        expected = {"scope": scope_record, "eligible": True}
+
+                    def stop_after_eligibility(*_args, intent_path=intent_path, expected=expected, pin_path=pin_path):
+                        self.assertEqual(run_installed_smoke.read_cleanup_record(intent_path), expected)
+                        self.assertFalse(pin_path.exists())
+                        raise SystemExit(143)
+
+                    capture_cleanup_volume.side_effect = stop_after_eligibility if interrupted == "capture" else None
+                    try:
+                        with (
+                            patch.object(run_installed_smoke, "retain_pre_open_logs",
+                                         side_effect=stop_after_eligibility if interrupted == "logs" else None),
+                            self.assertRaises(SystemExit),
+                        ):
+                            if stopped:
+                                run_installed_smoke.dispose_stopped_run(scope, RuntimeError("PLAY stopped"))
+                            else:
+                                self.fail_before_open()
+                    finally:
+                        capture_cleanup_volume.side_effect = None
+                    self.assertEqual(run_installed_smoke.read_cleanup_record(intent_path), expected)
+                    self.assertFalse(pin_path.exists())
+                    delete_completed_smoke_scope.assert_not_called()
+                    capture_cleanup_volume.reset_mock()
+                    with self.assertRaises(FileNotFoundError):
+                        run_installed_smoke.verify_cleanup(self.root)
+                    capture_cleanup_volume.assert_not_called()
+                    self.verify.assert_not_called()
+
+                    # Missing/conflicting native node is never disposal evidence.
+                    capture_cleanup_volume.side_effect = RuntimeError("native node absent or changed")
+                    with self.assertRaises(RuntimeError):
+                        run_installed_smoke.resume_cleanup(self.root)
+                    self.assertFalse(pin_path.exists())
+                    delete_completed_smoke_scope.assert_not_called()
+                    capture_cleanup_volume.side_effect = None
+                    capture_cleanup_volume.reset_mock()
+                    run_installed_smoke.resume_cleanup(self.root)
+                    capture_cleanup_volume.assert_called_once_with(self.owner)
+                    delete_completed_smoke_scope.assert_called_once_with(self.owner, {"Name": "volume"})
+                    self.assertEqual(run_installed_smoke.read_cleanup_record(pin_path),
+                                     {"intent": expected, "volume": {"Name": "volume"}})
+                    run_installed_smoke.verify_cleanup(self.root)
+
+    def test_pre_open_volume_pin_must_match_exact_eligibility(self):
+        from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope
+
+        retained = run_installed_smoke.read_cleanup_record(self.root / "scope.json")
+        intent = {"scope": retained, "eligible": True}
+        run_installed_smoke.publish_cleanup_record(self.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT, intent)
+        run_installed_smoke.publish_cleanup_record(
+            self.root / run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME,
+            {"intent": {"scope": {**retained, "namespaceUid": "00000000-0000-0000-0000-000000000003"},
+                        "eligible": True}, "volume": {"Name": "volume"}},
+        )
+        for operation in (run_installed_smoke.resume_cleanup, run_installed_smoke.verify_cleanup):
+            with self.assertRaisesRegex(ValueError, "differs from its exact eligibility"):
+                operation(self.root)
+        capture_cleanup_volume.assert_not_called()
+        delete_completed_smoke_scope.assert_not_called()
+        self.verify.assert_not_called()
+
+    def test_legacy_already_pinned_pre_open_intent_remains_resumable(self):
+        from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope
+
+        retained = run_installed_smoke.read_cleanup_record(self.root / "scope.json")
+        run_installed_smoke.publish_cleanup_record(
+            self.root / run_installed_smoke.PRE_OPEN_CLEANUP_INTENT,
+            {"scope": retained, "volume": {"Name": "volume"}},
+        )
+        run_installed_smoke.resume_cleanup(self.root)
+        capture_cleanup_volume.assert_not_called()
+        delete_completed_smoke_scope.assert_called_once_with(self.owner, {"Name": "volume"})
+        run_installed_smoke.verify_cleanup(self.root)
 
     def test_a_fixture_still_present_fails_verification(self):
         self.fail_before_open()
@@ -463,11 +664,14 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
         marker = self.root / "stopped-cleanup-intent.json"
         receipt = self.root / run_installed_smoke.STOPPED_CLEANUP_RECEIPT
         volume = {"Name": "volume"}
-        expected = {"owner": self.owner, "volume": volume, "firstOpen": opened}
+        expected = {"scope": scope_record, "firstOpen": opened, "eligible": True}
+        volume_path = self.root / run_installed_smoke.STOPPED_CLEANUP_VOLUME
 
         def failed_delete(owner, pin):
             self.assertEqual((owner, pin), (self.owner, volume))
             self.assertEqual(run_installed_smoke.read_cleanup_record(marker), expected)
+            self.assertEqual(run_installed_smoke.read_cleanup_record(volume_path),
+                             {"intent": expected, "volume": volume})
             raise RuntimeError("synthetic node removed but volume deletion interrupted")
 
         original = RuntimeError("PLAY stopped")

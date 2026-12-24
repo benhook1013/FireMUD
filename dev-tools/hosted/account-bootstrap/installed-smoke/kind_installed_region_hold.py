@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
@@ -270,7 +271,7 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
     def run_bound():
         try:
             bounded_serve()
-        except (OSError, RuntimeError, ValueError) as failure:
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as failure:
             failures.append(failure)
 
     worker = Thread(target=run_bound, name="installed-region-owner", daemon=True)

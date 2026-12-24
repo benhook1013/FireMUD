@@ -659,8 +659,10 @@ def retain_pre_open_logs(scope, *, budget_seconds=60):
 
 PRE_OPEN_CLEANUP_RECEIPT = "pre-open-cleanup-receipt.json"
 PRE_OPEN_CLEANUP_INTENT = "pre-open-cleanup-intent.json"
+PRE_OPEN_CLEANUP_VOLUME = "pre-open-cleanup-volume.json"
 STOPPED_CLEANUP_RECEIPT = "stopped-cleanup-receipt.json"
 STOPPED_CLEANUP_INTENT = "stopped-cleanup-intent.json"
+STOPPED_CLEANUP_VOLUME = "stopped-cleanup-volume.json"
 
 
 def dispose_stopped_run(scope, failure):
@@ -669,22 +671,20 @@ def dispose_stopped_run(scope, failure):
     Nothing can terminate it once the hold has ended, so keeping the cluster only leaks it.
     The record proves disposal, never an authenticated termination.
     """
-    from kind_smoke_scope import capture_cleanup_volume
-
-    try:
-        retain_pre_open_logs(scope)
-    except Exception as log_error:  # noqa: BLE001 - missing logs must not leave the cluster running
-        failure.add_note(f"Stopped run Pod logs could not be fully retained ({type(log_error).__name__}).")
     try:
         owner = {"cluster": scope.name, "node": scope.node, "containerId": scope.container_id}
         opened, retained_scope = stopped_cleanup_context(scope.root, owner)
         if (retained_scope["nodeUid"] != scope.node_uid
                 or retained_scope["namespaceUid"] != scope.namespace_uid):
             raise ValueError("Stopped cleanup differs from the live runner scope")
-        volume = capture_cleanup_volume(owner)
         publish_cleanup_record(
-            scope.root / STOPPED_CLEANUP_INTENT, {"owner": owner, "volume": volume, "firstOpen": opened},
+            scope.root / STOPPED_CLEANUP_INTENT,
+            {"scope": retained_scope, "firstOpen": opened, "eligible": True},
         )
+        try:
+            retain_pre_open_logs(scope)
+        except Exception as log_error:  # noqa: BLE001 - missing logs must not leave the cluster running
+            failure.add_note(f"Stopped run Pod logs could not be fully retained ({type(log_error).__name__}).")
         complete_stopped_cleanup(scope.root)
     except Exception as cleanup_error:  # noqa: BLE001 - retain the original qualification failure
         failure.add_note(f"Stopped run fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
@@ -712,25 +712,25 @@ class PreOpenCleanup:
         if failure is None or self.handed_off:
             return
         try:
-            retain_pre_open_logs(self.scope)
-        except Exception as log_error:  # noqa: BLE001 - missing logs must not leave the cluster running
-            failure.add_note(f"Pre-OPEN Pod logs could not be fully retained ({type(log_error).__name__}).")
-        try:
-            from kind_smoke_scope import capture_cleanup_volume
-
-            if self.backing is not None:
-                self.backing.check_scope()
             owner = {"cluster": self.scope.name, "node": self.scope.node, "containerId": self.scope.container_id}
             retained_scope = pre_open_cleanup_context(self.scope.root, owner)
             if (retained_scope["nodeUid"] != self.scope.node_uid
                     or retained_scope["namespaceUid"] != self.scope.namespace_uid):
                 raise ValueError("Pre-OPEN cleanup differs from the live runner scope")
-            # If backing construction failed, the returned scope still pins the
-            # native node. Capture independently checks that exact node and volume.
-            volume = capture_cleanup_volume(owner)
-            publish_cleanup_record(self.scope.root / PRE_OPEN_CLEANUP_INTENT,
-                                   {"scope": retained_scope, "volume": volume})
-            complete_pre_open_cleanup(self.scope.root)
+            intent = {"scope": retained_scope, "eligible": True}
+            if self.backing is not None:
+                # Retain the original backing identity without a live API read.
+                intent["backingClusterUid"] = pre_open_backing_cluster_uid(
+                    self.backing, self.scope.root, retained_scope,
+                )
+            # Eligibility is known only here, before handoff. Seal it before
+            # interruptible diagnostics, scope reads or volume observation.
+            publish_cleanup_record(self.scope.root / PRE_OPEN_CLEANUP_INTENT, intent)
+            try:
+                retain_pre_open_logs(self.scope)
+            except Exception as log_error:  # noqa: BLE001 - missing logs must not leave the cluster running
+                failure.add_note(f"Pre-OPEN Pod logs could not be fully retained ({type(log_error).__name__}).")
+            complete_pre_open_cleanup(self.scope.root, live_backing=self.backing)
         except Exception as cleanup_error:  # noqa: BLE001 - retain the original qualification failure
             failure.add_note(f"Pre-OPEN fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
         else:
@@ -1021,10 +1021,10 @@ def finish_installed_smoke(
                     return prove_held_clients(scope, gateway, proxy, gs)
                 return prove_held_clients(scope, gateway, proxy, gs, serve_initial_account, serve_final_region)
 
-            cleanup.handoff()
             hold_installed_world(
                 repo,
                 root,
+                before_publication=cleanup.handoff,
                 coordination_endpoint=coordination,
                 coordinate=bind_coordination,
                 held_login_storage=True,
@@ -1307,21 +1307,90 @@ def pre_open_cleanup_context(root, owner):
     return scope
 
 
-def read_pre_open_cleanup_intent(root):
+def unfinished_cleanup_volume(root, intent, owner, pin_name, receipt_name, *, capture_missing):
+    """A durable eligibility record permits observing only the still-present exact native node."""
+    path = root / pin_name
+    if "volume" in intent:
+        # Older fully pinned intents remain valid and immutable.
+        if os.path.lexists(path):
+            raise ValueError("Unfinished cleanup has conflicting volume pins")
+        return intent["volume"]
+    if capture_missing and not os.path.lexists(path):
+        if os.path.lexists(root / receipt_name):
+            raise ValueError("Unfinished cleanup receipt has no retained volume pin")
+        from kind_smoke_scope import capture_cleanup_volume
+
+        # This requires the original immutable container ID/name/cluster and
+        # its sole anonymous volume. An absent node or replacement refuses.
+        volume = capture_cleanup_volume(owner)
+        publish_cleanup_record(path, {"intent": intent, "volume": volume})
+    pin = read_cleanup_record(path)
+    if not isinstance(pin, dict) or set(pin) != {"intent", "volume"} or pin["intent"] != intent:
+        raise ValueError("Unfinished cleanup volume pin differs from its exact eligibility")
+    return pin["volume"]
+
+
+def require_pre_open_backing_uid(scope, cluster_uid):
+    if (not isinstance(cluster_uid, str) or str(UUID(cluster_uid)) != cluster_uid
+            or not UUID(cluster_uid).int or cluster_uid in (scope["nodeUid"], scope["namespaceUid"])):
+        raise ValueError("Pre-OPEN cleanup lacks the exact retained backing cluster UID")
+    return cluster_uid
+
+
+def pre_open_backing_cluster_uid(backing, root, scope):
+    if (backing.artifacts != root or backing.cluster != scope["cluster"]
+            or backing.node != scope["node"] or backing.docker_node_id != scope["containerId"]
+            or backing.node_uid != scope["nodeUid"] or backing.namespace_uid != scope["namespaceUid"]):
+        raise ValueError("Pre-OPEN cleanup backing differs from the retained run scope")
+    return require_pre_open_backing_uid(scope, backing.cluster_uid)
+
+
+def require_pre_open_live_backing(root, scope, cluster_uid, live_backing):
+    if live_backing is None:
+        # Its constructor rechecks the exact Docker node, original private
+        # kubeconfig and all retained Kubernetes UIDs. Only reads, no install.
+        from kind_native_backing import KindBacking
+
+        KindBacking(
+            HERE.parents[3], root, cluster=scope["cluster"], cluster_uid=cluster_uid,
+            namespace_uid=scope["namespaceUid"], node_uid=scope["nodeUid"],
+            docker_node_id=scope["containerId"],
+        )
+        return
+    if pre_open_backing_cluster_uid(live_backing, root, scope) != cluster_uid:
+        raise ValueError("Pre-OPEN cleanup backing cluster changed")
+    live_backing.check_scope()
+
+
+def read_pre_open_cleanup_intent(root, *, capture_missing=False, live_backing=None):
     intent = read_cleanup_record(root / PRE_OPEN_CLEANUP_INTENT)
-    if not isinstance(intent, dict) or set(intent) != {"scope", "volume"} or not isinstance(intent["scope"], dict):
+    if (not isinstance(intent, dict) or not isinstance(intent.get("scope"), dict)
+            or (set(intent) != {"scope", "volume"}
+                and not (set(intent) in ({"scope", "eligible"}, {"scope", "eligible", "backingClusterUid"})
+                         and intent["eligible"] is True))):
         raise ValueError("Pre-OPEN cleanup intent is not an exact retained disposal")
     owner = {key: intent["scope"].get(key) for key in ("cluster", "node", "containerId")}
-    if intent["scope"] != pre_open_cleanup_context(root, owner):
+    scope = pre_open_cleanup_context(root, owner)
+    if intent["scope"] != scope:
         raise ValueError("Pre-OPEN cleanup differs from its retained run scope")
-    return owner, intent["volume"]
+    if "backingClusterUid" in intent:
+        cluster_uid = require_pre_open_backing_uid(scope, intent["backingClusterUid"])
+        if capture_missing and not os.path.lexists(root / PRE_OPEN_CLEANUP_VOLUME):
+            # Check before the first volume pin. An interrupted deletion with
+            # a retained pin must remain resumable even if the node is gone.
+            if os.path.lexists(root / PRE_OPEN_CLEANUP_RECEIPT):
+                raise ValueError("Unfinished cleanup receipt has no retained volume pin")
+            require_pre_open_live_backing(root, scope, cluster_uid, live_backing)
+    volume = unfinished_cleanup_volume(
+        root, intent, owner, PRE_OPEN_CLEANUP_VOLUME, PRE_OPEN_CLEANUP_RECEIPT, capture_missing=capture_missing,
+    )
+    return owner, volume
 
-
-def complete_pre_open_cleanup(root):
+def complete_pre_open_cleanup(root, *, live_backing=None):
     """Resume only an intent published by the runner before the World handoff."""
     from kind_smoke_scope import delete_completed_smoke_scope, verify_smoke_scope_disposed
 
-    owner, volume = read_pre_open_cleanup_intent(root)
+    owner, volume = read_pre_open_cleanup_intent(root, capture_missing=True, live_backing=live_backing)
     path = root / PRE_OPEN_CLEANUP_RECEIPT
     receipt = {"owner": owner, "volume": volume, "disposed": True}
     if os.path.lexists(path):
@@ -1357,22 +1426,28 @@ def stopped_cleanup_context(root, owner):
     return opened, scope
 
 
-def read_stopped_cleanup_intent(root):
+def read_stopped_cleanup_intent(root, *, capture_missing=False):
     intent = read_cleanup_record(root / STOPPED_CLEANUP_INTENT)
-    if not isinstance(intent, dict) or set(intent) != {"owner", "volume", "firstOpen"}:
+    if isinstance(intent, dict) and set(intent) == {"owner", "volume", "firstOpen"}:
+        owner = intent["owner"]
+    elif (isinstance(intent, dict) and set(intent) == {"scope", "firstOpen", "eligible"}
+          and intent["eligible"] is True and isinstance(intent["scope"], dict)):
+        owner = {key: intent["scope"].get(key) for key in ("cluster", "node", "containerId")}
+    else:
         raise ValueError("Stopped cleanup intent is not an exact retained disposal")
-    owner = intent["owner"]
-    opened, _ = stopped_cleanup_context(root, owner)
-    if intent["firstOpen"] != opened:
+    opened, retained_scope = stopped_cleanup_context(root, owner)
+    if intent["firstOpen"] != opened or ("scope" in intent and intent["scope"] != retained_scope):
         raise ValueError("Stopped cleanup intent differs from its original first OPEN")
-    return intent
-
+    volume = unfinished_cleanup_volume(
+        root, intent, owner, STOPPED_CLEANUP_VOLUME, STOPPED_CLEANUP_RECEIPT, capture_missing=capture_missing,
+    )
+    return {"owner": owner, "volume": volume, "firstOpen": opened}
 
 def complete_stopped_cleanup(root):
-    """Only resume a durable stopped-run disposal, without inferring a missing volume pin."""
+    """Only resume durable stopped-run eligibility and an independently pinned native volume."""
     from kind_smoke_scope import delete_completed_smoke_scope, verify_smoke_scope_disposed
 
-    intent = read_stopped_cleanup_intent(root)
+    intent = read_stopped_cleanup_intent(root, capture_missing=True)
     owner = intent["owner"]
     receipt = {"owner": owner, "volume": intent["volume"], "disposed": True}
     path = root / STOPPED_CLEANUP_RECEIPT
