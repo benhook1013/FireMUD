@@ -344,6 +344,41 @@ class ClusterCommandTest(unittest.TestCase):
         self.assertTrue(self.calls[1][1].startswith("admin-password\n"))
 
 
+class LockedSessionTest(unittest.TestCase):
+    """The advisory lock's session stays open for the whole change. The program stands in for kubectl and psql."""
+
+    def cluster(self, answers):
+        folder = private_temporary(self)
+        program = folder / "kubectl"
+        program.write_text(f"#!/bin/sh\nread -r password\nwhile read -r line; do echo \"$line\" >> {folder}/log\n"
+                           f"case \"$line\" in {answers} esac; done; echo closed >> {folder}/log\n")
+        program.chmod(0o700)
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.kube, cluster.administrator = [str(program)], lambda: "admin-password"
+        return cluster, folder / "log"
+
+    def test_the_lock_is_held_until_the_change_is_done(self):
+        cluster, log = self.cluster("\"SELECT 'held';\") echo held;; \"SELECT 'still held';\") echo still held;;")
+        with cluster.locked_session("account_service", "lock/sha256:1"):
+            self.assertIn("pg_advisory_lock(hashtextextended('lock/sha256:1', 0))", log.read_text())
+            self.assertNotIn("closed", log.read_text())
+        self.assertIn("closed", log.read_text())
+        self.assertNotIn("admin-password", log.read_text())
+
+    def test_no_lock_means_no_change(self):
+        cluster, _ = self.cluster("*lock\\(*) exit 3;;")
+        with (
+            self.assertRaisesRegex(RuntimeError, "still using Coordination Redis"),
+            cluster.locked_session("account_service", "lock"),
+        ):
+            self.fail("changed without the lock")
+
+    def test_a_lost_session_is_not_a_success(self):
+        cluster, _ = self.cluster("\"SELECT 'held';\") echo held; exit 3;;")
+        with self.assertRaises((RuntimeError, OSError)), cluster.locked_session("account_service", "lock"):
+            time.sleep(0.3)
+
+
 class FakeOperators:
     """World's registration owner in memory."""
 
@@ -1484,11 +1519,12 @@ class ProtectedFilesTest(unittest.TestCase):
 class OverlayAgainstSourcesTest(unittest.TestCase):
     """Every setting, mount and port of the overlay must be one that the Java sources really read."""
 
-    # Agreed with lanes whose code is not merged here yet. Remove a name when its test says so.
+    # Agreed with lanes whose code is not merged here yet. Remove each name once its lane is.
     waiting: ClassVar = {
         **{f"/run/firemud/first-walk/{name}": "account" for name in (
             "account-abuse-cache", "account-abuse-hmac", "creator-terms", "request-digest", "start-session-fingerprint",
             "start-session-keyring")},
+        "FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED": "account",
         **{f"FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_{name}": "account" for name in ("ENABLED", "POD_IP", "POD_UID")},
         **dict.fromkeys(("17614", "17632", "17651"), "look"), **dict.fromkeys(("17631", "17672", "17673"), "admission"),
     }
@@ -1535,6 +1571,7 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
         used = {row["name"] for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES
                 for row in item["spec"]["template"]["spec"]["containers"][0].get("env", ())
                 if not row["name"].startswith(("SPRING_", "MANAGEMENT_"))}  # Spring's own.
+        used.add("FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED")  # Set by the signer step alone.
         self.settle({name for name in used if name not in self.settings and not name.startswith(self.prefixes)
                      and not any(name.startswith(start) and name.removeprefix(start) in self.ends
                                  for start in self.starts)}, "Settings")

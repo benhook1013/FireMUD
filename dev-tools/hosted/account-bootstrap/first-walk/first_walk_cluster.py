@@ -5,7 +5,7 @@ import os
 import re
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import first_walk_layout as layout
 from kind_native_backing import require, run, uid, write_private
@@ -196,7 +196,8 @@ class FirstWalkCluster:
             require(any(line.strip() == "still held" for line in session.stdout),
                     "The database session ended before the change was finished; run the same command again")
         finally:
-            session.stdin.close()
+            with suppress(OSError):  # It ended first; the checks above already said so.
+                session.stdin.close()
             session.wait(timeout=30)
             session.stdout.close()
 
