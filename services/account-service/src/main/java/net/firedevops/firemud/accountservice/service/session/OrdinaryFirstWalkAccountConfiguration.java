@@ -124,7 +124,7 @@ class OrdinaryFirstWalkAccountConfiguration {
         AccountStartSessionOperatorAuthorizationService.class);
     owners.values().removeIf(type -> beans.getBeanNamesForType(type, true, false).length == 1);
     if (!owners.isEmpty()) {
-      throw FirstWalkWorkload.refused("Account has no " + String.join(", no ", owners.keySet()));
+      throw FirstWalkWorkload.refused("Account is missing " + String.join(", ", owners.keySet()));
     }
   }
 
