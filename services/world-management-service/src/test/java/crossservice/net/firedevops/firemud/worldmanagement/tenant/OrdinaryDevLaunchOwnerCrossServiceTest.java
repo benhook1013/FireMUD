@@ -308,6 +308,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
       var launched = launch.owner().launch(launch.claim, launch.request);
       launch.assertCommitted(launched);
       launch.restartGameSession();
+      launch.issuer.settleFirstWalkLaunch(launched);
       var target = launch.currentTarget();
       assertThat(target.canonicalGameInstanceId()).isEqualTo(launched.gameInstanceId());
       assertThat(target.pointerVersion()).isEqualTo(1L);

@@ -32,6 +32,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.crypto.spec.SecretKeySpec;
+import com.google.protobuf.ByteString;
+import net.firedevops.firemud.account.v1.SettleFirstWalkLaunchRequest;
+import net.firedevops.firemud.account.v1.SettleFirstWalkLaunchResponse;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.account.v1.AuthorizeFirstWalkLaunchRequest;
 import net.firedevops.firemud.account.v1.AuthorizeFirstWalkLaunchResponse;
 import net.firedevops.firemud.accountservice.client.StartSessionReservationEvidenceClient;
@@ -374,6 +378,48 @@ public final class AccountOriginalStartSessionAuthorizationProofFixture {
     assertThat(redemption.replay()).isFalse();
     ownerAttemptLifecycle.attachAccountRedemptionProjection(owner, tuple);
     return tuple;
+  }
+
+  /** Settles the held launch with Game Session's own receipt, as the launch operator does last. */
+  public synchronized void settleFirstWalkLaunch(OrdinaryFirstWalkLaunchResult launched) {
+    var receipt =
+        ReadFirstWalkLaunchReceiptResponse.newBuilder()
+            .setSchemaVersion(1)
+            .setOperatorOperationId(launched.operatorOperationId().toString())
+            .setCanonicalLaunchReceipt(ByteString.copyFrom(launched.canonicalBytes()))
+            .build();
+    var settled = new AtomicReference<SettleFirstWalkLaunchResponse>();
+    var refused = new AtomicReference<Throwable>();
+    withPeer(
+        gameSessionPeerUri,
+        () -> {
+          new AccountFirstWalkLaunchAuthorizationGrpcService(
+                  launchAuthority(30_000L, () -> receipt),
+                  authorizationService,
+                  accountSources.terms)
+              .settleFirstWalkLaunch(
+                  SettleFirstWalkLaunchRequest.newBuilder()
+                      .setSchemaVersion(1)
+                      .setOperatorOperationId(launched.operatorOperationId().toString())
+                      .build(),
+                  new StreamObserver<>() {
+                    @Override
+                    public void onNext(SettleFirstWalkLaunchResponse next) {
+                      settled.set(next);
+                    }
+
+                    @Override
+                    public void onError(Throwable failure) {
+                      refused.set(failure);
+                    }
+
+                    @Override
+                    public void onCompleted() {}
+                  });
+          return null;
+        });
+    assertThat(refused.get()).isNull();
+    assertThat(settled.get().getReceiptDigest()).isEqualTo(launched.digest());
   }
 
   /** The real creator custody; only Game Session's launch receipt is supplied by the test. */
