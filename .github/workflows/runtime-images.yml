@@ -2298,7 +2298,8 @@ jobs:
                     ( -f "$cleanup_root/first-open-terminal-receipt.json" &&
                       -f "$cleanup_root/first-open-termination-receipt.json" &&
                       -f "$cleanup_root/entity-actor-state-intent.json" ) ) ]] ||
-               [[ -f "$cleanup_root/stopped-cleanup-intent.json" && ! -e "$cleanup_root/stopped-cleanup-receipt.json" ]]; then
+               [[ -f "$cleanup_root/stopped-cleanup-intent.json" && ! -e "$cleanup_root/stopped-cleanup-receipt.json" ]] ||
+               [[ -f "$cleanup_root/pre-open-cleanup-intent.json" && ! -e "$cleanup_root/pre-open-cleanup-receipt.json" ]]; then
               # The runner rechecks the original private scope and owner proofs;
               # file presence here only selects the bounded recovery entry point.
               python3 dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
