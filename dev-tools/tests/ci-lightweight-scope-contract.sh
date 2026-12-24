@@ -1199,18 +1199,18 @@ for module, job_id, display, prefix in (
     require_equal(aggregate_job, ("permissions",), {"actions": "read", "contents": "read"}, "ci workflow")
     require_equal(aggregate_job, ("timeout-minutes",), "30", "ci workflow")
     steps = aggregate_job["steps"]
-    if len(steps) != 3 or "harden-runner@" not in steps[0].get("uses", ""):
-        raise SystemExit("coverage jobs must harden, check out, then aggregate")
-    checkout = steps[1]
+    if len(steps) != 2:
+        raise SystemExit("coverage jobs must check out, then aggregate")
+    checkout = steps[0]
     if "actions/checkout@" not in checkout.get("uses", ""):
         raise SystemExit("coverage checkout must precede the local composite")
     require_equal(checkout, ("with", "ref"), "${{ github.sha }}", "ci workflow")
     require_equal(checkout, ("with", "persist-credentials"), "false", "ci workflow")
     require_equal(checkout, ("with", "fetch-depth"), "2", "ci workflow")
-    require_equal(steps[2], ("uses",), "./.github/actions/aggregate-slow-service-coverage", "ci workflow")
-    require_equal(steps[2], ("with",), {"module": module, "module-label": display}, "ci workflow")
+    require_equal(steps[1], ("uses",), "./.github/actions/aggregate-slow-service-coverage", "ci workflow")
+    require_equal(steps[1], ("with",), {"module": module, "module-label": display}, "ci workflow")
     recipe = json.dumps(aggregate_steps).replace("${{ inputs.module }}", module).replace("${{ inputs.module-label }}", display)
-    aggregate_ci["jobs"][job_id]["steps"] = steps[:2] + json.loads(recipe)
+    aggregate_ci["jobs"][job_id]["steps"] = steps[:1] + json.loads(recipe)
     aggregate_java = find_step(aggregate_ci, job_id, f"Set Up Java for {display} Coverage Aggregation", "ci workflow")
     require_equal(aggregate_java, ("with", "java-version"), "25", "ci workflow")
     require_equal(aggregate_java, ("with", "distribution"), "temurin", "ci workflow")

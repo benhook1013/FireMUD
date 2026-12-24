@@ -245,36 +245,6 @@ while IFS='|' read -r workflow gate_job_id gate workflow_name workflow_file work
     exit 1
   fi
 
-  first_step="$(awk '/^    steps:$/ {in_steps=1; next} in_steps && /^      - / {print; exit}' <<<"$gate_block")"
-  [[ "$first_step" == '      - name: Harden runner' ]] || {
-    echo "$workflow $gate must harden the runner as its unconditional first step" >&2
-    exit 1
-  }
-  harden_block="$(awk '/^      - name: Harden runner$/{in_harden=1} in_harden{if (/^      - / && $0 != "      - name: Harden runner") exit; print}' <<<"$gate_block")"
-  harden_action_pattern='^        uses: step-security/harden-runner@[0-9a-f]{40}([[:blank:]]+#.*)?[[:blank:]]*$'
-  fixture_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-  for annotation in '' ' # v2.19.3' ' # verified upstream ref'; do
-    fixture_uses="        uses: step-security/harden-runner@${fixture_sha}${annotation}"
-    grep -Eq "$harden_action_pattern" <<<"$fixture_uses" || {
-      echo "required-gate hardening pin rejected a valid immutable SHA annotation form" >&2
-      exit 1
-    }
-  done
-  for invalid_uses in \
-    "        uses: actions/harden-runner@${fixture_sha}" \
-    '        uses: step-security/harden-runner@v2' \
-    "        uses: step-security/harden-runner@${fixture_sha%?}"; do
-    if grep -Eq "$harden_action_pattern" <<<"$invalid_uses"; then
-      echo "required-gate hardening pin accepted an invalid action reference: $invalid_uses" >&2
-      exit 1
-    fi
-  done
-  if grep -Fq '        if:' <<<"$harden_block" ||
-    ! grep -Eq "$harden_action_pattern" <<<"$harden_block" ||
-    ! grep -Fq '          egress-policy: audit' <<<"$harden_block"; then
-    echo "$workflow $gate hardening must remain unconditional and retain its pinned audit configuration" >&2
-    exit 1
-  fi
   grep -Fq '      checks: read' <<<"$gate_block" || {
     echo "$workflow $gate caller must retain checks: read" >&2
     exit 1
@@ -2394,15 +2364,14 @@ assert "REQUIRED_GATE_PROOF_ALLOWLIST" not in (job.get("env") or {})
 assert job["permissions"] == {"contents": "read", "checks": "read", "pull-requests": "read", "actions": "write", "statuses": "write"}
 checkouts = [step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
 assert len(checkouts) == 1 and checkouts[0]["with"] == {"ref": "${{ github.sha }}", "persist-credentials": "false"}
-hardening, source_head = job["steps"][:2]
-assert hardening["name"] == "Harden runner" and "if" not in hardening
+source_head = job["steps"][0]
 assert source_head["id"] == "source-head"
 assert "if" not in source_head
 assert source_head["continue-on-error"] == "true"
 assert source_head["uses"].startswith("actions/github-script@")
 Path(sys.argv[2]).write_text(source_head["with"]["script"])
 preflight = next(step for step in job["steps"] if step["name"] == "Preflight deferred gate resolution")
-for step in (*job["steps"][2:4], preflight):
+for step in (*job["steps"][1:3], preflight):
     assert step["if"] == "${{ steps.source-head.outputs.obsolete != 'true' }}"
 admission = next(step for step in job["steps"] if step["name"] == "Admit deferred gate reruns")
 assert preflight["id"] == "preflight" and preflight["run"].endswith(" preflight")

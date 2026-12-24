@@ -858,6 +858,90 @@ class CaptureTests(unittest.TestCase):
                                'world-management-service'], cwd=self.root,
                               capture_output=True, text=True, check=False)
 
+    def test_partition_preparation_failure_uses_the_same_manifest_collector(self):
+        modules = ("account-service", "game-session-service", "world-management-service")
+        for module in modules:
+            for scenario, prepare_exit, check_exit, plan_exit, prepare_text, check_text, expected in (
+                ("prepare-compile", 17, 0, 0, "compile", "", 17),
+                ("prepare-noncompile", 19, 0, 0, "test", "", 19),
+                ("prepare-cancel", 143, 0, 0, "compile", "", 143),
+                ("prepare-fallback", 23, 0, 0, "compile", "", 23),
+                ("plan-failure", 0, 0, 21, "compile", "", 21),
+                ("check-test", 0, 7, 0, "compile", "test", 7),
+                ("check-compile", 0, 17, 0, "", "compile", 17),
+                ("success", 0, 0, 0, "", "", 0),
+            ):
+                with self.subTest(module=module, scenario=scenario):
+                    root = self.root / f"{module}-{scenario}"
+                    root.mkdir()
+                    for relative in (
+                        ".github/scripts/run-gradle-module-checks.sh",
+                        "dev-tools/validation/run-gradle-with-dependency-recovery.sh",
+                        "dev-tools/validation/collect-gradle-compile-failure.py",
+                    ):
+                        destination = root / relative
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(ROOT / relative, destination)
+                    planner = root / "dev-tools/validation/slow_service_ci_test_partition.py"
+                    planner.write_text(
+                        "from pathlib import Path\n"
+                        "Path('calls').open('a').write('plan\\n')\n"
+                        f"raise SystemExit({plan_exit})\n"
+                    )
+                    (root / "dev-tools/validation/run-locked-gradle.sh").write_text(
+                        '#!/bin/bash\nexec "$(dirname "$0")/../../gradlew" "$@"\n'
+                    )
+                    def marker(kind):
+                        if kind == "compile":
+                            return f"echo '> Task :{module}:compileTestJava FAILED'\n"
+                        if kind == "test":
+                            return f"echo '> Task :{module}:test FAILED'\n"
+                        return ""
+                    gradlew = root / "gradlew"
+                    gradlew.write_text(
+                        "#!/bin/bash\n"
+                        'if [[ "$*" == *firemudCompileFailureFacts* ]]; then\n'
+                        "  echo diagnostic >> calls\n"
+                        "  echo 'FIREMUD_COMPILE_FACTS={}'\n"
+                        "  exit 0\nfi\n"
+                        'if [[ "$*" == *testClasses* ]]; then\n'
+                        "  echo prepare >> calls\n"
+                        + marker(prepare_text) + f"exit {prepare_exit}\nfi\n"
+                        "echo check >> calls\n" + marker(check_text) + f"exit {check_exit}\n"
+                    )
+                    gradlew.chmod(0o755)
+                    env = os.environ.copy()
+                    if scenario == "prepare-fallback":
+                        bin_dir = root / "bin"
+                        bin_dir.mkdir()
+                        mktemp = bin_dir / "mktemp"
+                        mktemp.write_text(
+                            '#!/bin/bash\n'
+                            '[[ "$*" != *firemud-module-prepare* ]] || exit 1\n'
+                            f'exec "{shutil.which("mktemp")}" "$@"\n'
+                        )
+                        mktemp.chmod(0o755)
+                        env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+                    result = subprocess.run(
+                        ["bash", ".github/scripts/run-gradle-module-checks.sh", module, "2"],
+                        cwd=root, env=env, text=True, capture_output=True, timeout=15, check=False,
+                    )
+                    self.assertEqual(expected, result.returncode, result.stderr)
+                    manifest = root / f"build/reports/compile-failure/{module}/manifest.json"
+                    wants_manifest = scenario in {"prepare-compile", "check-compile"}
+                    self.assertEqual(wants_manifest, manifest.exists(), result.stdout)
+                    calls = ["prepare"]
+                    if prepare_exit == 0:
+                        calls.append("plan")
+                        if plan_exit == 0:
+                            calls.append("check")
+                    if wants_manifest:
+                        calls.append("diagnostic")
+                        evidence = json.loads(manifest.read_text())
+                        self.assertEqual(expected, evidence["check_exit"])
+                        self.assertEqual([f":{module}:compileTestJava"], evidence["failed_tasks"])
+                    self.assertEqual(calls, (root / "calls").read_text().splitlines())
+
     def test_success_does_not_collect(self):
         result = self.fixture_wrapper(0)
         self.assertEqual(0, result.returncode)
