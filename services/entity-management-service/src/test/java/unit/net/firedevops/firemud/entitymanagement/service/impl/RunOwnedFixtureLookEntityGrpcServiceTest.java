@@ -363,10 +363,12 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
     assertThat(accepted.failure).isNull();
     assertThat(accepted.completed).isTrue();
     assertThat(accepted.response).isNotNull();
-    var actual = ReadPreseededActorAssignmentReceiptResponse.parseFrom(
-        accepted.response.getCanonicalReceipt());
-    var expected = ReadPreseededActorAssignmentReceiptRequest.parseFrom(
-        committed.wire().getCanonicalReceiptSelector());
+    var actual =
+        ReadPreseededActorAssignmentReceiptResponse.parseFrom(
+            accepted.response.getCanonicalReceipt());
+    var expected =
+        ReadPreseededActorAssignmentReceiptRequest.parseFrom(
+            committed.wire().getCanonicalReceiptSelector());
     assertThat(actual.toByteString()).isEqualTo(accepted.response.getCanonicalReceipt());
     assertThat(actual.getSchemaVersion()).isEqualTo(2);
     assertThat(actual.getPlacementOperationUuid()).isEqualTo(expected.getPlacementOperationUuid());
@@ -375,13 +377,15 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
     assertThat(actual.getCharacterUuid()).isEqualTo(expected.getCharacterUuid());
     assertThat(actual.getIntentDigest()).isEqualTo(expected.getIntentDigest());
     assertThat(actual.getExpectedTarget()).isEqualTo(expected.getExpectedTarget());
-    assertThat(actual.getCorePayload().getActorKind()).isEqualTo(
-        CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER);
+    assertThat(actual.getCorePayload().getActorKind())
+        .isEqualTo(CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER);
     assertThat(actual.getCorePayload().getDisplayName()).isEqualTo("Fixture Actor");
-    assertThat(actual.getStatus()).isEqualTo(
-        PreseededActorAssignmentReceiptStatus.PRESEEDED_ACTOR_ASSIGNMENT_RECEIPT_STATUS_ASSIGNED);
-    assertThat(actual.getFixtureGameSessionOwnerProofDigest()).isEqualTo(
-        committed.receipt().fixtureGameSessionOwnerProofDigest());
+    assertThat(actual.getStatus())
+        .isEqualTo(
+            PreseededActorAssignmentReceiptStatus
+                .PRESEEDED_ACTOR_ASSIGNMENT_RECEIPT_STATUS_ASSIGNED);
+    assertThat(actual.getFixtureGameSessionOwnerProofDigest())
+        .isEqualTo(committed.receipt().fixtureGameSessionOwnerProofDigest());
     verify(receipts, times(2)).read(any());
     verify(receipts).read(committed.selector());
     verifyNoInteractions(dsl, transactions);
@@ -392,62 +396,139 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
       RunOwnedInitialAdmissionFixtureWireCodec.Capability capability,
       RunOwnedInitialAdmissionFixtureWireCodec.SourceReceipt source,
       ReadPreseededActorAssignmentReceiptRequest template) {
-    var targetWire = template.getExpectedTarget().toBuilder()
-        .setCanonicalVersionUuid(source.launchReadEvidence().publishedReleaseBundle().getCanonicalVersionId())
-        .setWorldSlug(capability.worldSlug())
-        .setRealmSlug(capability.realmSlug())
-        .build();
+    var targetWire =
+        template.getExpectedTarget().toBuilder()
+            .setCanonicalVersionUuid(
+                source.launchReadEvidence().publishedReleaseBundle().getCanonicalVersionId())
+            .setWorldSlug(capability.worldSlug())
+            .setRealmSlug(capability.realmSlug())
+            .build();
     var seal = source.fixturePolicySeal();
-    var target = new net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentExpectedTarget(
-        UUID.fromString(targetWire.getCanonicalTenantUuid()), UUID.fromString(targetWire.getRealmUuid()),
-        targetWire.getWorldSlug(), targetWire.getRealmSlug(), targetWire.getGameInstanceId(),
-        targetWire.getCatalogRevision(), UUID.fromString(targetWire.getCanonicalVersionUuid()),
-        targetWire.getFrozenPolicyDigest(), UUID.fromString(targetWire.getPlayableStateNamespaceUuid()),
-        null, targetWire.getPlayableStateScope(),
-        new net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
-            seal.operationId(), seal.evidenceDigest()));
-    var core = new PreseededActorCorePayload(PreseededActorCorePayload.ActorKind.PLAYER, "Fixture Actor");
-    var intent = new PreseededActorAssignmentRequest(UUID.fromString(template.getAssignmentUuid()),
-        UUID.fromString(template.getCanonicalAccountUuid()), core, target);
-    var selector = new PreseededActorAssignmentReceiptRequest(intent.assignmentUuid(),
-        intent.canonicalAccountUuid(), UUID.fromString(template.getCharacterUuid()),
-        intent.mutationIntentDigest(), target);
-    var route = new CanonicalGameplayRosterOwnerReadEvidence.Request(
-        intent.assignmentUuid(), intent.canonicalAccountUuid(), source.sourceEvidence().targetNamespace(),
-        target.canonicalTenantUuid(), target.worldSlug(), target.realmUuid(), target.realmSlug(),
-        target.playableStateNamespaceId(), "SHARED", UUID.fromString(target.gameInstanceId()),
-        target.canonicalVersionUuid(), target.catalogRevision(), 73L, 82L);
-    var holdRequest = new WorldCanonicalInitialAdmissionHold.Request(
-        route.targetNamespace(), route.canonicalTenantUuid(), route.worldSlug(), route.realmUuid(),
-        route.playableStateNamespaceUuid(), route.playableStateScope(), route.canonicalGameInstanceUuid(),
-        route.canonicalVersionUuid(), 82L, "fixture-first-open", "a".repeat(64),
-        WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER, 1L, null);
-    var proof = new GameSessionCanonicalInitialAdmissionOwnerProof(
-        new WorldCanonicalInitialAdmissionHold.HoldIdentity(holdRequest, UUID.randomUUID(), UUID.randomUUID()),
-        GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED, 73L, 91L,
-        digest('b'), false, Instant.parse("2026-10-08T03:04:05Z"));
-    var fixture = new CanonicalGameplayRunOwnedFixtureSourceEvidence(
-        route, "1".repeat(64), proof,
-        RunOwnedInitialAdmissionFixtureWireCodec.fixturePolicyRequestBytes(capability,
-            source.creationEvidence(), source.sourceEvidence(), source.launchReadEvidence()),
-        seal.operationId(), seal.requestDigest(), seal.evidenceDigest());
-    var receipt = new PreseededActorAssignmentReceipt(
-        intent.assignmentUuid(), intent.canonicalAccountUuid(), selector.characterUuid(),
-        intent.mutationIntentDigest(), target, core, 1, route.targetNamespace(), 23L,
-        "ACCOUNT_REPOSITORY_INSERT", PreseededActorAssignmentOwnerEvidence.Eligibility.ELIGIBLE,
-        Instant.parse("2026-10-25T00:00:00Z"), 9L, "b".repeat(64), "c".repeat(64),
-        PreseededActorAssignmentOwnerEvidence.AccountPurpose.PRESEEDED_ACTOR_STAGING,
-        PreseededActorAssignmentOwnerEvidence.AccountCurrentness.CURRENT_AT_REVALIDATION,
-        null, null, "PRESEEDED_ONLY", "ASSIGNED", fixture);
-    var wire = ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
-        .setCanonicalReceiptSelector(template.toBuilder().setExpectedTarget(targetWire)
-            .setIntentDigest(intent.mutationIntentDigest()).build().toByteString())
-        .build();
+    var target =
+        new net.firedevops.firemud.entitymanagement.service.PreseededActorAssignmentExpectedTarget(
+            UUID.fromString(targetWire.getCanonicalTenantUuid()),
+            UUID.fromString(targetWire.getRealmUuid()),
+            targetWire.getWorldSlug(),
+            targetWire.getRealmSlug(),
+            targetWire.getGameInstanceId(),
+            targetWire.getCatalogRevision(),
+            UUID.fromString(targetWire.getCanonicalVersionUuid()),
+            targetWire.getFrozenPolicyDigest(),
+            UUID.fromString(targetWire.getPlayableStateNamespaceUuid()),
+            null,
+            targetWire.getPlayableStateScope(),
+            new net.firedevops.firemud.entitymanagement.service
+                .PreseededActorAssignmentExpectedTarget.FixturePolicySeal(
+                seal.operationId(), seal.evidenceDigest()));
+    var core =
+        new PreseededActorCorePayload(PreseededActorCorePayload.ActorKind.PLAYER, "Fixture Actor");
+    var intent =
+        new PreseededActorAssignmentRequest(
+            UUID.fromString(template.getAssignmentUuid()),
+            UUID.fromString(template.getCanonicalAccountUuid()),
+            core,
+            target);
+    var selector =
+        new PreseededActorAssignmentReceiptRequest(
+            intent.assignmentUuid(),
+            intent.canonicalAccountUuid(),
+            UUID.fromString(template.getCharacterUuid()),
+            intent.mutationIntentDigest(),
+            target);
+    var route =
+        new CanonicalGameplayRosterOwnerReadEvidence.Request(
+            intent.assignmentUuid(),
+            intent.canonicalAccountUuid(),
+            source.sourceEvidence().targetNamespace(),
+            target.canonicalTenantUuid(),
+            target.worldSlug(),
+            target.realmUuid(),
+            target.realmSlug(),
+            target.playableStateNamespaceId(),
+            "SHARED",
+            UUID.fromString(target.gameInstanceId()),
+            target.canonicalVersionUuid(),
+            target.catalogRevision(),
+            73L,
+            82L);
+    var holdRequest =
+        new WorldCanonicalInitialAdmissionHold.Request(
+            route.targetNamespace(),
+            route.canonicalTenantUuid(),
+            route.worldSlug(),
+            route.realmUuid(),
+            route.playableStateNamespaceUuid(),
+            route.playableStateScope(),
+            route.canonicalGameInstanceUuid(),
+            route.canonicalVersionUuid(),
+            82L,
+            "fixture-first-open",
+            "a".repeat(64),
+            WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin.NO_PRIOR_POINTER,
+            1L,
+            null);
+    var proof =
+        new GameSessionCanonicalInitialAdmissionOwnerProof(
+            new WorldCanonicalInitialAdmissionHold.HoldIdentity(
+                holdRequest, UUID.randomUUID(), UUID.randomUUID()),
+            GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.COMMITTED,
+            73L,
+            91L,
+            digest('b'),
+            false,
+            Instant.parse("2026-10-08T03:04:05Z"));
+    var fixture =
+        new CanonicalGameplayRunOwnedFixtureSourceEvidence(
+            route,
+            "1".repeat(64),
+            proof,
+            RunOwnedInitialAdmissionFixtureWireCodec.fixturePolicyRequestBytes(
+                capability,
+                source.creationEvidence(),
+                source.sourceEvidence(),
+                source.launchReadEvidence()),
+            seal.operationId(),
+            seal.requestDigest(),
+            seal.evidenceDigest());
+    var receipt =
+        new PreseededActorAssignmentReceipt(
+            intent.assignmentUuid(),
+            intent.canonicalAccountUuid(),
+            selector.characterUuid(),
+            intent.mutationIntentDigest(),
+            target,
+            core,
+            1,
+            route.targetNamespace(),
+            23L,
+            "ACCOUNT_REPOSITORY_INSERT",
+            PreseededActorAssignmentOwnerEvidence.Eligibility.ELIGIBLE,
+            Instant.parse("2026-10-25T00:00:00Z"),
+            9L,
+            "b".repeat(64),
+            "c".repeat(64),
+            PreseededActorAssignmentOwnerEvidence.AccountPurpose.PRESEEDED_ACTOR_STAGING,
+            PreseededActorAssignmentOwnerEvidence.AccountCurrentness.CURRENT_AT_REVALIDATION,
+            null,
+            null,
+            "PRESEEDED_ONLY",
+            "ASSIGNED",
+            fixture);
+    var wire =
+        ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
+            .setCanonicalReceiptSelector(
+                template.toBuilder()
+                    .setExpectedTarget(targetWire)
+                    .setIntentDigest(intent.mutationIntentDigest())
+                    .build()
+                    .toByteString())
+            .build();
     return new CommittedReceipt(wire, selector, receipt);
   }
 
   private record CommittedReceipt(
-      ReadRunOwnedFixtureActorReceiptRequest wire, PreseededActorAssignmentReceiptRequest selector,
+      ReadRunOwnedFixtureActorReceiptRequest wire,
+      PreseededActorAssignmentReceiptRequest selector,
       PreseededActorAssignmentReceipt receipt) {}
 
   private static final class ActorResult

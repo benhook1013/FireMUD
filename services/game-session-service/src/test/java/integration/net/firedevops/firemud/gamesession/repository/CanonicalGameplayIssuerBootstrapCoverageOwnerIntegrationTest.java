@@ -520,19 +520,22 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
     CanonicalGameplayIssuerInstalledAnchor installed =
         owner(fixture, () -> current)
             .completeInitialBootstrap(fixture.intent().operationId(), fixture.requestId());
-    var originalOpen = owner(fixture, () -> current)
-        .installInitialOpen(fixture.intent().operationId(), fixture.requestId());
+    var originalOpen =
+        owner(fixture, () -> current)
+            .installInitialOpen(fixture.intent().operationId(), fixture.requestId());
 
     var candidate = identity(PARTITION_COUNT, PARTITION_CAPACITY, "post-anchor-ordinary-new");
-    var ordinary = new CanonicalGameplayIssuerBindingLocalOperationRepository(fixture.dsl(), () -> current)
-        .beginOrResumeOrdinaryNew(
-            new CanonicalGameplayIssuerBindingLocalOperation.Request(
-                UUID.nameUUIDFromBytes("post-anchor-new-request".getBytes(StandardCharsets.UTF_8)),
-                UUID.nameUUIDFromBytes(
-                    "post-anchor-new-transition".getBytes(StandardCharsets.UTF_8)),
-                candidate,
-                null,
-                null));
+    var ordinary =
+        new CanonicalGameplayIssuerBindingLocalOperationRepository(fixture.dsl(), () -> current)
+            .beginOrResumeOrdinaryNew(
+                new CanonicalGameplayIssuerBindingLocalOperation.Request(
+                    UUID.nameUUIDFromBytes(
+                        "post-anchor-new-request".getBytes(StandardCharsets.UTF_8)),
+                    UUID.nameUUIDFromBytes(
+                        "post-anchor-new-transition".getBytes(StandardCharsets.UTF_8)),
+                    candidate,
+                    null,
+                    null));
     BigInteger currentInventoryRevision =
         fetchRequired(
                 fixture.dsl(),
@@ -550,10 +553,12 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
         owner(fixture, () -> current)
             .completeInitialBootstrap(fixture.intent().operationId(), fixture.requestId());
 
-    var recovered = owner(fixture, () -> current)
-        .installInitialOpen(fixture.intent().operationId(), fixture.requestId());
+    var recovered =
+        owner(fixture, () -> current)
+            .installInitialOpen(fixture.intent().operationId(), fixture.requestId());
     assertThat(recovered.anchor().exactAnchorBytes()).containsExactly(installed.exactAnchorBytes());
-    assertThat(recovered.control().exactBytes()).containsExactly(originalOpen.control().exactBytes());
+    assertThat(recovered.control().exactBytes())
+        .containsExactly(originalOpen.control().exactBytes());
     assertThat(retried.exactAnchorBytes()).containsExactly(installed.exactAnchorBytes());
     assertThat(anchorStorageImage(fixture.dsl())).isEqualTo(anchorImageBeforeRead);
     assertThat(proofStorageImage(fixture.dsl())).isEqualTo(proofImageBeforeRead);
@@ -563,34 +568,41 @@ class CanonicalGameplayIssuerBootstrapCoverageOwnerIntegrationTest {
 
     // A real ordinary capacity mutation commits a successor revision which differs from the
     // initial physical proof. Recover that exact current postimage rather than rebuilding.
-    var projection = new CanonicalGameplayIssuerBindingLocalProjectionRepository(fixture.dsl(), () -> current);
+    var projection =
+        new CanonicalGameplayIssuerBindingLocalProjectionRepository(fixture.dsl(), () -> current);
     projection.prepareAddMutationWork(ordinary);
-    assertThatThrownBy(() -> owner(fixture, () -> current)
-        .installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
+    assertThatThrownBy(() ->
+            owner(fixture, () -> current)
+                .installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessageContaining("physical mutation is still unresolved");
     assertThat(physicalPartitionImages(fixture)).isEqualTo(physicalImageBeforeRead);
-    var localOwner = new CanonicalGameplayIssuerBindingLocalRedisOwner(
-        ownerClient,
-        RedisScriptCatalog.fromContributions(
-            List.of(new CanonicalGameplayIssuerBindingLocalRedisScriptContribution())),
-        projection,
-        () -> current);
+    var localOwner =
+        new CanonicalGameplayIssuerBindingLocalRedisOwner(
+            ownerClient,
+            RedisScriptCatalog.fromContributions(
+                List.of(new CanonicalGameplayIssuerBindingLocalRedisScriptContribution())),
+            projection,
+            () -> current);
     localOwner.projectAndRead(ordinary);
     List<Map<String, String>> currentPhysicalImage = physicalPartitionImages(fixture);
     assertThat(currentPhysicalImage).isNotEqualTo(physicalImageBeforeRead);
-    var recoveredAfterMutation = owner(fixture, () -> current)
-        .installInitialOpen(fixture.intent().operationId(), fixture.requestId());
-    assertThat(recoveredAfterMutation.anchor().exactAnchorBytes()).containsExactly(installed.exactAnchorBytes());
-    assertThat(recoveredAfterMutation.control().exactBytes()).containsExactly(originalOpen.control().exactBytes());
+    var recoveredAfterMutation =
+        owner(fixture, () -> current)
+            .installInitialOpen(fixture.intent().operationId(), fixture.requestId());
+    assertThat(recoveredAfterMutation.anchor().exactAnchorBytes())
+        .containsExactly(installed.exactAnchorBytes());
+    assertThat(recoveredAfterMutation.control().exactBytes())
+        .containsExactly(originalOpen.control().exactBytes());
     assertThat(physicalPartitionImages(fixture)).isEqualTo(currentPhysicalImage);
 
     byte[] currentKey = key(fixture, ordinary.reservation().partitionId());
     byte[] unexpectedField = "unexpected-field".getBytes(StandardCharsets.US_ASCII);
     administratorCommands.hset(currentKey, unexpectedField, new byte[] {1});
     List<Map<String, String>> corruptPhysicalImage = physicalPartitionImages(fixture);
-    assertThatThrownBy(() -> owner(fixture, () -> current)
-        .installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
+    assertThatThrownBy(() ->
+            owner(fixture, () -> current)
+                .installInitialOpen(fixture.intent().operationId(), fixture.requestId()))
         .isInstanceOf(IllegalStateException.class);
     assertThat(physicalPartitionImages(fixture)).isEqualTo(corruptPhysicalImage);
     assertThat(anchorStorageImage(fixture.dsl())).isEqualTo(anchorImageBeforeRead);

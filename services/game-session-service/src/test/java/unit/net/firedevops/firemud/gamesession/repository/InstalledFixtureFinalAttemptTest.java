@@ -38,16 +38,15 @@ class InstalledFixtureFinalAttemptTest {
     var current = new AtomicBoolean(true);
     var failure = new IllegalStateException("private detail");
 
-    assertThatThrownBy(
-            () ->
-                InstalledFixtureFinalAttempt.run(
-                    current::get,
-                    steps -> {
-                      attempts.add("attempt");
-                      steps.accept("original_source");
-                      current.set(false);
-                      throw failure;
-                    }))
+    assertThatThrownBy(() ->
+            InstalledFixtureFinalAttempt.run(
+                current::get,
+                steps -> {
+                  attempts.add("attempt");
+                  steps.accept("original_source");
+                  current.set(false);
+                  throw failure;
+                }))
         .isSameAs(failure);
     assertThat(attempts).hasSize(1);
   }

@@ -80,14 +80,16 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
   }
 
   /** Existing OPEN is qualified against current committed partition proofs, not the frozen plan. */
-  private InitialOpenInstallation recoverExistingOpen(CanonicalGameplayIssuerInstalledAnchor anchor) {
+  private InitialOpenInstallation recoverExistingOpen(
+      CanonicalGameplayIssuerInstalledAnchor anchor) {
     var before = readFreshCurrentState();
-    var retained = dsl.transactionResult(configuration -> {
-      DSLContext transaction = DSL.using(configuration);
-      CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
-      return CanonicalGameplayIssuerAdmissionControlRepository.readExistingInitialOpenInTransaction(
-          transaction, anchor, before);
-    });
+    var retained =
+        dsl.transactionResult(configuration -> {
+          DSLContext transaction = DSL.using(configuration);
+          CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+          return CanonicalGameplayIssuerAdmissionControlRepository
+              .readExistingInitialOpenInTransaction(transaction, anchor, before);
+        });
     if (retained == null) return null;
 
     Map<BigInteger, UUID> revisions = new LinkedHashMap<>();
@@ -95,37 +97,41 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
         partitionId.compareTo(anchor.partitionCount()) < 0;
         partitionId = partitionId.add(BigInteger.ONE)) {
       BigInteger id = partitionId;
-      var proof = dsl.transactionResult(configuration -> {
-        DSLContext transaction = DSL.using(configuration);
-        CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
-        requireSameOpen(transaction, anchor, before, retained);
-        return CanonicalGameplayIssuerPartitionMutationRepository.readCurrentProofInTransaction(
-            transaction, anchor, id);
-      });
+      var proof =
+          dsl.transactionResult(configuration -> {
+            DSLContext transaction = DSL.using(configuration);
+            CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+            requireSameOpen(transaction, anchor, before, retained);
+            return CanonicalGameplayIssuerPartitionMutationRepository.readCurrentProofInTransaction(
+                transaction, anchor, id);
+          });
       partitionRedisOwner.verifyCurrentPhysicalPartition(anchor, id, proof.exactFieldSetBytes());
       revisions.put(id, proof.revision());
     }
     var after = readFreshCurrentState();
-    var confirmed = dsl.transactionResult(configuration -> {
-      DSLContext transaction = DSL.using(configuration);
-      CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
-      var currentAnchor = CanonicalGameplayIssuerBootstrapCoverageRepository
-          .readInstalledAnchorForBindingPreparationInTransaction(transaction, after);
-      if (!Arrays.equals(anchor.exactAnchorBytes(), currentAnchor.exactAnchorBytes())
-          || !anchor.exactAnchorDigest().equals(currentAnchor.exactAnchorDigest())) {
-        throw unavailable("Installed issuer anchor changed during OPEN recovery");
-      }
-      var current = requireSameOpen(transaction, anchor, after, retained);
-      // All original revision heads must still be current together. No pending mutation or
-      // intervening committed successor can be treated as the earlier physical proof.
-      revisions.forEach((partitionId, revision) -> {
-        if (!revision.equals(CanonicalGameplayIssuerPartitionMutationRepository
-            .readCurrentRevisionInTransaction(transaction, anchor.bootstrapOperationId(), partitionId))) {
-          throw unavailable("Current issuer partition changed during OPEN recovery");
-        }
-      });
-      return current;
-    });
+    var confirmed =
+        dsl.transactionResult(configuration -> {
+          DSLContext transaction = DSL.using(configuration);
+          CanonicalGameplayBindingInventoryRepository.lockInventoryRevision(transaction);
+          var currentAnchor =
+              CanonicalGameplayIssuerBootstrapCoverageRepository
+                  .readInstalledAnchorForBindingPreparationInTransaction(transaction, after);
+          if (!Arrays.equals(anchor.exactAnchorBytes(), currentAnchor.exactAnchorBytes())
+              || !anchor.exactAnchorDigest().equals(currentAnchor.exactAnchorDigest())) {
+            throw unavailable("Installed issuer anchor changed during OPEN recovery");
+          }
+          var current = requireSameOpen(transaction, anchor, after, retained);
+          // All original revision heads must still be current together. No pending mutation or
+          // intervening committed successor can be treated as the earlier physical proof.
+          revisions.forEach((partitionId, revision) -> {
+            if (!revision.equals(
+                CanonicalGameplayIssuerPartitionMutationRepository.readCurrentRevisionInTransaction(
+                    transaction, anchor.bootstrapOperationId(), partitionId))) {
+              throw unavailable("Current issuer partition changed during OPEN recovery");
+            }
+          });
+          return current;
+        });
     if (!confirmed.matchesCurrentIssuerState(readFreshCurrentState())) {
       throw unavailable("Current issuer source changed during OPEN recovery");
     }
@@ -137,8 +143,9 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
       CanonicalGameplayIssuerInstalledAnchor anchor,
       CanonicalGameplayIssuerBootstrapPartitionRedisOwner.CurrentIssuerState currentState,
       CanonicalGameplayIssuerAdmissionControlValue expected) {
-    var current = CanonicalGameplayIssuerAdmissionControlRepository.requireOpenInTransaction(
-        transaction, anchor, currentState);
+    var current =
+        CanonicalGameplayIssuerAdmissionControlRepository.requireOpenInTransaction(
+            transaction, anchor, currentState);
     if (!Arrays.equals(current.exactBytes(), expected.exactBytes())) {
       throw unavailable("Current issuer OPEN changed during recovery");
     }

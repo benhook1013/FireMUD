@@ -40,10 +40,9 @@ class InstalledFixtureOriginalNewCandidateTest {
     // The original attempt keeps its private grant even though no result returned.
     assertSame(
         installation,
-        attempt.regionInstallation(
-            () -> {
-              throw new AssertionError("Reacquiring the original grant is not recovery");
-            }));
+        attempt.regionInstallation(() -> {
+          throw new AssertionError("Reacquiring the original grant is not recovery");
+        }));
     attempt.bridgeRegionInstallation(installation, completedBridge);
     assertEquals(2, acquisitions.get());
 
