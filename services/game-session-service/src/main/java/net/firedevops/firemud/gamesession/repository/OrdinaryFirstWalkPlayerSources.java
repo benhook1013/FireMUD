@@ -56,9 +56,6 @@ public final class OrdinaryFirstWalkPlayerSources implements AutoCloseable {
   private final OrdinaryDevPreseededAssignmentClient assignments;
   private final Deque<AutoCloseable> clients = new ArrayDeque<>();
 
-  @SuppressFBWarnings(
-      value = "CT_CONSTRUCTOR_THROW",
-      justification = "The class is final and closes every client it opened before it throws.")
   OrdinaryFirstWalkPlayerSources(
       FirstWalkWorkload workload,
       DSLContext dsl,

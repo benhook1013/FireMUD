@@ -100,8 +100,15 @@ import net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
 import net.firedevops.firemud.gamedesign.v1.ResolveFreshTenantCreationResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolveLaunchDescriptorResponse;
 import net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
+import net.firedevops.firemud.gamesession.repository.CanonicalGameInstanceLaunchAssociationRepository;
+import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
+import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissionPointerRepository;
+import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptClaim;
+import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
+import net.firedevops.firemud.gamesession.service.CanonicalPlayerRouteReadService;
 import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwner;
 import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwnerManualFactory;
 import net.firedevops.firemud.gamesession.service.impl.OrdinaryDevLaunchReadRegistration;
@@ -290,6 +297,35 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     }
   }
 
+  /**
+   * The launched instance is the one a new player logs in to and joins. Game Session, World and
+   * Account answer from their own stores; public ingress, DEMO policy and the published policy's
+   * server are controlled, and no character is played.
+   */
+  @Test
+  void aNewPlayerLogsInAndJoinsTheLaunchedWorldAlsoAfterARestart() throws Exception {
+    try (var launch = new Composition(temporary, new LossyChannels())) {
+      var launched = launch.owner().launch(launch.claim, launch.request);
+      launch.assertCommitted(launched);
+      launch.restartGameSession();
+      var target = launch.currentTarget();
+      assertThat(target.canonicalGameInstanceId()).isEqualTo(launched.gameInstanceId());
+      assertThat(target.pointerVersion()).isEqualTo(1L);
+      WorldPublishedAdmissionSourceComposition.exercise(
+          launch.directory,
+          launch.gameSession.dsl(),
+          launch.gameSession.manager(),
+          REDIS.getHost(),
+          REDIS.getMappedPort(6379),
+          target,
+          launch.issuer.creatorAccountId(),
+          launch.account,
+          launch.endpoints.worldRegistration(),
+          launch.client(GAME_SESSION),
+          true);
+    }
+  }
+
   private static long count(Database database, String table) {
     return database.dsl().fetchSingle("SELECT count(*) FROM " + table).get(0, Long.class);
   }
@@ -324,6 +360,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
     private final LoopbackMtlsTestPki.Pki pki;
     private final Database world;
     private final Database gameSession;
+    private final AccountControlUiOriginalOrderFixture account;
     private final AccountOriginalStartSessionAuthorizationProofFixture issuer;
     private final OrdinaryFirstWalkLaunchRequest request;
     private final AttemptClaim claim;
@@ -347,7 +384,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
         var tenant = UUID.randomUUID();
         var source = controlledSource("ordinary-launch", tenant);
         var creation = CanonicalHumanPublicationOwnerTestFixtures.creationEvidence(source);
-        var account =
+        account =
             open(
                 new AccountControlUiOriginalOrderFixture(
                     ACCOUNT.getJdbcUrl(),
@@ -486,6 +523,27 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
               endpoints,
               client(GAME_SESSION),
               channels);
+    }
+
+    /** Game Session's own current route, read the way the first walk's LOGIN and PLAY read it. */
+    private CanonicalPlayableTarget currentTarget() {
+      var catalogs =
+          new GameSessionCanonicalRealmCatalogRepository(
+              gameSession.dsl(), gameSession.manager(), NAMESPACE);
+      var admissions =
+          new CanonicalInitialAdmissionRepository(
+              gameSession.dsl(),
+              catalogs,
+              new GameSessionCanonicalAdmissionPointerRepository(
+                  gameSession.dsl(),
+                  catalogs,
+                  new GameplayAdmissionPointerEventRepository(gameSession.dsl())));
+      return new CanonicalPlayerRouteReadService(
+              NAMESPACE,
+              catalogs,
+              admissions,
+              new CanonicalGameInstanceLaunchAssociationRepository(gameSession.dsl(), NAMESPACE))
+          .readCurrentTarget(request.canonicalTenantId());
     }
 
     private GameSessionStartSessionOperatorAttemptRepository attempts() {

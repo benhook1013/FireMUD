@@ -117,7 +117,7 @@ public final class OrdinaryGameplayCommandOwner {
                 rowId, admission.originalTransitionId(), admission.finalSessionSha256())
             .orElseThrow(() -> new IllegalStateException("Retained MOVE is unavailable"));
     if (current.getCompletedAt() == null) return MoveOutcome.PENDING;
-    return "APPLIED".equals(current.getGameplayResult())
+    return "APPLIED".equals(current.getExecutionOutcome())
         ? MoveOutcome.APPLIED
         : MoveOutcome.NOT_APPLIED;
   }
