@@ -1213,8 +1213,13 @@ def complete_cleanup(root, *, live_scope=None):
                 if budget <= 0:
                     raise PlacementCleanupPending("Installed Entity writer sessions did not drain")
                 return min(cap, budget)
-            proof = fence_entity(live_scope, state_intent, remaining)
-            publish_cleanup_record(root / "entity-actor-cleanup-proof.json", proof)
+            try:
+                proof = fence_entity(live_scope, state_intent, remaining)
+                publish_cleanup_record(root / "entity-actor-cleanup-proof.json", proof)
+            except PlacementCleanupPending:
+                raise
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as failure:
+                raise PlacementCleanupPending("Installed Entity actor cleanup proof is pending") from failure
     owner = cleanup_owner(root)
     try:
         intent = read_cleanup_record(path)
