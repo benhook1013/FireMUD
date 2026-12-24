@@ -153,6 +153,71 @@ class PostOpenBudgetTest(unittest.TestCase):
         self.assertEqual(receiver.join.call_args_list, [call(13), call()])
         self.assertIn("Coordination receiver did not finish its held exchange", original.__notes__)
 
+    def test_coordination_receiver_owner_read_keeps_absolute_deadline_in_thread(self):
+        for tighter_deadline in (None, 103.0):
+            with self.subTest(tighter_deadline=tighter_deadline):
+                self._assert_coordination_owner_read_deadline(tighter_deadline)
+
+    def _assert_coordination_owner_read_deadline(self, tighter_deadline):
+        now = [100.0]
+        entered = Event()
+        resume = Event()
+        finished = Event()
+        observed = []
+        endpoint = Mock()
+        connection = Mock()
+
+        @contextmanager
+        def listener_context():
+            yield connection
+
+        def accept():
+            if entered.is_set():
+                raise TimeoutError()
+            return listener_context(), None
+
+        endpoint.listener.accept.side_effect = accept
+        owner = Mock(uncertain=False)
+
+        def owner_read(*_args, **_kwargs):
+            try:
+                observed.append((hold.post_open_read_deadline(), hold.current_read_deadline(),
+                                 hold.current_read_seconds(500)))
+                entered.set()
+                if not resume.wait(2):
+                    raise RuntimeError("test owner read did not resume")
+                hold.current_read_seconds(500)
+                observed.append("incorrectly admitted another owner phase")
+            finally:
+                finished.set()
+
+        owner.serve.side_effect = owner_read
+
+        def client(_):
+            token = hold._CURRENT_DEADLINE.set(tighter_deadline)
+            try:
+                with coordination.serve_coordination_during_play(
+                    endpoint, owner, exchange_seconds=1, wait_for_owner_completion=True,
+                ):
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        now[0] = tighter_deadline or 106.0
+                    finally:
+                        resume.set()
+                    self.assertTrue(finished.wait(2))
+            finally:
+                hold._CURRENT_DEADLINE.reset(token)
+
+        with (
+            patch.object(hold.time, "monotonic", side_effect=lambda: now[0]),
+            self.assertRaisesRegex(RuntimeError, "Coordination receiver stopped"),
+        ):
+            hold._check_post_open_clients(client, object(), 106.0, Future(), Event())
+        effective = tighter_deadline or 106.0
+        self.assertEqual(observed, [(106.0, effective, effective - 100.0)])
+        owner.serve.assert_called_once()
+        self.assertIsNone(hold.current_read_deadline())
+
     def test_initial_attestor_keeps_resources_until_delayed_owner_finishes(self):
         active = set()
         caps = []
