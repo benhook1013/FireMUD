@@ -9,6 +9,9 @@ import java.util.Objects;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorCustody;
+import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.GrpcDevOperatorCustodyClient;
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentityInterceptor;
@@ -88,7 +91,23 @@ public final class DevInitialDraftCreationManualFactory {
       PlatformTransactionManager transactions,
       GrpcDevOperatorCustodyClient account) {
     Objects.requireNonNull(account);
-    return createOwner(enabled, namespace, dsl, transactions, account::requireCurrent);
+    return createOwner(
+        enabled,
+        namespace,
+        dsl,
+        transactions,
+        new DevInitialDraftCreationService.ProtectedCurrentOrderReader() {
+          @Override
+          public DevOperatorGrant readCurrent(DevOperatorAction action) {
+            return account.requireCurrent(action);
+          }
+
+          @Override
+          public DevOperatorCustody readOriginal(DevOperatorAction action) {
+            return account.readCustody(
+                action.kind(), action.targetOperationId(), action.requestDigest());
+          }
+        });
   }
 
   private static DevInitialDraftCreationService createOwner(

@@ -29,6 +29,7 @@ import net.firedevops.firemud.common.tenant.AuthoredWorldSourceEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
+import net.firedevops.firemud.gamedesign.v1.DevInitialDraftOutcomeRpcResponse;
 import net.firedevops.firemud.worldmanagement.v1.VerifyMountedAuthoringTargetResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldMountedAuthoringTargetServiceGrpc.WorldMountedAuthoringTargetServiceBlockingStub;
 import org.junit.jupiter.api.Test;
@@ -102,6 +103,38 @@ class DevInitialDraftCreationTest {
     assertThatThrownBy(() ->
             new DevInitialDraftCreationReceipt(
                 changed, version, genesis, DIGEST, DIGEST, source, intake))
+        .isInstanceOf(IllegalArgumentException.class);
+  }
+
+  @Test
+  void outcomeCarriesExactlyOneResultOfTheOriginalRequest() {
+    var receipt = validReceipt();
+    var original = receipt.request();
+    UUID id = UUID.randomUUID();
+    var rpc = new DevInitialDraftCreationGrpcCodec.RpcRequest(id, original);
+    var created = new DevInitialDraftOutcome.Created(receipt);
+    var refused = new DevInitialDraftOutcome.Refused(original, DIGEST, 12_345L);
+    var createdWire = DevInitialDraftCreationGrpcCodec.outcomeResponse(rpc, created);
+    var refusedWire = DevInitialDraftCreationGrpcCodec.outcomeResponse(rpc, refused);
+    assertThat(DevInitialDraftCreationGrpcCodec.verifyOutcome(id, original, createdWire))
+        .isEqualTo(created);
+    assertThat(DevInitialDraftCreationGrpcCodec.verifyOutcome(id, original, refusedWire))
+        .isEqualTo(refused);
+    assertThat(created.outcome()).isEqualTo(DevOperatorCustody.Outcome.COMMITTED);
+    assertThat(refused.outcome()).isEqualTo(DevOperatorCustody.Outcome.NOT_APPLIED);
+    for (var invalid :
+        new DevInitialDraftOutcomeRpcResponse[] {
+          refusedWire.toBuilder().clearCanonicalRefusal().build(),
+          refusedWire.toBuilder().setCanonicalReceipt(createdWire.getCanonicalReceipt()).build(),
+          refusedWire.toBuilder().setRpcRequestId(UUID.randomUUID().toString()).build()
+        }) {
+      assertThatThrownBy(
+              () -> DevInitialDraftCreationGrpcCodec.verifyOutcome(id, original, invalid))
+          .isInstanceOf(IllegalArgumentException.class);
+    }
+    assertThatThrownBy(() ->
+            DevInitialDraftCreationGrpcCodec.verifyOutcome(
+                id, validReceipt().request(), refusedWire))
         .isInstanceOf(IllegalArgumentException.class);
   }
 

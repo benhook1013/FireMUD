@@ -276,6 +276,12 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .addInitialDraftReceipt(ByteString.copyFrom(receipt.canonicalBytes()))
                 .build());
         out.onCompleted();
+      } catch (AccountDevAuthoringPhaseDriver.InitialDraftNotApplied refused) {
+        out.onError(
+            Status.FAILED_PRECONDITION
+                .withDescription(
+                    "Initial Draft was not created and never will be; retry with new operation ids")
+                .asRuntimeException());
       } catch (RuntimeException unresolved) {
         unavailable(out);
       }
