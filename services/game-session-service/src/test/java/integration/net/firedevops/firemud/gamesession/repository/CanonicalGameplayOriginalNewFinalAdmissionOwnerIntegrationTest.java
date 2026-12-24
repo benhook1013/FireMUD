@@ -552,26 +552,6 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         .isEqualTo(committed.finalReceipt());
   }
 
-  private CanonicalGameplayBindingInventoryRepository.OriginalNewFinalAdmissionSource
-      commitOriginalForRegionProof() throws Exception {
-    repairAccountMember();
-    bridge();
-    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
-    var accountOpen = controlledAccountOpen();
-    var issuerOpen = issuerOpen();
-    try (var credential =
-            new CanonicalGameplayOriginalNewFinalAdmissionTestFixture(source.candidate(), CLOCK);
-        var template = credential.template();
-        var readback =
-            finalOwner()
-                .finalizeOriginalNewOnce(
-                    source, template, accountOpen, issuerOpen, controlledCapacity, deadline())) {
-      assertThat(inventory.commitOriginalNewFinalAdmission(readback).status())
-          .isEqualTo(CanonicalGameplayBindingTransitionSnapshot.Status.COMMITTED);
-    }
-    return inventory.readOriginalNewFinalAdmissionSource(decision);
-  }
-
   @Test
   void retainedFinalGrantAcceptsCommittedProgressAndRejectsRedisBehindSql() throws Exception {
     repairAccountMember();

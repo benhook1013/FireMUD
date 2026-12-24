@@ -1485,11 +1485,10 @@ final class CanonicalGameplayRegionLeaseOwner {
    * original transition has committed. It is the same grant and fence: nothing is acquired, renewed
    * or transferred, and the ledger proves World, SQL and Redis currentness again on every use.
    */
-  Installation servingInstallation(Installation installation) {
+  private Installation servingInstallation(Installation installation) {
     requireNoAmbientTransaction();
-    Objects.requireNonNull(installation, "installation");
     var source = installation.source;
-    if (installation.owner != this || source.runOwnedFixture()) throw unavailable();
+    if (source.runOwnedFixture()) throw unavailable();
     if (installation.evidence == null) return installation;
     if (bindingInventory
             .readRegionTransferOriginal(installation.transitionId, null)
@@ -1513,16 +1512,6 @@ final class CanonicalGameplayRegionLeaseOwner {
         installation.grant,
         current,
         installation.completedTransfer);
-  }
-
-  /**
-   * True only when Redis positively answered that this exact grant is gone. An unreachable Redis
-   * throws instead: that proves neither possession nor loss.
-   */
-  boolean leaseLost(Installation installation) {
-    requireNoAmbientTransaction();
-    if (installation.owner != this) throw unavailable();
-    return redisOwner.isLost(installation.grant);
   }
 
   // The ordinary operation uses the existing private live grant, authored World currentness,
@@ -2893,6 +2882,20 @@ final class CanonicalGameplayRegionLeaseOwner {
         CanonicalMovementBatchRepository.Batch expected,
         OperationDeadline deadline) {
       return owner.observeOrdinaryMovementLedger(this, batches, phase, expected, deadline);
+    }
+
+    /** See {@link CanonicalGameplayRegionLeaseOwner#servingInstallation}. */
+    Installation serving() {
+      return owner.servingInstallation(this);
+    }
+
+    /**
+     * True only when Redis positively answered that this exact grant is gone. An unreachable Redis
+     * throws instead: that proves neither possession nor loss.
+     */
+    boolean leaseLost() {
+      requireNoAmbientTransaction();
+      return owner.redisOwner.isLost(grant);
     }
 
     OperationDeadline movementDeadline() {

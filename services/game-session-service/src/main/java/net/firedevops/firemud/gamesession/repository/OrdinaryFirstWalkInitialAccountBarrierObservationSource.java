@@ -15,17 +15,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import net.firedevops.firemud.common.redis.contracts.RedisScriptCatalog;
 import net.firedevops.firemud.common.smoke.RunOwnedFixtureImmutableFileReader;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Identity;
-import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.BudgetedProtectedObservationChannel;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.ObservationRequest;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.ObservationUnavailableException;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.OwnerKind;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.ProtectedObservationChannel;
-import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.SignedObservation;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayProtectedIncarnationReceiver.TrustedConfiguration;
 import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkIssuerLayoutSource.Storage;
 import net.firedevops.firemud.gamesession.service.CanonicalGameplayAccountInitialBarrierRedisScriptContribution;
@@ -70,22 +69,6 @@ final class OrdinaryFirstWalkInitialAccountBarrierObservationSource {
    * @param privateOwner the private directory with {@code coordination.sock}, {@code trust.json}
    *     and {@code expected-digest}
    */
-  OrdinaryFirstWalkInitialAccountBarrierObservationSource(
-      String namespace,
-      DSLContext dsl,
-      OrdinaryFirstWalkIssuerCurrentness currentness,
-      Path privateOwner,
-      Clock clock) {
-    this(
-        namespace,
-        dsl,
-        currentness,
-        privateOwner,
-        new InstalledInitialAccountBarrierObservationSource(
-            privateOwner.resolve("coordination.sock"), clock, SCHEMA_PREFIX),
-        clock);
-  }
-
   @SuppressFBWarnings(
       value = "CT_CONSTRUCTOR_THROW",
       justification = "The class is final and holds no partially constructed authority.")
@@ -94,7 +77,6 @@ final class OrdinaryFirstWalkInitialAccountBarrierObservationSource {
       DSLContext dsl,
       OrdinaryFirstWalkIssuerCurrentness currentness,
       Path privateOwner,
-      ProtectedObservationChannel transport,
       Clock clock) {
     if (!NAMESPACE.equals(namespace)) throw unavailable();
     this.currentness = Objects.requireNonNull(currentness);
@@ -105,7 +87,9 @@ final class OrdinaryFirstWalkInitialAccountBarrierObservationSource {
     this.scripts =
         RedisScriptCatalog.fromContributions(
             List.of(new CanonicalGameplayAccountInitialBarrierRedisScriptContribution()));
-    this.transport = Objects.requireNonNull(transport);
+    this.transport =
+        new InstalledInitialAccountBarrierObservationSource(
+            privateOwner.resolve("coordination.sock"), clock, SCHEMA_PREFIX);
     this.trustFile = privateOwner.resolve("trust.json");
   }
 
@@ -118,15 +102,17 @@ final class OrdinaryFirstWalkInitialAccountBarrierObservationSource {
   }
 
   /**
-   * The existing INITIAL Redis owner for one exact target under one current registration. Its
+   * The existing INITIAL Redis owner for one exact realm under one current registration. Its
    * observations check that registration again before and after the signed answer.
    */
   CanonicalGameplayAccountInitialBarrierRedisOwner owner(
       Identity registration,
-      CanonicalPlayableTarget target,
+      UUID canonicalTenantId,
+      UUID playableStateNamespaceId,
       Deadline deadline,
       CanonicalGameplayOriginalNewCapacityExecutionBudget budget) {
-    if (!NAMESPACE.equals(target.targetNamespace())) throw unavailable();
+    Objects.requireNonNull(canonicalTenantId, "canonicalTenantId");
+    Objects.requireNonNull(playableStateNamespaceId, "playableStateNamespaceId");
     var key = pinnedKey;
     if (key == null) throw unavailable();
     var expected = layouts.prepare(registration, deadline, budget).storage();
@@ -142,33 +128,25 @@ final class OrdinaryFirstWalkInitialAccountBarrierObservationSource {
             expected.deployment().canonicalNodeSet().size(),
             OBSERVATION_TTL);
     BudgetedProtectedObservationChannel channel =
-        (request, observationBudget) ->
-            observe(request, observationBudget, registration, target, expected);
+        (request, observationBudget) -> {
+          var context = request.context();
+          if (context.ownerKind() != OwnerKind.INITIAL_ACCOUNT_BARRIER
+              || !NAMESPACE.equals(context.workloadNamespace())
+              || !canonicalTenantId.equals(context.tenantId())
+              || !playableStateNamespaceId.equals(context.playableStateNamespaceId())) {
+            throw unavailable();
+          }
+          requireSame(request, observationBudget, registration, expected);
+          var signed = transport.observe(request);
+          requireSame(request, observationBudget, registration, expected);
+          return signed;
+        };
     return new CanonicalGameplayAccountInitialBarrierRedisOwner(
         currentness.writer(),
         scripts,
         sql,
         tags,
         new CanonicalGameplayProtectedIncarnationReceiver(sql, tags, channel, trust, clock));
-  }
-
-  private SignedObservation observe(
-      ObservationRequest request,
-      CanonicalGameplayOriginalNewCapacityExecutionBudget budget,
-      Identity registration,
-      CanonicalPlayableTarget target,
-      Storage expected) {
-    var context = request.context();
-    if (context.ownerKind() != OwnerKind.INITIAL_ACCOUNT_BARRIER
-        || !NAMESPACE.equals(context.workloadNamespace())
-        || !target.canonicalTenantId().equals(context.tenantId())
-        || !target.playableStateNamespaceId().equals(context.playableStateNamespaceId())) {
-      throw unavailable();
-    }
-    requireSame(request, budget, registration, expected);
-    var signed = transport.observe(request);
-    requireSame(request, budget, registration, expected);
-    return signed;
   }
 
   private void requireSame(

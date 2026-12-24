@@ -39,7 +39,6 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     STOPPED
   }
 
-  private final CanonicalGameplayRegionLeaseOwner leaseOwner;
   private final Installation installation;
   private final CanonicalMovementReceivingOwner receiving;
   private final CanonicalMovementReceiptRecoveryOwner recovery;
@@ -66,7 +65,6 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
    */
   OrdinaryFirstWalkRegionExecutor(
       String namespace,
-      CanonicalGameplayRegionLeaseOwner leaseOwner,
       Installation installation,
       CanonicalMovementReceivingOwner receiving,
       CanonicalMovementReceiptRecoveryOwner recovery,
@@ -79,7 +77,6 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     if (!NAMESPACE.equals(namespace)) {
       throw new IllegalStateException("The first-walk region executor runs only in playable-dev");
     }
-    this.leaseOwner = Objects.requireNonNull(leaseOwner);
     this.installation = Objects.requireNonNull(installation);
     this.receiving = Objects.requireNonNull(receiving);
     this.recovery = Objects.requireNonNull(recovery);
@@ -102,7 +99,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     if (!registrationCurrent.getAsBoolean()) {
       throw new IllegalStateException("The first-walk registration is not current");
     }
-    serving = leaseOwner.servingInstallation(installation);
+    serving = installation.serving();
     worker =
         Thread.ofVirtual()
             .name("first-walk-region-" + serving.status.regionId())
@@ -144,7 +141,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
             LOG.warn("First-walk region executor stopped reason=REGISTRATION_NOT_CURRENT");
             return;
           }
-          if (leaseOwner.leaseLost(serving)) {
+          if (serving.leaseLost()) {
             LOG.warn("First-walk region executor stopped reason=REGION_LEASE_LOST");
             return;
           }
