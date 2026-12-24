@@ -7,8 +7,10 @@ import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.time.Duration;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
@@ -33,6 +35,7 @@ class WorldAuthoredRuntimeManualFactoryTest {
     assertThat(components.authoredSource()).isNotNull();
     assertThat(components.versionIdentity()).isNotNull();
     assertThat(components.preparation()).isNotNull();
+    assertThat(components.preparationTerminal()).isNotNull();
     assertThat(components.protectedActivation()).isNotNull();
     assertThat(components.activationTerminal()).isNotNull();
     assertThat(components.lifecycle()).isNotNull();
@@ -86,6 +89,31 @@ class WorldAuthoredRuntimeManualFactoryTest {
                 clients.initialAdmissionOwner()))
         .isInstanceOf(NullPointerException.class);
     verifyNoInteractions(dsl, tx, topologies, registry);
+  }
+
+  @Test
+  void ordinaryCompositionRequiresBothRealSettlementDependenciesAndDedicatedNamespace() {
+    var dsl = mock(DSLContext.class);
+    var tx = mock(PlatformTransactionManager.class);
+    var topologies = mock(WorldCanonicalFrozenTopologyRepository.class);
+    var registry = mock(WorldRuntimeInstallationRegistry.class);
+    var clients = clients();
+    var participation = mock(AccountStartSessionWorldParticipationSettlementClient.class);
+    var activation = mock(AccountStartSessionActivationProtectionSettlementClient.class);
+    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.createOrdinaryDev("dev", dsl, tx,
+        Duration.ofSeconds(2), topologies, registry, clients, participation, activation))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.createOrdinaryDev("playable-dev", dsl, tx,
+        Duration.ofSeconds(2), topologies, registry, clients, null, activation))
+        .isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> WorldAuthoredRuntimeManualFactory.createOrdinaryDev("playable-dev", dsl, tx,
+        Duration.ofSeconds(2), topologies, registry, clients, participation, null))
+        .isInstanceOf(NullPointerException.class);
+    var ordinary = WorldAuthoredRuntimeManualFactory.createOrdinaryDev("playable-dev", dsl, tx,
+        Duration.ofSeconds(2), topologies, registry, clients, participation, activation);
+    assertThat(ordinary.preparationTerminal()).isNotNull();
+    assertThat(ordinary.activationTerminal()).isNotNull();
+    verifyNoInteractions(dsl, tx, topologies, registry, participation, activation);
   }
 
   private static WorldAuthoredRuntimeManualFactory.OwnerClients clients() {

@@ -8,10 +8,13 @@ import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Predicate;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.grpc.GrpcPeerCertificateEvidence;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import net.firedevops.firemud.common.smoke.RunOwnedInitialAdmissionFixtureWireCodec.SourceReceipt;
+import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProof;
+import net.firedevops.firemud.common.world.GameSessionCanonicalInitialAdmissionOwnerProofCodec;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.HoldIdentity;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.InitialAdmissionOrigin;
 import net.firedevops.firemud.common.world.WorldCanonicalInitialAdmissionHold.Request;
@@ -26,6 +29,8 @@ import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHo
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldIdentityResponse;
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldStateRequest;
 import net.firedevops.firemud.worldmanagement.v1.ReadCanonicalInitialAdmissionHoldStateResponse;
+import net.firedevops.firemud.worldmanagement.v1.SettleCanonicalInitialAdmissionHoldRequest;
+import net.firedevops.firemud.worldmanagement.v1.SettleCanonicalInitialAdmissionHoldResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldCanonicalInitialAdmissionHoldServiceGrpc;
 import org.jooq.exception.DataAccessException;
 import org.jooq.exception.TooManyRowsException;
@@ -46,11 +51,12 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
   private final String trustedNamespace;
   private final Predicate<UUID> retainsEligibleAssociation;
   private final RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources;
+  private final boolean ordinarySettlement;
 
   public WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       @Value("${firemud.grpc.workload-namespace:}") String trustedNamespace) {
-    this(owner, trustedNamespace, ignored -> true, null);
+    this(owner, trustedNamespace, ignored -> true, null, false);
   }
 
   public static WorldCanonicalInitialAdmissionHoldGrpcService forRunOwnedFixture(
@@ -74,14 +80,15 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
                 .readOwnerAssociation(id)
                 .filter(WorldCanonicalInstanceAssociation::isRunOwnedFixture)
                 .isPresent(),
-        fixtureSources);
+        fixtureSources,
+        false);
   }
 
   WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       String trustedNamespace,
       RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources) {
-    this(owner, trustedNamespace, ignored -> true, Objects.requireNonNull(fixtureSources));
+    this(owner, trustedNamespace, ignored -> true, Objects.requireNonNull(fixtureSources), false);
   }
 
   /** Selects only the immutable authored association; never promotes fixture holds. */
@@ -98,14 +105,16 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
                 .readOwnerAssociation(id)
                 .filter(association -> !association.isRunOwnedFixture())
                 .isPresent(),
-        null);
+        null,
+        DevOperatorAction.NAMESPACE.equals(trustedNamespace));
   }
 
   private WorldCanonicalInitialAdmissionHoldGrpcService(
       WorldCanonicalInitialAdmissionHoldOwner owner,
       String trustedNamespace,
       Predicate<UUID> retainsEligibleAssociation,
-      RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources) {
+      RunOwnedCanonicalWorldLaunchEvidenceProvider fixtureSources,
+      boolean ordinarySettlement) {
     this.retainsEligibleAssociation = retainsEligibleAssociation;
     this.owner = Objects.requireNonNull(owner, "owner");
     if (!GrpcPeerIdentity.isValidNamespace(trustedNamespace)) {
@@ -113,6 +122,7 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     }
     this.trustedNamespace = trustedNamespace;
     this.fixtureSources = fixtureSources;
+    this.ordinarySettlement = ordinarySettlement;
   }
 
   @Override
@@ -368,6 +378,94 @@ public final class WorldCanonicalInitialAdmissionHoldGrpcService
     } catch (RuntimeException failure) {
       fail(responseObserver, Status.INTERNAL, "Canonical World hold state read failed", failure);
     }
+  }
+
+  /**
+   * Settles one authored ordinary-dev hold from World's own read of the Game Session terminal. The
+   * caller names only the hold; a pending or unreadable terminal leaves it pending.
+   */
+  @Override
+  public void settleCanonicalInitialAdmissionHold(
+      SettleCanonicalInitialAdmissionHoldRequest request,
+      StreamObserver<SettleCanonicalInitialAdmissionHoldResponse> responseObserver) {
+    if (!requireAuthenticatedGameSessionPeer(responseObserver)) return;
+    if (!requireIndependentOwnerOperation(responseObserver)) return;
+    if (!ordinarySettlement) {
+      fail(responseObserver, Status.PERMISSION_DENIED, "World hold settlement is not available");
+      return;
+    }
+
+    HoldIdentity identity;
+    UUID settlementRequestId;
+    try {
+      requireNoUnknownFields(request, "SettleCanonicalInitialAdmissionHoldRequest");
+      settlementRequestId = parseReadRequestId(request.getSettlementRequestId());
+      identity = decodeHoldIdentity(request.getHoldIdentityBytes());
+      requireTrustedNamespace(identity.request().targetNamespace());
+    } catch (IllegalArgumentException malformed) {
+      fail(
+          responseObserver,
+          Status.INVALID_ARGUMENT,
+          "Canonical World hold settlement request is malformed");
+      return;
+    } catch (NamespaceMismatchException unauthorized) {
+      fail(responseObserver, Status.PERMISSION_DENIED, "World hold namespace is not authorized");
+      return;
+    }
+
+    GameSessionCanonicalInitialAdmissionOwnerProof proof;
+    try {
+      requireEligibleAssociation(identity.request());
+      if (!owner.readIdentity(identity.request()).filter(identity::equals).isPresent()) {
+        fail(
+            responseObserver,
+            Status.NOT_FOUND,
+            "No exact canonical World hold identity is retained");
+        return;
+      }
+      proof = owner.settleFromAuthenticatedOwnerRead(identity);
+    } catch (StatusRuntimeException unavailable) {
+      fail(responseObserver, Status.UNAVAILABLE, "Game Session admission terminal is unavailable");
+      return;
+    } catch (
+        WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException
+        | WorldCanonicalInstanceAssociationRepository.InvalidAssociationEvidenceException
+        | WorldCanonicalInstanceLifecycleReadRepository.InvalidLifecycleEvidenceException
+        | TooManyRowsException
+        invalid) {
+      fail(
+          responseObserver,
+          Status.FAILED_PRECONDITION,
+          "Canonical World hold settlement evidence is inconsistent");
+      return;
+    } catch (CannotCreateTransactionException | DataAccessResourceFailureException unavailable) {
+      fail(responseObserver, Status.UNAVAILABLE, "Canonical World hold storage is unavailable");
+      return;
+    } catch (DataAccessException | org.springframework.dao.DataAccessException storageFailure) {
+      fail(
+          responseObserver,
+          WorldPreparationStorageFailureStatus.from(storageFailure),
+          "Canonical World hold storage operation failed");
+      return;
+    } catch (RuntimeException failure) {
+      fail(responseObserver, Status.INTERNAL, "Canonical World hold settlement failed", failure);
+      return;
+    }
+    if (proof.outcome() == GameSessionCanonicalInitialAdmissionOwnerProof.Outcome.PENDING) {
+      fail(
+          responseObserver,
+          Status.FAILED_PRECONDITION,
+          "Game Session initial admission is still pending");
+      return;
+    }
+    responseObserver.onNext(
+        SettleCanonicalInitialAdmissionHoldResponse.newBuilder()
+            .setSettlementRequestId(settlementRequestId.toString())
+            .setOwnerProofBytes(
+                ByteString.copyFrom(
+                    GameSessionCanonicalInitialAdmissionOwnerProofCodec.canonicalBytes(proof)))
+            .build());
+    responseObserver.onCompleted();
   }
 
   private void requireEligibleAssociation(Request request) {

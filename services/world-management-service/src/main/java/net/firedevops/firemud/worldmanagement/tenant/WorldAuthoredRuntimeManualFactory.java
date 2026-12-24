@@ -4,8 +4,11 @@ import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.time.Duration;
 import java.util.Objects;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionAcquisitionClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionActivationProtectionSettlementClient;
+import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationSettlementClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationAcquisitionClient;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionWorldParticipationHistoricalReadClient;
+import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldLaunchDescriptorClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamesession.CanonicalGameInstanceLaunchAssociationClient;
@@ -56,6 +59,7 @@ public final class WorldAuthoredRuntimeManualFactory {
       WorldAuthoredSourceIntakeGrpcService authoredSource,
       WorldAuthoredVersionIdentityGrpcService versionIdentity,
       WorldCanonicalInstancePreparationGrpcService preparation,
+      WorldStartSessionExecutionTerminalReadGrpcService preparationTerminal,
       WorldOriginalStartSessionProtectedActivationGrpcService protectedActivation,
       WorldOriginalStartSessionActivationTerminalReadGrpcService activationTerminal,
       WorldCanonicalInstanceLifecycleReadGrpcService lifecycle,
@@ -70,6 +74,43 @@ public final class WorldAuthoredRuntimeManualFactory {
       WorldCanonicalFrozenTopologyRepository frozenTopologies,
       WorldRuntimeInstallationRegistry installationRegistry,
       OwnerClients clients) {
+    return createInternal(namespace, dsl, transactions, preparationTimeout, frozenTopologies,
+        installationRegistry, clients, null, null);
+  }
+
+  /**
+   * The ordinary launch composition. World settles Account's original participation after a
+   * committed preparation, and the activation protection after a committed activation, so the next
+   * launch step finds both closed. Registers no listener and no installation.
+   */
+  public static Components createOrdinaryDev(
+      String namespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      Duration preparationTimeout,
+      WorldCanonicalFrozenTopologyRepository frozenTopologies,
+      WorldRuntimeInstallationRegistry installationRegistry,
+      OwnerClients clients,
+      AccountStartSessionWorldParticipationSettlementClient preparationSettlement,
+      AccountStartSessionActivationProtectionSettlementClient activationSettlement) {
+    if (!DevOperatorAction.NAMESPACE.equals(namespace)) {
+      throw new IllegalArgumentException("Ordinary dev launch requires its dedicated namespace");
+    }
+    return createInternal(namespace, dsl, transactions, preparationTimeout, frozenTopologies,
+        installationRegistry, clients, Objects.requireNonNull(preparationSettlement),
+        Objects.requireNonNull(activationSettlement));
+  }
+
+  private static Components createInternal(
+      String namespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      Duration preparationTimeout,
+      WorldCanonicalFrozenTopologyRepository frozenTopologies,
+      WorldRuntimeInstallationRegistry installationRegistry,
+      OwnerClients clients,
+      AccountStartSessionWorldParticipationSettlementClient preparationSettlement,
+      AccountStartSessionActivationProtectionSettlementClient activationSettlement) {
     if (!GrpcPeerIdentity.isValidNamespace(namespace)) {
       throw new IllegalArgumentException("Canonical World namespace required");
     }
@@ -115,20 +156,25 @@ public final class WorldAuthoredRuntimeManualFactory {
     var preparation =
         new WorldCanonicalInstancePreparationRepository(
             dsl, transactions, associations, frozenTopologies, preparationTimeout);
+    var participation =
+        new WorldStartSessionAccountParticipationVerifier(
+            namespace, clients.accountParticipation());
+    var recovery =
+        new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
+            clients.historicalParticipation(), clients.historicalGameSession());
     var preparationOwner =
-        new WorldCanonicalInstancePreparationService(
-            preparation,
-            new WorldStartSessionAccountParticipationVerifier(
-                namespace, clients.accountParticipation()),
-            new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
-                clients.historicalParticipation(), clients.historicalGameSession()),
-            installationRegistry);
+        preparationSettlement == null
+            ? new WorldCanonicalInstancePreparationService(
+                preparation, participation, recovery, installationRegistry)
+            : new WorldCanonicalInstancePreparationService(
+                preparation, participation, recovery, installationRegistry, preparationSettlement);
     var activation = new WorldCanonicalInstanceActivationRepository(dsl, transactions, lifecycle);
     var activationOwner =
         new WorldCanonicalInstanceActivationService(activation, installationRegistry);
     var protectedActivation =
         new WorldOriginalStartSessionProtectedActivationService(
-            activation, activationOwner, clients.activationProtection(), namespace);
+            activation, activationOwner, clients.activationProtection(), namespace,
+            activationSettlement);
     var holds =
         new WorldCanonicalInitialAdmissionHoldRepository(
             dsl, transactions, associations, lifecycle);
@@ -139,6 +185,7 @@ public final class WorldAuthoredRuntimeManualFactory {
         new WorldAuthoredVersionIdentityGrpcService(versions, namespace),
         new WorldCanonicalInstancePreparationGrpcService(
             completeLaunch, assembly, preparationOwner, preparation, lifecycle, namespace),
+        new WorldStartSessionExecutionTerminalReadGrpcService(preparationOwner, namespace),
         new WorldOriginalStartSessionProtectedActivationGrpcService(protectedActivation, namespace),
         new WorldOriginalStartSessionActivationTerminalReadGrpcService(activationOwner, namespace),
         WorldCanonicalInstanceLifecycleReadGrpcService.authoredOnly(lifecycle, namespace),
