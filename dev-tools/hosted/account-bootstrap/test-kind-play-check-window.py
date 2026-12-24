@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Thread
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 
 import kind_initial_account_barrier_attestor as attestation
 import kind_installed_region_hold as region
+import kind_serial_hold
 from kind_initial_account_barrier_owner import _READ_CURRENT, OpenSqlSession
 from kind_installation_hold import KindInstallationHold
 from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
@@ -250,6 +252,9 @@ class PlayCheckWindowTest(unittest.TestCase):
             self.assertTrue(path.exists(), path)
 
         scope = Mock(root=self.root)
+        # The region worker runs only inside the bounded receiver that follows OPEN.
+        token = kind_serial_hold._POST_OPEN_RECEIVER.set((time.monotonic() + 30, Future()))
+        self.addCleanup(kind_serial_hold._POST_OPEN_RECEIVER.reset, token)
         with (
             patch.object(region.RetainedPod, "read"),
             patch.object(region, "read_installed_fixture_actor", return_value=actor),
