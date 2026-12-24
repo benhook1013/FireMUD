@@ -79,7 +79,15 @@ public final class RunOwnedFixtureLookEntityGrpcService
       @Value("${FIREMUD_SMOKE_COMPOSE_PROJECT_NAME:}") String composeProject,
       @Value("${FIREMUD_SMOKE_INITIAL_ADMISSION_CAPABILITY_PATH:}") String capabilityPath,
       @Value("${FIREMUD_SMOKE_AUTHORED_WORLD_SOURCE_RECEIPT_PATH:}") String receiptPath) {
-    this(dsl, transactions, namespace, runId, composeProject, capabilityPath, receiptPath, null,
+    this(
+        dsl,
+        transactions,
+        namespace,
+        runId,
+        composeProject,
+        capabilityPath,
+        receiptPath,
+        null,
         null);
     if (!PreV1GateWaivers.from(environment).enabled()) {
       throw new IllegalArgumentException("Pre-v1 waiver is required for Compose fixture LOOK");
@@ -99,7 +107,14 @@ public final class RunOwnedFixtureLookEntityGrpcService
       throw new IllegalArgumentException("Installed Entity LOOK requires the exact dev peer");
     }
     return new RunOwnedFixtureLookEntityGrpcService(
-        dsl, transactions, namespace, runId, runId, capabilityPath, receiptPath, gameLogicLeaf,
+        dsl,
+        transactions,
+        namespace,
+        runId,
+        runId,
+        capabilityPath,
+        receiptPath,
+        gameLogicLeaf,
         java.util.Objects.requireNonNull(receipts));
   }
 
@@ -251,7 +266,8 @@ public final class RunOwnedFixtureLookEntityGrpcService
       if (wire.getSerializedSize() > 2048 || !wire.getUnknownFields().asMap().isEmpty()) {
         throw new IllegalArgumentException("An exact installed fixture receipt is required");
       }
-      request = ReadPreseededActorAssignmentReceiptRequest.parseFrom(wire.getCanonicalReceiptSelector());
+      request =
+          ReadPreseededActorAssignmentReceiptRequest.parseFrom(wire.getCanonicalReceiptSelector());
       if (!request.toByteString().equals(wire.getCanonicalReceiptSelector())
           || request.getSchemaVersion() != 2
           || !request.hasExpectedTarget()
@@ -269,11 +285,19 @@ public final class RunOwnedFixtureLookEntityGrpcService
       byte[] source = readFixtureFile(receiptPath);
       var fixture = readFixture(capability, source);
       var target = request.getExpectedTarget();
-      if (!fixture.creationEvidence().canonicalTenantId().toString()
+      if (!fixture
+              .creationEvidence()
+              .canonicalTenantId()
+              .toString()
               .equals(target.getCanonicalTenantUuid())
-          || !fixture.fixturePolicySeal().operationId().toString()
+          || !fixture
+              .fixturePolicySeal()
+              .operationId()
+              .toString()
               .equals(target.getFixturePolicySeal().getOperationUuid())
-          || !fixture.fixturePolicySeal().evidenceDigest()
+          || !fixture
+              .fixturePolicySeal()
+              .evidenceDigest()
               .equals(target.getFixturePolicySeal().getEvidenceDigest())) {
         observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
         return;
@@ -287,14 +311,16 @@ public final class RunOwnedFixtureLookEntityGrpcService
         observer.onError(Status.FAILED_PRECONDITION.asRuntimeException());
         return;
       }
-      response = PreseededActorAssignmentGrpcCodec.toReceiptReadResponse(
-          selector, retained.orElseThrow());
+      response =
+          PreseededActorAssignmentGrpcCodec.toReceiptReadResponse(selector, retained.orElseThrow());
     } catch (IOException | RuntimeException unavailable) {
       observer.onError(Status.UNAVAILABLE.asRuntimeException());
       return;
     }
-    observer.onNext(ReadRunOwnedFixtureActorReceiptResponse.newBuilder()
-        .setCanonicalReceipt(response.toByteString()).build());
+    observer.onNext(
+        ReadRunOwnedFixtureActorReceiptResponse.newBuilder()
+            .setCanonicalReceipt(response.toByteString())
+            .build());
     observer.onCompleted();
   }
 

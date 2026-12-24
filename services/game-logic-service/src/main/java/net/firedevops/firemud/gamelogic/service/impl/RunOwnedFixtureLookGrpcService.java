@@ -174,29 +174,40 @@ public final class RunOwnedFixtureLookGrpcService
     if (!selector.canonicalTenantId().toString().equals(target.getCanonicalTenantUuid())
         || !selector.canonicalGameInstanceId().toString().equals(target.getGameInstanceId())
         || !selector.canonicalVersionId().toString().equals(target.getCanonicalVersionUuid())
-        || !selector.playableStateNamespaceId().toString().equals(target.getPlayableStateNamespaceUuid())
+        || !selector
+            .playableStateNamespaceId()
+            .toString()
+            .equals(target.getPlayableStateNamespaceUuid())
         || !selector.worldSlug().equals(target.getWorldSlug())
-        || !selector.playableStateScope().equals(
-            target.getPlayableStateScope().name().replace("PLAYABLE_STATE_SCOPE_", ""))
-        || !selector.expectedReleaseAttestationDigest().equals(
-            target.getFixturePolicySeal().getEvidenceDigest())) {
+        || !selector
+            .playableStateScope()
+            .equals(target.getPlayableStateScope().name().replace("PLAYABLE_STATE_SCOPE_", ""))
+        || !selector
+            .expectedReleaseAttestationDigest()
+            .equals(target.getFixturePolicySeal().getEvidenceDigest())) {
       throw new IllegalArgumentException("Fixture actor placement differs from World selector");
     }
-    var request = ReadPreseededActorAssignmentReceiptRequest.newBuilder()
-        .setSchemaVersion(2)
-        .setPlacementOperationUuid(actor.getPlacementOperationUuid())
-        .setAssignmentUuid(actor.getAssignmentUuid())
-        .setCanonicalAccountUuid(actor.getCanonicalAccountUuid())
-        .setCharacterUuid(actor.getCharacterUuid())
-        .setIntentDigest(actor.getAssignmentIntentDigest())
-        .setExpectedTarget(actor.getExpectedTarget())
-        .build();
-    var wire = entity.withDeadlineAfter(2, TimeUnit.SECONDS)
-        .readRunOwnedFixtureActorReceipt(ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
-            .setCanonicalReceiptSelector(request.toByteString()).build());
+    var request =
+        ReadPreseededActorAssignmentReceiptRequest.newBuilder()
+            .setSchemaVersion(2)
+            .setPlacementOperationUuid(actor.getPlacementOperationUuid())
+            .setAssignmentUuid(actor.getAssignmentUuid())
+            .setCanonicalAccountUuid(actor.getCanonicalAccountUuid())
+            .setCharacterUuid(actor.getCharacterUuid())
+            .setIntentDigest(actor.getAssignmentIntentDigest())
+            .setExpectedTarget(actor.getExpectedTarget())
+            .build();
+    var wire =
+        entity
+            .withDeadlineAfter(2, TimeUnit.SECONDS)
+            .readRunOwnedFixtureActorReceipt(
+                ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
+                    .setCanonicalReceiptSelector(request.toByteString())
+                    .build());
     final ReadPreseededActorAssignmentReceiptResponse response;
     try {
-      if (wire == null || wire.getSerializedSize() > 16 * 1024
+      if (wire == null
+          || wire.getSerializedSize() > 16 * 1024
           || !wire.getUnknownFields().asMap().isEmpty()) {
         throw Status.FAILED_PRECONDITION.asRuntimeException();
       }
@@ -208,7 +219,9 @@ public final class RunOwnedFixtureLookGrpcService
       throw Status.FAILED_PRECONDITION.asRuntimeException();
     }
     if (!PreseededActorAssignmentReceiptShape.matches(request, response)
-        || !actor.getTerminalProofDigest().equals(response.getFixtureGameSessionOwnerProofDigest())) {
+        || !actor
+            .getTerminalProofDigest()
+            .equals(response.getFixtureGameSessionOwnerProofDigest())) {
       throw Status.FAILED_PRECONDITION.asRuntimeException();
     }
     return response;

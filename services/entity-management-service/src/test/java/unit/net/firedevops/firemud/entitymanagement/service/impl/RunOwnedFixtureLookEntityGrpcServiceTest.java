@@ -225,13 +225,19 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
   @Test
   void installedActorReadRejectsMissingOrQuarantinedOwnerReceiptAndUnpinnedPeer(@TempDir Path dir)
       throws Exception {
-    Path capability = Files.writeString(
-        dir.resolve("capability.json"), RunOwnedInitialAdmissionFixtureWireTestData.validCapabilityJson());
-    Path receipt = Files.writeString(
-        dir.resolve("receipt.json"), RunOwnedInitialAdmissionFixtureWireTestData.validSourceReceiptJson());
-    var wire = RunOwnedInitialAdmissionFixtureWireCodec.parseCapability(Files.readAllBytes(capability));
-    var source = RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
-        Files.readAllBytes(receipt), wire);
+    Path capability =
+        Files.writeString(
+            dir.resolve("capability.json"),
+            RunOwnedInitialAdmissionFixtureWireTestData.validCapabilityJson());
+    Path receipt =
+        Files.writeString(
+            dir.resolve("receipt.json"),
+            RunOwnedInitialAdmissionFixtureWireTestData.validSourceReceiptJson());
+    var wire =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseCapability(Files.readAllBytes(capability));
+    var source =
+        RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
+            Files.readAllBytes(receipt), wire);
     Files.setPosixFilePermissions(capability, PosixFilePermissions.fromString("r--------"));
     Files.setPosixFilePermissions(receipt, PosixFilePermissions.fromString("r--------"));
     var certificate = mock(X509Certificate.class);
@@ -239,36 +245,51 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
     var peer = GrpcPeerCertificateEvidence.fromCertificate(certificate).orElseThrow();
     var receipts = mock(PreseededActorAssignmentReceiptService.class);
     when(receipts.read(any())).thenReturn(Optional.empty());
-    var receiver = RunOwnedFixtureLookEntityGrpcService.installed(
-        dsl, transactions, "dev", wire.runId(), capability.toString(), receipt.toString(),
-        peer.leafSha256(), receipts);
+    var receiver =
+        RunOwnedFixtureLookEntityGrpcService.installed(
+            dsl,
+            transactions,
+            "dev",
+            wire.runId(),
+            capability.toString(),
+            receipt.toString(),
+            peer.leafSha256(),
+            receipts);
     var seal = source.fixturePolicySeal();
-    var request = ReadPreseededActorAssignmentReceiptRequest.newBuilder()
-        .setSchemaVersion(2)
-        .setPlacementOperationUuid("41000000-0000-4000-8000-000000000006")
-        .setAssignmentUuid("41000000-0000-4000-8000-000000000007")
-        .setCanonicalAccountUuid("41000000-0000-4000-8000-000000000008")
-        .setCharacterUuid("41000000-0000-4000-8000-000000000009")
-        .setIntentDigest("a".repeat(64))
-        .setExpectedTarget(PreseededActorAssignmentExpectedTarget.newBuilder()
-            .setCanonicalTenantUuid(source.creationEvidence().canonicalTenantId().toString())
-            .setRealmUuid("41000000-0000-4000-8000-000000000005")
-            .setWorldSlug("demo")
-            .setRealmSlug("demo")
-            .setGameInstanceId("41000000-0000-4000-8000-000000000001")
-            .setCatalogRevision(1)
-            .setCanonicalVersionUuid("41000000-0000-4000-8000-000000000004")
-            .setFrozenPolicyDigest(seal.evidenceDigest().substring("sha256:".length()))
-            .setPlayableStateNamespaceUuid("41000000-0000-4000-8000-000000000003")
-            .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
-            .setFixturePolicySeal(PreseededActorAssignmentFixturePolicySeal.newBuilder()
-                .setOperationUuid(seal.operationId().toString())
-                .setEvidenceDigest(seal.evidenceDigest())))
-        .build();
-    var actorWire = ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
-        .setCanonicalReceiptSelector(request.toByteString()).build();
+    var request =
+        ReadPreseededActorAssignmentReceiptRequest.newBuilder()
+            .setSchemaVersion(2)
+            .setPlacementOperationUuid("41000000-0000-4000-8000-000000000006")
+            .setAssignmentUuid("41000000-0000-4000-8000-000000000007")
+            .setCanonicalAccountUuid("41000000-0000-4000-8000-000000000008")
+            .setCharacterUuid("41000000-0000-4000-8000-000000000009")
+            .setIntentDigest("a".repeat(64))
+            .setExpectedTarget(
+                PreseededActorAssignmentExpectedTarget.newBuilder()
+                    .setCanonicalTenantUuid(
+                        source.creationEvidence().canonicalTenantId().toString())
+                    .setRealmUuid("41000000-0000-4000-8000-000000000005")
+                    .setWorldSlug("demo")
+                    .setRealmSlug("demo")
+                    .setGameInstanceId("41000000-0000-4000-8000-000000000001")
+                    .setCatalogRevision(1)
+                    .setCanonicalVersionUuid("41000000-0000-4000-8000-000000000004")
+                    .setFrozenPolicyDigest(seal.evidenceDigest().substring("sha256:".length()))
+                    .setPlayableStateNamespaceUuid("41000000-0000-4000-8000-000000000003")
+                    .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+                    .setFixturePolicySeal(
+                        PreseededActorAssignmentFixturePolicySeal.newBuilder()
+                            .setOperationUuid(seal.operationId().toString())
+                            .setEvidenceDigest(seal.evidenceDigest())))
+            .build();
+    var actorWire =
+        ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
+            .setCanonicalReceiptSelector(request.toByteString())
+            .build();
     var observer = new ActorResult();
-    runAs("game-logic-service", "dev",
+    runAs(
+        "game-logic-service",
+        "dev",
         () -> receiver.readRunOwnedFixtureActorReceipt(actorWire, observer));
     assertThat(observer.failure).isEqualTo(Status.Code.PERMISSION_DENIED);
     verifyNoInteractions(receipts);
@@ -280,10 +301,13 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
     when(installedCapability.runId()).thenReturn(wire.runId());
     when(installedCapability.composeProjectName()).thenReturn(wire.runId());
     try (var codec = mockStatic(RunOwnedInitialAdmissionFixtureWireCodec.class)) {
-      codec.when(() -> RunOwnedInitialAdmissionFixtureWireCodec.parseCapability(any(byte[].class)))
+      codec
+          .when(() -> RunOwnedInitialAdmissionFixtureWireCodec.parseCapability(any(byte[].class)))
           .thenReturn(installedCapability);
-      codec.when(() -> RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
-          any(byte[].class), org.mockito.ArgumentMatchers.eq(installedCapability)))
+      codec
+          .when(() ->
+              RunOwnedInitialAdmissionFixtureWireCodec.parseSourceReceipt(
+                  any(byte[].class), org.mockito.ArgumentMatchers.eq(installedCapability)))
           .thenReturn(source);
       var context =
           Context.ROOT
@@ -293,19 +317,23 @@ class RunOwnedFixtureLookEntityGrpcServiceTest {
                       "spiffe://firemud/ns/dev/sa/game-logic-service", "dev", "game-logic-service"))
               .withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, peer);
       var noncanonical = new ActorResult();
-      var duplicate = actorWire.toBuilder()
-          .setCanonicalReceiptSelector(request.toByteString().concat(request.toByteString()))
-          .build();
+      var duplicate =
+          actorWire.toBuilder()
+              .setCanonicalReceiptSelector(request.toByteString().concat(request.toByteString()))
+              .build();
       context.run(() -> receiver.readRunOwnedFixtureActorReceipt(duplicate, noncanonical));
       assertThat(noncanonical.failure).isEqualTo(Status.Code.INVALID_ARGUMENT);
       var otherSeal = new ActorResult();
-      var mismatch = request.toBuilder()
-          .setExpectedTarget(request.getExpectedTarget().toBuilder()
-              .setFixturePolicySeal(request.getExpectedTarget().getFixturePolicySeal().toBuilder()
-                  .setOperationUuid("41000000-0000-4000-8000-000000000099")))
-          .build();
-      var mismatchWire = actorWire.toBuilder()
-          .setCanonicalReceiptSelector(mismatch.toByteString()).build();
+      var mismatch =
+          request.toBuilder()
+              .setExpectedTarget(
+                  request.getExpectedTarget().toBuilder()
+                      .setFixturePolicySeal(
+                          request.getExpectedTarget().getFixturePolicySeal().toBuilder()
+                              .setOperationUuid("41000000-0000-4000-8000-000000000099")))
+              .build();
+      var mismatchWire =
+          actorWire.toBuilder().setCanonicalReceiptSelector(mismatch.toByteString()).build();
       context.run(() -> receiver.readRunOwnedFixtureActorReceipt(mismatchWire, otherSeal));
       assertThat(otherSeal.failure).isEqualTo(Status.Code.PERMISSION_DENIED);
       verifyNoInteractions(receipts);

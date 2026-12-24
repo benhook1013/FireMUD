@@ -97,6 +97,7 @@ COMMIT;
 
 # Effective privileges include PUBLIC, ownership and inherited rights. System
 # catalogs are not actor payload; check every non-system schema and its objects.
+# PUBLIC may execute functions by default, so only count those in a usable schema.
 _EFFECTIVE = """
 WITH writer AS (
   SELECT * FROM pg_roles WHERE rolname='entity_fixture_actor_writer'
@@ -129,7 +130,7 @@ SELECT json_build_object(
         ELSE false END)
     AND NOT EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
       WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND left(n.nspname,3) <> 'pg_'
-      AND has_function_privilege(r.oid,p.oid,'EXECUTE'))
+      AND has_schema_privilege(r.oid,n.oid,'USAGE') AND has_function_privilege(r.oid,p.oid,'EXECUTE')))
 FROM writer r;
 """
 

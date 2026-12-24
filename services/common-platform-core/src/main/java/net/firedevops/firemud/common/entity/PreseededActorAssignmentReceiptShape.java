@@ -5,7 +5,9 @@ import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentReceip
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptResponse;
 
-/** Closed response shape shared by authenticated readers of Entity's immutable assignment receipt. */
+/**
+ * Closed response shape shared by authenticated readers of Entity's immutable assignment receipt.
+ */
 public final class PreseededActorAssignmentReceiptShape {
   private static final int MAX_WIRE_BYTES = 16 * 1024;
 

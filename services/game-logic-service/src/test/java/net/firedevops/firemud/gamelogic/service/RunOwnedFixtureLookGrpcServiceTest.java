@@ -19,13 +19,13 @@ import net.firedevops.firemud.common.prev1.PreV1GateWaivers;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleEvidence;
 import net.firedevops.firemud.common.world.WorldCanonicalInstanceLifecycleGrpcCodec;
 import net.firedevops.firemud.common.world.WorldRunOwnedFixtureLifecycleEvidence;
+import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
 import net.firedevops.firemud.entitymanagement.v1.EntityManagementServiceGrpc.EntityManagementServiceBlockingStub;
 import net.firedevops.firemud.entitymanagement.v1.ListRoomEntitiesResponse;
-import net.firedevops.firemud.entitymanagement.v1.CanonicalGameplayRosterActorKind;
 import net.firedevops.firemud.entitymanagement.v1.PlayableStateScope;
+import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentExpectedTarget;
 import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentReceiptStatus;
-import net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentCorePayload;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptRequest;
 import net.firedevops.firemud.entitymanagement.v1.ReadPreseededActorAssignmentReceiptResponse;
 import net.firedevops.firemud.entitymanagement.v1.ReadRunOwnedFixtureActorReceiptRequest;
@@ -77,8 +77,7 @@ class RunOwnedFixtureLookGrpcServiceTest {
 
   @ParameterizedTest
   @EnumSource(Outcome.class)
-  void requiresExactWorldEntityWorldObservationBeforeProjection(Outcome outcome)
-      throws Exception {
+  void requiresExactWorldEntityWorldObservationBeforeProjection(Outcome outcome) throws Exception {
     boolean installed = outcome.name().startsWith("INSTALLED_");
     String namespace = installed ? "dev" : "test";
     var selector =
@@ -113,11 +112,13 @@ class RunOwnedFixtureLookGrpcServiceTest {
             .setPreferredLocale("en");
     var calls = new ArrayList<String>();
     RunOwnedFixtureLookGrpcService receiver = service;
-    Context context = Context.ROOT.withValue(
-        GrpcPeerIdentity.CONTEXT_KEY,
-        new GrpcPeerIdentity(
-            "spiffe://firemud/ns/" + namespace + "/sa/game-session-service",
-            namespace, "game-session-service"));
+    Context context =
+        Context.ROOT.withValue(
+            GrpcPeerIdentity.CONTEXT_KEY,
+            new GrpcPeerIdentity(
+                "spiffe://firemud/ns/" + namespace + "/sa/game-session-service",
+                namespace,
+                "game-session-service"));
     if (installed) {
       var certificate = mock(X509Certificate.class);
       when(certificate.getEncoded()).thenReturn(new byte[] {1, 2, 3});
@@ -125,72 +126,87 @@ class RunOwnedFixtureLookGrpcServiceTest {
       context = context.withValue(GrpcPeerCertificateEvidence.CONTEXT_KEY, peer);
       var environment = new MockEnvironment().withProperty(PreV1GateWaivers.PROPERTY, "false");
       environment.setActiveProfiles("installed-play-kind");
-      receiver = new RunOwnedFixtureLookGrpcService(
-          world, entity, look, environment, namespace, true, peer.leafSha256());
-      var target = PreseededActorAssignmentExpectedTarget.newBuilder()
-          .setCanonicalTenantUuid(room.getTenantId())
-          .setGameInstanceId(room.getGameInstanceId())
-          .setCanonicalVersionUuid(selector.canonicalVersionId().toString())
-          .setPlayableStateNamespaceUuid(selector.playableStateNamespaceId().toString())
-          .setWorldSlug(selector.worldSlug())
-          .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
-          .setFixturePolicySeal(
-              net.firedevops.firemud.entitymanagement.v1.PreseededActorAssignmentFixturePolicySeal
-                  .newBuilder().setOperationUuid(selector.readRequestId().toString())
-                  .setEvidenceDigest(digest('3')))
-          .build();
-      var actor = CanonicalInitialPlayerLocationRequest.newBuilder()
-          .setSchemaVersion(3)
-          .setPlacementOperationUuid("41000000-0000-4000-8000-000000000006")
-          .setAssignmentUuid("41000000-0000-4000-8000-000000000007")
-          .setCanonicalAccountUuid("41000000-0000-4000-8000-000000000008")
-          .setCharacterUuid("41000000-0000-4000-8000-000000000009")
-          .setAssignmentIntentDigest("a".repeat(64))
-          .setTerminalProofDigest(digest('7'))
-          .setExpectedTarget(target)
-          .build();
+      receiver =
+          new RunOwnedFixtureLookGrpcService(
+              world, entity, look, environment, namespace, true, peer.leafSha256());
+      var target =
+          PreseededActorAssignmentExpectedTarget.newBuilder()
+              .setCanonicalTenantUuid(room.getTenantId())
+              .setGameInstanceId(room.getGameInstanceId())
+              .setCanonicalVersionUuid(selector.canonicalVersionId().toString())
+              .setPlayableStateNamespaceUuid(selector.playableStateNamespaceId().toString())
+              .setWorldSlug(selector.worldSlug())
+              .setPlayableStateScope(PlayableStateScope.PLAYABLE_STATE_SCOPE_SHARED)
+              .setFixturePolicySeal(
+                  net.firedevops.firemud.entitymanagement.v1
+                      .PreseededActorAssignmentFixturePolicySeal.newBuilder()
+                      .setOperationUuid(selector.readRequestId().toString())
+                      .setEvidenceDigest(digest('3')))
+              .build();
+      var actor =
+          CanonicalInitialPlayerLocationRequest.newBuilder()
+              .setSchemaVersion(3)
+              .setPlacementOperationUuid("41000000-0000-4000-8000-000000000006")
+              .setAssignmentUuid("41000000-0000-4000-8000-000000000007")
+              .setCanonicalAccountUuid("41000000-0000-4000-8000-000000000008")
+              .setCharacterUuid("41000000-0000-4000-8000-000000000009")
+              .setAssignmentIntentDigest("a".repeat(64))
+              .setTerminalProofDigest(digest('7'))
+              .setExpectedTarget(target)
+              .build();
       requestBuilder.setActorPlacement(actor);
-      var receiptRequest = ReadPreseededActorAssignmentReceiptRequest.newBuilder()
-          .setSchemaVersion(2)
-          .setPlacementOperationUuid(actor.getPlacementOperationUuid())
-          .setAssignmentUuid(actor.getAssignmentUuid())
-          .setCanonicalAccountUuid(actor.getCanonicalAccountUuid())
-          .setCharacterUuid(actor.getCharacterUuid())
-          .setIntentDigest(actor.getAssignmentIntentDigest())
-          .setExpectedTarget(target)
-          .build();
-      var receipt = ReadPreseededActorAssignmentReceiptResponse.newBuilder()
-          .setSchemaVersion(2)
-          .setPlacementOperationUuid(receiptRequest.getPlacementOperationUuid())
-          .setAssignmentUuid(receiptRequest.getAssignmentUuid())
-          .setCanonicalAccountUuid(receiptRequest.getCanonicalAccountUuid())
-          .setCharacterUuid(receiptRequest.getCharacterUuid())
-          .setIntentDigest(receiptRequest.getIntentDigest())
-          .setExpectedTarget(target)
-          .setStatus(PreseededActorAssignmentReceiptStatus.PRESEEDED_ACTOR_ASSIGNMENT_RECEIPT_STATUS_ASSIGNED)
-          .setCorePayload(PreseededActorAssignmentCorePayload.newBuilder()
-              .setActorKind(CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
-              .setDisplayName("Actor"))
-          .setFixtureGameSessionOwnerProofDigest(actor.getTerminalProofDigest())
-          .build();
+      var receiptRequest =
+          ReadPreseededActorAssignmentReceiptRequest.newBuilder()
+              .setSchemaVersion(2)
+              .setPlacementOperationUuid(actor.getPlacementOperationUuid())
+              .setAssignmentUuid(actor.getAssignmentUuid())
+              .setCanonicalAccountUuid(actor.getCanonicalAccountUuid())
+              .setCharacterUuid(actor.getCharacterUuid())
+              .setIntentDigest(actor.getAssignmentIntentDigest())
+              .setExpectedTarget(target)
+              .build();
+      var receipt =
+          ReadPreseededActorAssignmentReceiptResponse.newBuilder()
+              .setSchemaVersion(2)
+              .setPlacementOperationUuid(receiptRequest.getPlacementOperationUuid())
+              .setAssignmentUuid(receiptRequest.getAssignmentUuid())
+              .setCanonicalAccountUuid(receiptRequest.getCanonicalAccountUuid())
+              .setCharacterUuid(receiptRequest.getCharacterUuid())
+              .setIntentDigest(receiptRequest.getIntentDigest())
+              .setExpectedTarget(target)
+              .setStatus(
+                  PreseededActorAssignmentReceiptStatus
+                      .PRESEEDED_ACTOR_ASSIGNMENT_RECEIPT_STATUS_ASSIGNED)
+              .setCorePayload(
+                  PreseededActorAssignmentCorePayload.newBuilder()
+                      .setActorKind(
+                          CanonicalGameplayRosterActorKind.CANONICAL_ROSTER_ACTOR_KIND_PLAYER)
+                      .setDisplayName("Actor"))
+              .setFixtureGameSessionOwnerProofDigest(actor.getTerminalProofDigest())
+              .build();
       when(entity.readRunOwnedFixtureActorReceipt(
-          ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
-              .setCanonicalReceiptSelector(receiptRequest.toByteString()).build()))
+              ReadRunOwnedFixtureActorReceiptRequest.newBuilder()
+                  .setCanonicalReceiptSelector(receiptRequest.toByteString())
+                  .build()))
           .thenAnswer(ignored -> {
-        boolean before = calls.isEmpty();
-        calls.add("receipt");
-        if (outcome == Outcome.INSTALLED_MISMATCH) {
-          return actorWire(receipt.toBuilder().setFixtureGameSessionOwnerProofDigest(digest('8')).build());
-        }
-        if (!before && outcome == Outcome.INSTALLED_QUARANTINED) {
-          throw Status.FAILED_PRECONDITION.asRuntimeException();
-        }
-        if (!before && outcome == Outcome.INSTALLED_CHANGED_RECEIPT) {
-          return actorWire(receipt.toBuilder().setCorePayload(receipt.getCorePayload().toBuilder()
-              .setDisplayName("Changed")).build());
-        }
-        return actorWire(receipt);
-      });
+            boolean before = calls.isEmpty();
+            calls.add("receipt");
+            if (outcome == Outcome.INSTALLED_MISMATCH) {
+              return actorWire(
+                  receipt.toBuilder().setFixtureGameSessionOwnerProofDigest(digest('8')).build());
+            }
+            if (!before && outcome == Outcome.INSTALLED_QUARANTINED) {
+              throw Status.FAILED_PRECONDITION.asRuntimeException();
+            }
+            if (!before && outcome == Outcome.INSTALLED_CHANGED_RECEIPT) {
+              return actorWire(
+                  receipt.toBuilder()
+                      .setCorePayload(
+                          receipt.getCorePayload().toBuilder().setDisplayName("Changed"))
+                      .build());
+            }
+            return actorWire(receipt);
+          });
     }
     var request = requestBuilder.build();
     String readFence =
@@ -256,17 +272,17 @@ class RunOwnedFixtureLookGrpcServiceTest {
 
     var result = new Result();
     var selectedReceiver = receiver;
-    context.run(
-        () ->
-            selectedReceiver.resolveRunOwnedFixtureLook(
-                ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
+    context.run(() ->
+        selectedReceiver.resolveRunOwnedFixtureLook(
+            ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
 
     List<String> expected =
         switch (outcome) {
           case SUCCESS -> List.of("world", "entity", "world", "project");
           case POPULATED_GROUND -> List.of("world", "entity");
           case CHANGED_WORLD -> List.of("world", "entity", "world");
-          case INSTALLED_SUCCESS -> List.of("receipt", "world", "entity", "world", "receipt", "project");
+          case INSTALLED_SUCCESS ->
+              List.of("receipt", "world", "entity", "world", "receipt", "project");
           case INSTALLED_MISMATCH -> List.of("receipt");
           case INSTALLED_CHANGED_RECEIPT, INSTALLED_QUARANTINED ->
               List.of("receipt", "world", "entity", "world", "receipt");
@@ -308,7 +324,8 @@ class RunOwnedFixtureLookGrpcServiceTest {
   private static ReadRunOwnedFixtureActorReceiptResponse actorWire(
       ReadPreseededActorAssignmentReceiptResponse receipt) {
     return ReadRunOwnedFixtureActorReceiptResponse.newBuilder()
-        .setCanonicalReceipt(receipt.toByteString()).build();
+        .setCanonicalReceipt(receipt.toByteString())
+        .build();
   }
 
   private static String digest(char digit) {

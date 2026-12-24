@@ -1,6 +1,7 @@
 """Inert tests of exact fixture Entity retirement and companion proof."""
 import copy
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -91,6 +92,12 @@ class Retirement(unittest.TestCase):
             self.assertEqual(owner["entity"], proof)
             # The only cleanup receipt is emitted after independent physical disposal in complete_cleanup.
             self.assertFalse((root / "smoke-cleanup-receipt.json").exists())
+
+    def test_queries_close_every_bracket(self):
+        # The other tests replace the database call, so they never parse this SQL.
+        for query in (cleanup._IDENT, cleanup._FENCE, cleanup._EFFECTIVE, cleanup._rows_query()):
+            for statement in re.sub(r"'[^']*'", "''", query).split(";"):
+                self.assertEqual(statement.count("("), statement.count(")"), statement)
 
     def test_remaining_effective_grant_prevents_readback(self):
         grant, _ = sample()
