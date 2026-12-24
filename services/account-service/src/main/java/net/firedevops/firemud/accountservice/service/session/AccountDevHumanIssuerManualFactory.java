@@ -71,7 +71,7 @@ final class AccountDevHumanIssuerManualFactory {
     }
     var authority = new AccountControlUiAuthority(sources, accounts, upstream, restrictions, dsl);
     var actors =
-        new AccountControlUiActorService(
+        AccountControlUiActorService.beforeSignerPublication(
             operations, authority, signers, registry, jwks, fences, transactions, clock);
     var issuer =
         new AccountControlUiIssuanceService(

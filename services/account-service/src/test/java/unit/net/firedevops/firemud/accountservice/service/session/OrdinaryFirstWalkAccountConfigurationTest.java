@@ -2,6 +2,7 @@ package net.firedevops.firemud.accountservice.service.session;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -197,7 +198,8 @@ class OrdinaryFirstWalkAccountConfigurationTest {
                     };
                   });
     }
-    // The protected JWKS graph needs a cluster; its own tests cover it.
+    // The protected JWKS graph needs a cluster; its own tests cover it. On a new installation it
+    // has nothing to pin yet, which must not stop Account from starting.
     return runner
         .withBean(
             "accountPublicJwksApiBinding",
@@ -210,9 +212,15 @@ class OrdinaryFirstWalkAccountConfigurationTest {
         .withBean(
             "accountPublicTrustedJwks",
             AccountJwtJwksTrustedSource.class,
-            () -> mock(AccountJwtJwksTrustedSource.class))
+            OrdinaryFirstWalkAccountConfigurationTest::nothingPublishedYet)
         .withAllowBeanDefinitionOverriding(true)
         .withUserConfiguration(OrdinaryFirstWalkAccountConfiguration.class);
+  }
+
+  private static AccountJwtJwksTrustedSource nothingPublishedYet() {
+    var source = mock(AccountJwtJwksTrustedSource.class);
+    when(source.sourceIdentity()).thenThrow(new IllegalStateException("nothing published"));
+    return source;
   }
 
   private static <T> ApplicationContextRunner withMock(

@@ -39,8 +39,9 @@ class OrdinaryFirstWalkGameSessionConfigurationTest {
           .withBean(GameLogicClient.class, () -> mock(GameLogicClient.class))
           .withBean(GameplayCommandRepository.class, () -> mock(GameplayCommandRepository.class))
           .withBean(TextCommandParser.class, () -> mock(TextCommandParser.class))
-          .withBean(BlockingGrpcStubCustomizer.class, 
- () -> mock(BlockingGrpcStubCustomizer.class, call -> call.getArgument(0)))
+          .withBean(
+              BlockingGrpcStubCustomizer.class,
+              () -> mock(BlockingGrpcStubCustomizer.class, call -> call.getArgument(0)))
           .withInitializer(OrdinaryFirstWalkGameSessionConfigurationTest::registerGameplay)
           .withUserConfiguration(OrdinaryFirstWalkGameSessionConfiguration.class);
 
