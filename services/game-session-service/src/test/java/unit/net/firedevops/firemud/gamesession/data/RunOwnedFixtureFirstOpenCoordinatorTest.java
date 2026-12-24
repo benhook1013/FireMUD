@@ -10,6 +10,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -38,6 +39,7 @@ import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionIn
 import net.firedevops.firemud.gamesession.repository.CanonicalInitialAdmissionRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalInstanceLaunchRepository.FixtureCanonicalInstanceLaunch;
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository.FixtureCanonicalRealmCatalog;
+import net.firedevops.firemud.gamesession.repository.InstalledIssuerCoordinationPublisher.CompletionAcknowledgementUnavailable;
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository;
 import net.firedevops.firemud.gamesession.repository.RunOwnedFixtureRuntimeCompletionRepository.Completion;
 import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
@@ -93,6 +95,26 @@ class RunOwnedFixtureFirstOpenCoordinatorTest {
     order.verify(bootstrap).ensureOpen();
     order.verify(second).witness();
     order.verifyNoMoreInteractions();
+  }
+
+  @Test
+  void lostIssuerAcknowledgementRetriesTheSameCompletionWithoutRequalifyingTheBaseline() {
+    var coordinator = mock(RunOwnedFixtureFirstOpenCoordinator.class);
+    var bootstrap = mock(RunOwnedIssuerBootstrap.class);
+    var qualified = mock(RunOwnedIssuerBootstrap.QualifiedOpen.class);
+    when(coordinator.openFirstRealm()).thenReturn(mock(CanonicalInitialAdmissionOwnerProof.class));
+    when(bootstrap.ensureOpen()).thenReturn(qualified);
+    doThrow(new CompletionAcknowledgementUnavailable()).doNothing().when(qualified).witness();
+    var driver = new RunOwnedFixtureFirstOpenDriver(coordinator, () -> bootstrap);
+
+    driver.openWhenReady();
+    driver.openWhenReady();
+    driver.openWhenReady();
+    driver.openWhenReady();
+
+    verify(coordinator).openFirstRealm();
+    verify(bootstrap).ensureOpen();
+    verify(qualified, times(2)).witness();
   }
 
   @ParameterizedTest

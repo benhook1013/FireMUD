@@ -56,13 +56,22 @@ public final class CanonicalGameplayIssuerBootstrapCoverageOwner {
                     checkpoint.exactCheckpointBytes(), checkpoint.latestIssuerEventBytes()));
     var partitionOwner =
         new CanonicalGameplayIssuerBootstrapPartitionRedisOwner(redis, scripts, source);
-    var anchor =
-        new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, source)
-            .completeInitialBootstrap(operation.operationId(), operation.requestId());
+    return new CanonicalGameplayIssuerBootstrapCoverageOwner(dsl, partitionOwner, source)
+        .installInitialOpen(operation.operationId(), operation.requestId());
+  }
+
+  InitialOpenInstallation installInitialOpen(UUID bootstrapOperationId, UUID bootstrapRequestId) {
+    var anchor = completeInitialBootstrap(bootstrapOperationId, bootstrapRequestId);
+    // Even an exact retry needs fresh physical evidence before installing live control.
+    var verified = verifyInstalledPhysicalCoverage(bootstrapOperationId, bootstrapRequestId);
+    if (!Arrays.equals(anchor.exactAnchorBytes(), verified.exactAnchorBytes())
+        || !anchor.exactAnchorDigest().equals(verified.exactAnchorDigest())) {
+      throw unavailable("Installed issuer anchor changed before initial live control");
+    }
     var control =
         new CanonicalGameplayIssuerAdmissionControlRepository(dsl)
-            .installInitialOpen(anchor, source);
-    return new InitialOpenInstallation(anchor, control);
+            .installInitialOpen(verified, currentStateSource);
+    return new InitialOpenInstallation(verified, control);
   }
 
   record InitialOpenInstallation(

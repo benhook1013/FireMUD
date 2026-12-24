@@ -3,6 +3,7 @@ package net.firedevops.firemud.gamesession.data;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import net.firedevops.firemud.gamesession.repository.InstalledIssuerCoordinationPublisher.CompletionAcknowledgementUnavailable;
 import net.firedevops.firemud.gamesession.repository.RunOwnedIssuerBootstrap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,6 +21,7 @@ public final class RunOwnedFixtureFirstOpenDriver {
   private final AtomicBoolean opened = new AtomicBoolean();
   private final AtomicBoolean issuerOpened = new AtomicBoolean();
   private final Supplier<RunOwnedIssuerBootstrap> issuer;
+  private RunOwnedIssuerBootstrap.QualifiedOpen pendingIssuerCompletion;
 
   public RunOwnedFixtureFirstOpenDriver(RunOwnedFixtureFirstOpenCoordinator coordinator) {
     this(coordinator, () -> null);
@@ -48,15 +50,22 @@ public final class RunOwnedFixtureFirstOpenDriver {
     }
   }
 
-  private void openIssuer() {
+  private synchronized void openIssuer() {
     if (issuerOpened.get()) return;
     try {
-      var bootstrap = issuer.get();
-      if (bootstrap == null) return;
-      bootstrap.ensureOpen().witness();
+      if (pendingIssuerCompletion == null) {
+        var bootstrap = issuer.get();
+        if (bootstrap == null) return;
+        pendingIssuerCompletion = bootstrap.ensureOpen();
+      }
+      pendingIssuerCompletion.witness();
+      pendingIssuerCompletion = null;
       issuerOpened.set(true);
       LOG.info("Run-owned fixture issuer OPEN committed");
+    } catch (CompletionAcknowledgementUnavailable ambiguous) {
+      LOG.warn("Retrying the exact installed issuer completion acknowledgement");
     } catch (RuntimeException unavailable) {
+      pendingIssuerCompletion = null;
       LOG.warn(
           "Run-owned fixture issuer OPEN unavailable (type={})",
           unavailable.getClass().getSimpleName());

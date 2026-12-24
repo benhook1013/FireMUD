@@ -523,6 +523,59 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
         .hasStackTraceContaining("verifyInitializedTimeline");
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void finalRegionProofUsesOneRedisConnectionAndRefusesItsLoss(boolean loseConnection) {
+    repairAccountMember();
+    bridge();
+    var source = inventory.readOriginalNewFinalAdmissionSource(decision);
+    var placementReads = new AtomicInteger();
+    var lostConnections = new AtomicInteger();
+    sources.beforePlacementReply =
+        () -> {
+          // The second World read falls between the proof's first and last Redis checks.
+          if (placementReads.incrementAndGet() == 2 && loseConnection) {
+            lostConnections.addAndGet(
+                admin
+                    .clientKill(io.lettuce.core.KillArgs.Builder.user(PRINCIPAL).skipme())
+                    .intValue());
+          }
+        };
+    long connectionsBefore = redisConnectionsReceived();
+    org.assertj.core.api.ThrowableAssert.ThrowingCallable check =
+        () ->
+            regionBinding
+                .owner()
+                .revalidateOriginalNewFinalBinding(
+                    regionBinding.installation(),
+                    source,
+                    OperationDeadline.start(CLOCK, deadline()),
+                    CLOCK);
+
+    if (loseConnection) {
+      assertThatThrownBy(check)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessage("Canonical Game Session region lease is unavailable");
+      assertThat(lostConnections.get()).isPositive();
+      assertThat(redisConnectionsReceived() - connectionsBefore).isEqualTo(1);
+    } else {
+      org.assertj.core.api.Assertions.assertThatCode(check).doesNotThrowAnyException();
+      // The proof uses one connection; the bridge's closing owner check opens the other.
+      assertThat(redisConnectionsReceived() - connectionsBefore).isEqualTo(2);
+    }
+    assertThat(placementReads.get()).isEqualTo(2);
+  }
+
+  private long redisConnectionsReceived() {
+    return admin
+        .info("stats")
+        .lines()
+        .filter(line -> line.startsWith("total_connections_received:"))
+        .mapToLong(line -> Long.parseLong(line.substring(line.indexOf(':') + 1).strip()))
+        .findFirst()
+        .orElseThrow();
+  }
+
   @Test
   void finalRegionProofUsesForegroundCapacityWhileBackgroundQuotaIsFull()
       throws InterruptedException {

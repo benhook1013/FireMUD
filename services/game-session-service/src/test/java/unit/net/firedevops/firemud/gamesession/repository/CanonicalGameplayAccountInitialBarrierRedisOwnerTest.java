@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -257,6 +258,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
 
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(snapshot);
+    when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId))
+        .thenThrow(new IllegalStateException("retained target has no verified OPEN"));
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     var assignment = mock(CanonicalGameplayTenantGameplayTagRepository.Assignment.class);
@@ -305,8 +308,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
         new CanonicalGameplayAccountInitialBarrierRedisOwner(
             redis, catalog, repository, tenantTags, receiver);
     var proof =
-        owner.initializeOnce(
-            original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId);
+        owner.verifyOrInitializeInstalledFixture(
+            original, fixtureLogin(accountId), tenantId, namespaceId);
 
     assertThat(proof)
         .isEqualTo(
@@ -364,7 +367,9 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(never);
     when(repository.recordDispatchPossible(requestId, before)).thenReturn(possible);
-    when(repository.readCurrent(requestId)).thenReturn(possible);
+    when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId))
+        .thenThrow(new IllegalStateException("retained target has no verified OPEN"));
+    when(repository.readCurrent(requestId)).thenReturn(never, possible);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     var assignment = mock(CanonicalGameplayTenantGameplayTagRepository.Assignment.class);
     when(tenantTags.assignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
@@ -413,8 +418,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             redis, catalog, repository, tenantTags, receiver);
 
     var proof =
-        owner.initializeOnce(
-            original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId);
+        owner.verifyOrInitializeInstalledFixture(
+            original, fixtureLogin(accountId), tenantId, namespaceId);
 
     assertThat(proof)
         .isEqualTo(
@@ -691,7 +696,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(assignment.tenantGameplayTag()).thenReturn(tag);
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId))
-        .thenReturn(snapshot);
+        .thenReturn(Optional.of(snapshot));
     when(repository.readCurrent(requestId)).thenReturn(snapshot);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     when(tenantTags.existingAssignmentForInitialBarrierTarget(requestId)).thenReturn(assignment);
@@ -759,7 +764,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     UUID namespaceId = UUID.randomUUID();
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.readInstalledOpenForTarget(missingAccount, tenantId, namespaceId))
-        .thenThrow(new IllegalStateException("no installed target"));
+        .thenReturn(Optional.empty());
     when(repository.readInstalledOpenForTarget(ambiguousAccount, tenantId, namespaceId))
         .thenThrow(new IllegalStateException("multiple installed targets"));
     when(repository.readInstalledOpenForTarget(staleAccount, tenantId, namespaceId))
@@ -776,10 +781,13 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     var ambiguous = owner.verifyCurrentOpenForTarget(ambiguousAccount, tenantId, namespaceId);
     var stale = owner.verifyCurrentOpenForTarget(staleAccount, tenantId, namespaceId);
 
+    assertThat(missing)
+        .isEqualTo(
+            new CanonicalGameplayAccountInitialOpenProof.Refused(
+                CanonicalGameplayAccountInitialOpenProof.Reason.INITIAL_TARGET_ABSENT));
     var refused =
         new CanonicalGameplayAccountInitialOpenProof.Refused(
             CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE);
-    assertThat(missing).isEqualTo(refused);
     assertThat(ambiguous).isEqualTo(refused);
     assertThat(stale).isEqualTo(refused);
     verify(repository).readInstalledOpenForTarget(missingAccount, tenantId, namespaceId);
@@ -802,7 +810,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             namespaceId,
             CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED);
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
-    when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId)).thenReturn(never);
+    when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId))
+        .thenReturn(Optional.of(never));
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
     var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
     RedisClient redis = mock(RedisClient.class);
@@ -890,6 +899,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     when(assignment.tenantGameplayTag()).thenReturn(tag);
     var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
     when(repository.beginOrRead(any(), any(), any(), any())).thenReturn(pending);
+    when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId))
+        .thenThrow(new IllegalStateException("retained target has no verified OPEN"));
     when(repository.readCurrent(requestId)).thenReturn(pending);
     when(repository.acceptOpenReadback(any(), any())).thenReturn(installed);
     var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
@@ -932,8 +943,8 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
             redis, catalog, repository, tenantTags, receiver);
 
     var proof =
-        owner.initializeOnce(
-            original, mock(CanonicalGameplayLoginResult.class), tenantId, namespaceId);
+        owner.verifyOrInitializeInstalledFixture(
+            original, fixtureLogin(accountId), tenantId, namespaceId);
 
     if (attestationChanged) {
       assertThat(proof)
@@ -952,7 +963,7 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     assertThat(current.originalRequestId()).isEqualTo(requestId);
     assertThat(current.exactFields()).isEqualTo(expected.fields());
     assertThat(current.observationDeadline()).isSameAs(beforeReadback.observationDeadline());
-    verify(repository).readCurrent(requestId);
+    verify(repository, org.mockito.Mockito.times(2)).readCurrent(requestId);
     var observationOrder =
         org.mockito.Mockito.inOrder(receiver, commands, redisReadback, repository);
     observationOrder.verify(receiver).observeForInitialAccountBarrier(requestId);
@@ -970,6 +981,58 @@ class CanonicalGameplayAccountInitialBarrierRedisOwnerTest {
     verify(commands).hgetall(any(byte[].class));
     verify(commands, org.mockito.Mockito.never())
         .evalsha(any(), any(), any(byte[][].class), any(byte[][].class));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void installedFixtureDoesNotResumeWrongOrAbandonedOriginal(boolean abandoned) {
+    UUID accountId = UUID.randomUUID();
+    UUID tenantId = UUID.randomUUID();
+    UUID namespaceId = UUID.randomUUID();
+    var original =
+        new InitialGameplayLoginAttemptCoordinates(UUID.randomUUID(), UUID.randomUUID(), 17L);
+    var repository = mock(CanonicalGameplayAccountInitialBarrierInitializerRepository.class);
+    when(repository.readInstalledOpenForTarget(accountId, tenantId, namespaceId))
+        .thenThrow(new IllegalStateException("retained target has no verified OPEN"));
+    if (abandoned) {
+      when(repository.readCurrent(original.requestId()))
+          .thenThrow(new IllegalStateException("Original INITIAL LOGIN was abandoned"));
+    } else {
+      when(repository.readCurrent(original.requestId()))
+          .thenReturn(
+              snapshot(
+                  UUID.randomUUID(),
+                  new InitialGameplayLoginAttemptCoordinates(
+                      original.requestId(), UUID.randomUUID(), original.expectedAttemptFence()),
+                  accountId,
+                  tenantId,
+                  namespaceId,
+                  CanonicalGameplayAccountInitialBarrierInitializerRepository.State
+                      .NEVER_DISPATCHED));
+    }
+    var tenantTags = mock(CanonicalGameplayTenantGameplayTagRepository.class);
+    var receiver = mock(CanonicalGameplayProtectedIncarnationReceiver.class);
+    RedisClient redis = mock(RedisClient.class);
+    RedisScriptCatalog catalog = mock(RedisScriptCatalog.class);
+    var owner =
+        new CanonicalGameplayAccountInitialBarrierRedisOwner(
+            redis, catalog, repository, tenantTags, receiver);
+    assertThat(
+            owner.verifyOrInitializeInstalledFixture(
+                original, fixtureLogin(accountId), tenantId, namespaceId))
+        .isEqualTo(
+            new CanonicalGameplayAccountInitialOpenProof.Refused(
+                CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE));
+    verify(repository, org.mockito.Mockito.never()).beginOrRead(any(), any(), any(), any());
+    verifyNoInteractions(tenantTags, receiver, redis, catalog);
+  }
+
+  private static CanonicalGameplayLoginResult fixtureLogin(UUID accountId) {
+    var login = mock(CanonicalGameplayLoginResult.class);
+    var evidence = mock(CanonicalGameplayLoginResult.NonSecretEvidence.class);
+    when(login.evidence()).thenReturn(evidence);
+    when(evidence.accountId()).thenReturn(accountId);
+    return login;
   }
 
   private static CanonicalGameplayAccountInitialBarrierInitializerRepository.InitializerSnapshot

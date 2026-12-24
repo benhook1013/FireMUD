@@ -59,6 +59,8 @@ import org.jooq.DSLContext;
 import org.jooq.Record;
 import org.jooq.exception.DataAccessException;
 import org.jooq.impl.DSL;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -68,6 +70,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
  * Missing/interrupted installation never permits replacement installation or no-commit evidence.
  */
 public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
+  private static final Logger LOG =
+      LoggerFactory.getLogger(CanonicalGameplayOriginalNewCapacityExecutionOwner.class);
   private static final String TABLE = "game_session_original_new_capacity_execution";
   static final int MAX_IN_FLIGHT_CONNECTS = 4;
   // Shared across recreated manual owners. A non-interruptible connect occupies one of four
@@ -2704,16 +2708,21 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
       attempt.abandonAndClose(budget);
       throw submissionFailure;
     }
+    ConnectFailure failureReason = ConnectFailure.LOCAL_BUDGET_EXHAUSTED;
     try {
-      var connection =
-          opened.get(
-              Math.min(initialRemainingMillis, budget.remainingMillis()), TimeUnit.MILLISECONDS);
-      if (!connection.isOpen()
-          || connection.getOptions() == null
-          || connection.getOptions().isAutoReconnect()) {
+      long waitMillis = Math.min(initialRemainingMillis, budget.remainingMillis());
+      failureReason = ConnectFailure.PHYSICAL_EXECUTION_FAILURE;
+      var connection = opened.get(waitMillis, TimeUnit.MILLISECONDS);
+      failureReason = ConnectFailure.CLOSED_CONNECTION;
+      if (!connection.isOpen()) {
+        throw unavailable();
+      }
+      failureReason = ConnectFailure.INVALID_OPTIONS;
+      if (connection.getOptions() == null || connection.getOptions().isAutoReconnect()) {
         throw unavailable();
       }
       // Failure before ownership is returned is disposed by the attempt's connection handoff.
+      failureReason = ConnectFailure.LOCAL_BUDGET_EXHAUSTED;
       budget.remainingMillis();
       return connection;
     } catch (InterruptedException interrupted) {
@@ -2724,11 +2733,24 @@ public final class CanonicalGameplayOriginalNewCapacityExecutionOwner {
         | java.util.concurrent.TimeoutException
         | RuntimeException failure) {
       attempt.abandonAndClose(budget);
+      LOG.warn(
+          "Bounded Redis connection attempt failed: {}",
+          failure instanceof java.util.concurrent.TimeoutException
+              ? ConnectFailure.BOUNDED_WAIT_TIMEOUT
+              : failureReason);
       throw unavailable();
     } catch (Error failure) {
       attempt.abandonAndClose(budget);
       throw failure;
     }
+  }
+
+  private enum ConnectFailure {
+    BOUNDED_WAIT_TIMEOUT,
+    PHYSICAL_EXECUTION_FAILURE,
+    CLOSED_CONNECTION,
+    INVALID_OPTIONS,
+    LOCAL_BUDGET_EXHAUSTED
   }
 
   private static final class ConnectAttempt implements Runnable {
