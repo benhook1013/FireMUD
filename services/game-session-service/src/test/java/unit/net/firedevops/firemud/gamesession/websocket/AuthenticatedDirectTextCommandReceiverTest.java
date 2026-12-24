@@ -10,9 +10,6 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
-import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
-import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayCommandOwner;
-import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -34,8 +31,11 @@ import net.firedevops.firemud.gamesession.config.PresentationProperties;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
+import net.firedevops.firemud.gamesession.presentation.PlayerOutput;
 import net.firedevops.firemud.gamesession.presentation.TextPlayerOutputRenderer;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOwner;
+import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayCommandOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
@@ -453,8 +453,7 @@ class AuthenticatedDirectTextCommandReceiverTest {
     var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
     var gameplay = mock(OrdinaryGameplayCommandOwner.class);
     var admission = mock(OrdinaryGameplayAdmissionOwner.VerifiedAdmission.class);
-    var beans =
-        new StaticListableBeanFactory(Map.of("ordinary", ordinary, "gameplay", gameplay));
+    var beans = new StaticListableBeanFactory(Map.of("ordinary", ordinary, "gameplay", gameplay));
     var receiver =
         new AuthenticatedDirectTextCommandReceiver(
             sessions,

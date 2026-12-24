@@ -30,8 +30,8 @@ class AdmittedGameplayTeardownConfigurationTest {
         List.of(new String[0], new String[] {GAMEPLAY + true}, new String[] {TEARDOWN + true})) {
       runner
           .withPropertyValues(properties)
-          .run(context -> assertThat(context).hasNotFailed().doesNotHaveBean(
-              AdmittedGameplayTeardown.class));
+          .run(context ->
+              assertThat(context).hasNotFailed().doesNotHaveBean(AdmittedGameplayTeardown.class));
     }
   }
 

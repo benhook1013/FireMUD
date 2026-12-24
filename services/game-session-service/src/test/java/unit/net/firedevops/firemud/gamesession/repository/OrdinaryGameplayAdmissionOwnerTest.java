@@ -69,7 +69,8 @@ class OrdinaryGameplayAdmissionOwnerTest {
     final UUID account = UUID.randomUUID();
 
     /** Only the retained issuer operation of this original may be asked about. */
-    org.mockito.stubbing.OngoingStubbing<CanonicalGameplayIssuerAdmissionBarrierValue> issuerRead() {
+    org.mockito.stubbing.OngoingStubbing<CanonicalGameplayIssuerAdmissionBarrierValue>
+        issuerRead() {
       return when(issuer.readExistingOpen(eq(issuerOperation), any(), any()));
     }
 

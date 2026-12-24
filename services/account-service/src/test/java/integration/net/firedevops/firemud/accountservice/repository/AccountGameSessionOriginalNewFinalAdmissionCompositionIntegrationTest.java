@@ -1235,8 +1235,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
           .isInstanceOf(RuntimeException.class);
 
       var later = Clock.offset(CLOCK, Duration.ofHours(1));
-      assertThat(
-              session.gs.teardown(session.accountRetirement(), later, true).resumeUnfinished())
+      assertThat(session.gs.teardown(session.accountRetirement(), later, true).resumeUnfinished())
           .isZero();
       assertThat(session.teardownState(session.gs.decisionId())).isEqualTo("RETIRED");
       assertThat(session.gs.servingIndexImage()).isEmpty();
@@ -4012,8 +4011,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
 
     private String status(String table) {
       return gs.dsl()
-          .fetchSingle(
-              "SELECT status FROM " + table + " WHERE transition_id = ?", gs.decisionId())
+          .fetchSingle("SELECT status FROM " + table + " WHERE transition_id = ?", gs.decisionId())
           .get(0, String.class);
     }
 

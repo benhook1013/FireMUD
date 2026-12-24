@@ -77,7 +77,8 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
     if (work == null) {
       if (!resolveFinal(transitionId)) return Outcome.NOT_ADMITTED;
       work = teardowns.read(transitionId);
-      if (work == null) throw new IllegalStateException("Recovered FINAL has no retained admission");
+      if (work == null)
+        throw new IllegalStateException("Recovered FINAL has no retained admission");
     }
     if (work.logoutId() == null) {
       // One admission has one logout identity, so concurrent LOGOUT, close and expiry agree.
@@ -127,8 +128,8 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
       return true;
     } catch (RuntimeException notObserved) {
       long now = clock.millis();
-      if (now < leaseExpiry(original.candidate())
-          || now < reservation.expiresAt().toEpochMilli()) throw notObserved;
+      if (now < leaseExpiry(original.candidate()) || now < reservation.expiresAt().toEpochMilli())
+        throw notObserved;
     }
     sessions.closeOriginalAttempt(request, reservation);
     return false;

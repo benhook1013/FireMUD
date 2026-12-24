@@ -63,7 +63,9 @@ class AccountStartSessionAdmissionProtectionSettlementGrpcServiceTest {
   }
 
   private Status.Code settle(
-      SettleOriginalStartSessionAdmissionProtectionRequest wire, String workload, String namespace) {
+      SettleOriginalStartSessionAdmissionProtectionRequest wire,
+      String workload,
+      String namespace) {
     var failure = new AtomicReference<Throwable>();
     var peer =
         GrpcPeerIdentity.parseUri("spiffe://firemud/ns/" + namespace + "/sa/" + workload)
