@@ -95,7 +95,7 @@ final class AccountDevFirstHumanOwner {
             // Excludes every other registration, so "the only account" holds until commit.
             dsl.execute("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE");
             if (enrollments.originalAccount(registration.operationId()).isEmpty()) {
-              if (dsl.fetchValue("SELECT EXISTS (SELECT 1 FROM accounts)").equals(true)) {
+              if (!Boolean.FALSE.equals(dsl.fetchValue("SELECT EXISTS (SELECT 1 FROM accounts)"))) {
                 throw new NotRegistered();
               }
               installPolicies();

@@ -1522,8 +1522,7 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
     # Agreed with lanes whose code is not merged here yet. Remove each name once its lane is.
     waiting: ClassVar = {
         **{f"/run/firemud/first-walk/{name}": "account" for name in (
-            "account-abuse-cache", "account-abuse-hmac", "creator-terms", "request-digest", "start-session-fingerprint",
-            "start-session-keyring")},
+            "account-abuse-cache", "account-abuse-hmac", "creator-terms", "start-session-fingerprint")},
         "FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED": "account",
         **{f"FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_{name}": "account" for name in ("ENABLED", "POD_IP", "POD_UID")},
         **dict.fromkeys(("17614", "17632", "17651"), "look"), **dict.fromkeys(("17631", "17672", "17673"), "admission"),
@@ -1577,9 +1576,12 @@ class OverlayAgainstSourcesTest(unittest.TestCase):
                                  for start in self.starts)}, "Settings")
 
     def test_mounts(self):
-        used = {mount["mountPath"] for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES
-                for mount in item["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
-                if "/firemud" in mount["mountPath"]}
+        containers = [item["spec"]["template"]["spec"]["containers"][0]
+                      for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES]
+        # A path that a setting names is covered by test_settings.
+        named = {row.get("value") for container in containers for row in container.get("env", ())}
+        used = {mount["mountPath"] for container in containers for mount in container["volumeMounts"]
+                if "/firemud" in mount["mountPath"]} - named
         self.settle({path for path in used if path not in self.text and f'"{path.rsplit("/", 1)[1]}' not in self.text},
                     "Mounts")
 
