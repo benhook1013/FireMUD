@@ -242,7 +242,6 @@ public final class DevReviewedDraftGrpcCodec {
     if (operation == null
         || operation.equals(new UUID(0L, 0L))
         || initial == null
-        || initial.schemaVersion() != 2
         || initial.source() == null) throw invalid();
     // A commit is its own operation and never reuses an identity from the initial Draft.
     var prior =

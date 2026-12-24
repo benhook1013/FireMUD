@@ -28,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -130,6 +132,8 @@ import tools.jackson.databind.ObjectMapper;
 @Testcontainers(disabledWithoutDocker = true)
 @SuppressWarnings("resource")
 class DevReviewedDraftPhasesPostgresIntegrationTest {
+  private static final AtomicInteger NEXT_PORT =
+      new AtomicInteger(ThreadLocalRandom.current().nextInt(20_000, 30_000));
   private static final String NAMESPACE = "playable-dev";
   private static final String ACCOUNT_SERVICE = "account-service";
   private static final String GDS_SERVICE = "game-design-service";
@@ -853,8 +857,14 @@ class DevReviewedDraftPhasesPostgresIntegrationTest {
   }
 
   private static String freeAddress() throws Exception {
-    try (var socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-      return "127.0.0.1:" + socket.getLocalPort();
+    // Below the usual ephemeral range, so no client connection takes the port before the server.
+    while (true) {
+      int port = NEXT_PORT.getAndIncrement();
+      try (var ignored = new ServerSocket(port, 1, InetAddress.getByName("127.0.0.1"))) {
+        return "127.0.0.1:" + port;
+      } catch (java.net.BindException taken) {
+        // Try the next port.
+      }
     }
   }
 
