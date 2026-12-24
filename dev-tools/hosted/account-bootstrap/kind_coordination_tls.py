@@ -256,7 +256,8 @@ def _encode_installed_ca(pem: bytes) -> str:
     return encoded.decode("ascii")
 
 
-def game_session_selectors(*, initial_account_barrier, original_new_provisional, original_new_final):
+def game_session_selectors(*, initial_account_barrier, original_new_provisional, original_new_final,
+                           admission_ended=False):
     """Game Session's issuer, barrier and admission key grants, beside its LOGIN keys."""
     issuer_key = installed_issuer_partition_key()
     # A separate selector keeps issuer hash operations off the LOGIN keys.
@@ -295,6 +296,15 @@ def game_session_selectors(*, initial_account_barrier, original_new_provisional,
             f" ({account_barrier} +hlen +hget)"
             f" ({_ISSUER_ADMISSION_KEY} +type +pttl +hlen +hget +hgetall +hset)"
             f" ({_CAPACITY_EXECUTION_KEY} {_CAPACITY_ORIGIN_KEY} +type +pttl +hlen +hget +hgetall +hset)"
+        )
+    if admission_ended:
+        # Ending an admitted session or an expired attempt removes its indexes, region binding
+        # and issuer fields. The session key itself is only replaced by a closed marker.
+        selectors += (
+            f" ({_ORIGINAL_NEW_STRING_KEYS[1]} {' '.join(_REGION_BINDING_KEYS)} +del)"
+            f" ({tenant_set_keys} {_ORIGINAL_NEW_ACCOUNT_MEMBER_KEY} +srem)"
+            f" (~{issuer_key} +hdel)"
+            f" ({string_keys} {tenant_set_keys} {_CAPACITY_EXECUTION_KEY} +evalsha_ro)"
         )
     return selectors
 
