@@ -17,6 +17,7 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
+import net.firedevops.firemud.gamesession.client.AccountTenantCapacityClient.CapacityRefusedException;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
@@ -366,12 +367,14 @@ public final class OrdinaryGameplayAdmissionOwner {
     }
 
     private boolean finalDispatchStarted;
+    private DurableCapacityDeniedException terminalDenial;
 
     // A SQL/Redis FINAL receipt may precede Account confirmation. Until the actual
     // coordinator returns, this connection cannot independently prove the latter.
     // Do not start another final operation or infer success from that partial receipt.
     void requireNoUnknownFinalDispatch() {
       if (cancelled) throw unavailable();
+      if (terminalDenial != null) throw terminalDenial;
       if (finalDispatchStarted && result == null) throw new RecoveryRequiredException();
     }
 
@@ -384,6 +387,14 @@ public final class OrdinaryGameplayAdmissionOwner {
       try {
         result = Objects.requireNonNull(operation.get());
         return result;
+      } catch (CapacityRefusedException refused) {
+        if (refused.code().supportsDurableDenial() && refused.durableDenialId() != null) {
+          // Exact Account denial proves no FINAL admission, not retirement of earlier effects.
+          // Retain the attempt and never redispatch or release its custody on this evidence.
+          terminalDenial = new DurableCapacityDeniedException(refused);
+          throw terminalDenial;
+        }
+        throw new RecoveryRequiredException(refused);
       } catch (RuntimeException uncertain) {
         throw new RecoveryRequiredException(uncertain);
       }
@@ -491,6 +502,13 @@ public final class OrdinaryGameplayAdmissionOwner {
 
     public long continuityExpiresAtMillis() {
       return continuityExpiresAtMillis;
+    }
+  }
+
+  /** Exact original denied; earlier durable work remains under its actual owner's custody. */
+  public static final class DurableCapacityDeniedException extends IllegalStateException {
+    private DurableCapacityDeniedException(CapacityRefusedException cause) {
+      super("Original ordinary gameplay admission was denied by Account", cause);
     }
   }
 

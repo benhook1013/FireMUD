@@ -311,6 +311,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
       } finally {
         if (serialize) connection.endCommand();
       }
+    } catch (OrdinaryGameplayAdmissionOwner.DurableCapacityDeniedException denied) {
+      return failure(
+          "ADMISSION_UNAVAILABLE",
+          "Account denied the original gameplay admission; its owner must resolve retained work");
     } catch (OrdinaryGameplayAdmissionOwner.RecoveryRequiredException pending) {
       return failure(
           "ADMISSION_RECOVERY_REQUIRED",
