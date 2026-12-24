@@ -117,6 +117,35 @@ class RunOwnedFixtureFirstOpenCoordinatorTest {
     verify(qualified, times(2)).witness();
   }
 
+  @Test
+  void lostIssuerAcknowledgementThenExplicitRefusalRequalifiesTheRetainedOpen() {
+    var coordinator = mock(RunOwnedFixtureFirstOpenCoordinator.class);
+    var bootstrap = mock(RunOwnedIssuerBootstrap.class);
+    var first = mock(RunOwnedIssuerBootstrap.QualifiedOpen.class);
+    var second = mock(RunOwnedIssuerBootstrap.QualifiedOpen.class);
+    when(coordinator.openFirstRealm()).thenReturn(mock(CanonicalInitialAdmissionOwnerProof.class));
+    when(bootstrap.ensureOpen()).thenReturn(first, second);
+    doThrow(new CompletionAcknowledgementUnavailable())
+        .doThrow(new IllegalStateException("Completion unavailable"))
+        .when(first)
+        .witness();
+    var driver = new RunOwnedFixtureFirstOpenDriver(coordinator, () -> bootstrap);
+
+    driver.openWhenReady();
+    driver.openWhenReady();
+    driver.openWhenReady();
+    driver.openWhenReady();
+    driver.openWhenReady();
+
+    var order = inOrder(coordinator, bootstrap, first, second);
+    order.verify(coordinator).openFirstRealm();
+    order.verify(bootstrap).ensureOpen();
+    order.verify(first, times(2)).witness();
+    order.verify(bootstrap).ensureOpen();
+    order.verify(second).witness();
+    order.verifyNoMoreInteractions();
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
   void reusesCommittedLifecycleBytesWhileTheLaunchIsStillStarting(boolean requiresActivation) {
