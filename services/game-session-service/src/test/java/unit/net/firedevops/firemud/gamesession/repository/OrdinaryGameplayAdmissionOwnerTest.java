@@ -639,7 +639,7 @@ class OrdinaryGameplayAdmissionOwnerTest {
   }
 
   @Test
-  void everyUseOfRetainedAdmissionRequiresTheIssuerToStayOpenForItsOwnTarget() throws Exception {
+  void everyUseOfRetainedAdmissionRequiresTheIssuerToStayOpenForItsOwnTarget() throws Throwable {
     try (var p = new PreparedFixture()) {
       p.exactFinal().thenReturn(p.result);
       var admitted = p.owner.admit(p.attempt, p.f.join, p.f.login, () -> true);
