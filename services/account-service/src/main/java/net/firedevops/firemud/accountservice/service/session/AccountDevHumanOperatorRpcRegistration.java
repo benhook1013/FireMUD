@@ -35,6 +35,7 @@ import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityGrpcC
 import net.firedevops.firemud.common.grpc.BoundedGrpcServerFactory;
 import net.firedevops.firemud.common.grpc.GrpcRequestBytePolicy;
 import net.firedevops.firemud.common.security.OrdinaryDevAuthoringPrivateServerFactory;
+import net.firedevops.firemud.common.tenant.GameTenantCreationDigest;
 
 /**
  * Explicit private human phase listener using the dedicated operator-only CA. No startup,
