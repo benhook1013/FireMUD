@@ -146,6 +146,9 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case WORLD_FIRST_WALK_READ,
                           WORLD_FIRST_WALK_PLAYER,
                           GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH,
+                          WORLD_FIRST_WALK_LOOK,
+                          ENTITY_FIRST_WALK_LOOK,
+                          GAME_LOGIC_FIRST_WALK_LOOK,
                           GDS_FIRST_WALK_LAUNCH_READ ->
                           GrpcRequestBytePolicy.ORDINARY_MAXIMUM_BYTES;
                       case WORLD_FIRST_WALK_LAUNCH ->
@@ -173,10 +176,6 @@ class OrdinaryDevAuthoringPrivateServerFactoryTest {
                       case GAME_SESSION_PRESEEDED_ROSTER_READ ->
                           CanonicalGameplayRosterReferenceEvidence.MAX_REQUEST_BYTES;
                       case GAME_SESSION_ASSIGNMENT_SOURCE_READ -> 16 * 1024;
-                      case WORLD_FIRST_WALK_LOOK,
-                          ENTITY_FIRST_WALK_LOOK,
-                          GAME_LOGIC_FIRST_WALK_LOOK ->
-                          32 * 1024;
                     };
                 assertThat(actual.transportMaximumBytes()).isEqualTo(maximum);
                 assertThat(arguments.get(6)).isEqualTo(maximum);
