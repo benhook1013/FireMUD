@@ -7,18 +7,22 @@ import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.TlsServerCredentials;
 import io.grpc.stub.StreamObserver;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
+import net.firedevops.firemud.account.v1.DevHumanAssignPreseededRequest;
+import net.firedevops.firemud.account.v1.DevHumanAssignPreseededResponse;
 import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanDeliverInitialDraftSourceRequest;
 import net.firedevops.firemud.account.v1.DevHumanDeliverInitialDraftSourceResponse;
 import net.firedevops.firemud.account.v1.DevHumanInitialDraftRequest;
 import net.firedevops.firemud.account.v1.DevHumanInitialDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
+import net.firedevops.firemud.account.v1.DevHumanReadPreseededReceiptRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
@@ -58,14 +62,21 @@ final class AccountDevHumanOperatorRpcRegistration {
             TlsServerCredentials.ClientAuth.REQUIRE,
             policy,
             MAX_REQUEST_BYTES);
-    var gate =
-        new AccountDevOperatorInvocation(
+    var methods =
+        new HashSet<>(
             Set.of(
                 DevHumanAuthoringOperatorServiceGrpc.getCreateTenantMethod().getFullMethodName(),
                 DevHumanAuthoringOperatorServiceGrpc.getCreateInitialDraftMethod()
                     .getFullMethodName(),
                 DevHumanAuthoringOperatorServiceGrpc.getDeliverInitialDraftSourceMethod()
                     .getFullMethodName()));
+    if (runner.assignmentAvailable()) {
+      methods.add(
+          DevHumanAuthoringOperatorServiceGrpc.getAssignPreseededMethod().getFullMethodName());
+      methods.add(
+          DevHumanAuthoringOperatorServiceGrpc.getReadPreseededReceiptMethod().getFullMethodName());
+    }
+    var gate = new AccountDevOperatorInvocation(methods);
     factory.addService(ServerInterceptors.interceptForward(service, gate));
     return factory.createServer();
   }
@@ -226,6 +237,72 @@ final class AccountDevHumanOperatorRpcRegistration {
                 .withDescription(
                     "Exact initial Draft source delivery unavailable; retain original receipt and World target")
                 .asRuntimeException());
+      }
+    }
+
+    @Override
+    public void assignPreseeded(
+        DevHumanAssignPreseededRequest wire, StreamObserver<DevHumanAssignPreseededResponse> out) {
+      if (!authorized(out)) return;
+      final UUID operation;
+      final String choice, email, primarySecret;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        operation = uuid(single(wire.getOperatorOperationIdList()));
+        choice = single(wire.getCharacterChoiceList());
+        email = single(wire.getPrimaryEmailList());
+        primarySecret = secret(single(wire.getPrimarySecretList()));
+        if (!AccountDevFirstWalkAssignmentOwner.CHOICE.equals(choice)
+            || email.isBlank()
+            || email.length() > 254) throw invalid();
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var result = runner.assignPreseeded(operation, choice, email, primarySecret);
+        var response =
+            DevHumanAssignPreseededResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(result.operationId().toString())
+                .addOutcome(result.outcome().name());
+        if (result.receipt() != null)
+          response
+              .addCommittedReceipt(result.receipt().toByteString())
+              .addCommittedReceiptDigest(result.receiptDigest());
+        out.onNext(response.build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
+    }
+
+    @Override
+    public void readPreseededReceipt(
+        DevHumanReadPreseededReceiptRequest wire,
+        StreamObserver<DevHumanAssignPreseededResponse> out) {
+      if (!authorized(out)) return;
+      final UUID operation;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        operation = uuid(single(wire.getOperatorOperationIdList()));
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var result = runner.readPreseededReceipt(operation);
+        out.onNext(
+            DevHumanAssignPreseededResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperatorOperationId(result.operationId().toString())
+                .addOutcome(result.outcome().name())
+                .addCommittedReceipt(result.receipt().toByteString())
+                .addCommittedReceiptDigest(result.receiptDigest())
+                .build());
+        out.onCompleted();
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
       }
     }
 

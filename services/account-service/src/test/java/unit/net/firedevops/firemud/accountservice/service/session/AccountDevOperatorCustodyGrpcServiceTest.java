@@ -22,6 +22,7 @@ class AccountDevOperatorCustodyGrpcServiceTest {
         .isEqualTo(Kind.ASSIGN_PRESEEDED);
     assertThat(AccountDevOperatorCustodyGrpcService.WorkloadGuard.kind("other/Method")).isNull();
     assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.CREATE_DRAFT)).isFalse();
+    assertThat(AccountDevOperatorCustodyGrpcService.allowedAssignmentRead()).isFalse();
     withPeer(
         "playable-dev",
         "game-design-service",
@@ -35,6 +36,7 @@ class AccountDevOperatorCustodyGrpcServiceTest {
         () -> {
           assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.CREATE_DRAFT)).isFalse();
           assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.ASSIGN_PRESEEDED)).isTrue();
+          assertThat(AccountDevOperatorCustodyGrpcService.allowedAssignmentRead()).isFalse();
         });
     withPeer(
         "playable-dev",
@@ -42,7 +44,12 @@ class AccountDevOperatorCustodyGrpcServiceTest {
         () -> {
           assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.CREATE_DRAFT)).isFalse();
           assertThat(AccountDevOperatorCustodyGrpcService.allowed(Kind.ASSIGN_PRESEEDED)).isFalse();
+          assertThat(AccountDevOperatorCustodyGrpcService.allowedAssignmentRead()).isTrue();
         });
+    withPeer(
+        "dev",
+        "game-session-service",
+        () -> assertThat(AccountDevOperatorCustodyGrpcService.allowedAssignmentRead()).isFalse());
     withPeer(
         "dev",
         "game-design-service",

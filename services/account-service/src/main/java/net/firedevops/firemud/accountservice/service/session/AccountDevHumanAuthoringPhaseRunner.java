@@ -10,6 +10,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountTenantCreati
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.PreseededAssignmentOperationCodec;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
 
 /**
@@ -24,6 +25,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
   private final AccountRecentReauthenticationService reauthentication;
   private final AccountHostedTermsService terms;
   private final AccountDevAuthoringPhaseDriver phases;
+  private final AccountDevFirstWalkAssignmentOwner assignment;
 
   AccountDevHumanAuthoringPhaseRunner(
       boolean enabled,
@@ -32,11 +34,24 @@ final class AccountDevHumanAuthoringPhaseRunner {
       AccountRecentReauthenticationService reauthentication,
       AccountHostedTermsService terms,
       AccountDevAuthoringPhaseDriver phases) {
+    this(enabled, namespace, issuer, reauthentication, terms, phases, null);
+  }
+
+  /** A null assignment owner keeps the first-character methods unregistered. */
+  AccountDevHumanAuthoringPhaseRunner(
+      boolean enabled,
+      String namespace,
+      AccountControlUiIssuanceService issuer,
+      AccountRecentReauthenticationService reauthentication,
+      AccountHostedTermsService terms,
+      AccountDevAuthoringPhaseDriver phases,
+      AccountDevFirstWalkAssignmentOwner assignment) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
     this.issuer = Objects.requireNonNull(issuer);
     this.reauthentication = Objects.requireNonNull(reauthentication);
     this.terms = Objects.requireNonNull(terms);
     this.phases = Objects.requireNonNull(phases);
+    this.assignment = assignment;
   }
 
   /** Caller retains these original nonsecret inputs across an incomplete creation. */
@@ -182,6 +197,39 @@ final class AccountDevHumanAuthoringPhaseRunner {
         initial.target().canonicalTenantId(),
         initial.request().action().actorAccountId(),
         token -> phases.deliverInitialDraftSource(token, initial));
+  }
+
+  boolean assignmentAvailable() {
+    return assignment != null;
+  }
+
+  /**
+   * A new or held assignment reuses the operation's own sign-in identities, so an expired held
+   * order is never renewed. A settled receipt needs only a fresh sign-in by the same creator.
+   */
+  PreseededAssignmentOperationCodec.Result assignPreseeded(
+      UUID operation, String choice, String email, String secret) {
+    AccountDevOperatorInvocation.requireCurrent();
+    if (assignment == null) throw unavailable();
+    var prepared = assignment.prepare(operation, choice);
+    var signIn =
+        new AccountControlUiIssuanceService.Request(
+            prepared.committed() ? UUID.randomUUID() : prepared.primaryRequestId(),
+            email,
+            secret,
+            prepared.action().tenantId(),
+            prepared.committed() ? UUID.randomUUID() : prepared.primaryContextId());
+    return selected(
+        signIn,
+        prepared.action().tenantId(),
+        prepared.action().actorAccountId(),
+        token -> assignment.claimOrRead(token, prepared));
+  }
+
+  PreseededAssignmentOperationCodec.Result readPreseededReceipt(UUID operation) {
+    AccountDevOperatorInvocation.requireCurrent();
+    if (assignment == null) throw unavailable();
+    return assignment.readCommitted(operation);
   }
 
   private <T> T selected(

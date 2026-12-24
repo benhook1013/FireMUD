@@ -24,6 +24,25 @@ public final class OrdinaryDevPreseededAssignmentWire {
 
   /** The original published PRESEEDED v4 intent preimage, not the protobuf transport bytes. */
   public static byte[] canonicalIntent(AssignPreseededActorRequest request) {
+    byte[] preimage = intentPreimage(request);
+    if (!DevOperatorAction.sha256(preimage).equals("sha256:" + request.getMutationIntentDigest()))
+      throw invalid();
+    return preimage;
+  }
+
+  /** Builds a digest only from a fully shaped owner-produced request with no prior digest. */
+  public static AssignPreseededActorRequest bindIntent(AssignPreseededActorRequest original) {
+    if (original == null || !original.getMutationIntentDigest().isEmpty()) throw invalid();
+    var request =
+        original.toBuilder()
+            .setMutationIntentDigest(
+                DevOperatorAction.sha256(intentPreimage(original)).substring(7))
+            .build();
+    canonicalIntent(request);
+    return request;
+  }
+
+  private static byte[] intentPreimage(AssignPreseededActorRequest request) {
     if (request == null
         || request.getSerializedSize() > MAX_WIRE_BYTES
         || request.getSchemaVersion() != 1
@@ -68,9 +87,6 @@ public final class OrdinaryDevPreseededAssignmentWire {
             target.getPublishedReleaseBundleRef(),
             "SHARED",
             "PRESEEDED_ONLY");
-    if (!DevOperatorAction.sha256(preimage).equals("sha256:" + request.getMutationIntentDigest())) {
-      throw invalid();
-    }
     return preimage;
   }
 
@@ -101,14 +117,26 @@ public final class OrdinaryDevPreseededAssignmentWire {
       byte[] canonicalRequest,
       AssignPreseededActorRequest expected,
       OrdinaryDevPreseededActorAssignmentReceipt receipt) {
-    requireAction(grant.action(), canonicalRequest, expected);
-    if (receipt == null
+    return committedReceipt(grant.action(), grant.digest(), canonicalRequest, expected, receipt);
+  }
+
+  /** Verify immutable Account-settled receipt with an independently retained grant digest only. */
+  public static byte[] committedReceipt(
+      DevOperatorAction action,
+      String originalGrantDigest,
+      byte[] canonicalRequest,
+      AssignPreseededActorRequest expected,
+      OrdinaryDevPreseededActorAssignmentReceipt receipt) {
+    requireAction(action, canonicalRequest, expected);
+    if (originalGrantDigest == null
+        || !originalGrantDigest.matches("sha256:[0-9a-f]{64}")
+        || receipt == null
         || receipt.getSerializedSize() > MAX_WIRE_BYTES
         || receipt.getSchemaVersion() != 1
         || !receipt.getUnknownFields().asMap().isEmpty()
         || !receipt.hasIntent()
         || !receipt.getIntent().equals(expected)
-        || !grant.digest().equals(receipt.getOriginalGrantDigest())
+        || !originalGrantDigest.equals(receipt.getOriginalGrantDigest())
         || !rawDigest(receipt.getPublishedOwnerProofDigest())
         || !rawDigest(receipt.getAccountStagingEvidenceDigest())
         || !rawDigest(receipt.getAccountAuthoritySnapshotDigest())
