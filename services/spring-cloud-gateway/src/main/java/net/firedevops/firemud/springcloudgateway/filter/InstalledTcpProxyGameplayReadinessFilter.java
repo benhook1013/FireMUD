@@ -1,5 +1,6 @@
 package net.firedevops.firemud.springcloudgateway.filter;
 
+import net.firedevops.firemud.springcloudgateway.config.TcpProxyTlsListener;
 import net.firedevops.firemud.springcloudgateway.websocket.AuthenticatedGameplayWebSocketClient;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -19,11 +20,15 @@ import reactor.core.publisher.Mono;
 public final class InstalledTcpProxyGameplayReadinessFilter implements WebFilter {
   private final TcpProxyTrustPolicy trust;
   private final ObjectProvider<AuthenticatedGameplayWebSocketClient> clients;
+  private final TcpProxyTlsListener listener;
 
   public InstalledTcpProxyGameplayReadinessFilter(
-      TcpProxyTrustPolicy trust, ObjectProvider<AuthenticatedGameplayWebSocketClient> clients) {
+      TcpProxyTrustPolicy trust,
+      ObjectProvider<AuthenticatedGameplayWebSocketClient> clients,
+      TcpProxyTlsListener listener) {
     this.trust = trust;
     this.clients = clients;
+    this.listener = listener;
   }
 
   @Override
@@ -48,7 +53,9 @@ public final class InstalledTcpProxyGameplayReadinessFilter implements WebFilter
       exchange
           .getResponse()
           .setStatusCode(
-              result && trust.authenticatePeer(request.getSslInfo())
+              result
+                      && trust.authenticatePeer(request.getSslInfo())
+                      && listener.isTlsMaterialHealthy()
                   ? HttpStatus.NO_CONTENT
                   : HttpStatus.SERVICE_UNAVAILABLE);
       return exchange.getResponse().setComplete();
