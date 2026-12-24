@@ -26,6 +26,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -136,6 +137,35 @@ class GatewayGameplayReadinessProbeTest {
       awaitReadiness(probe, true);
       assertEquals(readinessUri, probe.readinessUri());
       verify(client).readinessUri();
+    }
+  }
+
+  @Test
+  void localTlsFailureRefusesNewAdmissionWhileProtectedPollIsStalled() throws Exception {
+    GatewayWebSocketClient client = mock(GatewayWebSocketClient.class);
+    CompletableFuture<Boolean> healthy = new CompletableFuture<>();
+    CompletableFuture<Boolean> stalled = new CompletableFuture<>();
+    AtomicBoolean localReady = new AtomicBoolean(true);
+    when(client.isLocallyReady()).thenAnswer(invocation -> localReady.get());
+    when(client.isReadyAsync()).thenReturn(healthy, stalled);
+
+    try (GatewayGameplayReadinessProbe probe =
+        new GatewayGameplayReadinessProbe(client, Duration.ofMillis(20), Duration.ofSeconds(24))) {
+      probe.start();
+      verify(client, timeout(1000)).isReadyAsync();
+      healthy.complete(true);
+      awaitReadiness(probe, true);
+      verify(client, timeout(1000).times(2)).isReadyAsync();
+      assertFalse(stalled.isDone());
+
+      localReady.set(false);
+      assertFalse(probe.isReady());
+      verify(client, after(50).times(2)).isReadyAsync();
+      assertFalse(stalled.isDone());
+
+      localReady.set(true);
+      stalled.complete(true);
+      awaitReadiness(probe, true);
     }
   }
 
@@ -414,6 +444,7 @@ class GatewayGameplayReadinessProbeTest {
 
   private static GatewayGameplayReadinessProbe startedProbe(
       GatewayWebSocketClient client, Duration pollInterval, Duration requestTimeout) {
+    when(client.isLocallyReady()).thenReturn(true);
     GatewayGameplayReadinessProbe probe =
         new GatewayGameplayReadinessProbe(client, pollInterval, requestTimeout);
     probe.start();

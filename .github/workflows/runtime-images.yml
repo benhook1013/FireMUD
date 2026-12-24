@@ -2535,7 +2535,7 @@ jobs:
       - name: Report paused runtime smoke
         if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.image-meta.outputs.runtime_smoke_paused == 'true' }}
         run: |
-          printf '## Runtime Smoke skipped\n\nPR runtime Smoke is paused until PLAY is built; it runs only for PRs into main and preview:priority PRs. No preview images are published for this run.\n' >> "$GITHUB_STEP_SUMMARY"
+          printf '## Runtime Smoke skipped\n\nPR runtime Smoke is paused until PLAY is built; it runs only for PRs into main and preview:priority PRs. No preview images are published for this run.\n\nFor a PR into develop, adding preview:priority alone does not start a runtime build. After labelling, use Re-run all jobs on the substantive Build Runtime Images PR run for the current comparison, or push an updated PR head.\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Require this run's runtime smoke
         if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}
