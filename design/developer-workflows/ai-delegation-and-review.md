@@ -7,10 +7,10 @@ Use this guide when an orchestrator delegates to subagents or commissions an ind
 Roles are responsibilities, independent of model.
 
 - **Overseer** (when the human sets one up): project direction, priorities, consequential decisions, evidence adjudication, cross-lane coordination, and talking to the human.
-- **Orchestrator**: plans and runs an assigned workstream, integrates and verifies delegated work, and owns its PRs; review rounds follow the FireController assignment. Without an Overseer, the main orchestrator also holds project direction and design discussion with the human.
+- **Orchestrator**: plans and runs an assigned workstream, integrates and verifies delegated work, and owns its PRs. Without an Overseer, the main orchestrator also holds project direction and design discussion with the human.
 - **Subagent**: does bounded investigation, edits, or checks and reports back. Subagents supply evidence and options, not product or architecture decisions.
 
-Orchestrators verify subagent claims themselves before relying on them. Orchestrators may build small repo tools when repeated manual work justifies them, following the [dev-tools placement guidance](../../dev-tools/README.md#placement-guidance); subagents suggest tools rather than adding them.
+Orchestrators may build small repo tools when repeated manual work justifies them, following the [dev-tools placement guidance](../../dev-tools/README.md#placement-guidance); subagents suggest tools rather than adding them.
 
 ## Overseer Arrangement
 
@@ -51,7 +51,7 @@ The orchestrator may lift part of that block for a specific task by naming the e
 ## Independent Review Evidence
 
 - Routine PR review runs through FireController's Hosted and CLI channels. Do not spawn subagents to review or re-review fix batches during normal PR polishing.
-- Commission a model-based review only for: a consequential check before the controller is available, a risk the controller cannot cover, a fresh whole-domain assessment, a deliberate audit, or an explicit request from the human or Overseer. Use a fresh-context reviewer, preferably from a different model family than the author, given the governing authority, the exact artifact and scope, and necessary facts, but not earlier findings or a desired conclusion.
+- Commission a model-based review only for: a risk the controller cannot cover, a fresh whole-domain assessment, a deliberate audit, or an explicit request from the human or Overseer. Use a fresh-context reviewer, preferably from a different model family than the author, given the governing authority, the exact artifact and scope, and necessary facts, but not earlier findings or a desired conclusion.
 - An exhaustive audit requires per-item coverage, the sources read, and an explicit statement of anything not covered. "No findings" without that is not evidence.
 - Record commissioned reviews in FireController (`reviews subagent-record`), not in parallel ledgers or status files.
 - A completed review of a declared scope does not claim more than that scope.
