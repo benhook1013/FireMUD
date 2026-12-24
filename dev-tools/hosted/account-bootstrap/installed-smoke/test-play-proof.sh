@@ -12,6 +12,8 @@ mkdir -p "$repo/dev-tools/hosted/account-bootstrap/installed-smoke"
 cp "$here/play-proof.sh" "$repo/dev-tools/hosted/account-bootstrap/installed-smoke/"
 git -C "$repo" init -q
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m one
+mkdir -p "$repo/config"
+printf "KIND_NODE_IMAGE_VERSION=v1\nKIND_NODE_IMAGE_DIGEST=sha256:fixture\n" > "$repo/config/workflow-tool-versions.env"
 git -C "$repo" add -A
 git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q -m two
 head=$(git -C "$repo" rev-parse HEAD)
@@ -20,6 +22,7 @@ images=$scratch/images.db
 cat > "$scratch/docker" <<'EOF'
 #!/usr/bin/env bash
 # fake: "image inspect REF --format ..." prints "ID SOURCE" from images.db
+[[ $1 != ps ]] || exit 0
 [[ $1 == image && $2 == inspect ]] || exit 1
 line=$(grep -m1 -F -- "$3 " "$FAKE_IMAGES") || exit 1
 printf '%s\n' "${line#* }"
@@ -90,5 +93,70 @@ if (cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-p
     echo "FAIL: build passed without a pinned base" >&2
     exit 1
 fi
+
+
+# A fake installed-smoke runner owns only new private directories. Its
+# --verify-cleanup must see the same directory as the run and receipt.
+export FIREMUD_PLAY_TOOLS=$scratch/tools FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON=fixture
+export FAKE_RUNS=$scratch/runs FAKE_CLEANUPS=$scratch/cleanups FAKE_FAIL=$scratch/fail-websocket FAKE_UNCLEAN=$scratch/unclean-websocket
+mkdir -p "$FIREMUD_PLAY_TOOLS/python-3.15.3/bin"
+cat > "$FIREMUD_PLAY_TOOLS/python-3.15.3/bin/python" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+shift # Python script path
+if [[ $1 == --verify-cleanup ]]; then
+    [[ -f $2/disposed ]] || exit 23
+    printf '%s\n' "$2" >> "$FAKE_CLEANUPS"
+    exit 0
+fi
+while [[ $# -gt 0 ]]; do
+    if [[ $1 == --run-directory ]]; then path=$2; break; fi
+    shift
+done
+[[ ! -e $path ]] || exit 22
+mkdir -m 700 "$path"
+printf '%s\n' "$path" >> "$FAKE_RUNS"
+transport=$FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT
+[[ $transport == websocket && -e $FAKE_UNCLEAN ]] || touch "$path/disposed"
+if [[ $transport == websocket && -e $FAKE_FAIL ]]; then
+    exit 37
+fi
+printf '%s\n' "$transport" > "$path/positive-$transport-player-receipt.json"
+EOF
+chmod +x "$FIREMUD_PLAY_TOOLS/python-3.15.3/bin/python"
+build_dir "$scratch/retry"
+touch "$FAKE_FAIL"
+set +e
+(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$scratch/retry")
+status=$?
+set -e
+[[ $status -eq 37 ]] || { echo "FAIL: original transport error $status" >&2; exit 1; }
+mapfile -t prior < "$FAKE_RUNS"
+[[ ${#prior[@]} -eq 2 && -s ${prior[0]}/positive-telnet-player-receipt.json && -f ${prior[1]}/disposed ]]
+rm "$FAKE_FAIL"
+(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$scratch/retry")
+mapfile -t all < "$FAKE_RUNS"
+[[ ${#all[@]} -eq 4 && ${all[0]} != "${all[2]}" && ${all[1]} != "${all[3]}" ]]
+[[ -s ${all[2]}/positive-telnet-player-receipt.json && -s ${all[3]}/positive-websocket-player-receipt.json ]]
+(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$scratch/retry" websocket)
+mapfile -t all < "$FAKE_RUNS"
+[[ ${#all[@]} -eq 5 && ${all[1]} != "${all[4]}" && ${all[3]} != "${all[4]}" ]]
+for attempt in "${all[@]}"; do grep -Fxq "$attempt" "$FAKE_CLEANUPS"; done
+# A prior failed cleanup remains a hold. Do not create another cluster merely
+# because the previous attempt directory's transport name is no longer reused.
+rm "${all[4]}/disposed"
+expect "prior attempt cleanup" "$scratch/retry" websocket
+[[ $(wc -l < "$FAKE_RUNS") -eq 5 ]]
+# A new run with both a transport and cleanup refusal preserves the primary
+# failure while reporting the custody hold; later retry cannot skip it.
+build_dir "$scratch/unclean"
+touch "$FAKE_FAIL" "$FAKE_UNCLEAN"
+set +e
+out=$(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$scratch/unclean" websocket 2>&1)
+status=$?
+set -e
+[[ $status -eq 37 && $out == *"attempt cleanup is not verified"* ]]
+expect "prior attempt cleanup" "$scratch/unclean" websocket
+[[ $(wc -l < "$FAKE_RUNS") -eq 6 ]]
 
 echo "play-proof checks passed"
