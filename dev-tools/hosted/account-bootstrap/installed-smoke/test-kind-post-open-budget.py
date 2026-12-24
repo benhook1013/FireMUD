@@ -4,6 +4,8 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import Context
 from importlib import import_module
 from pathlib import Path
 from threading import Event
@@ -16,6 +18,7 @@ hold = import_module("kind_serial_hold")
 smoke = import_module("smoke_common")
 region = import_module("kind_installed_region_hold")
 coordination = import_module("kind_login_coordination_hold")
+attestation = import_module("kind_initial_account_barrier_attestor")
 
 
 class PostOpenBudgetTest(unittest.TestCase):
@@ -120,6 +123,58 @@ class PostOpenBudgetTest(unittest.TestCase):
         self.assertIs(caught.exception, original)
         self.assertEqual(receiver.join.call_args_list, [call(13), call()])
         self.assertIn("Coordination receiver did not finish its held exchange", original.__notes__)
+
+    def test_initial_attestor_keeps_resources_until_delayed_owner_finishes(self):
+        active = set()
+        caps = []
+        original = RuntimeError("PLAY primary failure")
+        endpoint = Mock()
+        sql = Mock(side_effect=lambda: hold.post_open_read_seconds(500))
+        receiver = Mock()
+        receiver.is_alive.return_value = True
+        observer = Mock()
+        observer.trust_bytes.return_value = b"controlled trust"
+        key = Mock()
+        key.public_key.return_value.public_bytes.return_value = b"controlled key"
+
+        @contextmanager
+        def resource(name, value):
+            active.add(name)
+            try:
+                yield value
+            finally:
+                active.remove(name)
+
+        def join(*_):
+            self.assertEqual(active, {"sql", "socket"})
+            caps.append(Context().run(factory.call_args.kwargs["query"]))
+
+        receiver.join.side_effect = join
+        self.addCleanup(hold._POST_OPEN_RECEIVER.reset,
+                        hold._POST_OPEN_RECEIVER.set((hold.time.monotonic() + 30, Future())))
+        with tempfile.TemporaryDirectory() as directory:
+            scope = Mock(root=Path(directory), name="fixture")
+            (scope.root / "coordination-hold").mkdir()
+            owner = Mock()
+            owner.protection.scope.run_id = scope.name
+            with (
+                patch.object(attestation, "_registry_digest"),
+                patch.object(attestation.rsa, "generate_private_key", return_value=key),
+                patch.object(attestation, "OpenSqlSession", return_value=resource("sql", sql)),
+                patch.object(attestation, "private_coordination_socket", return_value=resource("socket", endpoint)),
+                patch.object(attestation, "InstalledInitialAccountAttestor", return_value=observer) as factory,
+                patch.object(coordination, "Thread", return_value=receiver),
+                self.assertRaises(RuntimeError) as caught,
+                attestation.serve_installed_initial_account_observations(
+                    scope, {}, Mock(), owner, Mock(), Mock(),
+                ),
+            ):
+                raise original
+        self.assertIs(caught.exception, original)
+        self.assertEqual(receiver.join.call_args_list, [call(11), call()])
+        self.assertIn("Coordination receiver did not finish its held exchange", original.__notes__)
+        self.assertTrue(all(0 < cap <= 30 for cap in caps))
+        self.assertEqual(active, set())
 
     def test_websocket_close_uses_remaining_budget_without_changing_uncapped_close(self):
         class Session:

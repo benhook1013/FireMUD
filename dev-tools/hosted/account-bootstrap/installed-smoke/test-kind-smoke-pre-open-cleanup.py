@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
+from subprocess import TimeoutExpired
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -307,6 +308,42 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(ValueError, "differs from the retained run scope"):
                     run_installed_smoke.verify_unfinished_cleanup(self.root, receipt, stage)
+                self.verify.assert_not_called()
+
+    def test_entity_fence_or_proof_failure_retains_backing_and_cause(self):
+        scope_record = run_installed_smoke.read_cleanup_record(self.root / "scope.json")
+        scope = SimpleNamespace(
+            root=self.root, name=self.owner["cluster"], node=self.owner["node"],
+            container_id=self.owner["containerId"], node_uid=scope_record["nodeUid"],
+            namespace_uid=scope_record["namespaceUid"],
+        )
+        run_installed_smoke.publish_cleanup_record(
+            self.root / "entity-actor-state-intent.json", {"intent": "inert"},
+        )
+        owner = {"scope": scope_record}
+        entity = ModuleType("kind_entity_actor_cleanup")
+        entity.fence_entity = Mock(return_value={"proof": "inert"})
+        for stage, failure in (
+            ("fence", RuntimeError("native owner refusal")),
+            ("fence", TimeoutExpired("inert read", 1)),
+            ("proof", OSError("retention refusal")),
+        ):
+            with self.subTest(stage=stage, failure=type(failure)):
+                entity.fence_entity.side_effect = failure if stage == "fence" else None
+                with (
+                    patch.dict(sys.modules, {entity.__name__: entity}),
+                    patch.object(run_installed_smoke, "cleanup_owner", return_value=owner) as read_owner,
+                    patch.object(run_installed_smoke, "publish_cleanup_record",
+                                 side_effect=failure if stage == "proof" else None),
+                    self.assertRaises(run_installed_smoke.PlacementCleanupPending) as caught,
+                ):
+                    run_installed_smoke.complete_cleanup(self.root, live_scope=scope)
+                self.assertIs(caught.exception.__cause__, failure)
+                read_owner.assert_called_once_with(self.root, entity_proof_pending=True)
+                self.assertFalse((self.root / "smoke-cleanup-receipt.json").exists())
+                self.assertFalse((self.root / "entity-actor-cleanup-proof.json").exists())
+                sys.modules["kind_smoke_scope"].capture_cleanup_volume.assert_not_called()
+                sys.modules["kind_smoke_scope"].delete_completed_smoke_scope.assert_not_called()
                 self.verify.assert_not_called()
 
     def test_first_open_receipts_keep_the_authenticated_path(self):
