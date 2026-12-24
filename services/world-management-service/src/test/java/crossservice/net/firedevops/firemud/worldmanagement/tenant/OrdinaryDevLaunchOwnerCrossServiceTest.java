@@ -10,6 +10,7 @@ import static net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSe
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import integration.net.firedevops.firemud.gamesession.repository.CanonicalHumanPublicationOwnerTestFixtures;
 import io.grpc.CallOptions;
 import io.grpc.ClientCall;
 import io.grpc.ClientInterceptor;
@@ -96,7 +97,6 @@ import net.firedevops.firemud.gamedesign.v1.PublishedRealmEntryPolicyServiceGrpc
 import net.firedevops.firemud.gamedesign.v1.ResolveFreshTenantCreationResponse;
 import net.firedevops.firemud.gamedesign.v1.ResolveLaunchDescriptorResponse;
 import net.firedevops.firemud.gamedesign.v1.TenantIdentityServiceGrpc;
-import net.firedevops.firemud.gamesession.repository.CanonicalHumanPublicationOwnerTestFixtures;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptClaim;
 import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwner;
@@ -378,10 +378,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
                             world.firstWalk()))
                     .getPort());
         start(
-            server(
-                WORLD_SERVICE,
-                worldPort,
-                worldServices(gameDesign, gameSessionReads, accountProtections)));
+            worldLaunchServer(
+                "127.0.0.1:" + worldPort, gameDesign, gameSessionReads, accountProtections));
         restartGameSession();
       } catch (Exception | Error failure) {
         close();
@@ -490,7 +488,8 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
           launches, attempt, admissions, preparations, activations);
     }
 
-    private List<ServerServiceDefinition> worldServices(
+    private Server worldLaunchServer(
+        String address,
         ServiceEndpointsProperties gameDesign,
         ServiceEndpointsProperties gameSessionReads,
         ServiceEndpointsProperties accountProtections)
@@ -544,41 +543,40 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
               new GrpcAccountStartSessionActivationProtectionSettlementClient(
                   accountProtections, tls, channels, NAMESPACE));
       activationSettlement.init();
-      var components =
-          WorldAuthoredRuntimeManualFactory.createFirstWalk(
-              NAMESPACE,
+      return OrdinaryDevWorldLaunchRegistration.createUnstarted(
+          true,
+          NAMESPACE,
+          address,
+          pki.keyManagerFactory(pki.identity(WORLD_SERVICE + "-server")),
+          pki.trustManagerFactory(),
+          logging(WORLD_SERVICE),
+          metrics(),
+          tracing(),
+          world.dsl(),
+          world.manager(),
+          Duration.ofSeconds(10),
+          new WorldCanonicalFrozenTopologyRepository(
               world.dsl(),
-              world.manager(),
-              Duration.ofSeconds(10),
-              new WorldCanonicalFrozenTopologyRepository(
+              new WorldAuthoredGraphSnapshotRepository(world.dsl()),
+              new WorldDraftTopologyCommitRepository(
                   world.dsl(),
-                  new WorldAuthoredGraphSnapshotRepository(world.dsl()),
-                  new WorldDraftTopologyCommitRepository(
-                      world.dsl(),
-                      new WorldDesignPublicationFenceRepository(
-                          world.dsl(), new WorldAuthoredSourceIntakeRepository(world.dsl())),
-                      JsonMapper.builder().build()),
-                  digestService(world.dsl())),
-              world.firstWalk(),
-              new WorldAuthoredRuntimeManualFactory.OwnerClients(
-                  sources,
-                  versions,
-                  descriptors,
-                  launches,
-                  participation,
-                  participationHistory,
-                  history,
-                  activation,
-                  admissions),
-              participationSettlement,
-              activationSettlement);
-      return List.of(
-          components.preparation().bindService(),
-          components.preparationTerminal().bindService(),
-          components.protectedActivation().bindService(),
-          components.activationTerminal().bindService(),
-          components.lifecycle().bindService(),
-          components.initialHold().bindService());
+                  new WorldDesignPublicationFenceRepository(
+                      world.dsl(), new WorldAuthoredSourceIntakeRepository(world.dsl())),
+                  JsonMapper.builder().build()),
+              digestService(world.dsl())),
+          world.firstWalk(),
+          new WorldAuthoredRuntimeManualFactory.OwnerClients(
+              sources,
+              versions,
+              descriptors,
+              launches,
+              participation,
+              participationHistory,
+              history,
+              activation,
+              admissions),
+          participationSettlement,
+          activationSettlement);
     }
 
     private boolean templatePinned() {

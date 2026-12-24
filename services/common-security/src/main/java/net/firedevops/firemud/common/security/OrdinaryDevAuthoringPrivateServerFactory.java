@@ -37,6 +37,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
     WORLD_FIRST_WALK_READ,
     WORLD_FIRST_WALK_PLAYER,
     GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH,
+    WORLD_FIRST_WALK_LAUNCH,
     GDS_FIRST_WALK_LAUNCH_READ,
     GAME_SESSION_FIRST_WALK_LAUNCH_READ,
     ACCOUNT_FIRST_WALK_LAUNCH_PROTECTION,
@@ -110,6 +111,7 @@ public final class OrdinaryDevAuthoringPrivateServerFactory {
           case WORLD_FIRST_WALK_PLAYER -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldPlayer();
           case GAME_SESSION_FIRST_WALK_MOVEMENT_DISPATCH ->
               GrpcRequestBytePolicy.ordinaryFirstWalkGameSessionMovementDispatch();
+          case WORLD_FIRST_WALK_LAUNCH -> GrpcRequestBytePolicy.ordinaryFirstWalkWorldLaunch();
           case GDS_FIRST_WALK_LAUNCH_READ ->
               GrpcRequestBytePolicy.ordinaryFirstWalkGameDesignLaunchReads();
           case GAME_SESSION_FIRST_WALK_LAUNCH_READ ->
