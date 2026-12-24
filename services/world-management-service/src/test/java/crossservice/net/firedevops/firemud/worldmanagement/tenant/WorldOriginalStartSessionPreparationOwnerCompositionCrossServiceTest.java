@@ -1263,7 +1263,8 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
                 .isNotEmpty();
             assertThat(
                     protectedAccount.get("account_start_session_world_participation_settlements"))
-                .isEmpty();
+                .as("only the first-walk composition settles within the preparation itself")
+                .hasSize(firstWalk ? 1 : 0);
             assertThat(
                     repository.readExactExecution(identity.get()).operation().orElseThrow().state())
                 .isEqualTo(WorldCanonicalInstancePreparationRepository.ExecutionState.COMMITTED);
@@ -5477,7 +5478,7 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           "registry/world-management-service@sha256:" + "a".repeat(64),
           UUID.fromString("00000000-0000-0000-0000-0000000001f4"));
 
-  private static byte[] firstWalkArtifact(UUID artifactId) {
+  static byte[] firstWalkArtifact(UUID artifactId) {
     try (var input =
         WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest.class
             .getResourceAsStream("/controlled-first-walk-installation.json")) {
