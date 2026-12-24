@@ -429,7 +429,7 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
                         pin_path = self.root / run_installed_smoke.PRE_OPEN_CLEANUP_VOLUME
                         expected = {"scope": scope_record, "eligible": True}
 
-                    def stop_after_eligibility(*_args):
+                    def stop_after_eligibility(*_args, intent_path=intent_path, expected=expected, pin_path=pin_path):
                         self.assertEqual(run_installed_smoke.read_cleanup_record(intent_path), expected)
                         self.assertFalse(pin_path.exists())
                         raise SystemExit(143)

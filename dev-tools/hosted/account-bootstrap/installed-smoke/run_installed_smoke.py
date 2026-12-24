@@ -1383,12 +1383,10 @@ def stopped_cleanup_context(root, owner):
 
 def read_stopped_cleanup_intent(root, *, capture_missing=False):
     intent = read_cleanup_record(root / STOPPED_CLEANUP_INTENT)
-    if not isinstance(intent, dict):
-        raise ValueError("Stopped cleanup intent is not an exact retained disposal")
-    if set(intent) == {"owner", "volume", "firstOpen"}:
+    if isinstance(intent, dict) and set(intent) == {"owner", "volume", "firstOpen"}:
         owner = intent["owner"]
-    elif (set(intent) == {"scope", "firstOpen", "eligible"} and intent["eligible"] is True
-          and isinstance(intent["scope"], dict)):
+    elif (isinstance(intent, dict) and set(intent) == {"scope", "firstOpen", "eligible"}
+          and intent["eligible"] is True and isinstance(intent["scope"], dict)):
         owner = {key: intent["scope"].get(key) for key in ("cluster", "node", "containerId")}
     else:
         raise ValueError("Stopped cleanup intent is not an exact retained disposal")
