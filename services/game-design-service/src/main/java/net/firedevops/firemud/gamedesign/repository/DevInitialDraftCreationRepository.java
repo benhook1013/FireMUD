@@ -7,6 +7,7 @@ import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
+import net.firedevops.firemud.common.authoring.DevInitialDraftOutcome;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding.TargetProof;
@@ -75,6 +76,64 @@ public final class DevInitialDraftCreationRepository {
       throw new IllegalStateException("Original initial Draft receipt differs from owner readback");
     }
     return Optional.of(result);
+  }
+
+  /** Reads the retained refusal of this exact request. */
+  public Optional<DevInitialDraftOutcome.Refused> readRefusal(
+      DevInitialDraftCreationRequest request) {
+    var row =
+        dsl.fetchOne(
+            "SELECT * FROM game_design_dev_initial_draft_refusal"
+                + " WHERE target_operation_id = ? OR operator_operation_id = ?",
+            request.targetOperationId(),
+            request.operatorOperationId());
+    if (row == null) return Optional.empty();
+    var refusal =
+        new DevInitialDraftOutcome.Refused(
+            request,
+            row.get("grant_digest", String.class),
+            row.get("valid_before_epoch_millis", Long.class));
+    if (!request.targetOperationId().equals(row.get("target_operation_id", UUID.class))
+        || !request.operatorOperationId().equals(row.get("operator_operation_id", UUID.class))
+        || !Arrays.equals(request.canonicalBytes(), row.get("request_bytes", byte[].class))
+        || !Arrays.equals(refusal.canonicalBytes(), row.get("refusal_bytes", byte[].class))) {
+      throw new IllegalStateException("Initial Draft request conflicts with its retained refusal");
+    }
+    return Optional.of(refusal);
+  }
+
+  /** Permanently refuses an unapplied request. The caller holds its Game row. */
+  public DevInitialDraftOutcome.Refused refuse(
+      DevInitialDraftCreationRequest request, DevOperatorGrant expired) {
+    if (!TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isCurrentTransactionReadOnly()
+        || !request.action().equals(expired.action())
+        || current(expired)) {
+      throw new IllegalStateException("Exact expired initial Draft grant required");
+    }
+    var refusal =
+        new DevInitialDraftOutcome.Refused(
+            request, expired.digest(), expired.validBeforeEpochMillis());
+    dsl.execute(
+        """
+        INSERT INTO game_design_dev_initial_draft_refusal (
+          target_operation_id, operator_operation_id, canonical_tenant_id, request_digest,
+          request_bytes, grant_digest, grant_bytes, valid_before_epoch_millis, refusal_digest,
+          refusal_bytes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        request.targetOperationId(),
+        request.operatorOperationId(),
+        request.tenantReceipt().canonicalTenantId(),
+        request.digest(),
+        request.canonicalBytes(),
+        expired.digest(),
+        expired.canonicalBytes(),
+        expired.validBeforeEpochMillis(),
+        refusal.digest(),
+        refusal.canonicalBytes());
+    return readRefusal(request)
+        .orElseThrow(() -> new IllegalStateException("Initial Draft refusal not retained"));
   }
 
   public boolean current(DevOperatorGrant grant) {
