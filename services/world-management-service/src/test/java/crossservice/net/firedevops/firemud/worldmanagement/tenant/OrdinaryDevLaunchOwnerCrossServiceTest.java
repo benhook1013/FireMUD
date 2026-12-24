@@ -112,6 +112,7 @@ import net.firedevops.firemud.worldmanagement.tenant.WorldOriginalStartSessionPr
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -132,6 +133,7 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   private static final String GAME_SESSION = "game-session-service";
   private static final String WORLD_SERVICE = "world-management-service";
   private static final long TEMPLATE_ID = 91L;
+  private static final Network NETWORK = Network.newNetwork();
 
   @Container
   static final PostgreSQLContainer<?> WORLD =
@@ -149,8 +151,38 @@ class OrdinaryDevLaunchOwnerCrossServiceTest {
   @Container
   static final GenericContainer<?> REDIS =
       new GenericContainer<>(TestContainerImages.redis())
+          .withNetwork(NETWORK)
+          .withNetworkAliases("ordinary-launch-primary")
           .withExposedPorts(6379)
-          .withCommand("redis-server", "--appendonly", "yes", "--appendfsync", "always");
+          .withCommand(
+              "redis-server",
+              "--bind",
+              "0.0.0.0",
+              "--protected-mode",
+              "no",
+              "--appendonly",
+              "yes",
+              "--appendfsync",
+              "always");
+
+  @Container
+  static final GenericContainer<?> REPLICA =
+      new GenericContainer<>(TestContainerImages.redis())
+          .withNetwork(NETWORK)
+          .dependsOn(REDIS)
+          .withCommand(
+              "redis-server",
+              "--bind",
+              "0.0.0.0",
+              "--protected-mode",
+              "no",
+              "--appendonly",
+              "yes",
+              "--appendfsync",
+              "always",
+              "--replicaof",
+              "ordinary-launch-primary",
+              "6379");
 
   @TempDir Path temporary;
 
