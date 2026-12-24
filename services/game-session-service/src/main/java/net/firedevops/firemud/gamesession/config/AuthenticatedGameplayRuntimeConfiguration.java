@@ -76,6 +76,7 @@ public class AuthenticatedGameplayRuntimeConfiguration {
   @Profile("installed-play-kind & !prod & !production")
   @ConditionalOnProperty(
       name = {
+        "firemud.game-session.authenticated-gameplay.enabled",
         "FIREMUD_SMOKE_INITIAL_ADMISSION_FIXTURE_ENABLED",
         "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT"
       },
@@ -258,7 +259,8 @@ public class AuthenticatedGameplayRuntimeConfiguration {
           "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER",
           "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL",
           "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL",
-          "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK"
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK",
+          "firemud.game-session.authenticated-gameplay.enabled"
         },
         havingValue = "true")
     @ConditionalOnProperty(

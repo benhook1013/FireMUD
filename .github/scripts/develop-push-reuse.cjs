@@ -33,10 +33,12 @@ async function findReusablePrRun(github, context) {
   if (merged.length !== 1) return null;
   const pr = merged[0];
   // A run started before the PR's last retarget may have used a stacked scope.
-  const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, {
+  // GitHub exposes manual and automatic base changes in issue events, not timeline events.
+  const issueEvents = await github.paginate(github.rest.issues.listEvents, {
     ...repo, issue_number: pr.number, per_page: 100,
   });
-  const retargets = timeline.filter((event) => event?.event === "base_ref_changed")
+  const retargets = issueEvents.filter((event) =>
+    event?.event === "base_ref_changed" || event?.event === "automatic_base_change_succeeded")
     .map((event) => Date.parse(event.created_at));
   if (retargets.some((time) => Number.isNaN(time))) return null;
   const lastRetarget = retargets.length ? Math.max(...retargets) : 0;

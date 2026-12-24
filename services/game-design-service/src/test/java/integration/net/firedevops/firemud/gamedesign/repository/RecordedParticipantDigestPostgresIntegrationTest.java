@@ -16,8 +16,9 @@ import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 @Isolated("Changes the JVM default time zone")
 class RecordedParticipantDigestPostgresIntegrationTest {
@@ -34,9 +35,10 @@ class RecordedParticipantDigestPostgresIntegrationTest {
     POSTGRES.stop();
   }
 
-  @Test
-  void explicitTimestampsRoundTripAcrossDifferentJvmAndDatabaseZones() throws Exception {
-    String schema = "game_design_recorded_digest";
+  @ParameterizedTest
+  @ValueSource(ints = {10, 11})
+  void explicitTimestampsRoundTripAcrossDifferentJvmAndDatabaseZones(int day) throws Exception {
+    String schema = "game_design_recorded_digest_" + day;
     var source = POSTGRES.dataSource();
     Flyway.configure()
         .dataSource(source)
@@ -58,7 +60,8 @@ class RecordedParticipantDigestPostgresIntegrationTest {
       assertThat(dsl.fetchSingle("SHOW TIME ZONE").get(0, String.class)).isEqualTo("Asia/Tokyo");
       var repository = new RecordedParticipantDigestRepository(dsl);
 
-      LocalDateTime initial = LocalDateTime.of(2024, 3, 11, 2, 30, 0, 123456000);
+      // March 10 at 02:30 lies in the LA DST gap; March 11 is the ordinary control.
+      LocalDateTime initial = LocalDateTime.of(2024, 3, day, 2, 30, 0, 123456000);
       LocalDateTime verified = initial.plusMinutes(10);
       RecordedParticipantDigest row = newDigest("explicit");
       row.setRecordedAt(initial);
@@ -115,6 +118,8 @@ class RecordedParticipantDigestPostgresIntegrationTest {
       RecordedParticipantDigest row, LocalDateTime recorded, LocalDateTime verified) {
     assertThat(row.getRecordedAt()).isEqualTo(recorded);
     assertThat(row.getLastVerifiedAt()).isEqualTo(verified);
+    assertThat(row.getContentDigest()).isEqualTo("digest-1");
+    assertThat(row.getDigestSchemaVersion()).isEqualTo(1);
   }
 
   private static void assertStoredTimes(
@@ -122,12 +127,15 @@ class RecordedParticipantDigestPostgresIntegrationTest {
       throws Exception {
     try (var statement =
         connection.prepareStatement(
-            "SELECT recorded_at, last_verified_at FROM publish_recorded_participant_digest WHERE id = ?")) {
+            "SELECT recorded_at, last_verified_at, content_digest, digest_schema_version FROM"
+                + " publish_recorded_participant_digest WHERE id = ?")) {
       statement.setLong(1, id);
       try (var result = statement.executeQuery()) {
         assertThat(result.next()).isTrue();
         assertThat(result.getObject(1, LocalDateTime.class)).isEqualTo(recorded);
         assertThat(result.getObject(2, LocalDateTime.class)).isEqualTo(verified);
+        assertThat(result.getString(3)).isEqualTo("digest-1");
+        assertThat(result.getInt(4)).isEqualTo(1);
         assertThat(result.next()).isFalse();
       }
     }

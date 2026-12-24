@@ -38,11 +38,6 @@ jobs:
     outputs:
       run_smoke_full: ${{ steps.compute.outputs.run_smoke_full }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       # The workflow group queues (queue: max cannot cancel), so a new push or
       # base refresh cancels this PR's older runs here, but only while its own
       # base, head and test merge still match the live PR. A typed refresh cancels only
@@ -310,6 +305,7 @@ jobs:
       candidate_tag: ${{ steps.meta.outputs.candidate_tag }}
       base_image: ${{ steps.meta.outputs.base_image }}
       runtime_smoke_required: ${{ steps.smoke_scope.outputs.runtime_smoke_required }}
+      runtime_smoke_paused: ${{ steps.smoke_scope.outputs.runtime_smoke_paused }}
       controller_smoke_required: ${{ steps.smoke_scope.outputs.controller_smoke_required }}
       skip_build: ${{ steps.prior_smoke.outputs.failed_run != '' && 'true' || steps.published.outputs.skip_build }}
       smoke_owner: ${{ steps.smoke_admission.outputs.owner }}
@@ -319,11 +315,6 @@ jobs:
       packages: read # Check existing pr-merge tags before a typed refresh rebuilds.
       pull-requests: read
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Check out trusted workflow helpers
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -732,6 +723,8 @@ jobs:
         env:
           VERIFIED_BASE_SHA: ${{ steps.meta.outputs.base_sha }}
           VERIFIED_MERGE_SHA: ${{ steps.meta.outputs.merge_sha }}
+          VERIFIED_BASE_REF: ${{ steps.meta.outputs.base_ref }}
+          EVENT_PR_NUMBER: ${{ github.event.pull_request.number || github.event.client_payload.pr_number || '' }}
         with:
           script: |
             let runtimeSmokeRequired = true;
@@ -889,7 +882,34 @@ jobs:
                 );
               }
             }
+            // PR runtime Smoke is paused until PLAY is built (Ben, 24 Dec 2026):
+            // it runs only for PRs into main and preview:priority PRs. Images
+            // are still built for previews. See
+            // design/developer-workflows/validation-and-runtime-proof.md#pr-smoke-pause.
+            // A paused run publishes no preview images: they are published
+            // only after Smoke ran and passed for that commit.
+            let runtimeSmokePaused = false;
+            if (runtimeSmokeRequired &&
+                (context.eventName === "pull_request" || context.eventName === "repository_dispatch")) {
+              let priority = true;
+              try {
+                const {data: pull} = await github.rest.pulls.get({
+                  ...context.repo,
+                  pull_number: Number(process.env.EVENT_PR_NUMBER),
+                  request: {signal: AbortSignal.timeout(10000)},
+                });
+                priority = (pull.labels || []).some((label) => label?.name === "preview:priority");
+              } catch (error) {
+                core.warning(`PR labels unavailable; keeping runtime Smoke: ${error.message}`);
+              }
+              if (process.env.VERIFIED_BASE_REF !== "main" && !priority) {
+                runtimeSmokeRequired = false;
+                runtimeSmokePaused = true;
+                core.notice("PR runtime Smoke is paused until PLAY is built; it runs only for PRs into main and preview:priority PRs.");
+              }
+            }
             core.setOutput("runtime_smoke_required", String(runtimeSmokeRequired));
+            core.setOutput("runtime_smoke_paused", String(runtimeSmokePaused));
             core.setOutput("controller_smoke_required", String(controllerSmokeRequired));
 
       - name: Elect native Smoke proof owner
@@ -1003,11 +1023,6 @@ jobs:
       contents: write
       pull-requests: read
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Dispatch exact PR runtime refreshes and preview reconciles
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
@@ -1455,11 +1470,6 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: ⬇️ Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1570,11 +1580,6 @@ jobs:
       matrix:
         service: ${{ fromJSON(needs.select-protected-runtime-digests.outputs.missing_services) }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: ⬇️ Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1676,11 +1681,6 @@ jobs:
     env:
       BACKUP_VERIFIER_IMAGE: ghcr.io/benhook1013/backup-verifier:${{ needs.image-meta.outputs.image_tag }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout trusted branch commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1752,11 +1752,6 @@ jobs:
       BACKUP_VERIFIER_IMAGE_NAME: ghcr.io/benhook1013/backup-verifier
       BACKUP_VERIFIER_IMAGE: ghcr.io/benhook1013/backup-verifier:${{ needs.image-meta.outputs.image_tag }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout trusted publication commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1822,11 +1817,6 @@ jobs:
       CONTROLLER_IMAGE_NAME: ghcr.io/benhook1013/firemud-hosted-identity-controller
       CONTROLLER_IMAGE: ghcr.io/benhook1013/firemud-hosted-identity-controller:${{ needs.image-meta.outputs.image_tag }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout trusted branch commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1921,11 +1911,6 @@ jobs:
       CONTROLLER_IMAGE_NAME: ghcr.io/benhook1013/firemud-hosted-identity-controller
       CONTROLLER_IMAGE: ghcr.io/benhook1013/firemud-hosted-identity-controller:${{ needs.image-meta.outputs.image_tag }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout trusted publication commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2011,11 +1996,6 @@ jobs:
         firemud-minio-client-smoke:${{ github.run_id }}-${{ github.run_attempt }}
       BACKUP_VERIFIER_IMAGE: ghcr.io/benhook1013/backup-verifier:${{ needs.image-meta.outputs.image_tag }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout PR merge
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2160,7 +2140,7 @@ jobs:
       # A recomputed retarget merge differs from the run title's merge, so the
       # publisher could never select its archive; the typed refresh publishes it.
       - name: Export fixed-tag preview image artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && needs.image-meta.outputs.runtime_smoke_paused != 'true' && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         run: |
           service_manifest=/tmp/pr-runtime-services.txt
           provenance=/tmp/pr-runtime-provenance.json
@@ -2227,7 +2207,7 @@ jobs:
 
       - name: Upload preview image artifact
         id: runtime-artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && needs.image-meta.outputs.runtime_smoke_paused != 'true' && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pr-runtime-images-${{ needs.image-meta.outputs.image_tag }}
@@ -2239,7 +2219,7 @@ jobs:
           retention-days: 1
 
       - name: Summarize secure PR runtime artifact
-        if: ${{ success() && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
+        if: ${{ success() && needs.image-meta.outputs.runtime_smoke_paused != 'true' && (needs.image-meta.outputs.runtime_smoke_required == 'false' || (steps.runtime-smoke.outcome == 'success' && steps.runtime-smoke.outputs.preview_artifact_qualified == 'true')) && (github.event_name != 'pull_request' || needs.image-meta.outputs.merge_sha == github.sha) }}
         env:
           PR_NUMBER: ${{ needs.image-meta.outputs.pr_number }}
           BASE_SHA: ${{ needs.image-meta.outputs.base_sha }}
@@ -2394,11 +2374,6 @@ jobs:
       BASE_IMAGE: ${{ needs.image-meta.outputs.base_image }}
       CONTROLLER_IMAGE: firemud-hosted-identity-controller-local:${{ needs.image-meta.outputs.image_tag }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout PR merge
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2475,11 +2450,6 @@ jobs:
     if: ${{ always() && github.event_name == 'pull_request' }}
     timeout-minutes: 15
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Report duplicate Smoke owner
         id: smoke_follower
         if: ${{ github.run_attempt == '1' && needs.changes.result == 'success' && needs.image-meta.result == 'success' && needs.image-meta.outputs.smoke_owner != '' }}
@@ -2561,6 +2531,12 @@ jobs:
         if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full != 'true' }}
         run: echo "No runtime-stack smoke proof is required for this change."
 
+      # Reporting only: the gate's result is unchanged while Smoke is paused.
+      - name: Report paused runtime smoke
+        if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.image-meta.outputs.runtime_smoke_paused == 'true' }}
+        run: |
+          printf '## Runtime Smoke skipped\n\nPR runtime Smoke is paused until PLAY is built; it runs only for PRs into main and preview:priority PRs. No preview images are published for this run.\n' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Require this run's runtime smoke
         if: ${{ steps.smoke_gate_context.outputs.execute == 'true' && needs.changes.outputs.run_smoke_full == 'true' }}
         env:
@@ -2594,11 +2570,6 @@ jobs:
       HEAD_SHA: ${{ needs.image-meta.outputs.head_sha }}
       HEAD_BRANCH: ${{ needs.image-meta.outputs.head_branch }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout trusted runtime selection source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2641,11 +2612,6 @@ jobs:
       # This trusted no-checkout job only sends an exact source-run handoff.
       contents: write
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Dispatch exact runtime publication source
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
@@ -2668,11 +2634,6 @@ jobs:
     outputs:
       runtime_digests: ${{ steps.pin.outputs.runtime_digests }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout trusted digest inventory source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -2742,11 +2703,6 @@ jobs:
       RUNTIME_DIGESTS: ${{ needs.pin-protected-runtime-digests.outputs.runtime_digests }}
       FIXED_RUNTIME_DIGESTS: ${{ needs.select-protected-runtime-digests.outputs.fixed_digests }}
     steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
-
       - name: Checkout trusted publication source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

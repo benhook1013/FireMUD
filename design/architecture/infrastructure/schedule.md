@@ -6,7 +6,7 @@ This document lists automated jobs that run on a schedule. Each entry links to t
 
 | Scheduled Item | Frequency (UTC) | Documentation | Configuration |
 | --- | --- | --- | --- |
-| CodeQL Analysis | Weekly on Sundays at 00:00 | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/codeql.yml](../../../.github/workflows/codeql.yml) |
+| CodeQL Analysis | Daily at 00:00 | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/codeql.yml](../../../.github/workflows/codeql.yml) |
 | OSSF Scorecard | Weekly on Saturdays at 01:30 | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/scorecards.yml](../../../.github/workflows/scorecards.yml) |
 | Weekly Security Scan | Weekly on Sundays at 03:00 | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/weekly-security-scan.yml](../../../.github/workflows/weekly-security-scan.yml) |
 | Weekly FireMUD Base Image Refresh | Weekly on Sundays at 02:00 | [CI/CD Pipeline](../system-architecture-cicd.md) | [.github/workflows/publish-base-image.yml](../../../.github/workflows/publish-base-image.yml) |
@@ -19,7 +19,7 @@ Repository-app automation that is not driven by a GitHub Actions schedule:
 
 GitHub Actions schedule nuance:
 
-- Scheduled workflows execute from the default branch workflow definition. In FireMUD, the weekly CodeQL and OSSF Scorecard schedules therefore run from `develop`, while `main` remains covered by its push-triggered analyses.
+- Scheduled workflows execute from the default branch workflow definition. In FireMUD, the nightly CodeQL and weekly OSSF Scorecard schedules therefore run from `develop`, while `main` remains covered by its push-triggered analyses.
 
 Publication guardrail:
 

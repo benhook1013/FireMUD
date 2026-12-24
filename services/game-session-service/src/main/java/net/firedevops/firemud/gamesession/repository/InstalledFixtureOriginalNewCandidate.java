@@ -73,7 +73,7 @@ public final class InstalledFixtureOriginalNewCandidate {
       CanonicalPlayableTarget target,
       CanonicalInitialPlayerLocationRequest placement,
       ResolvedRegion region) {
-    synchronized (attempt) {
+    synchronized (attempt.lock) {
       return installCurrent(attempt, login, target, placement, region);
     }
   }
@@ -99,6 +99,7 @@ public final class InstalledFixtureOriginalNewCandidate {
         || !login.evidence().accountId().toString().equals(placement.getCanonicalAccountUuid())) {
       throw unavailable();
     }
+    attempt.requireOriginalScope(target, placement);
     if (attempt.prepared != null) {
       if (!placement.equals(attempt.preparedPlacement)
           || !target.equals(attempt.prepared.targetEvidence())
@@ -245,11 +246,14 @@ public final class InstalledFixtureOriginalNewCandidate {
   }
 
   public static final class Attempt {
+    private final Object lock = new Object();
     private final UUID requestId = UUID.randomUUID();
     private final UUID transitionId = UUID.randomUUID();
     private final UUID sessionId = UUID.randomUUID();
     private final UUID capacityAttemptId = UUID.randomUUID();
     private TenantCapacityAdmission.Request capacity;
+    private CanonicalPlayableTarget originalTarget;
+    private CanonicalInitialPlayerLocationRequest originalPlacement;
 
     private CanonicalGameplayRegionLeaseOwner.Installation installation;
     private CanonicalGameplayAdmissionDecision prepared;
@@ -257,14 +261,50 @@ public final class InstalledFixtureOriginalNewCandidate {
 
     private Attempt() {}
 
-    synchronized CanonicalGameplayRegionLeaseOwner.Installation regionInstallation(
+    /** Runs one step of this attempt alone; final admission finishes the attempt under it too. */
+    <T> T exclusively(Supplier<T> step) {
+      synchronized (lock) {
+        return step.get();
+      }
+    }
+
+    CanonicalGameplayRegionLeaseOwner.Installation regionInstallation(
         Supplier<CanonicalGameplayRegionLeaseOwner.Installation> acquire) {
-      if (installation == null) installation = Objects.requireNonNull(acquire.get());
-      return installation;
+      synchronized (lock) {
+        if (installation == null) installation = Objects.requireNonNull(acquire.get());
+        return installation;
+      }
     }
 
     public static Attempt create() {
       return new Attempt();
+    }
+
+    /**
+     * Pins the original PLAY before its first owner request. Even an unavailable reply might have
+     * left effects, so a changed selection cannot replace or reuse these request identities.
+     */
+    @SuppressFBWarnings(
+        value = "EI_EXPOSE_REP2",
+        justification = "The placement request is an immutable value kept only for comparison.")
+    public void requireOriginalScope(
+        CanonicalPlayableTarget target, CanonicalInitialPlayerLocationRequest placement) {
+      Objects.requireNonNull(target);
+      Objects.requireNonNull(placement);
+      synchronized (lock) {
+        if (originalTarget == null) {
+          originalTarget = target;
+          originalPlacement = placement;
+        } else if (!originalTarget.equals(target) || !originalPlacement.equals(placement)) {
+          throw unavailable();
+        }
+      }
+    }
+
+    public boolean matchesOriginalTarget(CanonicalPlayableTarget target) {
+      synchronized (lock) {
+        return originalTarget == null || originalTarget.equals(target);
+      }
     }
 
     public UUID requestId() {
@@ -279,46 +319,49 @@ public final class InstalledFixtureOriginalNewCandidate {
       return sessionId;
     }
 
-    synchronized TenantCapacityAdmission.Request retainCapacityRequest(
+    TenantCapacityAdmission.Request retainCapacityRequest(
         CanonicalGameplayAdmissionDecision decision,
         Supplier<RuntimePlayerAdmissionEntitlementEvidence> readCurrentEntitlement) {
-      if (prepared != decision) throw unavailable();
-      if (capacity != null) return capacity;
-      var entitlement = readCurrentEntitlement.get();
-      var binding = decision.candidate();
-      var target = decision.targetEvidence();
-      var ownerContext =
-          new TenantCapacityAdmission.PlayerContext(
-              binding.accountId(),
-              binding.tenantId(),
-              binding.playableStateNamespaceId(),
-              binding.gameInstanceId(),
-              binding.characterId(),
-              sessionId,
-              target.realmId(),
-              requestId,
-              "SHARED");
-      var offered =
-          new TenantCapacityAdmission.Request(
-                  new TenantCapacityAdmission.Identity(binding.tenantId(), requestId, transitionId),
-                  capacityAttemptId,
-                  1,
-                  target.targetNamespace(),
-                  ownerContext,
-                  TenantCapacityAdmission.Operation.CAPACITY_CREATING,
-                  new TenantCapacityAdmission.Shape(0, 0, 0),
-                  new TenantCapacityAdmission.Shape(1, 0, 0),
-                  TenantCapacityAdmission.Evidence.player(entitlement),
-                  1L,
-                  null)
-              .withDigest();
-      OriginalNewCapacityExecution.requireOriginalNewRequest(offered);
-      var leaseAuthority = decision.leaseEvidence().carrier().get("authorityTuple");
-      if (!Objects.equals(offered.evidence().fields().get("authorityTuple"), leaseAuthority)) {
-        throw unavailable();
+      synchronized (lock) {
+        if (prepared != decision) throw unavailable();
+        if (capacity != null) return capacity;
+        var entitlement = readCurrentEntitlement.get();
+        var binding = decision.candidate();
+        var target = decision.targetEvidence();
+        var ownerContext =
+            new TenantCapacityAdmission.PlayerContext(
+                binding.accountId(),
+                binding.tenantId(),
+                binding.playableStateNamespaceId(),
+                binding.gameInstanceId(),
+                binding.characterId(),
+                sessionId,
+                target.realmId(),
+                requestId,
+                "SHARED");
+        var offered =
+            new TenantCapacityAdmission.Request(
+                    new TenantCapacityAdmission.Identity(
+                        binding.tenantId(), requestId, transitionId),
+                    capacityAttemptId,
+                    1,
+                    target.targetNamespace(),
+                    ownerContext,
+                    TenantCapacityAdmission.Operation.CAPACITY_CREATING,
+                    new TenantCapacityAdmission.Shape(0, 0, 0),
+                    new TenantCapacityAdmission.Shape(1, 0, 0),
+                    TenantCapacityAdmission.Evidence.player(entitlement),
+                    1L,
+                    null)
+                .withDigest();
+        OriginalNewCapacityExecution.requireOriginalNewRequest(offered);
+        var leaseAuthority = decision.leaseEvidence().carrier().get("authorityTuple");
+        if (!Objects.equals(offered.evidence().fields().get("authorityTuple"), leaseAuthority)) {
+          throw unavailable();
+        }
+        capacity = offered;
+        return offered;
       }
-      capacity = offered;
-      return offered;
     }
   }
 
