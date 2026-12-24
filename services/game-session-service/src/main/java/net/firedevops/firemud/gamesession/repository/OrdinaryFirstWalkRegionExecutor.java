@@ -1,12 +1,13 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
 import net.firedevops.firemud.gamesession.repository.CanonicalGameplayRegionExecutionCurrentness.Phase;
@@ -45,7 +46,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
   private final CanonicalMovementBatchRepository batches;
   private final GameplayCommandRepository commands;
   private final TextCommandParser parser;
-  private final BooleanSupplier registrationCurrent;
+  private final Runnable requireRegistration;
   private final Duration idleWait;
   private final Clock clock;
   private final AtomicReference<Life> life = new AtomicReference<>(Life.NEW);
@@ -60,8 +61,10 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
    * @param installation login's installation of this region; its original transition must have
    *     committed before {@link #start}
    * @param receiving the same owner that answers World's movement dispatch callback
-   * @param registrationCurrent false only when World answered that the registration was revoked or
-   *     replaced; throws when World could not answer
+   * @param requireRegistration asks World, usually {@code
+   *     OrdinaryFirstWalkCurrentness#requireServing} for this region's target. World's own
+   *     FAILED_PRECONDITION answer means revoked and stops this executor; any other failure means
+   *     unknown
    */
   OrdinaryFirstWalkRegionExecutor(
       String namespace,
@@ -71,7 +74,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
       CanonicalMovementBatchRepository batches,
       GameplayCommandRepository commands,
       TextCommandParser parser,
-      BooleanSupplier registrationCurrent,
+      Runnable requireRegistration,
       Duration idleWait,
       Clock clock) {
     if (!NAMESPACE.equals(namespace)) {
@@ -83,7 +86,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     this.batches = Objects.requireNonNull(batches);
     this.commands = Objects.requireNonNull(commands);
     this.parser = Objects.requireNonNull(parser);
-    this.registrationCurrent = Objects.requireNonNull(registrationCurrent);
+    this.requireRegistration = Objects.requireNonNull(requireRegistration);
     this.idleWait = Objects.requireNonNull(idleWait);
     this.clock = Objects.requireNonNull(clock);
     if (idleWait.isNegative() || idleWait.isZero()) {
@@ -96,9 +99,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
     if (life.get() != Life.NEW) {
       throw new IllegalStateException("The first-walk region executor was already started");
     }
-    if (!registrationCurrent.getAsBoolean()) {
-      throw new IllegalStateException("The first-walk registration is not current");
-    }
+    requireRegistration.run();
     serving = installation.serving();
     worker =
         Thread.ofVirtual()
@@ -137,7 +138,7 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
       while (closing.getCount() > 0) {
         boolean worked = false;
         try {
-          if (!registrationCurrent.getAsBoolean()) {
+          if (registrationRevoked()) {
             LOG.warn("First-walk region executor stopped reason=REGISTRATION_NOT_CURRENT");
             return;
           }
@@ -158,6 +159,16 @@ final class OrdinaryFirstWalkRegionExecutor implements AutoCloseable {
       Thread.currentThread().interrupt();
     } finally {
       life.set(Life.STOPPED);
+    }
+  }
+
+  private boolean registrationRevoked() {
+    try {
+      requireRegistration.run();
+      return false;
+    } catch (StatusRuntimeException answer) {
+      if (answer.getStatus().getCode() == Status.Code.FAILED_PRECONDITION) return true;
+      throw answer;
     }
   }
 

@@ -9,6 +9,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.lettuce.core.AclSetuserArgs;
 import io.lettuce.core.protocol.CommandType;
 import java.time.Duration;
@@ -18,7 +20,6 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BooleanSupplier;
 import net.firedevops.firemud.gamesession.client.GameLogicClient;
 import net.firedevops.firemud.gamesession.command.text.TextCommandParser;
 import net.firedevops.firemud.gamesession.entity.GameplayCommand;
@@ -105,7 +106,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     var installation = regionBinding.installation();
     assertThat(installation.evidence).isNotNull();
     var moved = queue("move north");
-    try (var executor = executor(installation, () -> true)) {
+    try (var executor = executor(installation, () -> {})) {
       assertThat(executor.running()).isFalse();
       executor.start();
       assertThat(executor.running()).isTrue();
@@ -136,7 +137,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
   void restartSettlesTheMoveThatWasPendingWithoutSendingItAgain() throws Exception {
     var command = queue("move north");
     loseWorldAnswers.set(true);
-    try (var executor = executor(regionBinding.installation(), () -> true)) {
+    try (var executor = executor(regionBinding.installation(), () -> {})) {
       executor.start();
       Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> !worldReceipts.isEmpty());
       executor.close();
@@ -149,7 +150,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     assertThat(successor.status.executorFence())
         .isGreaterThan(regionBinding.installation().status.executorFence());
     loseWorldAnswers.set(false);
-    try (var executor = executor(successor, () -> true)) {
+    try (var executor = executor(successor, () -> {})) {
       executor.start();
       awaitOutcome(command, "APPLIED");
     }
@@ -160,9 +161,9 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
   void stopsWhenTheLeaseIsLostOrTheRegistrationIsRevoked() {
     var installation = regionBinding.installation();
     var registered = new AtomicBoolean(true);
-    assertThatThrownBy(() -> executor(installation, () -> false).start())
-        .isInstanceOf(IllegalStateException.class);
-    try (var executor = executor(installation, registered::get)) {
+    assertThatThrownBy(() -> executor(installation, () -> answer(false)).start())
+        .isInstanceOf(StatusRuntimeException.class);
+    try (var executor = executor(installation, () -> answer(registered.get()))) {
       executor.start();
       registered.set(false);
       awaitStopped(executor);
@@ -172,8 +173,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
         executor(
             installation,
             () -> {
-              if (worldUp.getAndSet(false)) return true;
-              throw new IllegalStateException("World is unavailable");
+              if (!worldUp.getAndSet(false)) throw Status.UNAVAILABLE.asRuntimeException();
             })) {
       worldUp.set(true);
       executor.start();
@@ -182,7 +182,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
       assertThat(executor.running()).isTrue();
       assertThat(reread(waiting).getExecutionOutcome()).isEqualTo("ACCEPTED");
     }
-    try (var executor = executor(installation, () -> true)) {
+    try (var executor = executor(installation, () -> {})) {
       admin.pexpire(ascii(installation.grant.key()), 0);
       assertThatThrownBy(executor::start).isInstanceOf(IllegalStateException.class);
     }
@@ -191,23 +191,23 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
   @Test
   void leaseExpiryStopsARunningExecutorAndOtherNamespacesRefuse() {
     var installation = regionBinding.installation();
-    try (var executor = executor(installation, () -> true)) {
+    try (var executor = executor(installation, () -> {})) {
       executor.start();
       admin.pexpire(ascii(installation.grant.key()), 0);
       awaitStopped(executor);
     }
-    assertThatThrownBy(() -> executor("dev", installation, () -> true))
+    assertThatThrownBy(() -> executor("dev", installation, () -> {}))
         .hasMessageContaining("only in playable-dev");
     verify(world, times(0)).commit(any(), any());
   }
 
   private OrdinaryFirstWalkRegionExecutor executor(
-      Installation installation, BooleanSupplier registrationCurrent) {
-    return executor("playable-dev", installation, registrationCurrent);
+      Installation installation, Runnable requireRegistration) {
+    return executor("playable-dev", installation, requireRegistration);
   }
 
   private OrdinaryFirstWalkRegionExecutor executor(
-      String namespace, Installation installation, BooleanSupplier registrationCurrent) {
+      String namespace, Installation installation, Runnable requireRegistration) {
     var receiving =
         new CanonicalMovementReceivingOwner(
             "test",
@@ -223,7 +223,7 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
         batches,
         commands,
         builtInParser(),
-        registrationCurrent,
+        requireRegistration,
         Duration.ofMillis(100),
         CLOCK);
   }
@@ -274,6 +274,11 @@ class OrdinaryFirstWalkRegionExecutorIntegrationTest
     Awaitility.await()
         .atMost(Duration.ofSeconds(20))
         .untilAsserted(() -> assertThat(reread(command).getExecutionOutcome()).isEqualTo(outcome));
+  }
+
+  /** World's own answer for a registration that is, or no longer is, current. */
+  private static void answer(boolean current) {
+    if (!current) throw Status.FAILED_PRECONDITION.asRuntimeException();
   }
 
   private static void awaitStopped(OrdinaryFirstWalkRegionExecutor executor) {
