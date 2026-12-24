@@ -2,6 +2,7 @@ package net.firedevops.firemud.common.authoring;
 
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
@@ -18,6 +19,9 @@ public final class PreseededAssignmentOperationCodec {
 
   private PreseededAssignmentOperationCodec() {}
 
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP",
+      justification = "Generated protobuf messages are immutable.")
   public record Result(
       DevOperatorAction action,
       AssignPreseededActorRequest request,

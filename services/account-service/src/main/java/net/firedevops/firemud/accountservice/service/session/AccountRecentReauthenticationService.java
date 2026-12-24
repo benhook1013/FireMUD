@@ -1,6 +1,5 @@
 package net.firedevops.firemud.accountservice.service.session;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -60,10 +59,6 @@ public final class AccountRecentReauthenticationService {
   private final AccountCredentialAbuseService credentialAbuse;
   private final AccountCredentialAdmissionCoordinator subjectCustody;
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification =
-          "Injected owner transaction collaborators are retained privately and never exposed.")
   public AccountRecentReauthenticationService(
       AccountServiceImpl primaryAuthentication,
       AccountRepository accounts,
@@ -87,10 +82,6 @@ public final class AccountRecentReauthenticationService {
   }
 
   /** The two shared-budget owners are needed only for the private operator's reauthentication. */
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification =
-          "Injected owner transaction collaborators are retained privately and never exposed.")
   AccountRecentReauthenticationService(
       AccountServiceImpl primaryAuthentication,
       AccountRepository accounts,

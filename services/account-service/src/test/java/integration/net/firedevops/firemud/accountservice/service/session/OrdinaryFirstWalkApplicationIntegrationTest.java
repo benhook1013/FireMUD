@@ -68,8 +68,10 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   }
 
   @MockitoBean private AccountControlUiSignerOwner controlUiSigner;
+
   @MockitoBean(answers = org.mockito.Answers.RETURNS_DEEP_STUBS)
   private AccountDevCreatorTermsInstallation creatorTerms;
+
   @MockitoBean private AccountCredentialAbuseService abuse;
   @MockitoBean private AccountTenantCreationAdmissionCoordinationQualification qualification;
   @MockitoBean private AccountStartSessionOperatorAuthorizationService startSession;
