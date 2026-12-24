@@ -1,7 +1,11 @@
 package net.firedevops.firemud.gamesession.service;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import net.firedevops.firemud.gamesession.client.CanonicalGameplayLoginAccountClient;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
@@ -24,6 +28,12 @@ import org.springframework.transaction.support.TransactionTemplate;
  */
 public final class InitialGameplayLoginCleanupOwner {
   private static final Logger LOG = LoggerFactory.getLogger(InitialGameplayLoginCleanupOwner.class);
+
+  private static final int PAGE = 64;
+
+  /** Originals whose abandonment never became durable. Non-secret, and lost with this process. */
+  private final Set<InitialGameplayLoginAttemptCoordinates> unrecorded =
+      ConcurrentHashMap.newKeySet();
 
   private final InitialGameplayLoginCoordinationJournalRepository journal;
   private final InitialGameplayLoginAttemptClosure closure;
@@ -79,6 +89,7 @@ public final class InitialGameplayLoginCleanupOwner {
     Objects.requireNonNull(coordinates, "coordinates");
     requireNoTransaction();
     Optional<InitialGameplayLoginDisposalResult> retainedReceipt = Optional.empty();
+    boolean recorded = false;
     try {
       var abandoned = transaction.execute(status -> journal.abandon(coordinates));
       requireSnapshot(coordinates, abandoned);
@@ -87,6 +98,8 @@ public final class InitialGameplayLoginCleanupOwner {
       if (!readback.abandoned()) {
         throw new JournalUnavailableException();
       }
+      recorded = true;
+      unrecorded.remove(coordinates);
       Optional<InitialGameplayLoginDisposalResult> previous = retainedReceipt;
       return closure
           .withAcknowledgedClosure(
@@ -98,8 +111,40 @@ public final class InitialGameplayLoginCleanupOwner {
       String reason =
           unavailableOrConflicting instanceof JournalConflictException ? "CONFLICT" : "UNAVAILABLE";
       LOG.warn("Initial LOGIN cleanup operation=ABANDON_AND_RETIRE reason={}", reason);
+      if (unavailableOrConflicting instanceof JournalConflictException) {
+        unrecorded.remove(coordinates);
+      } else if (!recorded) {
+        unrecorded.add(coordinates);
+      }
       return held(coordinates, retainedReceipt);
     }
+  }
+
+  /**
+   * Repeats the exact retirement of every abandoned original without a terminal Account receipt,
+   * including originals another process abandoned. It never abandons an attempt nobody gave up. One
+   * stuck original does not hold back the others. Returns how many are left.
+   */
+  public int resumeUnfinished() {
+    requireNoTransaction();
+    int remaining = 0;
+    for (var coordinates : List.copyOf(unrecorded)) {
+      if (!terminal(abandonAndRetire(coordinates))) remaining++;
+    }
+    Optional<UUID> after = Optional.empty();
+    while (true) {
+      var page = journal.readUnfinishedAbandonments(after, PAGE);
+      for (var coordinates : page) {
+        if (!terminal(abandonAndRetire(coordinates))) remaining++;
+      }
+      if (page.size() < PAGE) return remaining;
+      after = Optional.of(page.getLast().requestId());
+    }
+  }
+
+  private static boolean terminal(CleanupObservation observation) {
+    return observation.status() == Status.ACCOUNT_RETIRED
+        || observation.status() == Status.ACCOUNT_NO_TOKEN;
   }
 
   private CleanupObservation retireWithinQualifiedClosure(
