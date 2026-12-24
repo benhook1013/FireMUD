@@ -151,6 +151,54 @@ final class CanonicalGameplayAccountInitialBarrierRedisOwner {
     return verifyCurrentOpen(snapshot.originalRequestId());
   }
 
+  /**
+   * Installed fixture ingress may resume its own still-current pending INITIAL. The target lookup
+   * deliberately exposes only installed OPEN; an unavailable target read is not creation evidence.
+   */
+  CanonicalGameplayAccountInitialOpenProof verifyOrInitializeInstalledFixture(
+      InitialGameplayLoginAttemptCoordinates original,
+      CanonicalGameplayLoginResult login,
+      UUID tenantId,
+      UUID playableStateNamespaceId) {
+    UUID accountId = login.evidence().accountId();
+    var current = verifyCurrentOpenForTarget(accountId, tenantId, playableStateNamespaceId);
+    if (!(current instanceof CanonicalGameplayAccountInitialOpenProof.Refused refusal)) {
+      return current;
+    }
+    if (refusal.reason() == CanonicalGameplayAccountInitialOpenProof.Reason.INITIAL_TARGET_ABSENT) {
+      return initializeOnce(original, login, tenantId, playableStateNamespaceId);
+    }
+    if (refusal.reason()
+        != CanonicalGameplayAccountInitialOpenProof.Reason.SOURCE_CONTROL_UNAVAILABLE) {
+      return current;
+    }
+    try {
+      // Only a retained pending row for this original can recover an unavailable target read.
+      // readCurrent rejects abandoned originals; beginOrRead rechecks exact LOGIN evidence and
+      // the live source under the owner transaction before any one-time dispatch permission.
+      var pending = repository.readCurrent(original.requestId());
+      boolean resumable =
+          pending.state()
+                  == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.NEVER_DISPATCHED
+              || pending.state()
+                  == CanonicalGameplayAccountInitialBarrierInitializerRepository.State.DISPATCH_POSSIBLE;
+      if (!resumable
+          || !original.requestId().equals(pending.originalRequestId())
+          || !original.callerContextId().equals(pending.originalCallerContextId())
+          || original.expectedAttemptFence() != pending.originalAttemptFence()
+          || !accountId.equals(pending.accountId())
+          || !tenantId.equals(pending.tenantId())
+          || !playableStateNamespaceId.equals(pending.playableStateNamespaceId())) {
+        return current;
+      }
+    } catch (RuntimeException unavailable) {
+      return current;
+    }
+    // Retention excludes replacement between read and beginOrRead. NEVER_DISPATCHED can claim
+    // once; DISPATCH_POSSIBLE is verified by physical readback only.
+    return initializeOnce(original, login, tenantId, playableStateNamespaceId);
+  }
+
   /** Typed read-only current-OPEN proof or refusal; it cannot authorize final admission. */
   CanonicalGameplayAccountInitialOpenProof verifyCurrentOpen(UUID originalRequestId) {
     return verifyCurrentOpen(originalRequestId, null);

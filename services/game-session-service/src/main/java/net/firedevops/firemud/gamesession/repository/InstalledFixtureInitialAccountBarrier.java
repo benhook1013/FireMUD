@@ -73,17 +73,8 @@ public final class InstalledFixtureInitialAccountBarrier {
     }
     var owner = currentOwner();
     var current =
-        owner.verifyCurrentOpenForTarget(
-            login.evidence().accountId(),
-            target.canonicalTenantId(),
-            target.playableStateNamespaceId());
-    if (current instanceof CanonicalGameplayAccountInitialOpenProof.Refused refusal
-        && refusal.reason()
-            == CanonicalGameplayAccountInitialOpenProof.Reason.INITIAL_TARGET_ABSENT) {
-      current =
-          owner.initializeOnce(
-              original, login, target.canonicalTenantId(), target.playableStateNamespaceId());
-    }
+        owner.verifyOrInitializeInstalledFixture(
+            original, login, target.canonicalTenantId(), target.playableStateNamespaceId());
     if (current instanceof CanonicalGameplayAccountInitialOpenProof.CurrentOpen confirmed) {
       LOG.info(
           "Installed fixture initial Account barrier verified initializer={}",
