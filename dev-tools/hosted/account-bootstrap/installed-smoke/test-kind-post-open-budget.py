@@ -1,6 +1,7 @@
 """Offline post-OPEN callback budget witnesses; no transports are opened."""
 
 import sys
+import tempfile
 import unittest
 from concurrent.futures import Future
 from importlib import import_module
@@ -13,6 +14,7 @@ sys.path.insert(0, str(bootstrap))
 sys.path.insert(0, str(bootstrap.parents[1] / "smoke"))
 hold = import_module("kind_serial_hold")
 smoke = import_module("smoke_common")
+region = import_module("kind_installed_region_hold")
 
 
 class PostOpenBudgetTest(unittest.TestCase):
@@ -56,6 +58,29 @@ class PostOpenBudgetTest(unittest.TestCase):
             hold._check_post_open_clients(lambda _: hold.post_open_read_seconds(12), object(), 999e9, receiver, finished)
         self.assertTrue(finished.is_set())
         self.assertEqual(hold.post_open_read_seconds(12), 12)
+
+    def test_expired_region_receiver_still_joins_and_retains_primary_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scope = Mock(root=Path(directory))
+            (scope.root / "coordination-hold").mkdir()
+            owner = Mock(read_installed_region_custody=Mock())
+            worker = Mock()
+            worker.is_alive.return_value = True
+            original = RuntimeError("PLAY primary failure")
+            expired = RuntimeError("receiver deadline elapsed")
+            with (
+                patch.object(region.RetainedPod, "read"),
+                patch.object(region, "Thread", return_value=worker),
+                patch.object(region, "post_open_read_seconds", side_effect=expired),
+                patch.dict(region.os.environ, {"FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT": ""}),
+            ):
+                with self.assertRaises(RuntimeError) as caught, region.serve_installed_region_hold(
+                    scope, Mock(), Mock(), owner, Mock(), Mock(),
+                ):
+                    raise original
+            self.assertIs(caught.exception, original)
+            worker.join.assert_called_once_with(10)
+            self.assertIn("Installed region owner did not release its scoped wait", original.__notes__)
 
     def test_websocket_close_uses_remaining_budget_without_changing_uncapped_close(self):
         class Session:

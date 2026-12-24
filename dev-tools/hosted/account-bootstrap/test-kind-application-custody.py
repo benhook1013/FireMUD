@@ -1,6 +1,5 @@
 import hashlib
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -187,16 +186,29 @@ class FixtureApplicationCustodyTest(unittest.TestCase):
                 with ThreadPoolExecutor(max_workers=4) as callers:
                     first = callers.submit(custody.require_current)
                     self.assertTrue(running.wait(5))
-                    asked = threading.Barrier(4)
+                    lock = custody._lock
+                    registered = threading.Event()
+                    registration_lock = threading.Lock()
+                    registrations = []
 
-                    def ask(*, together=asked, owner=custody):
-                        together.wait(5)
-                        owner.require_current()
+                    class ObservedLock:
+                        def __enter__(self):
+                            # require_current has captured asked_after before entering this lock.
+                            with registration_lock:
+                                registrations.append(1)
+                                if len(registrations) == 3:
+                                    registered.set()
+                            return lock.__enter__()
 
-                    queued = [callers.submit(ask) for _ in range(3)]
-                    asked.wait(5)
-                    time.sleep(0.1)
-                    release.set()
+                        def __exit__(self, *exc):
+                            return lock.__exit__(*exc)
+
+                    custody._lock = ObservedLock()
+                    try:
+                        queued = [callers.submit(custody.require_current) for _ in range(3)]
+                        self.assertTrue(registered.wait(5))
+                    finally:
+                        release.set()
                     first.result(5)
                     refused = [type(call.exception(5)) for call in queued]
                 self.assertEqual(len(checks), 3)

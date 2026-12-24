@@ -1244,7 +1244,8 @@ def verify_unfinished_cleanup(root, receipt, stage):
         ) from None
     owner = record.get("owner") if isinstance(record, dict) else None
     if (
-        set(record) != {"owner", "volume", "disposed"}
+        not isinstance(record, dict)
+        or set(record) != {"owner", "volume", "disposed"}
         or record["disposed"] is not True
         or not isinstance(owner, dict)
         or set(owner) != {"cluster", "node", "containerId"}
@@ -1253,6 +1254,22 @@ def verify_unfinished_cleanup(root, receipt, stage):
         or not re.fullmatch(r"[0-9a-f]{64}", str(owner["containerId"]))
     ):
         raise ValueError("Installed Smoke unfinished-run disposal record is not an exact owner scope")
+    directory = root.lstat()
+    if (
+        root.resolve() != root
+        or not stat.S_ISDIR(directory.st_mode)
+        or stat.S_IMODE(directory.st_mode) != 0o700
+        or directory.st_uid != os.geteuid()
+    ):
+        raise ValueError("Installed Smoke cleanup needs the private run directory")
+    scope = read_cleanup_record(root / "scope.json")
+    if (
+        not isinstance(scope, dict)
+        or set(scope) != {"cluster", "directory", "node", "containerId", "nodeUid", "namespaceUid"}
+        or scope["directory"] != str(root)
+        or any(scope[key] != value for key, value in owner.items())
+    ):
+        raise ValueError("Installed Smoke unfinished-run disposal differs from the retained run scope")
     verify_smoke_scope_disposed(owner, record["volume"])
     print(
         f"Installed Smoke failed before {stage}; fixture {owner['cluster']} was disposed and that is verified.",
