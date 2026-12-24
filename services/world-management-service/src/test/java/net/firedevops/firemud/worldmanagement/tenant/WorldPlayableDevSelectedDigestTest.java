@@ -34,6 +34,8 @@ import net.firedevops.firemud.worldmanagement.v1.WorldManagementServiceGrpc;
 import org.jooq.exception.DataAccessException;
 import org.jooq.exception.TooManyRowsException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.transaction.CannotCreateTransactionException;
 
@@ -160,8 +162,13 @@ class WorldPlayableDevSelectedDigestTest {
     verifyNoInteractions(identities, fence, authorization);
   }
 
-  @Test
-  void exactRetainedOwnerDigestIsReturnedAndChangedFreezeRefused() {
+  private record RetainedOwner(
+      WorldAuthoredSourceIntakeReceipt intake,
+      AuthoredWorldSourceEvidence source,
+      WorldDesignPublicationFenceEvidence.FrozenAttempt attempt,
+      WorldDesignPublicationFenceEvidence freezeRequest) {}
+
+  private RetainedOwner retainedOwner() {
     var identity = mock(WorldAuthoredVersionIdentityReceipt.class);
     var intake = mock(WorldAuthoredSourceIntakeReceipt.class);
     var source = mock(AuthoredWorldSourceEvidence.class);
@@ -210,6 +217,12 @@ class WorldPlayableDevSelectedDigestTest {
                 tenant, version, "publish-op", "1", "notes", UUID.randomUUID(), commit, SHA));
     when(authorization.readCommitted(eq(attempt))).thenReturn(Optional.of(account));
 
+    return new RetainedOwner(intake, source, attempt, freezeRequest);
+  }
+
+  @Test
+  void exactRetainedOwnerDigestIsReturnedAndChangedFreezeRefused() {
+    var retained = retainedOwner();
     var response = digest.readExact(request());
     assertThat(response.getTenantId()).isEqualTo(tenant.toString());
     assertThat(response.getVersionId()).isEqualTo("7");
@@ -222,10 +235,52 @@ class WorldPlayableDevSelectedDigestTest {
 
     var changedAttempt = mock(WorldDesignPublicationFenceEvidence.FrozenAttempt.class);
     when(fence.readCurrentSelectedDigestAttempt(any(), any()))
-        .thenReturn(Optional.of(attempt), Optional.of(changedAttempt));
+        .thenReturn(Optional.of(retained.attempt()), Optional.of(changedAttempt));
     assertThatThrownBy(() -> digest.readExact(request()))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("Retained World checkpoint differs from original Account selection");
+  }
+
+  enum RetainedMismatch {
+    WORLD_SLUG,
+    SOURCE_PROVENANCE,
+    VERSION_STATE_EPOCH,
+    APPLIED_COMMIT,
+    DIGEST_SCHEMA
+  }
+
+  @ParameterizedTest
+  @EnumSource(RetainedMismatch.class)
+  void mismatchedRetainedOwnerEvidenceIsRefused(RetainedMismatch mismatch) {
+    var retained = retainedOwner();
+    switch (mismatch) {
+      case WORLD_SLUG -> when(retained.intake().worldSlug()).thenReturn("other");
+      case SOURCE_PROVENANCE ->
+          when(retained.source().provenanceKind()).thenReturn("RETAINED_GAME_V29");
+      case VERSION_STATE_EPOCH -> when(retained.freezeRequest().versionStateEpoch()).thenReturn(2L);
+      case APPLIED_COMMIT ->
+          when(retained.attempt().checkpoint())
+              .thenReturn(
+                  new WorldDesignPublicationFenceEvidence.Checkpoint(
+                      UUID.randomUUID().toString(), "b".repeat(64), 4));
+      case DIGEST_SCHEMA ->
+          when(retained.attempt().checkpoint())
+              .thenReturn(
+                  new WorldDesignPublicationFenceEvidence.Checkpoint(
+                      commit.toString(), "b".repeat(64), 3));
+    }
+
+    boolean wrongSource =
+        mismatch == RetainedMismatch.WORLD_SLUG || mismatch == RetainedMismatch.SOURCE_PROVENANCE;
+    assertThatThrownBy(() -> digest.readExact(request()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            wrongSource
+                ? "Exact fresh World source required"
+                : "Retained World checkpoint differs from original Account selection");
+    if (wrongSource) {
+      verifyNoInteractions(fence, authorization);
+    }
   }
 
   private GetDraftDesignDigestRequest request() {
