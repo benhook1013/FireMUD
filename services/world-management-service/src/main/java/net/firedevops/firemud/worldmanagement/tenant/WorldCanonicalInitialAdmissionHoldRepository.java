@@ -113,7 +113,8 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
         return identity;
       }
       if (replayOnly) {
-        throw new InvalidHoldEvidenceException("Exact retained World hold is unavailable for replay");
+        throw new InvalidHoldEvidenceException(
+            "Exact retained World hold is unavailable for replay");
       }
       if (association.isRunOwnedFixture()
           && request.initialAdmissionOrigin()

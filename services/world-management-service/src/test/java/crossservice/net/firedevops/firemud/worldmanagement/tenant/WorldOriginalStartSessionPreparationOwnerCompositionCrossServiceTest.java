@@ -2493,13 +2493,19 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
 
     // The retained-only acquisition is a real owner operation, not an alternate fresh path.
     long holdsBeforeReplay =
-        world.dsl().fetchSingle("SELECT count(*) FROM initial_admission_bind_hold").get(0, Long.class);
+        world
+            .dsl()
+            .fetchSingle("SELECT count(*) FROM initial_admission_bind_hold")
+            .get(0, Long.class);
     assertThatThrownBy(() -> worldHoldOwner.replayAcquire(holdRequest, lifecycleRequest))
         .isInstanceOf(
             WorldCanonicalInitialAdmissionHoldRepository.InvalidHoldEvidenceException.class);
     assertThat(worldHoldOwner.readIdentity(holdRequest)).isEmpty();
-    assertThat(world.dsl().fetchSingle("SELECT count(*) FROM initial_admission_bind_hold")
-            .get(0, Long.class))
+    assertThat(
+            world
+                .dsl()
+                .fetchSingle("SELECT count(*) FROM initial_admission_bind_hold")
+                .get(0, Long.class))
         .isEqualTo(holdsBeforeReplay);
 
     try (var worldHoldClient =
@@ -2520,8 +2526,11 @@ class WorldOriginalStartSessionPreparationOwnerCompositionCrossServiceTest {
           .containsExactly(identity.canonicalBytes());
       assertThat(worldHoldOwner.replayAcquire(holdRequest, lifecycleRequest).canonicalBytes())
           .containsExactly(identity.canonicalBytes());
-      assertThat(world.dsl().fetchSingle("SELECT count(*) FROM initial_admission_bind_hold")
-              .get(0, Long.class))
+      assertThat(
+              world
+                  .dsl()
+                  .fetchSingle("SELECT count(*) FROM initial_admission_bind_hold")
+                  .get(0, Long.class))
           .isEqualTo(holdsBeforeReplay + 1L);
 
       var attachedIntent =
