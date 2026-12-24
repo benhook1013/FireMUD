@@ -193,6 +193,28 @@ public class AuthenticatedGameplayRuntimeConfiguration {
           Path.of("/run/firemud-kind-coordination/issuer/coordination.sock"), writer);
     }
 
+    @Bean(destroyMethod = "close")
+    @ConditionalOnProperty(
+        name = {
+          "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT",
+          "FIREMUD_SMOKE_INSTALLED_CANONICAL_ENTITLEMENT_PROOF",
+          "FIREMUD_SMOKE_INSTALLED_INITIAL_ACCOUNT_BARRIER"
+        },
+        havingValue = "true")
+    InitialAccountSql installedFixtureInitialAccountSql(
+        @Value("${FIREMUD_SMOKE_INITIAL_ACCOUNT_POSTGRES_PASSWORD:}") String password) {
+      requireFixtureDatabasePassword(password);
+      var pool = new HikariDataSource();
+      pool.setPoolName("installed-fixture-initial-account");
+      pool.setJdbcUrl(FIXTURE_ADMISSION_JDBC_URL);
+      pool.setUsername("game_session_fixture_initial_account");
+      pool.setPassword(password);
+      pool.setMinimumIdle(0);
+      pool.setMaximumPoolSize(4);
+      pool.setConnectionTimeout(5_000);
+      return new InitialAccountSql(pool);
+    }
+
     @Bean
     @ConditionalOnProperty(
         name = {
@@ -202,12 +224,30 @@ public class AuthenticatedGameplayRuntimeConfiguration {
         },
         havingValue = "true")
     InstalledFixtureInitialAccountBarrier installedFixtureInitialAccountBarrier(
+        InitialAccountSql sql,
         @Qualifier("installedIssuerCoordinationWriter") PinnedRedisClient writer,
         @Value("${firemud.grpc.workload-namespace:}") String namespace,
-        @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId,
-        @Value("${FIREMUD_SMOKE_INITIAL_ACCOUNT_POSTGRES_PASSWORD:}") String databasePassword) {
-      var sql = fixtureAdmissionSql("game_session_fixture_initial_account", databasePassword);
-      return new InstalledFixtureInitialAccountBarrier(sql, writer, namespace, runId);
+        @Value("${FIREMUD_SMOKE_RUN_ID:}") String runId) {
+      return new InstalledFixtureInitialAccountBarrier(sql.context(), writer, namespace, runId);
+    }
+
+    // FINAL's bounded INITIAL reads require the exact INITIAL role's retireable connection
+    // loans. Own this pool privately, never as the application's DataSource.
+    static final class InitialAccountSql implements AutoCloseable {
+      private final HikariDataSource pool;
+
+      private InitialAccountSql(HikariDataSource pool) {
+        this.pool = pool;
+      }
+
+      DSLContext context() {
+        return DSL.using(pool, SQLDialect.POSTGRES);
+      }
+
+      @Override
+      public void close() {
+        pool.close();
+      }
     }
 
     @Configuration(proxyBeanMethods = false)
