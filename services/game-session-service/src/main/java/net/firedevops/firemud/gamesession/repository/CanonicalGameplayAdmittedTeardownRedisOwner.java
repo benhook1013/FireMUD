@@ -1,5 +1,6 @@
 package net.firedevops.firemud.gamesession.repository;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.ScriptOutputType;
@@ -54,6 +55,9 @@ final class CanonicalGameplayAdmittedTeardownRedisOwner {
     return session;
   }
 
+  @SuppressFBWarnings(
+      value = "VA_PRIMITIVE_ARRAY_PASSED_TO_OBJECT_VARARG",
+      justification = "SREM takes binary members, so the byte array is exactly one member.")
   void retireAccountMember(Work work) {
     byte[] key = ascii(ACCOUNT_INDEX + work.candidate().bindingIdentity().accountId());
     byte[] member = ascii(work.accountMember());
