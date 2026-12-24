@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.time.Clock;
 import java.util.Collection;
 import java.util.List;
-import java.util.TreeMap;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftSourceCompositionService;
 import net.firedevops.firemud.accountservice.authordraft.AccountDraftTerminalReconciliationService;
@@ -51,7 +50,6 @@ import net.firedevops.firemud.common.redis.contracts.RedisScriptDescriptor;
 import net.firedevops.firemud.common.world.GrpcWorldOriginalStartSessionActivationTerminalReadClient;
 import net.firedevops.firemud.common.world.WorldStartSessionExecutionTerminalReadClient;
 import org.jooq.DSLContext;
-import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.HealthIndicator;
@@ -61,15 +59,17 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.env.Environment;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Starts Account's private first-walk listeners in {@code playable-dev} once its signer is ACTIVE.
- * Default off. Owners that decide who may sign, accept terms or sign in are never made here: they
- * must exist as beans, and startup refuses by name while one is missing.
+ * Default off. {@link OrdinaryFirstWalkAccountOwners} supplies who may sign, accept terms and sign
+ * in. The ordinary receivers players and other services call keep their own switches, and startup
+ * refuses by name while one of those is off.
  */
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = FirstWalkWorkload.ENABLED, havingValue = "true")
-@Import(AccountProtectedJwksSourceConfiguration.class)
+@Import({AccountProtectedJwksSourceConfiguration.class, OrdinaryFirstWalkAccountOwners.class})
 class OrdinaryFirstWalkAccountConfiguration {
   static final String SERVICE = "account-service";
   private static final String NS = FirstWalkWorkload.NAMESPACE;
@@ -91,10 +91,21 @@ class OrdinaryFirstWalkAccountConfiguration {
 
   private static final int MAXIMUM_CAPACITY_REFUSALS = 16;
 
+  /** Everything else Account must serve for one person to sign in, play and be launched into. */
+  static final List<String> SWITCHES =
+      List.of(
+          "firemud.account.jwt-signer.lifecycle.enabled",
+          "firemud.account.jwt-signer.materialization.enabled",
+          "firemud.account.jwt-readiness.validation.enabled",
+          "firemud.account.public-jwks-read.enabled",
+          "firemud.account.gameplay-login.enabled",
+          "firemud.account.canonical-realm-admission.enabled",
+          "firemud.account.actor-staging-eligibility.enabled",
+          "firemud.account.start-session-operator-authorization.enabled");
+
   @Bean
   FirstWalkWorkload firstWalkWorkload(
       Environment environment,
-      ListableBeanFactory beans,
       CommonGrpcClientProperties tls,
       LoggingInterceptor logging,
       MetricsInterceptor metrics,
@@ -104,27 +115,14 @@ class OrdinaryFirstWalkAccountConfiguration {
         "firemud.account.checkout-receiving.enabled", Boolean.class, false)) {
       throw FirstWalkWorkload.refused("checkout receiving is another owner of the same sign-in");
     }
-    requireOwners(beans);
-    return workload;
-  }
-
-  /** Names every missing owner at once, before anything opens a connection or reads a key. */
-  private static void requireOwners(ListableBeanFactory beans) {
-    var owners = new TreeMap<String, Class<?>>();
-    owners.put("the ordinary Account signer", AccountOrdinarySignerStarter.class);
-    owners.put("the committed Control UI signer", AccountControlUiSignerOwner.class);
-    owners.put("the installed creator terms", AccountDevCreatorTermsInstallation.class);
-    owners.put("the credential abuse policy", AccountCredentialAbuseService.class);
-    owners.put(
-        "the tenant creation Coordination qualification",
-        AccountTenantCreationAdmissionCoordinationQualification.class);
-    owners.put(
-        "StartSession operator authorization",
-        AccountStartSessionOperatorAuthorizationService.class);
-    owners.values().removeIf(type -> beans.getBeanNamesForType(type, true, false).length == 1);
-    if (!owners.isEmpty()) {
-      throw FirstWalkWorkload.refused("Account is missing " + String.join(", ", owners.keySet()));
+    var off =
+        SWITCHES.stream()
+            .filter(name -> !environment.getProperty(name, Boolean.class, false))
+            .toList();
+    if (!off.isEmpty()) {
+      throw FirstWalkWorkload.refused("these Account switches are off: " + String.join(", ", off));
     }
+    return workload;
   }
 
   @Bean(destroyMethod = "close")
@@ -190,6 +188,8 @@ class OrdinaryFirstWalkAccountConfiguration {
     var parties = new IndividualCreatorPartyRepository(dsl, identities, bootstrapOperations);
     var recent = new AccountRecentReauthenticationRepository(dsl);
     var recentPolicies = new AccountRecentReauthenticationPolicyRepository(dsl);
+    new TransactionTemplate(transactions)
+        .executeWithoutResult(ignored -> recentPolicies.installInitialForGameCreation());
     var restrictions =
         new AccountPlatformRestrictionOperationRepository(
             dsl, generations, outbox, upstream, restrictionBirths);
@@ -242,7 +242,7 @@ class OrdinaryFirstWalkAccountConfiguration {
   @Bean(destroyMethod = "close")
   AccountFirstWalkServing firstWalkListeners(
       FirstWalkWorkload workload,
-      AccountOrdinarySignerStarter signer,
+      AccountFirstWalkSigner signer,
       Sources sources,
       AccountControlUiIssuanceRepository issuances,
       AccountControlUiCoordination registry,
@@ -260,7 +260,6 @@ class OrdinaryFirstWalkAccountConfiguration {
       PlatformTransactionManager transactions)
       throws IOException {
     var terms = creatorTerms.hostedTerms();
-    var material = LoadedSignerMaterial.load(workload);
     var clock = Clock.systemUTC();
     var actors = sources.owners().actors();
     var reauthentication = sources.owners().reauthentication();
@@ -474,12 +473,7 @@ class OrdinaryFirstWalkAccountConfiguration {
                       null));
           composed.add(human.unstartedServer());
         });
-    try {
-      return new AccountFirstWalkServing(signer.start(material), listeners);
-    } catch (RuntimeException | Error failure) {
-      listeners.close();
-      throw failure;
-    }
+    return new AccountFirstWalkServing(signer::active, listeners);
   }
 
   private static void launchProtection(

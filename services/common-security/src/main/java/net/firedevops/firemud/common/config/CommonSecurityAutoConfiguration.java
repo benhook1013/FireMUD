@@ -21,6 +21,7 @@ import net.firedevops.firemud.common.security.JwtAuthProperties;
 import net.firedevops.firemud.common.security.JwtSecretWatcher;
 import net.firedevops.firemud.common.security.JwtUtil;
 import net.firedevops.firemud.common.security.ReloadableJwtUtil;
+import net.firedevops.firemud.common.security.WorkloadGrpcMethods;
 import org.slf4j.Logger;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -137,8 +138,11 @@ public class CommonSecurityAutoConfiguration {
       matchIfMissing = true)
   @ConditionalOnMissingBean(AuthTokenInterceptor.class)
   AuthTokenInterceptor authTokenInterceptor(
-      @Qualifier("jwtUtil") JwtUtil jwtUtil, GrpcAuthProperties props) {
-    return new AuthTokenInterceptor(jwtUtil, java.util.Set.copyOf(props.getPublicMethods()));
+      @Qualifier("jwtUtil") JwtUtil jwtUtil,
+      GrpcAuthProperties props,
+      ObjectProvider<WorkloadGrpcMethods> workloadMethods) {
+    return new AuthTokenInterceptor(
+        jwtUtil, WorkloadGrpcMethods.tokenless(props, workloadMethods));
   }
 
   private String initialSecret(JwtAuthProperties props, Environment environment) {

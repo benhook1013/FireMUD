@@ -50,7 +50,7 @@ public class AccountSignerReadinessReceiverConfiguration {
 
   @Bean
   WorkloadGrpcMethods accountSignerReadinessWorkloadMethods() {
-    return WorkloadGrpcMethods.ofServices(
+    return WorkloadGrpcMethods.ofService(
         GameSessionJwtReadinessReceiverServiceGrpc.getServiceDescriptor());
   }
 }

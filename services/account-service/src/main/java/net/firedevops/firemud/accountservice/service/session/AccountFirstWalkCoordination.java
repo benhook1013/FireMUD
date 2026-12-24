@@ -6,24 +6,42 @@ import io.lettuce.core.RedisURI;
 import io.lettuce.core.SslOptions;
 import java.time.Duration;
 import java.util.Arrays;
+import net.firedevops.firemud.accountservice.service.auth.AccountCredentialAbuseRedisScriptContribution;
 import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 
-/** Account's own Coordination connection from its mounted ACL user and Redis CA; no other URI. */
+/** Account's own Redis connections from its mounted ACL users and Redis CAs; no other URI. */
 final class AccountFirstWalkCoordination {
-  private static final String HOST = "redis-coord.playable-dev.svc.cluster.local";
+  private static final String COORDINATION = "redis-coord.playable-dev.svc.cluster.local";
+  private static final String CACHE = "redis-cache.playable-dev.svc.cluster.local";
   private static final int PORT = 6380;
-  private static final String MOUNT = "account-coordination";
   private static final Duration TIMEOUT = Duration.ofSeconds(2);
 
   private AccountFirstWalkCoordination() {}
 
   static LettuceAccountCoordinationPinnedConnectionProvider open(FirstWalkWorkload workload) {
-    var user = AccountGameplayDelegationRedisClient.REQUIRED_ACL_IDENTITY;
-    var password = workload.password(MOUNT, user);
+    return open(
+        workload,
+        COORDINATION,
+        "account-coordination",
+        AccountGameplayDelegationRedisClient.REQUIRED_ACL_IDENTITY);
+  }
+
+  /** The sign-in limits live on the cache instance, under their own ACL user. */
+  static LettuceAccountCoordinationPinnedConnectionProvider openCache(FirstWalkWorkload workload) {
+    return open(
+        workload,
+        CACHE,
+        "account-abuse-cache",
+        AccountCredentialAbuseRedisScriptContribution.PRINCIPAL);
+  }
+
+  private static LettuceAccountCoordinationPinnedConnectionProvider open(
+      FirstWalkWorkload workload, String host, String mount, String user) {
+    var password = workload.password(mount, user);
     try {
       var credentials = RedisCredentials.just(user, password);
       var uri =
-          RedisURI.Builder.redis(HOST, PORT)
+          RedisURI.Builder.redis(host, PORT)
               .withSsl(true)
               .withVerifyPeer(true)
               .withDatabase(0)
@@ -31,7 +49,7 @@ final class AccountFirstWalkCoordination {
               .withAuthentication(RedisCredentialsProvider.from(() -> credentials))
               .build();
       return new LettuceAccountCoordinationPinnedConnectionProvider(
-          uri, SslOptions.builder().trustManager(workload.path(MOUNT, "ca.crt").toFile()).build());
+          uri, SslOptions.builder().trustManager(workload.path(mount, "ca.crt").toFile()).build());
     } finally {
       Arrays.fill(password, '\0');
     }

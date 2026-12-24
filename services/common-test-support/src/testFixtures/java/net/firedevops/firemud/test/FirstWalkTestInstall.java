@@ -3,7 +3,6 @@ package net.firedevops.firemud.test;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
@@ -105,17 +104,6 @@ public final class FirstWalkTestInstall {
     var file = root.resolve(relative);
     Files.createDirectories(file.getParent());
     return Files.writeString(file, content);
-  }
-
-  /** One RSA signer in the mounted {@code account-signer} layout. */
-  public FirstWalkTestInstall accountSigner(String kid) throws Exception {
-    var generator = KeyPairGenerator.getInstance("RSA");
-    generator.initialize(3072);
-    var pair = generator.generateKeyPair();
-    write("account-signer/kid", kid);
-    write("account-signer/private.pem", pem("PRIVATE KEY", pair.getPrivate().getEncoded()));
-    write("account-signer/public.pem", pem("PUBLIC KEY", pair.getPublic().getEncoded()));
-    return this;
   }
 
   public Path root() {
