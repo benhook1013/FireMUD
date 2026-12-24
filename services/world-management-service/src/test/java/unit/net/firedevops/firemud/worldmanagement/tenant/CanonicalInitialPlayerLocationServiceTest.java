@@ -355,6 +355,9 @@ class CanonicalInitialPlayerLocationServiceTest {
             service.readInstalledFixtureLookRoom(
                 lifecycleRequest, wire, "R-9182", "en", lifecycle, rooms))
         .isEmpty();
+    verify(location)
+        .readByOperationId(
+            eq(selection.placementOperationId()), any(RequestSelector.class), eq(seal));
     verify(location).readInitialPlayerLocationRegion(any(RequestSelector.class), eq(seal));
     verify(lifecycle)
         .readRunOwnedFixtureStartRoomView(lifecycleRequest, "R-9182", "en", rooms, selection);
