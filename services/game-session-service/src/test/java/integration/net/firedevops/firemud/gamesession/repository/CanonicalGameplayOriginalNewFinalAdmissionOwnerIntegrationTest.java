@@ -432,7 +432,9 @@ class CanonicalGameplayOriginalNewFinalAdmissionOwnerIntegrationTest
     var beforeRedis = physicalImage();
     var qualification = retained.timelineInitializationQualification();
     var differentDigest =
-        retained.acceptedAttestationDigest().equals("a".repeat(64)) ? "b".repeat(64) : "a".repeat(64);
+        retained.acceptedAttestationDigest().equals("a".repeat(64))
+            ? "b".repeat(64)
+            : "a".repeat(64);
     var changed =
         CanonicalGameplayRegionIncarnationSource.StableEvidence.fromCurrentSource(
             retained.scope(),

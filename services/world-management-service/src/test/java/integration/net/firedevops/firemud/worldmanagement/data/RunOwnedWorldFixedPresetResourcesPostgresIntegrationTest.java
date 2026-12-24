@@ -2353,12 +2353,12 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
     assertThat(placements.read(original).orElseThrow().resultBytes())
         .containsExactly(applied.resultBytes());
     assertThat(placements.store(original).resultBytes()).containsExactly(applied.resultBytes());
-    assertThatThrownBy(
-            () ->
-                org.springframework.test.util.ReflectionTestUtils.invokeMethod(
-                    placements, "readInitialPlayerLocationRegion", selector, seal))
+    assertThatThrownBy(() ->
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                placements, "readInitialPlayerLocationRegion", selector, seal))
         .isInstanceOf(
-            WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationReadbackException.class)
+            WorldCanonicalInitialPlayerLocationRepository.InvalidInitialLocationReadbackException
+                .class)
         .hasMessage("Current fixture actor is no longer in its initial room");
   }
 
