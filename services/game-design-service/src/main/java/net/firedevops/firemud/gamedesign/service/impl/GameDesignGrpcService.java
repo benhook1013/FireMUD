@@ -2572,6 +2572,7 @@ public class GameDesignGrpcService extends GameDesignServiceGrpc.GameDesignServi
       throw new AdminAuthorizationException(
           "Exact same-namespace candidate workload identity is required");
     }
+    // Plugin replacement qualification cannot grant operation-specific RPC read authority.
     throw new AdminAuthorizationException(
         "Game Design launch read RPCs are denied until owner read permissions are defined");
   }

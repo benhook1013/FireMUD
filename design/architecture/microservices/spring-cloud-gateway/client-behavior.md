@@ -35,7 +35,7 @@
 Unless explicitly described as current behavior, the sections below define the target Gateway contract. Current implementation facts and gaps are:
 
 - Java `CanonicalGatewayRoutesConfiguration` is the current route authority, with environment overrides; the target route catalog and deny-by-default exposure rules still require convergence proof. It currently has no `/assets/**` route or asset-store route ID; published asset delivery remains target-only pending a separate approved public origin/provisioner, and private MinIO is not public delivery.
-- **Current Game Design route consequence:** the current coarse `/api/design/**` route forwards `/api/design/assets` through `StripPrefix=2` to Game Design's live `POST /assets` controller. That controller currently checks only privileged JWT/tenant access and has no Account hosted-terms/currentness gate, so official-hosted asset-upload readiness is blocked until Gateway denies this route or the exact Account-owned gate is implemented and proved.
+- **Current Game Design route consequence:** the static Java route catalog exposes only `GET /api/design/ping` and `GET /api/design/templates`, stripping the first two path segments. It has no static asset-upload route; privileged dynamic route APIs can still add in-memory overrides and are not production-safe route authority. Official-hosted asset-upload readiness remains unproved pending the exact Account-owned hosted-terms/currentness gate and its proof.
 - **Current first-party status:** the public filter returns `CONNECT_TOKEN_MISSING` when the cookie is absent and `CONNECT_REPLAY_PROTECTION_UNAVAILABLE` when it is presented; it performs no connect-token validation or replay-marker operation. The gameplay-route readiness indicator reports `OUT_OF_SERVICE` until canonical Account production, shared replay fencing, and dedicated Gateway signing keys are qualified. This is fail-closed receiving behavior, not a successful first-party handshake or complete target replay implementation.
 - **Current drift:** the protected admin `JwtAuthFilter` parses shared-HMAC JWTs through `JwtUtil`. This is current implementation behavior only, is not a player-facing asymmetric-validation capability, and must not be confused with the target receiving-service boundary.
 - **Target boundary:** On protected admin routes, Gateway requires an `Authorization` header at ingress and forwards it without parsing or validating ordinary JWT contents; consuming services own asymmetric JWKS validation under [JWT and Token Contracts](../../system-architecture-jwt-and-token-contracts.md).
@@ -57,7 +57,8 @@ Unless explicitly described as current behavior, the sections below define the t
 
 - `/ws/game/**` -> Game Session Service.
 - `/api/admin/**` -> Logging & Admin Service.
-- `/api/design/**` -> Game Design Service.
+- `GET /api/design/ping` and `GET /api/design/templates` -> Game Design Service (static catalog).
+- `POST /api/design/assets` and `POST /api/design/templates` -> target-only Game Design creator writes, excluded from the current static Java route catalog until the hosted-content gate in the [Game Design API contracts](../game-design-service/api-contracts.md) is implemented and proved. Privileged dynamic overrides can add routes, but are not production-safe route authority and do not qualify or authorize these writes.
 - `/api/account/**` -> Account Service.
 - `/api/session/**` -> Game Session Service HTTP control-plane family.
 - `/api/social/**` -> Social Groups Service.

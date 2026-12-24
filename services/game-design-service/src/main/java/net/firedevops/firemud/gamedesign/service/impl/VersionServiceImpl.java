@@ -54,6 +54,7 @@ import org.slf4j.Logger;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -61,6 +62,10 @@ import org.springframework.transaction.annotation.Transactional;
     value = "EI_EXPOSE_REP2",
     justification = "Injected repositories and collaborators remain internal service dependencies.")
 public class VersionServiceImpl implements VersionService {
+  // Keep replacement publication held pending qualified release reads and activation.
+  // This local publication guard is not transport read authorization.
+  private static final boolean PLUGIN_REPLACEMENT_PUBLICATION_HOLD = true;
+
   private static final int DEFAULT_PLUGIN_VERSION_STATUS_LIMIT = 100;
   private static final int MAX_PLUGIN_VERSION_STATUS_LIMIT = 200;
   private static final String PARTICIPANT_DEPENDENCY_FAILURE_CODE =
@@ -479,10 +484,13 @@ public class VersionServiceImpl implements VersionService {
   }
 
   @Override
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public PublishedPluginVersionDto uploadPluginBundle(
       String tenantId, byte[] bundleBytes, String notes) {
     ParsedPluginBundle bundle = pluginBundleIntakeService.parseAndVerify(bundleBytes);
+    // The deterministic object-store path is shared with publication. Lock before the first
+    // absence read so a losing concurrent upload cannot overwrite already-published bytes.
+    publishedPluginVersionRepository.lockPublication(tenantId, bundle.pluginId());
     Optional<PublishedPluginVersion> existing =
         publishedPluginVersionRepository.findByTenantIdAndPluginIdAndPluginVersionId(
             tenantId, bundle.pluginId(), bundle.pluginVersionId());
@@ -521,7 +529,7 @@ public class VersionServiceImpl implements VersionService {
   }
 
   @Override
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public PublishedPluginVersionDto publishPluginVersion(
       String tenantId,
       String pluginId,
@@ -550,6 +558,7 @@ public class VersionServiceImpl implements VersionService {
           "INVALID_ARGUMENT: manifestSchemaVersion must be positive");
     }
 
+    publishedPluginVersionRepository.lockPublication(tenantId, pluginId);
     Optional<PublishedPluginVersion> existing =
         publishedPluginVersionRepository.findByTenantIdAndPluginIdAndPluginVersionId(
             tenantId, pluginId, pluginVersionId);
@@ -576,6 +585,16 @@ public class VersionServiceImpl implements VersionService {
         || entity.getPublicationState() == VersionLifecycleState.REVOKED_DESIGN) {
       throw new IllegalArgumentException(
           "PLUGIN_VERSION_IMMUTABLE: terminal plugin version cannot be republished; create a new plugin version");
+    }
+
+    if (PLUGIN_REPLACEMENT_PUBLICATION_HOLD
+        && publishedPluginVersionRepository
+            .findAllByTenantIdAndPluginIdAndPublicationState(
+                tenantId, pluginId, VersionLifecycleState.PUBLISHED)
+            .stream()
+            .anyMatch(predecessor -> !predecessor.getId().equals(entity.getId()))) {
+      throw new IllegalArgumentException(
+          "PLUGIN_VERSION_IMMUTABLE: replacement publication is held until candidate release reads are available");
     }
 
     requireRequestedUploadMatchesStoredBundle(
@@ -610,7 +629,8 @@ public class VersionServiceImpl implements VersionService {
       PublishedReleaseBundleDto baseBundle =
           publishedReleaseBundleService.getPublishedReleaseBundle(tenantId, baseVersionId);
       PublishedReleaseBundleContract.requireSupportedSchemaForRead(baseBundle);
-      String expectedAbilitySchemaDigest = requiredAutomationAbilitySchemaDigest(baseBundle);
+      String expectedAbilitySchemaDigest =
+          requireGameLogicAbilitySchemaDigest(baseBundle, tenantId, baseVersionId);
       if (!expectedAbilitySchemaDigest.equals(abilitySchemaDigest)) {
         throw new IllegalArgumentException(
             "VALIDATION_FAILED_DESIGN: abilitySchemaDigest does not match published release bundle");
@@ -656,11 +676,12 @@ public class VersionServiceImpl implements VersionService {
   }
 
   @Override
-  @Transactional
+  @Transactional(isolation = Isolation.READ_COMMITTED)
   public PublishedPluginVersionDto revokePluginVersion(
       String tenantId, String pluginId, String pluginVersionId, String reason) {
     requireText(pluginId, "pluginId");
     requireText(pluginVersionId, "pluginVersionId");
+    publishedPluginVersionRepository.lockPublication(tenantId, pluginId);
     PublishedPluginVersion entity =
         publishedPluginVersionRepository
             .findByTenantIdAndPluginIdAndPluginVersionId(tenantId, pluginId, pluginVersionId)
@@ -935,16 +956,43 @@ public class VersionServiceImpl implements VersionService {
     }
   }
 
-  private String requiredAutomationAbilitySchemaDigest(PublishedReleaseBundleDto bundle) {
-    return bundle.participantDigests().stream()
-        .filter(digest ->
-            PublishParticipantKey.AUTOMATION_SCRIPTING.name().equals(digest.participantKey()))
-        .map(PublishParticipantDigestDto::contentDigest)
-        .filter(digest -> digest != null && !digest.isBlank())
-        .findFirst()
-        .orElseThrow(() ->
-            new IllegalArgumentException(
-                "INVALID_ARGUMENT: published release bundle is missing the Automation ability-schema digest"));
+  private static String requireGameLogicAbilitySchemaDigest(
+      PublishedReleaseBundleDto bundle, String tenantId, long baseVersionId) {
+    String ownerKey = PublishParticipantKey.GAME_LOGIC.name();
+    List<PublishParticipantDigestDto> ownerEvidence =
+        bundle.participantDigests().stream()
+            .filter(participant -> ownerKey.equals(participant.participantKey()))
+            .toList();
+    if (bundle.scriptOnly()
+        || !tenantId.equals(bundle.tenantId())
+        || !Objects.equals(baseVersionId, bundle.versionId())
+        || ownerEvidence.size() != 1
+        || bundle.participantDigests().stream()
+            .anyMatch(participant ->
+                !ownerKey.equals(participant.participantKey())
+                    && participant.abilitySchemaDigest() != null)) {
+      throw missingGameLogicAbilitySchemaDigest();
+    }
+    var owner = ownerEvidence.getFirst();
+    if (!owner.succeeded()
+        || (owner.errorMessage() != null && !owner.errorMessage().isBlank())
+        || owner.baseVersionId() != null
+        || !Long.toString(baseVersionId).equals(owner.scopeValue())
+        || !Objects.equals(1, owner.digestSchemaVersion())
+        || owner.appliedCommitId() == null
+        || owner.appliedCommitId().isBlank()
+        || owner.contentDigest() == null
+        || !owner.contentDigest().matches("[0-9a-f]{64}")
+        || owner.abilitySchemaDigest() == null
+        || !owner.abilitySchemaDigest().matches("sha256:[0-9a-f]{64}")) {
+      throw missingGameLogicAbilitySchemaDigest();
+    }
+    return owner.abilitySchemaDigest();
+  }
+
+  private static IllegalArgumentException missingGameLogicAbilitySchemaDigest() {
+    return new IllegalArgumentException(
+        "INVALID_ARGUMENT: published base release lacks exact Game Logic ability-schema evidence");
   }
 
   private void markValidationFailed(PublishedPluginVersion entity, String statusReason) {

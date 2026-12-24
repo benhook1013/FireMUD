@@ -87,7 +87,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       throws Exception {
     try (Fixture f = fixture(null)) {
       var catalog = f.owner().read(request()).catalog();
-      assertThat(catalog.catalogEpoch()).isEqualTo(4);
+      assertThat(catalog.catalogEpoch()).isEqualTo(5);
       assertThat(
               catalog.schemaFacts().stream()
                   .filter(fact -> fact.kind() == FactKind.TABLE)
@@ -158,6 +158,14 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
           .anyMatch(fact ->
               fact.kind() == FactKind.MIGRATION
                   && fact.identity().equals("catalog-installation:1007"))
+          .anySatisfy(fact -> {
+            assertThat(fact.kind()).isEqualTo(FactKind.MIGRATION);
+            assertThat(fact.identity()).isEqualTo("catalog-installation:1008");
+            // SHA-256 of the exact installed script name, not a fabricated Flyway checksum.
+            assertThat(fact.definitionDigest())
+                .isEqualTo(
+                    "sha256:62d510f27793a45600c477abfe71a7425ce0add5c258890284017e5a76ad65d7");
+          })
           .anyMatch(fact ->
               fact.kind() == FactKind.TRIGGER
                   && fact.identity()
@@ -322,7 +330,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
           "INSERT INTO "
               + f.history
               + " (installed_rank,version,description,type,script,checksum,installed_by,execution_time,success)"
-              + " VALUES (10000,'1008','controlled later migration','SQL','V1008__probe.sql',1,current_user,0,true)");
+              + " VALUES (10000,'1009','controlled later migration','SQL','V1009__probe.sql',1,current_user,0,true)");
       assertThatThrownBy(() -> f.owner().read(request()))
           .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class);
     }
@@ -337,8 +345,8 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       // Controlled owner revision installation only; no runtime mutation/registration API exists.
       f.dsl.execute(
           "INSERT INTO automation_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-              + " SELECT 5,bytes,'sha256:'||encode(sha256(bytes),'hex')"
-              + " FROM (SELECT automation_runtime_family_catalog_bytes(5) AS bytes) revised");
+              + " SELECT 6,bytes,'sha256:'||encode(sha256(bytes),'hex')"
+              + " FROM (SELECT automation_runtime_family_catalog_bytes(6) AS bytes) revised");
       assertThatThrownBy(() -> f.owner().readExact(read))
           .isInstanceOf(AutomationRuntimeFamilyCatalogRepository.CatalogConflictException.class);
       assertThatThrownBy(() -> f.owner().read(read))
@@ -351,9 +359,9 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
                   .get(0, byte[].class))
           .isEqualTo(AutomationRuntimeFamilyCatalogCodec.evidenceBytes(original));
       var revised = f.owner().read(request());
-      assertThat(revised.catalog().catalogEpoch()).isEqualTo(5);
+      assertThat(revised.catalog().catalogEpoch()).isEqualTo(6);
       assertThat(revised.catalog().digest()).isNotEqualTo(original.catalog().digest());
-      assertThat(f.count("automation_runtime_family_catalog_epoch")).isEqualTo(5);
+      assertThat(f.count("automation_runtime_family_catalog_epoch")).isEqualTo(6);
     }
   }
 
@@ -395,7 +403,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
       assertThatThrownBy(() ->
               f.dsl.execute(
                   "INSERT INTO automation_runtime_family_catalog_epoch(catalog_epoch,catalog_bytes,catalog_digest)"
-                      + " SELECT 5,catalog_bytes,catalog_digest FROM automation_runtime_family_catalog_epoch WHERE catalog_epoch=4"))
+                      + " SELECT 6,catalog_bytes,catalog_digest FROM automation_runtime_family_catalog_epoch WHERE catalog_epoch=5"))
           .hasMessageContaining("exact classified installed schema");
       assertThatThrownBy(() ->
               f.dsl.execute(
@@ -456,7 +464,7 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
         migration(f.source, f.schema, f.history, null).migrate();
         Request read = request();
         var original = f.owner().read(read);
-        assertThat(original.catalog().catalogEpoch()).isEqualTo(4);
+        assertThat(original.catalog().catalogEpoch()).isEqualTo(5);
         assertThat(original.catalog().schemaFacts())
             .anySatisfy(fact -> {
               assertThat(fact.kind()).isEqualTo(FactKind.VIEW);
@@ -586,8 +594,55 @@ class AutomationRuntimeFamilyCatalogPostgresIntegrationTest {
   }
 
   @Test
+  void privateSealUpgradeRetainsAllPriorRowsEpochsAndSnapshots() throws Exception {
+    try (Fixture f = fixture("1006")) {
+      f.populatePredecessor();
+      migration(f.source, f.schema, f.history, "1007").migrate();
+      var original = f.owner().read(request());
+      Map<String, String> rows = f.rows();
+      rows.remove("automation_runtime_family_catalog_epoch");
+      rows.remove("automation_runtime_family_classification");
+      String epochs = f.catalogRows("automation_runtime_family_catalog_epoch");
+      String families = f.catalogRows("automation_runtime_family_classification");
+      List<String> history = f.historyRows(false);
+      migration(f.source, f.schema, f.history, null).migrate();
+      for (var retained : rows.entrySet())
+        assertThat(f.jsonRows(retained.getKey())).isEqualTo(retained.getValue());
+      assertThat(f.catalogRows("automation_runtime_family_catalog_epoch WHERE catalog_epoch<=4"))
+          .isEqualTo(epochs);
+      assertThat(
+              f.catalogRows(
+                  "automation_runtime_family_classification WHERE family_id<>'script_patch_publication_seals'"))
+          .isEqualTo(families);
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(h)::text FROM "
+                          + f.history
+                          + " h WHERE version IS DISTINCT FROM '1008' ORDER BY installed_rank")
+                  .getValues(0, String.class))
+          .isEqualTo(history);
+      assertThat(f.count("script_patch_publication_seals")).isZero();
+      var installed =
+          f.dsl.fetchSingle("SELECT script,success FROM " + f.history + " WHERE version='1008'");
+      assertThat(installed.get("script", String.class))
+          .isEqualTo("V1008__private_script_patch_snapshot_seal.sql");
+      assertThat(installed.get("success", Boolean.class)).isTrue();
+      var current = f.owner().read(request());
+      assertThat(current.catalog().catalogEpoch()).isEqualTo(5);
+      assertThat(current.catalog().digest()).isNotEqualTo(original.catalog().digest());
+      assertThat(current.catalog().families())
+          .anySatisfy(family -> {
+            assertThat(family.familyId()).isEqualTo("script_patch_publication_seals");
+            assertThat(family.freshDisposition()).isEqualTo(FreshDisposition.SOURCE_ONLY);
+          });
+      assertThat(f.owner().readExact(current.request())).isEqualTo(current);
+    }
+  }
+
+  @Test
   void allExactSuccessfulCatalogInstallationsAreRequired() throws Exception {
-    for (String version : List.of("1004", "1005", "1006", "1007")) {
+    for (String version : List.of("1004", "1005", "1006", "1007", "1008")) {
       for (String change : List.of("success=false", "script='wrong_catalog_installation.sql'")) {
         try (Fixture f = fixture(null)) {
           Request read = request();
