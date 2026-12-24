@@ -135,7 +135,9 @@ def _serve_tcp_readiness(scope, backing, owner, directory, require_custody):
             record, pin, bind_post_open_owner_read(require_current), diagnostic_scope="tcp-readiness",
         )
         # ACQUIRE and CLOSE both recheck custody around the Game Session directory read.
-        with serve_coordination_during_play(endpoint, hold, exchange_seconds=20):
+        with serve_coordination_during_play(
+            endpoint, hold, exchange_seconds=20, wait_for_owner_completion=True,
+        ):
             yield
 
 
@@ -167,6 +169,8 @@ def _await_installed_provisional(scope, actor_grant, require_custody, stop):
         # The polling result is only a signal. Qualify the same exact candidate under
         # fresh custody before any region proof or capacity write can use it.
         require_custody()
+        if stop.is_set():
+            return None
         current = read_candidate()
         require(current == signal, "Installed original candidate changed before region qualification")
         return None if stop.is_set() else current[0]
@@ -176,8 +180,9 @@ def _await_installed_provisional(scope, actor_grant, require_custody, stop):
 @contextmanager
 def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, require_custody, *, window=None):
     """Read one placed region in full, then release it only for the real provisional candidate."""
-    from kind_serial_hold import bind_post_open_owner_read
+    from kind_serial_hold import bind_post_open_owner_read, post_open_read_deadline
 
+    require(post_open_read_deadline() is not None, "Installed region hold requires its bounded post-OPEN receiver")
     require_custody()
     require(owner.read_installed_region_custody is not None, "Installed region custody is unavailable")
     retained_cache = RetainedPod.read(scope, "redis-cache", cap_timeout=post_open_read_seconds)
@@ -189,15 +194,23 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
     def serve():
         try:
             actor = _await_placed_actor(scope, actor_grant, stop)
-            if actor is None:
+            if actor is None or stop.is_set():
                 return
             require_custody()
+            if stop.is_set():
+                return
             requested = _requested_region(scope, actor_grant, actor)
+            if stop.is_set():
+                return
             _require_recovery_workers_absent(backing)
+            if stop.is_set():
+                return
             observed = read_installed_region_observation(
                 scope, backing, owner, actor_grant, requested, retained_cache=retained_cache,
                 repo=repo, require_custody=require_custody, deadline_seconds=post_open_read_seconds,
             )
+            if stop.is_set():
+                return
             record = _record(scope, requested, observed)
             pin = "sha256:" + sha256(record).hexdigest()
             with private_coordination_socket(directory / "coordination.sock") as endpoint:
@@ -228,23 +241,39 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
                         complete_check()
 
                 # PLAY waits for this marker before it opens a window or asks for its lease.
+                if stop.is_set():
+                    return
                 publish_hold_digest(directory / "prepared", pin)
                 provisional = _await_installed_provisional(scope, actor_grant, require_served_current, stop)
-                if provisional is None:
+                if provisional is None or stop.is_set():
                     return
                 require(provisional == actor, "Installed actor changed after its region was read")
                 provision_installed_capacity_evidence_budget(
                     scope, backing, actor_grant, actor, require_served_current, post_open_read_seconds,
                 )
+                if stop.is_set():
+                    return
                 require_served_current()
+                if stop.is_set():
+                    return
                 endpoint.publish_digest(pin)
                 hold = KindInstallationHold(record, pin, bind_post_open_owner_read(require_served_current))
-                with serve_coordination_during_play(endpoint, hold, exchange_seconds=12):
+                with serve_coordination_during_play(
+                    endpoint, hold, exchange_seconds=12, wait_for_owner_completion=True,
+                ):
                     stop.wait(post_open_read_seconds(450))
         except (OSError, RuntimeError, ValueError) as failure:
             failures.append(failure)
 
-    worker = Thread(target=bind_post_open_owner_read(serve), name="installed-region-owner", daemon=True)
+    bounded_serve = bind_post_open_owner_read(serve)
+
+    def run_bound():
+        try:
+            bounded_serve()
+        except (OSError, RuntimeError, ValueError) as failure:
+            failures.append(failure)
+
+    worker = Thread(target=run_bound, name="installed-region-owner", daemon=True)
     with ExitStack() as context:
         if os.environ.get("FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT") == "telnet":
             context.enter_context(_serve_tcp_readiness(scope, backing, owner, directory / "readiness", require_custody))
@@ -257,6 +286,10 @@ def serve_installed_region_hold(scope, actor_grant, backing, owner, repo, requir
             failure = sys.exc_info()[1]
             worker.join(10)
             if worker.is_alive():
+                # This is a diagnostic threshold, not permission to abandon
+                # custody. All active owner calls inherit the original post-OPEN
+                # deadline; no new phase starts once the stop is observed.
+                worker.join()
                 message = "Installed region owner did not release its scoped wait"
                 if failure is not None:
                     failure.add_note(message)

@@ -17,6 +17,7 @@ import net.firedevops.firemud.account.v1.GameplayLoginTransportClass;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
+import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -247,10 +248,22 @@ public final class AuthenticatedDirectTextSessions {
           && current.get(ingress.transport().transportSessionId()) == this;
     }
 
-    InstalledFixtureOriginalNewCandidate.Attempt fixtureAttempt() {
+    boolean hasFixtureAttempt() {
+      return fixtureAttempt.get() != null;
+    }
+
+    boolean matchesFixtureTarget(CanonicalPlayableTarget target) {
+      var attempt = fixtureAttempt.get();
+      return attempt == null || attempt.matchesOriginalTarget(target);
+    }
+
+    InstalledFixtureOriginalNewCandidate.Attempt fixtureAttempt(JoinedFixture joined) {
       requireLive();
-      return fixtureAttempt.updateAndGet(existing ->
-          existing == null ? InstalledFixtureOriginalNewCandidate.Attempt.create() : existing);
+      var attempt =
+          fixtureAttempt.updateAndGet(existing ->
+              existing == null ? InstalledFixtureOriginalNewCandidate.Attempt.create() : existing);
+      attempt.requireOriginalScope(joined.scope().publicTarget(), joined.placement());
+      return attempt;
     }
 
     boolean isOrdinaryTransport() {

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "installed-smoke"))
 
 import kind_initial_account_barrier_attestor as attestation
 import kind_installed_region_hold as region
-from kind_initial_account_barrier_owner import OpenSqlSession
+from kind_initial_account_barrier_owner import _READ_CURRENT, OpenSqlSession
 from kind_installation_hold import KindInstallationHold
 from kind_login_coordination_hold import private_coordination_socket, serve_coordination_during_play
 from kind_play_check_window import RECEIPT, PlayCheckWindow, read_passed_play_window
@@ -27,7 +28,8 @@ PIN = "sha256:" + hashlib.sha256(ARTIFACT).hexdigest()
 
 class PlayCheckWindowTest(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        # AF_UNIX paths must remain short even when CI TMPDIR is deeply nested.
+        directory = tempfile.TemporaryDirectory(prefix="fm-", dir="/tmp" if os.name == "posix" else None)
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.root.chmod(0o700)
@@ -131,6 +133,33 @@ class PlayCheckWindowTest(unittest.TestCase):
             send("CLOSE")
         with self.assertRaises(RuntimeError):
             read_passed_play_window(self.root)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX socket path limit")
+    def test_region_socket_path_stays_short_with_deep_tmpdir(self):
+        deep = self.root / ("nested-" * 12)
+        deep.mkdir()
+        with patch.object(tempfile, "tempdir", str(deep)):
+            self.setUp()
+            self.assertLess(len(os.fsencode(self.root / "coordination-hold/region/coordination.sock")), 104)
+
+    def test_completed_initial_read_can_outlive_login_but_unfinished_read_cannot(self):
+        # Match the canonical Java read: a retained OPEN receipt is historical evidence,
+        # not permission to start or acknowledge another INITIAL operation.
+        self.assertIn(
+            "AND (t.target_state = 'OPEN_INSTALLED' OR NOT login.abandoned)", _READ_CURRENT,
+        )
+        self.assertEqual(_READ_CURRENT.count("login.abandoned"), 1)
+        for guard in (
+            "login.caller_context_id = i.original_caller_context_id",
+            "login.expected_attempt_fence = i.original_attempt_fence",
+            "login.verified_token_jti IS NOT NULL",
+            "login.verified_token_sha256 IS NOT NULL",
+            "login.verified_token_generation IS NOT NULL",
+            "login.verified_issuance_fence IS NOT NULL",
+            "control.last_operation_fence = i.source_control_epoch",
+            "control.current_operation_id IS NULL",
+        ):
+            self.assertIn(guard, _READ_CURRENT)
 
     def test_open_sql_session_repeats_whole_statements_and_ends_after_any_failure(self):
         answer = (
