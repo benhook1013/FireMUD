@@ -126,7 +126,7 @@ check_build() {
 }
 
 run() {
-    local head transports=("$@") transport result python kind version digest
+    local head transports=("$@") transport result cleanup_result python kind version digest prior attempt
     [[ ${#transports[@]} -gt 0 ]] || transports=(telnet websocket)
     for transport in "${transports[@]}"; do
         [[ $transport == telnet || $transport == websocket ]] || fail "unknown transport $transport"
@@ -153,20 +153,41 @@ run() {
     export FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL=true
     export FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_MAX_REFUSALS=8
     export FIREMUD_SMOKE_INSTALLED_ACCOUNT_CAPACITY_REQUIRED_HEADROOM=1
+    # Existing attempts are immutable evidence. Recheck any earlier scope
+    # (including the original fixed-name layout) before starting a new one.
+    for prior in "$run_directory"/telnet "$run_directory"/websocket; do
+        [[ -e $prior || -L $prior ]] || continue
+        "$python" dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+            --verify-cleanup "$prior" || fail "prior attempt cleanup is not verified: $prior"
+    done
+    for prior in "$run_directory"/telnet.attempt.* "$run_directory"/websocket.attempt.*; do
+        [[ -e $prior || -L $prior ]] || continue
+        "$python" dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
+            --verify-cleanup "$prior/smoke" || fail "prior attempt cleanup is not verified: $prior/smoke"
+    done
     # A refusal ends this attempt after its disposal is verified.
     for transport in "${transports[@]}"; do
         [[ -z $("${docker_cmd[@]}" ps --filter name=firemud-play --format '{{.Names}}') ]] \
             || fail "a prior isolated fixture needs its disposal verified before starting this run"
-        [[ ! -e $run_directory/$transport ]] || fail "$run_directory/$transport already holds an attempt"
+        # Reserve a unique private parent atomically; Kind owns creating the
+        # as-yet absent smoke directory, so it must not receive mktemp's parent.
+        attempt=$(mktemp -d "$run_directory/$transport.attempt.XXXXXXXX")/smoke
+        printf 'Player proof attempt for %s: %s\n' "$transport" "$attempt"
         export FIREMUD_SMOKE_INSTALLED_POSITIVE_TRANSPORT="$transport"
         result=0
         "$python" dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-            --repo "$root" --run-directory "$run_directory/$transport" --kind-binary "$kind" \
+            --repo "$root" --run-directory "$attempt" --kind-binary "$kind" \
             --node-image "kindest/node:$version@$digest" --image-tag "$head" --checkout-sha "$head" || result=$?
+        cleanup_result=0
         "$python" dev-tools/hosted/account-bootstrap/installed-smoke/run_installed_smoke.py \
-            --verify-cleanup "$run_directory/$transport"
+            --verify-cleanup "$attempt" || cleanup_result=$?
+        if [[ $cleanup_result -ne 0 ]]; then
+            printf 'play-proof: attempt cleanup is not verified: %s\n' "$attempt" >&2
+            [[ $result -ne 0 ]] && exit "$result"
+            exit "$cleanup_result"
+        fi
         [[ $result -eq 0 ]] || exit "$result"
-        test -s "$run_directory/$transport/positive-$transport-player-receipt.json"
+        test -s "$attempt/positive-$transport-player-receipt.json"
         # The images must still be the built ones after each cluster.
         check_build "$head"
     done
