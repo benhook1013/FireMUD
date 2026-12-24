@@ -185,8 +185,9 @@ class AuthenticatedDirectTextCommandReceiverTest {
             originalScope, CanonicalInitialPlayerLocationRequest.getDefaultInstance());
     fixture.connection.joinedFixture = originalJoin;
     var replacement = mock(DirectTextAuthenticatedLobbyScope.class);
-    when(replacement.publicTarget()).thenReturn(originalScope.publicTarget());
-    when(replacement.publicTarget().realmDisplayName()).thenReturn("Replacement realm");
+    var target = originalScope.publicTarget();
+    when(replacement.publicTarget()).thenReturn(target);
+    when(target.realmDisplayName()).thenReturn("Replacement realm");
     var entered = new CountDownLatch(1);
     var release = new CountDownLatch(1);
     when(fixture.lobby.realms(null, null, fixture.connection, fixture.connection.menu, "demo"))
