@@ -80,6 +80,40 @@ verify_required_physical_proof() {
       ;;
   esac
 }
+# Capture both preparation and check failures with the same bounded stream
+# collector. The producer's result always wins, even if capture fails.
+declare -a CAPTURE_ARGS=()
+run_captured_gradle() {
+  local log="$1"
+  shift
+  local status
+  set +e
+  bash "$ROOT_DIR/dev-tools/validation/run-gradle-with-dependency-recovery.sh" \
+    --runner "$ROOT_DIR/gradlew" -- "$@" 2>&1 | \
+    (
+      python3 "$ROOT_DIR/dev-tools/validation/collect-gradle-compile-failure.py" --capture-log "$log" "${CAPTURE_ARGS[@]}"
+      capture_status=$?
+      if (( capture_status != 0 )); then
+        cat >/dev/null
+      fi
+      exit "$capture_status"
+    )
+  status=${PIPESTATUS[0]}
+  set -e
+  return "$status"
+}
+
+collect_compile_failure() {
+  local log="$1" status="$2"
+  if (( status > 0 && status < 128 )); then
+    # Diagnostic errors are visible but cannot replace the original check result.
+    python3 "$ROOT_DIR/dev-tools/validation/collect-gradle-compile-failure.py" \
+      --root "$ROOT_DIR" --log "$log" --check-exit "$status" \
+      --output "$ROOT_DIR/build/reports/compile-failure/$MODULE" || \
+      echo "Compile-failure evidence collection unavailable; preserving check exit $status" >&2
+  fi
+}
+
 if [[ ( "$MODULE" == "account-service" || "$MODULE" == "game-session-service" || "$MODULE" == "world-management-service" ) && "$PARTITION" != "full" ]]; then
   SERVICE_DIR="$ROOT_DIR/services/$MODULE"
   PARTITION_DIR="$SERVICE_DIR/build/slow-service-ci-partition"
@@ -108,11 +142,28 @@ if [[ ( "$MODULE" == "account-service" || "$MODULE" == "game-session-service" ||
   fi
 
   # Build every current service test class first, then freeze one source-derived selector.
-  bash "$ROOT_DIR/dev-tools/validation/run-gradle-with-dependency-recovery.sh" \
-    --runner "$ROOT_DIR/gradlew" -- \
+  PREPARE_LOG="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/firemud-module-prepare.XXXXXX")" || PREPARE_LOG=""
+  readonly PREPARE_LOG
+  trap 'rm -f -- "$PREPARE_LOG"' EXIT
+  if [[ -z "$PREPARE_LOG" ]]; then
+    echo "Compile-failure log unavailable; running the original preparation without capture" >&2
+    bash "$ROOT_DIR/dev-tools/validation/run-gradle-with-dependency-recovery.sh" \
+      --runner "$ROOT_DIR/gradlew" -- \
+      --max-workers=2 \
+      '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' \
+      "${PREPARE_TASKS[@]}" -PfullCheck --profile "${PREPARE_LOG_ARGS[@]}"
+  elif run_captured_gradle "$PREPARE_LOG" \
     --max-workers=2 \
     '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' \
-    "${PREPARE_TASKS[@]}" -PfullCheck --profile "${PREPARE_LOG_ARGS[@]}"
+    "${PREPARE_TASKS[@]}" -PfullCheck --profile "${PREPARE_LOG_ARGS[@]}" --console=plain; then
+    :
+  else
+    prepare_status=$?
+    collect_compile_failure "$PREPARE_LOG" "$prepare_status"
+    exit "$prepare_status"
+  fi
+  rm -f -- "$PREPARE_LOG"
+  trap - EXIT
   python3 "$ROOT_DIR/dev-tools/validation/slow_service_ci_test_partition.py" plan \
     --module "$MODULE" \
     --partition "$PARTITION" \
@@ -162,7 +213,6 @@ if [[ -z "$CHECK_LOG" ]]; then
     exit "$?"
   fi
 fi
-declare -a CAPTURE_ARGS=()
 stall_activation=disabled-scope
 # Observe Account's stalled forks only on an isolated hosted Linux runner.
 if [[ "$MODULE" == "account-service" && "$PARTITION" != "full" &&
@@ -176,31 +226,17 @@ elif [[ "$MODULE" == "account-service" && "$PARTITION" != "full" ]]; then
 fi
 # Fixed reason only: do not print environment values or invocation arguments.
 printf 'FIREMUD_STALL_ACTIVATION status=%s\n' "$stall_activation" >&2
-set +e
-bash "$ROOT_DIR/dev-tools/validation/run-gradle-with-dependency-recovery.sh" \
-  --runner "$ROOT_DIR/gradlew" -- \
+if run_captured_gradle "$CHECK_LOG" \
   --max-workers=2 \
   '-Dorg.gradle.jvmargs=-Xmx2500m -Dfile.encoding=UTF-8' \
   ":${MODULE}:check" \
   "${CHECK_ARGS[@]}" \
-  --profile --info --console=plain 2>&1 | \
-  (
-    python3 "$ROOT_DIR/dev-tools/validation/collect-gradle-compile-failure.py" --capture-log "$CHECK_LOG" "${CAPTURE_ARGS[@]}"
-    capture_status=$?
-    if (( capture_status != 0 )); then
-      cat >/dev/null
-    fi
-    exit "$capture_status"
-  )
-check_status=${PIPESTATUS[0]}
-set -e
-if (( check_status > 0 && check_status < 128 )); then
-  # Diagnostic errors are visible but cannot replace the original check result.
-  python3 "$ROOT_DIR/dev-tools/validation/collect-gradle-compile-failure.py" \
-    --root "$ROOT_DIR" --log "$CHECK_LOG" --check-exit "$check_status" \
-    --output "$ROOT_DIR/build/reports/compile-failure/$MODULE" || \
-    echo "Compile-failure evidence collection unavailable; preserving check exit $check_status" >&2
+  --profile --info --console=plain; then
+  check_status=0
+else
+  check_status=$?
 fi
+collect_compile_failure "$CHECK_LOG" "$check_status"
 if (( check_status == 0 )); then
   verify_required_physical_proof
 fi
