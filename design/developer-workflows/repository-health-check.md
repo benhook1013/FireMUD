@@ -32,7 +32,7 @@ When checking dependency management, compare actual native Renovate extraction w
 
 ## Worktrees And Branches
 
-Include branch and worktree cleanup in the maintenance pass. Follow [PR lifecycle: Branch And PR Hygiene](./pr-lifecycle.md#branch-and-pr-hygiene) and use `bash dev-tools/validation/report-worktree-pr-topology.sh --json` for the canonical inventory; do not delete by age alone.
+Include branch and worktree cleanup in the maintenance pass. Follow the Shared PC rule in [AGENTS.md](../../AGENTS.md#firm-limits) and use `bash dev-tools/validation/report-worktree-pr-topology.sh --json` for the canonical inventory; do not delete by age alone.
 
 Before removal, check for dependent open PRs, active worktrees, live controller or service pins, and retained unrecovered review evidence. Preserve dirty, unpublished, and unmerged work. Report removals and the specific reason each candidate was retained.
 

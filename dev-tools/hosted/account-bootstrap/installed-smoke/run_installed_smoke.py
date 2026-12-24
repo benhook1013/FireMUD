@@ -658,6 +658,7 @@ def retain_pre_open_logs(scope, *, budget_seconds=60):
 
 
 PRE_OPEN_CLEANUP_RECEIPT = "pre-open-cleanup-receipt.json"
+PRE_OPEN_CLEANUP_INTENT = "pre-open-cleanup-intent.json"
 STOPPED_CLEANUP_RECEIPT = "stopped-cleanup-receipt.json"
 STOPPED_CLEANUP_INTENT = "stopped-cleanup-intent.json"
 
@@ -715,33 +716,25 @@ class PreOpenCleanup:
         except Exception as log_error:  # noqa: BLE001 - missing logs must not leave the cluster running
             failure.add_note(f"Pre-OPEN Pod logs could not be fully retained ({type(log_error).__name__}).")
         try:
-            from kind_smoke_scope import (
-                capture_cleanup_volume,
-                delete_completed_smoke_scope,
-                verify_smoke_scope_disposed,
-            )
+            from kind_smoke_scope import capture_cleanup_volume
 
             if self.backing is not None:
                 self.backing.check_scope()
             owner = {"cluster": self.scope.name, "node": self.scope.node, "containerId": self.scope.container_id}
+            retained_scope = pre_open_cleanup_context(self.scope.root, owner)
+            if (retained_scope["nodeUid"] != self.scope.node_uid
+                    or retained_scope["namespaceUid"] != self.scope.namespace_uid):
+                raise ValueError("Pre-OPEN cleanup differs from the live runner scope")
             # If backing construction failed, the returned scope still pins the
             # native node. Capture independently checks that exact node and volume.
             volume = capture_cleanup_volume(owner)
-            delete_completed_smoke_scope(owner, volume)
-            verify_smoke_scope_disposed(owner, volume)
+            publish_cleanup_record(self.scope.root / PRE_OPEN_CLEANUP_INTENT,
+                                   {"scope": retained_scope, "volume": volume})
+            complete_pre_open_cleanup(self.scope.root)
         except Exception as cleanup_error:  # noqa: BLE001 - retain the original qualification failure
             failure.add_note(f"Pre-OPEN fixture disposal could not be confirmed ({type(cleanup_error).__name__}).")
         else:
             failure.add_note("The runner-owned fixture was disposed before World owner hold.")
-            try:
-                # --verify-cleanup re-checks this disposal instead of demanding
-                # first-OPEN receipts a run that stopped before OPEN never has.
-                publish_cleanup_record(
-                    self.scope.root / PRE_OPEN_CLEANUP_RECEIPT,
-                    {"owner": owner, "volume": volume, "disposed": True},
-                )
-            except Exception as record_error:  # noqa: BLE001 - retain the original qualification failure
-                failure.add_note(f"Pre-OPEN disposal record could not be retained ({type(record_error).__name__}).")
 
 
 def stage_installed_postgres(repo, scope, backing, install_postgres):
@@ -1197,8 +1190,8 @@ def read_cleanup_volume(intent, owner):
 def complete_cleanup(root, *, live_scope=None):
     from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope, verify_smoke_scope_disposed
 
-    if os.path.lexists(root / STOPPED_CLEANUP_INTENT):
-        raise ValueError("Authenticated cleanup conflicts with a stopped disposal intent")
+    if any(os.path.lexists(root / name) for name in (PRE_OPEN_CLEANUP_INTENT, STOPPED_CLEANUP_INTENT)):
+        raise ValueError("Authenticated cleanup conflicts with an unfinished-run disposal intent")
     pending_owner = cleanup_owner(root, entity_proof_pending=True)
     scope = pending_owner["scope"]
     path = root / "smoke-cleanup-intent.json"
@@ -1297,11 +1290,56 @@ def require_unfinished_cleanup_scope(root, owner):
     return scope
 
 
+def pre_open_cleanup_context(root, owner):
+    scope = require_unfinished_cleanup_scope(root, owner)
+    if any(os.path.lexists(root / name) for name in (
+        "first-open-terminal-receipt.json", "first-open-termination-receipt.json",
+        "first-open-placement-cleanup-receipt.json", "smoke-cleanup-intent.json",
+        "smoke-cleanup-receipt.json", STOPPED_CLEANUP_INTENT, STOPPED_CLEANUP_RECEIPT,
+    )):
+        raise ValueError("Pre-OPEN cleanup conflicts with World ownership or another disposal")
+    if (
+        any(str(UUID(value)) != value or not UUID(value).int
+            for value in (scope["nodeUid"], scope["namespaceUid"]))
+        or scope["nodeUid"] == scope["namespaceUid"]
+    ):
+        raise ValueError("Pre-OPEN cleanup lacks the exact retained scope identities")
+    return scope
+
+
+def read_pre_open_cleanup_intent(root):
+    intent = read_cleanup_record(root / PRE_OPEN_CLEANUP_INTENT)
+    if not isinstance(intent, dict) or set(intent) != {"scope", "volume"} or not isinstance(intent["scope"], dict):
+        raise ValueError("Pre-OPEN cleanup intent is not an exact retained disposal")
+    owner = {key: intent["scope"].get(key) for key in ("cluster", "node", "containerId")}
+    if intent["scope"] != pre_open_cleanup_context(root, owner):
+        raise ValueError("Pre-OPEN cleanup differs from its retained run scope")
+    return owner, intent["volume"]
+
+
+def complete_pre_open_cleanup(root):
+    """Resume only an intent published by the runner before the World handoff."""
+    from kind_smoke_scope import delete_completed_smoke_scope, verify_smoke_scope_disposed
+
+    owner, volume = read_pre_open_cleanup_intent(root)
+    path = root / PRE_OPEN_CLEANUP_RECEIPT
+    receipt = {"owner": owner, "volume": volume, "disposed": True}
+    if os.path.lexists(path):
+        if read_cleanup_record(path) != receipt:
+            raise ValueError("Pre-OPEN cleanup receipt differs from its exact intent")
+        verify_smoke_scope_disposed(owner, volume)
+        return
+    delete_completed_smoke_scope(owner, volume)
+    verify_smoke_scope_disposed(owner, volume)
+    publish_cleanup_record(path, receipt)
+
+
 def stopped_cleanup_context(root, owner):
     scope = require_unfinished_cleanup_scope(root, owner)
     if any(os.path.lexists(root / name) for name in (
         "first-open-termination-receipt.json", "first-open-placement-cleanup-receipt.json",
         "smoke-cleanup-intent.json", "smoke-cleanup-receipt.json", PRE_OPEN_CLEANUP_RECEIPT,
+        PRE_OPEN_CLEANUP_INTENT,
     )):
         raise ValueError("Stopped cleanup conflicts with another disposal or World termination")
     opened = read_cleanup_record(root / "first-open-terminal-receipt.json")
@@ -1349,7 +1387,9 @@ def complete_stopped_cleanup(root):
 
 
 def resume_cleanup(root):
-    if os.path.lexists(root / STOPPED_CLEANUP_INTENT):
+    if os.path.lexists(root / PRE_OPEN_CLEANUP_INTENT):
+        complete_pre_open_cleanup(root)
+    elif os.path.lexists(root / STOPPED_CLEANUP_INTENT):
         complete_stopped_cleanup(root)
     else:
         complete_cleanup(root)
@@ -1387,6 +1427,14 @@ def verify_cleanup(root):
     """Verify retained physical disposal, never infer missing legacy placement proof."""
     from kind_smoke_scope import verify_smoke_scope_disposed
 
+    if os.path.lexists(root / PRE_OPEN_CLEANUP_INTENT):
+        owner, volume = read_pre_open_cleanup_intent(root)
+        if read_cleanup_record(root / PRE_OPEN_CLEANUP_RECEIPT) != {
+            "owner": owner, "volume": volume, "disposed": True,
+        }:
+            raise ValueError("Pre-OPEN cleanup receipt differs from its exact intent")
+        verify_unfinished_cleanup(root, PRE_OPEN_CLEANUP_RECEIPT, "first OPEN")
+        return
     if os.path.lexists(root / STOPPED_CLEANUP_INTENT):
         stopped = read_stopped_cleanup_intent(root)
         if read_cleanup_record(root / STOPPED_CLEANUP_RECEIPT) != {

@@ -1,8 +1,11 @@
 """Exercise the installed issuer hold's exact capability and current storage checks."""
 
 import hashlib
+import io
 import json
+import os
 import socket
+import struct
 import sys
 import tempfile
 import unittest
@@ -20,6 +23,7 @@ import kind_live_coordination_owner
 import kind_native_backing
 import kind_serial_hold
 from kind_installed_issuer_hold import (
+    IssuerCompletionHold,
     IssuerDeploymentObservation,
     IssuerStorageMember,
     issuer_completion_digest,
@@ -260,6 +264,42 @@ class InstalledIssuerHoldTest(unittest.TestCase):
                 self.assertEqual(exchange("6" * 32), b"OK CLOSE " + b"6" * 32 + b"\n")
                 self.assertEqual(exchange("6" * 32, fields), b"OK ISSUER-COMPLETE\n")
                 self.assertEqual(read_issuer_completion(witness), expected)
+
+    def test_lost_completion_reply_replays_exact_immutable_witness(self):
+        digest = "sha256:" + "b" * 64
+        require_current = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            witness = Path(directory) / "qualified-completion-digest"
+            hold = IssuerCompletionHold(Mock(uncertain=False), require_current, "a" * 64,
+                                        _uid(49), digest, witness)
+            fields = [hold.request, _uid(50), "1", digest, digest, digest, digest, digest, "-"]
+
+            def exchange(challenge, *, lose_response=False, tuple_fields=fields):
+                connection = Mock()
+                connection.recv.return_value = b"I"
+                connection.getsockopt.return_value = struct.pack("3i", 1, os.getuid(), os.getgid())
+                connection.makefile.return_value = io.BytesIO(
+                    ("ISSUER-COMPLETE " + challenge + " " + " ".join(tuple_fields) + "\n").encode("ascii"))
+                if lose_response:
+                    connection.sendall.side_effect = OSError("response lost")
+                hold.serve(connection, idle_seconds=2)
+                return connection
+
+            hold.confirmed_close("1" * 32)
+            lost = exchange("1" * 32, lose_response=True)
+            lost.sendall.assert_any_call(b"OK ISSUER-COMPLETE\n")
+            expected = issuer_completion_digest("a" * 64, fields)
+            self.assertEqual(read_issuer_completion(witness), expected)
+            original = witness.stat()
+            different = [*fields]
+            different[3] = "sha256:" + "c" * 64
+            refused = exchange("1" * 32, tuple_fields=different)
+            refused.sendall.assert_called_once_with(b"UNAVAILABLE\n")
+            recovered = exchange("1" * 32)
+            recovered.sendall.assert_called_once_with(b"OK ISSUER-COMPLETE\n")
+            self.assertEqual(read_issuer_completion(witness), expected)
+            self.assertTrue(os.path.samestat(original, witness.stat()))
+            self.assertEqual(require_current.call_count, 2)
 
     def test_observer_requires_owner_completion_before_sql_and_matching_readback(self):
         capability = b"exact installed capability"

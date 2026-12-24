@@ -632,12 +632,24 @@ try:
             ["git", "-C", str(graph), *args], input=content, env=git_env, text=True
         ).strip()
 
-    def commit(message, *parents, content=None):
-        # Each commit has its own tree unless it names another commit's content.
-        blob = git("hash-object", "-w", "--stdin", content=content or message)
-        tree = git("mktree", content=f"100644 blob {blob}\tfile\n")
+    def commit(message, *parents, content=None, files=None):
+        # Each commit has its own tree unless it names another commit's content
+        # or gives its files.
+        files = files or {"file": content or message}
+        entries = "".join(
+            f"100644 blob {git('hash-object', '-w', '--stdin', content=text)}\t{name}\n"
+            for name, text in sorted(files.items())
+        )
+        tree = git("mktree", content=entries)
         args = [argument for parent in parents for argument in ("-p", parent)]
         return git("commit-tree", tree, *args, content=message)
+
+    # The workflow fetches commits from the server URL; serve the graph there.
+    git("config", "uploadpack.allowFilter", "true")
+    git("config", "uploadpack.allowAnySHA1InWant", "true")
+    server = fixture / "git-server"
+    (server / "benhook1013").mkdir(parents=True)
+    (server / "benhook1013" / "FireMUD.git").symlink_to(graph / ".git")
 
     earlier = commit("earlier base")
     event_base = commit("event base", earlier)
@@ -646,11 +658,15 @@ try:
     sibling = commit("other branch", event_base)
     pr_head = commit("PR head", earlier)
     other_head = commit("different head", earlier)
-    # GitHub can keep a test merge on an earlier base after a retarget. One
-    # whose base has the event base's tree and the same merge base with the
-    # head is the same comparison; the same tree with another merge base is not.
+    # GitHub can keep a test merge on an earlier base after a retarget. It is
+    # the right build only when a fresh merge onto the event base gives the
+    # same files. This head changes its own file, so those merges are clean.
+    clean_head = commit("clean PR head", earlier, files={"file": "earlier base", "head": "head change"})
+    merged_files = {"file": "event base", "head": "head change"}
     same_content = commit("parent merged elsewhere", earlier, content="event base")
-    other_merge_base = commit("same tree, other merge base", pr_head, content="event base")
+    # Same tree as the event base, but it already took and dropped the head's
+    # change, so its merge with the head differs from a fresh one.
+    dropped_head = commit("head change dropped", clean_head, content="event base")
     graph_request = {
         **request,
         "base": {**request["base"], "sha": event_base},
@@ -662,8 +678,6 @@ try:
         ("event base", (event_base, pr_head), True),
         ("advanced base", (advanced, pr_head), True),
         ("older retarget merge", (earlier, pr_head), False),
-        ("same-content earlier base", (same_content, pr_head), True),
-        ("same tree, other merge base", (other_merge_base, pr_head), False),
         ("base on another branch", (sibling, pr_head), False),
         ("different head", (advanced, other_head), False),
         ("reversed parents", (pr_head, advanced), False),
@@ -688,6 +702,42 @@ try:
             assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
         else:
             assert not outputs, (label, outputs)
+
+    merge_tree_supported = subprocess.run(
+        ["git", "merge-tree", "--write-tree", earlier, earlier], cwd=graph, capture_output=True
+    ).returncode == 0
+    if not merge_tree_supported:
+        assert os.environ.get("CI") != "true", "CI git must support merge-tree --write-tree"
+        print("Skipping fresh-merge cases: this git has no merge-tree --write-tree (needs 2.38+).", file=sys.stderr)
+    for label, parents, files, accepted in (() if not merge_tree_supported else (
+        ("same-content earlier base", (same_content, clean_head), merged_files, True),
+        ("earlier base, other files", (same_content, clean_head), {**merged_files, "extra": "x"}, False),
+        ("same tree, head change dropped", (dropped_head, clean_head), {"file": "event base"}, False),
+        ("conflicting fresh merge", (same_content, pr_head), {"file": "PR head"}, False),
+    )):
+        merge_sha = commit(label, *parents, files=files)
+        result = admit(
+            {**graph_request, "head": {**request["head"], "sha": parents[1]}, "merge_commit_sha": merge_sha},
+            {"sha": merge_sha, "parents": [{"sha": sha} for sha in parents]},
+            graph_branch,
+            {
+                "EVENT_BASE_SHA": event_base,
+                "EVENT_HEAD_SHA": parents[1],
+                "GITHUB_SHA": merge_sha,
+                "GITHUB_SERVER_URL": server.as_uri(),
+                "SYNTHETIC_GIT_DIR": str(graph),
+            },
+            event_name="pull_request",
+        )
+        outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+        if accepted:
+            assert result.returncode == 0, (label, result.stderr)
+            assert f"base_sha={parents[0]}" in outputs, (label, outputs)
+            assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
+            assert "Earlier test merge accepted" in result.stderr, (label, result.stderr)
+        else:
+            # A refused earlier merge falls back to waiting for GitHub's fresh one.
+            assert result.returncode != 0 and not outputs, (label, result.stderr)
 
     stale_merge = commit("previous retarget merge", earlier, pr_head)
     new_merge = commit("recomputed retarget merge", advanced, pr_head)

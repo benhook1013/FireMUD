@@ -149,6 +149,9 @@ class WorldMountedAuthoringTargetTest {
           var wrongWorld = mock(WorldAuthoredSourceIntakeReceipt.class);
           when(wrongWorld.canonicalTenantId()).thenReturn(tenant);
           when(wrongWorld.worldSlug()).thenReturn("other-room");
+          var wrongTenant = mock(WorldAuthoredSourceIntakeReceipt.class);
+          when(wrongTenant.canonicalTenantId()).thenReturn(UUID.randomUUID());
+          when(wrongTenant.worldSlug()).thenReturn("two-room");
           var matching = mock(WorldAuthoredSourceIntakeReceipt.class);
           when(matching.canonicalTenantId()).thenReturn(tenant);
           when(matching.worldSlug()).thenReturn("two-room");
@@ -157,11 +160,16 @@ class WorldMountedAuthoringTargetTest {
                   new org.jooq.exception.DataAccessException(
                       "connection failed", new SQLException("offline", "08006")))
               .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"))
-              .thenReturn(Optional.empty(), Optional.of(wrongWorld), Optional.of(matching));
+              .thenReturn(
+                  Optional.empty(),
+                  Optional.of(wrongWorld),
+                  Optional.of(wrongTenant),
+                  Optional.of(matching));
           for (var expected :
               List.of(
                   Status.UNAVAILABLE,
                   Status.UNAVAILABLE,
+                  Status.PERMISSION_DENIED,
                   Status.PERMISSION_DENIED,
                   Status.PERMISSION_DENIED)) {
             var call =
