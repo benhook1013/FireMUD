@@ -428,7 +428,6 @@ final class AccountDevHumanOperatorRpcRegistration {
 
     private static DevInitialDraftCreationReceipt initialReceipt(ByteString bytes) {
       var receipt = DevInitialDraftCreationGrpcCodec.decodeReceipt(bytes.toByteArray());
-      if (receipt.schemaVersion() != 2) throw invalid();
       return receipt;
     }
 

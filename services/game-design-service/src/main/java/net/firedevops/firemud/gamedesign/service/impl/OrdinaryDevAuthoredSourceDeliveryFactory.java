@@ -123,7 +123,6 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
       DevInitialDraftCreationReceipt requested, DevInitialDraftCreationReceipt retained) {
     if (requested == null
         || retained == null
-        || requested.schemaVersion() != 2
         || !java.util.Arrays.equals(requested.canonicalBytes(), retained.canonicalBytes())) {
       throw new IllegalStateException("Exact retained original initial Draft receipt required");
     }
@@ -133,8 +132,7 @@ public final class OrdinaryDevAuthoredSourceDeliveryFactory {
       DevInitialDraftCreationRequest original,
       DevInitialDraftCreationReceipt initial,
       DevOperatorCustody custody) {
-    if (original.schemaVersion() != 2
-        || !original.equals(initial.request())
+    if (!original.equals(initial.request())
         || custody == null
         || custody.outcome() != DevOperatorCustody.Outcome.COMMITTED
         || !original.action().equals(custody.grant().action())

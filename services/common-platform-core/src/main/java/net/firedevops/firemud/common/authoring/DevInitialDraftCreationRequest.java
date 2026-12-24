@@ -21,30 +21,7 @@ public record DevInitialDraftCreationRequest(
     String tenantSlug,
     String worldSlug,
     String worldDisplayName) {
-  /** Historical v1 only: never authorize a new source registration. */
-  public DevInitialDraftCreationRequest(
-      UUID operatorOperationId,
-      UUID targetOperationId,
-      Binding tenantOriginal,
-      FreshTenantCreationEvidence tenantReceipt,
-      String accountTenantCreationReceiptDigest,
-      String notes) {
-    this(
-        operatorOperationId,
-        targetOperationId,
-        tenantOriginal,
-        tenantReceipt,
-        accountTenantCreationReceiptDigest,
-        notes,
-        null,
-        null,
-        null,
-        null);
-  }
-
-  public int schemaVersion() {
-    return registrationRequestId == null ? 1 : 2;
-  }
+  static final String CANONICAL_DOMAIN = "dev-initial-draft-creation-request/v2";
 
   public DevInitialDraftCreationRequest {
     DraftAuthorizationFenceBinding.requireUuid(operatorOperationId);
@@ -60,27 +37,22 @@ public record DevInitialDraftCreationRequest(
       throw new IllegalArgumentException("Exact genuine initial dev tenant creation required");
     }
     requireDraftNotes(notes);
-    if (registrationRequestId == null) {
-      if (tenantSlug != null || worldSlug != null || worldDisplayName != null) {
-        throw new IllegalArgumentException("Partial source registration");
-      }
-    } else {
-      if (!"NEW_GAME_ROW".equals(tenantReceipt.provenanceKind())
-          || registrationRequestId.equals(operatorOperationId)
-          || registrationRequestId.equals(targetOperationId)
-          || registrationRequestId.equals(tenantOriginal.creationRequestId())
-          || registrationRequestId.equals(tenantOriginal.accountAuthorizationOperationId())
-          || registrationRequestId.equals(tenantReceipt.operationId())) {
-        throw new IllegalArgumentException("Exact new-game source registration required");
-      }
-      requireSourceRegistrationInputs(
-          tenantOriginal.targetNamespace(),
-          registrationRequestId,
-          tenantReceipt.canonicalTenantId(),
-          tenantSlug,
-          worldSlug,
-          worldDisplayName);
+    DraftAuthorizationFenceBinding.requireUuid(registrationRequestId);
+    if (!"NEW_GAME_ROW".equals(tenantReceipt.provenanceKind())
+        || registrationRequestId.equals(operatorOperationId)
+        || registrationRequestId.equals(targetOperationId)
+        || registrationRequestId.equals(tenantOriginal.creationRequestId())
+        || registrationRequestId.equals(tenantOriginal.accountAuthorizationOperationId())
+        || registrationRequestId.equals(tenantReceipt.operationId())) {
+      throw new IllegalArgumentException("Exact new-game source registration required");
     }
+    requireSourceRegistrationInputs(
+        tenantOriginal.targetNamespace(),
+        registrationRequestId,
+        tenantReceipt.canonicalTenantId(),
+        tenantSlug,
+        worldSlug,
+        worldDisplayName);
   }
 
   /** Validate exactly the notes that can be emitted in the canonical Draft request. */
@@ -126,15 +98,14 @@ public record DevInitialDraftCreationRequest(
         null,
         null,
         accountTenantCreationReceiptDigest,
-        digest(),
-        schemaVersion());
+        digest());
   }
 
   public byte[] canonicalBytes() {
     var out = new ByteArrayOutputStream();
     for (String value :
         new String[] {
-          "dev-initial-draft-creation-request/v" + schemaVersion(),
+          CANONICAL_DOMAIN,
           operatorOperationId.toString(),
           targetOperationId.toString(),
           tenantOriginal.targetNamespace(),
@@ -154,17 +125,13 @@ public record DevInitialDraftCreationRequest(
           tenantReceipt.provenanceKind(),
           tenantReceipt.evidenceDigest(),
           accountTenantCreationReceiptDigest,
-          notes
+          notes,
+          registrationRequestId.toString(),
+          tenantSlug,
+          worldSlug,
+          worldDisplayName
         }) {
       DraftAuthorizationFenceBinding.frame(out, value);
-    }
-    if (schemaVersion() == 2) {
-      for (String value :
-          new String[] {
-            registrationRequestId.toString(), tenantSlug, worldSlug, worldDisplayName
-          }) {
-        DraftAuthorizationFenceBinding.frame(out, value);
-      }
     }
     return out.toByteArray();
   }

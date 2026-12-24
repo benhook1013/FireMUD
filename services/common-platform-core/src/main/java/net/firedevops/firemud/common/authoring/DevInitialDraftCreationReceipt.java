@@ -16,18 +16,7 @@ public record DevInitialDraftCreationReceipt(
     String originalGrantDigest,
     AuthoredWorldSourceEvidence source,
     UUID worldIntakeRequestId) {
-  public DevInitialDraftCreationReceipt(
-      DevInitialDraftCreationRequest request,
-      TargetProof target,
-      UUID genesisReceiptId,
-      String reviewedBaseDigest,
-      String originalGrantDigest) {
-    this(request, target, genesisReceiptId, reviewedBaseDigest, originalGrantDigest, null, null);
-  }
-
-  public int schemaVersion() {
-    return request.schemaVersion();
-  }
+  static final String CANONICAL_DOMAIN = "dev-initial-draft-creation-receipt/v2";
 
   public DevInitialDraftCreationReceipt {
     Objects.requireNonNull(request);
@@ -43,33 +32,26 @@ public record DevInitialDraftCreationReceipt(
         || !GameTenantCreationDigest.isDigest(originalGrantDigest)) {
       throw new IllegalArgumentException("Initial Draft receipt differs from exact source tenant");
     }
-    if (request.schemaVersion() == 1) {
-      if (source != null || worldIntakeRequestId != null) {
-        throw new IllegalArgumentException("Historical Draft cannot adopt source registration");
-      }
-    } else {
-      Objects.requireNonNull(source);
-      DraftAuthorizationFenceBinding.requireUuid(worldIntakeRequestId);
-      if (!source.targetNamespace().equals(request.tenantOriginal().targetNamespace())
-          || !source.registrationRequestId().equals(request.registrationRequestId())
-          || !source.canonicalTenantId().equals(target.canonicalTenantId())
-          || !source.tenantSlug().equals(request.tenantSlug())
-          || !source.worldSlug().equals(request.worldSlug())
-          || !source.worldDisplayName().equals(request.worldDisplayName())
-          || source.sourceGameRowId() != target.sourceGameRowId()
-          || !source.sourceGameTenantKey().equals(target.sourceGameTenantKey())
-          || !source.provenanceKind().equals(target.sourceProvenanceKind())
-          || worldIntakeRequestId.equals(source.operationId())
-          || worldIntakeRequestId.equals(source.registrationRequestId())) {
-        throw new IllegalArgumentException("Source receipt differs from exact original Draft");
-      }
+    Objects.requireNonNull(source);
+    DraftAuthorizationFenceBinding.requireUuid(worldIntakeRequestId);
+    if (!source.targetNamespace().equals(request.tenantOriginal().targetNamespace())
+        || !source.registrationRequestId().equals(request.registrationRequestId())
+        || !source.canonicalTenantId().equals(target.canonicalTenantId())
+        || !source.tenantSlug().equals(request.tenantSlug())
+        || !source.worldSlug().equals(request.worldSlug())
+        || !source.worldDisplayName().equals(request.worldDisplayName())
+        || source.sourceGameRowId() != target.sourceGameRowId()
+        || !source.sourceGameTenantKey().equals(target.sourceGameTenantKey())
+        || !source.provenanceKind().equals(target.sourceProvenanceKind())
+        || worldIntakeRequestId.equals(source.operationId())
+        || worldIntakeRequestId.equals(source.registrationRequestId())) {
+      throw new IllegalArgumentException("Source receipt differs from exact original Draft");
     }
   }
 
   public byte[] canonicalBytes() {
     var out = new ByteArrayOutputStream();
-    DraftAuthorizationFenceBinding.frame(
-        out, "dev-initial-draft-creation-receipt/v" + schemaVersion());
+    DraftAuthorizationFenceBinding.frame(out, CANONICAL_DOMAIN);
     DraftAuthorizationFenceBinding.frame(out, request.canonicalBytes());
     for (String value :
         new String[] {
@@ -82,30 +64,23 @@ public record DevInitialDraftCreationReceipt(
           target.sourceProvenanceKind(),
           genesisReceiptId.toString(),
           reviewedBaseDigest,
-          originalGrantDigest
+          originalGrantDigest,
+          Integer.toString(source.schemaVersion()),
+          source.targetNamespace(),
+          source.registrationRequestId().toString(),
+          source.operationId().toString(),
+          source.requestDigest(),
+          source.canonicalTenantId().toString(),
+          source.tenantSlug(),
+          source.worldSlug(),
+          source.worldDisplayName(),
+          Long.toString(source.sourceGameRowId()),
+          source.sourceGameTenantKey(),
+          source.provenanceKind(),
+          source.evidenceDigest(),
+          worldIntakeRequestId.toString()
         }) {
       DraftAuthorizationFenceBinding.frame(out, value);
-    }
-    if (schemaVersion() == 2) {
-      for (String value :
-          new String[] {
-            Integer.toString(source.schemaVersion()),
-            source.targetNamespace(),
-            source.registrationRequestId().toString(),
-            source.operationId().toString(),
-            source.requestDigest(),
-            source.canonicalTenantId().toString(),
-            source.tenantSlug(),
-            source.worldSlug(),
-            source.worldDisplayName(),
-            Long.toString(source.sourceGameRowId()),
-            source.sourceGameTenantKey(),
-            source.provenanceKind(),
-            source.evidenceDigest(),
-            worldIntakeRequestId.toString()
-          }) {
-        DraftAuthorizationFenceBinding.frame(out, value);
-      }
     }
     return out.toByteArray();
   }

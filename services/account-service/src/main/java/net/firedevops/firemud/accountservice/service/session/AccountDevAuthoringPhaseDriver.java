@@ -182,7 +182,6 @@ final class AccountDevAuthoringPhaseDriver {
             .readLocalCustody(
                 selectedTenantJwt, terms.captureCurrentEnvironmentBoundary(), action, wire, wire)
             .orElseGet(() -> {
-              if (original.schemaVersion() != 2) throw unavailable();
               requireRetainedBirth(original);
               return operator.claim(
                   selectedTenantJwt, terms.captureCurrentEnvironmentBoundary(), action, wire, wire);
@@ -256,7 +255,7 @@ final class AccountDevAuthoringPhaseDriver {
                 wire,
                 wire)
             .orElseThrow(AccountDevAuthoringPhaseDriver::unavailable);
-    if (initial.schemaVersion() != 2 || custody.outcome() != DevOperatorCustody.Outcome.COMMITTED) {
+    if (custody.outcome() != DevOperatorCustody.Outcome.COMMITTED) {
       throw unavailable();
     }
     var receipt = drafts.read(initial);

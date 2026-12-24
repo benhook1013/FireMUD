@@ -135,7 +135,6 @@ public final class DevInitialDraftCreationRepository {
         || TransactionSynchronizationManager.isCurrentTransactionReadOnly()
         || !Integer.valueOf(TransactionDefinition.ISOLATION_READ_COMMITTED)
             .equals(TransactionSynchronizationManager.getCurrentTransactionIsolationLevel())
-        || request.schemaVersion() != 2
         || !request.action().equals(grant.action())
         || !current(grant)) {
       throw new IllegalStateException("Current exact initial Draft owner transaction required");
@@ -230,11 +229,6 @@ public final class DevInitialDraftCreationRepository {
         dsl.fetchOne(
             "SELECT * FROM game_design_dev_initial_draft_source WHERE canonical_tenant_id=?",
             request.tenantReceipt().canonicalTenantId());
-    if (request.schemaVersion() == 1) {
-      if (row != null)
-        throw new IllegalStateException("Historical v1 Draft unexpectedly has a source binding");
-      return null;
-    }
     if (row == null
         || !receiptDigest.equals(row.get("initial_receipt_digest", String.class))
         || !request
@@ -278,10 +272,6 @@ public final class DevInitialDraftCreationRepository {
       throw new IllegalStateException("Complete actual new Draft genesis required");
     }
     var reviewed = GameDesignReviewedBaseEvidence.genesis(genesis);
-    if (request.schemaVersion() == 1 && claim == null) {
-      return new DevInitialDraftCreationReceipt(
-          request, target, genesis.policy().receiptId(), reviewed.digest(), grantDigest);
-    }
     Objects.requireNonNull(claim, "Exact original World source delivery required");
     return new DevInitialDraftCreationReceipt(
         request,
