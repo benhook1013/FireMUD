@@ -1,0 +1,68 @@
+# The two identities of the token signer (ADR 0014). Account reads its validators and publishes public
+# keys; the materializer writes the one signer Secret that Account orders. Nobody else has a role.
+# The install tool adds the read of the two exact ReplicaSets, whose names exist only later.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: account-service, namespace: playable-dev}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: account-jwt-materializer, namespace: playable-dev}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: playable-dev-account-api}
+rules:
+  - {apiGroups: [""], resources: [namespaces], resourceNames: [playable-dev, kube-system], verbs: [get]}
+  - {apiGroups: [authentication.k8s.io], resources: [selfsubjectreviews], verbs: [create]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: playable-dev-account-api}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: playable-dev-account-api}
+subjects:
+  - {kind: ServiceAccount, name: account-service, namespace: playable-dev}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: account-validators, namespace: playable-dev}
+rules:
+  - {apiGroups: [apps], resources: [deployments], resourceNames: [account-service, game-session-service], verbs: [get]}
+  - {apiGroups: [""], resources: [pods], verbs: [list]}
+  - {apiGroups: [""], resources: [configmaps], resourceNames: [jwt-jwks], verbs: [get, patch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: account-validators, namespace: playable-dev}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: account-validators}
+subjects:
+  - {kind: ServiceAccount, name: account-service, namespace: playable-dev}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: playable-dev-materializer-api}
+rules:
+  - {apiGroups: [""], resources: [namespaces], resourceNames: [playable-dev, kube-system], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: playable-dev-materializer-api}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: playable-dev-materializer-api}
+subjects:
+  - {kind: ServiceAccount, name: account-jwt-materializer, namespace: playable-dev}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: account-jwt-materializer, namespace: playable-dev}
+rules:
+  - {apiGroups: [""], resources: [secrets], resourceNames: [jwt-signing-keys], verbs: [get, patch]}
+  - {apiGroups: [""], resources: [serviceaccounts], resourceNames: [account-jwt-materializer], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: account-jwt-materializer, namespace: playable-dev}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: account-jwt-materializer}
+subjects:
+  - {kind: ServiceAccount, name: account-jwt-materializer, namespace: playable-dev}

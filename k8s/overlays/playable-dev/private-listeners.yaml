@@ -1,5 +1,5 @@
 # Private mTLS listeners (FirstWalkPorts). Operator ports 17619, 17669 and 17679 stay on Pod loopback
-# and must never be listed here.
+# and must never be listed here, nor may 17678.
 apiVersion: v1
 kind: Service
 metadata:
@@ -43,6 +43,8 @@ spec:
     - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
     - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
     - {name: first-walk-17630, port: 17630, targetPort: 17630, protocol: TCP}
+    - {name: first-walk-17631, port: 17631, targetPort: 17631, protocol: TCP}
+    - {name: first-walk-17632, port: 17632, targetPort: 17632, protocol: TCP}
 ---
 apiVersion: v1
 kind: Service
@@ -75,6 +77,7 @@ spec:
     - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
     - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
     - {name: first-walk-17650, port: 17650, targetPort: 17650, protocol: TCP}
+    - {name: first-walk-17651, port: 17651, targetPort: 17651, protocol: TCP}
 ---
 apiVersion: v1
 kind: Service
@@ -88,6 +91,9 @@ spec:
     - {name: http, port: 8080, targetPort: 8080, protocol: TCP}
     - {name: grpc, port: 6565, targetPort: 6565, protocol: TCP}
     - {name: first-walk-17670, port: 17670, targetPort: 17670, protocol: TCP}
+    - {name: first-walk-17671, port: 17671, targetPort: 17671, protocol: TCP}
+    - {name: first-walk-17672, port: 17672, targetPort: 17672, protocol: TCP}
+    - {name: first-walk-17673, port: 17673, targetPort: 17673, protocol: TCP}
     - {name: gameplay-mtls, port: 8444, targetPort: 8444, protocol: TCP}
 ---
 apiVersion: v1
@@ -105,3 +111,4 @@ spec:
     - {name: first-walk-17611, port: 17611, targetPort: 17611, protocol: TCP}
     - {name: first-walk-17612, port: 17612, targetPort: 17612, protocol: TCP}
     - {name: first-walk-17613, port: 17613, targetPort: 17613, protocol: TCP}
+    - {name: first-walk-17614, port: 17614, targetPort: 17614, protocol: TCP}

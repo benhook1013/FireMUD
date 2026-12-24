@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
 
 import first_walk_attestor as attestor
 import first_walk_cluster as clusters
+import first_walk_coordination as coordination
 import first_walk_install as installer
 import first_walk_keys as keyring
 import first_walk_layout as layout
@@ -29,7 +30,9 @@ import first_walk_migration as migration
 import first_walk_operators as owners
 import first_walk_proof as proof
 import first_walk_registration as registrations
+import first_walk_signer as signers
 import first_walk_state as state
+import first_walk_terms as creator_terms
 import first_walk_wire as wire
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -175,12 +178,14 @@ class KeysTest(unittest.TestCase):
         rows = [*keys.secrets(base_config()), *keys.public_config()]
         values = {base64.b64decode(value) for row in rows for value in {**row.get("data", {}), **row.get("binaryData", {})}
                   .values() if row["kind"] == "Secret"}
-        for name in ("workload-ca/ca.key", "operator-ca/ca.key", "operator/tls.key", "attestor/private.pem"):
+        for name in ("workload-ca/ca.key", "operator-ca/ca.key", "operator/tls.key", "harness/tls.key",
+                     "attestor/private.pem"):
             self.assertNotIn(keys.read(name), values)
         for password in ("postgres", "creator", "migration-redis", "migration-postgres"):
             self.assertNotIn(keys.password(password).encode(), values)
-        jwt = [base64.b64decode(row["data"]["current.key"]) for row in rows if row["metadata"]["name"].endswith("-local-jwt")]
-        self.assertEqual(len(set(jwt)), len(layout.SERVICES))
+        # Account orders its signer and the materializer writes it; this tool has no signing key to apply.
+        self.assertFalse({"jwt-signing-keys", "jwt-jwks"} & {row["metadata"]["name"] for row in rows})
+        self.assertEqual([row.get("data") for row in keyring.lifecycle_objects()], [{}, {"jwks.json": '{"keys":[]}'}])
         public = {row["metadata"]["name"]: row for row in keys.public_config()}
         self.assertEqual(set(public["firemud-grpc-tls"]["data"]), {"ca.crt"})
         self.assertNotIn("keys", repr(keys).lower().replace("installkeys", ""))
@@ -205,8 +210,8 @@ class KeysTest(unittest.TestCase):
             return {"metadata": {"name": name}, "spec": {"template": {"spec": {
                 "containers": [{"envFrom": [{"secretRef": {"name": secret}}]}]}}}}
 
-        keyring.require_private_custody([deployment(layout.ACCOUNT, "account-signer")])
-        for secret in ("account-signer", "unknown", f"firemud-grpc-{layout.ACCOUNT}"):
+        keyring.require_private_custody([deployment(layout.ACCOUNT, "jwt-signing-keys")])
+        for secret in ("jwt-signing-keys", "unknown", f"firemud-grpc-{layout.ACCOUNT}"):
             with self.subTest(secret=secret), self.assertRaisesRegex(RuntimeError, "may not mount"):
                 keyring.require_private_custody([deployment(layout.GAME_LOGIC, secret)])
 
@@ -224,14 +229,16 @@ class OverlayTest(unittest.TestCase):
         rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images))
         self.assertEqual({row["spec"]["replicas"] for row in rows.values()}, {0})
         used = set().union(*(keyring.secret_references(row) for row in rows.values()))
-        self.assertEqual(used, keyring.SECRET_OWNERS.keys() | keyring.PUBLIC_SECRETS)
+        self.assertEqual(used, (keyring.SECRET_OWNERS.keys() | keyring.PUBLIC_SECRETS)
+                         - {f"{layout.MATERIALIZER}-client"})
         flagged = {name for name, row in rows.items() if "FIREMUD_FIRST_WALK_ENABLED" in json.dumps(row)}
-        self.assertEqual(flagged, set(layout.DATABASES))
+        self.assertEqual(flagged, set(layout.SERVICES))
 
     def test_every_mounted_secret_key_exists(self):
         keys = shared_keys()
         data = {row["metadata"]["name"]: set(row["data"])
-                for row in (*keys.secrets(base_config()), *keys.public_config()) if row["kind"] == "Secret"}
+                for row in (*keys.secrets(base_config()), *keys.public_config(), *keyring.lifecycle_objects())
+                if row["kind"] == "Secret"}
         for name, row in manifests.deployments(self.objects).items():
             for volume in row["spec"]["template"]["spec"].get("volumes", ()):
                 secret = volume.get("secret")
@@ -250,7 +257,11 @@ class OverlayTest(unittest.TestCase):
             "outside playable-dev": change("Service", "postgres", lambda row: row["metadata"].update(namespace="dev")),
             "exposed outside": change("Service", layout.TCP_PROXY, lambda row: row["spec"].update(type="LoadBalancer")),
             "may not mount": change("Deployment", layout.WORLD, lambda row: row["spec"]["template"]["spec"][
-                "volumes"].append({"name": "x", "secret": {"secretName": "account-signer"}})),
+                "volumes"].append({"name": "x", "secret": {"secretName": "jwt-signing-keys"}})),
+            "unexpected helper": change("Deployment", layout.WORLD, lambda row: row["spec"]["template"]["spec"].update(
+                initContainers=[{"name": "protected-files", "volumeMounts": []}])),
+            "Kubernetes API": change("RoleBinding", layout.MATERIALIZER, lambda row: row["subjects"][0].update(
+                name=layout.WORLD)),
             "exactly the first walk": [row for row in self.objects if row["metadata"]["name"] != layout.WORLD],
         }
         for message, objects in cases.items():
@@ -634,7 +645,7 @@ class FakeInstallCluster:
 
     def __init__(self, folder, events, before_change):
         self.folder, self.events, self._before = folder, events, before_change
-        self.target, self.attempted, self.databases = None, set(), False
+        self.target, self.attempted, self.databases, self.lost = None, set(), False, set()
         self.scope = None
 
     def apply(self, objects):
@@ -655,11 +666,16 @@ class FakeInstallCluster:
         return [{"kind": "Overlay", "metadata": {"name": "overlay"}}]
 
     def get(self, kind, name):
+        if name == "kube-root-ca.crt":
+            return {"data": {"ca.crt": "api ca"}}
         return self.target if name == "playable-dev-target" else {"metadata": {"uid": A}, "spec": {"template": {"spec": {
             "containers": [{"image": "x@" + SHA}]}}}}
 
-    def find(self, _kind, _name):
-        return self.target
+    def find(self, _kind, name):
+        return self.target if name == "playable-dev-target" else None
+
+    def first_walk_up(self, _name):
+        return True
 
     def start(self, *names):
         for name in names:
@@ -673,7 +689,10 @@ class FakeInstallCluster:
 
     def sql(self, _database, statement):
         if "start_session_operator_attempt" in statement:
-            return "1" if any(f"'first-walk-launch-{value}'" in statement for value in self.attempted) else "0"
+            for state_name, operations in (("LOST", self.lost), ("PENDING", self.attempted)):
+                if any(f"'first-walk-launch-{value}'" in statement for value in operations):
+                    return state_name
+            return ""
         return json.dumps({"pointers": [[layout.WORLD_SLUG, layout.REALM_SLUG, "OPEN", True]], "issuers": 1, "realm": [D]})
 
 
@@ -692,7 +711,15 @@ class FakeServiceOperators(FakeOperators):
     def create_creator(self):
         return self._event("creator", B)
 
-    def create_tenant(self, _creator):
+    def read_creator_terms(self, _creator):
+        return self._event("read terms", {**TERMS, "document": b"Your terms.", "documentDigest": SHA,
+                                          "creatorPartyId": C, "adultStatementDigest": SHA})
+
+    def accept_creator_terms(self, _terms):
+        return self._event("accept terms", {"creatorPartyId": C, "evidenceId": D})
+
+    def create_tenant(self, _creator, party):
+        assert party == C
         return self._event("tenant", b"draft-request")
 
     def create_initial_draft(self, _request):
@@ -719,7 +746,7 @@ class FakeServiceOperators(FakeOperators):
         self.launched = operation
         return self._event("launch", {"operation": operation})
 
-    def assign_character(self, _creator, _receipt):
+    def assign_character(self):
         return self._event("assignment", {"character": "x"})
 
 
@@ -734,13 +761,20 @@ def reviewed_draft(**changes):
         for row in rows]})
 
 
+TERMS = {
+    "operatorLegalIdentity": "Example Person", "operatorIdentityVersion": 1, "publicationEvidenceReference": "file 1",
+    "noticeEvidenceReference": "file 2", "effectiveAt": "2026-01-31T00:00:00Z", "adultStatement": "I am an adult.",
+    "adultStatementPolicyReference": "policy 1", "adultStatementPolicyVersion": 1,
+}
 FULL_ORDER = [
-    "keys", "create cluster", "images", "apply ConfigMap,Secret", "apply Overlay", "patch", "migrate",
-    "start postgres", "create databases", *(f"start {name}" for name in layout.REDIS),
-    f"start {layout.ACCOUNT}", f"start {layout.GAME_DESIGN}", "creator", "tenant", "draft", "apply ConfigMap",
+    "keys", "create cluster", "images", "apply ConfigMap,Secret", "apply ConfigMap,Secret", "apply Overlay", "patch",
+    "migrate", "start postgres", "create databases", *(f"start {name}" for name in layout.REDIS), "coordination",
+    f"start {layout.ACCOUNT}", f"start {layout.GAME_DESIGN}", "signer", "creator", "read terms", "accept terms",
+    "coordination", "tenant", "draft", "apply ConfigMap",
     f"start {layout.WORLD}", f"start {layout.ENTITY}", f"start {layout.AUTOMATION}", f"start {layout.GAME_LOGIC}",
-    "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "register", "claim", "launch",
-    "assignment", "revoke", f"start {layout.GATEWAY}", f"start {layout.TCP_PROXY}", "register", "walk",
+    "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "coordination", "register",
+    "coordination", "claim", "launch", "coordination", "assignment", "revoke", f"start {layout.GATEWAY}",
+    f"start {layout.TCP_PROXY}", "coordination", "register", "coordination", "walk",
 ]
 
 
@@ -774,7 +808,13 @@ class InstallOrderTest(unittest.TestCase):
             (installer.FirstWalkInstall, "bind", self.bind),
             (installer.FirstWalkInstall, "step_keys", fake_keys),
             (installer.FirstWalkInstall, "step_cluster", lambda _t: events.append("create cluster") or {}),
-            (installer.FirstWalkInstall, "step_images", lambda _t: events.append("images") or {"driver": "d", "workloads": {}}),
+            (installer.FirstWalkInstall, "step_images", lambda _t: events.append("images") or {
+                "driver": "d", "materializer": "m", "workloads": {}}),
+            (installer, "trust_config", lambda *_: {"kind": "ConfigMap", "metadata": {"name": "trust"}}),
+            (coordination, "refresh", lambda *_: events.append("coordination") or {"bindingId": SHA, "fence": 1}),
+            (manifests, "deployments", lambda _objects: {layout.GAME_SESSION: {}}),
+            (installer, "SignerLifecycle", lambda *_a, **_k: SimpleNamespace(
+                establish=lambda: events.append("signer") or {"signer": "ACTIVE"})),
             (manifests, "pinned_overlay", lambda objects, _images: objects),
             (migration, "run_migration", migrate), (migration, "storage_pins", lambda _c: {}),
             (migration, "require_verified", lambda *_: None),
@@ -819,7 +859,11 @@ class InstallOrderTest(unittest.TestCase):
         return tool.cluster
 
     def run_tool(self, **options):
-        chosen = argparse.Namespace(accept_creator_terms=True, **options)
+        for name, content in (("operator-terms.json", json.dumps(TERMS)), ("operator-terms.txt", "Your terms.")):
+            (self.folder / name).write_text(content)
+        chosen = argparse.Namespace(**{
+            "accept_creator_terms": True, "new_launch": False, "creator_terms": self.folder / "operator-terms.json",
+            "creator_terms_document": self.folder / "operator-terms.txt", **options})
         self.tool = installer.FirstWalkInstall(self.folder, chosen, sleep=self.sleeps.append, out=lambda _line: None)
         self.tool.keys = shared_keys()
         with patch.object(installer.FirstWalkInstall, "bind", lambda tool: self.bind(tool)):
@@ -834,12 +878,12 @@ class InstallOrderTest(unittest.TestCase):
         self.run_tool()
         self.events.clear()
         tool = self.run_tool()
-        self.assertEqual(self.events, ["walk"])
+        self.assertEqual(self.events, ["coordination", "walk"])
         self.assertEqual(tool.journal.receipt("walk"), {"sessions": [False]})
 
     def test_resume_after_a_lost_reply_at_each_phase(self):
         """The same operation IDs are repeated; nothing that finished earlier runs again."""
-        for name in ("tenant", "draft", "deliver", "prepare", "commit", "publish", "launch", "assignment", "register"):
+        for name in ("creator", "accept terms", "tenant", "draft", "deliver", "prepare", "commit", "publish", "launch", "assignment", "register"):
             with self.subTest(lost=name):
                 self.setUp()
                 original = self.bind
@@ -864,8 +908,11 @@ class InstallOrderTest(unittest.TestCase):
                 self.assertEqual(self.events, FULL_ORDER[:split])
                 self.events.clear()
                 self.run_tool()
-                resumed = {"commit": "prepare"}.get(name, name)
-                self.assertEqual(self.events, FULL_ORDER[FULL_ORDER.index(resumed):])
+                resumed = {"commit": "prepare", "accept terms": "read terms"}.get(name, name)
+                start = FULL_ORDER.index(resumed)
+                # These three look at Coordination Redis again before they repeat anything.
+                self.assertEqual(self.events, FULL_ORDER[start - (1 if name in ("tenant", "assignment") else 0):]
+                                 if name != "launch" else ["coordination", *FULL_ORDER[start:]])
                 self.assertEqual({**self.tool.journal._body["operations"], **before, "artifact": None},
                                  {**self.tool.journal._body["operations"], "artifact": None})
 
@@ -887,21 +934,49 @@ class InstallOrderTest(unittest.TestCase):
         self.run_tool()
         self.assertEqual(self.events.count("create databases"), 1)
 
-    def test_lost_first_human_is_never_registered_twice(self):
+    def test_lost_launch_permission_is_a_named_stop(self):
         original = self.bind
 
         def failing(tool=None):
             fresh = self.operators is None
             result = original(tool)
             if fresh:
-                self.operators.fail_after = "creator"
+                self.operators.fail_after = "launch"
             return result
 
         self.bind = failing
+        with self.assertRaises(state.OutcomeUnknown):
+            self.run_tool()
+        lost = self.operators.launched
+        self.cluster.lost = {lost}
+        self.events.clear()
         for _ in range(2):
-            with self.assertRaises(state.OutcomeUnknown):
+            with self.assertRaisesRegex(RuntimeError, "LAUNCH_AUTHORIZATION_LOST.*--new-launch"):
                 self.run_tool()
-        self.assertEqual(self.events.count("creator"), 1)
+        self.assertEqual(self.events, ["coordination"] * 2)
+        self.run_tool(new_launch=True)
+        self.assertNotEqual(self.operators.launched, lost)
+        self.assertEqual(self.operators.claimed, self.operators.launched)
+
+    def test_terms_are_shown_and_must_be_accepted(self):
+        shown = []
+        with self.assertRaisesRegex(RuntimeError, "--accept-creator-terms"):
+            with patch.object(creator_terms, "show", lambda terms, _out: shown.append(terms["document"])):
+                self.run_tool(accept_creator_terms=False)
+        self.assertEqual(shown, [b"Your terms."])
+        self.assertNotIn("accept terms", self.events)
+        self.events.clear()
+        self.run_tool(creator_terms=None, creator_terms_document=None)
+        self.assertEqual(self.events, FULL_ORDER[FULL_ORDER.index("read terms"):])
+
+    def test_a_tenant_can_never_be_discarded(self):
+        self.run_tool()
+        with (
+            patch.object(installer, "delete_own_cluster") as delete,
+            self.assertRaisesRegex(RuntimeError, "may hold a world"),
+        ):
+            self.tool.discard()
+        delete.assert_not_called()
 
     def test_unused_claim_lapses_before_a_new_operation(self):
         original = self.bind
@@ -947,17 +1022,6 @@ class InstallOrderTest(unittest.TestCase):
 
 
 class InstallRefusalTest(unittest.TestCase):
-    def test_missing_interfaces_stop_by_name(self):
-        operators = owners.Operators(None, None, None)
-        for call in (operators.create_creator, lambda: operators.assign_character(A, b"")):
-            with self.assertRaises(state.InterfaceMissing):
-                call()
-
-    def test_consent_must_be_given(self):
-        tool = installer.FirstWalkInstall(private_temporary(self), argparse.Namespace(accept_creator_terms=False))
-        with self.assertRaisesRegex(RuntimeError, "consent"):
-            tool.step_tenant()
-
     def test_only_the_reviewed_world_is_committed(self):
         installer.require_reviewed_content(reviewed_draft())
         with self.assertRaisesRegex(RuntimeError, "not the reviewed"):
@@ -995,11 +1059,42 @@ class InstallRefusalTest(unittest.TestCase):
             return layout.CLUSTER + "\n"
 
         with self.assertRaisesRegex(RuntimeError, "already exists"):
-            clusters.create_kind_cluster(folder, "/kind", pinned, runner=runner)
+            clusters.create_kind_cluster(folder, "/kind", pinned, A, runner=runner)
         with self.assertRaisesRegex(RuntimeError, "pinned"):
-            clusters.create_kind_cluster(folder, "/kind", "kindest/node:latest", runner=runner)
+            clusters.create_kind_cluster(folder, "/kind", "kindest/node:latest", A, runner=runner)
         self.assertEqual(calls, [["/kind", "get", "clusters"]])
 
+    def test_only_this_folders_own_cluster_is_deleted(self):
+        folder, calls = private_temporary(self), []
+        nodes = [""]
+
+        def runner(argv, *_args, **_kwargs):
+            calls.append([str(value) for value in argv])
+            return nodes[0] if "ps" in argv else ""
+
+        clusters.create_kind_cluster(folder, "/kind", installer.pinned_node_image(), A, runner=lambda argv, *_a, **_k: (
+            (folder / "kubeconfig").touch() if "create" in argv else None) or "other\n")
+        node = {"Id": "1" * 64, "Config": {"Labels": {"io.x-k8s.kind.cluster": layout.CLUSTER}}, "Mounts": [
+            {"Type": "bind", "Source": str(folder / "owner"), "Destination": layout.NODE_OWNER, "RW": False}]}
+
+        def delete(marker=A, created=None, **changes):
+            return clusters.delete_own_cluster(
+                folder, "/kind", marker, created=created, runner=runner, container=lambda _n: {**node, **changes})
+
+        self.assertFalse(delete())
+        nodes[0] = "1" * 64 + "\n"
+        foreign = [{**node["Mounts"][0], "Source": "/another/owner"}]
+        for changes in ({"marker": B}, {"created": "2" * 64}, {"Mounts": []}, {"Mounts": foreign}, {"Id": "2" * 64}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "nothing was deleted"):
+                delete(**changes)
+        nodes[0] += "2" * 64 + "\n"
+        with self.assertRaisesRegex(RuntimeError, "nothing was deleted"):
+            delete()
+        self.assertFalse([call for call in calls if "delete" in call])
+        nodes[0] = "1" * 64 + "\n"
+        self.assertTrue(delete(created="1" * 64))
+        self.assertEqual(calls[-1], ["/kind", "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig",
+                                     str(folder / "kubeconfig")])
 
     def test_images_must_come_from_this_clean_checkout(self):
         head, answers = "f" * 40, {}
@@ -1018,7 +1113,9 @@ class InstallRefusalTest(unittest.TestCase):
             answers["inspect"] = head
             receipt = tool.step_images()
             self.assertEqual(set(receipt["workloads"]), {*layout.SERVICES, *layout.BACKING})
-            self.assertEqual(len({receipt["workloads"][name] for name in layout.REDIS}), 1)
+            # Account's sign-in limits need another exact Redis version than Coordination.
+            self.assertEqual(len({receipt["workloads"][name] for name in layout.REDIS}), 2)
+            self.assertEqual(receipt["workloads"]["redis-coord"], receipt["workloads"]["redis-coord-replica"])
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):
                 tool.step_images()
@@ -1034,7 +1131,8 @@ class ScriptedWorld:
             self.lines.append(line.split()[0] if line.startswith("LOGIN") else line)
             if line.startswith("MOVE") and not self.stuck:
                 self.room = layout.FAR_ROOM if line.endswith("EAST") else layout.START_ROOM
-            return f"{expected[0]}\n{self.room}\n"
+            return (f"{expected[0]}\n\x1b[1mRoom: {self.room} (ID: 7)\x1b[0m\r\n"
+                    f"Long: Between the {layout.START_ROOM} and the {layout.FAR_ROOM}.\r\n")
 
         yield proof.Player(name, send)
 
@@ -1042,7 +1140,8 @@ class ScriptedWorld:
         return self.player("telnet")
 
     def websocket(self, *_args):
-        return self.player("websocket")
+        self.lines.append("PUBLIC SOCKET")
+        return {"transport": "websocket", "refused": "CONNECT_TOKEN_MISSING"}
 
 
 class WalkingProofTest(unittest.TestCase):
@@ -1053,9 +1152,10 @@ class WalkingProofTest(unittest.TestCase):
     def test_telnet_then_websocket_then_restart(self):
         world, restarts = ScriptedWorld(), []
         sessions = self.walk(world, lambda: restarts.append(len(world.lines)))
-        self.assertEqual([row["transport"] for row in sessions], ["telnet", "websocket", "telnet", "websocket"])
+        self.assertEqual([row["transport"] for row in sessions], ["telnet", "websocket", "telnet"])
         self.assertEqual(sessions[0]["rooms"], [layout.START_ROOM, layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
-        self.assertEqual(sessions[1]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
+        self.assertEqual(world.lines.count("LOGIN"), 2)
+        self.assertEqual(world.lines[-1], "LOGOUT")
         self.assertEqual(world.lines[:8], [
             "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "PLAY school-and-forest", "LOOK",
             "MOVE EAST", "LOOK"])

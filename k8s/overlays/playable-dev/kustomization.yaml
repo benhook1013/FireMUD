@@ -11,6 +11,12 @@ resources:
   - storage.yaml
   - backing.yaml
   - network-policy.yaml
+  - account-access.yaml
+
+configMapGenerator:
+  - name: playable-dev-protected-files
+    files: [protected-files.sh]
+    options: {disableNameSuffixHash: true}
 
 patches:
   - path: service-inputs.yaml
@@ -24,6 +30,7 @@ patches:
       - {op: add, path: /spec/template/spec/enableServiceLinks, value: false}
       - {op: replace, path: /spec/template/spec/containers/0/imagePullPolicy, value: Never}
       - {op: replace, path: /spec/template/spec/containers/0/resources/limits, value: {cpu: "2", memory: 1Gi}}
+      - {op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/path, value: /actuator/health/firstWalk}
       - {op: test, path: /spec/template/spec/containers/1/name, value: fluent-bit}
       - {op: remove, path: /spec/template/spec/containers/1}
   - target: {group: apps, version: v1, kind: Deployment, name: "(account|automation-scripting|entity-management|game-design|game-logic|game-session|world-management|tcp-proxy)-service|spring-cloud-gateway"}
@@ -38,6 +45,10 @@ patches:
             volumes:
               - {name: varlog, $patch: delete}
               - {name: containers, $patch: delete}
+  # Account must be reachable before its first signer exists; the tool waits for firstWalk by itself.
+  - target: {group: apps, version: v1, kind: Deployment, name: account-service}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/containers/0/readinessProbe/httpGet/path, value: /actuator/health/readiness}
   - patch: |-
       apiVersion: v1
       kind: ConfigMap
@@ -51,7 +62,11 @@ patches:
         FIREMUD_REDIS_USE_SSL: "true"
         FIREMUD_REDIS_COORD_PORT: "6380"
         FIREMUD_REDIS_CACHE_PORT: "6380"
-        JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStore=/run/firemud/redis-trust/truststore.p12 -Djavax.net.ssl.trustStoreType=PKCS12
+        # No service shares an HMAC key here: each process makes its own.
+        FIREMUD_AUTH_JWT_PROCESS_LOCAL: "true"
+        FIREMUD_AUTH_JWT_SECRET_PATH: null
+        # The probe path /actuator/health/firstWalk answers 404 without this.
+        MANAGEMENT_ENDPOINT_HEALTH_SHOWCOMPONENTS: always
         FIREMUD_POSTGRES_DB: null
         OTEL_ENDPOINT: null
         FLUENT_ELASTICSEARCH_HOST: null

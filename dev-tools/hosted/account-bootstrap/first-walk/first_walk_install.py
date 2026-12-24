@@ -8,16 +8,26 @@ import sys
 import time
 from pathlib import Path
 
+import first_walk_coordination as coordination
 import first_walk_layout as layout
 import first_walk_manifests as manifests
 import first_walk_migration as migration
 import first_walk_operators as owners
+import first_walk_terms as creator_terms
 from first_walk_attestor import require_no_fixture_owner, serve_initial_account
-from first_walk_cluster import FirstWalkCluster, _container, create_kind_cluster, require_owner_uid
-from first_walk_keys import InstallKeys
+from first_walk_cluster import (
+    FirstWalkCluster,
+    _container,
+    create_kind_cluster,
+    delete_own_cluster,
+    require_owner_uid,
+    wait_until,
+)
+from first_walk_keys import InstallKeys, lifecycle_objects
 from first_walk_proof import walking_proof
 from first_walk_registration import Registration, observe
-from first_walk_state import InterfaceMissing, Journal, OutcomeUnknown, install_lock, private_folder
+from first_walk_signer import SignerLifecycle, trust_config
+from first_walk_state import Journal, OutcomeUnknown, install_lock, private_folder
 from first_walk_wire import decode_initial_draft_receipt, digest, launch_request, target_descriptor
 from kind_coordination_tls import REDIS_IMAGE
 from kind_native_backing import require, run
@@ -26,16 +36,20 @@ from run_installed_smoke import local_backing_image, pinned_postgres_source, run
 
 _REPOSITORY = "docker.io/library/firemud-playable-dev"
 _SOURCE_LABEL = "net.firedevops.firemud.play.source"  # Written by play-proof.sh build.
+# Account's sign-in limit script accepts exactly this Redis version. Coordination keeps its own.
+_CACHE_IMAGE = "redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3"
 _AUTHORING = (layout.ACCOUNT, layout.GAME_DESIGN)
 _TARGET_OWNERS = (layout.WORLD, layout.ENTITY, layout.AUTOMATION, layout.GAME_LOGIC)
 _HOLD_SECONDS = 35  # Account's 30-second hold plus the two clocks' difference.
 STEPS = (
-    "keys", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
-    "account-and-design", "creator", "tenant", "draft", "target", "owners", "deliver", "commit", "publish",
+    "keys", "terms", "cluster", "images", "manifests", "backing", "migration", "databases", "coordination",
+    "account-and-design", "signer", "creator", "creator-terms", "tenant", "draft", "target", "owners", "deliver",
+    "commit", "publish",
     "game-session", "register", "launch", "issuer", "assignment", "ingress", "walk",
 )
 # A started step of these cannot be repeated. Its own read-back decides, or the tool stops.
-_ONCE = {"keys", "cluster", "migration", "databases", "creator"}
+_ONCE = {"keys", "cluster", "migration", "databases"}
+_LOCAL = {"keys", "terms", "cluster"}  # These run before there is a cluster to bind to.
 
 
 class FirstWalkInstall:
@@ -61,6 +75,7 @@ class FirstWalkInstall:
 
     def ensure_registered(self):
         """Keep the active registration only if a fresh observation gives exactly the same artifact."""
+        self.refresh_coordination()
         installation = self.journal.operation("installation")
         latest = self.operators.read_registration()
         artifact, wanted = observe(self.bind(), self.keys, self.base_config, installation_id=installation,
@@ -72,12 +87,16 @@ class FirstWalkInstall:
                                            artifact_id=self.journal.replace_operation("artifact"))
         return self.registration.register(artifact, wanted)
 
+    def refresh_coordination(self):
+        """After a Redis restart Account may rely on it again only through a newer binding."""
+        return coordination.refresh(self.bind(), self.keys, wait_until)
+
     # The resumable run
 
     def install(self, last="walk"):
         require(last in STEPS, "Unknown step")
         for name in STEPS[:STEPS.index(last) + 1]:
-            if name not in ("keys", "cluster") and self.cluster is None:
+            if name not in _LOCAL and self.cluster is None:
                 self.bind()
             if self.journal.state(name) == "DONE" and name != "walk":
                 self._out(f"{name}: already done")
@@ -104,15 +123,20 @@ class FirstWalkInstall:
                 pass
         raise OutcomeUnknown(
             f"Step {name} was cut off and cannot be proven complete. Nothing was repeated. "
-            "See README, When a step was cut off")
+            "Start over with the discard command; see README, When a step was cut off")
 
     def step_keys(self):
         require_owner_uid()
         self.keys.generate()
         return {"complete": True}
 
+    def step_terms(self):
+        """The operator's own wording, checked before anything exists."""
+        return creator_terms.retain(self.folder, self.options, self.journal.operation)
+
     def step_cluster(self):
-        create_kind_cluster(self.folder, self.options.kind, pinned_node_image(), runner=self._runner)
+        create_kind_cluster(self.folder, self.options.kind, pinned_node_image(),
+                            self.journal.operation("cluster-marker"), runner=self._runner)
         kube = ["kubectl", "--kubeconfig", str(self.folder / "kubeconfig"), "--context", f"kind-{layout.CLUSTER}"]
         self._runner([*kube, "create", "namespace", layout.NAMESPACE], None)
 
@@ -136,29 +160,40 @@ class FirstWalkInstall:
         dirty = self._runner(["git", "-C", str(layout.REPO), "status", "--porcelain", "--untracked-files=no"], None)
         require(not dirty.strip(), "The checkout has uncommitted changes, so its images have no exact source")
         local = {name: runtime_image_tag(head, name) for name in layout.SERVICES}
-        for reference in (*local.values(), f"firemud-game-session-migration-driver:{head}"):
+        local["driver"] = f"firemud-game-session-migration-driver:{head}"
+        local["materializer"] = f"firemud-{layout.MATERIALIZER}:{head}"
+        for reference in local.values():
             label = self._runner(["docker", "--host", "unix:///var/run/docker.sock", "image", "inspect", reference,
                                   "--format", f'{{{{index .Config.Labels "{_SOURCE_LABEL}"}}}}'], None).strip()
             require(label == head, f"{reference} was not built from this checkout")
         compose = (layout.REPO / "docker/docker-compose.yml").read_text(encoding="utf-8")
-        for name, source in (("postgres", pinned_postgres_source(compose)), ("redis", REDIS_IMAGE)):
+        for name, source in (("postgres", pinned_postgres_source(compose)), ("redis", REDIS_IMAGE),
+                             ("redis-cache", _CACHE_IMAGE)):
             local[name] = f"firemud-playable-dev-{name}:{head}"
             local_backing_image(source, local[name])
-        local["driver"] = f"firemud-game-session-migration-driver:{head}"
         pinned = {
             name: install_smoke_image(self.cluster.scope, reference, head, repository=_REPOSITORY)["runtimeRef"]
             for name, reference in local.items()
         }
         redis = pinned.pop("redis")
-        return {"head": head, "driver": pinned.pop("driver"), "workloads": {**pinned, **dict.fromkeys(layout.REDIS, redis)}}
+        return {"head": head, "driver": pinned.pop("driver"), "materializer": pinned.pop("materializer"),
+                "workloads": {**dict.fromkeys(layout.REDIS, redis), **pinned}}
 
     def _overlay(self):
         return manifests.pinned_overlay(self.cluster.render_overlay(), self.journal.receipt("images")["workloads"])
 
     def step_manifests(self):
         """Secrets and configuration first, then every workload at zero replicas."""
+        serving_ca = self.cluster.get("configmap", "kube-root-ca.crt")["data"]["ca.crt"]
         self.cluster.apply([
-            manifests.scope_config(self.cluster), *self.keys.public_config(), *self.keys.secrets(self.base_config)])
+            manifests.scope_config(self.cluster), *self.keys.public_config(), *self.keys.secrets(self.base_config),
+            trust_config(self.cluster, self.keys, serving_ca),
+            creator_terms.configuration(self.folder, self.journal.receipt("terms"), self.cluster,
+                                        self.journal.operation)])
+        # From here on only the materializer writes the signer Secret, and only Account the public keys.
+        missing = [row for row in lifecycle_objects() if self.cluster.find(row["kind"], row["metadata"]["name"]) is None]
+        if missing:
+            self.cluster.apply(missing)
         self.cluster.apply(self._overlay())
         world = self.cluster.get("deployment", layout.WORLD)
         self.cluster.change("patch", "deployment", layout.WORLD, "--type=strategic", "--patch-file=/dev/stdin",
@@ -187,11 +222,17 @@ class FirstWalkInstall:
     def step_coordination(self):
         """Start Redis with its final Secret; the migration's login no longer exists."""
         self.cluster.start(*layout.REDIS)
-        return {"storage": migration.storage_pins(self.cluster)}
+        return {"storage": migration.storage_pins(self.cluster), **self.refresh_coordination()}
 
     def step_account_and_design(self):
         self.cluster.start(*_AUTHORING)
         return {"started": list(_AUTHORING)}
+
+    def step_signer(self):
+        game_session = manifests.deployments(self._overlay())[layout.GAME_SESSION]
+        return SignerLifecycle(
+            self.cluster, self.keys, owners.call, image=self.journal.receipt("images")["materializer"],
+            game_session=game_session, sleep=self._sleep, out=self._out).establish()
 
     def step_creator(self):
         return {"accountId": self.operators.create_creator()}
@@ -199,10 +240,20 @@ class FirstWalkInstall:
     def _creator(self):
         return self.journal.receipt("creator")["accountId"]
 
-    def step_tenant(self):
+    def step_creator_terms(self):
+        """Show what Account installed, then record the person's own answer."""
+        terms = self.operators.read_creator_terms(self._creator())
+        require(digest(terms["document"]) == self.journal.receipt("terms")["document"],
+                "Account shows another document than the one you gave")
+        creator_terms.show(terms, self._out)
         require(self.options.accept_creator_terms,
-                "Creating the tenant records your consent as its creator; repeat with --accept-creator-terms")
-        return {"draftRequest": self.operators.create_tenant(self._creator()).hex()}
+                "Read the terms above. If you accept them and the statement is true, repeat with --accept-creator-terms")
+        return self.operators.accept_creator_terms(terms)
+
+    def step_tenant(self):
+        self.refresh_coordination()
+        party = self.journal.receipt("creator-terms")["creatorPartyId"]
+        return {"draftRequest": self.operators.create_tenant(self._creator(), party).hex()}
 
     def step_draft(self):
         raw = self.operators.create_initial_draft(bytes.fromhex(self.journal.receipt("tenant")["draftRequest"]))
@@ -256,13 +307,19 @@ class FirstWalkInstall:
         """One claim, then the launch by operation ID alone. A used ID is only ever repeated."""
         self.ensure_registered()
         operation = self.journal.operation("launch")
-        if not owners.launch_attempted(self.cluster, operation):
+        if owners.launch_state(self.cluster, operation) == "LOST":
+            require(self.options.new_launch,
+                    "LAUNCH_AUTHORIZATION_LOST: Game Session recorded the launch, but Account's one-time permission for "
+                    "it never arrived and its five minutes are over. That launch can never run and nothing was started. "
+                    "Repeat the command once with --new-launch to use a new permission")
+            operation = self.journal.replace_operation("launch")
+        if owners.launch_state(self.cluster, operation) == "UNUSED":
             if self.journal.operation("launch-claimed") == operation:
                 # An earlier claim was cut off. Wait until its hold is over, then look once more.
                 self._sleep(_HOLD_SECONDS)
-                if not owners.launch_attempted(self.cluster, operation):
+                if owners.launch_state(self.cluster, operation) == "UNUSED":
                     operation = self.journal.replace_operation("launch")
-            if not owners.launch_attempted(self.cluster, operation):
+            if owners.launch_state(self.cluster, operation) == "UNUSED":
                 request = launch_request(operation, decode_initial_draft_receipt(self._receipt()),
                                          self.journal.receipt("publish"))
                 self.journal.set_operation("launch-claimed", operation)
@@ -288,7 +345,7 @@ SELECT json_build_object(
 
     def step_assignment(self):
         self.ensure_registered()
-        return self.operators.assign_character(self._creator(), self._receipt())
+        return self.operators.assign_character()
 
     def step_ingress(self):
         """Starting anything revokes, so the installation is observed and registered again afterwards."""
@@ -313,10 +370,40 @@ SELECT json_build_object(
         self.cluster.stop(*reversed(layout.INGRESS))
         self.cluster.stop(layout.GAME_SESSION, *_TARGET_OWNERS, *_AUTHORING)
         self.cluster.start(*_AUTHORING)
+        self._require_listeners(layout.ACCOUNT)
         self.cluster.start(*_TARGET_OWNERS)
         self.cluster.start(layout.GAME_SESSION)
         self.cluster.start(*layout.INGRESS)
         return self.ensure_registered()
+
+    def _require_listeners(self, service):
+        wait_until(lambda: self.cluster.first_walk_up(service), 300, f"{service}'s private listeners")
+
+    def reregister(self):
+        """After a PC restart every process is new. Storage first, then the services, then World's registration."""
+        self.bind()
+        require(self.journal.state("register") == "DONE", "Nothing was registered yet; run install again")
+
+        def ready(names):
+            for name in names:
+                self.cluster.read("rollout", "status", f"deployment/{name}", "--timeout=600s", timeout=615)
+
+        ready(layout.BACKING)
+        self.refresh_coordination()
+        ready(layout.DATABASES)
+        self._require_listeners(layout.ACCOUNT)
+        return self.ensure_registered()
+
+    def discard(self):
+        """Give up an installation that has no world yet. Only this folder's own cluster is ever deleted."""
+        require(self.journal.state("tenant") is None,
+                "This installation has a tenant, so its cluster may hold a world; nothing was deleted")
+        require(self.options.kind, "Give the kind program with --kind")
+        created = self.journal.receipt("cluster")["containerId"] if self.journal.state("cluster") == "DONE" else None
+        deleted = delete_own_cluster(self.folder, self.options.kind, self.journal.operation("cluster-marker"),
+                                     created=created, runner=self._runner)
+        self._out(("The cluster was deleted. " if deleted else "There was no cluster. ")
+                  + "Start again with a new, empty folder; this one holds only keys of the discarded installation")
 
     def status(self):
         for name in STEPS:
@@ -373,11 +460,15 @@ def pinned_node_image():
 
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("install", "walk", "restart-services", "reregister", "status"))
+    parser.add_argument("command", choices=(
+        "install", "walk", "restart-services", "reregister", "status", "discard"))
     parser.add_argument("--folder", type=Path, required=True, help="owner-only folder outside every checkout")
-    parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run)")
+    parser.add_argument("--kind", type=Path, help="absolute path of the kind program (first run, discard)")
+    parser.add_argument("--creator-terms", type=Path, help="your creator terms facts, a JSON file (first run)")
+    parser.add_argument("--creator-terms-document", type=Path, help="the exact terms text to show (first run)")
     parser.add_argument("--until", choices=STEPS, default="walk", help="stop after this step")
-    parser.add_argument("--accept-creator-terms", action="store_true", help="consent as the tenant's creator")
+    parser.add_argument("--accept-creator-terms", action="store_true", help="accept the shown terms as the creator")
+    parser.add_argument("--new-launch", action="store_true", help="only after LAUNCH_AUTHORIZATION_LOST")
     return parser.parse_args(argv)
 
 
@@ -398,10 +489,11 @@ def main(argv=None):
             elif options.command == "restart-services":
                 require(tool.journal.state("ingress") == "DONE", "Finish the installation first")
                 tool.restart_services()
+            elif options.command == "discard":
+                tool.discard()
             else:
-                tool.bind()
-                tool.ensure_registered()
-    except (InterfaceMissing, OutcomeUnknown, RuntimeError, ValueError, subprocess.SubprocessError, OSError) as failure:
+                tool.reregister()
+    except (OutcomeUnknown, RuntimeError, ValueError, subprocess.SubprocessError, OSError) as failure:
         # Never the command or its output: only what this tool itself wrote.
         text = str(failure) if isinstance(failure, (RuntimeError, ValueError)) else type(failure).__name__
         print(f"Stopped: {text}", file=sys.stderr)

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import first_walk_layout as layout
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from first_walk_registration import RedisReader, installed_scripts
+from first_walk_registration import ISSUER_LAYOUT, RedisReader, installed_scripts
 from first_walk_wire import canonical, digest, exact_uuid
 from kind_coordination_tls import REPLICA_HOST
 from kind_initial_account_barrier_attestor import InstalledInitialAccountAttestor
@@ -25,6 +25,15 @@ _LIVE = "checked-live-against-world-registration"
 _STABLE = ("nodeUid", "pvUid", "pvcUid", "redisBuildId", "redisVersion")
 
 
+def storage_digest(namespace_uid, members, *, issuer_layout=ISSUER_LAYOUT, scripts=None):
+    """The stable name of this Coordination storage. It survives restarts, not other volumes or versions."""
+    return digest(canonical({
+        "schema": "firemud-first-walk-storage-incarnation/v1", "namespaceUid": namespace_uid,
+        "layout": issuer_layout, **(scripts or installed_scripts()),
+        **{member["role"]: {field: member[field] for field in _STABLE} for member in members},
+    }))
+
+
 def binding_of(cohort):
     """The same values Game Session derives from the registered cohort."""
     primary, replica = cohort["redis"]["redis-coord"], cohort["redis"][REPLICA_HOST]
@@ -32,11 +41,8 @@ def binding_of(cohort):
     scripts = {name: cohort[name] for name in ("installedScript", "installedInitialScript")}
     return {
         "attestorBinding": "firemud-playable-dev-initial-account:" + namespace_uid,
-        "acceptedAttestationDigest": digest(canonical({
-            "schema": "firemud-first-walk-storage-incarnation/v1", "namespaceUid": namespace_uid,
-            "layout": cohort["layout"], **scripts,
-            **{member["role"]: {field: member[field] for field in _STABLE} for member in (primary, replica)},
-        })),
+        "acceptedAttestationDigest": storage_digest(
+            namespace_uid, (primary, replica), issuer_layout=cohort["layout"], scripts=scripts),
         "targetDeploymentEvidence": {
             "deploymentIdentity": namespace_uid + "/redis-coord",
             "deploymentGeneration": _LIVE,

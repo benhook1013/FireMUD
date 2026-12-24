@@ -8,20 +8,28 @@ import json
 from uuid import uuid4
 
 import first_walk_layout as layout
-from first_walk_state import InterfaceMissing, OutcomeUnknown
+from first_walk_state import OutcomeUnknown
 from first_walk_wire import digest, exact_uuid, fields, message
 from kind_native_backing import require
 
 _ACCOUNT = "account.v1.DevHumanAuthoringOperatorService"
 _WORLD = "world_management.v1.WorldFirstWalkInstallationOperatorService"
 _LAUNCH = "game_session.v1.FirstWalkLaunchOperatorService"
+_ASSIGNMENT = "game_session.v1.OrdinaryDevAssignmentOperatorService"
 # Only these prove that the owner refused before it changed anything.
 _REFUSED = {"INVALID_ARGUMENT", "UNAUTHENTICATED", "PERMISSION_DENIED", "UNIMPLEMENTED"}
 _REGISTRATION = {1: ("revision", int), 2: ("digest", str), 3: ("clusterUid", str), 4: ("namespaceUid", str),
                  5: ("generation", str)}
 _STATE = {1: ("present", int), 2: ("registration", _REGISTRATION), 3: ("revoked", int), 4: ("artifact", bytes)}
+_TERMS = {2: ("accountId", str), 3: ("creatorPartyId", str), 4: ("termsVersionId", str), 5: ("documentDigest", str),
+          6: ("document", bytes), 7: ("operatorLegalIdentity", str), 8: ("operatorIdentityVersion", int),
+          9: ("adultStatement", str), 10: ("adultStatementDigest", str)}
 CREATOR_EMAIL = "creator@playable-dev.invalid"
 CREATOR_NAME = "firstwalkcreator"
+
+
+class NotApplied(OutcomeUnknown):
+    """FAILED_PRECONDITION. Only a method that defines it as a final refusal may treat it as one."""
 
 
 class Refused(RuntimeError):
@@ -32,12 +40,12 @@ class Refused(RuntimeError):
         self.code = code
 
 
-def call(port, keys, method, request, *, timeout):
+def call(port, keys, method, request, *, timeout, identity="operator"):
     """One unary call. gRPC's own transparent retries are off, so one call is one request."""
     import grpc
 
     credentials = grpc.ssl_channel_credentials(
-        keys.read("workload-ca/ca.crt"), keys.read("operator/tls.key"), keys.read("operator/tls.crt"))
+        keys.read("workload-ca/ca.crt"), keys.read(f"{identity}/tls.key"), keys.read(f"{identity}/tls.crt"))
     options = (("grpc.enable_retries", 0), ("grpc.enable_http_proxy", 0),
                ("grpc.max_receive_message_length", 4 * 1024 * 1024))
     with grpc.secure_channel(f"localhost:{port}", credentials, options=options) as channel:
@@ -53,6 +61,8 @@ def call(port, keys, method, request, *, timeout):
         # The owner's text is not printed: it is not ours to vouch for.
         if code in _REFUSED:
             raise Refused(method, code)
+        if code == "FAILED_PRECONDITION":
+            raise NotApplied(f"{method} was refused in the owner's present state")
         raise OutcomeUnknown(f"{method} ended with {code}; nothing was repeated")
 
 
@@ -63,8 +73,8 @@ class Operators:
         self.journal = journal
         self._send = send
 
-    def _call(self, service, method, request, *, timeout=60):
-        with self.cluster.forward(service, layout.OPERATOR_PORTS[service]) as forward:
+    def _call(self, service, method, request, *, timeout=60, port=None):
+        with self.cluster.forward(service, port or layout.OPERATOR_PORTS[service]) as forward:
             return self._send(forward.port, self.keys, method, request, timeout=timeout)
 
     # World: the installation registration
@@ -94,10 +104,14 @@ class Operators:
     # Account: the human creator's phases
 
     def create_creator(self):
-        """TODO(auth/startup): Account has no private operation for its first human yet."""
-        raise InterfaceMissing(
-            "Account's operator listener needs one operation that registers the first human "
-            "(username, email, password) and returns the account ID; see README, Missing interfaces")
+        """Account's own registration. The same operation ID with the same details is its exact retry."""
+        operation = self.journal.operation("creator")
+        answer = fields(self._call(layout.ACCOUNT, f"{_ACCOUNT}/RegisterFirstHuman", message(
+            (1, 1), (2, operation), (3, CREATOR_NAME), (4, CREATOR_EMAIL), (5, self.keys.password("creator")))),
+            {1: ("schemaVersion", int), 2: ("operation", str), 3: ("accountId", str)})
+        require(answer["schemaVersion"] == 1 and answer["operation"] == operation,
+                "Account answered another registration")
+        return exact_uuid(answer["accountId"])
 
     def _primary(self):
         """A new sign-in for each call. The owner issues its own short credential and keeps it."""
@@ -110,7 +124,26 @@ class Operators:
         require(answer.pop("schemaVersion", None) == 1, "Account answered in another format")
         return answer
 
-    def create_tenant(self, creator_account_id):
+    def read_creator_terms(self, creator_account_id):
+        """The exact text and statements Account asks this creator to accept."""
+        terms = self._phase("ReadCreatorTerms", reply=_TERMS)
+        require(terms["accountId"] == creator_account_id and digest(terms["document"]) == terms["documentDigest"],
+                "Account showed another creator's terms")
+        return terms
+
+    def accept_creator_terms(self, terms):
+        """Every shown value goes back, so an answer to an older text is refused."""
+        request = self.journal.operation("creator-terms-acceptance")
+        answer = self._phase(
+            "AcceptCreatorTerms", (3, request), (4, terms["creatorPartyId"]), (5, terms["termsVersionId"]),
+            (6, terms["documentDigest"]), (7, terms["operatorLegalIdentity"]), (8, terms["operatorIdentityVersion"]),
+            (9, terms["adultStatementDigest"]), (10, True), (11, True),
+            reply={2: ("request", str), 3: ("evidenceId", str), 4: ("creatorPartyId", str)})
+        require(answer["request"] == request and answer["creatorPartyId"] == terms["creatorPartyId"],
+                "Account recorded another acceptance")
+        return {"creatorPartyId": exact_uuid(answer["creatorPartyId"]), "evidenceId": answer["evidenceId"]}
+
+    def create_tenant(self, creator_account_id, creator_party_id):
         operation = self.journal.operation
         creation = operation("tenant-creation")
         answer = self._phase(
@@ -118,7 +151,7 @@ class Operators:
             (3, self.keys.password("creator")), (4, operation("tenant-request")), (5, creation),
             (6, operation("tenant-game-design-request")), (7, operation("tenant-policy")),
             (8, operation("tenant-reauthentication")), (9, exact_uuid(creator_account_id)),
-            (10, layout.TENANT_SLUG), (11, layout.WORLD_NAME), (13, operation("tenant-creator-party")),
+            (10, layout.TENANT_SLUG), (11, layout.WORLD_NAME), (13, exact_uuid(creator_party_id)),
             (14, operation("tenant-consent")), (15, 1), (16, True),
             (17, operation("draft-operator")), (18, operation("draft-target")), (19, "First walk"),
             (20, operation("draft-source-registration")), (21, layout.TENANT_SLUG), (22, layout.WORLD_SLUG),
@@ -188,19 +221,55 @@ class Operators:
         return {"operation": operation, "receiptDigest": answer["receiptDigest"],
                 "issuerAnchorDigest": answer["issuerAnchorDigest"], "issuerLiveEpoch": answer["issuerLiveEpoch"]}
 
-    def assign_character(self, creator_account_id, receipt):
-        """TODO(auth): nothing on the operator listeners assigns the preseeded character yet."""
-        raise InterfaceMissing(
-            "Account and Game Session need one operator operation that assigns the preseeded character; "
-            "see README, Missing interfaces")
+    # The preseeded character: Account holds the human's order, Game Session carries it out
+
+    def assign_character(self):
+        operation = self.journal.operation("assignment")
+        try:
+            found = self._assignment("ReadPreseededReceipt", message((1, 1), (2, operation)))
+        except OutcomeUnknown:
+            # Nothing is settled yet. Repeating the order never renews or duplicates it.
+            found = self._assignment("AssignPreseeded", message(
+                (1, 1), (2, operation), (3, layout.CHARACTER_CHOICE), (4, CREATOR_EMAIL),
+                (5, self.keys.password("creator"))))
+        if found["outcome"] != "COMMITTED":
+            require(found["outcome"] == "HELD", f"Account ended the assignment as {found['outcome']}")
+            done = fields(self._call(
+                layout.GAME_SESSION, f"{_ASSIGNMENT}/AssignPreseededOperation", message((1, 1), (2, operation)),
+                timeout=120, port=layout.ASSIGNMENT_OPERATOR_PORT,
+            ), {1: ("schemaVersion", int), 2: ("operation", str), 3: ("receipt", bytes), 4: ("receiptDigest", str)})
+            found = self._assignment("ReadPreseededReceipt", message((1, 1), (2, operation)))
+            require(done["operation"] == operation and done["receiptDigest"] == found.get("receiptDigest")
+                    and found["outcome"] == "COMMITTED", "Account and Game Session disagree about the assignment")
+        return {"operation": operation, "receiptDigest": found["receiptDigest"]}
+
+    def _assignment(self, method, request):
+        try:
+            answer = fields(self._call(layout.ACCOUNT, f"{_ACCOUNT}/{method}", request, timeout=120), {
+                1: ("schemaVersion", int), 2: ("operation", str), 3: ("outcome", str), 4: ("receipt", bytes),
+                5: ("receiptDigest", str)})
+        except NotApplied:
+            if method != "AssignPreseeded":
+                raise
+            self.journal.replace_operation("assignment")
+            raise RuntimeError("The character was not assigned, and that order never will be. "
+                               "Run the same command again: it uses a new operation") from None
+        require(answer["schemaVersion"] == 1 and answer["operation"] == self.journal.operation("assignment"),
+                "Account answered another assignment")
+        return answer
 
 
-def launch_attempted(cluster, operation):
-    """Game Session writes this row before it redeems anything, so no row means never used."""
-    found = cluster.sql("game_session_service", (
-        "SELECT count(*) FROM game_session_start_session_operator_attempt "
-        f"WHERE control_plane_request_id='first-walk-launch-{exact_uuid(operation)}';"))
-    return found != "0"
+def launch_state(cluster, operation):
+    """Game Session writes its row before it redeems anything, so no row means never used.
+
+    A row without Account's redemption can launch nothing once its lease is over: that is LOST.
+    """
+    return cluster.sql("game_session_service", (
+        "SELECT CASE WHEN account_redemption_projection IS NOT NULL THEN 'REDEEMED' "
+        "WHEN lease_expires_at > clock_timestamp() THEN 'PENDING' ELSE 'LOST' END "
+        "FROM game_session_start_session_operator_attempt "
+        f"WHERE target_namespace='{layout.NAMESPACE}' "
+        f"AND control_plane_request_id='first-walk-launch-{exact_uuid(operation)}';")) or "UNUSED"
 
 
 def read_published_release(cluster, initial, commit_operation):
