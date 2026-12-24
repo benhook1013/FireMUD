@@ -1,5 +1,6 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
+import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
@@ -29,6 +30,9 @@ public final class WorldOriginalStartSessionProtectedActivationService {
   }
 
   /** Explicit ordinary owner composition; settlement remains Account-owned. */
+  @SuppressFBWarnings(
+      value = "EI_EXPOSE_REP2",
+      justification = "The injected settlement client is a shared collaborator, never exposed.")
   public WorldOriginalStartSessionProtectedActivationService(
       WorldCanonicalInstanceActivationRepository activationRepository,
       WorldCanonicalInstanceActivationService activationService,

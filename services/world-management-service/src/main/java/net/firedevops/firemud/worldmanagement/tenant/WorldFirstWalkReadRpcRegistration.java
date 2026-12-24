@@ -1,6 +1,5 @@
 package net.firedevops.firemud.worldmanagement.tenant;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Server;
 import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
@@ -131,9 +130,6 @@ public final class WorldFirstWalkReadRpcRegistration {
     }
   }
 
-  @SuppressFBWarnings(
-      value = "REC_CATCH_EXCEPTION",
-      justification = "Every owner failure must become a closed gRPC refusal.")
   private static <T> void answer(StreamObserver<T> observer, Supplier<T> read) {
     final T response;
     try {

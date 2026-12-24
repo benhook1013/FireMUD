@@ -80,9 +80,8 @@ public final class OrdinaryDevLaunchOwner {
 
   /** Game Session's own owners and local services. */
   @SuppressFBWarnings(
-      value = {"EI_EXPOSE_REP", "EI_EXPOSE_REP2"},
-      justification =
-          "The carried owners are shared services; the launch owner uses these instances.")
+      value = "EI_EXPOSE_REP",
+      justification = "The carried owners are shared services, used as given.")
   public record Repositories(
       OrdinaryFirstWalkLaunchRepository launches,
       GameSessionStartSessionOperatorAttemptRepository attempts,
@@ -98,9 +97,8 @@ public final class OrdinaryDevLaunchOwner {
 
   /** Pinned clients of the other owners. */
   @SuppressFBWarnings(
-      value = {"EI_EXPOSE_REP", "EI_EXPOSE_REP2"},
-      justification =
-          "The carried owners are shared services; the launch owner uses these instances.")
+      value = "EI_EXPOSE_REP",
+      justification = "The carried owners are shared services, used as given.")
   public record Clients(
       AuthoredWorldSourceClient sources,
       GameDesignFreshTenantCreationClient tenants,
@@ -194,10 +192,8 @@ public final class OrdinaryDevLaunchOwner {
         || !NAMESPACE.equals(launch.association().targetNamespace())) {
       throw unavailable("launch association is not an ordinary one");
     }
-    var activationInput =
-        retained.activation() != null
-            ? retained.activation()
-            : retainActivation(original, launch, request);
+    var activationInput = retained.activation();
+    if (activationInput == null) activationInput = retainActivation(original, launch, request);
     var activation = activate(launch, activationInput);
     var hold = holdAdmission(launch, activation, request);
     return complete(retained, launch, activation, hold, request);

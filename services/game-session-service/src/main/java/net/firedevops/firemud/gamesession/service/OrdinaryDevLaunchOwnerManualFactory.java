@@ -54,8 +54,8 @@ public final class OrdinaryDevLaunchOwnerManualFactory {
    * Account's operator authority are separate listeners from the other calls to the same service.
    */
   @SuppressFBWarnings(
-      value = {"EI_EXPOSE_REP", "EI_EXPOSE_REP2"},
-      justification = "Bound Spring endpoint settings are shared by reference and only read here.")
+      value = "EI_EXPOSE_REP",
+      justification = "Bound endpoint settings are shared and only read here.")
   public record Endpoints(
       ServiceEndpointsProperties gameDesign,
       ServiceEndpointsProperties world,

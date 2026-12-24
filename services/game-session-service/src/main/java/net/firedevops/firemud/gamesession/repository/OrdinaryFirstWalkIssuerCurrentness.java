@@ -1,6 +1,5 @@
 package net.firedevops.firemud.gamesession.repository;
 
-import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.grpc.Context;
 import io.grpc.Deadline;
 import io.lettuce.core.RedisFuture;
@@ -60,9 +59,6 @@ public final class OrdinaryFirstWalkIssuerCurrentness {
     this((CohortSource) world::read, redis, podUid);
   }
 
-  @SuppressFBWarnings(
-      value = "EI_EXPOSE_REP2",
-      justification = "The installation owns and shares the Redis client; the class is final.")
   OrdinaryFirstWalkIssuerCurrentness(CohortSource world, PinnedRedisClient redis, Path podUid) {
     this.world = Objects.requireNonNull(world);
     this.redis = Objects.requireNonNull(redis);
