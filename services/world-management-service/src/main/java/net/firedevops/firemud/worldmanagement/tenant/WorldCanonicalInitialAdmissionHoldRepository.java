@@ -62,6 +62,18 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
   /** Acquires or exactly replays a hold after locking and rereading its actual World lifecycle. */
   public HoldIdentity acquire(
       Request request, WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
+    return acquire(request, lifecycleRequest, false);
+  }
+
+  HoldIdentity replayAcquire(
+      Request request, WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest) {
+    return acquire(request, lifecycleRequest, true);
+  }
+
+  private HoldIdentity acquire(
+      Request request,
+      WorldCanonicalInstanceLifecycleEvidence.Request lifecycleRequest,
+      boolean replayOnly) {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(lifecycleRequest, "lifecycleRequest");
     requireNoAmbientTransaction("Canonical World hold acquisition");
@@ -99,6 +111,9 @@ public final class WorldCanonicalInitialAdmissionHoldRepository {
               "Retained canonical World hold has an unsupported status");
         }
         return identity;
+      }
+      if (replayOnly) {
+        throw new InvalidHoldEvidenceException("Exact retained World hold is unavailable for replay");
       }
       if (association.isRunOwnedFixture()
           && request.initialAdmissionOrigin()
