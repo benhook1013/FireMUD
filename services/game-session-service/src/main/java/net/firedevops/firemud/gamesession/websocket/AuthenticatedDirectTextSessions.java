@@ -14,7 +14,6 @@ import java.util.function.Function;
 import net.firedevops.firemud.gamesession.command.text.DirectTextWorldSelectionService;
 import net.firedevops.firemud.gamesession.command.text.ObservedDirectTextTransport;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
-import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.dto.InitialGameplayLoginAttemptCoordinates;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureFinalAdmission;
 import net.firedevops.firemud.gamesession.repository.InstalledFixtureOriginalNewCandidate;
@@ -169,6 +168,26 @@ public final class AuthenticatedDirectTextSessions {
       }
     }
 
+    /** Revokes this live connection's LOGIN custody, not a durable gameplay binding. */
+    public void logout() {
+      requireExternalLifecycle();
+      if (!lifetime.writeLock().tryLock()) throw unavailable();
+      try {
+        requireLive();
+        var owned = outcome;
+        outcome = null;
+        menu = null;
+        selectedScope = null;
+        joinedFixture = null;
+        admittedFixture = null;
+        fixtureAttempt.set(null);
+        if (owned != null) owned.close();
+        requireLive();
+      } finally {
+        lifetime.writeLock().unlock();
+      }
+    }
+
     /** Borrows the genuine installed result and pins this exact transport for the entire action. */
     public <T> T withLogin(
         BiFunction<InitialGameplayLoginAttemptCoordinates, CanonicalGameplayLoginResult, T>
@@ -217,11 +236,6 @@ public final class AuthenticatedDirectTextSessions {
 
     boolean hasFixtureAttempt() {
       return fixtureAttempt.get() != null;
-    }
-
-    boolean matchesFixtureTarget(CanonicalPlayableTarget target) {
-      var attempt = fixtureAttempt.get();
-      return attempt == null || attempt.matchesOriginalTarget(target);
     }
 
     InstalledFixtureOriginalNewCandidate.Attempt fixtureAttempt(JoinedFixture joined) {

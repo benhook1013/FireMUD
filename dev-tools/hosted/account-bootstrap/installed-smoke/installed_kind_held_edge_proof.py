@@ -26,7 +26,6 @@ from held_admission_qualification import (
     GATEWAY_CONTAINER_PROBE_SCRIPT,
     MAX_HTTP_RESPONSE_BYTES,
     QualificationFailure,
-    _http_request,
     parse_gateway_container_probe_output,
     validate_gateway_container_first_party_result,
     validate_out_of_service_response,
@@ -272,11 +271,9 @@ def _readiness(kind: _Kind, pod: PodIdentity, container: str, component: str) ->
 
 def _proxy_readiness(kind: _Kind, port: int, timeout: float | None = None) -> tuple[int, bytes]:
     timeout = kind.timeout if timeout is None else timeout
-    if kind.cap_timeout is None:
-        status, _, body = _http_request(LOOPBACK, port, "GET", "/actuator/health/readiness", timeout)
-        return status, body
-    # A socket inactivity timeout is not a total HTTP budget. Bound both the
-    # loopback-only request and the parent wait, with no curl config or proxy.
+    # A socket inactivity timeout is not a total HTTP budget, even without an
+    # injected owner deadline. Bound both the loopback request and the parent
+    # wait, with no curl config or proxy.
     timeout = kind.read_seconds(timeout)
     try:
         result = subprocess.run(

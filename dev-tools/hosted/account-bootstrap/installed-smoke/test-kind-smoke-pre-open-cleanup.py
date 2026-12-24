@@ -71,7 +71,7 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
             call.verify(self.owner, self.volume),
         ]
 
-    def qualify_failure(self, phase):
+    def qualify_failure(self, phase, *, environment=None, expected_join=None):
         original = ValueError("synthetic pre-hold failure")
         self.scope.namespace_uid = "namespace"
         self.scope.node_uid = "node"
@@ -104,7 +104,7 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
             mocks[phase].side_effect = original
         with (
             patch.dict(sys.modules, modules),
-            patch.dict(os.environ, {}, clear=True),
+            patch.dict(os.environ, environment or {}, clear=True),
             patch.object(run_installed_smoke.subprocess, "check_output",
                          side_effect=original if phase == "anchor" else None,
                          return_value=b'{"metadata":{"uid":"cluster"}}'),
@@ -118,6 +118,32 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
         expected = self.expected_cleanup[1:] if phase in ("anchor", "KindBacking") else self.expected_cleanup
         self.assertEqual(expected, self.steps.mock_calls)
         self.assertIn("disposed", original.__notes__[0])
+        if expected_join is not None:
+            mocks["enable_held_login_storage"].assert_called_once_with(
+                self.backing, positive_join=expected_join,
+            )
+
+    def test_unselected_actor_keeps_join_writes_denied(self):
+        self.qualify_failure("enable_held_login_storage", expected_join=False)
+
+    def test_intermediate_actor_placement_requires_the_same_join_writes(self):
+        self.qualify_failure(
+            "enable_held_login_storage",
+            environment={"FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT": "true"},
+            expected_join=True,
+        )
+
+    def test_final_admission_retains_join_writes(self):
+        self.qualify_failure(
+            "enable_held_login_storage",
+            environment={
+                "FIREMUD_SMOKE_INSTALLED_ACTOR_ASSIGNMENT": "true",
+                "FIREMUD_SMOKE_INSTALLED_CANONICAL_LOOK": "true",
+                "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_PROVISIONAL": "true",
+                "FIREMUD_SMOKE_INSTALLED_ORIGINAL_NEW_FINAL": "true",
+            },
+            expected_join=True,
+        )
 
     def test_anchor_failure_disposes_exact_scope(self):
         self.qualify_failure("anchor")
@@ -131,7 +157,7 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
     def test_post_staging_migration_failure_disposes_exact_scope(self):
         self.qualify_failure("migrate_first_open_owners")
 
-    def finish_failure(self, phase):
+    def finish_failure(self, phase, *, include_actor_placement=False):
         original = ValueError("synthetic finish failure")
         self.scope.root = Path("/inert-root")
         modules = {}
@@ -169,11 +195,13 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
             cleanup.backing = self.backing
             run_installed_smoke.finish_installed_smoke(
                 Path("/inert-repo"), self.scope, self.backing, Mock(), cleanup=cleanup,
+                include_actor_placement=include_actor_placement,
             )
         self.assertIs(original, caught.exception)
         authenticated.assert_not_called()
         if phase == "hold":
             held.assert_called_once()
+            self.assertIs(held.call_args.kwargs["include_actor_placement"], include_actor_placement)
             self.assertEqual([], self.steps.mock_calls)
             self.assertFalse(hasattr(original, "__notes__"))
         else:
@@ -188,6 +216,10 @@ class PreOpenPostgresCleanupTest(unittest.TestCase):
 
     def test_uncertain_hold_publication_retains_custody(self):
         self.finish_failure("hold")
+
+    def test_actor_join_grant_selection_reaches_the_world_hold(self):
+        # The verifier uses this same retained selection, not a second environment lookup.
+        self.finish_failure("hold", include_actor_placement=True)
 
     def stage(self, install):
         with run_installed_smoke.PreOpenCleanup(self.scope) as cleanup:
@@ -345,6 +377,70 @@ class PreOpenVerifyCleanupTest(unittest.TestCase):
                 sys.modules["kind_smoke_scope"].capture_cleanup_volume.assert_not_called()
                 sys.modules["kind_smoke_scope"].delete_completed_smoke_scope.assert_not_called()
                 self.verify.assert_not_called()
+
+    def test_stopped_run_retains_volume_before_deletion_and_resumes_exactly(self):
+        from kind_smoke_scope import capture_cleanup_volume, delete_completed_smoke_scope
+
+        scope_record = run_installed_smoke.read_cleanup_record(self.root / "scope.json")
+        scope = SimpleNamespace(
+            root=self.root, name=self.owner["cluster"], node=self.owner["node"],
+            container_id=self.owner["containerId"], node_uid=scope_record["nodeUid"],
+            namespace_uid=scope_record["namespaceUid"],
+        )
+        opened = {"fixture": scope.name, "operation": "00000000-0000-0000-0000-000000000003",
+                  "artifactDigest": "sha256:" + "a" * 64, "outcome": "committed"}
+        run_installed_smoke.publish_cleanup_record(self.root / "first-open-terminal-receipt.json", opened)
+        marker = self.root / "stopped-cleanup-intent.json"
+        receipt = self.root / run_installed_smoke.STOPPED_CLEANUP_RECEIPT
+        volume = {"Name": "volume"}
+        expected = {"owner": self.owner, "volume": volume, "firstOpen": opened}
+
+        def failed_delete(owner, pin):
+            self.assertEqual((owner, pin), (self.owner, volume))
+            self.assertEqual(run_installed_smoke.read_cleanup_record(marker), expected)
+            raise RuntimeError("synthetic node removed but volume deletion interrupted")
+
+        original = RuntimeError("PLAY stopped")
+        delete_completed_smoke_scope.side_effect = failed_delete
+        run_installed_smoke.dispose_stopped_run(scope, original)
+        self.assertTrue(marker.is_file())
+        self.assertFalse(receipt.exists())
+        capture_cleanup_volume.assert_called_once_with(self.owner)
+        self.assertIn("could not be confirmed", original.__notes__[-1])
+        self.verify.assert_not_called()
+        delete_completed_smoke_scope.reset_mock()
+        delete_completed_smoke_scope.side_effect = None
+        capture_cleanup_volume.reset_mock()
+        with self.assertRaises(FileNotFoundError):
+            run_installed_smoke.verify_cleanup(self.root)
+        delete_completed_smoke_scope.assert_not_called()
+
+        # A normal termination marker conflicts with the stopped-run authority.
+        termination = self.root / "first-open-termination-receipt.json"
+        run_installed_smoke.publish_cleanup_record(termination, {**opened, "outcome": "terminated"})
+        with self.assertRaises(ValueError):
+            run_installed_smoke.resume_cleanup(self.root)
+        with self.assertRaises(ValueError):
+            run_installed_smoke.verify_cleanup(self.root)
+        with self.assertRaises(ValueError):
+            run_installed_smoke.complete_cleanup(self.root)
+        delete_completed_smoke_scope.assert_not_called()
+        self.verify.assert_not_called()
+        termination.unlink()
+
+        run_installed_smoke.resume_cleanup(self.root)
+        capture_cleanup_volume.assert_not_called()
+        delete_completed_smoke_scope.assert_called_once_with(self.owner, volume)
+        self.verify.assert_called_once_with(self.owner, volume)
+        self.assertEqual(run_installed_smoke.read_cleanup_record(receipt),
+                         {"owner": self.owner, "volume": volume, "disposed": True})
+        self.assertFalse((self.root / "smoke-cleanup-receipt.json").exists())
+
+        # An already-confirmed stopped record remains read-only on retry.
+        delete_completed_smoke_scope.reset_mock()
+        run_installed_smoke.resume_cleanup(self.root)
+        delete_completed_smoke_scope.assert_not_called()
+        self.assertEqual(self.verify.call_count, 2)
 
     def test_first_open_receipts_keep_the_authenticated_path(self):
         self.fail_before_open()
