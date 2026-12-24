@@ -1030,10 +1030,6 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
       CanonicalGameplayIssuerCleanupSource expected, CanonicalGameplayIssuerCleanupSource current) {
     if (!expected.transition().equals(current.transition())
         || !expected.candidate().equals(current.candidate())
-        || !expected
-            .originalDecision()
-            .targetEvidence()
-            .equals(current.originalDecision().targetEvidence())
         || !expected.transition().transitionId().equals(current.transition().transitionId())
         || expected.transition().status() != current.transition().status()
         || !expected
@@ -1059,10 +1055,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
         || expected.candidate().lifecycle() != current.candidate().lifecycle()
         || expected.candidate().accountIndexState() != current.candidate().accountIndexState()
         || expected.candidate().issuerIndexState() != current.candidate().issuerIndexState()
-        || !expected
-            .originalDecision()
-            .leaseEvidenceJson()
-            .equals(current.originalDecision().leaseEvidenceJson())) {
+        || !expected.sameOriginalDecision(current)) {
       throw conflict("Actual Account abort source changed during issuer release");
     }
   }
@@ -1109,10 +1102,7 @@ final class CanonicalGameplayIssuerBindingLocalReleaseOperationRepository {
         || expected.candidate().lifecycle() != current.candidate().lifecycle()
         || expected.candidate().accountIndexState() != current.candidate().accountIndexState()
         || expected.candidate().issuerIndexState() != current.candidate().issuerIndexState()
-        || !expected
-            .originalDecision()
-            .leaseEvidenceJson()
-            .equals(current.originalDecision().leaseEvidenceJson())) {
+        || !expected.sameOriginalDecision(current)) {
       throw conflict("Actual first-NEW abort identity changed while preparing issuer release");
     }
   }

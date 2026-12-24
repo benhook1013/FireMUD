@@ -66,6 +66,7 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
       WorldSources world,
       RegistrationSources registration,
       OrdinaryFirstWalkRegionExecutors executors,
+      ExpiredGameplayAdmissionSettlementOwner expired,
       Clock clock) {
     if (!NAMESPACE.equals(namespace)) {
       throw new IllegalStateException("Ordinary first-walk admission runs only in playable-dev");
@@ -121,7 +122,8 @@ final class OrdinaryFirstWalkAdmission implements AutoCloseable {
                     players,
                     account.leases(),
                     tags,
-                    custody),
+                    custody,
+                    expired),
                 clock),
             bridge,
             account.leases(),

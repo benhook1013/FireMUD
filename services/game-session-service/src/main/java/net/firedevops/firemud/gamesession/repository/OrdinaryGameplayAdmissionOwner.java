@@ -84,6 +84,11 @@ public final class OrdinaryGameplayAdmissionOwner {
         CurrentJoin join,
         CanonicalGameplayLoginResult login,
         BooleanSupplier current);
+
+    /** Whether the durable owner excluded this attempt from ever being admitted. */
+    default boolean settledWithoutAdmission(UUID transitionId) {
+      return false;
+    }
   }
 
   /** The FINAL coordinator and issuer barrier that currently serve one exact public target. */
@@ -196,12 +201,17 @@ public final class OrdinaryGameplayAdmissionOwner {
   /**
    * Permits replacing only the local transport latch after its original session cannot still be
    * current. This neither closes the durable original nor grants a new gameplay admission; the
-   * fresh preparation owner must independently resolve all existing owner fences.
+   * fresh preparation owner must independently resolve all existing owner fences. An attempt whose
+   * durable settlement already excludes FINAL can be replaced at once.
    */
   public boolean mayReplaceExpiredLocalAttempt(Attempt attempt) {
     Objects.requireNonNull(attempt);
     synchronized (attempt) {
-      if (attempt.owner != this || !attempt.leaseObserved) return false;
+      if (attempt.owner != this) return false;
+      if (attempt.result == null && preparation.settledWithoutAdmission(attempt.transitionId)) {
+        return true;
+      }
+      if (!attempt.leaseObserved) return false;
       long now = clock.millis();
       if (now <= 0) return false;
       long upperBound = attempt.latestPossibleContinuityExpiry;

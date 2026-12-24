@@ -817,6 +817,12 @@ public final class CanonicalGameplayBindingInventoryRepository {
       return CanonicalGameplayIssuerCleanupSource.negative(
           loadOriginalNewAbandonmentSource(transaction, transitionId, forUpdate));
     }
+    UUID settlementId =
+        (UUID) transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId);
+    if (settlementId != null) {
+      return CanonicalGameplayIssuerCleanupSource.settled(
+          loadSettledAttempt(transaction, transitionId, settlementId, forUpdate));
+    }
     UUID admittedTeardown =
         transaction
             .fetchSingle("SELECT gs_admitted_teardown_id(?) AS logout_id", transitionId)
@@ -827,6 +833,31 @@ public final class CanonicalGameplayBindingInventoryRepository {
     }
     return CanonicalGameplayIssuerCleanupSource.positive(
         loadFirstNewAdmissionAbortSource(transaction, transitionId, forUpdate, true));
+  }
+
+  private static CanonicalGameplayIssuerCleanupSource.SettledAttempt loadSettledAttempt(
+      DSLContext transaction, UUID transitionId, UUID settlementId, boolean forUpdate) {
+    String lock = forUpdate ? " FOR UPDATE" : "";
+    Record row =
+        transaction.fetchSingle(
+            "SELECT * FROM " + TRANSITION + " WHERE transition_id = ?" + lock, transitionId);
+    Record inventory =
+        transaction.fetchOne(
+            "SELECT * FROM " + INVENTORY + " WHERE binding_ref = ?" + lock,
+            row.get("candidate_binding_ref", byte[].class));
+    Record reservation =
+        transaction.fetchOne(
+            "SELECT * FROM " + RESERVATION + " WHERE reservation_id = ?" + lock,
+            row.get("issuer_reservation_id", UUID.class));
+    if (inventory == null || reservation == null)
+      throw conflict("Settled expired attempt lost its inventory or reservation");
+    return new CanonicalGameplayIssuerCleanupSource.SettledAttempt(
+        settlementId,
+        Boolean.TRUE.equals(
+            transaction.fetchValue("SELECT gs_settled_admission_unbound(?)", transitionId)),
+        toTransitionSnapshot(row, inventory, reservation),
+        toInventoryEntry(inventory),
+        toReservation(reservation));
   }
 
   private static CanonicalGameplayIssuerCleanupSource.AdmittedTeardown loadAdmittedTeardownSource(
@@ -4642,8 +4673,19 @@ public final class CanonicalGameplayBindingInventoryRepository {
       CanonicalGameplayBindingTransitionSnapshot transition,
       CanonicalGameplayBindingInventoryEntry retainedCandidate,
       boolean retainedDefinitiveAbortCleanup) {
-    BigInteger revision = transition.inventoryRevision();
     byte[] bindingRef = transition.bindingRef().bytes();
+    // Only a settled expired attempt becomes TERMINAL here. Its obligations keep the revision of
+    // the completed issuer release, which is what freed the binding.
+    BigInteger revision =
+        retainedCandidate.lifecycle() == CanonicalGameplayBindingInventoryEntry.Lifecycle.TERMINAL
+            ? readBigInteger(
+                transaction.fetchSingle(
+                    "SELECT completion_inventory_revision FROM "
+                        + ISSUER_LOCAL_RELEASE
+                        + " WHERE transition_id = ? AND status = 'RELEASED'",
+                    transitionId),
+                "completion_inventory_revision")
+            : transition.inventoryRevision();
     CanonicalGameplayBindingIdentity candidate = transition.candidate();
     Record account =
         transaction.fetchOne(

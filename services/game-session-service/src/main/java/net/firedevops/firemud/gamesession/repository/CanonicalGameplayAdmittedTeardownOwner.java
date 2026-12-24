@@ -117,7 +117,7 @@ public final class CanonicalGameplayAdmittedTeardownOwner implements AdmittedGam
    * attempted; its owner refuses if FINAL ran, so a missing receipt never counts as a refusal.
    * Returns true only for an admission. An outcome that is still unknown is thrown.
    */
-  private boolean resolveFinal(UUID transitionId) {
+  boolean resolveFinal(UUID transitionId) {
     var original = teardowns.readUnresolvedFinal(transitionId);
     if (original == null || original.closed()) return false;
     var request = original.execution().request();

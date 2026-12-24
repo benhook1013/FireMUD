@@ -5,6 +5,7 @@ import io.grpc.Deadline;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import net.firedevops.firemud.common.world.FirstWalkInstanceSourceCodec.Result;
@@ -251,5 +252,10 @@ final class OrdinaryDevAdmissionPreparationOwner
 
   private static IllegalStateException unavailable() {
     return new IllegalStateException("Exact ordinary admission preparation unavailable");
+  }
+
+  @Override
+  public boolean settledWithoutAdmission(UUID transitionId) {
+    return provisional.settledWithoutAdmission(transitionId);
   }
 }
