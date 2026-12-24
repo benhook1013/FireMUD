@@ -19,6 +19,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalAdmissi
 import net.firedevops.firemud.gamesession.repository.GameSessionCanonicalRealmCatalogRepository;
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository;
 import net.firedevops.firemud.gamesession.repository.GameplayAdmissionPointerEventRepository;
+import net.firedevops.firemud.gamesession.repository.OrdinaryFirstWalkLaunchRepository;
 import net.firedevops.firemud.gamesession.service.AccountInitialAdmissionSettlementReadService;
 import net.firedevops.firemud.gamesession.v1.GameSessionControlPlaneServiceGrpc;
 import org.jooq.DSLContext;
@@ -100,6 +101,9 @@ public final class OrdinaryDevLaunchReadRegistration {
                     admissions,
                     NAMESPACE),
                 NAMESPACE)
+            .bindService(),
+        new FirstWalkLaunchReceiptReadGrpcService(
+                new OrdinaryFirstWalkLaunchRepository(dsl, attempts, transactions))
             .bindService());
   }
 }

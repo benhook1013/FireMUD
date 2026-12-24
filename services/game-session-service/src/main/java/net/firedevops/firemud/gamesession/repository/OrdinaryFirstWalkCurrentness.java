@@ -65,13 +65,32 @@ public final class OrdinaryFirstWalkCurrentness {
     return observed;
   }
 
+  /**
+   * The current World registration of one just-launched instance, before any player target exists.
+   * Refuses unless it is RUNNING here and ACTIVE and registered in World.
+   */
+  public Result requireLaunched(UUID canonicalTenantId, UUID realmId, UUID gameInstanceId) {
+    if (TransactionSynchronizationManager.isActualTransactionActive()
+        || TransactionSynchronizationManager.isSynchronizationActive()) {
+      throw new IllegalStateException("First-walk currentness must be read outside a transaction");
+    }
+    var association = read(canonicalTenantId, realmId, gameInstanceId).association();
+    if (association.isRunOwnedFixture()
+        || association.currentGameInstanceStatus() != CurrentGameInstanceStatus.RUNNING) {
+      throw unavailable();
+    }
+    return world.read(request(association), Deadline.after(5, TimeUnit.SECONDS)).requireActive();
+  }
+
   private CanonicalInitialAdmissionLaunchTarget read(CanonicalPlayableTarget target) {
+    return read(target.canonicalTenantId(), target.realmId(), target.canonicalGameInstanceId());
+  }
+
+  private CanonicalInitialAdmissionLaunchTarget read(
+      UUID canonicalTenantId, UUID realmId, UUID gameInstanceId) {
     return launches
         .readForInitialAdmission(
-            target.targetNamespace(),
-            target.canonicalTenantId(),
-            target.realmId(),
-            target.canonicalGameInstanceId())
+            FirstWalkInstanceSourceCodec.NAMESPACE, canonicalTenantId, realmId, gameInstanceId)
         .orElseThrow(OrdinaryFirstWalkCurrentness::unavailable);
   }
 

@@ -10,7 +10,9 @@ import net.firedevops.firemud.accountservice.service.session.AccountTenantCreati
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
+import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
 
 /**
@@ -210,6 +212,14 @@ final class AccountDevHumanAuthoringPhaseRunner {
         initial,
         token ->
             phases.publishCommittedDraft(token, initial, commitOperationId, publishOperationId));
+  }
+
+  DevOperatorCustody claimFirstWalkLaunch(
+      AccountControlUiIssuanceService.Request selectedSignIn,
+      DevInitialDraftCreationReceipt initial,
+      OrdinaryFirstWalkLaunchRequest launch) {
+    return selectedInitial(
+        selectedSignIn, initial, token -> phases.claimFirstWalkLaunch(token, initial, launch));
   }
 
   private <T> T selectedInitial(

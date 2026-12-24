@@ -30,6 +30,7 @@ import net.firedevops.firemud.accountservice.service.session.AccountControlUiIss
 import net.firedevops.firemud.accountservice.service.session.AccountOperatorAuthorizationReferenceFingerprint.ReferenceKind;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography.Binding;
 import net.firedevops.firemud.accountservice.service.session.AccountResponseEnvelopeCryptography.EncryptedResponseEnvelope;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
@@ -164,17 +165,79 @@ public final class AccountStartSessionOperatorAuthorizationService {
         request.claimFence());
     requireFreshClaimEvidence(claim);
 
+    return issueCurrent(
+        loggingPeerUri,
+        request,
+        tuple,
+        () -> requireFreshClaimEvidence(claim),
+        (environment, action) ->
+            actors.withCurrent(
+                request.controlUiJwt(), tuple.action().scope().tenantId(), environment, action));
+  }
+
+  /**
+   * ISSUE for one ordinary {@code playable-dev} launch: exact Game Session peer and the creator's
+   * held operator operation instead of a Logging claim. {@code requireHeld} must refuse as soon as
+   * that hold is no longer current. An exact retry returns the original response.
+   */
+  AuthorizationResponse issueFirstWalkLaunch(
+      OrdinaryFirstWalkLaunchRequest launch, UUID controlUiTokenJti, Runnable requireHeld) {
+    requirePeer(gameSessionPeerUri);
+    Objects.requireNonNull(launch, "held launch request is required");
+    requireNonNilUuid(controlUiTokenJti, "controlUiTokenJti");
+    Objects.requireNonNull(requireHeld, "held operation check is required");
+    if (!StartSessionPostAuthorizationExecutionTuple.FIRST_WALK_LAUNCH_WORKLOAD.equals(
+        gameSessionPeerUri)) {
+      throw denied("First-walk launch authorization exists only in playable-dev");
+    }
+    StartSessionPreAuthorizationReservationTuple tuple =
+        StartSessionPreAuthorizationReservationTuple.createHuman(
+            launch.controlPlaneRequestId(), launch.creatorAccountId(), launch.startSessionAction());
+    long fence = StartSessionPostAuthorizationExecutionTuple.FIRST_WALK_LAUNCH_CLAIM_FENCE;
+    requireHeld.run();
+    return issueCurrent(
+        gameSessionPeerUri,
+        new IssueRequest(
+            null,
+            tuple.canonicalJson().getBytes(StandardCharsets.UTF_8),
+            launch.operatorOperationId(),
+            fence,
+            launch.operatorOperationId(),
+            fence),
+        tuple,
+        requireHeld,
+        (environment, action) ->
+            actors.withCurrentCommitted(
+                launch.creatorAccountId(),
+                launch.canonicalTenantId(),
+                controlUiTokenJti,
+                environment,
+                action));
+  }
+
+  /** The first current-actor entry; every later one uses the committed token identity. */
+  private interface CurrentActor {
+    IssuePreparation withCurrent(
+        AccountHostedTermsService.CapturedEnvironmentBoundary environment,
+        Function<Current, IssuePreparation> action);
+  }
+
+  private AuthorizationResponse issueCurrent(
+      String issuerUri,
+      IssueRequest request,
+      StartSessionPreAuthorizationReservationTuple tuple,
+      Runnable requireFreshReservation,
+      CurrentActor actor) {
     var environment = hostedTerms.captureCurrentEnvironmentBoundary();
     IssuePreparation preparation =
-        actors.withCurrent(
-            request.controlUiJwt(),
-            tuple.action().scope().tenantId(),
+        actor.withCurrent(
             environment,
             current -> {
-              requireFreshClaimEvidence(claim);
+              requireFreshReservation.run();
               IssuanceRecord existing = findRecord(tuple.controlPlaneRequestId()).orElse(null);
               if (existing != null) {
                 requireOriginalBinding(
+                    issuerUri,
                     existing,
                     tuple,
                     request.canonicalTupleBytes(),
@@ -186,13 +249,13 @@ public final class AccountStartSessionOperatorAuthorizationService {
                       ? captureRepository.prepareOrReadExact(
                           current,
                           tuple,
-                          loggingPeerUri,
+                          issuerUri,
                           request.reservationOwnerId(),
                           request.reservationClaimFence())
                       : captureRepository.lockReadExactCurrent(
                           current,
                           tuple,
-                          loggingPeerUri,
+                          issuerUri,
                           request.reservationOwnerId(),
                           request.reservationClaimFence());
               if (existing != null) {
@@ -209,10 +272,11 @@ public final class AccountStartSessionOperatorAuthorizationService {
               return new IssuePreparation(current, capture, existing);
             });
 
-    requireFreshClaimEvidence(claim);
+    requireFreshReservation.run();
     if (preparation.existing() != null) {
       IssuanceRecord original = preparation.existing();
       requireOriginalBinding(
+          issuerUri,
           original,
           tuple,
           request.canonicalTupleBytes(),
@@ -232,6 +296,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                     findRecord(tuple.controlPlaneRequestId()).orElseThrow(NotFoundException::new);
                 requireSameStoredIssuance(original, exact);
                 requireOriginalBinding(
+                    issuerUri,
                     exact,
                     tuple,
                     request.canonicalTupleBytes(),
@@ -242,7 +307,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                         preparation.capture(),
                         current,
                         tuple,
-                        loggingPeerUri,
+                        issuerUri,
                         request.reservationOwnerId(),
                         request.reservationClaimFence());
                 var exactBundle =
@@ -254,15 +319,16 @@ public final class AccountStartSessionOperatorAuthorizationService {
                 exactBundle.requireCaptureBinding(lockedCapture, tuple, originalReference);
                 exactBundle.requireCurrent(
                     current.source(), current.stored(), tuple, originalReference, clock.instant());
-                requireFreshClaimEvidence(claim);
+                requireFreshReservation.run();
                 return response;
               });
-      requireFreshClaimEvidence(claim);
+      requireFreshReservation.run();
       return currentResponse;
     }
 
     PreparedIssuance candidate =
-        prepareIssuance(preparation.current().stored(), preparation.capture(), tuple, request);
+        prepareIssuance(
+            issuerUri, preparation.current().stored(), preparation.capture(), tuple, request);
     var finalEnvironment = hostedTerms.captureCurrentEnvironmentBoundary();
     IssueOutcome outcome =
         actors.withCurrentCommitted(
@@ -277,7 +343,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                       preparation.capture(),
                       current,
                       tuple,
-                      loggingPeerUri,
+                      issuerUri,
                       request.reservationOwnerId(),
                       request.reservationClaimFence());
               candidate
@@ -292,9 +358,10 @@ public final class AccountStartSessionOperatorAuthorizationService {
                       tuple,
                       candidate.bundle().referenceForCapture(lockedCapture),
                       clock.instant());
-              requireFreshClaimEvidence(claim);
+              requireFreshReservation.run();
               var created = repository.createOrReadExact(candidate.candidate());
               requireOriginalBinding(
+                  issuerUri,
                   created.issuance(),
                   tuple,
                   request.canonicalTupleBytes(),
@@ -312,7 +379,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                     AccountStartSessionOperatorAuthorityBundle.fromSharedReference(
                         created.issuance().bundleReference()));
               }
-              requireFreshClaimEvidence(claim);
+              requireFreshReservation.run();
               return new IssueOutcome(created.created(), created.issuance());
             });
     if (outcome.created()) {
@@ -333,6 +400,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                   findRecord(tuple.controlPlaneRequestId()).orElseThrow(NotFoundException::new);
               requireSameStoredIssuance(outcome.issuance(), exact);
               requireOriginalBinding(
+                  issuerUri,
                   exact,
                   tuple,
                   request.canonicalTupleBytes(),
@@ -343,7 +411,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                       preparation.capture(),
                       current,
                       tuple,
-                      loggingPeerUri,
+                      issuerUri,
                       request.reservationOwnerId(),
                       request.reservationClaimFence());
               var exactBundle =
@@ -355,10 +423,10 @@ public final class AccountStartSessionOperatorAuthorizationService {
               exactBundle.requireCaptureBinding(lockedCapture, tuple, exactReference);
               exactBundle.requireCurrent(
                   current.source(), current.stored(), tuple, exactReference, clock.instant());
-              requireFreshClaimEvidence(claim);
+              requireFreshReservation.run();
               return originalResponse;
             });
-    requireFreshClaimEvidence(claim);
+    requireFreshReservation.run();
     return currentResponse;
   }
 
@@ -393,6 +461,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
     IssuanceRecord observed =
         findRecord(tuple.controlPlaneRequestId()).orElseThrow(NotFoundException::new);
     requireOriginalBinding(
+        loggingPeerUri,
         observed,
         tuple,
         request.canonicalTupleBytes(),
@@ -414,6 +483,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                   findRecord(tuple.controlPlaneRequestId()).orElseThrow(NotFoundException::new);
               requireSameStoredIssuance(observed, exact);
               requireOriginalBinding(
+                  loggingPeerUri,
                   exact,
                   tuple,
                   request.canonicalTupleBytes(),
@@ -452,6 +522,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                   findRecord(tuple.controlPlaneRequestId()).orElseThrow(NotFoundException::new);
               requireSameStoredIssuance(preparation.existing(), exact);
               requireOriginalBinding(
+                  loggingPeerUri,
                   exact,
                   tuple,
                   request.canonicalTupleBytes(),
@@ -746,8 +817,9 @@ public final class AccountStartSessionOperatorAuthorizationService {
         || !tuple.action().scope().targetNamespace().equals(receivingPeer.namespace())) {
       throw denied("StartSession target namespace does not match the authenticated receiving peer");
     }
-    if (!loggingPeerUri.equals(postTuple.authenticatedWorkloadIdentity())) {
-      throw denied("Original StartSession Logging workload identity changed");
+    String originalIssuerUri = postTuple.authenticatedWorkloadIdentity();
+    if (!isOriginalIssuer(originalIssuerUri)) {
+      throw denied("Original StartSession workload identity changed");
     }
     requireNonNilUuid(actualGameSessionOwnerAttemptId, "actual Game Session owner attempt ID");
     requirePositiveFence(actualGameSessionOwnerFence, "actual Game Session owner fence");
@@ -805,7 +877,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                     captureRepository.lockReadExactCurrentFromWorldReceiving(
                         current,
                         tuple,
-                        loggingPeerUri,
+                        originalIssuerUri,
                         postTuple.reservationOwnerId(),
                         postTuple.reservationClaimFence(),
                         worldManagementPeerUri);
@@ -813,7 +885,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                     captureRepository.lockReadExactCurrentFromGameSessionAdmission(
                         current,
                         tuple,
-                        loggingPeerUri,
+                        originalIssuerUri,
                         postTuple.reservationOwnerId(),
                         postTuple.reservationClaimFence(),
                         gameSessionPeerUri);
@@ -837,15 +909,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
       StartSessionPostAuthorizationExecutionTuple supplied,
       IssuanceRecord original,
       StartSessionPreAuthorizationReservationTuple tuple) {
-    StartSessionPostAuthorizationExecutionTuple expected =
-        StartSessionPostAuthorizationExecutionTuple.createHuman(
-            tuple,
-            original.issuanceWorkloadUri(),
-            original.authorizationReferenceFingerprint(),
-            original.reservationOwnerId(),
-            original.reservationClaimFence(),
-            original.authorityEvidenceBundle(),
-            original.bundleReference());
+    StartSessionPostAuthorizationExecutionTuple expected = originalTuple(tuple, original);
     if (!MessageDigest.isEqual(expected.canonicalBytes(), supplied.canonicalBytes())) {
       throw denied("Receiving tuple differs from the original Account issuance");
     }
@@ -859,6 +923,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
   }
 
   private PreparedIssuance prepareIssuance(
+      String issuerUri,
       Stored controlUiIssuance,
       AccountStartSessionAuthorityCapture capture,
       StartSessionPreAuthorizationReservationTuple tuple,
@@ -898,7 +963,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
                   issuanceOperationId,
                   tuple,
                   exactTuple,
-                  loggingPeerUri,
+                  issuerUri,
                   bundle.issuanceFence(),
                   bundle),
               responseBytes,
@@ -908,7 +973,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
               tuple.controlPlaneRequestId(),
               exactTuple,
               tuple.mutationDigest(),
-              loggingPeerUri,
+              issuerUri,
               request.reservationOwnerId(),
               request.reservationClaimFence(),
               issuanceOperationId,
@@ -1115,12 +1180,25 @@ public final class AccountStartSessionOperatorAuthorizationService {
         decodeTuple(record.preAuthorizationTuple());
     AccountStartSessionOperatorAuthorityBundle bundle =
         AccountStartSessionOperatorAuthorityBundle.decode(record.authorityEvidenceBundle());
-    var reference = record.bundleReference();
     bundle.requireTupleBinding(tuple);
     if (!tuple.controlPlaneRequestId().equals(record.controlPlaneRequestId())
         || !tuple.mutationDigest().equals(record.mutationDigest())
         || bundle.issuanceFence() != record.issuanceFence()) {
       throw denied("Retained Account issuance binding is inconsistent");
+    }
+    return originalTuple(tuple, record);
+  }
+
+  private static StartSessionPostAuthorizationExecutionTuple originalTuple(
+      StartSessionPreAuthorizationReservationTuple tuple, IssuanceRecord record) {
+    if (StartSessionPostAuthorizationExecutionTuple.FIRST_WALK_LAUNCH_WORKLOAD.equals(
+        record.issuanceWorkloadUri())) {
+      return StartSessionPostAuthorizationExecutionTuple.createFirstWalkLaunch(
+          tuple,
+          record.authorizationReferenceFingerprint(),
+          record.reservationOwnerId(),
+          record.authorityEvidenceBundle(),
+          record.bundleReference());
     }
     return StartSessionPostAuthorizationExecutionTuple.createHuman(
         tuple,
@@ -1129,7 +1207,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
         record.reservationOwnerId(),
         record.reservationClaimFence(),
         record.authorityEvidenceBundle(),
-        reference);
+        record.bundleReference());
   }
 
   private static void requireSameCurrent(Current expected, Current observed) {
@@ -1272,7 +1350,34 @@ public final class AccountStartSessionOperatorAuthorizationService {
     return tuple;
   }
 
+  /** The immutable issuer is one of the two exact owners that Account ever issued to. */
+  private boolean isOriginalIssuer(String workloadUri) {
+    return loggingPeerUri.equals(workloadUri)
+        || (StartSessionPostAuthorizationExecutionTuple.FIRST_WALK_LAUNCH_WORKLOAD.equals(
+                workloadUri)
+            && gameSessionPeerUri.equals(workloadUri));
+  }
+
   private void requireOriginalBinding(
+      IssuanceRecord record,
+      StartSessionPreAuthorizationReservationTuple tuple,
+      byte[] exactTuple,
+      UUID reservationOwnerId,
+      long reservationClaimFence) {
+    if (!isOriginalIssuer(record.issuanceWorkloadUri())) {
+      throw denied("StartSession authorization was issued to another workload");
+    }
+    requireOriginalBinding(
+        record.issuanceWorkloadUri(),
+        record,
+        tuple,
+        exactTuple,
+        reservationOwnerId,
+        reservationClaimFence);
+  }
+
+  private void requireOriginalBinding(
+      String issuerUri,
       IssuanceRecord record,
       StartSessionPreAuthorizationReservationTuple tuple,
       byte[] exactTuple,
@@ -1281,7 +1386,7 @@ public final class AccountStartSessionOperatorAuthorizationService {
     if (!tuple.controlPlaneRequestId().equals(record.controlPlaneRequestId())
         || !Arrays.equals(exactTuple, record.preAuthorizationTuple())
         || !tuple.mutationDigest().equals(record.mutationDigest())
-        || !loggingPeerUri.equals(record.issuanceWorkloadUri())
+        || !issuerUri.equals(record.issuanceWorkloadUri())
         || !reservationOwnerId.equals(record.reservationOwnerId())
         || reservationClaimFence != record.reservationClaimFence()) {
       throw denied("StartSession request conflicts with the original Account issuance");

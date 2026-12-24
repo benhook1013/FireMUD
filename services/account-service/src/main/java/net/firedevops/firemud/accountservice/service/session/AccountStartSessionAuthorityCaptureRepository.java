@@ -14,7 +14,9 @@ import java.util.regex.Pattern;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority;
 import net.firedevops.firemud.accountservice.authordraft.AccountControlUiAuthority.Snapshot;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
+import net.firedevops.firemud.common.operator.StartSessionPostAuthorizationExecutionTuple;
 import net.firedevops.firemud.common.operator.StartSessionPreAuthorizationReservationTuple;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.jooq.DSLContext;
@@ -397,8 +399,8 @@ public final class AccountStartSessionAuthorityCaptureRepository {
         || !"COMMITTED".equals(stored.status)
         || !canonicalTuple(tupleBytes, tuple)
         || !(requireLoggingPeer
-            ? canonicalLoggingWorkload(loggingWorkloadUri, tuple.action().scope().targetNamespace())
-            : canonicalLoggingWorkloadUri(
+            ? canonicalIssuerWorkload(loggingWorkloadUri, tuple.action().scope().targetNamespace())
+            : canonicalIssuerWorkloadUri(
                 loggingWorkloadUri, tuple.action().scope().targetNamespace()))
         || reservationOwnerId == null
         || reservationOwnerId.equals(new UUID(0L, 0L))
@@ -510,17 +512,18 @@ public final class AccountStartSessionAuthorityCaptureRepository {
     }
   }
 
-  private static boolean canonicalLoggingWorkload(String uri, String targetNamespace) {
-    if (!canonicalLoggingWorkloadUri(uri, targetNamespace)) return false;
+  private static boolean canonicalIssuerWorkload(String uri, String targetNamespace) {
+    if (!canonicalIssuerWorkloadUri(uri, targetNamespace)) return false;
     GrpcPeerIdentity peer = GrpcPeerIdentity.current();
-    return peer != null
-        && uri.equals(peer.uri())
-        && "logging-admin-service".equals(peer.service())
-        && targetNamespace.equals(peer.namespace());
+    return peer != null && uri.equals(peer.uri()) && targetNamespace.equals(peer.namespace());
   }
 
-  private static boolean canonicalLoggingWorkloadUri(String uri, String targetNamespace) {
+  private static boolean canonicalIssuerWorkloadUri(String uri, String targetNamespace) {
     if (uri == null) return false;
+    // The playable-dev launch workload; its owning operation and the table check bind the request.
+    if (StartSessionPostAuthorizationExecutionTuple.FIRST_WALK_LAUNCH_WORKLOAD.equals(uri)) {
+      return OrdinaryFirstWalkLaunchRequest.NAMESPACE.equals(targetNamespace);
+    }
     var match = LOGGING_WORKLOAD.matcher(uri);
     return match.matches() && match.group(1).equals(targetNamespace);
   }

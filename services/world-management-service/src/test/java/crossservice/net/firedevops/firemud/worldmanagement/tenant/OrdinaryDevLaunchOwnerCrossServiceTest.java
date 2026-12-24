@@ -101,7 +101,7 @@ import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOper
 import net.firedevops.firemud.gamesession.repository.GameSessionStartSessionOperatorAttemptRepository.AttemptClaim;
 import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwner;
 import net.firedevops.firemud.gamesession.service.OrdinaryDevLaunchOwnerManualFactory;
-import net.firedevops.firemud.gamesession.service.OrdinaryFirstWalkLaunchResult;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.gamesession.service.impl.OrdinaryDevLaunchReadRegistration;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki;
 import net.firedevops.firemud.test.LoopbackMtlsTestPki.IdentitySpec;

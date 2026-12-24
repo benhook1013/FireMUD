@@ -280,6 +280,9 @@ public final class GrpcRequestBytePolicy {
               .MAX_CANONICAL_TUPLE_BYTES
           + AUTHORING_SELECTOR_BYTES;
 
+  // One operation id, one request digest and protobuf framing.
+  private static final int FIRST_WALK_LAUNCH_SELECTOR_BYTES = 256;
+
   /** Game Design's immutable reads for one ordinary launch; no publication or draft write. */
   public static GrpcRequestBytePolicy ordinaryFirstWalkGameDesignLaunchReads() {
     return new GrpcRequestBytePolicy(
@@ -357,7 +360,11 @@ public final class GrpcRequestBytePolicy {
                     .AccountInitialAdmissionSettlementReadServiceGrpc
                     .getGetAccountInitialAdmissionSettlementMethod(),
                 net.firedevops.firemud.common.account.startsession
-                    .AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES)));
+                    .AccountInitialAdmissionSettlementReadGrpcCodec.MAX_REQUEST_WIRE_BYTES),
+            new MethodBound(
+                net.firedevops.firemud.gamesession.v1.FirstWalkLaunchReceiptReadServiceGrpc
+                    .getReadFirstWalkLaunchReceiptMethod(),
+                FIRST_WALK_LAUNCH_SELECTOR_BYTES)));
   }
 
   /** Account's three protections of one original launch, each acquired and settled exactly. */

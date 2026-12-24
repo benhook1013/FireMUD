@@ -12,6 +12,7 @@ import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DevOperatorGrant;
 import net.firedevops.firemud.common.authoring.DevOperatorTerminal;
 import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding.SourceEvidence;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.security.SessionContext;
 import org.jooq.DSLContext;
@@ -247,6 +248,39 @@ final class AccountDevOperatorAuthority {
               || clock.millis() >= actual.grant().validBeforeEpochMillis()) throw unavailable();
           return actual.grant();
         });
+  }
+
+  /** The creator's exact launch request and its still-current grant. */
+  record HeldLaunch(OrdinaryFirstWalkLaunchRequest request, DevOperatorGrant grant) {}
+
+  /** The same current-hold check, for a target that knows only the operator operation. */
+  HeldLaunch requireCurrentLaunch(
+      UUID operatorOperationId, CapturedEnvironmentBoundary environment) {
+    Stored stored = readLaunch(operatorOperationId);
+    var request = OrdinaryFirstWalkLaunchRequest.decode(stored.canonicalRequest());
+    return new HeldLaunch(request, requireCurrent(stored.grant().action(), environment));
+  }
+
+  /** Cheap recheck between the steps of one issuance; it never replaces {@link #requireCurrent}. */
+  void requireUnexpired(DevOperatorGrant grant) {
+    if (clock.millis() >= grant.validBeforeEpochMillis()) throw unavailable();
+  }
+
+  /** Settles a launch by its operation, only from the receipt that this owner reads back. */
+  DevOperatorCustody settleLaunch(UUID operatorOperationId) {
+    return settle(readLaunch(operatorOperationId).grant().action());
+  }
+
+  private Stored readLaunch(UUID operatorOperationId) {
+    outsideSql();
+    requireTarget(DevOperatorAction.Kind.LAUNCH_FIRST_WALK);
+    Stored stored =
+        Objects.requireNonNull(
+            transactions.execute(status -> requireStored(readByOperation(operatorOperationId))));
+    if (stored.grant().action().kind() != DevOperatorAction.Kind.LAUNCH_FIRST_WALK) {
+      throw unavailable();
+    }
+    return stored;
   }
 
   /**

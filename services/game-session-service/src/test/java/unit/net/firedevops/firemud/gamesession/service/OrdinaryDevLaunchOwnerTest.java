@@ -14,6 +14,7 @@ import java.util.Optional;
 import java.util.UUID;
 import net.firedevops.firemud.common.account.startsession.AccountStartSessionAdmissionProtectionSettlementClient;
 import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchResult;
 import net.firedevops.firemud.common.config.ServiceEndpointsProperties;
 import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadClient;
 import net.firedevops.firemud.common.gamedesign.StartSessionTemplateAssociationReadEvidence;

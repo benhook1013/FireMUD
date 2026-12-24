@@ -11,6 +11,7 @@ import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
 import net.firedevops.firemud.common.authoring.DevOperatorAction;
 import net.firedevops.firemud.common.authoring.DevOperatorCustody;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
+import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 import net.firedevops.firemud.common.authoring.WorldAuthoredVersionIdentityEvidence;
 import net.firedevops.firemud.common.tenant.FreshTenantCreationEvidence;
 import net.firedevops.firemud.common.tenant.GameTenantCreationOriginalOutcomeEvidence.Binding;
@@ -233,6 +234,34 @@ final class AccountDevAuthoringPhaseDriver {
         requireExactSettled(selectedJwt, supplied),
         commitOperationId,
         publishOperationId);
+  }
+
+  /**
+   * Holds the creator's permission for one exact launch of the world this receipt created. The
+   * launch owner reads every other selector back; an existing hold is returned, never extended.
+   */
+  DevOperatorCustody claimFirstWalkLaunch(
+      String selectedJwt,
+      DevInitialDraftCreationReceipt supplied,
+      OrdinaryFirstWalkLaunchRequest launch) {
+    var actual = requireExactSettled(selectedJwt, supplied);
+    var birth = actual.request().action();
+    if (!launch.canonicalTenantId().equals(actual.target().canonicalTenantId())
+        || !launch.canonicalVersionId().equals(actual.target().canonicalVersionId())
+        || !launch.creatorAccountId().equals(birth.actorAccountId())) throw unavailable();
+    var action =
+        launch.operatorAction(
+            birth.tenantCreationOperationId(), birth.tenantCreationReceiptDigest());
+    byte[] wire = launch.canonicalBytes();
+    var custody =
+        operator
+            .readLocalCustody(
+                selectedJwt, terms.captureCurrentEnvironmentBoundary(), action, wire, wire)
+            .orElseGet(() ->
+                operator.claim(
+                    selectedJwt, terms.captureCurrentEnvironmentBoundary(), action, wire, wire));
+    if (custody.outcome() == DevOperatorCustody.Outcome.NOT_APPLIED) throw unavailable();
+    return custody;
   }
 
   private DevInitialDraftCreationReceipt requireExactSettled(

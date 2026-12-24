@@ -1,10 +1,8 @@
-package net.firedevops.firemud.gamesession.service;
+package net.firedevops.firemud.common.authoring;
 
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 import java.util.UUID;
-import net.firedevops.firemud.common.authoring.DraftAuthorizationFenceBinding;
-import net.firedevops.firemud.common.authoring.OrdinaryFirstWalkLaunchRequest;
 
 /**
  * Canonical terminal receipt of one ordinary first-walk launch: the instance that is RUNNING, the
@@ -34,7 +32,8 @@ public record OrdinaryFirstWalkLaunchResult(
         }) {
       DraftAuthorizationFenceBinding.requireUuid(id);
     }
-    if (!("first-walk-launch-" + operatorOperationId).equals(controlPlaneRequestId)
+    if (!OrdinaryFirstWalkLaunchRequest.controlPlaneRequestId(operatorOperationId)
+            .equals(controlPlaneRequestId)
         || pointerVersion != 1L) {
       throw new IllegalArgumentException("Exact ordinary first OPEN launch result required");
     }
