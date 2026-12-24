@@ -370,7 +370,26 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
               .fetch(
                   "SELECT to_jsonb(h)::TEXT||':'||xmin::TEXT value FROM flyway_schema_history_world_management_service h ORDER BY installed_rank")
               .getValues(0, String.class);
+      migration(f.dataSource, f.schema, "1070.9").migrate();
+      var beforeRegionUpdates =
+          f.dsl
+              .fetch(
+                  "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e ORDER BY catalog_epoch")
+              .getValues(0, String.class);
+      assertThat(beforeRegionUpdates).hasSize(15);
+      assertThat(
+              f.dsl
+                  .fetchSingle(
+                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=15")
+                  .get(0, Boolean.class))
+          .isTrue();
       migration(f.dataSource, f.schema, null).migrate();
+      assertThat(
+              f.dsl
+                  .fetch(
+                      "SELECT to_jsonb(e)::TEXT||':'||xmin::TEXT value FROM world_runtime_family_catalog_epoch e WHERE catalog_epoch<=15 ORDER BY catalog_epoch")
+                  .getValues(0, String.class))
+          .isEqualTo(beforeRegionUpdates);
       assertThat(
               f.dsl
                   .fetch(
@@ -403,7 +422,8 @@ class WorldPrivateFreshOperationPostgresIntegrationTest {
       assertThat(
               f.dsl
                   .fetchSingle(
-                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=15")
+                      "SELECT catalog_bytes=world_runtime_family_catalog_bytes(catalog_epoch) FROM world_runtime_family_catalog_epoch WHERE catalog_epoch=?",
+                      catalog.catalogEpoch())
                   .get(0, Boolean.class))
           .isTrue();
       assertThat(f.count("world_private_fresh_operation")).isZero();
