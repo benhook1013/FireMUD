@@ -152,6 +152,7 @@ public final class AuthenticatedDirectTextCommandReceiver {
         return failure("UNAVAILABLE", "Another gameplay command is still running");
       }
       try {
+        if (ordinary != null) connection.cancelExpiredUnstartedOrdinary(ordinary);
         return switch (command.type()) {
           case LOGIN -> {
             var credentials = command.credentialsPayload().orElse(null);

@@ -8,8 +8,11 @@ import static org.mockito.Mockito.when;
 
 import java.math.BigInteger;
 import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import net.firedevops.firemud.account.v1.IssueDirectTextConnectScopeResponse;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseEvidence.LeaseKind;
 import net.firedevops.firemud.common.account.admission.AccountGameplayAdmissionLeaseGrpcCodec.OperationEvidence;
@@ -18,6 +21,8 @@ import net.firedevops.firemud.common.account.capacity.TenantCapacityAdmission;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayAdmissionDecision;
 import net.firedevops.firemud.gamesession.binding.CanonicalGameplayBindingIdentity;
 import net.firedevops.firemud.gamesession.client.AccountGameplayAdmissionLeaseClient;
+import net.firedevops.firemud.gamesession.client.DirectTextConnectScopeTarget;
+import net.firedevops.firemud.gamesession.client.DirectTextIssuedConnectScope;
 import net.firedevops.firemud.gamesession.dto.CanonicalGameplayLoginResult;
 import net.firedevops.firemud.gamesession.dto.CanonicalPlayableTarget;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner.CurrentJoin;
@@ -57,6 +62,73 @@ class OrdinaryGameplayAdmissionOwnerTest {
       return new OrdinaryGameplayAdmissionOwner(
           prepare, bridge, leases, coordinator, reader, Clock.systemUTC(), 60_000);
     }
+  }
+
+  private static void retainedScopeExpiry(Fixture f) {
+    var issued = DirectTextIssuedConnectScope.fromAccountResponse(
+        f.account.toString(),
+        mock(DirectTextConnectScopeTarget.class),
+        IssueDirectTextConnectScopeResponse.newBuilder()
+            .setConnectScopeId("controlled-scope")
+            .setEvaluatedAt("2026-01-01T00:00:00Z")
+            .setConnectScopeExpiresAt("2026-01-01T00:00:30Z")
+            .build(),
+        Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC));
+    when(f.scope.issued()).thenReturn(issued);
+  }
+
+  @Test
+  void onlyExactExpiredBeforePreparationCanCancelTheLocalAttempt() {
+    var f = new Fixture();
+    retainedScopeExpiry(f);
+    var clock = mock(Clock.class);
+    var calls = new AtomicInteger();
+    var owner = new OrdinaryGameplayAdmissionOwner(
+        (attempt, join, login, current) -> {
+          calls.incrementAndGet();
+          throw new AssertionError("Expired scope must not dispatch preparation");
+        },
+        f.bridge, f.leases, f.coordinator, f.reader, clock, 60_000);
+    var attempt = owner.begin(f.join);
+    when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:29.999999999Z"));
+    assertThat(owner.cancelExpiredUnstartedAttempt(attempt, f.scope, f.join.requestId())).isFalse();
+
+    when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:30Z"));
+    when(f.scope.original()).thenThrow(new IllegalStateException("Original scope expired"));
+    assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(owner.cancelExpiredUnstartedAttempt(attempt,
+        mock(DirectTextAuthenticatedLobbyScope.class), f.join.requestId())).isFalse();
+    assertThat(owner.cancelExpiredUnstartedAttempt(attempt, f.scope, UUID.randomUUID())).isFalse();
+    assertThat(owner.cancelExpiredUnstartedAttempt(attempt, f.scope, f.join.requestId())).isTrue();
+
+    // The canceled local attempt cannot authorize any subsequent re-entry.
+    when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:01Z"));
+    assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
+        .isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> owner.recoverAdmitted(attempt, f.scope, f.join.requestId(), f.login, () -> true))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(calls.get()).isZero();
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
+  }
+
+  @Test
+  void thrownPreparationCannotBecomeAnExpiredNoEffectsAttempt() {
+    var f = new Fixture();
+    retainedScopeExpiry(f);
+    var clock = mock(Clock.class);
+    var owner = new OrdinaryGameplayAdmissionOwner(
+        (attempt, join, login, current) -> {
+          throw new IllegalStateException("Preparation reply lost");
+        },
+        f.bridge, f.leases, f.coordinator, f.reader, clock, 60_000);
+    var attempt = owner.begin(f.join);
+    when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:01Z"));
+    assertThatThrownBy(() -> owner.admit(attempt, f.join, f.login, () -> true))
+        .isInstanceOf(IllegalStateException.class).hasMessage("Preparation reply lost");
+    when(clock.instant()).thenReturn(Instant.parse("2026-01-01T00:00:30Z"));
+    assertThat(owner.cancelExpiredUnstartedAttempt(attempt, f.scope, f.join.requestId())).isFalse();
+    verifyNoInteractions(f.bridge, f.leases, f.coordinator, f.reader);
   }
 
   @Test
