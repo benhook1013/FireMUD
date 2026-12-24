@@ -284,6 +284,26 @@ public final class AuthenticatedDirectTextSessions {
       command.unlock();
     }
 
+    void cancelExpiredUnstartedOrdinary(OrdinaryGameplayAdmissionOwner owner) {
+      if (ordinaryAttempt == null
+          || admittedOrdinary != null
+          || joinedOrdinary == null
+          || selectedScope != joinedOrdinary.scope()) return;
+      if (!command.isHeldByCurrentThread() || !lifetime.writeLock().tryLock()) throw unavailable();
+      try {
+        requireLive();
+        if (owner.cancelExpiredUnstartedAttempt(
+            ordinaryAttempt, joinedOrdinary.scope(), joinedOrdinary.joinRequestId())) {
+          ordinaryAttempt = null;
+          ordinaryPlaySelector = null;
+          joinedOrdinary = null;
+          selectedScope = null;
+        }
+      } finally {
+        lifetime.writeLock().unlock();
+      }
+    }
+
     void logoutUnadmittedOrdinary() {
       requireNoOrdinaryAttempt();
       if (!lifetime.writeLock().tryLock()) throw unavailable();

@@ -28,6 +28,7 @@ import net.firedevops.firemud.gamesession.repository.OrdinaryGameplayAdmissionOw
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginCleanupOwner;
 import net.firedevops.firemud.gamesession.service.InitialGameplayLoginOwner;
 import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyOwner;
+import net.firedevops.firemud.gamesession.service.directtext.DirectTextAuthenticatedLobbyScope;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -211,6 +212,47 @@ class AuthenticatedDirectTextSessionsTest {
       verify(previous.cleanup()).abandonAndRetire(previous.original());
     } finally {
       connection.endCommand();
+      sessions.close(socket, CloseStatus.NORMAL);
+    }
+  }
+
+  @Test
+  void noEffectsCancellationClearsOnlyTheExactLocalLatchUnderCommandCustody() throws Exception {
+    var socket = socket();
+    sessions.open(socket);
+    var previous = fixture();
+    var connection = sessions.require(socket);
+    connection.login(previous.owner(), "player@example.test", "secret".toCharArray());
+    var pending = mock(OrdinaryGameplayAdmissionOwner.Attempt.class);
+    var ordinary = mock(OrdinaryGameplayAdmissionOwner.class);
+    var scope = mock(DirectTextAuthenticatedLobbyScope.class);
+    var joinId = UUID.randomUUID();
+    connection.ordinaryAttempt = pending;
+    connection.ordinaryPlaySelector = "original";
+    connection.selectedScope = scope;
+    connection.joinedOrdinary = new AuthenticatedDirectTextSessions.JoinedOrdinary(scope, joinId);
+    try {
+      assertThatThrownBy(() -> connection.cancelExpiredUnstartedOrdinary(ordinary))
+          .isInstanceOf(IllegalStateException.class);
+      verify(ordinary, never()).cancelExpiredUnstartedAttempt(any(), any(), any());
+      assertThat(connection.beginCommand()).isTrue();
+      try {
+        connection.cancelExpiredUnstartedOrdinary(ordinary);
+        assertThat(connection.ordinaryAttempt).isSameAs(pending);
+        assertThat(connection.selectedScope).isSameAs(scope);
+        when(ordinary.cancelExpiredUnstartedAttempt(pending, scope, joinId)).thenReturn(true);
+        connection.cancelExpiredUnstartedOrdinary(ordinary);
+        assertThat(connection.ordinaryAttempt).isNull();
+        assertThat(connection.ordinaryPlaySelector).isNull();
+        assertThat(connection.selectedScope).isNull();
+        assertThat(connection.joinedOrdinary).isNull();
+        assertThat(connection.<Boolean>withLogin((original, result) -> result == previous.result()))
+            .isTrue();
+        verify(previous.cleanup(), never()).abandonAndRetire(previous.original());
+      } finally {
+        connection.endCommand();
+      }
+    } finally {
       sessions.close(socket, CloseStatus.NORMAL);
     }
   }

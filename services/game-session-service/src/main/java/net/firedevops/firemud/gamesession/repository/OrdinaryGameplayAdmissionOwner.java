@@ -97,6 +97,9 @@ public final class OrdinaryGameplayAdmissionOwner {
         return retained;
       }
       if (attempt.prepared == null) {
+        // Set before calling the owner: a thrown or lost preparation reply
+        // is not evidence that no upstream effect was attempted.
+        attempt.preparationDispatchStarted = true;
         var prepared = preparation.prepare(attempt, join, login, current);
         requirePrepared(attempt, prepared);
         attempt.prepared = prepared;
@@ -143,6 +146,34 @@ public final class OrdinaryGameplayAdmissionOwner {
         Arrays.fill(credential, (byte) 0);
         Arrays.fill(originalLease, (byte) 0);
       }
+    }
+  }
+
+  /**
+   * Cancel only a local attempt whose exact scope expired before any preparation dispatch. This
+   * supplies no durable cleanup proof and never abandons an unresolved owner invocation.
+   */
+  public boolean cancelExpiredUnstartedAttempt(
+      Attempt attempt, DirectTextAuthenticatedLobbyScope scope, UUID joinRequestId) {
+    Objects.requireNonNull(attempt);
+    synchronized (attempt) {
+      if (attempt.owner != this
+          || attempt.originalScope != scope
+          || !attempt.joinRequestId.equals(joinRequestId)
+          || attempt.cancelled
+          || attempt.preparationDispatchStarted
+          || attempt.prepared != null
+          || attempt.bridgeObserved
+          || attempt.leaseObserved
+          || attempt.capacity != null
+          || attempt.finalDispatchStarted
+          || attempt.result != null
+          || scope.issued().isLive(clock)) {
+        return false;
+      }
+      // Fence use of this local identity even if the clock moves backwards.
+      attempt.cancelled = true;
+      return true;
     }
   }
 
@@ -232,7 +263,8 @@ public final class OrdinaryGameplayAdmissionOwner {
       UUID joinRequestId,
       CanonicalGameplayLoginResult login,
       BooleanSupplier current) {
-    if (!current.getAsBoolean()
+    if (attempt.cancelled
+        || !current.getAsBoolean()
         || !attempt.scopeRecordId.equals(scope.recordId())
         || !attempt.joinRequestId.equals(joinRequestId)
         || !attempt.target.equals(scope.publicTarget())
@@ -285,12 +317,15 @@ public final class OrdinaryGameplayAdmissionOwner {
     private final UUID transitionId = UUID.randomUUID();
     private final UUID sessionId = UUID.randomUUID();
     private final UUID capacityAttemptId = UUID.randomUUID();
+    private final DirectTextAuthenticatedLobbyScope originalScope;
     private final UUID scopeRecordId;
     private final UUID joinRequestId;
     private final UUID accountId;
     private final CanonicalPlayableTarget target;
     private PreparedOriginal prepared;
     private TenantCapacityAdmission.Request capacity;
+    private boolean preparationDispatchStarted;
+    private boolean cancelled;
     // These avoid reissuing an already observed step, never authorize final admission. The
     // coordinator independently rechecks the actual Account/issuer/region owners.
     private boolean bridgeObserved;
@@ -336,6 +371,7 @@ public final class OrdinaryGameplayAdmissionOwner {
     // coordinator returns, this connection cannot independently prove the latter.
     // Do not start another final operation or infer success from that partial receipt.
     void requireNoUnknownFinalDispatch() {
+      if (cancelled) throw unavailable();
       if (finalDispatchStarted && result == null) throw new RecoveryRequiredException();
     }
 
@@ -355,7 +391,8 @@ public final class OrdinaryGameplayAdmissionOwner {
 
     private Attempt(OrdinaryGameplayAdmissionOwner owner, CurrentJoin join) {
       this.owner = Objects.requireNonNull(owner);
-      scopeRecordId = join.scope().recordId();
+      originalScope = join.scope();
+      scopeRecordId = originalScope.recordId();
       joinRequestId = join.requestId();
       accountId = join.scope().evidence().accountId();
       target = join.scope().publicTarget();
