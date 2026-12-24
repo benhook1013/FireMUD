@@ -280,7 +280,58 @@ class DevInitialDraftCreationPostgresIntegrationTest {
             request.worldSlug(),
             request.worldDisplayName());
     var next = heldGrant(retry, System.currentTimeMillis() + 60_000L);
-    assertThat(fixture.owner(reader(next)).create(retry).request()).isEqualTo(retry);
+    var created = fixture.owner(reader(next)).create(retry);
+    assertThat(created.request()).isEqualTo(retry);
+
+    // A settled refusal does not depend on the tenant still having no Draft, nor on a new
+    // Account order. The next request owns its distinct committed receipt.
+    var readOnlyOwner =
+        fixture.owner(action -> {
+          throw new AssertionError("Retained outcomes require no Account order read");
+        });
+    assertThat(readOnlyOwner.readOutcome(request)).contains(outcome);
+    assertThat(readOnlyOwner.resolveExpired(request)).isEqualTo(outcome);
+    assertThat(readOnlyOwner.readOutcome(retry))
+        .contains(new DevInitialDraftOutcome.Created(created));
+    assertThat(readOnlyOwner.resolveExpired(retry))
+        .isEqualTo(new DevInitialDraftOutcome.Created(created));
+    assertThat(fixture.versions.count()).isEqualTo(1);
+    assertThat(fixture.dsl.fetchCount(DSL.table("game_design_dev_initial_draft_refusal")))
+        .isEqualTo(1);
+
+    // No unrelated request may adopt the later Draft or the earlier refusal.
+    var unrelated =
+        new DevInitialDraftCreationRequest(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            request.tenantOriginal(),
+            request.tenantReceipt(),
+            request.accountTenantCreationReceiptDigest(),
+            request.notes(),
+            request.registrationRequestId(),
+            request.tenantSlug(),
+            request.worldSlug(),
+            request.worldDisplayName());
+    assertThatThrownBy(() -> readOnlyOwner.readOutcome(unrelated))
+        .hasMessageContaining("conflicts with immutable original");
+    assertThatThrownBy(() -> readOnlyOwner.resolveExpired(unrelated))
+        .hasMessageContaining("conflicts with immutable original");
+    var changedRefusal =
+        new DevInitialDraftCreationRequest(
+            request.operatorOperationId(),
+            request.targetOperationId(),
+            request.tenantOriginal(),
+            request.tenantReceipt(),
+            request.accountTenantCreationReceiptDigest(),
+            "Different notes",
+            request.registrationRequestId(),
+            request.tenantSlug(),
+            request.worldSlug(),
+            request.worldDisplayName());
+    assertThatThrownBy(() -> readOnlyOwner.readOutcome(changedRefusal))
+        .hasMessageContaining("conflicts with its retained refusal");
+    assertThatThrownBy(() -> readOnlyOwner.resolveExpired(changedRefusal))
+        .hasMessageContaining("conflicts with its retained refusal");
   }
 
   @Test
