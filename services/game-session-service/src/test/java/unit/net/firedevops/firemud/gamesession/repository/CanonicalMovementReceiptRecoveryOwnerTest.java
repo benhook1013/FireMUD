@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -64,14 +65,15 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
     verifyNoInteractions(prepared.world);
     prepared.requireNoMutation();
     var absent = new Fixture(8, State.STAGED);
-    when(absent.installation.observeMovementLedger(absent.batches, Phase.READ, absent.deadline))
-        .thenReturn(
+    doReturn(
             new Ledger(
                 absent.owner,
                 new Snapshot(absent.owner, -1, null, null, null),
                 PendingObservation.ABSENT,
                 absent.grantDeadline,
-                Clock.systemUTC()));
+                Clock.systemUTC()))
+        .when(absent.installation)
+        .observeMovementLedger(absent.batches, Phase.READ, absent.deadline);
     assertThatThrownBy(absent::recover).isInstanceOf(IllegalStateException.class);
     verifyNoInteractions(absent.world);
     absent.requireNoMutation();
@@ -179,11 +181,12 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
               call.<Function<CanonicalGameplayOriginalNewCapacityExecutionBudget, ?>>getArgument(1)
                   .apply(budget));
       when(batches.readRecoveryRoot(owner, active)).thenReturn(move);
-      when(installation.observeMovementLedger(batches, Phase.READ, deadline))
-          .thenReturn(
+      doReturn(
               ledger(
                   active,
-                  state == State.PREPARED ? PendingObservation.ABSENT : PendingObservation.STAGED));
+                  state == State.PREPARED ? PendingObservation.ABSENT : PendingObservation.STAGED))
+          .when(installation)
+          .observeMovementLedger(batches, Phase.READ, deadline);
     }
 
     private Batch batch(State state) {
@@ -204,8 +207,9 @@ class CanonicalMovementReceiptRecoveryOwnerTest {
 
     private void commitAndClean() {
       when(batches.commit(owner, active, plan, receipt)).thenReturn(committed);
-      when(installation.observeMovementLedger(batches, Phase.CLEANUP, committed, deadline))
-          .thenReturn(ledger(committed, PendingObservation.APPLIED));
+      doReturn(ledger(committed, PendingObservation.APPLIED))
+          .when(installation)
+          .observeMovementLedger(batches, Phase.CLEANUP, committed, deadline);
     }
 
     private WorldReceipt recover() {

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -92,8 +93,9 @@ class CanonicalOrdinaryMovementExecutorTest {
             PendingObservation.ABSENT,
             fixture.grantDeadline,
             Clock.systemUTC());
-    when(fixture.installation.observeMovementLedger(fixture.batches, Phase.READ, fixture.deadline))
-        .thenReturn(clear, clear, fixture.ledger(fixture.staged, PendingObservation.STAGED));
+    doReturn(clear, clear, fixture.ledger(fixture.staged, PendingObservation.STAGED))
+        .when(fixture.installation)
+        .observeMovementLedger(fixture.batches, Phase.READ, fixture.deadline);
     when(fixture.batches.prepare(fixture.owner, fixture.plan, fixture.command, "MOVE north"))
         .thenReturn(fixture.initial);
     when(fixture.world.readReceipt(fixture.move, fixture.deadline)).thenReturn(Optional.empty());
@@ -241,11 +243,12 @@ class CanonicalOrdinaryMovementExecutorTest {
                   .apply(budget));
       when(batches.readRoot(owner, actor)).thenReturn(Optional.of(move));
       when(batches.readRetained(owner, plan, command)).thenReturn(initial);
-      when(installation.observeMovementLedger(batches, Phase.READ, deadline))
-          .thenReturn(
+      doReturn(
               ledger(
                   initial,
-                  state == State.PREPARED ? PendingObservation.ABSENT : PendingObservation.STAGED));
+                  state == State.PREPARED ? PendingObservation.ABSENT : PendingObservation.STAGED))
+          .when(installation)
+          .observeMovementLedger(batches, Phase.READ, deadline);
     }
 
     private Batch batch(State state) {
@@ -269,19 +272,21 @@ class CanonicalOrdinaryMovementExecutorTest {
     }
 
     private void stage(boolean advanced) {
-      when(installation.observeMovementLedger(batches, Phase.STAGE, initial, deadline))
-          .thenReturn(ledger(initial, PendingObservation.STAGED));
+      doReturn(ledger(initial, PendingObservation.STAGED))
+          .when(installation)
+          .observeMovementLedger(batches, Phase.STAGE, initial, deadline);
       when(batches.markStaged(owner, initial)).thenReturn(new StageResult(staged, advanced));
-      when(installation.observeMovementLedger(batches, Phase.READ, deadline))
-          .thenReturn(
-              ledger(initial, PendingObservation.ABSENT),
-              ledger(staged, PendingObservation.STAGED));
+      doReturn(
+              ledger(initial, PendingObservation.ABSENT), ledger(staged, PendingObservation.STAGED))
+          .when(installation)
+          .observeMovementLedger(batches, Phase.READ, deadline);
     }
 
     private void commitAndCleanup() {
       when(batches.commit(owner, staged, plan, receipt)).thenReturn(committed);
-      when(installation.observeMovementLedger(batches, Phase.CLEANUP, committed, deadline))
-          .thenReturn(ledger(committed, PendingObservation.APPLIED));
+      doReturn(ledger(committed, PendingObservation.APPLIED))
+          .when(installation)
+          .observeMovementLedger(batches, Phase.CLEANUP, committed, deadline);
     }
 
     private WorldReceipt execute() {
