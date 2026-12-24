@@ -99,6 +99,7 @@ import net.firedevops.firemud.worldmanagement.v1.PrepareWorldInstanceResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldInstanceLifecycleStatus;
 import org.flywaydb.core.Flyway;
 import org.jooq.DSLContext;
+import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -398,7 +399,14 @@ class RunOwnedWorldFixedPresetResourcesPostgresIntegrationTest {
                         + " ORDER BY catalog_epoch")
                 .getValues(0, Long.class))
         .containsExactlyElementsOf(LongStream.rangeClosed(1, 24).boxed().toList());
-    assertThat(dsl.fetchCount(DSL.table("world_player_movement_receipt"))).isZero();
+    // Other tests commit immutable movement receipts into the shared application schema.
+    // Prove the empty migration result against independently migrated storage instead.
+    String freshSchema = "world_movement_fresh_" + UUID.randomUUID().toString().replace("-", "");
+    var freshSource = dataSource(freshSchema);
+    migration(freshSource, freshSchema, null).migrate();
+    var fresh = DSL.using(freshSource, SQLDialect.POSTGRES);
+    assertThat(fresh.fetchCount(DSL.table(DSL.name(freshSchema, "world_player_movement_receipt"))))
+        .isZero();
   }
 
   @Test
