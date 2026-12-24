@@ -12,6 +12,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import net.firedevops.firemud.common.grpc.CommonGrpcClientProperties;
 
 /**
@@ -124,6 +126,15 @@ public final class FirstWalkTestInstall {
     return properties.entrySet().stream()
         .map(entry -> entry.getKey() + "=" + entry.getValue())
         .toArray(String[]::new);
+  }
+
+  /** Offers every setting to a whole-application test, with the ordinary server's TLS files. */
+  public void register(BiConsumer<String, Supplier<Object>> registry) {
+    properties.forEach((name, value) -> registry.accept(name, () -> value));
+    registry.accept("firemud.grpc.plaintext", () -> "false");
+    registry.accept("FIREMUD_GRPC_CERT_CHAIN_PATH", () -> tls().getCertChain());
+    registry.accept("FIREMUD_GRPC_PRIVATE_KEY_PATH", () -> tls().getPrivateKey());
+    registry.accept("FIREMUD_GRPC_CA_CERT_PATH", () -> tls().getCaCert());
   }
 
   /** The service's own outbound TLS files, as Spring would bind them. */
