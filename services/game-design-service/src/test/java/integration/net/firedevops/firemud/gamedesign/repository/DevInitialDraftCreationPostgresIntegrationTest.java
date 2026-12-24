@@ -80,7 +80,6 @@ class DevInitialDraftCreationPostgresIntegrationTest {
       assertThat(owner.create(request)).isEqualTo(one);
       assertThat(calls.get()).isEqualTo(prior);
       assertThat(fixture.versions.count()).isEqualTo(1);
-      assertThat(one.schemaVersion()).isEqualTo(2);
       assertThat(one.source().registrationRequestId()).isEqualTo(request.registrationRequestId());
       var source =
           new GameAuthoredWorldSourceRepository(fixture.dsl)
@@ -225,27 +224,14 @@ class DevInitialDraftCreationPostgresIntegrationTest {
   }
 
   @Test
-  void historicalV1CannotStartNewDraftAndRetainedSourceCannotBeAdopted() {
+  void retainedSourceCannotBeAdopted() {
     var fixture = fixture();
     var request = fixture.request();
-    var v1 =
-        new DevInitialDraftCreationRequest(
-            request.operatorOperationId(),
-            request.targetOperationId(),
-            request.tenantOriginal(),
-            request.tenantReceipt(),
-            request.accountTenantCreationReceiptDigest(),
-            request.notes());
-    var calls = new AtomicInteger();
     var owner =
-        fixture.owner(action -> {
-          calls.incrementAndGet();
-          return new DevOperatorGrant(
-              action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
-        });
-    assertThatThrownBy(() -> owner.create(v1)).hasMessageContaining("v2 source-bound");
-    assertThat(calls.get()).isZero();
-    // Real prior registration/claim is not authorized by a previously uncommitted v2 action.
+        fixture.owner(action ->
+            new DevOperatorGrant(
+                action, UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L));
+    // Real prior registration/claim is not authorized by a previously uncommitted action.
     var sources = new GameAuthoredWorldSourceRepository(fixture.dsl);
     var retained =
         fixture.write.execute(ignored ->

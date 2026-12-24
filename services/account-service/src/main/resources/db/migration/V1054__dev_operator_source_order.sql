@@ -60,15 +60,17 @@ BEGIN
     snapshot := convert_from(NEW.authority_payload, 'UTF8')::JSONB;
     now_millis := floor(extract(epoch FROM clock_timestamp()) * 1000)::BIGINT;
     expected_action := convert_to(concat_ws(E'\n',
-        'firemud/dev-operator-action/v1','playable-dev',NEW.kind,
+        CASE WHEN NEW.kind = 'CREATE_DRAFT' THEN 'firemud/dev-operator-action/v2' ELSE 'firemud/dev-operator-action/v1' END,'playable-dev',NEW.kind,
         NEW.operator_operation_id::TEXT,NEW.target_operation_id::TEXT,
         NEW.tenant_creation_operation_id::TEXT,NEW.tenant_uuid::TEXT,NEW.actor_account_uuid::TEXT,
         COALESCE(NEW.target_account_uuid::TEXT,'-'),COALESCE(NEW.target_version_uuid::TEXT,'-'),
         NEW.tenant_creation_receipt_digest,NEW.request_digest) || E'\n','UTF8');
-    expected_grant := convert_to(concat_ws(E'\n','firemud/dev-operator-grant/v1',
+    expected_grant := convert_to(concat_ws(E'\n',CASE WHEN NEW.kind = 'CREATE_DRAFT' THEN 'firemud/dev-operator-grant/v2' ELSE 'firemud/dev-operator-grant/v1' END,
         NEW.action_digest,NEW.token_jti::TEXT,NEW.authority_digest,
         NEW.valid_before_epoch_millis::TEXT) || E'\n','UTF8');
     IF NEW.producer_xid <> txid_current()
+        OR (NEW.kind = 'CREATE_DRAFT' AND substring(NEW.canonical_request FROM 1 FOR 41)
+            IS DISTINCT FROM int4send(37) || convert_to('dev-initial-draft-creation-request/v2', 'UTF8'))
         OR NEW.action_bytes IS DISTINCT FROM expected_action
         OR NEW.grant_bytes IS DISTINCT FROM expected_grant
         OR issuance.status <> 'COMMITTED'

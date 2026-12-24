@@ -17,7 +17,7 @@ public record DevOperatorGrant(
 
   public byte[] canonicalBytes() {
     return DevOperatorAction.frame(
-        "firemud/dev-operator-grant/v" + action.schemaVersion(),
+        "firemud/dev-operator-grant/v" + action.kind().schemaVersion(),
         action.digest(),
         tokenJti.toString(),
         authorityDigest,

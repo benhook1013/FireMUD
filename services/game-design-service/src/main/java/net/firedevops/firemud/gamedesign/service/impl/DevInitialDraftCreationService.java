@@ -79,9 +79,6 @@ public final class DevInitialDraftCreationService {
     var retained = readCommitted(request);
     var source = request.tenantReceipt();
     if (retained.isPresent()) return retained.orElseThrow();
-    if (request.schemaVersion() != 2) {
-      throw new IllegalArgumentException("New initial Draft requires a v2 source-bound request");
-    }
     // Actual Account order read outside SQL, whose durable source custody remains held
     // through this finite owner-write window; the SQL deferred guard also checks its deadline.
     var grant =

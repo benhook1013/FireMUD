@@ -117,9 +117,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
 
   @Test
   void exactSourceBoundReceiptRoundTripReadAndMutationRemainSeparate() {
-    var original = sourceBoundOriginal();
-    assertEquals(2, original.schemaVersion());
-    assertEquals(2, original.action().schemaVersion());
+    var original = original();
     var grant =
         new DevOperatorGrant(
             original.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
@@ -143,7 +141,6 @@ final class DevInitialDraftCreationGrpcServiceTest {
     var created =
         DevInitialDraftCreationGrpcCodec.verifyResponse(callId, original, committed.value);
     assertEquals(expected, created);
-    assertEquals(2, created.schemaVersion());
     assertEquals(expected.source(), created.source());
     assertEquals(original.registrationRequestId(), created.source().registrationRequestId());
     assertEquals(expected.worldIntakeRequestId(), created.worldIntakeRequestId());
@@ -176,7 +173,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
 
   @Test
   void committedCreationResponseRequiresExactAccountSettlementEvenOnRetry() {
-    var original = sourceBoundOriginal();
+    var original = original();
     var grant =
         new DevOperatorGrant(
             original.action(), UUID.randomUUID(), DIGEST, System.currentTimeMillis() + 60_000L);
@@ -211,30 +208,6 @@ final class DevInitialDraftCreationGrpcServiceTest {
     assertEquals(actual.digest(), committed.digest());
     verify(owner, times(4)).create(original);
     verify(account, times(4)).settle(original.action());
-  }
-
-  @Test
-  void historicalV1ReceiptRemainsReadableWithoutCreationOrSettlement() {
-    var legacy = original();
-    assertEquals(1, legacy.schemaVersion());
-    var expected = receipt(legacy, DIGEST);
-    var callId = UUID.randomUUID();
-    when(owner.readCommitted(legacy)).thenReturn(Optional.of(expected));
-    var history = new Collector();
-    asPeer(
-        ACCOUNT_PEER,
-        () ->
-            receiver.readInitialDraftReceipt(
-                DevInitialDraftCreationGrpcCodec.request(callId, legacy), history));
-    history.assertCompletedSuccessfully();
-    var actual = DevInitialDraftCreationGrpcCodec.verifyResponse(callId, legacy, history.value);
-    assertEquals(expected, actual);
-    assertEquals(1, actual.schemaVersion());
-    assertEquals(null, actual.source());
-    assertEquals(null, actual.worldIntakeRequestId());
-    verify(owner).readCommitted(legacy);
-    verify(owner, org.mockito.Mockito.never()).create(legacy);
-    verifyNoInteractions(account);
   }
 
   @Test
@@ -294,7 +267,11 @@ final class DevInitialDraftCreationGrpcServiceTest {
                 original.tenantOriginal(),
                 original.tenantReceipt(),
                 original.accountTenantCreationReceiptDigest(),
-                "  "));
+                "  ",
+                original.registrationRequestId(),
+                original.tenantSlug(),
+                original.worldSlug(),
+                original.worldDisplayName()));
   }
 
   private static DevInitialDraftCreationRequest original() {
@@ -319,18 +296,7 @@ final class DevInitialDraftCreationGrpcServiceTest {
         new Binding("playable-dev", id, accountOperation, actor, DIGEST, DIGEST),
         tenant,
         DIGEST,
-        "Initial Draft");
-  }
-
-  private static DevInitialDraftCreationRequest sourceBoundOriginal() {
-    var legacy = original();
-    return new DevInitialDraftCreationRequest(
-        legacy.operatorOperationId(),
-        legacy.targetOperationId(),
-        legacy.tenantOriginal(),
-        legacy.tenantReceipt(),
-        legacy.accountTenantCreationReceiptDigest(),
-        legacy.notes(),
+        "Initial Draft",
         UUID.randomUUID(),
         "dev-tenant",
         "two-room",
@@ -350,9 +316,6 @@ final class DevInitialDraftCreationGrpcServiceTest {
             tenant.sourceGameTenantKey(),
             tenant.provenanceKind());
     UUID genesis = UUID.randomUUID();
-    if (original.schemaVersion() == 1) {
-      return new DevInitialDraftCreationReceipt(original, target, genesis, DIGEST, grantDigest);
-    }
     // Controlled owner evidence uses the same canonical tuple/digests as the real source
     // registration and retained delivery claim. The adapter is not a database or socket proof.
     UUID sourceOperation = UUID.randomUUID();

@@ -2,17 +2,30 @@ package net.firedevops.firemud.worldmanagement.tenant;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import io.grpc.Context;
+import io.grpc.Metadata;
+import io.grpc.ServerCall;
+import io.grpc.ServerMethodDefinition;
+import io.grpc.Status;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import net.firedevops.firemud.common.account.sourceintake.AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient;
 import net.firedevops.firemud.common.authoring.DraftCommitBinding;
 import net.firedevops.firemud.common.authoring.DraftCommitOrderReadClient;
 import net.firedevops.firemud.common.gamedesign.AuthoredWorldVersionStateClient;
 import net.firedevops.firemud.common.gamedesign.GameDesignPublicationTerminalClient;
+import net.firedevops.firemud.common.grpc.GrpcPeerIdentity;
 import net.firedevops.firemud.common.publication.AccountPublicationAuthorizationReadClient;
 import net.firedevops.firemud.common.publication.AuthoredDraftPublishSelectionReadClient;
 import net.firedevops.firemud.worldmanagement.service.WorldDraftDesignDigestService;
+import net.firedevops.firemud.worldmanagement.v1.ReadSelectedOwnerWorldInventoryRequest;
+import net.firedevops.firemud.worldmanagement.v1.ReadSelectedOwnerWorldInventoryResponse;
 import net.firedevops.firemud.worldmanagement.v1.WorldDraftTerminalReadServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldOriginalDraftGraphApplyServiceGrpc;
 import net.firedevops.firemud.worldmanagement.v1.WorldPublicationTerminalCompletionServiceGrpc;
@@ -66,24 +79,7 @@ class WorldPlayableDevAuthoringManualFactoryTest {
 
   @Test
   void explicitCompositionExposesOnlyTheSevenDistinctReceiversAndNoMainWorldService() {
-    var clients =
-        new WorldPlayableDevAuthoringManualFactory.OwnerClients(
-            mock(DraftCommitOrderReadClient.class),
-            mock(AuthoredDraftPublishSelectionReadClient.class),
-            mock(AuthoredWorldVersionStateClient.class),
-            mock(AccountPublicationAuthorizationReadClient.class),
-            mock(AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient.class),
-            mock(GameDesignPublicationTerminalClient.class));
-    var components =
-        WorldPlayableDevAuthoringManualFactory.create(
-            true,
-            "playable-dev",
-            target,
-            mock(DSLContext.class),
-            mock(PlatformTransactionManager.class),
-            mock(WorldDraftDesignDigestService.class),
-            new ObjectMapper(),
-            clients);
+    var components = components();
     var names =
         components.services().stream()
             .map(service -> service.bindService().getServiceDescriptor().getName())
@@ -98,6 +94,66 @@ class WorldPlayableDevAuthoringManualFactoryTest {
             WorldPublicationTerminalCompletionServiceGrpc.SERVICE_NAME,
             WorldPublicationTerminalReadServiceGrpc.SERVICE_NAME);
     assertThat(names).noneMatch(name -> name.endsWith(".WorldManagementService"));
+  }
+
+  /** Entity and Automation copy selected World content; Game Logic reads none of it. */
+  @Test
+  void onlyEntityAndAutomationCanReadTheSelectedOwnerInventory() {
+    assertThat(refusalFor("entity-management-service")).isEmpty();
+    assertThat(refusalFor("automation-scripting-service")).isEmpty();
+    assertThat(refusalFor("game-logic-service")).contains(Status.Code.PERMISSION_DENIED);
+    assertThat(refusalFor("game-design-service")).contains(Status.Code.PERMISSION_DENIED);
+  }
+
+  @SuppressWarnings("unchecked")
+  private Optional<Status.Code> refusalFor(String service) {
+    var descriptor =
+        WorldSelectedOwnerInventoryReadServiceGrpc.getReadSelectedOwnerWorldInventoryMethod();
+    var method =
+        (ServerMethodDefinition<
+                ReadSelectedOwnerWorldInventoryRequest, ReadSelectedOwnerWorldInventoryResponse>)
+            components()
+                .selectedOwnerInventory()
+                .bindService()
+                .getMethod(descriptor.getFullMethodName());
+    ServerCall<ReadSelectedOwnerWorldInventoryRequest, ReadSelectedOwnerWorldInventoryResponse>
+        call = mock(ServerCall.class);
+    when(call.getMethodDescriptor()).thenReturn(descriptor);
+    var closed = new AtomicReference<Status.Code>();
+    doAnswer(
+            invocation -> {
+              closed.set(invocation.<Status>getArgument(0).getCode());
+              return null;
+            })
+        .when(call)
+        .close(any(), any());
+    Context.current()
+        .withValue(
+            GrpcPeerIdentity.CONTEXT_KEY,
+            GrpcPeerIdentity.parseUri("spiffe://firemud/ns/playable-dev/sa/" + service)
+                .orElseThrow())
+        .run(() -> method.getServerCallHandler().startCall(call, new Metadata()));
+    return Optional.ofNullable(closed.get());
+  }
+
+  private WorldPlayableDevAuthoringManualFactory.Components components() {
+    var clients =
+        new WorldPlayableDevAuthoringManualFactory.OwnerClients(
+            mock(DraftCommitOrderReadClient.class),
+            mock(AuthoredDraftPublishSelectionReadClient.class),
+            mock(AuthoredWorldVersionStateClient.class),
+            mock(AccountPublicationAuthorizationReadClient.class),
+            mock(AccountSelectedOwnerIntakeWorldClosureAuthorizationGrpcClient.class),
+            mock(GameDesignPublicationTerminalClient.class));
+    return WorldPlayableDevAuthoringManualFactory.create(
+        true,
+        "playable-dev",
+        target,
+        mock(DSLContext.class),
+        mock(PlatformTransactionManager.class),
+        mock(WorldDraftDesignDigestService.class),
+        new ObjectMapper(),
+        clients);
   }
 
   private static DraftCommitBinding.TargetProof proof(

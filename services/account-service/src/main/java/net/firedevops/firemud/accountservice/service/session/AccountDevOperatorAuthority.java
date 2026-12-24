@@ -101,7 +101,6 @@ final class AccountDevOperatorAuthority {
                 || !original.sources().equals(sources)) throw unavailable();
             return custody(original);
           }
-          requireNewAction(action);
           // Source-order acquisition refuses a waiting source mutation or admitted disclosure.
           fences.requirePublicationAdmission(sources);
           byte[] authority = current.source().evidence();
@@ -220,7 +219,6 @@ final class AccountDevOperatorAuthority {
       DevOperatorAction action, CapturedEnvironmentBoundary environment) {
     outsideSql();
     requireTarget(action.kind());
-    requireNewAction(action);
     Stored before =
         Objects.requireNonNull(
             transactions.execute(
@@ -344,10 +342,7 @@ final class AccountDevOperatorAuthority {
             row.get("target_account_uuid", UUID.class),
             row.get("target_version_uuid", UUID.class),
             row.get("tenant_creation_receipt_digest", String.class),
-            row.get("request_digest", String.class),
-            net.firedevops.firemud.common.authoring.DevOperatorCustodyGrpcCodec.decodeAction(
-                    row.get("action_bytes", byte[].class))
-                .schemaVersion());
+            row.get("request_digest", String.class));
     var grant =
         new DevOperatorGrant(
             action,
@@ -427,12 +422,6 @@ final class AccountDevOperatorAuthority {
   private static byte[] boundedCopy(byte[] bytes) {
     if (bytes == null || bytes.length == 0 || bytes.length > 128 * 1024) throw unavailable();
     return bytes.clone();
-  }
-
-  private static void requireNewAction(DevOperatorAction action) {
-    if (action.kind() == DevOperatorAction.Kind.CREATE_DRAFT && action.schemaVersion() != 2) {
-      throw unavailable();
-    }
   }
 
   private static void requireTarget(DevOperatorAction.Kind kind) {
