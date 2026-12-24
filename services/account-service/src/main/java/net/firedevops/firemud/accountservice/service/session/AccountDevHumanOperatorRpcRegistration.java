@@ -35,8 +35,11 @@ import net.firedevops.firemud.account.v1.DevHumanPublishCommittedDraftResponse;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsResponse;
 import net.firedevops.firemud.account.v1.DevHumanReadPreseededReceiptRequest;
+import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanRequest;
+import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
+import net.firedevops.firemud.accountservice.dto.CreateAccountRequest;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationGrpcCodec;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationReceipt;
 import net.firedevops.firemud.common.authoring.DevInitialDraftCreationRequest;
@@ -103,6 +106,10 @@ final class AccountDevHumanOperatorRpcRegistration {
       methods.add(
           DevHumanAuthoringOperatorServiceGrpc.getReadPreseededReceiptMethod().getFullMethodName());
     }
+    if (runner.firstHumanAvailable()) {
+      methods.add(
+          DevHumanAuthoringOperatorServiceGrpc.getRegisterFirstHumanMethod().getFullMethodName());
+    }
     var gate = new AccountDevOperatorInvocation(methods);
     factory.addService(ServerInterceptors.interceptForward(service, gate));
     return factory.createServer();
@@ -114,6 +121,45 @@ final class AccountDevHumanOperatorRpcRegistration {
 
     OperatorService(AccountDevHumanAuthoringPhaseRunner runner) {
       this.runner = runner;
+    }
+
+    @Override
+    public void registerFirstHuman(
+        DevHumanRegisterFirstHumanRequest wire,
+        StreamObserver<DevHumanRegisterFirstHumanResponse> out) {
+      if (!authorized(out)) return;
+      final AccountDevFirstHumanOwner.Registration registration;
+      try {
+        envelope(wire, wire.getSchemaVersionList());
+        registration =
+            new AccountDevFirstHumanOwner.Registration(
+                uuid(single(wire.getOperationIdList())),
+                new CreateAccountRequest(
+                    single(wire.getUsernameList()),
+                    single(wire.getEmailList()),
+                    single(wire.getSecretList())));
+      } catch (RuntimeException malformed) {
+        invalid(out);
+        return;
+      }
+      try {
+        var account = runner.registerFirstHuman(registration);
+        out.onNext(
+            DevHumanRegisterFirstHumanResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperationId(registration.operationId().toString())
+                .addAccountId(account.toString())
+                .build());
+        out.onCompleted();
+      } catch (AccountDevFirstHumanOwner.NotRegistered refused) {
+        out.onError(
+            Status.FAILED_PRECONDITION
+                .withDescription(
+                    "Nothing was registered: another account or other details already exist")
+                .asRuntimeException());
+      } catch (RuntimeException unresolved) {
+        unavailable(out);
+      }
     }
 
     @Override

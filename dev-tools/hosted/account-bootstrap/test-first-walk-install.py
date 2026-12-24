@@ -4,16 +4,21 @@ import argparse
 import base64
 import io
 import json
+import os
+import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -21,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "first-walk"))
 
 import first_walk_attestor as attestor
 import first_walk_cluster as clusters
+import first_walk_coordination as coordination
 import first_walk_install as installer
 import first_walk_keys as keyring
 import first_walk_layout as layout
@@ -29,7 +35,9 @@ import first_walk_migration as migration
 import first_walk_operators as owners
 import first_walk_proof as proof
 import first_walk_registration as registrations
+import first_walk_signer as signers
 import first_walk_state as state
+import first_walk_terms as creator_terms
 import first_walk_wire as wire
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
@@ -41,6 +49,8 @@ A, B, C, D, E = (f"{n}{n}{n}{n}{n}{n}{n}{n}-1111-4111-8111-111111111111" for n i
 SHA = "sha256:" + "1" * 64
 JAVA_ARTIFACT = layout.REPO / (
     "services/world-management-service/src/test/resources/controlled-first-walk-installation.json")
+ACCOUNT_TRUST = layout.REPO / "services/account-service/src/test/resources/first-walk-signer-trust.json"
+MATERIALIZER_BINDING = layout.REPO / "k8s/account-jwt-materializer/src/test/resources/first-walk-binding.json"
 KUBECTL = shutil.which("kubectl")
 
 
@@ -175,12 +185,14 @@ class KeysTest(unittest.TestCase):
         rows = [*keys.secrets(base_config()), *keys.public_config()]
         values = {base64.b64decode(value) for row in rows for value in {**row.get("data", {}), **row.get("binaryData", {})}
                   .values() if row["kind"] == "Secret"}
-        for name in ("workload-ca/ca.key", "operator-ca/ca.key", "operator/tls.key", "attestor/private.pem"):
+        for name in ("workload-ca/ca.key", "operator-ca/ca.key", "operator/tls.key", "harness/tls.key",
+                     "attestor/private.pem"):
             self.assertNotIn(keys.read(name), values)
         for password in ("postgres", "creator", "migration-redis", "migration-postgres"):
             self.assertNotIn(keys.password(password).encode(), values)
-        jwt = [base64.b64decode(row["data"]["current.key"]) for row in rows if row["metadata"]["name"].endswith("-local-jwt")]
-        self.assertEqual(len(set(jwt)), len(layout.SERVICES))
+        # Account orders its signer and the materializer writes it; this tool has no signing key to apply.
+        self.assertFalse({"jwt-signing-keys", "jwt-jwks"} & {row["metadata"]["name"] for row in rows})
+        self.assertEqual([row.get("data") for row in keyring.lifecycle_objects()], [{}, {"jwks.json": '{"keys":[]}'}])
         public = {row["metadata"]["name"]: row for row in keys.public_config()}
         self.assertEqual(set(public["firemud-grpc-tls"]["data"]), {"ca.crt"})
         self.assertNotIn("keys", repr(keys).lower().replace("installkeys", ""))
@@ -205,8 +217,8 @@ class KeysTest(unittest.TestCase):
             return {"metadata": {"name": name}, "spec": {"template": {"spec": {
                 "containers": [{"envFrom": [{"secretRef": {"name": secret}}]}]}}}}
 
-        keyring.require_private_custody([deployment(layout.ACCOUNT, "account-signer")])
-        for secret in ("account-signer", "unknown", f"firemud-grpc-{layout.ACCOUNT}"):
+        keyring.require_private_custody([deployment(layout.ACCOUNT, "jwt-signing-keys")])
+        for secret in ("jwt-signing-keys", "unknown", f"firemud-grpc-{layout.ACCOUNT}"):
             with self.subTest(secret=secret), self.assertRaisesRegex(RuntimeError, "may not mount"):
                 keyring.require_private_custody([deployment(layout.GAME_LOGIC, secret)])
 
@@ -224,14 +236,16 @@ class OverlayTest(unittest.TestCase):
         rows = manifests.deployments(manifests.pinned_overlay(self.objects, self.images))
         self.assertEqual({row["spec"]["replicas"] for row in rows.values()}, {0})
         used = set().union(*(keyring.secret_references(row) for row in rows.values()))
-        self.assertEqual(used, keyring.SECRET_OWNERS.keys() | keyring.PUBLIC_SECRETS)
+        self.assertEqual(used, (keyring.SECRET_OWNERS.keys() | keyring.PUBLIC_SECRETS)
+                         - {f"{layout.MATERIALIZER}-client"})
         flagged = {name for name, row in rows.items() if "FIREMUD_FIRST_WALK_ENABLED" in json.dumps(row)}
-        self.assertEqual(flagged, set(layout.DATABASES))
+        self.assertEqual(flagged, set(layout.SERVICES))
 
     def test_every_mounted_secret_key_exists(self):
         keys = shared_keys()
         data = {row["metadata"]["name"]: set(row["data"])
-                for row in (*keys.secrets(base_config()), *keys.public_config()) if row["kind"] == "Secret"}
+                for row in (*keys.secrets(base_config()), *keys.public_config(), *keyring.lifecycle_objects())
+                if row["kind"] == "Secret"}
         for name, row in manifests.deployments(self.objects).items():
             for volume in row["spec"]["template"]["spec"].get("volumes", ()):
                 secret = volume.get("secret")
@@ -250,7 +264,11 @@ class OverlayTest(unittest.TestCase):
             "outside playable-dev": change("Service", "postgres", lambda row: row["metadata"].update(namespace="dev")),
             "exposed outside": change("Service", layout.TCP_PROXY, lambda row: row["spec"].update(type="LoadBalancer")),
             "may not mount": change("Deployment", layout.WORLD, lambda row: row["spec"]["template"]["spec"][
-                "volumes"].append({"name": "x", "secret": {"secretName": "account-signer"}})),
+                "volumes"].append({"name": "x", "secret": {"secretName": "jwt-signing-keys"}})),
+            "unexpected helper": change("Deployment", layout.WORLD, lambda row: row["spec"]["template"]["spec"].update(
+                initContainers=[{"name": "protected-files", "volumeMounts": []}])),
+            "Kubernetes API": change("RoleBinding", layout.MATERIALIZER, lambda row: row["subjects"][0].update(
+                name=layout.WORLD)),
             "exactly the first walk": [row for row in self.objects if row["metadata"]["name"] != layout.WORLD],
         }
         for message, objects in cases.items():
@@ -324,6 +342,41 @@ class ClusterCommandTest(unittest.TestCase):
         secrets = [value for value in json.loads(keys.read("passwords.json")).values()] + ["admin-password"]
         self.assertFalse([value for value in secrets if value in argv])
         self.assertTrue(self.calls[1][1].startswith("admin-password\n"))
+
+
+class LockedSessionTest(unittest.TestCase):
+    """The advisory lock's session stays open for the whole change. The program stands in for kubectl and psql."""
+
+    def cluster(self, answers):
+        folder = private_temporary(self)
+        program = folder / "kubectl"
+        program.write_text(f"#!/bin/sh\nread -r password\nwhile read -r line; do echo \"$line\" >> {folder}/log\n"
+                           f"case \"$line\" in {answers} esac; done; echo closed >> {folder}/log\n")
+        program.chmod(0o700)
+        cluster = object.__new__(clusters.FirstWalkCluster)
+        cluster.kube, cluster.administrator = [str(program)], lambda: "admin-password"
+        return cluster, folder / "log"
+
+    def test_the_lock_is_held_until_the_change_is_done(self):
+        cluster, log = self.cluster("\"SELECT 'held';\") echo held;; \"SELECT 'still held';\") echo still held;;")
+        with cluster.locked_session("account_service", "lock/sha256:1"):
+            self.assertIn("pg_advisory_lock(hashtextextended('lock/sha256:1', 0))", log.read_text())
+            self.assertNotIn("closed", log.read_text())
+        self.assertIn("closed", log.read_text())
+        self.assertNotIn("admin-password", log.read_text())
+
+    def test_no_lock_means_no_change(self):
+        cluster, _ = self.cluster("*lock\\(*) exit 3;;")
+        with (
+            self.assertRaisesRegex(RuntimeError, "still using Coordination Redis"),
+            cluster.locked_session("account_service", "lock"),
+        ):
+            self.fail("changed without the lock")
+
+    def test_a_lost_session_is_not_a_success(self):
+        cluster, _ = self.cluster("\"SELECT 'held';\") echo held; exit 3;;")
+        with self.assertRaises((RuntimeError, OSError)), cluster.locked_session("account_service", "lock"):
+            time.sleep(0.3)
 
 
 class FakeOperators:
@@ -634,7 +687,7 @@ class FakeInstallCluster:
 
     def __init__(self, folder, events, before_change):
         self.folder, self.events, self._before = folder, events, before_change
-        self.target, self.attempted, self.databases = None, set(), False
+        self.target, self.attempted, self.databases, self.lost = None, set(), False, set()
         self.scope = None
 
     def apply(self, objects):
@@ -655,11 +708,16 @@ class FakeInstallCluster:
         return [{"kind": "Overlay", "metadata": {"name": "overlay"}}]
 
     def get(self, kind, name):
+        if name == "kube-root-ca.crt":
+            return {"data": {"ca.crt": "api ca"}}
         return self.target if name == "playable-dev-target" else {"metadata": {"uid": A}, "spec": {"template": {"spec": {
             "containers": [{"image": "x@" + SHA}]}}}}
 
-    def find(self, _kind, _name):
-        return self.target
+    def find(self, _kind, name):
+        return self.target if name == "playable-dev-target" else None
+
+    def first_walk_up(self, _name):
+        return True
 
     def start(self, *names):
         for name in names:
@@ -673,7 +731,10 @@ class FakeInstallCluster:
 
     def sql(self, _database, statement):
         if "start_session_operator_attempt" in statement:
-            return "1" if any(f"'first-walk-launch-{value}'" in statement for value in self.attempted) else "0"
+            for state_name, operations in (("LOST", self.lost), ("PENDING", self.attempted)):
+                if any(f"'first-walk-launch-{value}'" in statement for value in operations):
+                    return state_name
+            return ""
         return json.dumps({"pointers": [[layout.WORLD_SLUG, layout.REALM_SLUG, "OPEN", True]], "issuers": 1, "realm": [D]})
 
 
@@ -692,7 +753,15 @@ class FakeServiceOperators(FakeOperators):
     def create_creator(self):
         return self._event("creator", B)
 
-    def create_tenant(self, _creator):
+    def read_creator_terms(self, _creator):
+        return self._event("read terms", {**TERMS, "document": b"Your terms.", "documentDigest": SHA,
+                                          "creatorPartyId": C, "adultStatementDigest": SHA})
+
+    def accept_creator_terms(self, _terms):
+        return self._event("accept terms", {"creatorPartyId": C, "evidenceId": D})
+
+    def create_tenant(self, _creator, party):
+        assert party == C
         return self._event("tenant", b"draft-request")
 
     def create_initial_draft(self, _request):
@@ -719,7 +788,7 @@ class FakeServiceOperators(FakeOperators):
         self.launched = operation
         return self._event("launch", {"operation": operation})
 
-    def assign_character(self, _creator, _receipt):
+    def assign_character(self):
         return self._event("assignment", {"character": "x"})
 
 
@@ -734,13 +803,20 @@ def reviewed_draft(**changes):
         for row in rows]})
 
 
+TERMS = {
+    "operatorLegalIdentity": "Example Person", "operatorIdentityVersion": 1, "publicationEvidenceReference": "file 1",
+    "noticeEvidenceReference": "file 2", "effectiveAt": "2026-01-31T00:00:00Z", "adultStatement": "I am an adult.",
+    "adultStatementPolicyReference": "policy 1", "adultStatementPolicyVersion": 1,
+}
 FULL_ORDER = [
-    "keys", "create cluster", "images", "apply ConfigMap,Secret", "apply Overlay", "patch", "migrate",
-    "start postgres", "create databases", *(f"start {name}" for name in layout.REDIS),
-    f"start {layout.ACCOUNT}", f"start {layout.GAME_DESIGN}", "creator", "tenant", "draft", "apply ConfigMap",
+    "keys", "create cluster", "images", "apply ConfigMap,Secret", "apply ConfigMap,Secret", "apply Overlay", "patch",
+    "migrate", "start postgres", "create databases", *(f"start {name}" for name in layout.REDIS), "coordination",
+    f"start {layout.ACCOUNT}", f"start {layout.GAME_DESIGN}", "signer", "creator", "read terms", "accept terms",
+    "coordination", "tenant", "draft", "apply ConfigMap",
     f"start {layout.WORLD}", f"start {layout.ENTITY}", f"start {layout.AUTOMATION}", f"start {layout.GAME_LOGIC}",
-    "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "register", "claim", "launch",
-    "assignment", "revoke", f"start {layout.GATEWAY}", f"start {layout.TCP_PROXY}", "register", "walk",
+    "deliver", "prepare", "commit", "publish", f"start {layout.GAME_SESSION}", "coordination", "register",
+    "coordination", "claim", "launch", "coordination", "assignment", "revoke", f"start {layout.GATEWAY}",
+    f"start {layout.TCP_PROXY}", "coordination", "register", "coordination", "walk",
 ]
 
 
@@ -774,7 +850,13 @@ class InstallOrderTest(unittest.TestCase):
             (installer.FirstWalkInstall, "bind", self.bind),
             (installer.FirstWalkInstall, "step_keys", fake_keys),
             (installer.FirstWalkInstall, "step_cluster", lambda _t: events.append("create cluster") or {}),
-            (installer.FirstWalkInstall, "step_images", lambda _t: events.append("images") or {"driver": "d", "workloads": {}}),
+            (installer.FirstWalkInstall, "step_images", lambda _t: events.append("images") or {
+                "driver": "d", "materializer": "m", "workloads": {}}),
+            (installer, "trust_config", lambda *_: {"kind": "ConfigMap", "metadata": {"name": "trust"}}),
+            (coordination, "refresh", lambda *_: events.append("coordination") or {"bindingId": SHA, "fence": 1}),
+            (manifests, "deployments", lambda _objects: {layout.GAME_SESSION: {}}),
+            (installer, "SignerLifecycle", lambda *_a, **_k: SimpleNamespace(
+                establish=lambda: events.append("signer") or {"signer": "ACTIVE"})),
             (manifests, "pinned_overlay", lambda objects, _images: objects),
             (migration, "run_migration", migrate), (migration, "storage_pins", lambda _c: {}),
             (migration, "require_verified", lambda *_: None),
@@ -819,7 +901,11 @@ class InstallOrderTest(unittest.TestCase):
         return tool.cluster
 
     def run_tool(self, **options):
-        chosen = argparse.Namespace(accept_creator_terms=True, **options)
+        for name, content in (("operator-terms.json", json.dumps(TERMS)), ("operator-terms.txt", "Your terms.")):
+            (self.folder / name).write_text(content)
+        chosen = argparse.Namespace(**{
+            "accept_creator_terms": True, "new_launch": False, "creator_terms": self.folder / "operator-terms.json",
+            "creator_terms_document": self.folder / "operator-terms.txt", **options})
         self.tool = installer.FirstWalkInstall(self.folder, chosen, sleep=self.sleeps.append, out=lambda _line: None)
         self.tool.keys = shared_keys()
         with patch.object(installer.FirstWalkInstall, "bind", lambda tool: self.bind(tool)):
@@ -834,12 +920,12 @@ class InstallOrderTest(unittest.TestCase):
         self.run_tool()
         self.events.clear()
         tool = self.run_tool()
-        self.assertEqual(self.events, ["walk"])
+        self.assertEqual(self.events, ["coordination", "walk"])
         self.assertEqual(tool.journal.receipt("walk"), {"sessions": [False]})
 
     def test_resume_after_a_lost_reply_at_each_phase(self):
         """The same operation IDs are repeated; nothing that finished earlier runs again."""
-        for name in ("tenant", "draft", "deliver", "prepare", "commit", "publish", "launch", "assignment", "register"):
+        for name in ("creator", "accept terms", "tenant", "draft", "deliver", "prepare", "commit", "publish", "launch", "assignment", "register"):
             with self.subTest(lost=name):
                 self.setUp()
                 original = self.bind
@@ -864,8 +950,11 @@ class InstallOrderTest(unittest.TestCase):
                 self.assertEqual(self.events, FULL_ORDER[:split])
                 self.events.clear()
                 self.run_tool()
-                resumed = {"commit": "prepare"}.get(name, name)
-                self.assertEqual(self.events, FULL_ORDER[FULL_ORDER.index(resumed):])
+                resumed = {"commit": "prepare", "accept terms": "read terms"}.get(name, name)
+                start = FULL_ORDER.index(resumed)
+                # These three look at Coordination Redis again before they repeat anything.
+                self.assertEqual(self.events, FULL_ORDER[start - (1 if name in ("tenant", "assignment") else 0):]
+                                 if name != "launch" else ["coordination", *FULL_ORDER[start:]])
                 self.assertEqual({**self.tool.journal._body["operations"], **before, "artifact": None},
                                  {**self.tool.journal._body["operations"], "artifact": None})
 
@@ -887,21 +976,51 @@ class InstallOrderTest(unittest.TestCase):
         self.run_tool()
         self.assertEqual(self.events.count("create databases"), 1)
 
-    def test_lost_first_human_is_never_registered_twice(self):
+    def test_lost_launch_permission_is_a_named_stop(self):
         original = self.bind
 
         def failing(tool=None):
             fresh = self.operators is None
             result = original(tool)
             if fresh:
-                self.operators.fail_after = "creator"
+                self.operators.fail_after = "launch"
             return result
 
         self.bind = failing
+        with self.assertRaises(state.OutcomeUnknown):
+            self.run_tool()
+        lost = self.operators.launched
+        self.cluster.lost = {lost}
+        self.events.clear()
         for _ in range(2):
-            with self.assertRaises(state.OutcomeUnknown):
+            with self.assertRaisesRegex(RuntimeError, "LAUNCH_AUTHORIZATION_LOST.*--new-launch"):
                 self.run_tool()
-        self.assertEqual(self.events.count("creator"), 1)
+        self.assertEqual(self.events, ["coordination"] * 2)
+        self.run_tool(new_launch=True)
+        self.assertNotEqual(self.operators.launched, lost)
+        self.assertEqual(self.operators.claimed, self.operators.launched)
+
+    def test_terms_are_shown_and_must_be_accepted(self):
+        shown = []
+        with (
+            patch.object(creator_terms, "show", lambda terms, _out: shown.append(terms["document"])),
+            self.assertRaisesRegex(RuntimeError, "--accept-creator-terms"),
+        ):
+            self.run_tool(accept_creator_terms=False)
+        self.assertEqual(shown, [b"Your terms."])
+        self.assertNotIn("accept terms", self.events)
+        self.events.clear()
+        self.run_tool(creator_terms=None, creator_terms_document=None)
+        self.assertEqual(self.events, FULL_ORDER[FULL_ORDER.index("read terms"):])
+
+    def test_a_tenant_can_never_be_discarded(self):
+        self.run_tool()
+        with (
+            patch.object(installer, "delete_own_cluster") as delete,
+            self.assertRaisesRegex(RuntimeError, "may hold a world"),
+        ):
+            self.tool.discard()
+        delete.assert_not_called()
 
     def test_unused_claim_lapses_before_a_new_operation(self):
         original = self.bind
@@ -947,17 +1066,6 @@ class InstallOrderTest(unittest.TestCase):
 
 
 class InstallRefusalTest(unittest.TestCase):
-    def test_missing_interfaces_stop_by_name(self):
-        operators = owners.Operators(None, None, None)
-        for call in (operators.create_creator, lambda: operators.assign_character(A, b"")):
-            with self.assertRaises(state.InterfaceMissing):
-                call()
-
-    def test_consent_must_be_given(self):
-        tool = installer.FirstWalkInstall(private_temporary(self), argparse.Namespace(accept_creator_terms=False))
-        with self.assertRaisesRegex(RuntimeError, "consent"):
-            tool.step_tenant()
-
     def test_only_the_reviewed_world_is_committed(self):
         installer.require_reviewed_content(reviewed_draft())
         with self.assertRaisesRegex(RuntimeError, "not the reviewed"):
@@ -995,11 +1103,42 @@ class InstallRefusalTest(unittest.TestCase):
             return layout.CLUSTER + "\n"
 
         with self.assertRaisesRegex(RuntimeError, "already exists"):
-            clusters.create_kind_cluster(folder, "/kind", pinned, runner=runner)
+            clusters.create_kind_cluster(folder, "/kind", pinned, A, runner=runner)
         with self.assertRaisesRegex(RuntimeError, "pinned"):
-            clusters.create_kind_cluster(folder, "/kind", "kindest/node:latest", runner=runner)
+            clusters.create_kind_cluster(folder, "/kind", "kindest/node:latest", A, runner=runner)
         self.assertEqual(calls, [["/kind", "get", "clusters"]])
 
+    def test_only_this_folders_own_cluster_is_deleted(self):
+        folder, calls = private_temporary(self), []
+        nodes = [""]
+
+        def runner(argv, *_args, **_kwargs):
+            calls.append([str(value) for value in argv])
+            return nodes[0] if "ps" in argv else ""
+
+        clusters.create_kind_cluster(folder, "/kind", installer.pinned_node_image(), A, runner=lambda argv, *_a, **_k: (
+            (folder / "kubeconfig").touch() if "create" in argv else None) or "other\n")
+        node = {"Id": "1" * 64, "Config": {"Labels": {"io.x-k8s.kind.cluster": layout.CLUSTER}}, "Mounts": [
+            {"Type": "bind", "Source": str(folder / "owner"), "Destination": layout.NODE_OWNER, "RW": False}]}
+
+        def delete(marker=A, created=None, **changes):
+            return clusters.delete_own_cluster(
+                folder, "/kind", marker, created=created, runner=runner, container=lambda _n: {**node, **changes})
+
+        self.assertFalse(delete())
+        nodes[0] = "1" * 64 + "\n"
+        foreign = [{**node["Mounts"][0], "Source": "/another/owner"}]
+        for changes in ({"marker": B}, {"created": "2" * 64}, {"Mounts": []}, {"Mounts": foreign}, {"Id": "2" * 64}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "nothing was deleted"):
+                delete(**changes)
+        nodes[0] += "2" * 64 + "\n"
+        with self.assertRaisesRegex(RuntimeError, "nothing was deleted"):
+            delete()
+        self.assertFalse([call for call in calls if "delete" in call])
+        nodes[0] = "1" * 64 + "\n"
+        self.assertTrue(delete(created="1" * 64))
+        self.assertEqual(calls[-1], ["/kind", "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig",
+                                     str(folder / "kubeconfig")])
 
     def test_images_must_come_from_this_clean_checkout(self):
         head, answers = "f" * 40, {}
@@ -1018,10 +1157,449 @@ class InstallRefusalTest(unittest.TestCase):
             answers["inspect"] = head
             receipt = tool.step_images()
             self.assertEqual(set(receipt["workloads"]), {*layout.SERVICES, *layout.BACKING})
-            self.assertEqual(len({receipt["workloads"][name] for name in layout.REDIS}), 1)
+            # Account's sign-in limits need another exact Redis version than Coordination.
+            self.assertEqual(len({receipt["workloads"][name] for name in layout.REDIS}), 2)
+            self.assertEqual(receipt["workloads"]["redis-coord"], receipt["workloads"]["redis-coord-replica"])
             answers["status"] = " M file"
             with self.assertRaisesRegex(RuntimeError, "uncommitted"):
                 tool.step_images()
+
+
+class SignerCluster:
+    """Kubernetes, the materializer Job, Account's rows and the clock of one first signer."""
+
+    cluster_uid, namespace_uid = A, B
+    scope = SimpleNamespace(node_uid=C)
+
+    def __init__(self):
+        self.now, self.events, self.objects = 1_800_000_000, [], {}
+        self.outcomes = ["generation_recorded", "private_promotion_receipt_recorded"]
+        self.plan_row, self.verified, self.up, self.pod_uids = None, False, False, {}
+
+    def pod_of(self, name):
+        other = name == layout.GAME_SESSION
+        return ({"metadata": {"uid": C if other else D}, "spec": {"selector": {"matchLabels": {"app": name}}, "template": {"spec": {
+            "containers": [{"image": f"docker.io/library/{name}@{SHA}"}]}}}},
+            {"metadata": {"uid": self.pod_uids.get(name, B if other else E), "ownerReferences": [{"name": f"{name}-abc"}]},
+             "status": {"podIP": "10.244.0.9" if other else "10.244.0.8"}})
+
+    def apply(self, objects):
+        for row in objects:
+            self.objects[row["kind"], row["metadata"]["name"]] = row
+            if row["kind"] in ("Job", "Deployment"):
+                self.events.append("apply " + row["metadata"]["name"])
+
+    def find(self, kind, name):
+        return self.objects.get(({"job": "Job", "configmap": "ConfigMap"}[kind], name))
+
+    def get(self, kind, _name):
+        return {"job": {"status": {"succeeded": 1}}, "serviceaccount": {"metadata": {"uid": D}},
+                "configmap": {"data": {"ca.crt": "api ca\n"}}}[kind]
+
+    def change(self, verb, kind, name, *_options, **_kwargs):
+        self.objects.pop(("Job", name))
+        self.events.append(f"{verb} {kind}")
+
+    def read(self, verb, *_args, **_kwargs):
+        if verb != "logs":
+            return ""
+        outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+        if outcome == "private_promotion_receipt_recorded":
+            self.up = True
+        return json.dumps({"schemaVersion": 1, "outcome": outcome}, separators=(",", ":")) + "\n"
+
+    def exec(self, _name, *command):
+        assert command[-1].endswith("validator-inventory.json")
+        row = self.objects.get(("ConfigMap", "playable-dev-account-readiness"))
+        if row is None:
+            raise RuntimeError("no file")
+        # Account plans by itself once it sees both validators.
+        self.plan_row = self.plan_row or {
+            "operation": A, "digest": "1" * 64, "notBefore": self.now + 300, "expires": self.now + 600, "complete": True}
+        return row["data"]["validator-inventory.json"]
+
+    def sql(self, _database, statement):
+        if "FROM account_jwt_readiness_probe_plans" in statement:
+            return json.dumps(self.plan_row) if self.plan_row else ""
+        return '["account-service", "game-session-service"]|0' if self.verified else "|2"
+
+    def first_walk_up(self, _name):
+        return self.up
+
+    def stop(self, name):
+        self.events.append("stop " + name)
+
+    @contextmanager
+    def forward(self, name, port):
+        assert (name, port) == (layout.ACCOUNT, 6565)
+        yield SimpleNamespace(port=1)
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def verifier_config():
+    """The exact settings text of Account and Game Session in the checked-in overlay."""
+    values = re.findall(r"- name: FIREMUD_JWT_VERIFIER_CONFIG\n\s+value: '([^']+)'",
+                        (layout.OVERLAY / "service-inputs.yaml").read_text())
+    return {f"verifier-{name}": value for name, value in zip((layout.ACCOUNT, layout.GAME_SESSION), values, strict=True)}
+
+
+def game_session_deployment():
+    env = [{"name": name, "value": "true"} for name in (
+        "SERVICE_SCHEMA", "FIREMUD_FIRST_WALK_ENABLED", "FIREMUD_GAME_SESSION_ACCOUNT_PUBLIC_JWKS_ENABLED",
+        "FIREMUD_GAMEPLAY_AUTHENTICATED_LISTENER_ENABLED", "FIREMUD_JWT_VERIFIER_CONFIG")]
+    return {"kind": "Deployment", "metadata": {"name": layout.GAME_SESSION}, "spec": {"replicas": 0, "template": {
+        "spec": {"containers": [{"env": env, "readinessProbe": {"httpGet": {"path": "/actuator/health/firstWalk"}}}]}}}}
+
+
+class SignerTest(unittest.TestCase):
+    def setUp(self):
+        self.cluster, self.sent = SignerCluster(), []
+        self.keys = SimpleNamespace(spki=lambda leaf: sha256(leaf.encode()).hexdigest())
+
+    def establish(self, reply=None):
+        def send(_port, _keys, method, request, *, timeout, identity):
+            self.sent.append((method.rsplit("/", 1)[1], wire.fields(request, {1: ("plan", str)})["plan"], identity))
+            self.cluster.verified = reply is None or reply == "lost"
+            if reply is not None:
+                raise state.OutcomeUnknown("lost")
+            return b""
+
+        return signers.SignerLifecycle(
+            self.cluster, self.keys, send, image="m@" + SHA, game_session=game_session_deployment(),
+            sleep=self.cluster.sleep, clock=lambda: self.cluster.now, out=lambda _line: None).establish()
+
+    def test_order_waits_for_the_plan_and_restores_game_session(self):
+        started = self.cluster.now
+        self.assertEqual(self.establish(), {"signer": "ACTIVE"})
+        self.assertEqual(self.sent, [("DeliverCurrentPlan", f"{A}:{'1' * 64}", "harness")])
+        self.assertGreaterEqual(self.cluster.now - started, 300)
+        job, session = f"apply {layout.MATERIALIZER}", f"apply {layout.GAME_SESSION}"
+        self.assertEqual(self.cluster.events, [
+            job, session, "delete job", job, f"stop {layout.GAME_SESSION}", session, "delete job"])
+        self.assertEqual(self.cluster.objects["Deployment", layout.GAME_SESSION], game_session_deployment())
+        self.cluster.events.clear()
+        self.establish()  # An active signer is never touched again.
+        self.assertEqual(self.cluster.events, [f"stop {layout.GAME_SESSION}", session])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_lost_delivery_is_read_back(self):
+        self.establish("lost")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_unproven_or_expired_plan_stops(self):
+        with self.assertRaisesRegex(state.OutcomeUnknown, "not fully proven"):
+            self.establish("refused")
+        self.cluster.now += 600
+        self.assertRaisesRegex(RuntimeError, "expired unused.*discard", self.establish)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_restarted_validator_stops_before_delivery(self):
+        self.assertRaises(state.OutcomeUnknown, self.establish, "refused")
+        self.cluster.pod_uids[layout.GAME_SESSION] = A
+        self.assertRaisesRegex(RuntimeError, "game-session-service restarted", self.establish)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_readiness_mode_cannot_play(self):
+        (container,) = signers.readiness_only(game_session_deployment())["spec"]["template"]["spec"]["containers"]
+        self.assertEqual([row["name"] for row in container["env"]], [
+            "SERVICE_SCHEMA", "FIREMUD_JWT_VERIFIER_CONFIG", "FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED"])
+
+    def test_the_materializer_mounts_only_its_own_inputs(self):
+        _, job = signers.materializer_objects(self.cluster, self.keys, "ca", D, "m@" + SHA)
+        spec = job["spec"]["template"]["spec"]
+        self.assertEqual(job["spec"]["backoffLimit"], 0)
+        self.assertEqual(keyring.secret_references({"spec": {"template": {"spec": spec}}}),
+                         {f"{layout.MATERIALIZER}-client"})
+        self.assertNotIn("jwt-signing-keys", json.dumps(job))
+
+    def test_generated_files_are_the_ones_the_java_readers_check(self):
+        """AccountFirstWalkSignerTrustFilesTest and FirstWalkBindingTest parse exactly these committed bytes."""
+        trust = signers.trust_config(self.cluster, self.keys, "api ca\n")["data"]
+        pods = {name: self.cluster.pod_of(name) for name in (layout.ACCOUNT, layout.GAME_SESSION)}
+        readiness = signers.readiness_config(self.cluster, self.keys, "api ca\n", pods, now=1_800_000_000)["data"]
+        binding, _ = signers.materializer_objects(self.cluster, self.keys, "api ca\n", D, "m")
+        for path, wanted in ((ACCOUNT_TRUST, {**trust, **readiness, **verifier_config()}),
+                             (MATERIALIZER_BINDING, json.loads(binding["data"]["binding.json"]))):
+            self.assertEqual(json.loads(path.read_text()), wanted, f"{path.name} differs from what the tool writes")
+
+
+class CoordinationTest(unittest.TestCase):
+    def setUp(self):
+        self.cluster = ObservedCluster(shared_keys())
+        self.written, self.locks, self.account = {}, [], True
+        self.cluster.find = lambda _kind, _name: self.written.get("row")
+        self.cluster.apply = lambda rows: self.written.update(row=rows[0], locked=bool(self.locks))
+        self.cluster.running = lambda _name: self.account
+        original = self.cluster.exec
+        self.cluster.exec = lambda name, *command, **kwargs: (
+            self.written["row"]["data"]["binding.json"] if command[0] == "cat" else original(name, *command, **kwargs))
+
+        @contextmanager
+        def locked(database, lock):
+            self.locks.append((database, lock))
+            yield
+            self.locks.append("released")
+
+        self.cluster.locked_session = locked
+
+    def refresh(self):
+        return coordination.refresh(self.cluster, shared_keys(), lambda check, *_: self.assertTrue(check()))
+
+    def test_first_binding_is_the_one_game_session_derives_later(self):
+        receipt = self.refresh()
+        raw, _ = registrations.observe(self.cluster, shared_keys(), base_config(), installation_id=D, artifact_id=E)
+        self.assertEqual(receipt, {"bindingId": attestor.binding_of(json.loads(raw)["issuerCohort"])[
+            "acceptedAttestationDigest"], "fence": 1})
+        binding = json.loads(self.written["row"]["data"]["binding.json"])
+        self.assertEqual(set(binding), {"schema", "bindingId", "fence", "primaryRunId"})
+        self.assertEqual(self.locks, [])
+
+    def test_a_new_redis_process_raises_the_fence_under_accounts_lock(self):
+        first = self.refresh()
+        self.assertEqual(self.refresh(), first)
+        self.assertEqual(self.locks, [])
+        self.cluster.changes = {"run_id": "f" * 40}
+        for self.account in (True, False):
+            self.cluster.changes = {"run_id": ("e" if self.account else "d") * 40}
+            self.refresh()
+        self.assertEqual(json.loads(self.written["row"]["data"]["binding.json"])["fence"], 3)
+        self.assertTrue(self.written["locked"])
+        self.assertEqual(self.locks[0], (
+            "account_service", f"firemud-first-walk-account-coordination/{first['bindingId']}"))
+
+    def test_other_storage_is_refused(self):
+        self.refresh()
+        self.cluster.volumes["redis-coord"] = (str(uuid4()), str(uuid4()))
+        with self.assertRaisesRegex(RuntimeError, "other volumes"):
+            self.refresh()
+
+
+class CreatorTermsTest(unittest.TestCase):
+    def test_wording_comes_only_from_the_operator(self):
+        folder = private_temporary(self)
+        (folder / "in.json").write_text(json.dumps(TERMS))
+        (folder / "in.txt").write_text("Your terms.\n")
+        options = argparse.Namespace(creator_terms=folder / "in.json", creator_terms_document=folder / "in.txt")
+        journal = state.Journal(folder)
+        receipt = creator_terms.retain(folder, options, journal.operation)
+        self.assertEqual(creator_terms.retain(folder, options, journal.operation), receipt)
+        cluster = SimpleNamespace(cluster_uid=A, namespace_uid=B)
+        row = creator_terms.configuration(folder, receipt, cluster, journal.operation)
+        written = json.loads(row["data"]["terms.json"])
+        self.assertEqual({name: written[name] for name in TERMS}, TERMS)
+        self.assertEqual(set(written) - set(TERMS), {"schema", "publicationRequestId", "bindingRequestId", "hostedScopeId"})
+        self.assertNotEqual(written["publicationRequestId"], written["bindingRequestId"])
+        self.assertEqual(base64.b64decode(row["binaryData"]["document"]), b"Your terms.\n")
+        self.assertEqual(json.loads(row["data"]["environment.json"])["namespaceUid"], B)
+        (folder / "terms/document").write_text("Other terms.\n")
+        with self.assertRaisesRegex(RuntimeError, "were changed"):
+            creator_terms.configuration(folder, receipt, cluster, journal.operation)
+
+    def test_missing_or_malformed_terms_stop_before_a_cluster_exists(self):
+        self.assertLess(installer.STEPS.index("terms"), installer.STEPS.index("cluster"))
+        with self.assertRaisesRegex(RuntimeError, "--creator-terms FILE"):
+            creator_terms.retain(Path("/x"), argparse.Namespace(creator_terms=None, creator_terms_document=None), None)
+        for changes, message in (
+            ({"adultStatement": ""}, "adultStatement"), ({"operatorIdentityVersion": "1"}, "operatorIdentityVersion"),
+            ({"effectiveAt": "2999-01-01T00:00:00Z"}, "past UTC"), ({"extra": 1}, "exactly these fields"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
+                creator_terms.validate(json.dumps({**TERMS, **changes}).encode(), b"x")
+        with self.assertRaisesRegex(RuntimeError, "repeats"):
+            creator_terms.validate(b'{"a":1,"a":1}', b"x")
+        with self.assertRaisesRegex(RuntimeError, "empty"):
+            creator_terms.validate(json.dumps(TERMS).encode(), b" ")
+
+
+class OperatorCallsTest(unittest.TestCase):
+    def setUp(self):
+        self.journal, self.replies, self.calls = state.Journal(private_temporary(self)), [], []
+
+        @contextmanager
+        def forward(_service, port):
+            yield SimpleNamespace(port=port)
+
+        def send(port, _keys, method, request, *, timeout):
+            self.calls.append((port, method.rsplit("/", 1)[1], request))
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.operators = owners.Operators(
+            SimpleNamespace(forward=forward), SimpleNamespace(password=lambda _name: "secret"), self.journal, send=send)
+
+    def answer(self, outcome):
+        return wire.message((1, 1), (2, self.journal.operation("assignment")), (3, outcome), (4, b"r"), (5, SHA))
+
+    def test_first_human_repeats_the_same_operation(self):
+        operation = self.journal.operation("creator")
+        self.replies = [state.OutcomeUnknown("lost"), wire.message((1, 1), (2, operation), (3, B))]
+        self.assertRaises(state.OutcomeUnknown, self.operators.create_creator)
+        self.assertEqual(self.operators.create_creator(), B)
+        self.assertEqual(self.calls[0], self.calls[1])
+        self.assertNotIn("secret", json.dumps(self.journal._body))
+
+    def test_assignment_is_ordered_executed_and_read_back(self):
+        done = wire.message((1, 1), (2, self.journal.operation("assignment")), (3, b"r"), (4, SHA))
+        self.replies = [state.OutcomeUnknown("unsettled"), self.answer("HELD"), done, self.answer("COMMITTED")]
+        self.assertEqual(self.operators.assign_character()["receiptDigest"], SHA)
+        self.assertEqual([row[:2] for row in self.calls], [
+            (17669, "ReadPreseededReceipt"), (17669, "AssignPreseeded"), (17678, "AssignPreseededOperation"),
+            (17669, "ReadPreseededReceipt")])
+        self.replies, self.calls[:] = [self.answer("COMMITTED")], []
+        self.operators.assign_character()
+        self.assertEqual([row[1] for row in self.calls], ["ReadPreseededReceipt"])
+
+    def test_only_a_final_refusal_of_the_order_retires_its_operation(self):
+        first = self.journal.operation("assignment")
+        self.replies = [owners.NotApplied("not settled"), state.OutcomeUnknown("lost")]
+        self.assertRaises(state.OutcomeUnknown, self.operators.assign_character)
+        self.assertEqual(self.journal.operation("assignment"), first)
+        self.replies = [owners.NotApplied("not settled"), owners.NotApplied("final")]
+        self.assertRaisesRegex(RuntimeError, "uses a new operation", self.operators.assign_character)
+        self.assertNotEqual(self.journal.operation("assignment"), first)
+
+    def test_accepted_terms_echo_exactly_what_was_shown(self):
+        shown = {"creatorPartyId": C, "termsVersionId": D, "documentDigest": SHA, "operatorLegalIdentity": "Example",
+                 "operatorIdentityVersion": 3, "adultStatementDigest": SHA}
+        self.replies = [wire.message((1, 1), (2, self.journal.operation("creator-terms-acceptance")), (3, E), (4, C))]
+        self.assertEqual(self.operators.accept_creator_terms(shown)["creatorPartyId"], C)
+        sent = wire.fields(self.calls[0][2], {1: ("v", int), 2: ("p", bytes), 10: ("confirms", int), 11: ("accepts", int),
+                                             8: ("version", int), **{n: (str(n), str) for n in (3, 4, 5, 6, 7, 9)}})
+        self.assertEqual((sent["4"], sent["5"], sent["6"], sent["7"], sent["version"], sent["9"], sent["confirms"],
+                          sent["accepts"]), (C, D, SHA, "Example", 3, SHA, 1, 1))
+
+
+class ProtectedFilesTest(unittest.TestCase):
+    def test_copies_are_plain_read_only_and_follow_the_projection(self):
+        root, script = private_temporary(self), layout.OVERLAY / "protected-files.sh"
+        env = {"PATH": "/usr/bin:/bin", "PROTECTED_FILES_ROOT": str(root)}
+        for folder in ("source/trust", "source/readiness", "source/token", "protected/etc", "protected/token"):
+            (root / folder).mkdir(parents=True)
+
+        def project(folder, generation, files):
+            target = root / "source" / folder / f"..{generation}"
+            target.mkdir()
+            for name, content in files.items():
+                (target / name).write_text(content)
+            (root / "source" / folder / "..new").symlink_to(target.name)
+            (root / "source" / folder / "..new").rename(root / "source" / folder / "..data")
+
+        def ready():
+            return subprocess.run(["bash", str(script), "check"], env=env, check=False).returncode == 0
+
+        def wait(check):
+            deadline = time.monotonic() + 40
+            while not check():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.1)
+
+        self.assertFalse(ready())
+        project("trust", "1", {"binding.json": "{}", "serving-ca.pem": "ca", "materializer.properties": "a=b"})
+        project("token", "1", {"token": "one"})
+        # Its own process group, so that its sleep ends with it.
+        process = subprocess.Popen(["bash", str(script)], env=env, start_new_session=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: os.killpg(process.pid, signal.SIGKILL))
+        wait(ready)
+        token = root / "protected/token/token"
+        binding = root / "protected/etc/account-jwt-api/binding.json"
+        self.assertEqual((binding.lstat().st_mode & 0o7777, binding.is_symlink()), (0o440, False))
+        self.assertEqual((token.read_text(), token.stat().st_mode & 0o7777), ("one", 0o440))
+        self.assertFalse((root / "protected/etc/account-jwt-readiness/binding.properties").exists())
+        project("token", "2", {"token": "two"})
+        project("readiness", "1", {"readiness.properties": "c=d", "validator-inventory.json": "{}"})
+        wait(lambda: token.read_text() == "two"
+             and (root / "protected/etc/account-jwt-api/validator-inventory.json").exists())
+
+
+class OverlayAgainstSourcesTest(unittest.TestCase):
+    """Every setting, mount and port of the overlay must be one that the Java sources really read."""
+
+    # Agreed with lanes whose code is not merged here yet. Remove each name once its lane is.
+    waiting: ClassVar = {
+        **{f"/run/firemud/first-walk/{name}": "account" for name in (
+            "account-abuse-cache", "account-abuse-hmac", "creator-terms", "start-session-fingerprint")},
+        "FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED": "account",
+        **{f"FIREMUD_ACCOUNT_JWT_SIGNER_LIFECYCLE_{name}": "account" for name in ("ENABLED", "POD_IP", "POD_UID")},
+        **dict.fromkeys(("17614", "17632", "17651"), "look"), **dict.fromkeys(("17631", "17672", "17673"), "admission"),
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        if not KUBECTL:
+            raise unittest.SkipTest("kubectl is not installed")
+        raw = subprocess.check_output([KUBECTL, "kustomize", str(layout.OVERLAY)], text=True, timeout=60)
+        cls.objects = [row for row in yaml.safe_load_all(raw) if row]
+        cls.ports_source = (layout.REPO / "services/common-security/src/main/java/net/firedevops/firemud/common/firstwalk"
+                            / "FirstWalkPorts.java").read_text()
+        text = "\n".join(
+            path.read_text(encoding="utf-8") for folder in ("services", "libs") if (layout.REPO / folder).is_dir()
+            for path in (layout.REPO / folder).glob("*/src/main/**/*") if path.suffix in (".java", ".yml", ".properties"))
+        cls.text = text
+
+        def env(name):
+            return name.replace("-", "_").replace(".", "_").upper()
+
+        # Spring reads a setting's dashes as underscores, or as nothing.
+        names = set(re.findall(r"firemud(?:\.[a-z0-9-]+)+", text))
+        cls.settings = {env(name) for name in names} | {env(name.replace("-", "")) for name in names}
+        # A name put together from two literals, such as "firemud.first-walk." and "pod-ip".
+        literals = set(re.findall(r'"([a-z0-9]+(?:[.-][a-z0-9]+)*)"', text))
+        cls.starts = {env(name) + "_" for name in re.findall(
+            r'(?:prefix\s*=\s*"|")(firemud(?:\.[a-z0-9-]+)+)\.?"', text)}
+        cls.ends = {env(name) for name in literals} | {env(name.replace("-", "")) for name in literals}
+        cls.settings |= set(re.findall(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b", text))
+        # Bound classes: their prefix is a literal, their fields are not.
+        cls.prefixes = tuple(env(name) + "_" for name in re.findall(
+            r'@ConfigurationProperties\(\s*(?:prefix\s*=\s*)?"([a-z0-9.-]+)"', text))
+
+    def settle(self, missing, what):
+        unknown = sorted(missing - self.waiting.keys())
+        self.assertFalse(unknown, f"{what} that no Java source reads")
+        if missing:
+            self.skipTest(f"{what} waiting for another lane's merge: " + ", ".join(
+                f"{name} ({self.waiting[name]})" for name in sorted(missing)))
+
+    def test_settings(self):
+        used = {row["name"] for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES
+                for row in item["spec"]["template"]["spec"]["containers"][0].get("env", ())
+                if not row["name"].startswith(("SPRING_", "MANAGEMENT_"))}  # Spring's own.
+        used.add("FIREMUD_GAME_SESSION_ACCOUNT_SIGNER_READINESS_ENABLED")  # Set by the signer step alone.
+        self.settle({name for name in used if name not in self.settings and not name.startswith(self.prefixes)
+                     and not any(name.startswith(start) and name.removeprefix(start) in self.ends
+                                 for start in self.starts)}, "Settings")
+
+    def test_mounts(self):
+        containers = [item["spec"]["template"]["spec"]["containers"][0]
+                      for name, item in manifests.deployments(self.objects).items() if name in layout.SERVICES]
+        # A path that a setting names is covered by test_settings.
+        named = {row.get("value") for container in containers for row in container.get("env", ())}
+        used = {mount["mountPath"] for container in containers for mount in container["volumeMounts"]
+                if "/firemud" in mount["mountPath"]} - named
+        self.settle({path for path in used if path not in self.text and f'"{path.rsplit("/", 1)[1]}' not in self.text},
+                    "Mounts")
+
+    def test_private_ports(self):
+        known = {int(port): name for name, port in re.findall(r"int ([A-Z_]+) = (17\d{3});", self.ports_source)}
+        operators = {port for port, name in known.items() if name.endswith("OPERATOR")}
+        opened = {}
+        for row in self.objects:
+            if row["kind"] == "Service":
+                opened.update({port["port"]: row["metadata"]["name"] for port in row["spec"]["ports"]
+                               if 17600 <= port["port"] < 17700})
+        self.assertFalse(opened.keys() & ({*layout.OPERATOR_PORTS.values(), layout.ASSIGNMENT_OPERATOR_PORT} | operators))
+        self.assertLessEqual(operators, {*layout.OPERATOR_PORTS.values(), layout.ASSIGNMENT_OPERATOR_PORT})
+        for port in opened.keys() & known.keys():
+            self.assertTrue(known[port].startswith(opened[port].removesuffix("-service").split("-management")[0].split(
+                "-scripting")[0].replace("-", "_").upper()), (port, known[port]))
+        self.assertFalse(sorted(known.keys() - opened.keys() - operators), "Private listeners without a Service port")
+        self.settle({str(port) for port in opened.keys() - known.keys()}, "Ports")
 
 
 class ScriptedWorld:
@@ -1034,7 +1612,8 @@ class ScriptedWorld:
             self.lines.append(line.split()[0] if line.startswith("LOGIN") else line)
             if line.startswith("MOVE") and not self.stuck:
                 self.room = layout.FAR_ROOM if line.endswith("EAST") else layout.START_ROOM
-            return f"{expected[0]}\n{self.room}\n"
+            return (f"{expected[0]}\n\x1b[1mRoom: {self.room} (ID: 7)\x1b[0m\r\n"
+                    f"Long: Between the {layout.START_ROOM} and the {layout.FAR_ROOM}.\r\n")
 
         yield proof.Player(name, send)
 
@@ -1042,7 +1621,8 @@ class ScriptedWorld:
         return self.player("telnet")
 
     def websocket(self, *_args):
-        return self.player("websocket")
+        self.lines.append("PUBLIC SOCKET")
+        return {"transport": "websocket", "refused": "CONNECT_TOKEN_MISSING"}
 
 
 class WalkingProofTest(unittest.TestCase):
@@ -1053,9 +1633,10 @@ class WalkingProofTest(unittest.TestCase):
     def test_telnet_then_websocket_then_restart(self):
         world, restarts = ScriptedWorld(), []
         sessions = self.walk(world, lambda: restarts.append(len(world.lines)))
-        self.assertEqual([row["transport"] for row in sessions], ["telnet", "websocket", "telnet", "websocket"])
+        self.assertEqual([row["transport"] for row in sessions], ["telnet", "websocket", "telnet"])
         self.assertEqual(sessions[0]["rooms"], [layout.START_ROOM, layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
-        self.assertEqual(sessions[1]["rooms"], [layout.FAR_ROOM, layout.START_ROOM, layout.FAR_ROOM])
+        self.assertEqual(world.lines.count("LOGIN"), 2)
+        self.assertEqual(world.lines[-1], "LOGOUT")
         self.assertEqual(world.lines[:8], [
             "LOGIN", "WORLDS", "REALMS school-and-forest", "JOIN school-and-forest", "PLAY school-and-forest", "LOOK",
             "MOVE EAST", "LOOK"])

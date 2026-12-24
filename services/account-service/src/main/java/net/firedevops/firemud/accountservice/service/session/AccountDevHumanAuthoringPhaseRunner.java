@@ -31,6 +31,7 @@ final class AccountDevHumanAuthoringPhaseRunner {
   private final AccountDevCreatorTermsInstallation creatorTerms;
   private final AccountDevAuthoringPhaseDriver phases;
   private final AccountDevFirstWalkAssignmentOwner assignment;
+  private final AccountDevFirstHumanOwner firstHuman;
 
   AccountDevHumanAuthoringPhaseRunner(
       boolean enabled,
@@ -39,10 +40,10 @@ final class AccountDevHumanAuthoringPhaseRunner {
       AccountRecentReauthenticationService reauthentication,
       AccountDevCreatorTermsInstallation creatorTerms,
       AccountDevAuthoringPhaseDriver phases) {
-    this(enabled, namespace, issuer, reauthentication, creatorTerms, phases, null);
+    this(enabled, namespace, issuer, reauthentication, creatorTerms, phases, null, null);
   }
 
-  /** A null assignment owner keeps the first-character methods unregistered. */
+  /** A null assignment or first-human owner keeps its own methods unregistered. */
   AccountDevHumanAuthoringPhaseRunner(
       boolean enabled,
       String namespace,
@@ -50,7 +51,8 @@ final class AccountDevHumanAuthoringPhaseRunner {
       AccountRecentReauthenticationService reauthentication,
       AccountDevCreatorTermsInstallation creatorTerms,
       AccountDevAuthoringPhaseDriver phases,
-      AccountDevFirstWalkAssignmentOwner assignment) {
+      AccountDevFirstWalkAssignmentOwner assignment,
+      AccountDevFirstHumanOwner firstHuman) {
     if (!DevOperatorAction.enabledInNamespace(enabled, namespace)) throw unavailable();
     this.issuer = Objects.requireNonNull(issuer);
     this.reauthentication = Objects.requireNonNull(reauthentication);
@@ -58,6 +60,16 @@ final class AccountDevHumanAuthoringPhaseRunner {
     this.terms = Objects.requireNonNull(creatorTerms.hostedTerms());
     this.phases = Objects.requireNonNull(phases);
     this.assignment = assignment;
+    this.firstHuman = firstHuman;
+  }
+
+  boolean firstHumanAvailable() {
+    return firstHuman != null;
+  }
+
+  UUID registerFirstHuman(AccountDevFirstHumanOwner.Registration registration) {
+    if (firstHuman == null) throw unavailable();
+    return firstHuman.register(registration);
   }
 
   /** Caller retains these original nonsecret inputs across an incomplete creation. */

@@ -5,16 +5,18 @@ import os
 import re
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import first_walk_layout as layout
-from kind_native_backing import require, run, uid
+from kind_native_backing import require, run, uid, write_private
 from kind_smoke_scope import DOCKER_ARGV_PREFIX, InstalledSmokeScope, RetainedPod, _container, port_forward
 
 _PINNED_NODE_IMAGE = re.compile(r"kindest/node:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}")
+_PSQL = 'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"'
+_MARKER = "cluster-marker"  # Written before the cluster exists, in the folder only its node mounts.
 
 
-def create_kind_cluster(folder, kind, node_image, *, runner=run):
+def create_kind_cluster(folder, kind, node_image, marker, *, runner=run):
     """Create the one dedicated cluster. An existing cluster of this name is never adopted here."""
     require(_PINNED_NODE_IMAGE.fullmatch(node_image) is not None, "A pinned kindest/node image is required")
     require(layout.CLUSTER not in runner([str(kind), "get", "clusters"]).split(),
@@ -22,6 +24,8 @@ def create_kind_cluster(folder, kind, node_image, *, runner=run):
     owner = folder / "owner"
     for path in (owner, owner / "initial-account"):
         path.mkdir(mode=0o700, exist_ok=True)
+    if not (owner / _MARKER).exists():
+        write_private(owner / _MARKER, marker + "\n")
     config = {
         "kind": "Cluster",
         "apiVersion": "kind.x-k8s.io/v1alpha4",
@@ -37,6 +41,26 @@ def create_kind_cluster(folder, kind, node_image, *, runner=run):
         json.dumps(config), timeout=300,
     )
     (folder / "kubeconfig").chmod(0o600)
+
+
+def delete_own_cluster(folder, kind, marker, *, created=None, runner=run, container=_container):
+    """Delete the one cluster this folder created. Every other cluster and kubectl context stays untouched."""
+    label = f"label=io.x-k8s.kind.cluster={layout.CLUSTER}"
+    nodes = runner([*DOCKER_ARGV_PREFIX, "ps", "--all", "--no-trunc", "--quiet", "--filter", label], None).split()
+    if not nodes:
+        return False
+    node = container(layout.NODE)
+    mounts = [(row["Type"], row["Source"], row["RW"]) for row in node["Mounts"]
+              if row["Destination"] == layout.NODE_OWNER]
+    path = folder / "owner" / _MARKER
+    require(
+        nodes == [node["Id"]] and node["Config"]["Labels"].get("io.x-k8s.kind.cluster") == layout.CLUSTER
+        and mounts == [("bind", str(folder / "owner"), False)] and created in (None, node["Id"])
+        and path.is_file() and path.read_text(encoding="ascii") == marker + "\n",
+        "This folder cannot prove that it created the cluster firemud-playable-dev; nothing was deleted")
+    runner([str(kind), "delete", "cluster", "--name", layout.CLUSTER, "--kubeconfig", str(folder / "kubeconfig")],
+           None, timeout=180)
+    return True
 
 
 class FirstWalkCluster:
@@ -115,6 +139,22 @@ class FirstWalkCluster:
         )
         return live, pod
 
+    def running(self, deployment):
+        """Whether a ready Pod exists now. It may be about to change."""
+        return any(
+            row["type"] == "Ready" and row["status"] == "True"
+            for pod in self.items("pods", f"app={deployment}") if not pod["metadata"].get("deletionTimestamp")
+            for row in pod.get("status", {}).get("conditions", ()))
+
+    def first_walk_up(self, deployment):
+        """The service's own answer about its private listeners."""
+        try:
+            raw = self.exec(deployment, "curl", "--silent", "--max-time", "10",
+                            "http://127.0.0.1:8080/actuator/health/firstWalk")
+            return json.loads(raw).get("status") == "UP"
+        except (RuntimeError, subprocess.SubprocessError, ValueError, AttributeError):
+            return False
+
     def exec(self, deployment, *command, body=None, timeout=30):
         """Run a read inside a workload. Secrets go through ``body``, never through arguments."""
         return self.read("exec", "-i", f"deployment/{deployment}", "--", *command, body=body, timeout=timeout)
@@ -123,7 +163,7 @@ class FirstWalkCluster:
         """The administrator's password and the statement both go through standard input."""
         return send(
             "exec", "-i", "deployment/postgres", "--", "sh", "-ceu",
-            'IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql "$@"', "psql",
+            _PSQL, "psql",
             "-XqAt", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1",
             body=self.administrator() + "\n" + statement + "\n", timeout=timeout,
         ).strip()
@@ -135,6 +175,31 @@ class FirstWalkCluster:
 
     def admin_sql(self, database, statement, timeout=60):
         return self._psql(self.change, database, statement, timeout)
+
+    @contextmanager
+    def locked_session(self, database, lock, *, seconds=60):
+        """Hold one exclusive advisory lock in an open database session."""
+        session = subprocess.Popen(
+            [*self.kube, "exec", "-i", "deployment/postgres", "--", "sh", "-ceu", _PSQL, "psql",
+             "-XqAt", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        try:
+            require(re.fullmatch(r"[A-Za-z0-9:/_-]+", lock) is not None, "Invalid lock name")
+            session.stdin.write(f"{self.administrator()}\nSET lock_timeout='{seconds}s';\n"
+                                f"SELECT pg_advisory_lock(hashtextextended('{lock}', 0));\nSELECT 'held';\n")
+            session.stdin.flush()
+            require(any(line.strip() == "held" for line in session.stdout),
+                    "Account is still using Coordination Redis for a tenant; run the same command again")
+            yield
+            session.stdin.write("SELECT 'still held';\n")
+            session.stdin.flush()
+            require(any(line.strip() == "still held" for line in session.stdout),
+                    "The database session ended before the change was finished; run the same command again")
+        finally:
+            with suppress(OSError):  # It ended first; the checks above already said so.
+                session.stdin.close()
+            session.wait(timeout=30)
+            session.stdout.close()
 
     def node_empty(self, *names):
         paths = [f"{layout.NODE_DATA}/{name}" for name in names]

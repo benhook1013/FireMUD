@@ -18,10 +18,6 @@ class OutcomeUnknown(RuntimeError):
     """A sent change has no provable result. Never repeat it blindly."""
 
 
-class InterfaceMissing(RuntimeError):
-    """A service interface that this step needs has not been built yet."""
-
-
 def private_folder(path):
     """Create or check one owner-only folder. It holds keys, so it must be outside every checkout."""
     path = Path(path)

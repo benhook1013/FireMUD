@@ -8,8 +8,11 @@ from first_walk_wire import digest
 from kind_native_backing import require
 
 _WORKLOADS = {*layout.SERVICES, *layout.BACKING}
-_KINDS = {"ConfigMap", "Deployment", "Ingress", "Namespace", "NetworkPolicy", "PersistentVolume",
-          "PersistentVolumeClaim", "PodDisruptionBudget", "Service", "ServiceAccount", "StorageClass"}
+_KINDS = {"ClusterRole", "ClusterRoleBinding", "ConfigMap", "Deployment", "Ingress", "Namespace", "NetworkPolicy",
+          "PersistentVolume", "PersistentVolumeClaim", "PodDisruptionBudget", "Role", "RoleBinding", "Service",
+          "ServiceAccount", "StorageClass"}
+_API_USERS = {layout.ACCOUNT, layout.MATERIALIZER}
+_PROTECTED_FILES = "protected-files"  # Account's only helper: it copies trust files, never a signing key.
 
 
 def deployments(objects):
@@ -26,12 +29,23 @@ def pinned_overlay(objects, images):
                 "The overlay reaches outside playable-dev")
         require(row["kind"] != "Service" or row["spec"].get("type", "ClusterIP") == "ClusterIP",
                 "Nothing in the first walk may be exposed outside the cluster")
+        if row["kind"].endswith("RoleBinding"):
+            require(all(subject["kind"] == "ServiceAccount" and subject["namespace"] == layout.NAMESPACE
+                        and subject["name"] in _API_USERS for subject in row["subjects"]),
+                    "Only Account and the signer materializer may use the Kubernetes API")
     for name, row in rows.items():
         spec = row["spec"]["template"]["spec"]
         (container,) = spec["containers"]
         require(row["spec"]["replicas"] == 0 and row["spec"]["strategy"] == {"type": "Recreate"}
-                and container["name"] == name and not spec.get("initContainers"),
+                and container["name"] == name,
                 f"{name} must be one container that starts at zero replicas")
+        helpers = spec.get("initContainers") or []
+        require([helper["name"] for helper in helpers] == ([_PROTECTED_FILES] if name == layout.ACCOUNT else [])
+                and not any(mount["name"] == layout.SIGNER_SECRET for helper in helpers
+                            for mount in helper["volumeMounts"]),
+                f"{name} has an unexpected helper container")
+        for helper in helpers:
+            helper.update(image=images[name], imagePullPolicy="Never")
         container["image"] = images[name]
         container["imagePullPolicy"] = "Never"
     require_private_custody(rows.values())

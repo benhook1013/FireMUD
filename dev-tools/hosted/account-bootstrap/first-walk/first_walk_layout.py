@@ -42,12 +42,20 @@ DATA_UID = 999
 
 GENERATION = "first-walk-v1"
 OPERATOR_URI = f"spiffe://firemud/ns/{NAMESPACE}/sa/playable-dev-installation-operator"
+# Listener ports on Pod loopback. They must never appear in a Service.
 OPERATOR_PORTS = {WORLD: 17619, ACCOUNT: 17669, GAME_SESSION: 17679}
+ASSIGNMENT_OPERATOR_PORT = 17678
+
+# Account's signer lifecycle. The materializer is the only writer of the signer Secret.
+MATERIALIZER = "account-jwt-materializer"
+READINESS_HARNESS = "account-jwt-readiness-harness"
+SIGNER_SECRET = "jwt-signing-keys"
 
 TENANT_SLUG = "first-walk"
 WORLD_SLUG = "school-and-forest"
 WORLD_NAME = "School and Forest"
 REALM_SLUG = "main"
+CHARACTER_CHOICE = "FIRST_WALK_ACTOR"
 START_ROOM, FAR_ROOM = "Schoolroom", "Forest Clearing"
 
 

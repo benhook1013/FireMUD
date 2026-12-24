@@ -1,21 +1,28 @@
-"""Walk between the two rooms as a player, over Telnet and then WebSocket, and again after a restart."""
+"""Walk between the two rooms as a player over Telnet, and find the position again after a restart."""
 
+import http.client
+import re
 import time
 from contextlib import contextmanager
 
 import first_walk_layout as layout
 from first_walk_operators import CREATOR_EMAIL
 from kind_native_backing import require
-from smoke_common import (
-    open_telnet_socket,
-    send_telnet_command_and_expect,
-    send_websocket_command_and_expect,
-)
+from smoke_common import open_telnet_socket, send_telnet_command_and_expect
 
 TELNET_PORT, WEBSOCKET_PORT = 2323, 8080
 _ROOMS = (layout.START_ROOM, layout.FAR_ROOM)
 _DIRECTION = {layout.START_ROOM: "EAST", layout.FAR_ROOM: "WEST"}
 _OTHER = {layout.START_ROOM: layout.FAR_ROOM, layout.FAR_ROOM: layout.START_ROOM}
+_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+_ROOM_LINE = re.compile(r"^Room: (.+?)(?: \(ID: [^)]*\))?$", re.MULTILINE)
+
+
+def shown_room(response):
+    """The room that LOOK names. Its description may well mention the other one."""
+    rooms = _ROOM_LINE.findall(_COLOUR.sub("", response).replace("\r", ""))
+    require(len(rooms) == 1 and rooms[0] in _ROOMS, "LOOK did not show exactly one of the two rooms")
+    return rooms[0]
 
 
 class Player:
@@ -37,10 +44,7 @@ class Player:
         self.say(f"PLAY {layout.WORLD_SLUG}", "OK PLAY", "PLAY", 110)
 
     def look(self):
-        response = self.say("LOOK", "OK LOOK", "LOOK")
-        rooms = [name for name in _ROOMS if name in response]
-        require(len(rooms) == 1, "LOOK did not show exactly one of the two rooms")
-        return rooms[0]
+        return shown_room(self.say("LOOK", "OK LOOK", "LOOK"))
 
     def walk(self, room, *, seconds=20, pause=1, clock=time.monotonic, sleep=time.sleep):
         """Send one MOVE, then only LOOK until its result shows."""
@@ -66,19 +70,21 @@ def telnet_player(cluster, keys):
             connection.close()
 
 
-@contextmanager
-def websocket_player(cluster, _keys):
-    import websocket
-
+def require_public_websocket_closed(cluster, _keys):
+    """ADR 0029: a public socket needs a single-use connect token, and nothing issues one yet."""
     with cluster.forward(layout.GATEWAY, WEBSOCKET_PORT) as forward:
-        connection = websocket.create_connection(
-            f"ws://127.0.0.1:{forward.port}/ws/game", timeout=20, http_no_proxy=["127.0.0.1"])
-        responses = []
+        connection = http.client.HTTPConnection("127.0.0.1", forward.port, timeout=20)
         try:
-            yield Player("websocket", lambda line, expected, label, timeout: send_websocket_command_and_expect(
-                connection, responses, line, expected, label, timeout, retry_upstream_failure=False))
+            connection.request("GET", "/ws/game", headers={
+                "Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Key": "Zmlyc3Qtd2Fsay1wcm9vZg=="})
+            answer = connection.getresponse()
+            reason = answer.getheader("X-Firemud-Handshake-Error-Class")
         finally:
             connection.close()
+    require(answer.status == 403 and reason == "CONNECT_TOKEN_MISSING",
+            f"The public WebSocket must refuse a socket without a connect token; it answered {answer.status}")
+    return {"transport": "websocket", "refused": "CONNECT_TOKEN_MISSING"}
 
 
 def round_trip(player, password, *, expected=None):
@@ -96,20 +102,18 @@ def round_trip(player, password, *, expected=None):
     return {"transport": player.transport, "rooms": visited}
 
 
-def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player, websocket=websocket_player):
-    """Telnet, WebSocket, a restart of all services, then both transports must still be in the forest."""
+def walking_proof(cluster, keys, restart, *, first_walk, telnet=telnet_player,
+                  websocket=require_public_websocket_closed):
+    """There and back over Telnet, a restart of all services, then the player must still be in the forest."""
     password = keys.password("creator")
-    sessions = []
     with telnet(cluster, keys) as player:
-        sessions.append(round_trip(player, password, expected=layout.START_ROOM if first_walk else None))
-    with websocket(cluster, keys) as player:
-        sessions.append(round_trip(player, password, expected=layout.FAR_ROOM))
+        sessions = [round_trip(player, password, expected=layout.START_ROOM if first_walk else None)]
+    sessions.append(websocket(cluster, keys))
     restart()
-    for transport in (telnet, websocket):
-        with transport(cluster, keys) as player:
-            player.enter(password)
-            room = player.look()
-            require(room == layout.FAR_ROOM, f"The position did not survive the restart: {room}")
-            player.say("LOGOUT", "OK LOGOUT", "LOGOUT")
-            sessions.append({"transport": player.transport, "rooms": [room], "afterRestart": True})
+    with telnet(cluster, keys) as player:
+        player.enter(password)
+        room = player.look()
+        require(room == layout.FAR_ROOM, f"The position did not survive the restart: {room}")
+        player.say("LOGOUT", "OK LOGOUT", "LOGOUT")
+        sessions.append({"transport": player.transport, "rooms": [room], "afterRestart": True})
     return sessions

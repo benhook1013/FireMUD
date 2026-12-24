@@ -6,6 +6,10 @@ option java_multiple_files = true;
 
 // Explicit private dedicated operator mTLS listener only. No credential is returned.
 service DevHumanAuthoringOperatorService {
+  // Registers this installation's one person through Account's own registration rules. The same
+  // operation id and details return the original account; it refuses once another account exists.
+  rpc RegisterFirstHuman(DevHumanRegisterFirstHumanRequest)
+      returns (DevHumanRegisterFirstHumanResponse);
   // Signs the creator in and returns the installer's exact terms and adult statement to show.
   rpc ReadCreatorTerms(DevHumanReadCreatorTermsRequest) returns (DevHumanReadCreatorTermsResponse);
   // Records the signed-in creator's explicit answer. The same acceptance id returns its original.
@@ -44,6 +48,19 @@ message DevHumanPrimary {
   repeated string caller_context_id = 2;
   repeated string email = 3;
   repeated string secret = 4;
+}
+// The secret is transient: only Account's ordinary salted verifier is stored.
+message DevHumanRegisterFirstHumanRequest {
+  repeated int32 schema_version = 1;
+  repeated string operation_id = 2;
+  repeated string username = 3;
+  repeated string email = 4;
+  repeated string secret = 5;
+}
+message DevHumanRegisterFirstHumanResponse {
+  repeated int32 schema_version = 1;
+  repeated string operation_id = 2;
+  repeated string account_id = 3;
 }
 message DevHumanReadCreatorTermsRequest {
   repeated int32 schema_version = 1;

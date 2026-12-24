@@ -12,20 +12,25 @@ spec:
             - configMapRef: {name: firemud-config}
             - secretRef: {name: spring-cloud-gateway-redis-cache}
           env:
+            - {name: FIREMUD_FIRST_WALK_ENABLED, value: "true"}
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - {name: FIREMUD_GRPC_CERT_CHAIN_PATH, value: /tls/tls.crt}
             - {name: FIREMUD_GRPC_PRIVATE_KEY_PATH, value: /tls/tls.key}
             - {name: SPRING_DATA_REDIS_SSL_ENABLED, value: "true"}
             - name: FIREMUD_GATEWAY_GAMEPLAY_BRIDGE_AUTHENTICATED_UPSTREAM_URL
               value: wss://game-session-service.playable-dev.svc.cluster.local:8444/ws/game/tcp
             - {name: FIREMUD_GATEWAY_TCP_PROXY_TRUST_ENVIRONMENT, value: local-dev}
+            - {name: FIREMUD_GATEWAY_TCP_PROXY_TRUST_PROFILE, value: production_uri}
             - {name: FIREMUD_GATEWAY_TCP_PROXY_TRUST_URI_SAN, value: "spiffe://firemud/ns/playable-dev/sa/tcp-proxy-service"}
           volumeMounts:
+            - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
             - {name: tmp, mountPath: /tmp}
-            - {name: redis-trust, mountPath: /run/firemud/redis-trust, readOnly: true}
+            - {name: redis-trust, mountPath: /opt/java/openjdk/lib/security/jssecacerts, subPath: truststore.p12, readOnly: true}
       volumes:
         - {name: grpc-tls, secret: {secretName: firemud-grpc-spring-cloud-gateway}}
         - {name: gateway-ws-server-tls, secret: {secretName: playable-dev-gateway-internal-ws}}
-        - {name: jwt-signing-keys, secret: {secretName: spring-cloud-gateway-local-jwt}}
+        - {name: jwt-signing-keys, $patch: delete}
         - {name: tmp, emptyDir: {}}
         - {name: redis-trust, configMap: {name: playable-dev-redis-trust}}
 ---
@@ -42,6 +47,9 @@ spec:
           envFrom:
             - configMapRef: {name: firemud-config}
           env:
+            - {name: FIREMUD_FIRST_WALK_ENABLED, value: "true"}
+            - name: FIREMUD_FIRST_WALK_POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - {name: SPRING_PROFILES_ACTIVE, value: prod}
             - name: FIREMUD_GRPC_WORKLOAD_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
@@ -53,12 +61,13 @@ spec:
             - {name: TCP_PROXY_TLS_CERT, value: /telnet-tls/tls.crt}
             - {name: TCP_PROXY_TLS_KEY, value: /telnet-tls/tls.key}
           volumeMounts:
+            - {mountPath: /var/run/secrets/firemud/jwt, $patch: delete}
             - {name: tmp, mountPath: /tmp}
             - {name: telnet-tls, mountPath: /telnet-tls, readOnly: true}
       volumes:
         - {name: grpc-tls, secret: {secretName: firemud-grpc-tcp-proxy-service}}
         - {name: gateway-ws-client-tls, secret: {secretName: playable-dev-tcp-proxy-bridge}}
-        - {name: jwt-signing-keys, secret: {secretName: tcp-proxy-service-local-jwt}}
+        - {name: jwt-signing-keys, $patch: delete}
         - {name: telnet-tls, secret: {secretName: playable-dev-telnet-server}}
         - {name: tmp, emptyDir: {}}
 ---

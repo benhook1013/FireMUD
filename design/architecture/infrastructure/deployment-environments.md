@@ -321,6 +321,8 @@ PRs that modify `k8s/` are checked by [`.github/workflows/validate-kustomize-ove
 
 Readiness for this mode is the separate `firstWalk` health indicator. It means that the private listeners are bound, on Account also that the signer is ACTIVE, and on Game Session also that Coordination Redis answers. It says nothing about whether a player can play: `gameplayPathReadiness` keeps its strict meaning. Entity's actor-condition expiry job does not run in this mode, because its writer takes no part in the first-walk installation. The service configuration pages list each service's extra settings.
 
+The first human account of an empty installation is registered by the installation operator through `RegisterFirstHuman` on Account's loopback listener. Account's own registration and fresh-enrollment code decides it, the operation ID is its exact retry, and it refuses once any other account exists. The email address stays unverified, and no verification evidence is written: only sign-in by emailed code needs a verified address. Account's first signing key follows the [phased signer lifecycle](../decisions/adr-0014-phased-jwt-signing-key-rotation-and-readiness.md), with the materializer as a one-shot Job and Game Session started once only to prove that it knows the public key. The [first-walk install tool](../../../dev-tools/hosted/account-bootstrap/first-walk/README.md) owns the order of these steps.
+
 ## PR Preview Environment
 
 FireMUD's preview environment is a hosted single-node k3s cluster intended for reviewer-accessible pull-request validation, not a CI-only Docker Compose smoke stack.

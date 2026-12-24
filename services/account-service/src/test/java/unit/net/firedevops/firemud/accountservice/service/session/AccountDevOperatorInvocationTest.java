@@ -30,6 +30,8 @@ import net.firedevops.firemud.account.v1.DevHumanAuthoringOperatorServiceGrpc;
 import net.firedevops.firemud.account.v1.DevHumanPrimary;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsRequest;
 import net.firedevops.firemud.account.v1.DevHumanReadCreatorTermsResponse;
+import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanRequest;
+import net.firedevops.firemud.account.v1.DevHumanRegisterFirstHumanResponse;
 import net.firedevops.firemud.account.v1.DevHumanTenantRequest;
 import net.firedevops.firemud.account.v1.DevHumanTenantResponse;
 import net.firedevops.firemud.accountservice.hostedterms.AccountHostedTermsService;
@@ -271,6 +273,81 @@ class AccountDevOperatorInvocationTest {
   }
 
   @SuppressWarnings("unchecked")
+  @Test
+  void firstHumanRegistrationKeepsAccountRulesAndNeverRepeatsTheSecret() throws Exception {
+    var owner = mock(AccountDevFirstHumanOwner.class);
+    var installation = mock(AccountDevCreatorTermsInstallation.class);
+    when(installation.hostedTerms()).thenReturn(mock(AccountHostedTermsService.class));
+    var service =
+        new AccountDevHumanOperatorRpcRegistration.OperatorService(
+            new AccountDevHumanAuthoringPhaseRunner(
+                true,
+                "playable-dev",
+                mock(AccountControlUiIssuanceService.class),
+                mock(AccountRecentReauthenticationService.class),
+                installation,
+                mock(AccountDevAuthoringPhaseDriver.class),
+                null,
+                owner));
+    UUID operation = UUID.randomUUID(), account = UUID.randomUUID();
+    var valid =
+        DevHumanRegisterFirstHumanRequest.newBuilder()
+            .addSchemaVersion(1)
+            .addOperationId(operation.toString())
+            .addUsername("walker")
+            .addEmail("walker@example.invalid")
+            .addSecret("test-secret")
+            .build();
+    StreamObserver<DevHumanRegisterFirstHumanResponse> denied = observer();
+    service.registerFirstHuman(valid, denied);
+    assertThat(refusal(denied)).isEqualTo(Status.Code.PERMISSION_DENIED);
+    for (var invalid :
+        List.of(
+            valid.toBuilder().setSecret(0, "short").build(),
+            valid.toBuilder().setSecret(0, "x".repeat(101)).build(),
+            valid.toBuilder().setUsername(0, "u".repeat(51)).build(),
+            valid.toBuilder().setUsername(0, " ").build(),
+            valid.toBuilder().setEmail(0, "not an address").build(),
+            valid.toBuilder().setOperationId(0, new UUID(0, 0).toString()).build(),
+            valid.toBuilder().addSecret("test-secret").build())) {
+      StreamObserver<DevHumanRegisterFirstHumanResponse> out = observer();
+      asOperator(() -> service.registerFirstHuman(invalid, out));
+      assertThat(refusal(out)).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    }
+    verifyNoInteractions(owner);
+
+    when(owner.register(any()))
+        .thenReturn(account)
+        .thenThrow(new AccountDevFirstHumanOwner.NotRegistered())
+        .thenThrow(new IllegalStateException("test-secret"));
+    StreamObserver<DevHumanRegisterFirstHumanResponse> out = observer();
+    asOperator(() -> service.registerFirstHuman(valid, out));
+    verify(out)
+        .onNext(
+            DevHumanRegisterFirstHumanResponse.newBuilder()
+                .addSchemaVersion(1)
+                .addOperationId(operation.toString())
+                .addAccountId(account.toString())
+                .build());
+    var registration = ArgumentCaptor.forClass(AccountDevFirstHumanOwner.Registration.class);
+    verify(owner).register(registration.capture());
+    assertThat(registration.getValue().toString()).doesNotContain("test-secret", "walker");
+    for (var expected : List.of(Status.Code.FAILED_PRECONDITION, Status.Code.UNAVAILABLE)) {
+      StreamObserver<DevHumanRegisterFirstHumanResponse> failed = observer();
+      asOperator(() -> service.registerFirstHuman(valid, failed));
+      var error = ArgumentCaptor.forClass(Throwable.class);
+      verify(failed).onError(error.capture());
+      assertThat(Status.fromThrowable(error.getValue()).getCode()).isEqualTo(expected);
+      assertThat(error.getValue().getMessage()).doesNotContain("test-secret");
+    }
+  }
+
+  private static Status.Code refusal(StreamObserver<?> out) {
+    var error = ArgumentCaptor.forClass(Throwable.class);
+    verify(out).onError(error.capture());
+    return Status.fromThrowable(error.getValue()).getCode();
+  }
+
   private static <T> StreamObserver<T> observer() {
     return mock(StreamObserver.class);
   }
