@@ -435,6 +435,63 @@ final class CanonicalGameplayIssuerPartitionMutationRepository {
     return List.copyOf(mutations);
   }
 
+  /**
+   * Full physical postimage of the positively installed current revision, never a pending intent.
+   */
+  static CurrentPartitionProof readCurrentProofInTransaction(
+      DSLContext transaction,
+      CanonicalGameplayIssuerInstalledAnchor anchor,
+      BigInteger partitionId) {
+    PartitionMutationHead head =
+        readHeadInTransaction(transaction, anchor.bootstrapOperationId(), partitionId);
+    if (head.pendingMutationId() != null) {
+      throw conflict("A same-partition physical mutation is still unresolved");
+    }
+    var baseline =
+        CanonicalGameplayIssuerBootstrapCoverageRepository.readInstalledAnchorPartitionProof(
+            transaction, anchor, partitionId);
+    byte[] baselineBytes = baseline.exactPhysicalFieldSetBytes();
+    byte[] exactBytes = baselineBytes;
+    if (!head.currentRevision().equals(head.initialRevision())) {
+      Record row =
+          transaction.fetchOne(
+              "SELECT * FROM "
+                  + MUTATION
+                  + " WHERE issuer_id = ? AND bootstrap_operation_id = ? AND partition_id = ?"
+                  + " AND successor_revision = ? AND status = 'COMMITTED' FOR UPDATE",
+              ISSUER,
+              anchor.bootstrapOperationId(),
+              partitionId,
+              head.currentRevision());
+      if (row == null)
+        throw conflict("Current issuer partition lacks its committed physical proof");
+      var mutation = readMutation(row);
+      exactBytes = mutation.exactReadbackFieldSetBytes();
+    }
+    var fields = CanonicalGameplayIssuerBootstrapCoverageRepository.decodeFieldSet(exactBytes);
+    requireRevisionField(fields, head.currentRevision());
+    var baselineFields =
+        CanonicalGameplayIssuerBootstrapCoverageRepository.decodeFieldSet(baselineBytes);
+    if (!Arrays.equals(
+        fields.get(CanonicalGameplayIssuerBootstrapPartitionPhysicalCodec.METADATA_FIELD),
+        baselineFields.get(
+            CanonicalGameplayIssuerBootstrapPartitionPhysicalCodec.METADATA_FIELD))) {
+      throw conflict("Current issuer partition proof changed its installed bootstrap metadata");
+    }
+    return new CurrentPartitionProof(head.currentRevision(), exactBytes);
+  }
+
+  record CurrentPartitionProof(UUID revision, byte[] exactFieldSetBytes) {
+    CurrentPartitionProof {
+      exactFieldSetBytes = exactFieldSetBytes.clone();
+    }
+
+    @Override
+    public byte[] exactFieldSetBytes() {
+      return exactFieldSetBytes.clone();
+    }
+  }
+
   static UUID readCurrentRevisionInTransaction(
       DSLContext transaction, UUID bootstrapOperationId, BigInteger partitionId) {
     Record head = lockCurrentHead(transaction, bootstrapOperationId, partitionId);

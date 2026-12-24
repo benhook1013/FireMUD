@@ -29,6 +29,9 @@ images=$scratch/images.db
 cat > "$scratch/docker" <<'EOF'
 #!/usr/bin/env bash
 # fake: "image inspect REF --format ..." prints "ID SOURCE" from images.db
+[[ $1 == --host && $2 == unix:///var/run/docker.sock &&
+   ${DOCKER_HOST:-} == unix:///var/run/docker.sock && ! -v DOCKER_CONTEXT ]] || exit 25
+shift 2
 [[ $1 != ps ]] || exit 0
 if [[ $1 == buildx ]]; then
     python3 dev-tools/validation/gradle-run-supervisor.py --verify-resource-session || exit 24
@@ -199,6 +202,19 @@ chmod +x "$scratch/gradle" "$scratch/queue"
 export HEAVY_JOB_RUNNER=$scratch/queue
 export FIREMUD_PLAY_BASE_IMAGE=ghcr.io/benhook1013/firemud-base@sha256:fixture FIREMUD_PLAY_BASE_SOURCE=$head
 printf '%s sha256:base %s\n' "$FIREMUD_PLAY_BASE_IMAGE" "$head" > "$images"
+# Refuse unsupported Docker selectors before creating output or admission to the queue.
+for selector in "$scratch/docker --host tcp://remote.invalid:2375" "$scratch/docker --context remote" \
+                "$scratch/docker --host unix:///var/run/docker.sock --tlsverify" "$scratch/docker"$'\n--context remote'; do
+    for stage in build run; do
+        if out=$(cd "$repo" && FIREMUD_PLAY_DOCKER="$selector" bash \
+            dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh "$stage" "$scratch/bad-docker" 2>&1); then
+            echo "FAIL: inconsistent Docker selector accepted" >&2; exit 1
+        fi
+        [[ $out == *"Docker must use unix:///var/run/docker.sock"* && ! -e $scratch/bad-docker &&
+           ! -e $FAKE_SESSION_LOG ]] || { printf 'FAIL: Docker selector guard: %s\n' "$out" >&2; exit 1; }
+    done
+done
+
 # Refuse unignored in-checkout output before creating it or joining the queue.
 reject_build_dir() {
     local path=$1 out
@@ -221,7 +237,9 @@ ln -s "$repo" "$scratch/repo-alias"
 reject_build_dir "$scratch/repo-alias/unignored"
 [[ ! -e $repo/unignored ]]
 
-(cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build "$scratch/qualified")
+(cd "$repo" && DOCKER_HOST=tcp://remote.invalid:2375 DOCKER_CONTEXT=remote \
+    FIREMUD_PLAY_DOCKER="$scratch/docker --host unix:///var/run/docker.sock" \
+    bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh build "$scratch/qualified")
 [[ $(grep -c '^queue$' "$FAKE_SESSION_LOG") -eq 1 ]]
 [[ $(grep -c '^gradle ' "$FAKE_SESSION_LOG") -eq 2 ]]
 [[ $(grep -c '^docker ' "$FAKE_SESSION_LOG") -eq 11 ]]

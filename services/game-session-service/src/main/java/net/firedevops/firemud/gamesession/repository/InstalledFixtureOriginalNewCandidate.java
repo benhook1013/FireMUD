@@ -256,6 +256,7 @@ public final class InstalledFixtureOriginalNewCandidate {
     private CanonicalInitialPlayerLocationRequest originalPlacement;
 
     private CanonicalGameplayRegionLeaseOwner.Installation installation;
+    private boolean regionBridgeCompleted;
     private CanonicalGameplayAdmissionDecision prepared;
     private CanonicalInitialPlayerLocationRequest preparedPlacement;
 
@@ -273,6 +274,28 @@ public final class InstalledFixtureOriginalNewCandidate {
       synchronized (lock) {
         if (installation == null) installation = Objects.requireNonNull(acquire.get());
         return installation;
+      }
+    }
+
+    void requirePrepared(
+        CanonicalGameplayAdmissionDecision decision,
+        CanonicalInitialPlayerLocationRequest placement) {
+      synchronized (lock) {
+        if (prepared == null || prepared != decision || !preparedPlacement.equals(placement)) {
+          throw unavailable();
+        }
+      }
+    }
+
+    /** Retain a successful bridge only for this attempt's exact private installation. */
+    void bridgeRegionInstallation(
+        CanonicalGameplayRegionLeaseOwner.Installation expected, Runnable bridge) {
+      synchronized (lock) {
+        if (expected == null || installation != expected) throw unavailable();
+        if (!regionBridgeCompleted) {
+          bridge.run();
+          regionBridgeCompleted = true;
+        }
       }
     }
 

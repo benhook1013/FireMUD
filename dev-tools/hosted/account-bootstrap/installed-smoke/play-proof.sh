@@ -18,7 +18,8 @@
 #   FIREMUD_PLAY_BASE_SOURCE  build: commit whose docker/base.Dockerfile built that base
 #   FIREMUD_PLAY_TOOLS        kind and Python install (default ~/.local/state/firemud-gameplay/installed-smoke)
 #   FIREMUD_INSTALLED_SMOKE_GRPC_PYTHON   run: Python with the installed-smoke gRPC packages
-#   FIREMUD_PLAY_DOCKER       Docker command (default: docker --host unix:///var/run/docker.sock)
+#   FIREMUD_PLAY_DOCKER       Docker executable, optionally with --host unix:///var/run/docker.sock
+#                            Other endpoints, contexts and arguments are not supported.
 #   FIREMUD_PLAY_GRADLE_WORKERS  Gradle --max-workers for build (default 1)
 set -euo pipefail
 umask 077
@@ -34,7 +35,7 @@ run_directory=$2
 shift 2
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-read -r -a docker_cmd <<< "${FIREMUD_PLAY_DOCKER:-docker --host unix:///var/run/docker.sock}"
+docker_selection=${FIREMUD_PLAY_DOCKER:-docker}
 tools=${FIREMUD_PLAY_TOOLS:-$HOME/.local/state/firemud-gameplay/installed-smoke}
 label=net.firedevops.firemud.play.source
 services=(
@@ -47,6 +48,20 @@ fail() {
     printf 'play-proof: %s\n' "$1" >&2
     exit 1
 }
+
+# Installed native proof, image checks, and Kind use the same fixed local daemon.
+# Reject inconsistent settings before any output, resource queue, or Docker work.
+[[ $docker_selection != *$'\n'* && $docker_selection != *$'\r'* ]] || fail "Docker must use unix:///var/run/docker.sock"
+read -r -a docker_cmd <<< "$docker_selection"
+if [[ ${#docker_cmd[@]} -eq 1 ]]; then
+    docker_cmd+=(--host unix:///var/run/docker.sock)
+elif [[ ${#docker_cmd[@]} -ne 3 || ${docker_cmd[1]} != --host ||
+        ${docker_cmd[2]} != unix:///var/run/docker.sock ]]; then
+    fail "Docker must use unix:///var/run/docker.sock"
+fi
+# Context selection must not divert child Docker/Kind calls from the same daemon.
+unset DOCKER_CONTEXT
+export DOCKER_HOST=unix:///var/run/docker.sock
 
 # Canonicalize before checking the checkout: an external symlink can lead inside
 # it, and a non-existent directory still needs to be ignored before we write.
