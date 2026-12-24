@@ -6,6 +6,7 @@ FireMUD's own PR rules. FireController's `firecontroller-reviews` skill covers h
 
 - Product PRs go on top of the one open stack. Only dependency updates and urgent fixes target `develop` directly.
 - Add every PR you open to the FireController queue when it opens, drafts included (not Renovate or throwaway proof PRs). Enqueue tiny docs-only PRs with review closed.
+- Never enable paid review capacity.
 - Every PR body follows the [PR template](../../.github/pull_request_template.md) headings. Avoid needless title or body edits: each one starts metadata-only gate runs.
 - The [PR LOC Report](../../.github/workflows/pr-loc-report.yml) workflow owns the generated LOC section: keep the `firemud:cloc-report` marker block intact and never write counts by hand. It isn't a readiness gate.
 - [CI/CD](../architecture/system-architecture-cicd.md#pull-request-runtime-and-preview-chain) owns CI coverage for stacked bases, required gate names, preview limits, what each workflow result proves, and when a retarget or metadata edit [needs fresh proof](../architecture/system-architecture-cicd.md#required-gate-preservation).
@@ -35,8 +36,7 @@ Good practice for any project:
 
 - If substantial new work lands after a PR's reviews finish, you may suggest another round to the user. Don't add one yourself, and don't hold the PR for it. Fixes to findings don't count.
 - Don't retarget a PR while its Hosted review is running.
-- Turn auto-merge off before pushing new functionality, and check the new head before turning it back on.
-- Never ask CodeRabbit for a review directly, and never enable paid review capacity.
+- A file limit changes how work is split, never what is correct. Do not drop needed changes, move code to the wrong owner, or mix unrelated risk to fit under it.
 
 The user's preferences:
 
