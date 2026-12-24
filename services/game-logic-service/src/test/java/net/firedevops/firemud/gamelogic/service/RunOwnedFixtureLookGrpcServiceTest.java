@@ -304,10 +304,9 @@ class RunOwnedFixtureLookGrpcServiceTest {
 
     var result = new Result();
     var selectedReceiver = receiver;
-    context.run(
-        () ->
-            selectedReceiver.resolveRunOwnedFixtureLook(
-                ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
+    context.run(() ->
+        selectedReceiver.resolveRunOwnedFixtureLook(
+            ResolveRunOwnedFixtureLookRequest.newBuilder().setRoom(request).build(), result));
 
     List<String> expected =
         switch (outcome) {
@@ -319,8 +318,10 @@ class RunOwnedFixtureLookGrpcServiceTest {
           case INSTALLED_MISMATCH -> List.of("receipt");
           case INSTALLED_CHANGED_RECEIPT, INSTALLED_QUARANTINED ->
               List.of("receipt", "world", "entity", "world", "receipt");
-          case INSTALLED_MISSING_CERTIFICATE, INSTALLED_WRONG_CERTIFICATE,
-              INSTALLED_MISSING_PLACEMENT -> throw new AssertionError("rejected before dispatch");
+          case INSTALLED_MISSING_CERTIFICATE,
+              INSTALLED_WRONG_CERTIFICATE,
+              INSTALLED_MISSING_PLACEMENT ->
+              throw new AssertionError("rejected before dispatch");
         };
     assertThat(calls).containsExactlyElementsOf(expected);
     if (outcome == Outcome.SUCCESS || outcome == Outcome.INSTALLED_SUCCESS) {
