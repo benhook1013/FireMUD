@@ -188,84 +188,94 @@ public final class InstalledFixtureFinalAdmission {
       CanonicalInitialPlayerLocationRequest placement,
       BooleanSupplier transportIsCurrent,
       Supplier<RuntimePlayerAdmissionEntitlementEvidence> currentEntitlement) {
-    synchronized (attempt) {
-      long finishingStarted = System.nanoTime();
-      requireCurrent(transportIsCurrent);
-      regionSource.awaitInitialProof(transportIsCurrent);
-      var installation =
-          attempt.regionInstallation(
-              () -> bridge.installForTransition(decision.bindingDecisionId(), placement));
-      bridge.bridge(installation);
+    return attempt.exclusively(() ->
+        completeCurrent(
+            attempt, decision, login, placement, transportIsCurrent, currentEntitlement));
+  }
+
+  private Admitted completeCurrent(
+      InstalledFixtureOriginalNewCandidate.Attempt attempt,
+      CanonicalGameplayAdmissionDecision decision,
+      CanonicalGameplayLoginResult login,
+      CanonicalInitialPlayerLocationRequest placement,
+      BooleanSupplier transportIsCurrent,
+      Supplier<RuntimePlayerAdmissionEntitlementEvidence> currentEntitlement) {
+    long finishingStarted = System.nanoTime();
+    requireCurrent(transportIsCurrent);
+    regionSource.awaitInitialProof(transportIsCurrent);
+    var installation =
+        attempt.regionInstallation(
+            () -> bridge.installForTransition(decision.bindingDecisionId(), placement));
+    bridge.bridge(installation);
+    requireCurrent(transportIsCurrent);
+    LOG.info(
+        "Installed fixture original NEW region bridge verified elapsed_ms={}",
+        Duration.ofNanos(System.nanoTime() - finishingStarted).toMillis());
+
+    byte[] credential = login.compactJwtBytes();
+    byte[] originalLease = decision.leaseEvidenceJson().getBytes(StandardCharsets.UTF_8);
+    try {
+      String jwt = new String(credential, StandardCharsets.US_ASCII);
+      var committed = leases.finalizeLease(jwt, originalLease, decision.bindingDecisionId());
+      if (committed.state() != State.COMMITTED
+          || !committed
+              .originalLeaseEvidence()
+              .canonicalJson()
+              .equals(decision.leaseEvidenceJson())) {
+        throw unavailable();
+      }
       requireCurrent(transportIsCurrent);
       LOG.info(
-          "Installed fixture original NEW region bridge verified elapsed_ms={}",
+          "Installed fixture original NEW lease committed elapsed_ms={}",
           Duration.ofNanos(System.nanoTime() - finishingStarted).toMillis());
-
-      byte[] credential = login.compactJwtBytes();
-      byte[] originalLease = decision.leaseEvidenceJson().getBytes(StandardCharsets.UTF_8);
-      try {
-        String jwt = new String(credential, StandardCharsets.US_ASCII);
-        var committed = leases.finalizeLease(jwt, originalLease, decision.bindingDecisionId());
-        if (committed.state() != State.COMMITTED
-            || !committed
-                .originalLeaseEvidence()
-                .canonicalJson()
-                .equals(decision.leaseEvidenceJson())) {
-          throw unavailable();
-        }
-        requireCurrent(transportIsCurrent);
-        LOG.info(
-            "Installed fixture original NEW lease committed elapsed_ms={}",
-            Duration.ofNanos(System.nanoTime() - finishingStarted).toMillis());
-        var result =
-            issuers.withCurrentIssuer((issuerRedis, issuer) -> {
-              var issuerBarrier =
-                  new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
-                      issuerRedis,
-                      scripts,
-                      new CanonicalGameplayIssuerAdmissionBarrierRepository(sql, tags, issuer),
-                      issuer);
-              var coordinator =
-                  new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
-                      inventory,
-                      leases,
-                      initialAccount.currentOwner(),
-                      issuerBarrier,
-                      bridge,
-                      new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, clock),
-                      new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
-                          redis, scripts, clock, tags),
-                      clock,
-                      capacity,
-                      new CanonicalGameplayOriginalNewCapacityExecutionOwner(
-                          sql, redis, scripts, clock, tags));
-              long leaseExpiresAt = decision.leaseExpiresAtEpochMillis().longValueExact();
-              var request = attempt.retainCapacityRequest(decision, currentEntitlement);
-              return InstalledFixtureFinalAttempt.run(
-                  () -> transportIsCurrent.getAsBoolean() && clock.millis() < leaseExpiresAt,
-                  steps ->
-                      coordinator
-                          .reportingSteps(steps)
-                          .completeOriginalNew(
-                              decision,
-                              jwt,
-                              installation,
-                              SESSION_DURATION.toMillis(),
-                              leaseExpiresAt,
-                              request));
-            });
-        LOG.info(
-            "Installed fixture original NEW final admission verified elapsed_ms={}"
-                + " lease_remaining_ms={}",
-            Duration.ofNanos(System.nanoTime() - finishingStarted).toMillis(),
-            decision.leaseExpiresAtEpochMillis().longValueExact() - clock.millis());
-        var admitted = new Admitted(result, placement);
-        requireAdmitted(admitted, transportIsCurrent);
-        return admitted;
-      } finally {
-        Arrays.fill(credential, (byte) 0);
-        Arrays.fill(originalLease, (byte) 0);
-      }
+      var result =
+          issuers.withCurrentIssuer((issuerRedis, issuer) -> {
+            var issuerBarrier =
+                new CanonicalGameplayIssuerAdmissionBarrierRedisOwner(
+                    issuerRedis,
+                    scripts,
+                    new CanonicalGameplayIssuerAdmissionBarrierRepository(sql, tags, issuer),
+                    issuer);
+            var coordinator =
+                new CanonicalGameplayOriginalNewFinalAdmissionCoordinator(
+                    inventory,
+                    leases,
+                    initialAccount.currentOwner(),
+                    issuerBarrier,
+                    bridge,
+                    new CanonicalGameplayOriginalNewBoundCredentialVerifier(jwks, clock),
+                    new CanonicalGameplayOriginalNewFinalAdmissionRedisOwner(
+                        redis, scripts, clock, tags),
+                    clock,
+                    capacity,
+                    new CanonicalGameplayOriginalNewCapacityExecutionOwner(
+                        sql, redis, scripts, clock, tags));
+            long leaseExpiresAt = decision.leaseExpiresAtEpochMillis().longValueExact();
+            var request = attempt.retainCapacityRequest(decision, currentEntitlement);
+            return InstalledFixtureFinalAttempt.run(
+                () -> transportIsCurrent.getAsBoolean() && clock.millis() < leaseExpiresAt,
+                steps ->
+                    coordinator
+                        .reportingSteps(steps)
+                        .completeOriginalNew(
+                            decision,
+                            jwt,
+                            installation,
+                            SESSION_DURATION.toMillis(),
+                            leaseExpiresAt,
+                            request));
+          });
+      LOG.info(
+          "Installed fixture original NEW final admission verified elapsed_ms={}"
+              + " lease_remaining_ms={}",
+          Duration.ofNanos(System.nanoTime() - finishingStarted).toMillis(),
+          decision.leaseExpiresAtEpochMillis().longValueExact() - clock.millis());
+      var admitted = new Admitted(result, placement);
+      requireAdmitted(admitted, transportIsCurrent);
+      return admitted;
+    } finally {
+      Arrays.fill(credential, (byte) 0);
+      Arrays.fill(originalLease, (byte) 0);
     }
   }
 
