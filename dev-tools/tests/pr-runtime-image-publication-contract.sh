@@ -210,21 +210,30 @@ const diagnosticPaths = [
   "dev-tools/validation/collect-gradle-compile-failure.py",
   "dev-tools/validation/compile-failure-facts.init.gradle",
 ];
-async function smokeDecision(paths) {
+async function smokeScopes(paths, earlier = "false", baseRef = "main", priority = false) {
   const entries = paths.map(filename => ({filename}));
   const outputs = {};
   const base = "a".repeat(40);
   process.env.VERIFIED_BASE_SHA = base;
+  process.env.EARLIER_TEST_MERGE = earlier;
+  process.env.VERIFIED_BASE_REF = baseRef;
+  process.env.EVENT_PR_NUMBER = "42";
   process.env.VERIFIED_MERGE_SHA = "c".repeat(40);
+  let comparisons = 0;
   await smokeScope(
-    {request: async (route, args) => {
+    {rest: {pulls: {get: async () => ({data: {labels: priority ? [{name: "preview:priority"}] : []}})}}, request: async (route, args) => {
+      comparisons++;
       assert.ok(route.includes("/compare/{basehead}") && args.basehead === `${base}...${"c".repeat(40)}`, "scope must compare the verified base and merge");
       return {data: {base_commit: {sha: base}, merge_base_commit: {sha: base}, status: "ahead", files: entries}};
     }},
     {eventName: "pull_request", repo: {}, payload: {pull_request: {number: 42}}},
-    {warning: () => {}, setOutput: (key, value) => {outputs[key] = value;}},
+    {warning: () => {}, notice: () => {}, setOutput: (key, value) => {outputs[key] = value;}},
   );
-  return outputs.runtime_smoke_required;
+  assert.equal(comparisons, earlier === "false" ? 1 : 0, "earlier merge must not classify the old parent comparison");
+  return outputs;
+}
+async function smokeDecision(paths) {
+  return (await smokeScopes(paths)).runtime_smoke_required;
 }
 const refreshEntries = [];
 const runtimeSelector = refreshSelector(
@@ -264,6 +273,23 @@ for (const publishable of ["false", "", undefined]) {
   }
   assert.equal(await smokeDecision(diagnosticPaths), "false", "diagnostics-only changes must not require runtime smoke");
   assert.equal(await refreshDecision(diagnosticPaths), false, "diagnostics-only changes must not select a runtime refresh");
+  assert.deepEqual(await smokeScopes(["README.md"]), {
+    runtime_smoke_required: "false", runtime_smoke_paused: "false", controller_smoke_required: "false",
+  });
+  // The earlier parent can already contain a runtime and controller change
+  // absent from the event base. Tree equality is not proof of scope equality.
+  assert.deepEqual(await smokeScopes(["README.md"], "true"), {
+    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
+  });
+  assert.deepEqual(await smokeScopes(["README.md"], "true", "develop"), {
+    runtime_smoke_required: "false", runtime_smoke_paused: "true", controller_smoke_required: "true",
+  });
+  assert.deepEqual(await smokeScopes(["README.md"], "true", "stack", true), {
+    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
+  });
+  assert.deepEqual(await smokeScopes(["README.md"], ""), {
+    runtime_smoke_required: "true", runtime_smoke_paused: "false", controller_smoke_required: "true",
+  });
   // Unpackaged Markdown on main/develop deploys base images; stacked PRs still refresh.
   assert.equal(await refreshDecision(["services/account-service/README.md"]), false);
   assert.equal(await refreshDecision(["services/account-service/README.md"], "feature/stack"), true);
@@ -699,6 +725,7 @@ try:
         outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
         if accepted:
             assert f"base_sha={parents[0]}" in outputs, (label, outputs)
+            assert "earlier_test_merge=false" in outputs, (label, outputs)
             assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
         else:
             assert not outputs, (label, outputs)
@@ -734,10 +761,50 @@ try:
             assert result.returncode == 0, (label, result.stderr)
             assert f"base_sha={parents[0]}" in outputs, (label, outputs)
             assert f"checkout_ref={merge_sha}" in outputs, (label, outputs)
+            assert "earlier_test_merge=true" in outputs, (label, outputs)
             assert "Earlier test merge accepted" in result.stderr, (label, result.stderr)
         else:
             # A refused earlier merge falls back to waiting for GitHub's fresh one.
             assert result.returncode != 0 and not outputs, (label, result.stderr)
+
+    if merge_tree_supported:
+        # The old parent already includes a runtime/controller change which
+        # the new event base does not. Both actual merge trees are identical,
+        # but the old first-parent diff would incorrectly classify docs-only.
+        runtime_parent = commit(
+            "earlier parent has runtime change", earlier,
+            files={"file": "event base", "build.gradle.kts": "runtime change"},
+        )
+        runtime_head = commit(
+            "head runtime and docs", earlier,
+            files={"file": "earlier base", "build.gradle.kts": "runtime change", "README.md": "docs"},
+        )
+        runtime_merge = commit(
+            "same-tree earlier runtime merge", runtime_parent, runtime_head,
+            files={"file": "event base", "build.gradle.kts": "runtime change", "README.md": "docs"},
+        )
+        assert git("diff", "--name-only", runtime_parent, runtime_merge) == "README.md"
+        assert set(git("diff", "--name-only", event_base, runtime_merge).splitlines()) == {
+            "README.md", "build.gradle.kts"
+        }
+        result = admit(
+            {**graph_request, "head": {**request["head"], "sha": runtime_head}, "merge_commit_sha": runtime_merge},
+            {"sha": runtime_merge, "parents": [{"sha": runtime_parent}, {"sha": runtime_head}]},
+            graph_branch,
+            {
+                "EVENT_BASE_SHA": event_base,
+                "EVENT_HEAD_SHA": runtime_head,
+                "GITHUB_SHA": runtime_merge,
+                "GITHUB_SERVER_URL": server.as_uri(),
+                "SYNTHETIC_GIT_DIR": str(graph),
+            },
+            event_name="pull_request",
+        )
+        assert result.returncode == 0, result.stderr
+        outputs = Path(env["GITHUB_OUTPUT"]).read_text().splitlines()
+        assert f"base_sha={runtime_parent}" in outputs, outputs
+        assert f"checkout_ref={runtime_merge}" in outputs, outputs
+        assert "earlier_test_merge=true" in outputs, outputs
 
     stale_merge = commit("previous retarget merge", earlier, pr_head)
     new_merge = commit("recomputed retarget merge", advanced, pr_head)
@@ -774,6 +841,7 @@ try:
     output = Path(env["GITHUB_OUTPUT"]).read_text()
     assert f"checkout_ref={new_merge}\n" in output
     assert f"base_sha={advanced}\n" in output
+    assert "earlier_test_merge=false\n" in output
     assert sleeps == ["10"] * 5 and reads >= 6, (sleeps, reads)
 
     exhausted, sleeps, reads = resolve_sequence("exhausted", [], stale)
