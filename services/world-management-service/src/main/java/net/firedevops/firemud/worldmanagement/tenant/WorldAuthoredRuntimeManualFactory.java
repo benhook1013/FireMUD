@@ -70,6 +70,52 @@ public final class WorldAuthoredRuntimeManualFactory {
       WorldCanonicalFrozenTopologyRepository frozenTopologies,
       WorldRuntimeInstallationRegistry installationRegistry,
       OwnerClients clients) {
+    return compose(
+        namespace,
+        dsl,
+        transactions,
+        preparationTimeout,
+        frozenTopologies,
+        Objects.requireNonNull(installationRegistry, "installationRegistry"),
+        null,
+        clients);
+  }
+
+  /**
+   * The same owners under the first-walk registration. Every fresh World effect checks that
+   * registration, and none of them accepts a complete installation instead.
+   */
+  public static Components createFirstWalk(
+      String namespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      Duration preparationTimeout,
+      WorldCanonicalFrozenTopologyRepository frozenTopologies,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry,
+      OwnerClients clients) {
+    if (!WorldFirstWalkInstallationArtifact.NAMESPACE.equals(namespace)) {
+      throw new IllegalArgumentException("First-walk World exists only in playable-dev");
+    }
+    return compose(
+        namespace,
+        dsl,
+        transactions,
+        preparationTimeout,
+        frozenTopologies,
+        null,
+        Objects.requireNonNull(firstWalkRegistry, "firstWalkRegistry"),
+        clients);
+  }
+
+  private static Components compose(
+      String namespace,
+      DSLContext dsl,
+      PlatformTransactionManager transactions,
+      Duration preparationTimeout,
+      WorldCanonicalFrozenTopologyRepository frozenTopologies,
+      WorldRuntimeInstallationRegistry installationRegistry,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry,
+      OwnerClients clients) {
     if (!GrpcPeerIdentity.isValidNamespace(namespace)) {
       throw new IllegalArgumentException("Canonical World namespace required");
     }
@@ -77,7 +123,6 @@ public final class WorldAuthoredRuntimeManualFactory {
     Objects.requireNonNull(transactions, "transactions");
     Objects.requireNonNull(preparationTimeout, "preparationTimeout");
     Objects.requireNonNull(frozenTopologies, "frozenTopologies");
-    Objects.requireNonNull(installationRegistry, "installationRegistry");
     Objects.requireNonNull(clients, "clients");
 
     var sourceIntakes = new WorldAuthoredSourceIntakeRepository(dsl);
@@ -115,23 +160,36 @@ public final class WorldAuthoredRuntimeManualFactory {
     var preparation =
         new WorldCanonicalInstancePreparationRepository(
             dsl, transactions, associations, frozenTopologies, preparationTimeout);
+    var participation =
+        new WorldStartSessionAccountParticipationVerifier(
+            namespace, clients.accountParticipation());
+    var recovery =
+        new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
+            clients.historicalParticipation(), clients.historicalGameSession());
     var preparationOwner =
-        new WorldCanonicalInstancePreparationService(
-            preparation,
-            new WorldStartSessionAccountParticipationVerifier(
-                namespace, clients.accountParticipation()),
-            new WorldCanonicalInstanceOriginalOperationRecoveryVerifier(
-                clients.historicalParticipation(), clients.historicalGameSession()),
-            installationRegistry);
+        firstWalkRegistry != null
+            ? new WorldCanonicalInstancePreparationService(
+                preparation, participation, recovery, firstWalkRegistry)
+            : new WorldCanonicalInstancePreparationService(
+                preparation, participation, recovery, installationRegistry);
     var activation = new WorldCanonicalInstanceActivationRepository(dsl, transactions, lifecycle);
     var activationOwner =
-        new WorldCanonicalInstanceActivationService(activation, installationRegistry);
+        firstWalkRegistry != null
+            ? new WorldCanonicalInstanceActivationService(activation, firstWalkRegistry)
+            : new WorldCanonicalInstanceActivationService(activation, installationRegistry);
     var protectedActivation =
         new WorldOriginalStartSessionProtectedActivationService(
             activation, activationOwner, clients.activationProtection(), namespace);
     var holds =
-        new WorldCanonicalInitialAdmissionHoldRepository(
-            dsl, transactions, associations, lifecycle);
+        firstWalkRegistry != null
+            ? WorldCanonicalInitialAdmissionHoldRepository.forFirstWalk(
+                dsl,
+                transactions,
+                associations,
+                lifecycle,
+                new WorldFirstWalkConsumerGuard(firstWalkRegistry))
+            : new WorldCanonicalInitialAdmissionHoldRepository(
+                dsl, transactions, associations, lifecycle);
     var holdOwner =
         new WorldCanonicalInitialAdmissionHoldOwner(holds, clients.initialAdmissionOwner());
     return new Components(

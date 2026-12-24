@@ -38,9 +38,27 @@ public final class WorldPlayerMovementRepository {
 
   private final DSLContext dsl;
   private final TransactionTemplate transaction;
+  private final WorldFirstWalkConsumerGuard firstWalk;
 
   public WorldPlayerMovementRepository(
       DSLContext dsl, PlatformTransactionManager transactionManager) {
+    this(dsl, transactionManager, null);
+  }
+
+  /** First-walk composition: a new move also requires the instance's current registration. */
+  static WorldPlayerMovementRepository forFirstWalk(
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldFirstWalkConsumerGuard firstWalk) {
+    return new WorldPlayerMovementRepository(
+        dsl, transactionManager, Objects.requireNonNull(firstWalk, "firstWalk"));
+  }
+
+  private WorldPlayerMovementRepository(
+      DSLContext dsl,
+      PlatformTransactionManager transactionManager,
+      WorldFirstWalkConsumerGuard firstWalk) {
+    this.firstWalk = firstWalk;
     this.dsl = Objects.requireNonNull(dsl, "dsl");
     transaction =
         new TransactionTemplate(Objects.requireNonNull(transactionManager, "transactionManager"));
@@ -193,6 +211,9 @@ public final class WorldPlayerMovementRepository {
     var scope = move.actor().scope();
     return Objects.requireNonNull(
         transaction.execute(status -> {
+          if (firstWalk != null && readReceipt(move).isEmpty()) {
+            firstWalk.requireCurrentForWrite(scope.gameInstanceId());
+          }
           var row =
               dsl.fetchSingle(
                   "SELECT * FROM world_commit_player_movement(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

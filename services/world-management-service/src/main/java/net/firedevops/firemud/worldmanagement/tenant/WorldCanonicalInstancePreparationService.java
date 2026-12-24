@@ -26,6 +26,7 @@ public final class WorldCanonicalInstancePreparationService {
   private final OriginalOperationCommitAuthorityVerifier originalOperationVerifier;
   private final OriginalOperationRecoveryVerifier recoveryVerifier;
   private final WorldRuntimeInstallationRegistry installationRegistry;
+  private final WorldFirstWalkInstallationRegistry firstWalkRegistry;
 
   /** Constructs the production-safe default: all attempts fail closed. */
   public WorldCanonicalInstancePreparationService(
@@ -35,7 +36,7 @@ public final class WorldCanonicalInstancePreparationService {
         null,
         WorldCanonicalInstancePreparationService::denyRecoveryByDefault,
         null,
-        true);
+        null);
   }
 
   /** Retained legacy constructor; an untyped verifier cannot authorize a fresh execution. */
@@ -46,7 +47,7 @@ public final class WorldCanonicalInstancePreparationService {
         null,
         WorldCanonicalInstancePreparationService::denyRecoveryByDefault,
         null,
-        true);
+        null);
     Objects.requireNonNull(verifier, "verifier");
   }
 
@@ -59,7 +60,7 @@ public final class WorldCanonicalInstancePreparationService {
         Objects.requireNonNull(verifier, "verifier"),
         WorldCanonicalInstancePreparationService::denyRecoveryByDefault,
         null,
-        true);
+        null);
   }
 
   /**
@@ -70,7 +71,7 @@ public final class WorldCanonicalInstancePreparationService {
       WorldCanonicalInstancePreparationRepository repository,
       CommitAuthorityVerifier verifier,
       OriginalOperationRecoveryVerifier recoveryVerifier) {
-    this(repository, null, recoveryVerifier, null, true);
+    this(repository, null, recoveryVerifier, null, null);
     Objects.requireNonNull(verifier, "verifier");
   }
 
@@ -79,7 +80,7 @@ public final class WorldCanonicalInstancePreparationService {
       WorldCanonicalInstancePreparationRepository repository,
       OriginalOperationCommitAuthorityVerifier verifier,
       OriginalOperationRecoveryVerifier recoveryVerifier) {
-    this(repository, Objects.requireNonNull(verifier, "verifier"), recoveryVerifier, null, true);
+    this(repository, Objects.requireNonNull(verifier, "verifier"), recoveryVerifier, null, null);
   }
 
   /** Explicit installation owner composition; all existing constructors remain default denied. */
@@ -93,7 +94,21 @@ public final class WorldCanonicalInstancePreparationService {
         Objects.requireNonNull(verifier, "verifier"),
         recoveryVerifier,
         Objects.requireNonNull(installationRegistry, "installationRegistry"),
-        true);
+        null);
+  }
+
+  /** Explicit first-walk composition: it has no complete-installation path. */
+  public WorldCanonicalInstancePreparationService(
+      WorldCanonicalInstancePreparationRepository repository,
+      OriginalOperationCommitAuthorityVerifier verifier,
+      OriginalOperationRecoveryVerifier recoveryVerifier,
+      WorldFirstWalkInstallationRegistry firstWalkRegistry) {
+    this(
+        repository,
+        Objects.requireNonNull(verifier, "verifier"),
+        recoveryVerifier,
+        null,
+        Objects.requireNonNull(firstWalkRegistry, "firstWalkRegistry"));
   }
 
   private WorldCanonicalInstancePreparationService(
@@ -101,11 +116,10 @@ public final class WorldCanonicalInstancePreparationService {
       OriginalOperationCommitAuthorityVerifier originalOperationVerifier,
       OriginalOperationRecoveryVerifier recoveryVerifier,
       WorldRuntimeInstallationRegistry installationRegistry,
-      boolean ownerTypedConstructor) {
+      WorldFirstWalkInstallationRegistry firstWalkRegistry) {
     this.repository = Objects.requireNonNull(repository, "repository");
     this.installationRegistry = installationRegistry;
-    if (!ownerTypedConstructor)
-      throw new IllegalArgumentException("Constructor marker is required");
+    this.firstWalkRegistry = firstWalkRegistry;
     this.originalOperationVerifier = originalOperationVerifier;
     this.recoveryVerifier = Objects.requireNonNull(recoveryVerifier, "recoveryVerifier");
   }
@@ -166,8 +180,12 @@ public final class WorldCanonicalInstancePreparationService {
     operationInput.requireMatches(input, input.gameSessionReadEvidence().targetNamespace());
     // This candidate only skips preflight, never Account authentication or the exact retained read.
     if (!repository.hasRetainedCommittedCandidate(input, operationInput)) {
-      requireInstallationRegistry();
-      installationRegistry.preflightLaunchOwners(input.canonicalGameInstanceId());
+      if (firstWalkRegistry != null) {
+        firstWalkRegistry.preflightFirstWalkLaunch(input.canonicalGameInstanceId());
+      } else {
+        requireInstallationRegistry();
+        installationRegistry.preflightLaunchOwners(input.canonicalGameInstanceId());
+      }
     }
     HeldCommitAuthority held =
         Objects.requireNonNull(
@@ -181,6 +199,10 @@ public final class WorldCanonicalInstancePreparationService {
       Optional<Result> retained = repository.readRetainedCommittedResult(input, held);
       if (retained.isPresent()) {
         return retained.orElseThrow();
+      }
+      if (firstWalkRegistry != null) {
+        return firstWalkRegistry.withFirstWalkLaunch(
+            input.canonicalGameInstanceId(), () -> repository.materialize(input, held));
       }
       requireInstallationRegistry();
       return installationRegistry.withLaunchOwners(
