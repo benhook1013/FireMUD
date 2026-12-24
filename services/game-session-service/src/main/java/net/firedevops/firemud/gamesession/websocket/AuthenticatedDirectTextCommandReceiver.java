@@ -232,6 +232,10 @@ public final class AuthenticatedDirectTextCommandReceiver {
         }
         default -> failure("FEATURE_UNAVAILABLE", "Command unavailable");
       };
+    } catch (AuthenticatedDirectTextSessions.GameplayReloginUnavailableException unavailable) {
+      return failure(
+          "LOGIN_UNAVAILABLE",
+          "Canonical gameplay reauthentication requires its actual termination owner");
     } catch (AuthenticatedDirectTextSessions.GameplayLogoutUnavailableException unavailable) {
       return failure("LOGOUT_UNAVAILABLE", "Canonical gameplay logout requires its actual owner");
     } catch (AuthenticatedDirectTextSessions.LoginRequiredException missingLogin) {

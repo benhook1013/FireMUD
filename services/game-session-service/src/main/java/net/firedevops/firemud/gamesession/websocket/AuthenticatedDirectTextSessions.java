@@ -134,6 +134,8 @@ public final class AuthenticatedDirectTextSessions {
       }
       try {
         requireLive();
+        // Reauthentication cannot discard an admitted binding without its termination owner.
+        if (admittedFixture != null) throw new GameplayReloginUnavailableException();
         if (outcome != null) {
           outcome.close();
           outcome = null;
@@ -321,6 +323,14 @@ public final class AuthenticatedDirectTextSessions {
 
     private LoginRequiredException() {
       super("LOGIN is required on this live connection");
+    }
+  }
+
+  static final class GameplayReloginUnavailableException extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
+    private GameplayReloginUnavailableException() {
+      super("Canonical gameplay reauthentication requires its actual termination owner");
     }
   }
 

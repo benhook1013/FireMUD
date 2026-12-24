@@ -323,4 +323,34 @@ build_dir "$scratch/owned-run"
 [[ $(awk '{print $2}' "$FAKE_RUNTIME_SESSION_LOG" | sort -u | wc -l) -eq 1 ]]
 [[ -s $scratch/owned-run/websocket/positive-websocket-player-receipt.json ]]
 
+# The Unix socket path budget counts bytes, not UTF-8 characters. Exercise
+# actual fake-runner commands under a UTF-8 locale, not just a length helper.
+(
+    export LC_ALL=C.UTF-8
+    long_dir="$scratch/$(printf 'é%.0s' {1..20})"
+    attempt=$long_dir/telnet
+    [[ ${#attempt} -le 54 && $(printf '%s' "$attempt" | wc -c) -gt 54 ]]
+    build_dir "$long_dir"
+    before=$(wc -l < "$FAKE_RUNS")
+    before_cleanup=$(wc -l < "$FAKE_CLEANUPS")
+    expect "too long for the proof's sockets" "$long_dir" telnet
+    [[ ! -e $attempt && $(wc -l < "$FAKE_RUNS") -eq $before &&
+        $(wc -l < "$FAKE_CLEANUPS") -eq $before_cleanup ]]
+
+    # A multibyte attempt at the exact byte limit remains usable.
+    remaining=$((54 - $(printf '%s' "$scratch//telnet" | wc -c)))
+    leaf=
+    while ((remaining >= 2)); do
+        leaf+=é
+        remaining=$((remaining - 2))
+    done
+    if ((remaining == 1)); then leaf+=x; fi
+    boundary=$scratch/$leaf
+    [[ $(printf '%s' "$boundary/telnet" | wc -c) -eq 54 ]]
+    build_dir "$boundary"
+    (cd "$repo" && bash dev-tools/hosted/account-bootstrap/installed-smoke/play-proof.sh run "$boundary" telnet)
+    [[ -s $boundary/telnet/positive-telnet-player-receipt.json ]]
+    grep -Fxq "$boundary/telnet" "$FAKE_CLEANUPS"
+)
+
 echo "play-proof checks passed"
