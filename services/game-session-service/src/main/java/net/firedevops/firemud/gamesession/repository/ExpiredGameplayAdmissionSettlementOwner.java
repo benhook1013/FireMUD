@@ -112,15 +112,17 @@ final class ExpiredGameplayAdmissionSettlementOwner {
 
   private void release(Work work) {
     UUID transitionId = work.transitionId();
-    if (work.candidate() != null) {
-      physical.closeSettledCandidate(transitionId, work.settlementId(), work.candidate());
+    var candidate = work.candidate();
+    if (candidate != null) {
+      physical.closeSettledCandidate(transitionId, work.settlementId(), candidate);
     }
-    if (work.accountMember() != null) {
-      physical.retireAccountMember(work.identity().accountId(), work.accountMember());
+    String accountMember = work.accountMember();
+    if (accountMember != null) {
+      physical.retireAccountMember(work.identity().accountId(), accountMember);
     }
-    if (work.runtimeEntityId() != null) {
-      physical.retireRegionBinding(
-          work.identity(), work.bindingGeneration(), work.runtimeEntityId());
+    Long runtimeEntityId = work.runtimeEntityId();
+    if (runtimeEntityId != null) {
+      physical.retireRegionBinding(work.identity(), work.bindingGeneration(), runtimeEntityId);
     }
     var original = originals.read(inventory.readIssuerCleanupSource(transitionId));
     if (original instanceof CanonicalGameplayIssuerOriginalMemberSource.OrdinaryLocal local) {

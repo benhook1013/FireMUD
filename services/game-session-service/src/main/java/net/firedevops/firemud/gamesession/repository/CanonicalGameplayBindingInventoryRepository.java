@@ -1714,6 +1714,19 @@ public final class CanonicalGameplayBindingInventoryRepository {
 
   private void requireRetainedRegionTransferAbort(
       DSLContext transaction, UUID transitionId, CanonicalGameplayOriginalNewCandidate candidate) {
+    UUID settlementId =
+        (UUID) transaction.fetchValue("SELECT gs_settled_admission_id(?)", transitionId);
+    if (settlementId != null) {
+      var settled = loadSettledAttempt(transaction, transitionId, settlementId, false);
+      if (!settled.transition().candidate().equals(candidate.bindingIdentity())
+          || !settled
+              .transition()
+              .bindingGeneration()
+              .equals(candidate.transition().bindingGeneration())) {
+        throw conflict("Region transfer retained settlement differs from its pinned original");
+      }
+      return;
+    }
     var aborted = loadFirstNewAdmissionAbortSource(transaction, transitionId, false, true);
     if (!aborted.isAccountAborted() || !sameRegionTransferCandidate(candidate, aborted)) {
       throw conflict("Region transfer retained Account abort differs from its pinned original");
@@ -4673,19 +4686,8 @@ public final class CanonicalGameplayBindingInventoryRepository {
       CanonicalGameplayBindingTransitionSnapshot transition,
       CanonicalGameplayBindingInventoryEntry retainedCandidate,
       boolean retainedDefinitiveAbortCleanup) {
+    BigInteger revision = transition.inventoryRevision();
     byte[] bindingRef = transition.bindingRef().bytes();
-    // Only a settled expired attempt becomes TERMINAL here. Its obligations keep the revision of
-    // the completed issuer release, which is what freed the binding.
-    BigInteger revision =
-        retainedCandidate.lifecycle() == CanonicalGameplayBindingInventoryEntry.Lifecycle.TERMINAL
-            ? readBigInteger(
-                transaction.fetchSingle(
-                    "SELECT completion_inventory_revision FROM "
-                        + ISSUER_LOCAL_RELEASE
-                        + " WHERE transition_id = ? AND status = 'RELEASED'",
-                    transitionId),
-                "completion_inventory_revision")
-            : transition.inventoryRevision();
     CanonicalGameplayBindingIdentity candidate = transition.candidate();
     Record account =
         transaction.fetchOne(

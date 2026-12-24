@@ -97,7 +97,8 @@ class AccountGameplayAdmissionLeaseWorkloadGuardTest {
     for (Runnable refused :
         List.<Runnable>of(
             () -> guard.requireExpirySettlementNamespace(settlement(NAMESPACE, NAMESPACE)),
-            () -> playableDev.requireExpirySettlementNamespace(settlement(NAMESPACE, "playable-dev")),
+            () ->
+                playableDev.requireExpirySettlementNamespace(settlement(NAMESPACE, "playable-dev")),
             () ->
                 playableDev.requireExpirySettlementNamespace(
                     settlement("playable-dev", NAMESPACE)))) {

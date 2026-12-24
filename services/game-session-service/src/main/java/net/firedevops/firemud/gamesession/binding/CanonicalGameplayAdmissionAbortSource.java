@@ -48,13 +48,8 @@ public record CanonicalGameplayAdmissionAbortSource(
       }
     } else if (transition.status() == CanonicalGameplayBindingTransitionSnapshot.Status.ABORTED) {
       requireNonNil(orphanCleanupId, "orphanCleanupId");
-      // Only the settlement of an expired attempt completes its cleanup to TERMINAL.
-      boolean cleaned =
-          candidate.lifecycle() == CanonicalGameplayBindingInventoryEntry.Lifecycle.TERMINAL
-              && reservation.lifecycle() == CanonicalIssuerPartitionReservation.Lifecycle.RELEASED;
-      if ((candidate.lifecycle()
-                  != CanonicalGameplayBindingInventoryEntry.Lifecycle.TERMINAL_UNRESOLVED
-              && !cleaned)
+      if (candidate.lifecycle()
+              != CanonicalGameplayBindingInventoryEntry.Lifecycle.TERMINAL_UNRESOLVED
           || (reservation.lifecycle()
                   != CanonicalIssuerPartitionReservation.Lifecycle.RELEASE_PENDING
               && reservation.lifecycle()

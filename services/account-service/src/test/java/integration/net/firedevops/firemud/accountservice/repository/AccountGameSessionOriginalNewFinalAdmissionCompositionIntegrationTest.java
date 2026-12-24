@@ -1385,7 +1385,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
               () -> {
                 throw new IllegalStateException("Controlled stop before Account");
               });
-      assertThatThrownBy(() -> stopped.settle(attempt)).hasMessage("Controlled stop before Account");
+      assertThatThrownBy(() -> stopped.settle(attempt))
+          .hasMessage("Controlled stop before Account");
       assertThat(owner.isSettled(attempt)).isTrue();
       assertThat(session.transitionStatus()).isEqualTo("ABORTED");
       assertThatThrownBy(session::complete).isInstanceOf(RuntimeException.class);
@@ -1403,8 +1404,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThatThrownBy(session::complete).isInstanceOf(RuntimeException.class);
 
       var second = session.gs.prepareReturningAdmission("returning");
-      var returned =
-          completeSecond(session, second, session.prepareSecondCapacityRequest(second));
+      var returned = completeSecond(session, second, session.prepareSecondCapacityRequest(second));
       byte[] serving = second.physicalSession();
       assertPhysicalSession(serving, returned);
 
@@ -1430,7 +1430,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // Lost after Account issued the lease and before Game Session retained it.
       var leased = session.gs.prepareReturningAdmission("leased");
       var unretained =
-          session.client
+          session
+              .client
               .acquire(
                   leased.requestId(),
                   session.jwt,
@@ -1449,7 +1450,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       // Lost after the candidate and its indexes were written and before Account committed.
       var installed = session.gs.prepareReturningAdmission("installed");
       var pending =
-          session.client
+          session
+              .client
               .acquire(
                   installed.requestId(),
                   session.jwt,
@@ -1487,15 +1489,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var held = new java.util.concurrent.CountDownLatch(1);
       var settled = new java.util.concurrent.CountDownLatch(1);
       var running =
-          caller.submit(
-              () ->
-                  session.completeObserving(
-                      step -> {
-                        if (heldAfter.equals(step)) {
-                          held.countDown();
-                          awaitLatch(settled);
-                        }
-                      }));
+          caller.submit(() ->
+              session.completeObserving(step -> {
+                if (heldAfter.equals(step)) {
+                  held.countDown();
+                  awaitLatch(settled);
+                }
+              }));
       assertThat(held.await(10, TimeUnit.SECONDS)).isTrue();
       try {
         assertThat(session.capacityUnits()).containsExactly(1L, 0L);
@@ -1513,8 +1513,7 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       assertThat(session.capacityUnits()).containsExactly(0L, 0L);
 
       var second = session.gs.prepareReturningAdmission("returning");
-      var returned =
-          completeSecond(session, second, session.prepareSecondCapacityRequest(second));
+      var returned = completeSecond(session, second, session.prepareSecondCapacityRequest(second));
       assertPhysicalSession(second.physicalSession(), returned);
       assertThat(session.capacityUnits()).containsExactly(1L, 0L);
     }
@@ -1528,15 +1527,13 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       var applied = new java.util.concurrent.CountDownLatch(1);
       var refused = new java.util.concurrent.CountDownLatch(1);
       var running =
-          caller.submit(
-              () ->
-                  session.completeObserving(
-                      step -> {
-                        if ("final_write".equals(step)) {
-                          applied.countDown();
-                          awaitLatch(refused);
-                        }
-                      }));
+          caller.submit(() ->
+              session.completeObserving(step -> {
+                if ("final_write".equals(step)) {
+                  applied.countDown();
+                  awaitLatch(refused);
+                }
+              }));
       assertThat(applied.await(10, TimeUnit.SECONDS)).isTrue();
       byte[] admitted = session.gs.physicalSession();
       var owner = session.gs.expiredSettlement(session.client);
@@ -1578,7 +1575,8 @@ class AccountGameSessionOriginalNewFinalAdmissionCompositionIntegrationTest {
       UUID settlementId,
       Status.Code expected) {
     assertThatThrownBy(() -> caller.settleExpired(lease, transitionId, settlementId))
-        .satisfies(failure -> assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(expected));
+        .satisfies(
+            failure -> assertThat(Status.fromThrowable(failure).getCode()).isEqualTo(expected));
   }
 
   @Test

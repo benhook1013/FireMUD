@@ -3538,8 +3538,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
           new AccountDemoTenantEntitlementRepository(
               dsl, freshTenants, generations, tenantEntitlementOutbox, tenantAuthorityEvents);
       var retainedAssociations = mock(ApprovedLegacyTenantAssociationRepository.class);
-      var retainedResolver =
-          new AccountTenantIdentityResolver(retainedAssociations, namespace);
+      var retainedResolver = new AccountTenantIdentityResolver(retainedAssociations, namespace);
       this.connectScopes = new AccountConnectScopeRepository(dsl, retainedResolver, freshTenants);
       this.joinOperations = new AccountJoinOperationRepository(dsl, connectScopes);
       var membershipEvents =
@@ -4007,8 +4006,7 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         try {
           Integer backendBefore =
               exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
-          T current =
-              read.apply(AccountGameplayAdmissionCurrentSources.bind(exactDsl, namespace));
+          T current = read.apply(AccountGameplayAdmissionCurrentSources.bind(exactDsl, namespace));
           Integer backendAfter =
               exactDsl.fetchSingle("SELECT pg_backend_pid()").get(0, Integer.class);
           assertThat(backendAfter).isEqualTo(backendBefore);
@@ -4042,7 +4040,8 @@ class AccountGameplayAdmissionCurrentSourcesPostgresIntegrationTest {
         carrier.put("schemaVersion", "1");
         carrier.put("mode", "PUBLIC_PRODUCTION");
         carrier.put("targetNamespace", namespace);
-        carrier.put("callerWorkload", "spiffe://firemud/ns/" + namespace + "/sa/game-session-service");
+        carrier.put(
+            "callerWorkload", "spiffe://firemud/ns/" + namespace + "/sa/game-session-service");
         carrier.put("requestId", allocation.requestId().toString());
         carrier.put("leaseId", allocation.leaseId().toString());
         carrier.put("leaseFence", Long.toString(allocation.leaseFence()));
