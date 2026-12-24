@@ -46,7 +46,7 @@ SIGKILL, WSL shutdown, unresponsive Docker, and cleanup exceeding the cancellati
 
 ## PR Smoke Pause
 
-Until `PLAY` is built, PR runtime Smoke runs only for PRs into `main` and PRs labelled `preview:priority` (Ben, 24 Dec 2026). It almost never passed before then. Other PRs still build their runtime images, but publish none: preview images are published only after Smoke ran and passed for that commit, so a paused PR's preview waits until it gets Smoke (for example with `preview:priority`). The `image-meta` job reads the PR's base and labels live, turns runtime Smoke off with a notice, and the Smoke Gate summary says Smoke was skipped without changing the gate's result. If the label lookup fails, Smoke runs. Remove the pause once `PLAY` is built.
+Until `PLAY` is built, PR runtime Smoke runs only for PRs into `main` and PRs labelled `preview:priority` (Ben, 24 Dec 2026). It almost never passed before then. PRs with qualifying runtime-image changes still build their images while paused, but publish none: preview images are published only after Smoke runs and passes for that comparison. To resume a paused PR into `develop`, add `preview:priority` and use **Re-run all jobs** on the substantive Build Runtime Images PR run for its current head/base/merge, or push an updated PR head. Adding the label alone does not start a native runtime build for a PR into `develop`; the label-only build exception applies to eligible same-repository stacked PRs. The `image-meta` job reads the PR's base and labels live, turns runtime Smoke off with a notice, and the Smoke Gate summary says Smoke was skipped without changing the gate's result. If the label lookup fails, Smoke runs. Remove the pause once `PLAY` is built.
 
 ## Develop Push Reuse
 
