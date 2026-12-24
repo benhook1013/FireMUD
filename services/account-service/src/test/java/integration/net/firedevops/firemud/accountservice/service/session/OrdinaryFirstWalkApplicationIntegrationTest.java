@@ -172,7 +172,8 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
     privateMount = Files.createDirectory(directory.resolve("jwt"));
     publicMount = Files.createDirectory(directory.resolve("jwks"));
     var peer = "spiffe://firemud/ns/" + NAMESPACE + "/sa/" + MATERIALIZER;
-    var pins = List.of(spki(install.caller(directory.resolve("caller"), MATERIALIZER).getCertChain()));
+    var pins =
+        List.of(spki(install.caller(directory.resolve("caller"), MATERIALIZER).getCertChain()));
     trust =
         new AccountJwtSignerMaterializerTrustBinding.Binding(
             "prod",
@@ -277,8 +278,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
       assertThat(limits.recordFailure(admitted.permit()).outcome())
           .isEqualTo(Outcome.FAILURE_RECORDED);
     }
-    assertThat(limits.admit(source, "first@example.test").outcome())
-        .isEqualTo(Outcome.RETRY_LATER);
+    assertThat(limits.admit(source, "first@example.test").outcome()).isEqualTo(Outcome.RETRY_LATER);
     assertThat(limits.admit(source, "second@example.test").outcome()).isEqualTo(Outcome.ADMITTED);
 
     var qualification =
@@ -367,8 +367,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   }
 
   private static Message call(
-      AccountJwtSignerMaterializationServiceGrpc
-              .AccountJwtSignerMaterializationServiceBlockingStub
+      AccountJwtSignerMaterializationServiceGrpc.AccountJwtSignerMaterializationServiceBlockingStub
           account,
       String method,
       Message request) {
@@ -403,7 +402,9 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   /** What Kubernetes supplies. Every other bean is the one production uses. */
   private void kubernetes(GenericApplicationContext context) {
-    context.getBeanFactory().registerSingleton("productionClassesOnly", new ProductionClassesOnly());
+    context
+        .getBeanFactory()
+        .registerSingleton("productionClassesOnly", new ProductionClassesOnly());
     var materializer = mock(AccountJwtSignerMaterializerTrustBinding.class);
     when(materializer.current()).thenReturn(Optional.of(trust));
     context.registerBean(
@@ -495,8 +496,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
             + " +strlen +get +set +memory|usage +del +pexpiretime");
   }
 
-  private static void acl(
-      GenericContainer<?> redis, String user, String keys, String commands) {
+  private static void acl(GenericContainer<?> redis, String user, String keys, String commands) {
     var arguments = new ArrayList<>(List.of("redis-cli", "ACL", "SETUSER", user, "reset", "on"));
     arguments.addAll(List.of(">" + PASSWORD, keys));
     arguments.addAll(List.of(commands.split(" ")));
@@ -564,10 +564,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
   }
 
   private Status health() {
-    return running
-        .getBean("firstWalkHealthIndicator", HealthIndicator.class)
-        .health()
-        .getStatus();
+    return running.getBean("firstWalkHealthIndicator", HealthIndicator.class).health().getStatus();
   }
 
   private void awaitServing() throws Exception {
@@ -605,8 +602,7 @@ class OrdinaryFirstWalkApplicationIntegrationTest {
 
   private static String spki(String certificate) throws Exception {
     try (var input = Files.newInputStream(Path.of(certificate))) {
-      var key =
-          CertificateFactory.getInstance("X.509").generateCertificate(input).getPublicKey();
+      var key = CertificateFactory.getInstance("X.509").generateCertificate(input).getPublicKey();
       return HexFormat.of()
           .formatHex(MessageDigest.getInstance("SHA-256").digest(key.getEncoded()));
     }

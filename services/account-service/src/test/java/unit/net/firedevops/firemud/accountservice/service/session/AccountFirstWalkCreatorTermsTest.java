@@ -30,7 +30,8 @@ class AccountFirstWalkCreatorTermsTest {
   void install() throws Exception {
     install = AccountFirstWalkTestInstall.create(directory);
     var environment = new MockEnvironment();
-    for (var property : install.properties()) environment.withProperty(name(property), value(property));
+    for (var property : install.properties())
+      environment.withProperty(name(property), value(property));
     workload =
         FirstWalkWorkload.require(
             environment,
@@ -55,7 +56,8 @@ class AccountFirstWalkCreatorTermsTest {
           valid.replace("{\"schema\"", "{\"extra\":1,\"schema\""),
           valid.replace("\"operatorIdentityVersion\":1", "\"operatorIdentityVersion\":0"),
           valid.replace("2026-01-01T00:00:00Z", "tomorrow"),
-          valid.replace("99999999-9999-4999-8999-999999999999", "88888888-8888-4888-8888-888888888888"),
+          valid.replace(
+              "99999999-9999-4999-8999-999999999999", "88888888-8888-4888-8888-888888888888"),
           valid + "{}"
         }) {
       install.write("creator-terms/terms.json", changed);
@@ -77,8 +79,7 @@ class AccountFirstWalkCreatorTermsTest {
                 .currentBoundary()
                 .environmentBoundary())
         .startsWith("playable-dev/");
-    when(actual.expectedClusterIncarnationUid())
-        .thenReturn("12121212-1212-4121-8121-121212121212");
+    when(actual.expectedClusterIncarnationUid()).thenReturn("12121212-1212-4121-8121-121212121212");
     assertThatThrownBy(() -> AccountFirstWalkCreatorTerms.environment(workload, api))
         .hasMessageContaining("another installation");
   }

@@ -23,8 +23,7 @@ final class AccountFirstWalkSigner {
   /** False before the first promotion; refuses a missing or different mounted key after it. */
   boolean active() {
     var committed =
-        transaction.execute(
-            ignored -> signers.hasCommitted() ? signers.captureCurrent() : null);
+        transaction.execute(ignored -> signers.hasCommitted() ? signers.captureCurrent() : null);
     if (committed == null) return false;
     try {
       signers.requireMounted(committed);

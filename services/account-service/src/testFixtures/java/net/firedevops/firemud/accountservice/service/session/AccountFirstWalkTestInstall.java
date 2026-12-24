@@ -70,8 +70,7 @@ public final class AccountFirstWalkTestInstall {
     var root = install.root().toRealPath();
     return install
         .set("firemud.first-walk.coordination-binding-id", BINDING_ID)
-        .set(
-            "firemud.account.jwt-signer.lifecycle.pod-uid", "33333333-3333-4333-8333-333333333333")
+        .set("firemud.account.jwt-signer.lifecycle.pod-uid", "33333333-3333-4333-8333-333333333333")
         .set("firemud.account.jwt-signer.lifecycle.pod-ip", "127.0.0.1")
         .set(
             "firemud.account.public-jwks.api-binding-path",
@@ -124,6 +123,7 @@ public final class AccountFirstWalkTestInstall {
   private static String key(char seed) {
     return Base64.getUrlEncoder()
         .withoutPadding()
-        .encodeToString(String.valueOf(seed).repeat(32).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        .encodeToString(
+            String.valueOf(seed).repeat(32).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
   }
 }

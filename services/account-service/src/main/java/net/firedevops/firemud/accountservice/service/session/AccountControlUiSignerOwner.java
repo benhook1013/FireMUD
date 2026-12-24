@@ -48,19 +48,14 @@ public final class AccountControlUiSignerOwner {
     var current = trust.current().orElseThrow(SignerSourceUnavailableException::new);
     return repository
         .readEnrollmentState(signerBinding(current))
-        .filter(state ->
-            state.durableActive().isPresent() && state.preparedOperationId().isEmpty())
+        .filter(state -> state.durableActive().isPresent() && state.preparedOperationId().isEmpty())
         .isPresent();
   }
 
   /** Proves from the two mounts that the current key is exactly the captured signer. */
   void requireMounted(Capture committed) {
     AccountMountedJwtSignerBundle.observeMounted(
-        privateRoot,
-        Path.of("current.key"),
-        publicRoot,
-        Path.of("jwks.json"),
-        committed.expected);
+        privateRoot, Path.of("current.key"), publicRoot, Path.of("jwks.json"), committed.expected);
   }
 
   private static AccountJwtSignerDesiredStateRepository.Binding signerBinding(

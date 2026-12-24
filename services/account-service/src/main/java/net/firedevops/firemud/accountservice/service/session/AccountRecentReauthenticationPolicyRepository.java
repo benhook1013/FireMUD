@@ -24,7 +24,9 @@ public final class AccountRecentReauthenticationPolicyRepository {
   }
 
   /** Resolves the exact current policy and its immutable source participation values. */
-  /** Records the first policy of a new installation; an existing current policy is never changed. */
+  /**
+   * Records the first policy of a new installation; an existing current policy is never changed.
+   */
   void installInitialForGameCreation() {
     requireTransaction();
     if (dsl.fetchOne("SELECT 1 FROM account_recent_reauthentication_policy_current LIMIT 1")

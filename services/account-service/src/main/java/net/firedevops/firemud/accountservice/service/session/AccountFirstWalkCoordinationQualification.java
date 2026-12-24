@@ -9,7 +9,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import javax.sql.DataSource;
-import net.firedevops.firemud.common.firstwalk.FirstWalkWorkload;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
@@ -74,7 +73,8 @@ final class AccountFirstWalkCoordinationQualification
             "firemud-first-walk-coordination-binding/v1",
             Set.of("bindingId", "fence", "primaryRunId"));
     var binding =
-        new Binding(fields.text("bindingId"), fields.positive("fence"), fields.text("primaryRunId"));
+        new Binding(
+            fields.text("bindingId"), fields.positive("fence"), fields.text("primaryRunId"));
     if (!bindingId.equals(binding.id())) throw fields.invalid("bindingId");
     if (!RUN_ID.matcher(binding.runId()).matches()) throw fields.invalid("primaryRunId");
     return binding;

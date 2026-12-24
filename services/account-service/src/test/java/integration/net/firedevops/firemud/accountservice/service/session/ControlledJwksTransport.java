@@ -18,8 +18,7 @@ final class ControlledJwksTransport implements AccountJwtJwksConfigMapClient.Api
   private final ParsedBinding binding;
   static final String CONFIG_MAP_UID = "44444444-4444-4444-8444-444444444444";
   private static final JsonMapper JSON = JsonMapper.builder().build();
-  Map<String, String> data =
-      Map.of("jwks.json", "{\"keys\":[]}", "unrelated.txt", "preserve");
+  Map<String, String> data = Map.of("jwks.json", "{\"keys\":[]}", "unrelated.txt", "preserve");
   String version = "41";
   int patches;
   boolean unavailable;
@@ -143,4 +142,3 @@ final class ControlledJwksTransport implements AccountJwtJwksConfigMapClient.Api
   @Override
   public void close() {}
 }
-
